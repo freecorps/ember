@@ -31,31 +31,14 @@
  */
 import { EmberError, type PendingMutationRecord, type PendingStorage } from "@freecorps/ember-client";
 import { sealedBodyId } from "@freecorps/ember-server";
-import { bytesToBase64 } from "@freecorps/ember-values";
+import { bodyBytes, bodyDescriptor as descriptor, bodyId as idOf, believed, fitsRef, isBodyRef, isContent, openSealedBody, sealBody, type E2eeBodyDescriptor, type E2eeBodySealed } from "./body-core.ts";
 import type { E2eeClient } from "./client-plugin.ts";
-import { copy, isAllZero, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
+import { copy, zeroize } from "./crypto/bytes.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
-import type { E2eeEnvelope, E2eeWkm } from "./envelope.ts";
+import type { E2eeEnvelope } from "./envelope.ts";
 import { invalidEnvelope, invalidInput, isOwnErrorCode } from "./errors.ts";
-import { openFileBytes, sealedFileSize, sealFileBytes, type E2eeFileRef } from "./files.ts";
 
-/** Under what a body was sealed. It stays when only the envelope is sealed again (`rekey` goes by it). */
-export type E2eeBodySealed = { readonly chainGen: number; readonly scope: string; readonly epoch: number; readonly wkm: E2eeWkm };
-
-/** What opens one body, as the envelope holds it in the place of the field's value. */
-export type E2eeBodyDescriptor = {
-  readonly v: 1;
-  readonly key: Uint8Array;
-  readonly fid: Uint8Array;
-  readonly chunk: number;
-  /** Bytes of plaintext. */
-  readonly size: number;
-  /** SHA-256 (lowercase hex) of the sealed bytes. */
-  readonly sha256: string;
-  /** The content was a string. */
-  readonly text: boolean;
-  readonly sealed: E2eeBodySealed;
-};
+export type { E2eeBodyDescriptor, E2eeBodySealed } from "./body-core.ts";
 
 /** What a decrypted document holds in a covered `v.blob()` field: for `openBody`, and to keep the body in a later edit. */
 export type E2eeBody = Omit<E2eeBodyDescriptor, "v"> & {
@@ -96,27 +79,10 @@ export type E2eeTakenBodies = {
 
 const isObj = (x: unknown): x is Obj => typeof x === "object" && x !== null && !(x instanceof Uint8Array);
 const own = <T>(o: Readonly<Record<string, T>> | undefined, k: string): T | undefined => (o && Object.hasOwn(o, k) ? o[k] : undefined);
-const isBytes = (x: unknown, n: number): x is Uint8Array => x instanceof Uint8Array && x.length === n;
-
-/** A body's id as the envelope names it: base64url. */
-const idOf = (b: Uint8Array): string => bytesToBase64(b).replace(/\+/g, "-").replace(/\//g, "_").slice(0, 22);
 
 /** Sealed bytes that were not sent yet, by the descriptor `carry` found them with. */
 const UNSENT = new WeakMap<object, Uint8Array>();
 
-/** The descriptor in `x` (`v` may be missing: `E2eeBody`), or undefined. A key that a lock has zeroized is none. Its bytes are those of `x`. */
-function descriptor(x: unknown): E2eeBodyDescriptor | undefined {
-  if (!isObj(x)) return undefined;
-  const { key, fid, chunk, size, sha256, text, sealed: s } = x as Partial<E2eeBodyDescriptor>;
-  if ((x.v !== undefined && x.v !== 1) || !isBytes(key, 32) || !isBytes(fid, 16) || isAllZero(key) || typeof sha256 !== "string" || typeof text !== "boolean" || !isObj(s)) return undefined;
-  try {
-    sealedFileSize(size!, chunk);
-  } catch {
-    return undefined;
-  }
-  const { chainGen, scope, epoch, wkm } = s;
-  return { v: 1, key, fid, chunk: chunk!, size: size!, sha256, text, sealed: { chainGen, scope, epoch, wkm } };
-}
 const copyOf = (d: E2eeBodyDescriptor): E2eeBodyDescriptor => ({ ...d, key: copy(d.key), fid: copy(d.fid) });
 
 /** Refuses a file's or body's key in clear, at any depth. */
@@ -150,17 +116,18 @@ export class E2eeBlobs {
     return args;
   };
 
-  /** @internal The value of each body in a document just opened (`doc`, changed in place; `x`: the document as it came). */
-  merge(doc: Obj, x: Obj, fields: Obj, named: Record<string, string> | undefined, bodies: Bodies): void {
+  /** @internal The value of each body in a document just opened (`doc`, changed in place; `x`: the document as it came; `env`: under what it was sealed). */
+  merge(doc: Obj, x: Obj, fields: Obj, named: Record<string, string> | undefined, bodies: Bodies, env: E2eeBodySealed): void {
     for (const k of Object.keys(bodies)) {
       const ref = x[k];
       const inside = own(fields, k);
-      if ((inside === undefined || inside === null) && ref === undefined) continue;
+      // (Content: sealed while the field was a `v.string()` or `v.bytes()`. It is shown as it is.)
+      if ((inside === undefined || inside === null || isContent(inside)) && ref === undefined) continue;
       const d = descriptor(inside);
       // A reference without a descriptor, a descriptor without its reference (never shown as "no body"), or another shape.
-      if (!d || !isBodyRef(ref) || ref.size !== sealedFileSize(d.size, d.chunk)) throw invalidEnvelope("shape");
+      if (!d || !fitsRef(d, ref)) throw invalidEnvelope("shape");
       const { v: _v, ...rest } = d;
-      const body: E2eeBody = { id: ref.id, ...rest, ...(own(named, k) === idOf(d.fid) ? {} : { resend: true }) };
+      const body: E2eeBody = { id: ref.id, ...rest, sealed: believed(d.sealed, env), ...(own(named, k) === idOf(d.fid) ? {} : { resend: true }) };
       doc[k] = Object.freeze(body);
     }
   }
@@ -188,10 +155,10 @@ export class E2eeBlobs {
       let part: Promise<Part>;
       let fresh: { size: number; text: boolean } | undefined;
       const known = isObj(x) && typeof x.pending === "string" ? this.pending.get(x.pending) : undefined;
-      if (typeof x === "string" || x instanceof Uint8Array) {
-        const plain = typeof x === "string" ? utf8(x) : copy(x);
+      if (isContent(x)) {
+        const plain = bodyBytes(x);
         fresh = { size: plain.length, text: typeof x === "string" };
-        part = seal(plain, fresh.text, as, provider);
+        part = sealBody(plain, fresh.text, as, provider);
       } else if (known) {
         // Its bytes go with the call that brought them.
         part = known;
@@ -330,18 +297,6 @@ export class E2eeBlobs {
 
 export const e2eeBlobs = (): E2eeBlobs => new E2eeBlobs();
 
-/** Exactly `{ id, size }`: the reference beside an envelope. */
-const isBodyRef = (x: unknown): x is { id: string; size: number } => isObj(x) && Object.keys(x).length === 2 && typeof x.id === "string" && typeof x.size === "number";
-
-async function seal(plain: Bytes, text: boolean, as: E2eeBodySealed, provider: CryptoProvider | undefined): Promise<Part> {
-  try {
-    const { sealed, sha256, file } = await sealFileBytes(plain, provider ? { provider } : {});
-    return { d: { v: 1, key: file.key, fid: file.fid, chunk: file.chunk, size: file.size, sha256, text, sealed: { ...as } }, bytes: sealed };
-  } finally {
-    zeroize(plain);
-  }
-}
-
 /** Until `subject` has unlocked `org` (undefined: any org, in another unlock than `tried`). */
 const ready = (e2ee: E2eeClient, subject: string, org: string | undefined, tried: number | undefined): Promise<void> =>
   new Promise((resolve) => {
@@ -380,10 +335,15 @@ export type OpenBodyOptions = { fetch?: typeof fetch; signal?: AbortSignal; prov
  * (`ctx.blobs.url`, from a query that takes the document's id). `body`: the document's field (`doc.body`), which has the key;
  * a value without one (a document in clear, a pending body) is refused before anything is fetched. The whole body is read and
  * checked: anything else than what was sealed is `E2eeDecryptFailed { stage: "file" }`.
+ *
+ * A document that was sealed before its field became a `v.blob()` has the content itself in `doc.body`, and no body to fetch: it is
+ * given back, whatever `source` is (`null`: the document has no body, and any other `doc.body` is refused).
  */
-export async function openBody(source: Uint8Array | string | URL, body: unknown, o: OpenBodyOptions = {}): Promise<string | Uint8Array> {
+export async function openBody(source: Uint8Array | string | URL | null, body: unknown, o: OpenBodyOptions = {}): Promise<string | Uint8Array> {
+  if (isContent(body)) return body;
   const given = descriptor(body);
   if (!given) throw invalidInput("file", "format");
+  if (source === null) throw invalidInput("url", "type");
   // (A lock while it is fetched zeroizes the document's.)
   const d = copyOf(given);
   try {
@@ -397,9 +357,7 @@ export async function openBody(source: Uint8Array | string | URL, body: unknown,
       }
       sealed = new Uint8Array(await res.arrayBuffer());
     }
-    const file: E2eeFileRef = { v: 1, id: "body", key: d.key, fid: d.fid, chunk: d.chunk, size: d.size, sha256: d.sha256 };
-    const plain = await openFileBytes(sealed, file, o.provider ? { provider: o.provider } : {});
-    return d.text ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(plain) : plain;
+    return await openSealedBody(sealed, d, o.provider);
   } finally {
     zeroize(d.key);
   }

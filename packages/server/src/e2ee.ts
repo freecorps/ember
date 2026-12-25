@@ -76,6 +76,8 @@ const isStringField = (f: FieldShape): boolean =>
   flatten(f.shape).some((m) => m.kind !== "null");
 /** A `v.blob()`, nullable or not: `checkTableBlobs` refuses the ones inside another type. */
 const isBodyField = (f: FieldShape): boolean => flatten(f.shape).some((m) => m.kind === "blob");
+/** The encrypted `v.blob()` fields of a document: the ones with a sealed body (e2ee-bodies.ts). */
+export const bodyFields = (document: ObjectShape, encrypted: readonly string[]): string[] => encrypted.filter((k) => Object.hasOwn(document.fields, k) && isBodyField(document.fields[k]!));
 /** The kind of scope key a member of a scope field's shape gives (`_e2ee.scope` is `<kind>:<String(value)>`). */
 const scopeKeyKind = (m: Shape): "string" | "number" | "int64" | undefined => {
   if (m.kind === "string" || m.kind === "id") return "string";
