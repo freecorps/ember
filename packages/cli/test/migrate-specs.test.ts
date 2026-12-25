@@ -1,7 +1,8 @@
 // `ember migrate convex` (#245): a factory that a module calls as it loads, with an object that says what to make
 // (`defineTool({ name, lends })`). What it makes outlives a call, and so does the object: a member of it that is called may
 // change it by `this`, and a text that is made of it once (`size ??= …`) is kept for every tenant. Both are left alone where what
-// the app gives there is known and leaves it as it is; each other way to write it has an item.
+// the app gives there is known and leaves it as it is; each other way to write it has an item. And what such a factory gives, in each of a list that a `map` makes: the
+// forms that migrate-list-members.test.ts does not have.
 import { beforeAll, describe, expect, it } from "vitest";
 import { type App, app, compare, HEAD, holes, type Call } from "./migrate-app.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
@@ -67,20 +68,39 @@ const CONVERTED: Record<string, Partial<Parts>> = {
   "a size that is the text of it": { ...PACKED, size: "() => (size ??= String(jsonOf(fields, brief)).length + (spec.about ? 1 : 0))" },
   "a size of a list of texts": { size: '() => (size ??= [spec.name, spec.about, "end"].join(" ").length * 2)' },
 };
+/** A row goes through two helpers with its options, and the last one makes a desk when it is given none. */
+const DESKS = `type Row = { _id: string; body: string };
+interface Desk { sees: (book: Row) => Promise<boolean>; opens: (box: Row) => Promise<boolean> }
+function makeDesk(ctx: QueryCtx, shelf: string): Desk { return { sees: async (book) => (await ctx.db.get(book._id as any)) !== null && shelf !== "", opens: async (box) => (await ctx.db.get(box._id as any)) === null }; }
+interface More { lamp?: Row; limit?: number; desk?: Desk }
+async function toRow(ctx: QueryCtx, row: Row, more: More) { const desk = more.desk ?? makeDesk(ctx, "none"); return [(await desk.sees(row)) ? row.body : null, await desk.opens(row), more.lamp?.body, more.limit]; }
+async function toRows(ctx: QueryCtx, rows: Row[], more: More) { const out: unknown[] = []; for (const row of rows) out.push(await toRow(ctx, row, more)); return out; }`;
+const FOUND = 'const found: { row: Row; rows: Row[] }[] = []; for (const id of ids) { const row = (await ctx.db.get(id as any)) as Row | null; if (row) found.push({ row, rows: [row, row] }); } const desk = makeDesk(ctx, "a");';
+/** `each`: what the first `map` gives of `pair`. */
+const ready = (each: string) => `const ready = await Promise.all(found.map(async (pair) => { const lamp = (await ctx.db.get(pair.row._id as any)) as Row | null; ${each.includes("return ") ? each : `return ${each};`} }));`;
+const SHAPE = "{ ...pair, more: { lamp: lamp ?? undefined, limit: 5, desk } satisfies More }";
+const OUT = "return await Promise.all(ready.map(async (pair, i) => [i, await toRows(ctx, pair.rows, pair.more)]));";
+const LISTED: Record<string, string> = {
+  "in a list of a list": `${ready(SHAPE)} const again = await Promise.all(ready.map(async (pair) => ({ rows: pair.rows, more: { ...pair.more, limit: 9 } }))); return await Promise.all(again.map(async (pair) => await toRows(ctx, pair.rows, pair.more)));`,
+  "another of the same factory in one of them": `${ready("return ids.length > 5 ? { ...pair, more: { limit: 1, desk } } : { ...pair, more: { limit: 2, desk: makeDesk(ctx, '') } };")} ${OUT}`,
+};
 const manualOf = (r: App["r"]) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.code}: ${f.message}`);
 
 describe("what a factory is given as its module loads, as it was", () => {
   const all = Object.values(CONVERTED).map((c): Parts => ({ ...PARTS, ...c }));
+  const lists = Object.values(LISTED);
+  const names = [...Object.keys(CONVERTED), ...Object.keys(LISTED).map((name) => `an object in each of a list, ${name}`)];
   let a: App;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
     const files = Object.fromEntries(all.map((p, i) => [`tools${i}.ts`, TOOLS(p)]));
     const code = all.map((p, i) => `import { defineTool as defineTool${i}, type Input as Input${i}, type Spec as Spec${i}, type Who as Who${i} } from "./tools${i}";\n${LEND(p)}`.replace(/\b(defineTool|Input|Spec|Who|toOthers|lendTool|TOOLS|RULE|spec0|toMe)\b(?! as)/g, `$1${i}`) + `export const see${i} = query({ args: { id: v.id("docs") }, handler: async (ctx: QueryCtx) => { ${USE(p).replaceAll("TOOLS", `TOOLS${i}`)} } });\n`);
-    a = await app("specs", HEAD + code.join(""), files);
-    out = await compare(a, all.map((_, i): Call => ({ fn: `see${i}`, kind: "query" })), [undefined]);
+    const listed = lists.map((use, i) => `${DESKS}\nexport const see${all.length + i} = query({ args: { id: v.id("docs") }, handler: async (ctx: QueryCtx, args: any) => { const ids: string[] = [args.id, args.id]; ${FOUND} ${use} } });\n`.replace(/\b(Row|Desk|makeDesk|More|toRow|toRows)\b/g, `$1${i}`));
+    a = await app("specs", HEAD + code.join("") + listed.join(""), files);
+    out = await compare(a, names.map((_, i): Call => ({ fn: `see${i}`, kind: "query" })), [undefined]);
   }, 120_000);
   it("converts and says nothing", () => expect(manualOf(a.r)).toEqual([]));
-  it.each(Object.keys(CONVERTED).map((name, i) => [name, i] as const))("answers the same: %s", (_name, i) => {
+  it.each(names.map((name, i) => [name, i] as const))("answers the same: %s", (_name, i) => {
     const got = out[`see${i}`]!;
     expect(got.original[0]).toHaveProperty("value");
     expect(holes({ [`see${i}`]: got })).toEqual({});
@@ -146,5 +166,24 @@ describe("has an item, and the query stays async", () => {
     const r = migrateFiles({ "tools.ts": TOOLS(p), "b.ts": `import { query, type QueryCtx } from "./_generated/server";\nimport { defineTool, type Input, type Spec, type Who } from "./tools";\n${LEND(p)}export const see = query({ args: {}, handler: async (ctx: QueryCtx) => { ${USE(p)} } });\n` });
     expect(manualOf(r).filter((m) => m.startsWith("module-state")).join("\n")).toContain(`\`${of}\` outlives a call`);
     expect(manualOf(r).join("\n")).toMatch(/query see stays async because it uses/);
+  });
+});
+
+const PRE = 'import { query, type QueryCtx } from "./_generated/server";\nconst far = async (_: { body: string }) => (await fetch("https://books.example")).ok;\n';
+const OTHER = "{ sees: far, opens: far }";
+const OTHERS: Record<string, string> = {
+  "another return gives another": `${ready(`if (!lamp) return { ...pair, more: { desk: ${OTHER} } as More }; return ${SHAPE};`)} ${OUT}`,
+  "a function of it is written by its first name": `${ready(SHAPE)} desk.sees = far; ${OUT}`,
+  "it is replaced by a map, that is given the list": `${ready("{ ...pair, more: { desk } as More }")} ready.map((one, _i, all) => { all[0]!.more = { desk: ${OTHER} }; return one; }); ${OUT}`,
+  "another is merged into one of the list": `${ready("{ ...pair, more: { desk } as More }")} Object.assign(ready[0]!, { more: { desk: ${OTHER} } }); ${OUT}`,
+  "one is added to the Promises": `const jobs = found.map(async (pair) => ({ ...pair, more: { desk } as More })); jobs.push(Promise.resolve({ ...found[0]!, more: { desk: ${OTHER} } })); const ready = await Promise.all(jobs); ${OUT}`,
+  "the callback goes to another list too, which has another": `const one = async (pair: { rows: Row[]; more: More }) => await toRows(ctx, pair.rows, pair.more); ${ready(SHAPE)} const second = found.map((pair) => ({ rows: pair.rows, more: { desk: ${OTHER} } })); return [await Promise.all(ready.map(one)), await Promise.all(second.map(one))];`,
+  "the `map` is not the array's": `const ready = { map: async (f: (pair: { rows: Row[]; more: More }, i: number) => Promise<unknown>) => await f({ rows: found[0]!.rows, more: { desk: ${OTHER} } }, 0) }; await toRows(ctx, found[0]!.rows, { desk }); return await ready.map(async (pair, i) => [i, await toRows(ctx, pair.rows, pair.more)]);`,
+};
+describe("stays async, with an item: an object in each of a list, where", () => {
+  it.each(Object.entries(OTHERS))("%s", (_name, use) => {
+    const r = migrateFiles({ "b.ts": `${PRE}${DESKS}\nexport const see = query({ args: {}, handler: async (ctx: QueryCtx, { ids }: { ids: string[] }) => { ${FOUND} ${use} } });\n` });
+    expect(manualOf(r).join("\n")).toMatch(/see stays async/);
+    expect(r.outputs["b.ts"] ?? "").not.toMatch(/export const see = query\(\{ args: \{\}, handler: \(/);
   });
 });
