@@ -308,6 +308,27 @@ it("ctx.storage.store: the file is there for queries, mutations, actions and its
   expect(await t.action(api.gym.posterInAction, { id })).toBe("a poster");
 });
 
+it("ctx.storage.get of t.run gives a Blob, as Convex's, with what Ember's file has too; an app's action gets the latter", async () => {
+  const t = start();
+  const plain = await t.run(async (ctx) => {
+    const id = await ctx.storage.store(new Blob(["a poster"], { type: "text/plain" }));
+    const file = (await ctx.storage.get(id))!;
+    expect(file).toBeInstanceOf(Blob);
+    expect([await file.text(), file.type, file.size]).toEqual(["a poster", "text/plain", 8]);
+    expect([await file.slice(2).text(), await new Response(file.stream()).text()]).toEqual(["poster", "a poster"]);
+    expect(file).toMatchObject({ storageId: id, contentType: "text/plain", sha256: ctx.storage.getMetadata(id)!.sha256 });
+    expect(await new Response(file.body).text()).toBe("a poster");
+    const plain = await ctx.storage.store(new Blob(["x"]));
+    expect((await ctx.storage.get(plain))!.type).toBe("");
+    return plain;
+  });
+  await t.run(async (ctx) => {
+    await ctx.storage.delete(plain);
+    expect(await (await ctx.storage.get(plain))!.text()).toBe("x");
+  });
+  expect(await t.run(async (ctx) => ctx.storage.get(plain))).toBeNull();
+});
+
 it("a file of a run that fails is gone, and one the run deletes is back when it fails", async () => {
   const t = start();
   let id = "";

@@ -546,6 +546,10 @@ const user = await t.run((ctx) =>
 );
 ```
 
+`ember migrate convex` writes this in a Convex suite, in place of its `t.registerComponent("betterAuth", ...)`
+([what it does](https://github.com/freecorps/ember/blob/main/docs/migrate-from-convex.md#tests)). A row is an `AuthDoc`, whose
+fields are `unknown`; `BetterAuthTestApi<any>` is the type of an adapter that answers `any`, as Convex's.
+
 It opens an auth database for the test, with the tables of the `ember/auth.config.ts` among the modules. It runs in
 Node, and needs `@freecorps/ember-runtime` installed (`bun add @freecorps/ember-runtime`).
 

@@ -35,18 +35,18 @@ type Many = { count: number; ids: string[]; isDone: boolean; continueCursor: str
 type Read<Args, Ret> = FunctionReference<"query", "public", Args, Ret>;
 type Write<Args, Ret> = FunctionReference<"mutation", "public", Args, Ret>;
 
-/** `components.betterAuth`, as far as a test has it. */
-export interface BetterAuthTestApi {
+/** `components.betterAuth`, as far as a test has it. `Doc`: a row, whose fields are of the app's auth.config.ts. */
+export interface BetterAuthTestApi<Doc = AuthDoc> {
   adapter: {
-    create: Write<Input<{ data: Fields }> & { select?: string[]; unique?: string[] }, AuthDoc>;
-    findOne: Read<{ model: string; select?: string[] } & Selector, AuthDoc | null>;
-    findMany: Read<{ model: string; select?: string[]; limit?: number; sortBy?: { field: string; direction: "asc" | "desc" } } & Selector & Paged, { page: AuthDoc[]; isDone: boolean; continueCursor: string }>;
-    updateOne: Write<Input<{ update: Fields } & Selector>, AuthDoc | null>;
+    create: Write<Input<{ data: Fields }> & { select?: string[]; unique?: string[] }, Doc>;
+    findOne: Read<{ model: string; select?: string[] } & Selector, Doc | null>;
+    findMany: Read<{ model: string; select?: string[]; limit?: number; sortBy?: { field: string; direction: "asc" | "desc" } } & Selector & Paged, { page: Doc[]; isDone: boolean; continueCursor: string }>;
+    updateOne: Write<Input<{ update: Fields } & Selector>, Doc | null>;
     updateMany: Write<Input<{ update: Fields } & Selector> & Paged, Many>;
-    deleteOne: Write<Input<Selector>, AuthDoc | null>;
+    deleteOne: Write<Input<Selector>, Doc | null>;
     deleteMany: Write<Input<Selector> & Paged, Many>;
-    consumeOne: Write<Input<Selector>, AuthDoc | null>;
-    incrementOne: Write<Input<{ increment: Record<string, number>; set?: Fields } & Selector>, AuthDoc | null>;
+    consumeOne: Write<Input<Selector>, Doc | null>;
+    incrementOne: Write<Input<{ increment: Record<string, number>; set?: Fields } & Selector>, Doc | null>;
   };
 }
 
