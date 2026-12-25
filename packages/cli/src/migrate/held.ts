@@ -785,10 +785,14 @@ export class Held {
     const [first, ...others] = of.starts.flatMap((x) => this.begun(x.e));
     return !!first && others.every((x) => this.isTwin(x, first)) && of.sees.every((x) => this.isAsk(x));
   }
+  /** Whether what `at` runs asks such a cache only where it has made it, and leaves nobody else with it. */
+  isOnlyIn(at: ts.Node, of: Cache | ts.VariableDeclaration): boolean {
+    return !("kind" in of) && !of.top && !of.puts.length && this.isOwnIn(at, of);
+  }
   /** Why what calls that go on by turns get from such a cache or variable goes by who asks first (one-load.ts); undefined: it does not. */
   notOneLoad(of: Cache | ts.VariableDeclaration, x: Actor, y: Actor): Other | undefined {
-    // (Each asks one of its own: `ids.map((id) => scope(ctx, id))`, of which each call makes a memo.)
-    if (!("kind" in of) && !of.top && !of.puts.length && (this.isOwnIn(x.at, of) || (x !== y && this.isOwnIn(y.at, of)))) return undefined;
+    // (Each asks one of its own: `ids.map((id) => scope(ctx, id))`, of which each call makes a memo. In one run, all ask the one it makes.)
+    if (!x.isWhole && (this.isOnlyIn(x.at, of) || (x !== y && this.isOnlyIn(y.at, of)))) return undefined;
     const starts: Start[] =
       "kind" in of
         ? this.leavesOf(of)!.filter((e) => !isNull(e) && !isUndefined(e)).map((e) => ({ e, on: of }))

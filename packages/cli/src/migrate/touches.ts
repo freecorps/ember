@@ -392,7 +392,8 @@ export class Database {
   /** The same of all that `n` runs, with those of `list`, that it leaves running: of each cache that one of those asks. */
   firstLoad(list: readonly ts.Node[], n: ts.Node): Other | undefined {
     const parts = list.map((x) => (isFnNode(x) ? x.body! : x));
-    const memos = new Set(parts.flatMap((x) => [...(this.of(x).memos ?? [])]));
+    // (One that an element makes for itself is nobody else's. One that is made before the list is asked by what comes after it too.)
+    const memos = new Set(parts.flatMap((x) => [...(this.of(x).memos ?? [])].filter((m) => !this.a.held.isOnlyIn(x, m))));
     if (!memos.size) return undefined;
     this.of(n);
     const all: Actor = { at: n, isWhole: true, runs: new Set([n, ...parts].flatMap((x) => [x, ...(this.ran.get(x) ?? [])])) };

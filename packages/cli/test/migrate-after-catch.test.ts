@@ -142,6 +142,45 @@ describe("an element that asks the cache once it has waited", () => {
   });
 });
 
+// The bays are made in the same run as the list and what comes after it, so both ask the same ones: that they are gone when the run
+// ends says nothing of who asks first in it. Convex loads the late one's bay for `id` here; with each element run by then, it is there.
+const TARDY = 'async (side) => { if (side === "stern") for (let i = 0; i < 4; i++) await ctx.db.get(id); return await bay(ctx, bays, id, side); }';
+const OPEN = "const bays: Bays = { by: new Map() };";
+const LOOKS = 'await bay(ctx, bays, id, "stern").catch(() => "none")';
+const TRIED = (first: string) => `let got: unknown = null; try { got = await sides(ctx, bays, ${first}); } catch { got = "shut"; }`;
+const HERE: Array<[what: string, body: string, more?: string]> = [
+  ["in the handler", `${OPEN} ${TRIED("ids[0]!")} return [got, ${LOOKS}];`],
+  ["in the handler, with a handler for it", `${OPEN} const got = await sides(ctx, bays, ids[0]!).catch(() => "shut"); return [got, ${LOOKS}];`],
+  ["in a function that has it all", "return await tour(ctx, ids, id);", `async function tour(ctx: AnyCtx, ids: DockId[], id: DockId) { ${OPEN} ${TRIED("ids[0]!")} return [got, ${LOOKS}]; }\n`],
+  ["in each turn of a loop", `const seen: unknown[] = []; for (const one of ids) { ${OPEN} ${TRIED("one")} seen.push(got, ${LOOKS}); } return seen;`],
+  ["before a loop, whose next turn asks", `${OPEN} const seen: unknown[] = []; for (const one of ids) { ${TRIED("one")} seen.push(got); } return [seen, ${LOOKS}];`],
+];
+/** The same with nothing around the `Map`. */
+const BARE = (source: string) => source.replaceAll("bays.by.", "bays.").replace(/^type Bays = .*\n/m, "").replaceAll("bays: Bays", "bays: Map<string, Promise<string>>").replaceAll("{ by: new Map() }", "new Map()");
+/** Without `gateOf`, whose functions keep a cache for whoever calls them. */
+const ALONE = (source: string) => source.replace(/^interface Gate [\s\S]*?^}\n/m, "");
+describe.each([["a `Map`", (s: string) => ALONE(BARE(s))], ["an object that has it", ALONE], ["a `Map`, and one that functions keep", BARE]] as const)("a cache that is made in the run that has the list and the `catch`, %s", (_kind, as) => {
+  const FEW = [{ ids: ["docks:port"], id: "docks:free" }, { ids: ["docks:free", "docks:port"], id: "docks:stern" }, ...ASKS.slice(0, 1)];
+  it.each(HERE)("%s: a late element and what comes after ask it by turns, and it stays async", (_, body, more = "") => {
+    const { out, said } = migrate(as(`${LATE(TARDY)}${more}${F(body)}`));
+    expect(out, said.join("\n")).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(FIRST);
+  });
+  it.each(HERE)("%s: with each asked for at once, it converts", async (_, body, more = "") => {
+    const source = as(`${HEAD}${more}${F(body)}`);
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    expect(out).toContain("runAll(");
+    for (const ask of FEW) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+  it("in each element, for itself: nobody else asks it, and it converts", async () => {
+    const source = as(`${HEAD}${F(`const of = async (one: DockId) => { ${OPEN} return [await bay(ctx, bays, one, "port"), await bay(ctx, bays, one, "port")].join(); }; let got: unknown = null; try { got = await Promise.all(ids.map(of)); } catch { got = "shut"; } return [got, await of(id).catch(() => null)];`)}`);
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    for (const ask of FEW) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+});
+
 // A load is given the object that its caches are in (`kit`), and so is what runs after the `catch`. Of an object with nothing in it
 // but such caches, texts and numbers that nobody writes, neither shows the other what it did: who asks first loads, and that is the
 // same load. (`isOfMemos`, touches.ts; `firstLoad` for what goes by who is first.)
