@@ -10,7 +10,7 @@
 // Also `ember import` into a replicated table (#371): its batches log their rows as a commit does, so push delivers
 // them, the pull layout publishes them as a delta, and the migration's pause refuses them whole.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineSchema, defineShard, defineTable, makeId, mutation, query, seededRandom, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
@@ -763,12 +763,16 @@ describe("ember import into a replicated table (#371)", () => {
       ["global:main", "auth:member", "auth:member is a replica table: its rows come from its source, and are not imported", { docs: [member] }],
     ] as const) {
       const refused = { status: 403, body: { ok: false, error: { code: "ReadOnlyTable", message: why } } };
+      // The due indexes wait up to 15 minutes for an import's next call: a refused one is no import.
+      const hold = await runInDurableObject(stub(s), (i: Shard) => vi.spyOn((i as unknown as { due: { holdForImport(now: number): void } }).due, "holdForImport"));
       expect(await importApi("begin", { shard: s, tables: [table], foreignIds })).toEqual(refused);
       // An import that an earlier version of the runtime began goes on to its batches.
       expect(await importApi("batch", { shard: s, table, ...body })).toEqual(refused);
       expect(await importApi("batch", { shard: s, table, docs: body.docs, strict: true })).toEqual(refused);
       expect(await importApi("batch", { shard: s, table, deletes: [copied!._id] })).toEqual(refused);
       expect(await all(s)).toEqual(before[s]);
+      expect(hold).not.toHaveBeenCalled();
+      hold.mockRestore();
     }
     // The shard's own tables import as before, and the ids of its copies are known to it.
     expect((await importApi("begin", { shard: team, tables: ["notes"], foreignIds })).body.ok).toBe(true);

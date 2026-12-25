@@ -218,6 +218,12 @@ export class Importer {
     return t.replica !== undefined || (t.replicated !== undefined && this.d.shardName() !== REPLICATED_SOURCE);
   }
 
+  /** Whether `documents` and `delete` refuse `table` here for that reason, whatever they are given. */
+  copyHere(table: string): boolean {
+    const t = this.d.manifest.tables[table];
+    return t !== undefined && this.isCopy(t);
+  }
+
   /** `appTable`, for a write. A row written in a copy would stay there and in no other shard: its source does not know of it. */
   private writtenHere(table: string) {
     const t = this.appTable(table);

@@ -15,10 +15,10 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
-import { convexTableNumber, REPLICATED_SOURCE, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
+import { convexTableNumber, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
-import { AdminClient, finishImport, isCopy, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
+import { AdminClient, finishImport, loadImport, makePipeline, refuseCopies, type ImportTarget, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
 import { directFetch } from "./direct-fetch.ts";
 
@@ -317,6 +317,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     const getRoute = db.prepare(`SELECT tbl, shard FROM routes WHERE id = ?`);
     const putRoute = db.prepare(`INSERT INTO routes (id, tbl, shard) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET tbl = excluded.tbl, shard = excluded.shard`);
     const delRoute = db.prepare(`DELETE FROM routes WHERE id = ?`);
+    refuseCopies(manifest, db.prepare(`SELECT DISTINCT tbl AS "table", shard FROM routes WHERE shard IS NOT NULL ORDER BY tbl, shard`).all() as Array<{ table: string; shard: string }>);
     const store: RouteStore = {
       get: (id) => (getRoute.get(id) as { shard: string | null } | undefined)?.shard,
       set: (table, id, shard) => void putRoute.run(id, table, shard),
@@ -394,8 +395,9 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
             } else if (r.why === "orphan") report.snapshot.orphans++;
             else report.snapshot.skipped++;
           }
-          db.exec("COMMIT");
+          // Sent before the routes are saved: a run that stops here reads the page again, with the routes as they were.
           await up.flush();
+          db.exec("COMMIT");
           if (!page.hasMore || !page.cursor) break;
           cursor = page.cursor;
           setMeta("table_cursor", cursor);
@@ -424,8 +426,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
           }
           const id = String(v._id);
           const prev = getRoute.get(id) as { tbl: string; shard: string | null } | undefined;
-          // (An earlier version could send a `.replicated()` table's document to a copy: it is removed where it is written.)
-          const from = prev?.shard && isCopy(manifest, table, prev.shard) ? REPLICATED_SOURCE : prev?.shard;
+          const from = prev?.shard;
           if (v._deleted === true) {
             if (from) up.delete(from, table, id);
             delRoute.run(id);
@@ -444,8 +445,10 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
             report.deltas.upserts++;
           } else if (r.why === "orphan") report.deltas.orphans++;
         }
-        db.exec("COMMIT");
+        // Before the routes are saved, which say where a document was: a run that stops here reads the page again, and with the new ones it
+        // would not know of a deletion, or of the shard that a document has left.
         await up.flush();
+        db.exec("COMMIT");
         cursor = page.cursor ?? cursor;
         setMeta("cursor", cursor);
         if (!page.hasMore) break;

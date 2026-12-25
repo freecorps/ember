@@ -40,6 +40,7 @@ import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, importLacks, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, exportLacks, importEmber } from "./export.ts";
+import { copiesLack } from "./import-copies.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { emberCommand } from "./ember-command.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
@@ -305,11 +306,14 @@ Commands:
                                           deltas with deletes; cursor kept in .ember/import/). --watch keeps tailing
                                           until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP
   import ember <export.zip> [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
-                                          Load an \`ember export\` (refresh staging without Convex)
+                                          Load an \`ember export\` (refresh staging without Convex). Exits 1 as above,
+                                          and when a shard's copy of a .replicated() table has rows that the export's
+                                          global:main does not have: they are not imported
   export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]
                                           Every document, file and v.blob() body of the shards, in Ember's export
                                           format. Exits 1, with the ZIP written, when a shard does not have the bytes
-                                          of a file or body that its documents name; --allow-missing accepts that
+                                          of a file or body that its documents name, or has rows of a .replicated()
+                                          table that global:main does not have; --allow-missing accepts that
   import verify convex <snapshot.zip> [--env name | --url URL] [--only t1,t2]
                                           Count and hash (order-independent) the documents per table and shard, and
                                           compare with what the shards hold; exits 1 on a difference
@@ -1467,7 +1471,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
         const r = await importEmber({ project, zip, target: target(), ...(values.fresh ? { fresh: true } : {}), ...(values.strict ? { strict: true } : {}), log });
         console.log(JSON.stringify(r, null, 2));
-        return exitWhole(importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), values["allow-missing"]);
+        const lacks = [importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), copiesLack(r.shards)].filter((x) => x !== null);
+        return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
       }
       if (!verify && source === "convex" && values["from-deployment"]) {
         const keyVar = values["deploy-key-env"] ?? "CONVEX_DEPLOY_KEY";
