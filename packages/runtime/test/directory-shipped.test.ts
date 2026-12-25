@@ -54,7 +54,7 @@ describe("the build that ships: the secret, not the test flag, turns the layout 
     expect(dirGenOf({ EMBER_DIR_LAYOUT: SECRET, EMBER_DIR_GEN: JSON.stringify({ all: [2, 600] }) })?.all).toEqual([2, 600]);
   });
 
-  it("capabilities: level 45, every catalog feature, and the bucket-support marker (protocol) with or without the secret", async () => {
+  it("capabilities: level 46, every catalog feature, and the bucket-support marker (protocol) with or without the secret", async () => {
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[]; directory: Record<string, unknown> };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
     expect(ADMIN_API_LEVEL).toBe(46);
