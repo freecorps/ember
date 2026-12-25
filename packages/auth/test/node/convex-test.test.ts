@@ -125,7 +125,7 @@ describe("the calls of the test", () => {
     expect(names(await all("user"))).toEqual(["Bia", "Ana", "Caio"]);
   });
 
-  it("_creationTime: never the same twice, as Convex's; of the row that has the id now", async () => {
+  it("_creationTime: never the same twice, as Convex's; nor an integer id, though the newest row is gone", async () => {
     vi.useFakeTimers({ now: NOW });
     const { t, adapter, create } = start({ "../ember/auth.config.ts": { default: defineAuth({ emailAndPassword: { enabled: true }, advanced: { database: { generateId: "serial" } } } as never) }, "../ember/triggers.ts": {} });
     const [ana, bia] = [await create(user("Ana")), await create(user("Bia"))];
@@ -133,7 +133,7 @@ describe("the calls of the test", () => {
     expect(bia._creationTime).toBeGreaterThan(NOW);
     await t.mutation(adapter.deleteOne, { input: { model: "user", where: [{ field: "email", value: "bia@gym.test" }] } });
     vi.setSystemTime(NOW + 50);
-    expect(await create(user("Caio"))).toMatchObject({ _creationTime: NOW + 50 });
+    expect(await create(user("Caio"))).toMatchObject({ _id: 3, _creationTime: NOW + 50 });
   });
 
   it("ids of a list: all of them, in its order, whatever the page; one row by its id or a unique field", async () => {

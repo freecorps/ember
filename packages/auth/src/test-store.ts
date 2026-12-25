@@ -402,8 +402,8 @@ export class AuthTestStore {
     for (const i of t.indexes) if (i.unique && i.columns.length > 1 && taken(i.columns)) throw new Error(`${t.name} ${i.columns.join(", ")} already exists (unique constraint)`);
     const id = this.newId(t);
     const names = Object.keys(row);
-    const cols = [...(id === undefined ? [] : ["id"]), ...names];
-    const values = [...(id === undefined ? [] : [id]), ...names.map((n) => this.encode(t.columns.find((c) => c.name === n)!, row[n]))];
+    const cols = ["id", ...names];
+    const values = [id, ...names.map((n) => this.encode(t.columns.find((c) => c.name === n)!, row[n]))];
     const made = this.write(at, t, row, `INSERT INTO ${q(t.name)} (${cols.map(q).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...values)[0]!;
     this.sql.exec(`INSERT OR REPLACE INTO ${CREATED} (tbl, id, at) VALUES (?, ?, ?)`, t.name, made.id, this.now());
     return select(this.byId(t, made.id)!);
@@ -441,8 +441,9 @@ export class AuthTestStore {
     }
   }
 
-  private newId(t: TableSpec): string | undefined {
-    if (usesNumericIds(this.options)) return undefined; // the rowid
+  private newId(t: TableSpec): string | number {
+    // One never given before, as the Auth object's (`id-floor.ts`), not the one after the highest that is left.
+    if (usesNumericIds(this.options)) return Number(this.sql.exec(`SELECT MAX("id") AS id FROM ${CREATED} WHERE "tbl" = ?`, t.name).toArray()[0]?.id ?? 0) + 1;
     const own = this.options.advanced?.database?.generateId as unknown;
     const id: unknown = typeof own === "function" ? own({ model: t.key }) : own === "uuid" ? crypto.randomUUID() : generateId();
     return typeof id === "string" ? id : generateId();

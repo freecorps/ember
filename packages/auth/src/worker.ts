@@ -22,7 +22,8 @@ import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
 import { doubledMembers } from "./import-members.ts";
 import { organizationGuardDDL } from "./one-member.ts";
-import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
+import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, usesNumericIds, type MigrateOptions } from "./ddl.ts";
+import { bootIdFloors, idFloor, idFloorDDL } from "./id-floor.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
@@ -952,7 +953,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           },
           rowidFloor: (table) => {
             const n = jwksTable;
-            return n && table === n.table ? jwksRowidFloor(this.#db.sql, n) : null;
+            const floors = [n && table === n.table ? jwksRowidFloor(this.#db.sql, n) : null, usesNumericIds(this.options) ? idFloor(this.#db.sql, table) : null];
+            return floors.reduce((a, b) => (a === null ? b : Math.max(a, b ?? 0)));
           },
           ...(placement ? { placement } : {}),
           // Read when a write runs, after the directory exists (it needs the resolved options' tables).
@@ -1307,6 +1309,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       // Auth shards (#217 c5a1, §6.2): the N > 1 DDL, without the organization tier's user references.
       await this.migrate(layout ? { shards: true } : {});
+      if (usesNumericIds(this.options)) await this.#idFloors();
       // A table `migrate()` dropped (its `destructive` rebuild: DROP + CREATE, no copy) took its rows without a feed row
       // and its triggers with it: a real gap too (b2, m2). Trigger bodies it made stale (an added column) are not one.
       if (ddl && !gap) {
@@ -1371,6 +1374,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       transaction(() => { for (const stmt of replica) sql.exec(stmt); });
       transaction(() => { for (const stmt of sso) sql.exec(stmt); });
       if (!triggersCurrent(sql, guards)) transaction(() => { for (const stmt of guards) sql.exec(stmt); });
+    }
+
+    /** An integer id is never given twice (`id-floor.ts`): the floors, before the object numbers a row. */
+    async #idFloors(): Promise<void> {
+      const { sql, transaction } = this.#db;
+      let generation: string | null = null;
+      try {
+        generation = /^([0-9a-f]+)-/i.exec(await this.ctx.storage.getCurrentBookmark())?.[1] ?? null;
+      } catch {
+        // As when it changed, unless it could not be read last time either.
+      }
+      const skipped = transaction(() => bootIdFloors(sql, this.options, triggersCurrent(sql, idFloorDDL(this.options)), generation));
+      if (skipped) console.warn("ember: auth: this object may have been restored to an earlier time, so its integer ids go on after a gap: none that was given since is given again");
     }
 
     /**
