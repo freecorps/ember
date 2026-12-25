@@ -132,6 +132,12 @@ export class Records {
     }
   }
 
+  /** Every expression that the function `fn` itself was followed through to its ends: `desk.open` in `const open = desk.open`. (For test/references-check.ts.) */
+  way(fn: FnNode): ReadonlySet<ts.Node> {
+    const walk = new Walk(this, this.a, this.runs);
+    this.walked(walk, fn);
+    return walk.way;
+  }
   /** Every place the function that `r` names ends, from there. */
   endsFrom(r: ts.Identifier): readonly End[] {
     const walk = new Walk(this, this.a, this.runs);
@@ -642,6 +648,10 @@ class Walk {
     const x = outerOf(f);
     const call = x.parent;
     return ts.isCallExpression(call) && this.r.callsBack(call, call.arguments.indexOf(x as ts.Expression));
+  }
+  /** What had the function itself, and not an object that it is a member of. */
+  get way(): Set<ts.Node> {
+    return new Set([...this.seen].flatMap(([x, keys]) => ([...keys].some((k) => k.endsWith("|")) ? [x] : [])));
   }
   /** Every place where it ended. */
   get ends(): End[] {

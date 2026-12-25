@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
-import { Analysis, isFnNode } from "../src/migrate/analyze.ts";
+import { Analysis, isFnNode, outerOf } from "../src/migrate/analyze.ts";
 import { isTest } from "../src/migrate/references.ts";
 
 const OPTIONS: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, strict: true, noEmit: true, skipLibCheck: true, types: [] };
@@ -57,6 +57,9 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
         // (`o.run`, by the type of a parameter that is given the object: found by its value, records.ts.)
         // (Or handed to what calls it, `each(ids, o.run)`: the call that hands it over is part of what was found.)
         const isIn = (u: ts.Node, x: ts.Node) => x.getSourceFile() === u.getSourceFile() && x.pos <= u.pos && u.end <= x.end;
+        // (Or it is on the way there: `const run = isOn ? o.run : null`.)
+        const way = a.callers.records.way(n);
+        const isOnWay = (u: ts.Node) => way.has(outerOf(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u));
         const followed = (u: ts.Node) => a.callers.records.ends(n).some((e) => e.call && (isIn(u, e.at) || !!e.by?.arguments.some((x) => isIn(u, x))));
         // (Objects typed by one interface have one `run` there: this one is the other's.)
         const anothers = (u: ts.Node) => ts.isPropertyAccessExpression(u.parent) && a.callers.records.calledAt(u.parent)?.includes(n) === false;
@@ -68,7 +71,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
             // (`{ handler }` declares another member of that name: a use of the variable `handler` only.)
             if (ts.isShorthandPropertyAssignment(u.parent) && !ts.isVariableDeclaration(at.of) && !ts.isFunctionDeclaration(at.of)) continue;
             found++;
-            if (!index.has(u) && !unseen && !followed(u) && !anothers(u)) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
+            if (!index.has(u) && !unseen && !followed(u) && !isOnWay(u) && !anothers(u)) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
           }
       }
       ts.forEachChild(n, visit);

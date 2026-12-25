@@ -210,7 +210,7 @@ class OneLoad {
     }
     const seen = new Set<string>();
     while (todo.length) {
-      const way = this.inKey(todo.pop()!);
+      const way = this.inKey(this.settled(todo.pop()!));
       // (A function that calls itself, and hands on what it was given.)
       const said = [way.on ?? [], way.key?.map((p) => (typeof p === "string" ? p : { d: p.d, path: p.path })) ?? ["?"], ...way.needs.map((n) => n.said), way.was ? [way.was] : []].map((x) => this.text(x)).join(" | ") + `${way.start.pos} ${!!way.isHere}`;
       if (seen.has(said)) continue;
@@ -290,10 +290,7 @@ class OneLoad {
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
     if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && this.isMade(x.expression, `.${x.name.text}${path}`, slot);
-    if (ts.isObjectLiteralExpression(x) && path) {
-      const at = this.memberAt(x, path);
-      return at === null || (!!at && this.isMade(at.e, at.path, slot));
-    }
+    if (ts.isObjectLiteralExpression(x) && path) return !!this.sourcesAt(x, path)?.every((y) => this.isMade(y.e, y.path, slot));
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     const top = d && this.topOf({ d, path });
     if (!top) return false;
@@ -378,6 +375,27 @@ class OneLoad {
     if (!p) return null;
     if (!(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) || ts.isComputedPropertyName(p.name) || keyOf(p.name) !== name) return undefined;
     return { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") };
+  }
+
+  /**
+   * All that a literal may have at `path`: under the name, or by a spread that comes after it, `{ ...given, label }`. None: it has nothing
+   * there. Undefined: not told.
+   */
+  private sourcesAt(x: ts.ObjectLiteralExpression, path: string): Array<{ e: ts.Expression; path: string }> | undefined {
+    const [name, ...rest] = path.split(".").slice(1);
+    const out: Array<{ e: ts.Expression; path: string }> = [];
+    for (const p of x.properties.toReversed()) {
+      if (ts.isSpreadAssignment(p)) {
+        out.push({ e: p.expression, path });
+        continue;
+      }
+      const key = p.name && !ts.isComputedPropertyName(p.name) ? keyOf(p.name) : undefined;
+      if (key === undefined || key === "__proto__") return undefined;
+      if (key !== name) continue;
+      if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return undefined;
+      return [...out, { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") }];
+    }
+    return out;
   }
 
   /** The literals that a call of a function of the app gives, or that are written there (`barrel ? { barrel } : {}`); null: nothing, `undefined`: something else. */
@@ -513,6 +531,8 @@ class OneLoad {
     // (`{ ...given, mark }`: under the same name, or that one has another now.)
     if (ts.isSpreadAssignment(p)) return !!path && this.isPlainObject(x) && this.isWithoutThis(p.parent) && this.isLet(p.parent, path);
     if (ts.isConditionalExpression(p)) return p.condition === x || this.isLet(p, path);
+    // (`isOpen && rows.length > 1`: a function, or an object that has one, is not what that gives.)
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && p.left === x) return true;
     if (ts.isBinaryExpression(p)) return SAME.has(p.operatorToken.kind) || ([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(p.operatorToken.kind) && this.isLet(p, path));
     if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isLetName(p, p.name, path);
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
@@ -577,10 +597,7 @@ class OneLoad {
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
     if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && to(x.expression, `.${x.name.text}${path}`);
-    if (ts.isObjectLiteralExpression(x)) {
-      const at = path ? this.memberAt(x, path) : undefined;
-      return at === null || (!!at && to(at.e, at.path));
-    }
+    if (ts.isObjectLiteralExpression(x)) return !!path && !!this.sourcesAt(x, path)?.every((y) => to(y.e, y.path));
     if (ts.isCallExpression(x)) {
       const f = this.a.functionOf(x.expression);
       const all = f && !f.asteriskToken && !this.a.callers.isRegistered(f) ? this.a.returnsOf(f) : [];
@@ -753,10 +770,7 @@ class OneLoad {
       const given = f && !f.asteriskToken && !isAsync(f) ? this.a.returnsOf(f) : [];
       return given.length > 0 && given.every((r) => !!r && to(r));
     }
-    if (ts.isObjectLiteralExpression(x) && path) {
-      const at = this.memberAt(x, path);
-      return at === null || (!!at && to(at.e, at.path));
-    }
+    if (ts.isObjectLiteralExpression(x) && path) return !!this.sourcesAt(x, path)?.every((y) => to(y.e, y.path));
     if (ts.isObjectLiteralExpression(x) || (ts.isNewExpression(x) && !path && this.isEmpty(x, "", undefined))) return !!out.add(x);
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     return !!d && names.push({ d, path }) > 0;
@@ -795,6 +809,19 @@ class OneLoad {
     return !!this.mapsOf(way) && (this.isInRun ??= this.a.started.isInRun(this.by.at));
   }
 
+  /** `(sights ?? newSights()).docs`, where the first is by now a constant that is made there: that one, since it is not nothing. */
+  private settled(way: Way): Way {
+    const [open, x, or, ...rest] = way.on ?? [];
+    if (open !== "(" || !x || !isDep(x) || or !== "??") return way;
+    let depth = 1;
+    const end = rest.findIndex((y) => (depth += y === "(" ? 1 : y === ")" ? -1 : 0) === 0);
+    const [path = "", ...more] = rest.slice(end + 1);
+    if (end < 0 || more.length || typeof path !== "string" || (path && !path.startsWith("."))) return way;
+    const [to, ...others] = this.dep(x.d, `${x.path}${path}`);
+    // (Not a `let`, which may be nothing by then.)
+    const isMadeThere = !!to && !others.length && isDep(to) && ts.isVariableDeclaration(to.d) && !this.isSetAgain(to.d) && !!this.maker({ ...way, on: [to] });
+    return isMadeThere ? { ...way, on: [to] } : way;
+  }
   /** The way with what is in its key by now said as that. */
   private inKey(way: Way): Way {
     const { key } = way;
