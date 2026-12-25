@@ -82,15 +82,47 @@ function network(org: string, on: (a: Parameters<Receive>[0], pass: () => Return
   });
 }
 
+type Sender = { host: { sendsAs(): string | null; driver: { exec(q: string, ...p: unknown[]): { rows: Array<Record<string, unknown>> } } } };
 /** Every call of a method of `org`'s sender goes through `on`, for a test that has to see in which order things happen, however slow the computer is. */
-function around<A extends unknown[], R>(org: string, method: "deliver" | "loop" | "next" | "onChanges", on: (real: () => R, ...a: A) => R) {
-  type Sender = { host: { sendsAs(): string | null } };
+function around<A extends unknown[], R>(org: string, method: "deliver" | "loop" | "next" | "onChanges", on: (this: Sender, real: () => R, ...a: A) => R) {
   const its = IndexSender.prototype as unknown as Record<string, (this: Sender, ...a: A) => R>;
   const real = its[method]!;
   vi.spyOn(its, method).mockImplementation(function (this: Sender, ...a) {
     const go = () => real.apply(this, a);
-    return this.host.sendsAs() === org ? on(go, ...a) : go();
+    return this.host.sendsAs() === org ? on.call(this, go, ...a) : go();
   });
+}
+/** The lane of bucket `b` while it waits after a failure, read in the sender's own turn: a test that asks from outside may come too late. */
+const failedLane = (s: Sender, b: number) =>
+  s.host.driver.exec("SELECT next_at, hung, last_error FROM _ember_gidx_lanes WHERE b = ? AND next_at > 0", b).rows[0] as { next_at: number; hung: number; last_error: string } | undefined;
+/** The lanes that the sender let go before the one that bucket `b` refused, once that one's wait was over, and until it went (`sent`, with its error). */
+function overtaken(org: string, b: number) {
+  const seen = { before: [] as number[][], sent: null as string | null };
+  around(org, "next", function (real: () => { groups: Array<{ b: number }> }) {
+    const lane = failedLane(this, b);
+    const due = !!lane && !lane.hung && lane.next_at <= Date.now();
+    const r = real();
+    const lanes = r.groups.map((g) => g.b);
+    if (seen.sent === null && lane && !lane.hung && lanes.includes(b)) seen.sent = lane.last_error;
+    if (seen.sent === null && due && lanes.length) seen.before.push(lanes);
+    return r;
+  });
+  return seen;
+}
+/** How long after its first failure the lane of bucket `b` was due again, and for how many turns of a 50 ms timer it then had not left. A computer that stands still is one turn. */
+function secondCall(org: string, b: number) {
+  const seen = { backoff: NaN, late: 0, stop: () => clearInterval(timer) };
+  let due = Infinity;
+  around(org, "deliver", async function (real: () => Promise<void>, to: number) {
+    if (to !== b) return real();
+    due = Infinity;
+    const first = Number.isNaN(seen.backoff);
+    await real();
+    const lane = first && failedLane(this, b);
+    if (lane) seen.backoff = (due = lane.next_at) - Date.now();
+  });
+  const timer = setInterval(() => void (Date.now() > due && seen.late++), 50);
+  return seen;
 }
 
 /** Addresses of `n` buckets, one each, and one of another. */
@@ -305,24 +337,11 @@ describe("a bucket that does not answer", () => {
       await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]!.failing).toBe(16));
       // 16 lanes to try now, two at a time: 5.6 s, and all of them due before the one that was refused.
       await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
-      // The lanes that the sender let go before the refused one, once its wait was over: it goes first, and at most waits for a call under way.
-      let [due, sent] = [Infinity, false];
-      const before: number[][] = [];
-      around(org, "deliver", async (real: () => Promise<void>, b: number) => {
-        await real();
-        if (b === bucketOf(other) && due === Infinity) due = Date.now() + 1000;
-      });
-      around(org, "next", (real: () => { groups: Array<{ b: number }> }) => {
-        const now = Date.now();
-        const r = real();
-        const lanes = r.groups.map((g) => g.b);
-        if (due < Infinity && lanes.includes(bucketOf(other))) sent = true;
-        if (now >= due && !sent && lanes.length) before.push(lanes);
-        return r;
-      });
+      // It goes first once its wait is over, and at most waits for a call under way.
+      const seen = overtaken(org, bucketOf(other));
       await run(org, "put", { addresses: [other] });
-      await until(() => expect(sent || before.length > 0).toBe(true));
-      expect(before).toEqual([]);
+      await until(() => expect(seen.sent !== null || seen.before.length > 0).toBe(true));
+      expect(seen.before).toEqual([]);
       await until(async () => expect(await claims(other)).toEqual([org]));
     } finally {
       Object.assign(INDEX_SENDER, { timeoutMs, openMs });
@@ -479,13 +498,14 @@ describe("a call that does not come back (#706)", () => {
     const seen = points(org);
     let calls = 0;
     network(org, (_a, pass) => (calls++ ? pass() : new Promise(() => {})));
+    const second = secondCall(org, bucketOf(a));
     const t = Date.now();
     await run(org, "put", { addresses: [a] });
     await until(async () => expect(await claims(a)).toEqual([org]));
-    const took = Date.now() - t;
-    expect(took).toBeGreaterThan(firstMs);
-    // The backoff is 1 s at most.
-    expect(took).toBeLessThan(firstMs + 1000 + 700);
+    expect(Date.now() - t).toBeGreaterThan(firstMs);
+    second.stop();
+    // The backoff is 1 s at most, and the call leaves as it ends. That the first one had 2 s is in the error below.
+    expect([second.backoff > 0, second.backoff <= 1000, second.late < 10]).toEqual([true, true, true]);
     await delivered(org);
     const error = "Unavailable: no answer in 2 s";
     expect(await said(org)).toMatchObject({ waiting: 0, failing: 0, lastError: null, retried: 1, lastFailure: { reason: "time-out", bucket: bucketOf(a), error } });
@@ -524,11 +544,12 @@ describe("a call that does not come back (#706)", () => {
     Object.assign(INDEX_SENDER, { firstMs: 200, wellMs: 100, timeoutMs: 5000, openMs });
     await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
     await again(org);
-    const t = Date.now();
+    const second = secondCall(org, bucketOf(other));
     const [id] = (await run(org, "put", { addresses: [other] })) as [string];
     // Cut off (it lands all the same, but the shard does not hear of it), a backoff, its answer: it waited for none of the calls that hang.
     await until(async () => expect((await said(org)).retried).toBe(1));
-    expect([calls, Date.now() - t < 200 + 1000 + 600 + 700]).toEqual([2, true]);
+    second.stop();
+    expect([calls, second.backoff > 0, second.backoff <= 1000, second.late < 10]).toEqual([2, true, true, true]);
     expect(await claims(other)).toEqual([org]);
     const same = Array.from({ length: 4000 }, (_, i) => `w${i}-${org}@example.test`).find((x) => bucketOf(x) === bucketOf(other))!;
     await run(org, "patch", { id, f: { address: same } });
@@ -565,13 +586,19 @@ describe("a call that does not come back (#706)", () => {
     await sleep(200);
     INDEX_SENDER.openMs = openMs;
     first = false;
+    // How many of the second calls were over as the commit of `other` was made, and as its call left.
+    let over = 0;
+    const overAt: number[] = [];
+    around(org, "onChanges", (real: () => boolean) => (overAt.push(over), real()));
+    around(org, "deliver", (real: () => Promise<void>, b: number) => (b === bucketOf(other) && overAt.push(over), real().finally(() => over++)));
     await sql(org, `UPDATE _ember_gidx_lanes SET next_at = CASE b WHEN ${bucketOf(shed)} THEN 2 ELSE 1 END WHERE attempts > 0`);
     await again(org);
     await until(() => expect(under).toBeGreaterThan(0));
-    const t = Date.now();
+    overAt.length = 0;
     await run(org, "put", { addresses: [other] });
     await until(async () => expect(await claims(other)).toEqual([org]));
-    expect(Date.now() - t).toBeLessThan(1000);
+    // It waited for none of them.
+    expect(overAt.slice(0, 2)).toEqual([overAt[0], overAt[0]]);
     expect(order[0]).toBe(bucketOf(shed));
     expect(most).toBe(INDEX_SENDER.connections - 1);
   });
@@ -581,22 +608,30 @@ describe("a call that does not come back (#706)", () => {
     const down = new Set(some.map(bucketOf));
     Object.assign(INDEX_SENDER, { firstMs: 200, timeoutMs: 1500 });
     const at: number[] = [];
+    let refuse = () => {};
+    const late = new Promise<void>((r) => (refuse = r));
     network(org, async (a, pass) => {
       if (down.has(a.b)) return new Promise(() => {});
       if (at.push(Date.now()) > 1) return pass();
-      await sleep(500);
-      at.push(Date.now());
-      return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 700 } as unknown as Awaited<ReturnType<Receive>>;
+      await late;
+      at[0] = Date.now();
+      return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 1500 } as unknown as Awaited<ReturnType<Receive>>;
     });
+    // The bucket refuses as soon as the shard gave the call up: before that lane's own backoff can end, however slow the computer is.
+    let cut: ReturnType<typeof failedLane>;
+    around(org, "deliver", async function (real: () => Promise<void>, b: number) {
+      await real();
+      if (b === bucketOf(other) && !cut) (cut = failedLane(this, b)), refuse();
+    });
+    const seen = overtaken(org, bucketOf(other));
     await run(org, "put", { addresses: [other] });
-    const lane = () => sql(org, `SELECT hung, last_error FROM _ember_gidx_lanes WHERE b = ${bucketOf(other)}`);
-    await until(async () => expect(await lane()).toEqual([{ hung: 1, last_error: "Unavailable: no answer in 0.2 s" }]));
+    await until(() => expect(cut).toMatchObject({ hung: 1, last_error: "Unavailable: no answer in 0.2 s" }));
     await run(org, "put", { addresses: some });
-    await until(async () => expect(await lane()).toEqual([{ hung: 0, last_error: "DirectoryBusy: busy" }]));
+    await until(() => expect(seen.sent !== null || seen.before.length > 0).toBe(true));
+    // It waits as long as the bucket asked for, and then goes before the 16, which hold every slot: not in turn with them.
+    expect(seen).toEqual({ before: [], sent: "DirectoryBusy: busy" });
     await until(async () => expect(await claims(other)).toEqual([org]));
-    // What the bucket asked for, and then at most until the first of the 16 are over, which hold every slot: not in turn with them.
-    const waited = at[2]! - at[1]!;
-    expect([waited >= 690, waited < 700 + INDEX_SENDER.timeoutMs + 600]).toEqual([true, true]);
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(1490);
   });
 
   it("a run writes so many points at most", async () => {
