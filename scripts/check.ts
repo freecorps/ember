@@ -6,10 +6,10 @@
 // processes so all local cores stay busy without Miniflare timeout storms (#330).
 //
 // Env knobs:
-//   EMBER_CHECK_CONCURRENCY — total parallel slot budget (default: clamp(floor(cpus / 2), 2, 4))
-//   EMBER_CHECK_WORKERD     — max concurrent workerd tasks (default: min(3, concurrency))
+//   EMBER_CHECK_CONCURRENCY — total parallel slot budget (default: one per 2 cpus and per 4 GiB of memory, from 2 to 12)
+//   EMBER_CHECK_WORKERD     — of those, how many workerd suites may take at once (default: three of four)
 import { spawn } from "node:child_process";
-import { availableParallelism } from "node:os";
+import { availableParallelism, totalmem } from "node:os";
 import { DEDICATED_TEST_PACKAGES, readWorkspaces, ROOT } from "./ci-changes.mjs";
 
 export interface WorkspaceInfo {
@@ -28,7 +28,7 @@ export interface CheckTask {
   weight: number;
   /** Parallel slot cost (2 for multi-core suites/model pools, 1 for single-core suites). */
   slots?: number;
-  /** True for Miniflare/workerd suites, which share an additional workerd cap. */
+  /** True for Miniflare/workerd suites, whose slots share an additional workerd cap. */
   workerd?: boolean;
 }
 
@@ -92,15 +92,19 @@ function spawnTask(task: CheckTask): Promise<TaskResult> {
   });
 }
 
+/** Slots of a machine: a modest laptop (8 cpus, 16 GiB) gets 4, a desktop with 16 and 32 GiB 8. */
+export function defaultSlots(cpus = availableParallelism(), memory = totalmem()): number {
+  return Math.max(2, Math.min(12, Math.floor(cpus / 2), Math.round(memory / 2 ** 30 / 4)));
+}
+
 /** Runs `tasks` in LPT order under bounded slot and workerd concurrency limits. */
 export async function runScheduled(
   tasks: CheckTask[],
   opts?: { maxSlots?: number; maxWorkerd?: number; streamProgress?: boolean },
 ): Promise<TaskResult[]> {
   if (tasks.length === 0) return [];
-  const defaultSlots = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)));
-  const maxSlots = Math.max(1, opts?.maxSlots ?? (Number(process.env.EMBER_CHECK_CONCURRENCY) || defaultSlots));
-  const maxWorkerd = Math.max(1, opts?.maxWorkerd ?? (Number(process.env.EMBER_CHECK_WORKERD) || Math.min(3, maxSlots)));
+  const maxSlots = Math.max(1, opts?.maxSlots ?? (Number(process.env.EMBER_CHECK_CONCURRENCY) || defaultSlots()));
+  const maxWorkerd = Math.max(1, opts?.maxWorkerd ?? (Number(process.env.EMBER_CHECK_WORKERD) || Math.ceil(maxSlots * 0.75)));
 
   const queue = [...tasks].sort((a, b) => b.weight - a.weight || a.label.localeCompare(b.label));
   const results: TaskResult[] = [];
@@ -113,7 +117,7 @@ export async function runScheduled(
       const t = queue[i]!;
       const cost = Math.min(t.slots ?? 1, maxSlots);
       if (usedSlots + cost > maxSlots) continue;
-      if (t.workerd && usedWorkerd + 1 > maxWorkerd) continue;
+      if (t.workerd && usedWorkerd + Math.min(cost, maxWorkerd) > maxWorkerd) continue;
       return i;
     }
     return -1;
@@ -125,7 +129,8 @@ export async function runScheduled(
       const task = queue.splice(idx, 1)[0]!;
       const cost = Math.min(task.slots ?? 1, maxSlots);
       usedSlots += cost;
-      if (task.workerd) usedWorkerd++;
+      const workerd = task.workerd ? Math.min(cost, maxWorkerd) : 0;
+      usedWorkerd += workerd;
       const p = spawnTask(task)
         .then((res) => {
           results.push(res);
@@ -138,7 +143,7 @@ export async function runScheduled(
         })
         .finally(() => {
           usedSlots -= cost;
-          if (task.workerd) usedWorkerd--;
+          usedWorkerd -= workerd;
           active.delete(p);
         });
       active.add(p);
@@ -156,14 +161,12 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
     const ws = byName.get(name);
     if (!ws?.hasTest) continue;
     if (name === "@freecorps/ember-runtime") {
-      tasks.push(
-        { label: "test (@freecorps/ember-runtime 1/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", "--shard=1/2"], weight: 70, workerd: true },
-        { label: "test (@freecorps/ember-runtime 2/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", "--shard=2/2"], weight: 70, workerd: true },
-      );
+      // Two files at a time in each (its vitest.config.ts), so two slots.
+      for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-runtime ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", `--shard=${shard}`], weight: 300, slots: 2, workerd: true });
     } else if (name === "@freecorps/ember-cli") {
       tasks.push(
-        { label: "test (@freecorps/ember-cli 1/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=1/2"], weight: 65, slots: 2 },
-        { label: "test (@freecorps/ember-cli 2/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=2/2"], weight: 65, slots: 2 },
+        { label: "test (@freecorps/ember-cli 1/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=1/2"], weight: 600, slots: 2 },
+        { label: "test (@freecorps/ember-cli 2/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=2/2"], weight: 600, slots: 2 },
       );
     } else if (name === "@freecorps/ember-auth") {
       tasks.push(
