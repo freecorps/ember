@@ -106,6 +106,14 @@ describe("migrate convex: a Convex function that a package made (#617)", () => {
     expect(items(files)).toEqual([]);
   });
 
+  it("a builder of the app that is made from a thousand others is not too deep for TypeScript", () => {
+    const N = 1200;
+    // (From the last to the first, so that the type of each asks for all those under it.)
+    const many = Array.from({ length: N }, (_, i) => `const m${N - i} = customAction(${i === N - 1 ? "action" : `m${N - i - 1}`}, customCtx(async () => ({ k: 1 })));\n`).join("");
+    const f = `m${N}({ args: {}, handler: async () => 1 } as any)`;
+    expect(items({ "b.ts": `import { customCtx, customAction } from "convex-helpers/server/customFunctions";\nimport { action } from "./_generated/server";\n${many}export const one = ${f};\nconst two = ${f};\nexport { two };` })).toEqual([]);
+  });
+
   it("one item where the package is given a builder of the app", () => {
     const all = convert({ "b.ts": `import { makeList } from "ready";\nimport { query } from "./_generated/server";\nexport const list = makeList(query);` });
     expect(all.filter((f) => f.severity === "manual").map((f) => f.code)).toEqual(["unread-handler"]);

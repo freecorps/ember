@@ -67,10 +67,11 @@ export function packageFunctions(a: Analysis, sf: ts.SourceFile): Packaged[] {
     return undefined;
   };
   const look = (at: ts.Node, e: ts.Expression, what: string): void => {
-    const is = typeOf(checker, checker.getTypeAtLocation(ts.isIdentifier(at) ? at : e));
-    const of = is && from(e);
+    const of = from(e);
+    // (Only of what a package made: the type of a builder of the app that is made from a thousand others is too deep to ask for.)
+    const is = of && typeOf(checker, checker.getTypeAtLocation(ts.isIdentifier(at) ? at : e));
     // (Of a call that gives anything, nothing says that it makes a function.)
-    if (of && !(is === "open" && of.isMade)) say(at, what, of.module, is, of.isMade ? e : undefined);
+    if (of && is && !(is === "open" && of.isMade)) say(at, what, of.module, is, of.isMade ? e : undefined);
   };
   const names = (n: ts.BindingName, e: ts.Expression): void => {
     if (ts.isIdentifier(n)) return look(n, e, n.text);
@@ -114,14 +115,17 @@ export function packageFunctions(a: Analysis, sf: ts.SourceFile): Packaged[] {
     const target = checker.getExportSpecifierLocalTargetSymbol(x);
     if (!target || !ts.isIdentifier(name)) return;
     const to = target.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(target) : target;
-    const is = to.flags & ts.SymbolFlags.Value || !to.declarations?.length ? typeOf(checker, checker.getTypeOfSymbol(to)) : undefined;
+    const typed = (): Is => (to.flags & ts.SymbolFlags.Value || !to.declarations?.length ? typeOf(checker, checker.getTypeOfSymbol(to)) : undefined);
     const d = target.declarations?.[0];
     const spec = d && (ts.isImportSpecifier(d) && !d.isTypeOnly && !d.parent.parent.isTypeOnly ? d.parent.parent.parent.moduleSpecifier : ts.isImportClause(d) ? d.parent.moduleSpecifier : undefined);
-    const own = is && packageOf(spec);
-    if (own) say(x, name.text, own, is);
-    else if (is && d && ts.isVariableDeclaration(d) && d.initializer) {
+    const own = packageOf(spec);
+    if (own) {
+      const is = typed();
+      if (is) say(x, name.text, own, is);
+    } else if (d && ts.isVariableDeclaration(d) && d.initializer) {
       const of = from(d.initializer);
-      if (of && !(is === "open" && of.isMade)) say(x, name.text, of.module, is, of.isMade ? d.initializer : undefined);
+      const is = of && typed();
+      if (of && is && !(is === "open" && of.isMade)) say(x, name.text, of.module, is, of.isMade ? d.initializer : undefined);
     }
   }
   // `http.route({ path, method, handler: hook })`.
