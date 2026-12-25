@@ -713,8 +713,7 @@ export class Races {
       const visit = (x: ts.Node): boolean => (!isFnNode(x) && !ts.isClassLike(x) && (((this.isAlone(x) || (ts.isCallExpression(x) && ts.isReturnStatement(outerOf(x).parent))) && look(x)) || ts.forEachChild(x, visit))) || false;
       if (b === n ? look(n) : visit(b)) return true;
       // (`${desk}`, whose `toString` starts one; `signal.onabort = () => { ... }`)
-      if (b === n) continue;
-      for (const c of this.db.unnamedIn(b)) {
+      for (const c of this.db.looseIn(b, b === n ? this.leftOf(n).over : undefined)) {
         if (isFnNode(c.parent) && isAsync(c.parent)) return true;
         seen.add(c);
       }

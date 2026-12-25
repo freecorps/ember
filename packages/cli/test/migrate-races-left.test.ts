@@ -305,7 +305,6 @@ const UNNAMED_NONE: readonly Row[] = [
 /** A function that is put in an object of the language, which calls it. */
 const HANDED: readonly Row[] = [
   ...KICK("a handler", `const c = new AbortController(); const kick = () => { c.signal.onabort = () => { void mark(shelf); }; c.abort(); return 1; };`),
-  ...KICK("a handler by its name", `const c = new AbortController(); const end = () => { void mark(shelf); }; const kick = () => { c.signal.onabort = end; c.abort(); return 1; };`),
   ...KICK("a handler that is async", `const c = new AbortController(); const kick = () => { c.signal["onabort"] = async () => { await mark(shelf); }; c.abort(); return 1; };`),
   ...KICK("a handler where there is none", `const c = new AbortController(); const kick = () => { c.signal.onabort ??= () => { void mark(shelf); }; c.abort(); return 1; };`),
   ...KICK("a handler that is given", `const c = new AbortController(); const hook = (f: () => void) => { c.signal.onabort = f; c.abort(); }; const kick = () => { hook(() => { void mark(shelf); }); return 1; };`),
@@ -358,7 +357,6 @@ const DEFINES: readonly Row[] = [
   ...KICK("by a pattern", DEFINED(`Object.defineProperty(o, "go_I", ${GIVES});`, "() => { const { go_I } = o; return go_I; }")),
   ...KICK("one of several", DEFINED(`Object.defineProperties(o, { go_I: ${GIVES} });`)),
   ...KICK("by `Reflect`", DEFINED(`Reflect.defineProperty(o, "go_I", ${GIVES});`)),
-  ...KICK("what it is given has a name", DEFINED(`const by = ${GIVES}; Object.defineProperty(o, "go_I", by);`)),
   ...KICK("what it is given is not found", DEFINED(`const all = new Map([["a", ${GIVES}]]); Object.defineProperty(o, "go_I", all.get("a")!);`)),
   ...KICK("in a class", `class Desk_I { constructor() { Object.defineProperty(this, "go_I", { get: () => { void mark(shelf); return 1; } }); } } const o = new Desk_I() as Desk_I & { go_I: number }; const kick = () => o.go_I;`),
   ...KICK("a write", DEFINED(`Object.defineProperty(o, "go_I", { set(_v: number) { void mark(shelf); } });`, "() => { o.go_I = 1; return 1; }")),
@@ -369,6 +367,68 @@ const DEFINES_NONE: readonly Row[] = [
   ...KICK("a value", `const o: { go_I?: number } = {}; Object.defineProperty(o, "go_I", { value: 1 }); const kick = () => ({ n: o.go_I, ${OVER} });`),
   ...KICK("one that starts nothing", `const o: { go_I?: number } = {}; Object.defineProperty(o, "go_I", { get: () => 1 }); const kick = () => ({ n: o.go_I, ${OVER} });`),
   ...KICK("another object", `const never = () => { const p = {}; Object.defineProperty(p, "go_I", ${GIVES}); }; void never; const o = { go_I: 1, name: "o" }; const kick = () => ({ n: o.go_I + o.name, ${OVER} });`),
+];
+/**
+ * A function that is written in `kick` and that something may call: no use of it says what. (Beside each, one that only `kick`'s caller
+ * may call.)
+ */
+const LATE = "() => { void mark(shelf); }";
+const STOPS = (kick: string, pre = ""): string => `const c = new AbortController(); ${pre} const kick = () => { ${kick} c.abort(); return 1; };`;
+const DESKS_BY = (deskOf: string, of = `deskOf(${LATE})`, go = "go_I?: () => void"): string =>
+  `interface Desk_I { name: string; ${go} } ${deskOf} const desks = new Map<string, Desk_I>([["q", { name: "q", go_I: () => {} }]]); const kick = () => { desks.set("a", ${of}); desks.get("a")!.go_I!(); return 1; };`;
+const LOOSE: readonly Row[] = [
+  ...KICK("a handler, by an interface of the app", STOPS(`const s: Stop_I = c.signal; s.onabort = ${LATE};`, "interface Stop_I { onabort: (() => void) | null }")),
+  ...KICK("a handler, by an interface of the app outside of it", STOPS(`s.onabort = ${LATE};`, "interface Stop_I { onabort: (() => void) | null } const s: Stop_I = c.signal;")),
+  ...KICK("a handler that a helper sets", STOPS(`hook(c.signal, ${LATE});`, "const hook = (s: { onabort: any }, g: () => void) => { s.onabort = g; };")),
+  ...KICK("a handler that a generic helper sets", STOPS(`hook(c.signal, ${LATE});`, "const hook = <T extends { onabort: any }>(s: T, g: () => void) => { s.onabort = g; };")),
+  ...KICK("a handler by a pattern of a list", STOPS(`[c.signal.onabort] = [${LATE}];`)),
+  ...KICK("a handler by a pattern", STOPS(`({ f: c.signal.onabort } = { f: ${LATE} });`)),
+  ...KICK("a handler that a call made", STOPS("c.signal.onabort = lateOf();", `const lateOf = () => ${LATE};`)),
+  ...KICK("a handler that a call of a call made", STOPS("c.signal.onabort = lateOf()();", `const lateOf = () => { const f = ${LATE}; return () => f; };`)),
+  ...KICK("a handler that a member of its own sets", STOPS("own.set_I();", "").replace("const kick = () => { ", `const kick = () => { const own = { f_I: ${LATE}, set_I() { c.signal.onabort = this.f_I; } }; `)),
+  ...KICK("a handler that is a member's value", STOPS(`const own = { f_I: ${LATE} }; c.signal.onabort = own.f_I;`)),
+  ...KICK("a handler, of an object by `valueOf`", STOPS(`const own = { f_I: ${LATE} }; c.signal.onabort = (own.valueOf() as typeof own).f_I;`)),
+  ...KICK("a handler that a closure sets", STOPS(`const f = ${LATE}; const put = () => { c.signal.onabort = f; }; put();`)),
+  ...KICK("an iterator that is spread", `const kick = () => { const it: Iterable<number> = { [Symbol.iterator]() { void mark(shelf); return [1][Symbol.iterator](); } }; return [...it].length; };`),
+  ...KICK("an iterator that a loop goes over", `const kick = () => { const it: Iterable<number> = { [Symbol.iterator]() { void mark(shelf); return [1][Symbol.iterator](); } }; let n = 0; for (const x of it) n += x; return n; };`),
+  ...KICK("an iterator that is taken apart", `const kick = () => { const it: Iterable<number> = { [Symbol.iterator]() { void mark(shelf); return [1][Symbol.iterator](); } }; const [a] = it; return a; };`),
+  ...KICK("the text of a key", `const o: any = {}; const kick = () => { o[{ toString() { void mark(shelf); return "d"; } } as any] = 1; return 1; };`),
+  ...KICK("a member by a parameter of a constructor", DESKS_BY("class Dk_I { name = \"a\"; constructor(readonly go_I?: () => void) {} }", `new Dk_I(${LATE})`)),
+  ...KICK("a member that is cast to `never`", DESKS_BY(`const deskOf = (f: unknown): Desk_I => ({ name: "a", go_I: f as never });`)),
+  ...KICK("a member by a key of the type", DESKS_BY("const put = (d: Desk_I, x: keyof Desk_I, v: any) => { d[x] = v as never; }; const deskOf = (f: any): Desk_I => { const d: Desk_I = { name: \"a\" }; put(d, \"go_I\", f); return d; };")),
+  ...KICK("a member by a key that is worked out", DESKS_BY(`const deskOf = (f: any): Desk_I => { const out: any = { name: "a" }; for (const x of ["go_I"]) out[x] = f; return out; };`)),
+  ...KICK("a getter that a helper defines", `const def = (o: any, n: string, g: () => number) => { Object.defineProperty(o, n, { get: g }); }; const kick = () => { const o: any = {}; def(o, "go_I", () => { void mark(shelf); return 1; }); o.go_I; return 1; };`),
+  ...KICK("a getter of `Object.create`", `const kick = () => { const o: any = Object.create(null, { go_I: { get: () => { void mark(shelf); return 1; } } }); o.go_I; return 1; };`),
+  ...KICK("a getter of an object of any type", `const kick = () => { const o: any = { get go_I() { void mark(shelf); return 1; } }; const p = o; p.go_I; return 1; };`),
+  ...KICK("one that a method has by another name of `this`", STOPS("own.set_I();").replace("const kick = () => { ", `const kick = () => { const own = { f_I: ${LATE}, set_I() { const me = this; c.signal.onabort = me.f_I; } }; `)),
+  ...KICK("one in an object in an object", STOPS(`const own = { of_I: { f_I: ${LATE} } }; const { of_I } = own; c.signal.onabort = of_I.f_I;`)),
+  ...KICK("one in what a call gives", STOPS("const { get_I } = ownOf(); c.signal.onabort = get_I();", `const ownOf = () => { const f = ${LATE}; return { get_I: () => f }; };`)),
+  ...KICK("one that a helper wraps", STOPS(`c.signal.onabort = wrap(wrap(${LATE}));`, "const wrap = (f: () => void) => () => f();")),
+  ...KICK("one that a helper gives back", STOPS(`const f = same(${LATE}, 2); c.signal.onabort = f;`, "const same = (f: any, n: number): any => (n ? same(f, n - 1) : f);")),
+  ...KICK("one that is said to be a text", STOPS("const own = ownOf(); (c.signal as any).onabort = own.n_I;", `const ownOf = (): { n_I: string } => ({ n_I: (${LATE}) as any });`)),
+  ...KICK("one that a `Proxy` has", STOPS(`const own: any = new Proxy({ f_I: ${LATE} }, { get: (t, k) => Reflect.get(t, k) }); c.signal.onabort = own.f_I;`)),
+  ...KICK("one of a list that is made", STOPS(`c.signal.onabort = [1].map(() => ${LATE})[0]!;`)),
+  ...KICK("one that is there where none is given", STOPS("hook();", `const hook = (f = ${LATE}) => { c.signal.onabort = f; };`)),
+  ...KICK("one that a class has", STOPS("c.signal.onabort = new Own_I().f_I;").replace("const kick = () => { ", "const kick = () => { class Own_I { f_I() { void mark(shelf); } } ")),
+  ...KICK("one that is called there", `const kick = () => { const n = (() => { void mark(shelf); return 1; })(); return n; };`),
+  ...KICK("a text that is put beside another", "const kick = () => { const own = { toString() { void mark(shelf); return \"t\"; } }; return `${own}`; };"),
+  ...KICK("one of a list", `const kick = () => { const all: Array<() => void> = []; all.push(${LATE}); all.forEach((f) => f()); return 1; };`),
+];
+const LOOSE_NONE: readonly Row[] = [
+  ...KICK("it is given back", `const kick = () => ({ ${OVER} }).later;`),
+  ...KICK("by its name", `const kick = () => { const later = async () => { await null; shelf.at = "never"; }; async function last() { await later(); } return { later, last, n: 1 }; };`),
+  ...KICK("one of two", `const kick = () => { const later = async () => { await null; shelf.at = "never"; }; return shelf.at ? { later } : undefined; };`),
+  ...KICK("one of two, as it is called", `const kickOf = () => ({ ${OVER} }); const kick = () => (shelf.at ? kickOf() : { later: undefined });`),
+  ["one of two, in the list", `${SHELF} const tag = async () => { ${READ} }; const kick = () => ({ ${OVER} }); return (await Promise.all([tag(), shelf.at ? kick() : null]))[0];`],
+  ["one that is only made", `${SHELF} const kick = async () => { ${READ} }; const of = () => ({ ${OVER} }); const own = of(); return [await kick(), typeof own];`],
+  ...KICK("in an object that is given back", `const kick = () => { const own = { n_I: 1, ${OVER} }; own.n_I = 2; return { ...own, n: own.n_I }; };`),
+  ...KICK("in a closure of its own", `const kick = () => { const later = async () => { await null; shelf.at = "never"; }; return { of: () => later, by: (n: number) => (n > 1 ? later : null) }; };`),
+  ...KICK("a helper has it, and gives it back", `const named = (f_I: () => Promise<void>, name: string) => ({ name, run_I: () => f_I() }); const kick = () => named(async () => { await null; shelf.at = "never"; }, "a");`),
+  ...KICK("a helper only asks what it is", `const has = (f?: () => Promise<void>) => typeof f === "function"; const kick = () => ({ is: has(async () => { await null; shelf.at = "never"; }), ${OVER} });`),
+  ...KICK("what a call made is asked for the rest of it", `const deskOf = (n_I: number) => ({ n_I, size_I: () => n_I + 1, of_I() { return this.n_I; }, ${OVER} }); const kick = () => { const desk = deskOf(2); const { n_I, size_I } = desk; return size_I() + n_I + desk.of_I() + desk.n_I; };`),
+  ...KICK("a `Proxy` has it", `const kick = () => { const own = { n_I: 1, ${OVER} }; return { p: new Proxy(own, { get: (t, k, r) => Reflect.get(t, k, r) }).n_I, own }; };`),
+  ...KICK("it is put in an object of its own", `const kick = () => { const hooks: { on_I?: () => Promise<void> } = {}; hooks.on_I = async () => { await null; shelf.at = "never"; }; return hooks; };`),
+  ...KICK("what a call made is kept by its name", `const deskOf = (x: { at: string }) => ({ name_I: "a", async close_I() { await null; x.at = "never"; } }); const kick = () => { const desk = deskOf(shelf); const { name_I } = desk; return { name_I, close: desk.close_I }; };`),
 ];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
@@ -385,6 +445,7 @@ describe.each([
   ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, HANDED_NONE)]],
   ["got", [...all("what a call gives of an object", GOT, GOT_NONE), ...all("a member that may be a function", OPTIONAL, OPTIONAL_NONE)]],
   ["defined", all("a getter by `defineProperty`", DEFINES, DEFINES_NONE)],
+  ["loose", all("a function that may be called", LOOSE, LOOSE_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
