@@ -472,6 +472,9 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   if (auth.parts.size) generated(`${auth.compatModule}.ts`, compatFile(auth.parts, { copies: auth.copies, updateThrew: auth.updateThrew, writes: auth.writable() }, errorsModule), { functions: auth.parts.size });
   if (auth.placeholders) generated(`${auth.placeholderModule}.ts`, NOT_CONVERTED_FILE);
   a.forget(dropped);
+  // (By the items there are in the end.)
+  inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => a.reportCaches());
+  a.forget(dropped);
   if (options.inPlace && existsSync(join(src, "_generated"))) {
     a.findings.push({ file: "_generated", line: 1, severity: "review", code: "generated-dir", message: "the Convex _generated/ folder is still here: delete it before `ember codegen` (Ember writes its own)" });
   }

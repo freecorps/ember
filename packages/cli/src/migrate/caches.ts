@@ -9,6 +9,7 @@
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
 import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { isTest } from "./references.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
@@ -189,7 +190,7 @@ export class Caches {
       }
     }
     for (const c of this.all) for (const f of c.touches.keys()) this.touched.set(f, [...(this.touched.get(f) ?? []), c]);
-    if (this.a.candidates.size) this.moduleStates(sources);
+    this.moduleStates(sources);
   }
 
   // -------------------------------------------------------------------------------------------- following
@@ -1367,7 +1368,22 @@ export class Caches {
     for (let f = home; f; f = fnOf(f)) if (c.fail.via?.node === f) return { k: "sync" };
     return c.fail;
   }
-  private what(c: Cache): string {
+  /** Whether something that is deployed may run code around one of `refs`. (Not a helper that nothing names: it runs nowhere.) */
+  isReached(refs: readonly ts.Node[], seen = new Set<ts.Node>()): boolean {
+    return refs.some((r) => {
+      if (isTest(this.a.program, r.getSourceFile())) return false;
+      const f = fnOf(r);
+      if (!f) return true;
+      if (seen.has(f)) return false;
+      seen.add(f);
+      const v = outer(f as unknown as ts.Expression).parent;
+      const d = ts.isFunctionDeclaration(f) ? f : ts.isVariableDeclaration(v) && ts.isIdentifier(v.name) ? v : undefined;
+      // (One that has no name, or is a member, runs where what is around it does, at the latest.)
+      if (!d) return this.isReached([ts.isVariableDeclaration(v) || !f.parent ? f : f.parent], seen);
+      return !d.name || !!(ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Default) || !!this.a.references.exposed(d) || this.isReached(this.a.references.of(d).filter((x) => !inType(x)), seen);
+    });
+  }
+  what(c: Cache): string {
     return `the cache \`${c.name}\` (${this.a.where(c.at)})`;
   }
   drop(c: Cache, why: string): void {
@@ -1436,6 +1452,8 @@ export class Caches {
 
   /** What outlives a call and is not known to stay as it is (module-state.ts): each function that names it stays as it was. */
   readonly states: State[] = [];
+  /** Those that are a cache of Promises with a problem: an item that names the cache may say so already (`Analysis.reportCaches`). */
+  readonly ofCaches: Array<{ s: State; c: Cache }> = [];
   /** The constants that are frozen as their module has loaded, since not every use of them can be followed. */
   readonly frozen: State[] = [];
   /** What each file has to be edited for: the caches that it declares, types or asks, and its states. */
@@ -1453,7 +1471,11 @@ export class Caches {
   });
   private moduleStates(sources: readonly ts.SourceFile[]): void {
     for (const s of new ModuleState(this.a).find(sources)) {
-      if (this.all.some((c) => (c.at === s.at || c.top === s.at) && c.problem)) continue;
+      const c = this.all.find((x) => (x.at === s.at || x.top === s.at) && x.problem);
+      if (c) {
+        if (!(s.refs.length && this.isWeak(s.refs[0]!) && s.refs.every((r) => this.keyedByCtx(r, true)))) this.ofCaches.push({ s, c });
+        continue;
+      }
       if (s.freeze) {
         this.frozen.push(s);
         continue;
@@ -1544,10 +1566,16 @@ export class Caches {
   private triggerWhy(trigger: string): string {
     return `keyed by \`ctx\` and used by ${trigger}: in Convex each change that fires a trigger has a \`ctx\` of its own, and in Ember the triggers of a mutation share one, so a change would be answered with what an earlier one read. Read without it in the trigger`;
   }
-  private keyedByCtx(r: ts.Expression): boolean {
+  /** `orAction`: also by that of an action, which has one for each call too. */
+  private keyedByCtx(r: ts.Expression, orAction = false): boolean {
     const p = outer(r).parent;
     const call = p.parent;
-    return ts.isPropertyAccessExpression(p) && ts.isCallExpression(call) && !!call.arguments[0] && this.isCtx(call.arguments[0]);
+    return ts.isPropertyAccessExpression(p) && ts.isCallExpression(call) && !!call.arguments[0] && (this.isCtx(call.arguments[0]) || (orAction && this.isActionCtx(call.arguments[0])));
+  }
+  private isActionCtx(e: ts.Expression): boolean {
+    const d = ts.isIdentifier(skipOuter(e)) ? this.a.declOf(skipOuter(e)) : undefined;
+    if (!d || !ts.isParameter(d) || !ts.isIdentifier(d.name) || !isFnNode(d.parent) || this.a.references.isWritten(d)) return false;
+    return (this.a.actionHandlers.has(d.parent) && paramsOf(d.parent)[0] === d) || !!this.a.ctxType(d.type)?.kinds.has("action");
   }
   /** Whether `f` touches what a module-level variable keeps of the database. */
   touchesModule(f: FnNode): boolean {

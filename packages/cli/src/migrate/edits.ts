@@ -65,6 +65,10 @@ export class Edits {
   consumed(start: number, end: number): boolean {
     return this.list.some((e) => e.end > e.start && e.start <= start && end <= e.end && !e.parts?.some((p) => typeof p !== "string" && p[0] <= start && end <= p[1]));
   }
+  /** Whether [start, end) is taken out, with nothing in its place. */
+  deleted(start: number, end: number): boolean {
+    return this.list.some((e) => !e.parts && e.text === "" && e.end > e.start && e.start <= start && end <= e.end);
+  }
   get size(): number {
     return this.list.length;
   }
