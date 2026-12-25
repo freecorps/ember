@@ -188,9 +188,12 @@ const PARKED_RETRY_MS = 60 * 60_000;
  */
 const FOREIGN_REFUSALS = [["replicaApply: ", " is not an id of "], ["got an id of no table"], ["Value matches no member of the union (string)"]];
 /** Between that refusal and a later try's other failure, in `last_error`. */
-const LAST_TRY = "; last try: ";
-/** After the error of a target that was parked for any other reason when its source first ran this version (`tryParkedOnce`). */
-const ONCE = "; to be tried once more";
+const LAST_TRY = " | last try: ";
+/**
+ * After the error of a target that was parked for any other reason when its source first ran this version (`tryParkedOnce`). Part of a
+ * `SELECT`'s text (`PARKED_FOREIGN`), so without a `;`: the driver takes a statement with anything after one for a write, and guards it.
+ */
+const ONCE = " | to be tried once more";
 const like = (parts: readonly string[]) => `t.last_error LIKE '%${parts.join("%")}%'`;
 const foreignRefusal = (err: string): boolean => FOREIGN_REFUSALS.some(([a, b]) => err.includes(a!) && (b === undefined || err.includes(b, err.indexOf(a!) + a!.length)));
 const PARKED_FOREIGN = `(${[...FOREIGN_REFUSALS, [ONCE]].map(like).join(" OR ")})`;

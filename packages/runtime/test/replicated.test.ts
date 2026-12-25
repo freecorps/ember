@@ -334,7 +334,7 @@ describe(".replicated() source (global:main)", () => {
         for (let i = 0; i < 2; i++) {
           w.due();
           await w.drain();
-          expect(w.b()).toMatchObject({ dead: 1, last_error: `${REFUSED}; last try: org:b is down` });
+          expect(w.b()).toMatchObject({ dead: 1, last_error: `${REFUSED} | last try: org:b is down` });
         }
         error = null;
         w.due();
@@ -376,7 +376,7 @@ describe(".replicated() source (global:main)", () => {
         expect(nextBroadcastAt(w.driver)).toBeNull();
         boot();
         expect([meta(), nextBroadcastAt(w.driver)]).toEqual([1, w.b().next_at]);
-        expect(w.b()).toMatchObject({ dead: 1, last_error: "Network connection lost.; to be tried once more" });
+        expect(w.b()).toMatchObject({ dead: 1, last_error: "Network connection lost. | to be tried once more" });
         // Still not reached: the try is to come, an hour later.
         await w.drain();
         await w.drain();
@@ -390,7 +390,7 @@ describe(".replicated() source (global:main)", () => {
         error = "ValidationError: Document for fxRates is invalid: rate: Expected number";
         w.due();
         await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([3, null, `Network connection lost.; last try: ${error}`]);
+        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([3, null, `Network connection lost. | last try: ${error}`]);
         boot();
         expect([w.tries(), nextBroadcastAt(w.driver)]).toEqual([3, null]);
       });
