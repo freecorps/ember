@@ -129,6 +129,7 @@ ${see("1")}` };
     "it is given out whole": app({ back: "return kept;" }),
     "it is given out by a second function": app({ more: "export const peek = action({ args: {}, handler: async () => kept?.secret });" }),
     "a second write": app({ more: "export const forget = action({ args: {}, handler: async (_ctx, { to }: { to: string }) => { kept = { secret: to, key: Promise.reject(new Error(to)) }; } });" }),
+    "a member that is written": app({ args: "shelf: string", given: "text", back: "const was = kept.key; kept.key = Promise.resolve(shelf as any); return await was;" }),
     "a member that is written in a query": app({ more: "export const swap = query({ args: {}, handler: async (_ctx: QueryCtx, { to }: { to: string }) => { if (kept) kept.secret = to; return 1; } });" }),
   });
 });
@@ -161,6 +162,8 @@ ${see("TOOLS.map((t) => t.name)")}` };
   stays({
     "beside something of the call": app({ json: "const full = structuredClone(await asJson(SCHEMA, by).json); return full;" }),
     "beside a function": app({ json: "const full = structuredClone(await asJson(SCHEMA, () => by).json); return full;" }),
+    "one that a call writes to": app({ more: "export const mark = action({ args: {}, handler: async (_ctx, { to }: { to: string }) => { base.note = to; } });" }),
+    "one that a call gives instead": app({ json: "spec.schema = strictObject({ by }); const full = structuredClone(await asJson(SCHEMA).json); return full;" }),
     "an object of the app": app({ given: "schema: { to: 1 }" }),
     "an object of the app in one of the calls": app({ more: 'export const EXTRA = defineTool({ name: "c", schema: { list: [] as string[] } });' }),
     "one of the app that is put there later": app({ inside: "if (!spec.schema) spec.schema = { list: [] };" }),
