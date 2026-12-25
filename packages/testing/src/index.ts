@@ -109,7 +109,7 @@ import { collectFiles, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, S
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { thrown } from "./thrown.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
@@ -1160,7 +1160,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             const { auth, now, meta, runQuery, scheduler, storage } = ctx;
             const { get, query, normalizeId, aggregate, replicaStatus, sql } = ctx.db;
             const own = {
-              run: () => ({ ...ctx, db: { ...ctx.db, system }, storage: { ...storage, store: files.store, get: files.get } }),
+              run: () => ({ ...ctx, db: { ...ctx.db, system }, storage: { ...storage, store: files.store, get: blobsOf(files.get, storage.getMetadata) } }),
               mutation: () => ({ ...ctx, db: { ...ctx.db, system } }),
               query: () => ({
                 db: { get, query, normalizeId, aggregate, replicaStatus, sql, system },

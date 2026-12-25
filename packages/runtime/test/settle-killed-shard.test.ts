@@ -7,7 +7,7 @@ import { setEmberConfig, type ActionJobMessage } from "../src/config.ts";
 import { readerLimits } from "../src/directory-reader.ts";
 import { createEmberWorker, type Shard } from "../src/index.ts";
 import type { ActionJobClaim, ActionJobOutcome } from "../src/shard.ts";
-import { shardStub, sleep } from "./helpers.ts";
+import { shardStub, sleep, turns } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 type Args = { s: string; label: string; fails?: boolean };
@@ -34,7 +34,7 @@ const app = {
     t: {
       act: action({ args, handler: act }),
       short: action({ args, leaseMs: 1_000, handler: act }),
-      two: action({ args, leaseMs: 2_000, handler: act }),
+      three: action({ args, leaseMs: 3_000, handler: act }),
       long: action({ args, leaseMs: 20 * 60_000, handler: act }),
       die: internalMutation({ args: { s: v.string() }, handler: () => void objects.at(-1)!.abort("killed by the test") as never }),
       put: mutation({ args: { n: v.number() }, handler: (ctx, a) => void (ctx as unknown as { db: { insert(t: string, d: unknown): void } }).db.insert("docs", a) as never }),
@@ -201,8 +201,9 @@ describe("a report that fails is sent again", () => {
     });
     // Eight run at once: the last shard's jobs start behind these.
     const late = await Promise.all(Array.from({ length: 6 }, (_, i) => put(`again:late${i}`, "x")));
-    const t0 = Date.now();
+    const clock = turns();
     const { got, ms } = await consume([...msgs, ...late], t.env);
+    clock.stop();
     expect(got.every((g) => g === "ack")).toBe(true);
     for (const s of dying) {
       const tries = t.settles(s);
@@ -210,11 +211,15 @@ describe("a report that fails is sent again", () => {
       expect(new Set(tries.map((c) => c.stub)).size).toBe(4);
     }
     expect(ms).toBeGreaterThan(4_250 * 0.75 - 50);
-    expect(ms).toBeLessThan(4_250 * 1.25 + 1_500);
+    // Side by side: one shard's tries take 107 turns at most, and three one after the other 191 at least.
+    expect(clock.n).toBeLessThan(140);
+    // The last try of each shard, among all calls. Every shard had its first one before that.
+    const last = Math.min(...dying.map((s) => t.calls.indexOf(t.settles(s)[3]!)));
+    for (const s of dying) expect(t.calls.indexOf(t.settles(s)[0]!)).toBeLessThan(last);
     // Every other job ran and was reported before the tries were over.
     for (const m of [msgs.at(-1)!, ...late]) {
       expect(t.settles(m.shard)).toHaveLength(1);
-      expect(t.settles(m.shard)[0]!.at - t0).toBeLessThan(2_000);
+      expect(t.calls.indexOf(t.settles(m.shard)[0]!)).toBeLessThan(last);
       expect(await jobOf(m.shard, m.jobId)).toMatchObject({ state: "success" });
     }
     // What is left to the lease: said once per shard, with its jobs.
@@ -241,16 +246,19 @@ describe("a report that fails is sent again", () => {
 
   it("no try starts after the lease", async () => {
     const shard = "again:short";
-    const m = await put(shard, "x", { fn: "t:two" });
+    const m = await put(shard, "x", { fn: "t:three" });
     const t = through((c, go) => {
       if (c.method === "settleActionJobs") throw lost();
       return go();
     });
-    const { ms } = await consume([m], t.env);
-    // The second wait ends 0.94 to 1.56 s in, the third after 3.19 s at the earliest: past the lease of 2 s.
+    const clock = turns();
+    await consume([m], t.env);
+    clock.stop();
+    // The second wait ends 0.94 to 1.56 s in, the third after 3.19 s at the earliest: past the lease of 3 s.
     expect(t.settles().length).toBeLessThanOrEqual(3);
     expect(t.settles().length).toBeGreaterThanOrEqual(2);
-    expect(ms).toBeLessThan(3_000);
+    // And nobody waits for it: 63 turns.
+    expect(clock.n).toBeLessThan(45);
     expect(notReported()).toHaveLength(1);
   });
 

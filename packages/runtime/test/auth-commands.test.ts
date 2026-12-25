@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AUTH_COMMANDS_BATCH_BYTES, AUTH_COMMANDS_STUCK_MS, CMD_KEYS_PAIR, cmdBatch, cmdNextAt, cmdPairs, cmdStuck, type AuthCommandAnswer, type AuthCommandSend } from "../src/auth-commands.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
-import { api } from "./helpers.ts";
+import { api, turns } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 type Driver = { rowsRead: number; exec(sql: string, ...p: unknown[]): { rows: Record<string, unknown>[] } };
@@ -244,16 +244,19 @@ describe("commands by a directory key at N > 1", () => {
     const TIMEOUT = 1500;
     const calls: [number, number][] = [];
     ticks.length = 0;
-    sharded(async (t, batch) => (calls.push([t, Date.now()]), t === 3 ? ok(t, batch) : new Promise(() => {})), { sender: { timeoutMs: TIMEOUT, backoffBaseMs: 60_000, backoffMaxMs: 60_000 } });
+    const clock = turns();
+    sharded(async (t, batch) => (calls.push([t, clock.n]), t === 3 ? ok(t, batch) : new Promise(() => {})), { sender: { timeoutMs: TIMEOUT, backoffBaseMs: 60_000, backoffMaxMs: 60_000 } });
     const shard = newShard();
     const { body } = await api("mutation", { fn: "cmds:withJob", args: { users: [tagged(1), tagged(2), tagged(3)], jobInMs: 300 }, shard });
     expect(body).toMatchObject({ ok: true });
     await expect.poll(() => ticks.length, { timeout: 10_000 }).toBe(1);
+    clock.stop();
     expect(calls.map(([t]) => t).sort()).toEqual([1, 2, 3]);
     const start = Math.min(...calls.map(([, at]) => at));
     // Side by side: the last call started before the first could time out, and one timeout later the job ran.
-    expect(Math.max(...calls.map(([, at]) => at)) - start).toBeLessThan(TIMEOUT / 2);
-    expect(ticks[0]! - start).toBeLessThan(2 * TIMEOUT - 100);
+    // One timeout is 30 turns, and two are 60.
+    expect(Math.max(...calls.map(([, at]) => at)) - start).toBeLessThan(TIMEOUT / 2 / 50);
+    expect(clock.n - start).toBeLessThan((1.5 * TIMEOUT) / 50);
     // Both failed calls are their own pair's, each backed off; the answered pair is empty.
     const pairs = await inShard(shard, (d) => d.exec(`SELECT "target", "attempts" FROM "_ember_auth_cmd_pairs" WHERE "attempts" > 0 ORDER BY "target"`).rows);
     expect(pairs).toEqual([{ target: 1, attempts: 1 }, { target: 2, attempts: 1 }]);

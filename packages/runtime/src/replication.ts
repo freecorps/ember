@@ -61,6 +61,8 @@ export interface ReplicationOptions {
    * not yet (the target keeps its rows and its pending changes, and is asked again `snapshotWaitMs` later, never parked).
    */
   snapshot(sql: SqlStorage, target: string): ReplicaSnapshotRow[] | SnapshotWait;
+  /** Every target this source should resync after a restore (#602). Default: the ones it has written to. */
+  targets?(sql: SqlStorage): string[];
   /** How long a snapshot that answered `{ wait }` first waits before it is asked again; doubled at each wait. Default 1 s. */
   snapshotWaitMs?: number;
   /** The longest of those waits. Default 60 s. */
@@ -185,6 +187,41 @@ export function requestSnapshot(sql: SqlStorage, target: string, now = Date.now(
 function currentSeq(sql: SqlStorage): number {
   const r = sql.exec(`SELECT seq FROM sqlite_sequence WHERE name = '${REPLICATION_TABLE}'`).toArray()[0];
   return r ? Number(r.seq) : 0;
+}
+
+/** An answered number from here on is no number of a source. 2^53 is where they stop being exact. */
+const MAX_JUMP = 2 ** 52;
+/** No jump goes past it: 2^40 changes are left before 2^53, whatever a target answered. */
+const HIGHEST = 2 ** 53 - 2 ** 40;
+/** The numbers go on at `to`, never back: its row in `sqlite_sequence` exists only once a change was numbered. */
+function raiseSeq(sql: SqlStorage, to: number): void {
+  const at = Math.max(currentSeq(sql), Math.min(to, HIGHEST));
+  sql.exec(`DELETE FROM sqlite_sequence WHERE name = '${REPLICATION_TABLE}'`);
+  sql.exec(`INSERT INTO sqlite_sequence (name, seq) VALUES ('${REPLICATION_TABLE}', ?)`, at);
+}
+
+/** How far the numbers go up after a restore (`id-floor.ts` does the same with ids): above all that the erased time gave. */
+const RESTORE_GAP = 2 ** 32;
+/** The objects that asked every target since their start. A restore starts the object again, so a later sign is not one. */
+const allAsked = new WeakSet<object>();
+/** The targets of an object that skipped a first try since its start, and were resynced for it. */
+const skippedOnce = new WeakMap<object, Set<string>>();
+
+/**
+ * #602: this source is back at an earlier time. Every target is resynced, in the usual order, under numbers above those of
+ * the erased time (`above`: one that a target answered): a delivery of that time still under way then finds the target's
+ * mark above it, and is skipped. Answers how many. `also`: in the same transaction.
+ */
+export function resyncRestored(sql: SqlStorage, transaction: <T>(f: () => T) => T, targets: () => readonly string[], above = 0, also?: () => void): number {
+  const n = transaction(() => {
+    const all = new Set(targets());
+    for (const t of all) requestSnapshot(sql, t);
+    raiseSeq(sql, Math.max(currentSeq(sql), above) + RESTORE_GAP);
+    also?.();
+    return all.size;
+  });
+  allAsked.add(storageKey(sql));
+  return n;
 }
 
 /**
@@ -387,6 +424,11 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       const rows = past === -1 ? all : all.slice(0, Math.max(1, past));
       holds = weigh(rows);
       const seqs = rows.map((r) => Number(r.seq));
+      // The highest number the target can have from here: the last confirmed, or one that waits (sent before, or not). Before the
+      // send, since a change written while it is out has a higher one.
+      const waiting = all.length < batch ? all[all.length - 1]!.seq : sql.exec(`SELECT MAX(seq) AS seq FROM ${REPLICATION_TABLE} WHERE target = ? AND dead = 0`, t.target).one().seq;
+      const given = Math.max(t.last_seq, Number(waiting));
+      const firstTry = !t.attempts && !t.silent;
       let res: ReplicaApplyResult;
       try {
         res = await send({
@@ -410,6 +452,31 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
         return false;
       }
       const last = seqs[seqs.length - 1]!;
+      // #602: a number this source never gave this target (its own mark, not the counter, which other targets' changes move).
+      if (res.seq > given) {
+        const usable = Number.isSafeInteger(res.seq) && res.seq < MAX_JUMP;
+        const all = usable && !allAsked.has(storageKey(sql));
+        console.error(`ember: replication target ${t.target} (${opts.source}) holds seq ${res.seq}, above the ${given} it was given: resyncing ${all ? "every target, since the source may have been restored to an earlier time" : "it"}`);
+        if (all) resyncRestored(sql, transaction, () => [...(opts.targets?.(sql) ?? sql.exec(`SELECT target FROM ${REPLICATION_TARGETS}`).toArray().map((r) => String(r.target))), t.target], res.seq);
+        else transaction(() => {
+          if (usable) raiseSeq(sql, res.seq);
+          requestSnapshot(sql, t.target);
+        });
+        return false;
+      }
+      // Rows it says it had, at their first try: the mark of an erased time, which the numbers here have passed since, or this
+      // object died between a delivery and its confirmation. Once per target and start: after a resync its mark is ours.
+      if (firstTry && res.skipped > 0) {
+        const key = storageKey(sql);
+        const once = skippedOnce.get(key) ?? new Set<string>();
+        skippedOnce.set(key, once);
+        if (!once.has(t.target)) {
+          once.add(t.target);
+          console.error(`ember: replication target ${t.target} (${opts.source}) skipped ${res.skipped} rows at their first try: resyncing it`);
+          requestSnapshot(sql, t.target);
+          return false;
+        }
+      }
       transaction(() => {
         sql.exec(`DELETE FROM ${REPLICATION_TABLE} WHERE target = ? AND seq <= ? AND dead = 0`, t.target, last);
         sql.exec(`UPDATE ${REPLICATION_TARGETS} SET last_seq = ?, attempts = 0, silent = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, last, Date.now(), t.target);

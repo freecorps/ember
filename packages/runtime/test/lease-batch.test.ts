@@ -7,7 +7,8 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ActionJobMessage } from "../src/config.ts";
-import { api, shardStub, sleep } from "./helpers.ts";
+import type { ActionJobClaim, ActionJobOutcome } from "../src/shard.ts";
+import { api, shardStub, sleep, turns } from "./helpers.ts";
 import { leaseDeadline } from "../src/worker.ts";
 import worker, { probes } from "./worker.ts";
 import { readerLimits } from "../src/directory-reader.ts";
@@ -27,9 +28,11 @@ const LEASE_RPCS = ["claimActionJob", "settleActionJob", "claimActionJobs", "set
  * The test env with every Shard stub wrapped: counts the lease RPCs by name, and `missing` makes a method throw as a
  * shard instance of the runtime before it would (mid-deploy). `claimDelayMs`: the claim reaches the shard that late
  * (a slow hop: the lease starts when it arrives). `failClaimOf`: job ids whose one-job claim fails (the RPC itself).
- * `settled`: every outcome reported, with when.
+ * `settled`: every outcome reported, with when. `lease`: what the consumer hears of the lease of one job, which in truth is much
+ * longer: a computer that stands still must not let it run out.
  */
-function countingEnv(missing: string[] = [], claimDelayMs = 0, failClaimOf: string[] = [], failSettleOf: string[] = []) {
+function countingEnv(missing: string[] = [], claimDelayMs = 0, failClaimOf: string[] = [], failSettleOf: string[] = [], lease?: { jobId: string; ms: number }) {
+  let less = 0;
   const calls: string[] = [];
   const settled: Array<{ at: number; jobId: string; released?: true; error?: unknown }> = [];
   const ns = env.SHARD;
@@ -48,6 +51,16 @@ function countingEnv(missing: string[] = [], claimDelayMs = 0, failClaimOf: stri
             if (prop === "settleActionJob" && failSettleOf.includes(args[1] as string)) return Promise.reject(new Error("network connection lost"));
             if (prop === "settleActionJobs") for (const o of args[1] as Array<{ jobId: string }>) settled.push({ at: Date.now(), ...o });
             if (prop === "claimActionJobs" && claimDelayMs) return sleep(claimDelayMs).then(() => (v as (...a: unknown[]) => unknown)(...args));
+            if (lease && prop === "claimActionJobs")
+              return (v as (...a: unknown[]) => Promise<ActionJobClaim[]>)(...args).then((claims) =>
+                claims.map((c, i) => {
+                  if ((args[1] as string[])[i] !== lease.jobId) return c;
+                  less = c.leaseMs! - lease.ms;
+                  return { ...c, leaseMs: lease.ms, leaseUntil: c.leaseUntil! - less };
+                }),
+              );
+            // The claim goes by when its lease ends, so the shard has to hear of its own time.
+            if (lease && prop === "settleActionJobs") args[1] = (args[1] as ActionJobOutcome[]).map((o) => (o.jobId === lease.jobId ? { ...o, leaseUntil: o.leaseUntil! + less } : o));
             return (v as (...a: unknown[]) => unknown)(...args);
           };
         },
@@ -101,18 +114,21 @@ describe("leased action jobs, per shard and batch", () => {
 
   it("an outcome waiting for a slow job of its shard is reported before its own lease ends", async () => {
     const shard = "leaseb:deadline";
-    const quick = await dispatched(shard, "actions:leased", ["quick"]);
+    const quick = await dispatched(shard, "actions:record", ["quick"]);
     const slow = await dispatched(shard, "actions:slowRecord", ["slow"]);
-    const { env: e, settled, calls } = countingEnv();
-    const t0 = Date.now();
+    // A lease of 4 s, so a report after 3 s. The other job ends after 4.5 s, and an outcome with no lease to mind waits for 5 s.
+    const { env: e, settled, calls } = countingEnv([], 0, [], [], { jobId: quick[0]!.jobId, ms: 4_000 });
+    const clock = turns();
+    const at: number[] = [];
+    const push = settled.push.bind(settled);
+    settled.push = (...o) => (at.push(clock.n), push(...o));
     const out = await deliverBatch([...quick, ...slow], e);
+    clock.stop();
     expect(out.every((d) => d.acked && !d.retried)).toBe(true);
-    // The 1 s job's outcome went before its lease ran out (not with the 2 s job's, nor after SETTLE_MAX_WAIT_MS).
-    const q = settled.find((s) => s.jobId === quick[0]!.jobId)!;
-    expect(q.at - t0).toBeLessThan(1000);
+    // The quick job's outcome went alone, before the slow one's and before its lease ran out, which is 80 turns.
     expect(calls.filter((c) => c === "settleActionJobs")).toHaveLength(2);
-    // So the shard never ran it again after a lapsed lease.
-    await sleep(300);
+    expect(settled.map((s) => s.jobId)).toEqual([quick[0]!.jobId, slow[0]!.jobId]);
+    expect(at[0]).toBeLessThan(70);
     expect(await labels(shard)).toEqual(["quick", "slow"]);
     expect((await shardStub(shard).inspect()).jobs).toEqual([]);
   });

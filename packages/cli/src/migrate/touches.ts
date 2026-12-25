@@ -4477,7 +4477,8 @@ export class Database {
           if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !its(dbArgs(this.a.checker, op, n.arguments).id))) {
             const table = this.tableOf(n);
             if (isShared(new Set([table]), writes)) hits.set(by, { read: n, table, isWrite: !READS.has(op) });
-          } else if (!segs) {
+          } else if (!segs && !this.targets(n.expression) && !this.a.mayRun(n.expression)) hits.set(by, { read: n, table: [...writes][0]!, isWrite: false }); // (not seen: it may)
+          else if (!segs) {
             const isGiven = !this.functionOf(n.expression) && !!this.a.handedTo(n.expression)?.length;
             for (const g of this.calleesOf(n)) {
               const to = new Map<ts.Node, Its>();
@@ -4634,8 +4635,7 @@ export class Database {
   }
   /** The functions of the app that a call may run by what it names: as `of` has them, and one that it is only seen to name. */
   private calleesOf(x: ts.CallExpression): readonly FnNode[] {
-    const f = this.functionOf(x.expression);
-    return this.targets(x.expression) ?? (f ? [f] : []);
+    return this.targets(x.expression) ?? this.a.mayRun(x.expression) ?? [];
   }
   /**
    * How the elements of a list take turns at a component: `check` and then `limit`, or one `limit` that an element reaches later than

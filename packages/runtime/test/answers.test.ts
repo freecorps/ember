@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { action, AppError, defineApp, defineComponent, defineSchema, defineTable, EmberError, httpAction, httpRouter, mutation, query, runQueryAsGiven, unsafeRef, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker } from "../src/index.ts";
-import { connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const ref = <K extends "query" | "mutation" | "action">(name: string) => unsafeRef<K>(name);
@@ -384,12 +384,12 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       for (const [i, c] of socks.entries()) {
         const me = PEOPLE[i]!;
         const got = () => c.frames.flatMap((m) => (m.t === "snap" && "value" in m ? [m.value] : m.t === "patch" ? m.changes.map((x) => ("value" in x ? x.value : x)) : [])) as Array<{ me: string; notes: string[] }>;
-        await vi.waitFor(() => expect(got().at(-1)).toEqual({ me, notes: [`secret of ${me}`] }));
+        await vi.waitFor(() => expect(got().at(-1)).toEqual({ me, notes: [`secret of ${me}`] }), SOON);
         for (const x of got()) expect([["nobody", []], [me, []], [me, [`secret of ${me}`]]]).toContainEqual([x.me, x.notes]);
         c.close();
       }
       b.close();
-      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
     });
   });
 
@@ -413,7 +413,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
     await note("alice");
     await note("bob");
     const [a, b] = socks.map((c) => () => JSON.stringify(c.frames));
-    await vi.waitFor(() => expect(b!()).toContain("secret of bob"));
+    await vi.waitFor(() => expect(b!()).toContain("secret of bob"), SOON);
     expect([b!().includes("alice"), a!().includes("bob"), a!().split("secret of alice").length - 1]).toEqual([false, false, 3]);
     // Its check gone: nothing at all.
     await runInDurableObject(shardStub(shard), (o) => {
@@ -464,10 +464,10 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
         expect(exps[1]).toBe("undefined");
         expect(Number(exps[0])).toBeGreaterThan(1e9);
         expect(Number(exps[2])).toBeGreaterThan(Number(exps[0]) + 50);
-      });
+      }, SOON);
       expect(socks.filter((c) => c.frames.some((m) => m.t === "err")).length).toBeGreaterThan(0);
       for (const c of socks) c.close();
-      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
     });
   });
 
@@ -486,14 +486,14 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       expect(await a.waitFor((m) => m.t === "err" && m.code === "internal")).toMatchObject({ qid: fn });
       if (leaves) {
         a.close();
-        await vi.waitFor(async () => expect((await kept(shard))[2]).toBe(1));
+        await vi.waitFor(async () => expect((await kept(shard))[2]).toBe(1), SOON);
       }
       for (const n of [2, 3]) {
         expect(await add(shard)).toMatchObject({ ok: true });
         for (const c of leaves ? [b] : [a, b]) await c.waitFor(patched(fn, n));
       }
       for (const c of [a, b]) c.close();
-      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
     });
   });
 
@@ -514,10 +514,10 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       await note("alice");
       await note("bob");
       const got = (qid: string) => c.frames.slice(from).flatMap((m) => (m.t === "snap" && m.qid === qid && "value" in m ? [m.value] : m.t === "patch" ? m.changes.flatMap((x) => (x.qid === qid && "value" in x ? [x.value] : [])) : []));
-      for (const qid of ["q1", "q2", "q3"]) await vi.waitFor(() => expect(got(qid).at(-1)).toEqual({ me: "bob", notes: ["secret of bob"] }));
+      for (const qid of ["q1", "q2", "q3"]) await vi.waitFor(() => expect(got(qid).at(-1)).toEqual({ me: "bob", notes: ["secret of bob"] }), SOON);
       expect(JSON.stringify(c.frames.slice(from))).not.toContain("alice");
       c.close();
-      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
     });
   });
 
@@ -534,7 +534,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       c.send({ t: "auth", token: "soon:alice:700000" });
       expect(await c.waitFor((m) => m.t === "err")).toMatchObject({ qid: `q${skip + 1}`, code: "internal" });
       expect(await add(shard)).toMatchObject({ ok: true });
-      await vi.waitFor(() => expect(c.frames.slice(from).filter((m) => m.t === "snap").map((m) => m.qid).sort()).toEqual(["q1", "q2"]));
+      await vi.waitFor(() => expect(c.frames.slice(from).filter((m) => m.t === "snap").map((m) => m.qid).sort()).toEqual(["q1", "q2"]), SOON);
       for (const m of c.frames.slice(from)) if (m.t === "snap" && "value" in m) expect(Number(m.value)).toBeGreaterThan(Number(first.value) + 50);
       c.close();
     });
@@ -565,7 +565,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       a.send({ t: "sub", qid: "n3", fn: "app:count", args: {} });
       b.send({ t: "sub", qid: "late", fn: "app:count", args: {} });
       expect(await b.waitFor(is("err"))).toMatchObject({ qid: "late", code: "internal" });
-      await vi.waitFor(() => expect(a.frames.filter((m) => m.t === "err" && m.qid === "n3")).toHaveLength(2));
+      await vi.waitFor(() => expect(a.frames.filter((m) => m.t === "err" && m.qid === "n3")).toHaveLength(2), SOON);
       await runInDurableObject(shardStub(shard), () => mend());
       expect(await add(shard)).toMatchObject({ ok: true });
       await a.waitFor((m) => ["count", "n3", "n19"].every((qid) => patched(qid, 3)(m)));
@@ -627,7 +627,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       await sleep(20);
       expect(c.frames.filter((m) => m.t === "err" && m.code === "duplicate_qid")).toEqual([]);
       c.close();
-      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
     });
   });
 });

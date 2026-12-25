@@ -100,7 +100,9 @@ await using t2 = emberTest({ schema, modules });  // waits for calls still runni
 
 ## Porting a convex-test suite: `@freecorps/ember-testing/convex-test`
 
-The `convex-test` API (0.0.76) over `emberTest`, so a Convex suite ports almost line by line:
+The `convex-test` API (0.0.76) over `emberTest`, so a Convex suite ports almost line by line.
+[`ember migrate convex`](https://github.com/freecorps/ember/blob/main/docs/migrate-from-convex.md#tests) does what there is to do
+in it, imports and installs of components:
 
 ```ts
 import { convexTest } from "@freecorps/ember-testing/convex-test";
@@ -143,7 +145,8 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   is kept when its Promise resolves and undone when it rejects, whatever it awaits. The harness's other calls (`t.query`,
   `t.mutation`, `t.action`, `t.fetch`, another `t.run`, a job whose timer fires) wait for it; inside the callback use its
   `ctx` (`ctx.runQuery`, `ctx.runMutation`), as `t.*` there is an error. `ctx.storage` has `store` and `get` as well as
-  what a mutation has. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
+  what a mutation has, and `get` gives a `Blob`, as Convex's (an action of the app gets Ember's file, as in production). A file
+  that the callback deletes can be read until it ends; on Convex it is gone at once. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
 - Differences: the db API is synchronous (`await ctx.db.get(id)` still works, handlers must be synchronous);
   `withIdentity({ name, email, ...claims })` becomes `{ subject, issuer, claims: { tokenIdentifier,
   name, email, ...claims } }` (issuer `https://convex.test`, a subject derived from the fields, as convex-test);

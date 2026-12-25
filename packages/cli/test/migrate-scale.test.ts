@@ -402,6 +402,16 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(review.filter((m) => m.startsWith("follow-limit: "))).toHaveLength(1);
     expect(followed).toBeLessThan(500_000);
   });
+  it("grows with the members that are read of what a parser gives, not with each of them times the uses of all", () => {
+    const parsed = (n: number) => `import { mutation, type MutationCtx } from "./_generated/server";
+async function save(ctx: MutationCtx, raw: string) { const input = JSON.parse(raw); ${Array.from({ length: n }, (_, i) => `if (input.k${i}) await ctx.db.patch(input.k${i}, { n: ${i} });`).join(" ")} return input.id; }
+const SAVES: Record<string, (ctx: MutationCtx, raw: string) => Promise<any>> = { one: async (ctx, raw) => await save(ctx, raw) };
+export const f = mutation({ args: {}, handler: async (ctx: MutationCtx, a: any) => await SAVES[a.kind]!(ctx, a.raw) });
+`;
+    const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": parsed(n) })) as [Work, Work];
+    expect([small, large].map((w) => w.manual)).toEqual([[], []]);
+    expect(large.followed / small.followed).toBeLessThan(5);
+  });
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
     ["caught calls, in an app that gives the ctx to a package (which stay)", allowed, /await Promise\.all\(ids\.map/g],

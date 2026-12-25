@@ -10,7 +10,7 @@ import { INDEX_SENDER } from "../src/index-sender.ts";
 import type { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { dirStub, gidxStub } from "../src/stubs.ts";
-import { shardStub } from "./helpers.ts";
+import { shardStub, SOON } from "./helpers.ts";
 
 const N = 32;
 const L = { p: DIR_PROTOCOL, n: N, incarnation: "inc-1" };
@@ -386,7 +386,7 @@ describe("what is void is deleted by the alarm", () => {
     expect(await alarm()).toBe(at);
     expect(await manage(b, { op: "forget", shard: "org:gone" })).toMatchObject({ answers: [true], busy: true });
     await idle(b);
-    await vi.waitFor(async () => expect([await rows(b, "SELECT * FROM _ember_gidx_sweep"), await alarm()]).toEqual([[], null]));
+    await vi.waitFor(async () => expect([await rows(b, "SELECT * FROM _ember_gidx_sweep"), await alarm()]).toEqual([[], null]), SOON);
     // Nor does a turn that finds nothing to do set one.
     await runInDurableObject(stub(b), (i: Shard) => i.alarm());
     expect(await alarm()).toBeNull();
@@ -403,7 +403,7 @@ describe("what is void is deleted by the alarm", () => {
     });
     expect(alarms).toBeLessThan(1000);
     await idle(b);
-    await vi.waitFor(async () => expect((await onStorage(stub(b), (s) => s.getAlarm()))! - Date.now()).toBeGreaterThan(GIDX_SWEEP_MS - 60_000));
+    await vi.waitFor(async () => expect((await onStorage(stub(b), (s) => s.getAlarm()))! - Date.now()).toBeGreaterThan(GIDX_SWEEP_MS - 60_000), SOON);
     expect(await rows(b, "SELECT id FROM _ember_gidx")).toEqual([["a"]]);
   });
 
@@ -416,7 +416,7 @@ describe("what is void is deleted by the alarm", () => {
     const next = await vi.waitFor(async () => {
       expect(log.mock.calls.flat().join()).toContain("index bucket 19 could not delete void entries");
       return (await onStorage(stub(b), (s) => s.getAlarm()))!;
-    });
+    }, SOON);
     expect(next - Date.now()).toBeGreaterThan(50_000);
     await onStorage(stub(b), (s) => (s.sql.exec("DROP TRIGGER no"), s.setAlarm(Date.now())));
     await idle(b);

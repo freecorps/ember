@@ -13,7 +13,7 @@ import { FAILED_PREFIX } from "../src/pull-failures.ts";
 import { HEAD_TTL_MS, resetPullHeads, STALENESS_MS, type Puller } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
-import { connect, hello, is } from "./helpers.ts";
+import { connect, hello, is, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
@@ -894,9 +894,9 @@ describe("targets pull under the test flag", () => {
         expect(await rpc(t).mutation(t, "t:command", {}, null)).toMatchObject({ ok: true });
         await expect.poll(() => sent, { timeout: 5_000 }).toEqual([1]);
       });
-      await expect.poll(() => runInDurableObject(stub(t), (_i, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_auth_commands").one().n)).toBe(0);
+      await expect.poll(() => runInDurableObject(stub(t), (_i, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_auth_commands").one().n), SOON).toBe(0);
       const p = (await puller(t))!;
-      await expect.poll(() => alarm(t)).toBe(p.dueAt);
+      await expect.poll(() => alarm(t), SOON).toBe(p.dueAt);
       // What the instance holds in memory is what storage has, after a turn, a send and a check's end.
       expect(await runInDurableObject(stub(t), (i: Shard) => (i as unknown as { storedAlarm: number | null }).storedAlarm)).toBe(p.dueAt);
       c.close();

@@ -6,6 +6,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import { replicationTargets, Shard } from "../src/index.ts";
+import { SOON, turns } from "./helpers.ts";
 import { probes, type ReplicaBoxInstance } from "./worker.ts";
 
 const HEALTHY = 10;
@@ -13,6 +14,7 @@ const CAP = 15_000;
 afterEach(() => {
   probes.replicaHangs.clear();
   probes.replicaSlow.clear();
+  probes.replicaHolds.clear();
   probes.replicaCut = 0;
   vi.restoreAllMocks();
 });
@@ -72,20 +74,32 @@ it("a target that takes 3 s is served, though its call is cut when the alarm ret
   await box.handle("slow");
   await until(() => got("ok") > 0 && got("slow") > 0);
   await new Promise((r) => setTimeout(r, 300));
-  probes.replicaDeliveries.length = 0;
+  probes.replicaDeliveries.length = probes.replicaCalls.length = 0;
+  const calls = () => probes.replicaCalls.filter((t) => t === "org:slow").length;
   // Alone: the alarm stays open for it.
   probes.replicaSlow.set("org:slow", 3_000);
   await box.handle("slow");
-  expect(await until(() => got("slow") > 0)).toBeLessThan(4_000);
-  expect(probes.replicaCut).toBe(0);
+  await until(() => got("slow") > 0);
+  // By its first call.
+  expect([got("slow"), calls(), probes.replicaCut]).toEqual([1, 1, 0]);
   // Not alone: a change of another organization ends that alarm, so its call is cut; once nothing else is due it is served.
+  let answer = () => {};
+  probes.replicaHolds.set("org:slow", new Promise((r) => (answer = r)));
   await box.handle("slow");
+  await until(() => calls() === 2);
   await new Promise((r) => setTimeout(r, 1_500));
+  const clock = turns();
   await box.handle("ok");
-  expect(await until(() => got("ok") > 0)).toBeLessThan(1_000);
+  await until(() => got("ok") > 0);
+  clock.stop();
+  // The slow one had not answered yet, and the other did not wait for it to be given up, 4 s after it was called.
+  expect([got("ok"), got("slow")]).toEqual([1, 1]);
+  expect(clock.n).toBeLessThan(20);
+  probes.replicaHolds.clear();
+  answer();
   await until(() => got("slow") > 1);
   expect([got("slow"), probes.replicaCut]).toEqual([2, 1]);
-  await vi.waitFor(() => runInDurableObject(box, (_b, s) => expect(replicationTargets(s.storage.sql, { target: "org:slow" })[0]).toMatchObject({ pending: 0, attempts: 0, dead: 0 })), 2_000);
+  await vi.waitFor(() => runInDurableObject(box, (_b, s) => expect(replicationTargets(s.storage.sql, { target: "org:slow" })[0]).toMatchObject({ pending: 0, attempts: 0, dead: 0 })), SOON);
 }, 60_000);
 
 it("profile sync: a turn takes one second of its rows, though each answers in time: an organization's change waits no longer", async () => {

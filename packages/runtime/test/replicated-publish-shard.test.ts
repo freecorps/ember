@@ -12,6 +12,7 @@ import { HEAD_KEY, REPLICAS_TEST_FLAG, decodeObject, replicasTest, type Head } f
 import { ADMIN_API_LEVEL, createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { config } from "./worker.ts";
+import { SOON } from "./helpers.ts";
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
 const tablesV1 = {
@@ -405,7 +406,7 @@ it("a half-saved transaction of global:main accepted by an operator starts a new
   expect(await gm().acceptPartialWrite("global:main", "ada")).toMatchObject({ ok: true });
   await gm().restoreAbort().catch(() => undefined);
   source = env.SHARD.get(gm().id); // the abort breaks the stub that saw it
-  await expect.poll(() => gm().status("global:main").then((s) => s.migrationError, () => "restarting")).toBeNull();
+  await expect.poll(() => gm().status("global:main").then((s) => s.migrationError, () => "restarting"), SOON).toBeNull();
   await settled();
   const after = await head();
   expect(after.tl[0]).toBeGreaterThan(before.tl[0]);

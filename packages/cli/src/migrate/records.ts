@@ -320,6 +320,15 @@ export class Records {
     const out = this.valuesSoFar(callee);
     return out?.length ? [...out] : undefined;
   }
+  /**
+   * The same of one that there may be none of: `spec.lends?.(input)`, where nobody gives `lends`. (Not where it goes round: what is
+   * known so far is not all.)
+   */
+  mayBe(callee: ts.Expression): FnNode[] | undefined {
+    let out: readonly FnNode[] | undefined;
+    const isCut = this.knots.isCut(() => void (out = this.values(callee, [])));
+    return !out || (isCut && !out.length) ? undefined : [...new Set(out)];
+  }
   /** `calledAt` for what is followed while another is asked for: none, where all that is known so far is that it goes round. */
   valuesSoFar(callee: ts.Expression, path: Path = []): readonly FnNode[] | undefined {
     const before = this.stop;
@@ -420,7 +429,7 @@ export class Records {
           const i = d && ts.isParameter(d) && ts.isIdentifier(d.name) && !d.dotDotDotToken && !d.initializer ? paramsOf(f).indexOf(d) : -1;
           if (i < 0) return to(r, path);
           const given = x.arguments[i];
-          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.references.isWritten(d!) || usesArguments(f) || (path.length && !this.intact(d!, path)) ? undefined : to(given, path);
+          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.references.isWritten(d!) || usesArguments(f) ? undefined : this.ifIntact(d!, path, to(given, path));
         };
         return fns ? all(fns.flatMap((f) => (isAsyncFn(f) || f.asteriskToken ? [undefined] : this.a.returnsOf(f).map((r) => (r ? back(f, r) : []))))) : undefined;
       }
@@ -457,7 +466,7 @@ export class Records {
     const from = ts.isForOfStatement(v.parent.parent) ? v.parent.parent.expression : v.initializer;
     if (!from) return undefined;
     const p: Key[] = [...(ts.isForOfStatement(v.parent.parent) ? [ITEM as Key] : []), ...keys, ...path];
-    return p.length && !this.intact(d, path) ? undefined : to(from, p);
+    return p.length ? this.ifIntact(d, path, to(from, p)) : to(from, p);
   }
   /** The method that gives each element of an array to its argument `i`: none for what is no array by its type. */
   eachOf(call: ts.CallExpression, i: number): string | undefined {
@@ -509,6 +518,10 @@ export class Records {
     });
     return all && this.intact(d, path) ? out : undefined;
   }
+  /** `fns`, the functions at `path` in what `d` was given, when nothing changes there. (Where they are not known, no use of it is looked at.) */
+  private ifIntact(d: ts.Declaration, path: Path, fns: readonly FnNode[] | undefined): readonly FnNode[] | undefined {
+    return fns && (!path.length || this.intact(d, path)) ? fns : undefined;
+  }
   /** Whether no method that is written in an object puts something else under `k` of it: `{ seats, close() { this.seats = none; } }`. */
   private keepsOwn(o: ts.ObjectLiteralExpression, k: Key): boolean {
     const path: Path = k === DEEP ? [DEEP] : [k, DEEP];
@@ -519,8 +532,11 @@ export class Records {
    * change: `desk.cache.rows.set(id, …)`, of `{ seats: () => …, cache }`.)
    */
   private intact(d: ts.Declaration, path: Path): boolean {
-    const open = path.findIndex((k) => k === ANY || k === DEEP);
-    if (!this.changes(d, [...(open < 0 ? path : path.slice(0, open)), DEEP]).size) return true;
+    const to = (is: (k: Key) => boolean): Path => ((i) => [...(i < 0 ? path : path.slice(0, i)), DEEP])(path.findIndex(is));
+    // (First all of a list, once for every member of what is in it: seldom does something change there.)
+    const all = to((k) => typeof k !== "string");
+    const at = to((k) => k === ANY || k === DEEP);
+    if (!this.changes(d, all).size || (at.length > all.length && !this.changes(d, at).size)) return true;
     this.stop ??= this.changedAt.get(d);
     return false;
   }

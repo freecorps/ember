@@ -16,7 +16,7 @@
 // the `book` of `checks` is there the `book` of what is given.
 // Not seen: a write by a key through plain `any` (`const loose: any = may; loose[key] = f`), which is how most apps fill a record.
 import ts from "typescript";
-import { type Analysis, isAsync, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, outerOf, skipOuter, writeOf } from "./analyze.ts";
 import { isLogicalWrite } from "./records.ts";
 
 /** A member of `of` is given `value`; `name` is undefined for one that is computed, `value` where it is not seen. */
@@ -25,16 +25,19 @@ interface Write {
   of: ts.Type;
   name: string | undefined;
   value: ts.Type | undefined;
+  /** What is written, where it is said there: `f` of `x.book = f`. */
+  by?: ts.Expression | undefined;
 }
 const isOpen = (t: ts.Type | undefined): boolean => !t || !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
 const isCalled = (t: ts.Type | undefined): boolean => !!t && (t.isUnion() ? t.types : [t]).some((x) => x.getCallSignatures().length > 0);
 
-/** Where a member gets another function. `isAnother`: the member of another object, that goes by the type of the first. */
+/** Where a member gets another function. `isAnother`: the member of another object, that goes by the type of the first; `hasOther`: there is one, also where the first is written. */
 interface Again {
   readonly at: ts.Node;
   readonly isAnother?: boolean;
   /** Each of those objects is a `new Proxy(...)`, written where the type is asked for. */
   readonly isProxied?: boolean;
+  readonly hasOther?: boolean;
 }
 
 export class MemberWrites {
@@ -54,11 +57,43 @@ export class MemberWrites {
       const key = name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : undefined;
       const isMember = key !== undefined && (ts.isObjectLiteralElement(d) || ts.isClassElement(d));
       const write = isMember ? (this.all ??= this.find()).find((w) => (w.name === undefined || w.name === key) && this.mayBe(w, d, key)) : undefined;
-      const other = isMember && !write ? (this.others ??= new Exchanges(this.a).all).get(d) : undefined;
-      at = write ? { at: write.at } : other ? { at: other, isAnother: true, isProxied: isProxy(other) } : null;
+      const other = isMember ? (this.others ??= new Exchanges(this.a).all).get(d) : undefined;
+      at = write ? { at: write.at, hasOther: !!other } : other ? { at: other, isAnother: true, hasOther: true, isProxied: isProxy(other) } : null;
       this.known.set(d, at);
     }
     return at ?? undefined;
+  }
+  private members: Map<string, Array<ts.Expression | FnNode>> | undefined;
+  /**
+   * Every function that may be called where `d`, a member that may be another (`of`), is named: its own, those that are written there,
+   * and those of the members of that name whose type is that of `d`. Undefined when one of them is not seen.
+   */
+  insteadOf(d: ts.Declaration): readonly FnNode[] | undefined {
+    const { a } = this;
+    const { checker } = a;
+    if (!this.members) {
+      const members = (this.members = new Map());
+      a.eachFile(function visit(n: ts.Node): void {
+        const is = ts.isMethodDeclaration(n) || ts.isGetAccessor(n) ? (n as FnNode) : ts.isPropertyAssignment(n) || ts.isPropertyDeclaration(n) ? n.initializer : ts.isShorthandPropertyAssignment(n) ? n.name : undefined;
+        const key = is && keyOf((n as ts.PropertyAssignment).name);
+        if (key !== undefined) members.set(key, [...(members.get(key) ?? []), is]);
+        ts.forEachChild(n, visit);
+      });
+    }
+    const name = keyOf((d as ts.PropertyAssignment).name);
+    const type = checker.getTypeAtLocation(d);
+    const out = new Set<FnNode>();
+    const add = (x: ts.Expression | FnNode | undefined): boolean => {
+      const t = x && checker.getTypeAtLocation(x);
+      if (t && !isOpen(t) && (!isCalled(t) || !checker.isTypeAssignableTo(t, type))) return true;
+      const f = !x || ts.isGetAccessor(x) ? undefined : isFnNode(x) ? x : a.functionOf(x);
+      if (f?.body) out.add(f);
+      return !!f?.body;
+    };
+    const own = a.fnOfDecl(d);
+    const all = [...(own ? [own] : []), ...((name !== undefined && this.members.get(name)) || [])].map(add);
+    const later = (this.all ??= this.find()).filter((w) => (w.name === undefined || w.name === name) && name !== undefined && this.mayBe(w, d, name));
+    return all.every(Boolean) && later.every((w) => add(w.by)) ? [...out] : undefined;
   }
   private mayBe({ of, name, value }: Write, d: ts.Declaration, key: string): boolean {
     const { checker } = this.a;
@@ -84,8 +119,8 @@ export class MemberWrites {
     const out: Write[] = [];
     // (`(may as any).book = f`: what `may` is.)
     const typeOf = (e: ts.Expression): ts.Type => checker.getTypeAtLocation(skipOuter(e));
-    const put = (to: ts.Expression, name: string | undefined, value: ts.Type | undefined): void => {
-      if (isOpen(value) || isCalled(value)) out.push({ at: outerOf(to).parent, of: typeOf(to), name, value });
+    const put = (to: ts.Expression, name: string | undefined, value: ts.Type | undefined, by?: ts.Expression): void => {
+      if (isOpen(value) || isCalled(value)) out.push({ at: outerOf(to).parent, of: typeOf(to), name, value, by });
     };
     /** Every member of `from`, which `to` is given. */
     const putAll = (to: ts.Expression, from: ts.Expression): void => {
@@ -98,7 +133,7 @@ export class MemberWrites {
     const visit = (n: ts.Node): void => {
       if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
         const to = writeOf(outerOf(n) as ts.Expression);
-        if (to !== undefined) put(n.expression, ts.isPropertyAccessExpression(n) ? n.name.text : nameIn(n.argumentExpression), to === "other" ? undefined : typeOf(to));
+        if (to !== undefined) put(n.expression, ts.isPropertyAccessExpression(n) ? n.name.text : nameIn(n.argumentExpression), to === "other" ? undefined : typeOf(to), to === "other" ? undefined : to);
       } else if (ts.isCallExpression(n)) {
         const callee = skipOuter(n.expression);
         const [to, by, ...rest] = n.arguments;
