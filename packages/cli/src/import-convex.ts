@@ -92,6 +92,8 @@ export interface ConvexImportReport {
   foreignIds: ForeignIds;
   stateFile: string | null;
   invalidFile: string | null;
+  /** Shards whose documents name files or bodies that they do not have: the same command sends those again. */
+  missing?: string[];
   /** The run stopped before the end (`stopAfterBatches`): run again to resume. */
   interrupted?: true;
 }
@@ -516,6 +518,13 @@ export async function finishImport(admin: AdminClient, shard: string): Promise<s
   return `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${ids}${f.count > f.ids.length ? ", ..." : ""}): import again from a snapshot or an export that has their bytes`;
 }
 
+/** What an import lacks at its end, in words, from the shards that said so; null: nothing. */
+export function importLacks(shards: readonly string[]): string | null {
+  if (!shards.length) return null;
+  const names = `${shards.slice(0, 10).join(", ")}${shards.length > 10 ? ", ..." : ""}`;
+  return `the import is not whole: the documents of ${shards.length} shard(s) name files or v.blob() bodies that the shard does not have (${names}; named above)`;
+}
+
 // ------------------------------------------------------------------------------------------------ state
 
 type ImportState = {
@@ -561,7 +570,8 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     const warnings = [...p.warnings, ...(await sampleCheck(snap, manifest, p.tables, tableOfId))];
     for (const w of warnings) log(`warning: ${w}`);
     const only = o.only?.length ? new Set(o.only) : null;
-    for (const t of only ?? []) if (!p.tables.includes(t)) throw new Error(`--only ${t}: not a table this snapshot imports (${p.tables.join(", ") || "none"})`);
+    const named = [...p.tables, ...(snap.storage ? ["_storage"] : [])]; // (`_storage`: the files alone, once the documents are there.)
+    for (const t of only ?? []) if (!named.includes(t)) throw new Error(`--only ${t}: not a table this snapshot imports (${named.join(", ") || "none"})`);
     const pipe = makePipeline(manifest, config, p.tables, undefined, tableOfId);
     const report: ConvexImportReport = {
       dryRun: !!o.dryRun,
@@ -771,6 +781,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         state.again = [...lacking].sort();
         save();
       }
+      if (lacking.size) report.missing = [...lacking].sort();
     }
     return report;
   } finally {

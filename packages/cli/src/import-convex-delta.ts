@@ -48,6 +48,8 @@ export interface ConvexDeltaReport {
   snapshot: { done: boolean; documents: number; skipped: number; orphans: number };
   deltas: { upserts: number; deletes: number; moved: number; ignored: number; orphans: number; rounds: number };
   invalid: number;
+  /** Shards whose documents name files that they do not have (no file comes this way), those of earlier runs included. */
+  missing?: string[];
   cursor: string | null;
   shards: string[];
   foreignIds: ForeignIds;
@@ -196,6 +198,8 @@ class Uploader {
   private readonly log: (l: string) => void;
   /** What each shard's last `finish` said of files it does not have. */
   private readonly missing = new Map<string, string | null>();
+  /** The shards that lack files, those of earlier runs included. */
+  readonly lacking = new Set<string>();
 
   private readonly manifest: SchemaManifest;
 
@@ -280,12 +284,15 @@ class Uploader {
     }
   }
 
-  async finish(): Promise<void> {
-    for (const shard of [...this.touched].sort()) {
+  /** `again`: also the shards that lacked something the last time, as a ZIP may have brought it since. */
+  async finish(again = false): Promise<void> {
+    for (const shard of [...new Set([...this.touched, ...(again ? this.lacking : [])])].sort()) {
       const missing = await finishImport(this.admin, shard);
       // With `--watch` each round ends here: said again only when it changed.
       if (missing && this.missing.get(shard) !== missing) this.log(`warning: ${missing}`);
       this.missing.set(shard, missing);
+      if (missing) this.lacking.add(shard);
+      else this.lacking.delete(shard);
     }
     this.touched.clear();
   }
@@ -332,6 +339,12 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       return true;
     };
     const up = new Uploader(new AdminClient(o.target), manifest, foreign(), !!o.strict, log);
+    // Kept between runs: one that has nothing new for such a shard still says that it lacks files.
+    for (const shard of JSON.parse(getMeta("missing") ?? "[]") as string[]) up.lacking.add(shard);
+    const finish = async (again?: boolean) => {
+      await up.finish(again);
+      setMeta("missing", JSON.stringify([...up.lacking].sort()));
+    };
     const report: ConvexDeltaReport = {
       snapshot: { done: false, documents: 0, skipped: 0, orphans: 0 },
       deltas: { upserts: 0, deletes: 0, moved: 0, ignored: 0, orphans: 0, rounds: 0 },
@@ -389,7 +402,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
         log(`${table}: snapshot imported`);
         warnUnsure(table);
       }
-      await up.finish();
+      await finish();
       setMeta("cursor", snapshot);
       setMeta("phase", "deltas");
     }
@@ -432,7 +445,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
         setMeta("cursor", cursor);
         if (!page.hasMore) break;
       }
-      await up.finish();
+      await finish(!o.watch);
       report.deltas.rounds++;
       log(`deltas: round ${report.deltas.rounds}, cursor ${cursor}`);
       for (const table of pipe.order) warnUnsure(table);
@@ -440,6 +453,8 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       await sleep(o.intervalMs ?? 5000, o.signal);
       if (o.signal?.aborted) break;
     }
+    if (o.watch) await finish(true);
+    if (up.lacking.size) report.missing = [...up.lacking].sort();
     report.cursor = cursor;
     report.invalid = up.invalid;
     report.shards = [...up.shards].sort();

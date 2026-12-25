@@ -2,7 +2,7 @@
 // repeats, against the engine's importer and collector in memory. The runtime's side of it is in import-convex.test.ts.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { createEngine, defineSchema, defineTable, EmberError, FileStore, makeConvexId, seededRandom, v, type ImportFileRow } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
@@ -10,6 +10,7 @@ import { loadProject, type Project } from "../src/config.ts";
 import { importEmber } from "../src/export.ts";
 import { importConvexDeltas } from "../src/import-convex-delta.ts";
 import type { ImportTarget } from "../src/import-convex.ts";
+import { main } from "../src/main.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -143,7 +144,75 @@ describe("a document whose file is gone", () => {
       return Response.json(pathname === "/api/list_snapshot" ? { values, hasMore: false, snapshot: ts, cursor: null } : { values, hasMore: false, cursor: ++ts });
     }) as typeof fetch;
     await importConvexDeltas({ project, target: s.target, deployment: "http://127.0.0.1:2", deployKey: "k", fresh: true, watch: true, intervalMs: 1, maxRounds: 4, convexFetch, log: (l) => void lines.push(l) });
-    expect(s.statuses.filter((x) => x === "finish 200")).toHaveLength(5);
+    expect(s.statuses.filter((x) => x === "finish 200")).toHaveLength(6); // (One for each round, and the end asks a shard that lacks files again.)
     expect(warnings()).toEqual([says, expect.stringContaining("name 2 file(s)")]);
+  });
+});
+
+describe("the exit code of an import that lacks files", () => {
+  /** `ember import ...`, with every call answered in memory. */
+  async function ember(s: ReturnType<typeof shard>, args: string[], convexFetch?: typeof fetch) {
+    const [cwd, real, key] = [process.cwd(), globalThis.fetch, process.env.CONVEX_DEPLOY_KEY];
+    const print = (["error", "log"] as const).map((k) => vi.spyOn(console, k).mockImplementation((l) => void lines.push(String(l))));
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => (String(input).startsWith(s.target.url + "/") ? s.target.fetch! : convexFetch!)(input, init)) as typeof fetch;
+    process.env.CONVEX_DEPLOY_KEY = "k";
+    process.chdir(root);
+    lines.length = 0;
+    try {
+      const code = await main(["import", ...args, "--url", s.target.url, "--admin-token", "t"]);
+      return [code, lines.filter((l) => /^(error|warning): the import/.test(l))];
+    } finally {
+      process.chdir(cwd);
+      globalThis.fetch = real;
+      if (key === undefined) delete process.env.CONVEX_DEPLOY_KEY;
+      else process.env.CONVEX_DEPLOY_KEY = key;
+      for (const p of print) p.mockRestore();
+    }
+  }
+  const lacks = (level: string) => [expect.stringMatching(new RegExp(`^${level}: the import is not whole: .* 1 shard\\(s\\) .*${SHARD}.*${level === "error" ? "--allow-missing" : "above\\)$"}`))];
+  beforeEach(() => rmSync(join(root, ".ember", "import"), { recursive: true, force: true }));
+
+  it.each(["ember", "convex"])("import %s: 1 with the documents written, 0 with --allow-missing, and a whole ZIP then sends the file", async (from) => {
+    const zip = from === "ember" ? zips : { bare: join(root, "convex-bare.zip"), whole: join(root, "convex-whole.zip") };
+    if (from === "convex") {
+      for (const [kind, path] of Object.entries(zip)) {
+        const w = new ZipWriter(path);
+        await w.add("_tables/documents.jsonl", `${JSON.stringify({ name: "notes", id: NOTES })}\n`);
+        await w.add("notes/documents.jsonl", `${JSON.stringify(doc)}\n`);
+        if (kind === "whole") {
+          await w.add("_storage/documents.jsonl", `${JSON.stringify({ _id: file, _creationTime: 1 })}\n`);
+          await w.add(`_storage/${file}`, "abc");
+        }
+        await w.close();
+      }
+    }
+    const s = shard();
+    expect(await ember(s, [from, zip.bare])).toEqual([1, lacks("error")]);
+    expect([s.notes(), lines.filter((l) => l === says)]).toEqual([1, [says]]);
+    expect(await ember(s, [from, zip.bare, "--allow-missing"])).toEqual([0, lacks("warning")]);
+    // Accepted, and still not done with: the same command asks the shard again.
+    expect(await ember(s, [from, zip.bare])).toEqual([1, lacks("error")]);
+    expect(await ember(s, [from, zip.whole, ...(from === "convex" ? ["--only", "_storage"] : [])])).toEqual([0, []]);
+    expect(s.has()).toEqual([file]);
+    // The files alone: the documents, which the app may have changed since, are not sent again.
+    if (from === "convex") expect(s.statuses.filter((x) => x === "batch 200")).toHaveLength(1);
+    expect(await ember(s, [from, zip.bare])).toEqual([0, []]);
+  });
+
+  it("import convex --from-deployment: also in a run with nothing new for the shard, until a ZIP brought the file", async () => {
+    const s = shard();
+    let ts = 10;
+    const convexFetch = (async (input: RequestInfo | URL) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === "/api/json_schemas") return Response.json({ notes: {} });
+      if (pathname === "/api/list_snapshot") return Response.json({ values: [{ ...doc, _table: "notes", _ts: ts }], hasMore: false, snapshot: ts, cursor: null });
+      return Response.json({ values: [], hasMore: false, cursor: ++ts });
+    }) as typeof fetch;
+    const deltas = (...more: string[]) => ember(s, ["convex", "--from-deployment", "https://convex.invalid", ...more], convexFetch);
+    expect(await deltas()).toEqual([1, lacks("error")]);
+    expect(await deltas()).toEqual([1, lacks("error")]);
+    expect(await deltas("--allow-missing")).toEqual([0, lacks("warning")]);
+    expect((await ember(s, ["ember", zips.whole]))[0]).toBe(0);
+    expect(await deltas()).toEqual([0, []]);
   });
 });
