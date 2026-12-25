@@ -467,4 +467,28 @@ describe("ember import convex", () => {
     const whole = await importConvex({ project, zip: p, target, log });
     expect([whole.files.imported, about(whole)]).toEqual([1, []]);
   }, 60_000);
+
+  // (The last one: the shards end with other documents than the tests above expect. Every stop, in memory: import-convex-stops.test.ts.)
+  it("another `route` stops the resume, and --fresh sends all to the new shards and leaves the old ones as they are (#813)", async () => {
+    const [old, now] = [`org:${orgs[0]!._id}`, `org:v2-${orgs[0]!._id}`];
+    const config = join(root, "ember", "import.config.ts");
+    const titles = async (shard: string) => ((await call("query", "tasks:byProject", { projectId: projects[0]!._id }, shard)) as Array<{ title: string }>).map((t) => t.title);
+    const sent = tasks.filter((_, i) => i % 3 === 0).map((t) => t.title);
+    await call("mutation", "tasks:rename", { id: tasks[3]!._id, title: "edited by the app" }, old);
+    const before = await titles(old);
+    writeFileSync(config, CONFIG.replaceAll('"org:"', '"org:v2-"'));
+    try {
+      await expect(importConvex({ project, zip, target, log })).rejects.toThrow(/`route` .* has changed since this import began: 21 document\(s\)/);
+      expect(await titles(now)).toEqual([]);
+      const r = await importConvex({ project, zip, target, log, fresh: true });
+      expect([await titles(now), await titles(old)]).toEqual([sent, before]);
+      expect(before).toContain("edited by the app");
+      expect(r.warnings.at(-1)).toContain("earlier runs sent 21 document(s) to 2 shard(s) that `route` no longer names for them");
+      expect(readFileSync(r.movedFile!, "utf8").trim().split("\n").length).toBe(21); // (With the one that was refused.)
+      // It asks the new shards alone.
+      expect(await verifyConvex({ project, zip, target, log })).toMatchObject({ ok: true });
+    } finally {
+      writeFileSync(config, CONFIG);
+    }
+  }, 60_000);
 });

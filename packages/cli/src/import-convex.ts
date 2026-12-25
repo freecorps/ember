@@ -5,11 +5,12 @@
 // Ember values (by the table's schema), `transform`, routing (`route`, or the parent's shard for `via` tables). The
 // import uploads the routed documents in batches to the shards (admin endpoints `import/*`), checkpointing a line
 // per table in a local state file; a later run resumes from it (routes of the lines already sent are recomputed by
-// reading them again, without uploading). Verify recomputes the same documents and compares counts and an
+// reading them again, without uploading). Where each document was sent is recorded too (import-record.ts): a run whose
+// `route` gives one another shard stops, and one with `--fresh` names the copies that stay behind. Verify recomputes the same documents and compares counts and an
 // order-independent hash per table and shard with what each shard holds.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { base64ToBytes, decodeJson, encodeJson, validate, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import {
@@ -33,6 +34,7 @@ import {
 } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
+import { SentRecord, type Place } from "./import-record.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { ZipReader, type ZipEntry } from "./zip.ts";
@@ -59,7 +61,7 @@ export interface ConvexImportOptions {
   strict?: boolean;
   /** Only these tables are uploaded (others are still read when a `via` child needs their routes). */
   only?: string[];
-  /** Ignore the state file of an earlier run and start over. */
+  /** Send every document again. A copy of one in a shard that `route` no longer names stays there, and is named (`movedFile`). */
   fresh?: boolean;
   log?: (line: string) => void;
   /** Documents / encoded bytes per batch (defaults 500 / 1.5 MB). */
@@ -94,6 +96,8 @@ export interface ConvexImportReport {
   foreignIds: ForeignIds;
   stateFile: string | null;
   invalidFile: string | null;
+  /** After a `--fresh` with another `route`: the documents that earlier runs sent to shards that it no longer names for them. */
+  movedFile?: string;
   /** Shards whose documents name files or bodies that they do not have: the same command sends those again. */
   missing?: string[];
   /** The run stopped before the end (`stopAfterBatches`): run again to resume. */
@@ -553,6 +557,7 @@ export function importLacks(shards: readonly string[]): string | null {
 
 // ------------------------------------------------------------------------------------------------ state
 
+type Left = { documents: number; shards: string[]; file: string };
 type ImportState = {
   version: 1;
   zip: { path: string; size: number; mtimeMs: number };
@@ -566,13 +571,16 @@ type ImportState = {
   finished: string[];
   /** Shards whose documents name files or bodies that they do not have: the next run sends those again, and no document that it has sent. */
   again?: string[];
+  /** The documents that earlier runs sent to shards that `route` no longer names. `file` names them. */
+  left?: Left | undefined;
 };
 
 function stateFiles(project: Project, zip: string, url: string) {
   const st = statSync(zip);
   const key = createHash("sha256").update(`${resolve(zip)}\n${st.size}\n${st.mtimeMs}\n${url}`).digest("hex").slice(0, 16);
   const dir = join(project.stateDir, "import");
-  return { dir, state: join(dir, `convex-${key}.json`), invalid: join(dir, `convex-${key}.invalid.jsonl`), zip: { path: resolve(zip), size: st.size, mtimeMs: st.mtimeMs } };
+  const at = (what: string) => join(dir, `convex-${key}.${what}`);
+  return { dir, state: at("json"), invalid: at("invalid.jsonl"), sent: at("sent.jsonl"), moved: (n: number) => at(`moved-${n}.jsonl`), zip: { path: resolve(zip), size: st.size, mtimeMs: st.mtimeMs } };
 }
 
 // ------------------------------------------------------------------------------------------------ import
@@ -584,6 +592,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
   if (!o.dryRun && !o.target) throw new Error("ember import convex: no target (pass --env or --url, or --dry-run)");
   const { manifest, config, documentSize } = await loadImport(o.project);
   const snap = await openConvexSnapshot(o.zip);
+  let record: SentRecord | null = null;
   try {
     const p = plan(snap, manifest, config);
     const prefixes = new Map(Object.entries(manifest.tables).map(([n, t]) => [t.idPrefix, n]));
@@ -613,23 +622,54 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     const admin = o.target ? new AdminClient(o.target) : null;
     const files = o.target ? stateFiles(o.project, o.zip, o.target.url) : null;
     let state: ImportState | null = null;
+    /** Whole or not at all: a stop never leaves half of it. */
+    const save = () => {
+      if (!state || !files) return;
+      writeFileSync(`${files.state}.tmp`, JSON.stringify(state, null, 2));
+      renameSync(`${files.state}.tmp`, files.state);
+    };
     if (files && !o.dryRun) {
       mkdirSync(files.dir, { recursive: true });
-      if (o.fresh) {
-        rmSync(files.state, { force: true });
-        rmSync(files.invalid, { force: true });
+      warnOfOthers(files, o.target!.url, log);
+      const old = existsSync(files.state) ? (JSON.parse(readFileSync(files.state, "utf8")) as ImportState) : null;
+      if (!old && existsSync(files.sent)) {
+        const aside = `${files.sent}.${Date.now()}.old`;
+        renameSync(files.sent, aside);
+        log(`warning: the state file of an earlier run of this import is gone, but not its record of where it sent each document. ${CANNOT_TELL}. The record is kept: ${aside}`);
       }
-      state = existsSync(files.state) ? (JSON.parse(readFileSync(files.state, "utf8")) as ImportState) : null;
-      if (state) {
+      const known = old && existsSync(files.sent) ? (record = await SentRecord.open(files.sent)) : null;
+      if (old && (known ? Object.entries(old.tables).some(([t, x]) => !known.covers(t, x.line)) : old.begun.length)) {
+        log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
+      }
+      const route = () => makePipeline(manifest, config, p.tables, undefined, tableOfId);
+      if (old && !o.fresh) {
+        state = old;
         const at = (k: string) => ({ shard: k.slice(0, k.lastIndexOf(" ")), table: k.slice(k.lastIndexOf(" ") + 1) });
         refuseCopies(manifest, (state.prepared ?? []).map(at));
+        if (known) await refuseMoved(snap, route(), known);
+        else record = SentRecord.create(files.sent);
         log(`resuming the import recorded in ${files.state} (--fresh starts over)`);
+      } else {
+        rmSync(files.invalid, { force: true });
+        state = { version: 1, zip: files.zip, url: o.target!.url, tables: {}, files: { line: 0, done: false, imported: 0 }, begun: [], prepared: [], finished: [] };
+        // (The new record takes the place of the old one after the state does: a stop in between leaves one that this `route` differs from.)
+        const next = SentRecord.create(known ? `${files.sent}.tmp` : files.sent);
+        record = next;
+        if (known) {
+          let n = 1;
+          while (existsSync(files.moved(n))) n++;
+          state.left = await planMoves(snap, route(), known, log, next, files.moved(n)).finally(() => known.close());
+        }
+        save();
+        if (known) renameSync(`${files.sent}.tmp`, files.sent);
       }
-      state ??= { version: 1, zip: files.zip, url: o.target!.url, tables: {}, files: { line: 0, done: false, imported: 0 }, begun: [], prepared: [], finished: [] };
       report.stateFile = files.state;
       report.invalidFile = files.invalid;
+      if (state.left) report.movedFile = state.left.file;
+    } else if (files && o.fresh && existsSync(files.sent)) {
+      record = await SentRecord.open(files.sent, true);
+      await planMoves(snap, makePipeline(manifest, config, p.tables, undefined, tableOfId), record, log);
     }
-    const save = () => state && files && writeFileSync(files.state, JSON.stringify(state, null, 2));
     const shards = new Set<string>(state?.begun ?? []);
     const begun = new Set<string>(state?.begun ?? []);
     const prepared = new Set<string>(state?.prepared ?? []);
@@ -682,6 +722,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         const b = buffers.get(shard);
         if (!b || !b.docs.length) return;
         buffers.delete(shard);
+        record!.flush();
         await begin(shard, table);
         // Before the documents that name them.
         await sendBodies(admin!, shard, b.bodies);
@@ -710,6 +751,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       };
       const checkpoint = (line: number, done: boolean) => {
         if (!ts) return;
+        record!.flush();
         Object.assign(ts, { line, done, imported: tr.imported, invalid: tr.invalid });
         save();
       };
@@ -719,6 +761,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         line++;
         const r = pipe.route(table, JSON.parse(text) as Record<string, unknown>);
         tr.read++;
+        if (sending && line > resumeAt && line > record!.end(table)) record!.add(table, line, [r.shard]);
         if (!r.shard) {
           if (r.why === "orphan") tr.orphans++;
           else tr.skipped++;
@@ -813,11 +856,119 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       }
       if (lacking.size) report.missing = [...lacking].sort();
     }
+    if (state?.left) {
+      report.warnings.push(leftText(state.left));
+      log(`warning: ${leftText(state.left)}`);
+    }
     return report;
   } finally {
+    (record as SentRecord | null)?.close();
     await snap.zip.close();
   }
 }
+
+/** Each line that `record` has, with its document's shard as `pipe` routes it now. `pipe`: one that has routed nothing. */
+async function* recorded(snap: ConvexSnapshot, pipe: Pipeline, record: SentRecord): AsyncGenerator<{ table: string; line: number; id: string; to: string | null; was: Place }> {
+  const has = record.tables();
+  const last = pipe.order.findLastIndex((t) => has.includes(t));
+  for (const table of pipe.order.slice(0, last + 1)) {
+    const end = record.end(table);
+    // (A parent is read to its end: its children's shards are its own.)
+    const all = pipe.parents.has(table);
+    if (!end && !all) continue;
+    const place = record.reader(table);
+    let line = 0;
+    for await (const text of snap.zip.lines(snap.tables.get(table)!)) {
+      if (++line > end && !all) break;
+      const r = pipe.route(table, JSON.parse(text) as Record<string, unknown>);
+      const was = place(line);
+      if (was) yield { table, line, id: String(r.doc._id), to: r.shard, was };
+    }
+  }
+}
+
+const CANNOT_TELL = "This run cannot tell whether `route` has changed since; if it has, documents may be in two shards when it ends";
+
+/** Says that this environment has an import that this run cannot compare with: a run is known again by its file's path, size and time alone. */
+function warnOfOthers(files: ReturnType<typeof stateFiles>, url: string, log: (l: string) => void): void {
+  for (const f of readdirSync(files.dir)) {
+    const key = /^(convex-[0-9a-f]{16})\.(json|sent\.jsonl)$/.exec(f);
+    const state = key && join(files.dir, `${key[1]}.json`);
+    if (!state || state === files.state) continue;
+    if (key[2] === "json") {
+      let other: Partial<ImportState> = {};
+      try {
+        other = JSON.parse(readFileSync(state, "utf8")) as Partial<ImportState>;
+      } catch {}
+      if (other.url === url && other.begun?.length) log(`warning: ${other.zip?.path ?? "another file"} was imported into this environment before (${state}), and it is another file than this one, or was changed since. ${CANNOT_TELL}`);
+    } else if (!existsSync(state)) log(`warning: ${join(files.dir, f)} is the record of an import whose state file is gone. If it was into this environment: ${CANNOT_TELL[0]!.toLowerCase()}${CANNOT_TELL.slice(1)}`);
+  }
+}
+
+const NAMED = 5;
+const where = (shard: string | null) => (shard === null ? "no shard" : JSON.stringify(shard));
+const some = (all: string[]) => `${all.slice(0, 20).join(", ")}${all.length > 20 ? `, and ${all.length - 20} more` : ""}`;
+
+/** Refuses a run whose `route` gives a document another shard than the one an earlier run sent it to. Before anything is sent. */
+async function refuseMoved(snap: ConvexSnapshot, pipe: Pipeline, record: SentRecord): Promise<void> {
+  let n = 0;
+  const named: string[] = [];
+  for await (const { table, id, to, was } of recorded(snap, pipe, record)) {
+    if (was[0] === to) continue;
+    if (n++ < NAMED) named.push(`${table} ${id}: ${where(was[0])}, now ${where(to)}`);
+  }
+  if (!n) return;
+  throw new Error(
+    `\`route\` (or \`transform\`) in ember/import.config.ts has changed since this import began: ${n} document(s) that it recorded have another shard now (${named.join("; ")}${n > NAMED ? "; ..." : ""}). Nothing was sent. ` +
+      `Put the earlier one back to go on, or run it with --fresh: every document is then sent to the shard that it has now, over what the app changed there, and the copies in the old shards stay, named in a file. For an environment that nobody uses yet, a new, empty one is the clean way`,
+  );
+}
+
+/**
+ * The documents of `old` that a `--fresh` leaves in a shard which `route` no longer names: how many they are is said, before anything is
+ * sent, and `path` names each. `record` gets the new shard of every document of `old`, and those that it was sent to before. (`--dry-run` has neither.)
+ */
+async function planMoves(snap: ConvexSnapshot, pipe: Pipeline, old: SentRecord, log: (l: string) => void, record?: SentRecord, path?: string): Promise<Left | undefined> {
+  const counts = new Map<string, Map<string, number>>();
+  let documents = 0;
+  let out = "";
+  const write = () => {
+    if (path && out) appendFileSync(path, out);
+    out = "";
+  };
+  for await (const { table, line, id, to, was } of recorded(snap, pipe, old)) {
+    const from = [...new Set(was)].filter((s): s is string => s !== null && s !== to);
+    record?.add(table, line, [to, ...from]);
+    if (!from.length) continue;
+    documents++;
+    out += `${JSON.stringify({ table, id, to, from })}\n`;
+    if (out.length > 1_000_000) write();
+    let c = counts.get(table);
+    if (!c) counts.set(table, (c = new Map()));
+    for (const s of from) c.set(s, (c.get(s) ?? 0) + 1);
+  }
+  write();
+  for (const [table, from] of counts) log(`${table}: \`route\` no longer names a shard that earlier runs sent documents to (${some([...from].map(([s, n]) => `${s}: ${n}`))})`);
+  for (const t of old.tables()) {
+    if (pipe.order.includes(t)) continue;
+    const place = old.reader(t);
+    for (let line = 1; record && line <= old.end(t); line++) {
+      const was = place(line);
+      if (was) record.add(t, line, was);
+    }
+    log(`warning: ${t}: the table is not imported now, and what earlier runs sent of it (${old.end(t)} line(s) read) stays where it is`);
+  }
+  record?.flush();
+  if (!documents) return undefined;
+  log(`warning: --fresh sends these ${documents} document(s) to the shards that they have now, and deletes none: the old copies stay. What the app changed or created in the old shards is not in the new ones`);
+  if (!path) return undefined;
+  log(`they are named in ${path}`);
+  return { documents, shards: [...new Set([...counts.values()].flatMap((c) => [...c.keys()]))].sort(), file: path };
+}
+
+const leftText = (l: Left): string =>
+  `earlier runs sent ${l.documents} document(s) to ${l.shards.length} shard(s) that \`route\` no longer names for them (${some(l.shards)}). They are still there, but for any that the shard refused then: one that has another shard now is in two. ` +
+  `${l.file} names each, with its shards. The import deletes none. For an environment that nobody uses yet, import into a new, empty one; else delete them there with a mutation of the app, once you know that the app needs nothing of them`;
 
 function shapeHasFileFields(shape: Shape): boolean {
   return collectFilesShapes(shape);
