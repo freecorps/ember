@@ -40,6 +40,7 @@
  * nothing about who wrote the payload: anyone holding that DEK can write one that opens. A signed grant (PR 3)
  * authenticates how the caller obtained the DEK, not the writer of a payload under it.
  */
+import { areBodyNames } from "@freecorps/ember-server";
 import { decodeJson, encodeJsonStable, v, type FileId } from "@freecorps/ember-values";
 import { E2EE_ALG, E2EE_LIMITS, E2EE_WK_LENGTH, E2EE_WKMS, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
 import { assertAnyBytes, assertBytes, decryptFailed, fail, guard, guardAsync, guardRead, invalidAad, invalidEnvelope, invalidInput, unsupported, type DecryptFailedInfo } from "./errors.ts";
@@ -373,6 +374,8 @@ export type SealEnvelopeOptions = {
   fields: Record<string, unknown>;
   /** FileIds referenced inside `fields` (kept in clear for refcounts, bound in the AAD). Sorted and deduplicated. */
   files?: readonly string[];
+  /** The sealed bodies whose descriptors are in `fields`: by field, the id in the body's header (base64url). In clear, not bound. */
+  bodies?: Readonly<Record<string, string>>;
   gid?: string;
   fv?: string;
   provider?: CryptoProvider;
@@ -385,7 +388,7 @@ export type SealEnvelopeOptions = {
 export async function sealEnvelope(options: SealEnvelopeOptions): Promise<E2eeEnvelope> {
   if (typeof options !== "object" || options === null) throw invalidInput("envelope", "type");
   const o = guardRead(
-    () => ({ doc: options.doc, scope: options.scope, epoch: options.epoch, key: options.key as unknown, fields: options.fields as unknown, files: options.files as unknown, gid: options.gid as unknown, fv: options.fv as unknown, provider: options.provider }),
+    () => ({ doc: options.doc, scope: options.scope, epoch: options.epoch, key: options.key as unknown, fields: options.fields as unknown, files: options.files as unknown, bodies: options.bodies && { ...options.bodies }, gid: options.gid as unknown, fv: options.fv as unknown, provider: options.provider }),
     () => invalidInput("envelope", "type"),
   );
   const { scope, epoch, gid, fv } = o;
@@ -415,6 +418,10 @@ export async function sealEnvelope(options: SealEnvelopeOptions): Promise<E2eeEn
     if (files.length > 0) envelope.files = files as FileId[];
     if (gid !== undefined) envelope.gid = gid as string;
     if (fv !== undefined) envelope.fv = fv as string;
+    if (o.bodies) {
+      if (!areBodyNames(o.bodies)) throw invalidInput("envelope", "format");
+      envelope.bodies = o.bodies;
+    }
     return envelope;
   } finally {
     zeroize(key.bytes, dek, keys?.encKey, keys?.commitKey, plaintext);
@@ -474,7 +481,7 @@ export function envelopeContext(doc: E2eeDocContext, envelope: E2eeEnvelope): Aa
   return { shard: doc.shard, table: doc.table, docId: doc.docId, scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm, files: envelope.files };
 }
 
-const ENVELOPE_KEYS: ReadonlySet<string> = new Set(["__e2ee", "alg", "scope", "epoch", "wk", "wkm", "gid", "iv", "ct", "kc", "files", "fv"]);
+const ENVELOPE_KEYS: ReadonlySet<string> = new Set(["__e2ee", "alg", "scope", "epoch", "wk", "wkm", "gid", "iv", "ct", "kc", "files", "fv", "bodies"]);
 
 /**
  * Reads every known field of `x` once: strings as they are, byte fields and `files` copied (the caller keeps no
@@ -515,6 +522,9 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
       });
       if (copied.some((f) => typeof f !== "string")) throw invalidEnvelope("shape");
       out[k] = copied;
+    } else if (k === "bodies" && typeof value === "object" && value !== null) {
+      // Its values: strings of one form (`isE2eeEnvelope`), so no caller object goes on here either.
+      out[k] = Object.freeze(read(() => ({ ...(value as object) })));
     } else if ((typeof value === "object" && value !== null) || typeof value === "function") {
       // Every other field is a primitive (string or number): no caller object goes past this point.
       throw invalidEnvelope("shape");

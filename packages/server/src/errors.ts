@@ -37,6 +37,8 @@ export type EmberErrorCode =
   | "BlobTooLarge"
   /** An object written to a `v.blob()` field that is no reference this mutation has read from a document of the shard. */
   | "BlobRefUnknown"
+  /** An envelope (`.e2ee()`) without the key of a body its document refers to: the body was replaced since the client read it. Read again and repeat. */
+  | "E2eeBodyConflict"
   /** The shard holds as many bytes of `v.blob()` bodies as may wait for their copy to R2. Nothing was written: retry later. */
   | "BlobBacklogFull"
   /** Export or import of a shard with `v.blob()` fields by a caller that does not say it knows them (an older CLI). */
@@ -331,6 +333,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "DocumentTooLarge",
   "BlobTooLarge",
   "BlobRefUnknown",
+  "E2eeBodyConflict",
   "LimitExceeded",
   "IndexNotReady",
   "MigrationRefused",

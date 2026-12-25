@@ -93,6 +93,8 @@ export type ErrorCode =
   | "DocumentTooLarge"
   | "BlobTooLarge"
   | "BlobRefUnknown"
+  /** An envelope (`.e2ee()`) without the key of a body its document refers to: the body was replaced since it was read */
+  | "E2eeBodyConflict"
   | "BlobBacklogFull"
   /** A write would grow a `.replicated()` group past the pull layout's cap (#220) */
   | "LimitExceeded"

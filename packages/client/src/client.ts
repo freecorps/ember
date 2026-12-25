@@ -3364,7 +3364,7 @@ export class EmberClient {
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
     const fn = getFunctionName(ref);
-    return (await this.out("action", fn, shard, await this.http("action", fn, a, shard, by))) as A["_returnType"];
+    return (await this.out("action", fn, shard, await this.http("action", fn, this.px?.actionArgs?.(a, { kind: "action", fn, shard }) ?? a, shard, by))) as A["_returnType"];
   }
 
   // ---------------------------------------------------------------------------------------------- optimistic view

@@ -243,6 +243,9 @@ export { BLOB_GRACE_MS, refsOf, shapeHasBlobs, BLOB_KEEP_BYTES, BLOB_MAX_BYTES, 
 export * from "./blob-bodies.ts";
 export * from "./files.ts";
 export { isStorageId } from "./storage-ids.ts";
+/** @internal The id in the header of a sealed body: the one rule of the engine and of `@freecorps/ember-e2ee/blobs`. */
+export { sealedBodyId } from "./e2ee-bodies.ts";
+export { areBodyNames } from "./e2ee-names.ts";
 export type * from "./actionFiles.ts";
 export type * from "./actionBrowser.ts";
 export {

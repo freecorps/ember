@@ -91,7 +91,7 @@ export function ambiguousBlob(shapes: readonly Shape[], at = ""): string | undef
  */
 export function checkTableBlobs(
   table: string,
-  t: { document: ObjectShape; variants?: readonly ObjectShape[]; indexes: readonly IndexSpec[]; shard?: string; replicated: boolean; encrypted: readonly string[] },
+  t: { document: ObjectShape; variants?: readonly ObjectShape[]; indexes: readonly IndexSpec[]; shard?: string; replicated: boolean; encrypted: readonly string[]; unfinished?: boolean },
 ): void {
   const fields = blobFields(t.document);
   if (!fields.length) return;
@@ -99,8 +99,11 @@ export function checkTableBlobs(
   if (t.replicated) throw new Error(`${where} is a v.blob(): a .replicated() table cannot have one (its body stays in global:main, and the copies in the other shards would refer to nothing)`);
   const mixed = ambiguousBlob(t.variants ?? [t.document]);
   if (mixed !== undefined) throw new Error(`Table ${table}: ${mixed} is a v.blob() in one place and another type in another (two variants of the table, members of a union, or a v.any() around it), so nothing says whether a value there is a body: give the field another name, or make it a v.blob() in all of them`);
-  const sealed = t.encrypted.find((f) => fields.includes(f));
-  if (sealed !== undefined) throw new Error(`Table ${table}: ${sealed} has a v.blob(), which .e2ee() cannot encrypt yet: leave it out of the encrypted fields, or seal the body as a file (@freecorps/ember-e2ee/files)`);
+  const sealed = t.encrypted.filter((f) => fields.includes(f));
+  if (sealed.length && !t.unfinished) throw new Error(`Table ${table}: ${sealed[0]} has a v.blob(), which .e2ee() cannot encrypt yet: leave it out of the encrypted fields, or seal the body as a file (@freecorps/ember-e2ee/files)`);
+  // (Each body has its own key, which the envelope has by the field's name.)
+  const inside = sealed.find((f) => !membersOf(t.document.fields[f]!.shape).every((s) => s.kind === "blob" || s.kind === "null"));
+  if (inside !== undefined) throw new Error(`Table ${table}: ${inside} has a v.blob() inside another type, which .e2ee() cannot encrypt: make the body a field of its own (it may be optional or nullable), or seal it as a file (@freecorps/ember-e2ee/files)`);
   const isBody = (path: string) => {
     const f = shapeAtPath(t.document, path);
     return f !== undefined && shapeHasBlobs(f.shape);
@@ -213,16 +216,36 @@ export function refsOf(document: ObjectShape): (doc: unknown) => string[] {
 /** New content of a field, before its row is written. */
 type NewBlob = { bytes: Uint8Array; type: string };
 
+/**
+ * The bodies of the documents a transaction has read or written: the only references it may write. By id, the id in the header
+ * of a body that a client sealed (e2ee-bodies.ts), `CLEAR_BODY`, or "" when that is not known: an envelope does not name it, or
+ * two documents say different things of it.
+ */
+export type KnownBodies = Map<string, string>;
+/** (No id of a sealed body: those have 22 characters.) */
+export const CLEAR_BODY = "clear";
+
 /** What a transaction knows of blobs. */
 export type BlobTx = {
   /** The blobs whose last reference it took away: until it ends, it may give one another. */
   let: Set<string>;
-  /** The blobs of the documents it has read or written: the only references it may write. */
-  read: Set<string>;
+  read: KnownBodies;
   /** The bytes of the bodies it wrote, also those a savepoint undid (as the other counters). */
   bytes: number;
 };
-export const newBlobTx = (): BlobTx => ({ let: new Set(), read: new Set(), bytes: 0 });
+export const newBlobTx = (): BlobTx => ({ let: new Set(), read: new Map(), bytes: 0 });
+
+/** Notes the bodies of `doc`. `bodyAt`: what the one at a path is (none: the table has no `.e2ee()`, so all are clear). */
+export function noteBodies(known: KnownBodies, plan: BlobPlan, doc: unknown, bodyAt?: (path: string) => string): void {
+  mapBlobs(plan, doc, (x, path) => {
+    const id = idIn(x);
+    if (id !== undefined) {
+      const is = bodyAt ? bodyAt(path) : CLEAR_BODY;
+      known.set(id, (known.get(id) ?? is) === is ? is : "");
+    }
+    return x;
+  });
+}
 
 /** The bytes that wait for their copy, as this shard's engine knows them. Undefined: not counted yet. */
 export type BlobBacklog = {
@@ -303,9 +326,10 @@ export class BlobStore {
 
   /**
    * `value` (a document's fields, or some of them) with a reference in place of each new body, and each reference given checked.
-   * Writes nothing yet: `count` does, with the document's row.
+   * Writes nothing yet: `count` does, with the document's row. `sealed`: the fields whose references are to sealed bodies (the
+   * document gets an envelope); at any other place the body must be a clear one.
    */
-  prepare(plan: BlobPlan, value: unknown, now: number, wrote: (bytes: number) => void): unknown {
+  prepare(plan: BlobPlan, value: unknown, now: number, wrote: (bytes: number) => void, sealed?: ReadonlyMap<string, unknown>): unknown {
     this.made = new Map();
     return mapBlobs(plan, value, (x, path) => {
       if (typeof x === "string" || x instanceof Uint8Array || x instanceof ArrayBuffer) {
@@ -321,7 +345,11 @@ export class BlobStore {
         return { id, size };
       }
       if (typeof x !== "object") throw new EmberError("ValidationError", `${path}: a v.blob() takes a string, bytes (Uint8Array or ArrayBuffer) or a reference read in this mutation, got ${typeof x}`, { path });
-      return this.known(x, path);
+      const ref = this.known(x, path);
+      if (!sealed?.has(path) && this.tx.read.get(ref.id) !== CLEAR_BODY) {
+        throw new EmberError("ValidationError", `${path}: that body was sealed by a client (.e2ee()), and nothing here would hold its key: write its content instead of the reference`, { path });
+      }
+      return ref;
     });
   }
 
@@ -339,13 +367,8 @@ export class BlobStore {
     return { id: id!, size: Number(row.size) };
   }
 
-  /** The references of `doc` may be written from now on. */
-  saw(plan: BlobPlan, doc: unknown): void {
-    for (const id of blobIds(plan, doc)) this.tx.read.add(id);
-  }
-
   /** The counts of a document's change, and the bodies `prepare` made for it, in the transaction of its row. */
-  count(table: string, plan: BlobPlan, before: unknown, after: unknown, now: number): void {
+  count(table: string, plan: BlobPlan, before: unknown, after: unknown, now: number, bodyAt?: (doc: Record<string, unknown>, path: string) => string): void {
     const { made } = this;
     this.made = new Map();
     const deltas = new Map<string, number>();
@@ -368,7 +391,8 @@ export class BlobStore {
         if (r && !Number(r.refcount)) this.tx.let.add(id);
       }
     }
-    if (after) this.saw(plan, after);
+    // The references of `after` may be written from now on.
+    if (after) noteBodies(this.tx.read, plan, after, bodyAt && ((path) => bodyAt(after as Record<string, unknown>, path)));
   }
 
   /** `n` more references to a body that is there and not gone (`goneUpTo`). Whether it is. */

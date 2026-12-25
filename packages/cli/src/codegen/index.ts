@@ -15,7 +15,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, withProjectionTables, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, returnTables, isTriggersDefinition, resolveTriggers, shapeHasBlobs, splitFunctionName, withProjectionTables, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
 import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
@@ -839,22 +839,24 @@ export const internal = ref([]);
 `;
 
 /** An object type's text with `extra` member lines added (`shapeToTs` of an object, then these before its `}`). */
-function withMembers(shape: ObjectShape, indent: string, extra: string[]): string {
-  if (!extra.length) return shapeToTs(shape, indent);
+function withMembers(shape: ObjectShape, indent: string, extra: string[], blob?: typeof BLOB_CONTENT): string {
+  if (!extra.length) return shapeToTs(shape, indent, blob);
   const inner = indent + "  ";
-  const text = Object.keys(shape.fields).length ? shapeToTs(shape, indent) : `{\n${indent}}`;
+  const text = Object.keys(shape.fields).length ? shapeToTs(shape, indent, blob) : `{\n${indent}}`;
   return `${text.slice(0, text.length - indent.length - 1)}${extra.map((l) => `${inner}${l}\n`).join("")}${indent}}`;
 }
 
 /**
  * The stored document type of an `.e2ee()` table (docs/design/e2ee.md §4.3, the same as the server's `DataModel`):
- * "required" has the fields in clear and `_e2ee`; "optional" is the document in clear | the encrypted one.
+ * "required" has the fields in clear and `_e2ee`; "optional" is the document in clear | the encrypted one. An encrypted
+ * `v.blob()` stays in both, optional: the reference to its sealed body.
  */
 function e2eeDocTs(withSystem: ObjectShape, e: E2eeManifest, indent: string): string {
   const encrypted = new Set(e.fields);
   const blind = Object.keys(e.blindIndexes ?? {}).map((b) => `${propKey(`_bi_${b}`)}?: string;`);
   const clear: ObjectShape = { kind: "object", fields: Object.fromEntries(Object.entries(withSystem.fields).filter(([k]) => !encrypted.has(k))) };
-  const sealed = withMembers(clear, indent, [...(e.mode === "optional" ? e.fields.map((f) => `${propKey(f)}?: undefined;`) : []), "_e2ee: E2eeEnvelope;", ...blind]);
+  const absent = e.fields.flatMap((f) => (shapeHasBlobs(withSystem.fields[f]!.shape) ? [`${propKey(f)}?: BlobRef;`] : e.mode === "optional" ? [`${propKey(f)}?: undefined;`] : []));
+  const sealed = withMembers(clear, indent, [...absent, "_e2ee: E2eeEnvelope;", ...blind]);
   if (e.mode === "required") return sealed;
   return `${withMembers(withSystem, indent, ["_e2ee?: undefined;", ...blind])} | ${sealed}`;
 }
@@ -923,11 +925,12 @@ const E2EE_TYPES_DTS = `
 export type E2eeEnvelope = ${shapeToTs(e2eeEnvelopeValidator.shape)};
 /**
  * The arguments of a \`mutation({ e2ee: { table } })\` (docs/design/e2ee.md §4.3): in clear, or the \`Sealed\` ones sealed
- * in \`_e2ee\` (with the table's blind indexes); a "required" table takes the sealed form only.
+ * in \`_e2ee\` (with the table's blind indexes); a "required" table takes the sealed form only. The \`Bodies\` among them
+ * (\`v.blob()\`) are there as sealed bytes; \`null\` removes the document's, and nothing keeps it.
  */
-export type E2eeArgs<Plain, Mode extends "optional" | "required", Sealed extends string, Blind extends string = never> =
+export type E2eeArgs<Plain, Mode extends "optional" | "required", Sealed extends string, Blind extends string = never, Bodies extends string = never> =
   | (Mode extends "required" ? never : Plain & { _e2ee?: undefined })
-  | (Omit<Plain, Sealed> & { [K in Sealed & keyof Plain]?: undefined } & { _e2ee: E2eeEnvelope } & { [K in Blind]?: string });
+  | (Omit<Plain, Sealed> & { [K in Sealed & keyof Plain]?: K extends Bodies ? Uint8Array | null : undefined } & { _e2ee: E2eeEnvelope } & { [K in Blind]?: string });
 `;
 
 /** The plaintext documents of the \`.e2ee()\` tables: the client hook (PR 5) maps \`Doc\` to \`PlainDoc\`. */
@@ -1053,12 +1056,27 @@ export function apiDts(
     const fnIndent = "  ".repeat(modPath.split("/").length + 1);
     const info = infos.get(f.name);
     const plainArgs = f.args ? shapeToTs(f.args, fnIndent, BLOB_CONTENT) : "{}";
-    const e2ee = f.e2ee && (manifest.schema.tables as Record<string, { e2ee?: E2eeManifest }>)[f.e2ee.table]?.e2ee;
+    const tableOf = (name: string) => (manifest.schema.tables as Record<string, { document: ObjectShape; e2ee?: E2eeManifest }>)[name]!;
+    const e2ee = f.e2ee && tableOf(f.e2ee.table)?.e2ee;
     const union = (xs: string[]) => (xs.length ? xs.map((x) => JSON.stringify(x)).join(" | ") : "never");
     // `mutation({ e2ee })`: the wire arguments (in clear or sealed); `E2ee<...>` keeps the plaintext ones for the client plugin.
+    const bodies = e2ee ? f.e2ee!.fields.filter((x) => shapeHasBlobs(tableOf(f.e2ee!.table).document.fields[x]!.shape)) : [];
     const args = e2ee
-      ? `E2eeArgs<${plainArgs}, ${JSON.stringify(e2ee.mode)}, ${union(f.e2ee!.fields)}, ${union(Object.keys(e2ee.blindIndexes ?? {}).map((b) => `_bi_${b}`))}>`
+      ? `E2eeArgs<${plainArgs}, ${JSON.stringify(e2ee.mode)}, ${union(f.e2ee!.fields)}, ${union(Object.keys(e2ee.blindIndexes ?? {}).map((b) => `_bi_${b}`))}${bodies.length ? `, ${union(bodies)}` : ""}>`
       : plainArgs;
+    // A body in clear for the plugin: new content, the document's own (its key goes in the new envelope), or `null` to remove it.
+    const e2eePlainArgs = !bodies.length
+      ? plainArgs
+      : withMembers(
+          { kind: "object", fields: Object.fromEntries(Object.entries(f.args!.fields).filter(([k]) => !bodies.includes(k))) },
+          fnIndent,
+          bodies.map((k) => {
+            const removable = tableOf(f.e2ee!.table).document.fields[k]!;
+            const none = removable.optional || removable.shape.kind === "union";
+            return `${propKey(k)}${f.args!.fields[k]!.optional ? "?" : ""}: ${BLOB_CONTENT} | BlobRef${none ? " | null" : ""};`;
+          }),
+          BLOB_CONTENT,
+        );
     const ret = f.returns ? shapeToTs(f.returns, fnIndent) : (info?.returns ?? "unknown").split("\n").join("\n" + fnIndent);
     const errs = (f.errors ?? []).filter((c) => knownErrors.has(c));
     const errText = errs.length ? errs.map((c) => `E.${c}`).join(" | ") : "never";
@@ -1067,7 +1085,7 @@ export function apiDts(
       : f.shard.fromClaim !== undefined
         ? ` & OnClaimShard<${JSON.stringify(f.shard.kind)}, ${JSON.stringify(f.shard.fromClaim)}>`
         : ` & OnShard<${JSON.stringify(f.shard.kind)}${f.shard.fromArg ? `, ${JSON.stringify(f.shard.fromArg)}` : ""}>`;
-    const onE2ee = e2ee ? ` & E2ee<${JSON.stringify(f.e2ee!.table)}, ${plainArgs}>` : "";
+    const onE2ee = e2ee ? ` & E2ee<${JSON.stringify(f.e2ee!.table)}, ${e2eePlainArgs}>` : "";
     const text = `${ALIAS[f.visibility]![f.type]}<${args}, ${ret}, ${errText}>${onShard}${onE2ee}`;
     if (e2ee) anyE2ee = true;
     contracts.set(f.name, text.replace(new RegExp(`\\n${fnIndent}`, "g"), "\n"));

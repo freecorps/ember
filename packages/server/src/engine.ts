@@ -10,7 +10,7 @@ import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIn
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader } from "./blob-bodies.ts";
-import { blobIds, blobPlan, BlobStore, newBlobTx, type BlobBacklog, type BlobPlan } from "./blobs.ts";
+import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -38,6 +38,7 @@ import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
+import { bodyAt, checkBodies, keptBodies } from "./e2ee-bodies.ts";
 import { Importer } from "./importer.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
 import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, keyColumn, layoutOf, tableLayout, type Layout } from "./layout.ts";
@@ -1263,7 +1264,7 @@ class EngineImpl implements Engine {
     const cache = tx.rows;
     // A mutation may write the references of the documents it has read (blobs.ts), so it notes each one it decodes.
     const saw = (t: ReturnType<EngineImpl["table"]>, doc: Doc): Doc => {
-      if (cache && t.blobs) for (const id of blobIds(t.blobs, doc)) tx.blobs.read.add(id);
+      if (cache && t.blobs) noteBodies(tx.blobs.read, t.blobs, doc, t.e2ee && ((path) => bodyAt(doc, path, t.e2ee!.bodies)));
       return doc;
     };
     const readable = (name: string): TableRuntime => {
@@ -1471,7 +1472,11 @@ class EngineImpl implements Engine {
     const files = () => (fileStore ??= new FileStore(filesExec, this.storageOpts));
     let blobStore: BlobStore | undefined;
     const blobs = () => (blobStore ??= new BlobStore(filesExec, this.storageOpts, tx.blobs, this.blobBacklog, (s, ...p) => this.driver.exec(s, ...p).rows));
-    const preparedBlobs = (plan: BlobPlan, value: unknown): unknown => blobs().prepare(plan, value, now, (n) => wroteBytes(tx.usage, n));
+    /** `sealed`: the document has an envelope, so its encrypted fields refer to sealed bodies. */
+    const preparedBlobs = (t: ReturnType<EngineImpl["table"]>, value: Record<string, unknown>, sealed: boolean): Record<string, unknown> =>
+      t.blobs ? (blobs().prepare(t.blobs, value, now, (n) => wroteBytes(tx.usage, n), sealed ? t.e2ee?.bodies : undefined) as Record<string, unknown>) : value;
+    /** The plan of an `.e2ee()` table that has a `v.blob()` among its encrypted fields: their rules (e2ee-bodies.ts). */
+    const sealedBodies = (t: ReturnType<EngineImpl["table"]>): E2eeWritePlan | undefined => (t.e2ee?.bodies.size ? t.e2ee : undefined);
     /** Whether a write of the table goes in a savepoint: its counts (files, bodies) may refuse it once its row is written. */
     const counted = (t: ReturnType<EngineImpl["table"]>): boolean => t.hasFiles || t.blobs !== undefined;
     const maintainers = new Map<string, AggregateMaintainer>();
@@ -1537,7 +1542,7 @@ class EngineImpl implements Engine {
         if (after) for (const f of collectFiles(t.filesShape, after)) deltas.set(f, (deltas.get(f) ?? 0) + 1);
         files().adjust(deltas, now);
       }
-      if (t?.blobs) blobs().count(table, t.blobs, before, after, now);
+      if (t?.blobs) blobs().count(table, t.blobs, before, after, now, t.e2ee && ((doc, path) => bodyAt(doc, path, t.e2ee!.bodies)));
       // Triggers see this one write (not the mutation's net change), with their own copies of the documents.
       if (hooks?.has(table)) {
         const oldDoc = before && triggerDoc(before);
@@ -1745,7 +1750,9 @@ class EngineImpl implements Engine {
       }
       // The keys the merge walks: what it can change is exactly these.
       const keys: string[] = [];
-      const patch = value as Record<string, unknown>;
+      let patch = value as Record<string, unknown>;
+      const sealed = sealedBodies(cur.t);
+      if (sealed) keptBodies(sealed, (patch = { ...patch }), before);
       const plan = cur.t.blobs === "here" ? undefined : cur.t.blobs;
       const bodies: Record<string, unknown> = {};
       for (const k of Object.keys(patch)) {
@@ -1771,8 +1778,9 @@ class EngineImpl implements Engine {
         else fields[k] = handOver(x);
       }
       // (A body is not copied by `handOver`: only its reference stays in the document.)
-      if (plan) Object.assign(fields, ownFields(preparedBlobs(plan, bodies) as Record<string, unknown>));
+      if (plan) Object.assign(fields, ownFields(preparedBlobs(cur.t, bodies, isEncryptedDoc(fields))));
       const size = checkDoc(cur.t, fields);
+      if (cur.t.e2ee) checkBodies(cur.t.e2ee, before._id, before, patch, fields, tx.blobs.read);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
       // Nothing changed: no write, no change (no version, change-log row, fan-out or trigger).
@@ -1814,9 +1822,14 @@ class EngineImpl implements Engine {
       }
     };
     const replaceRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
-      const given = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined));
-      const fields = ownFields(cur.t.blobs ? (preparedBlobs(cur.t.blobs, given) as Record<string, unknown>) : given);
+      const all = checkFields(value, cur.doc, cur.t.e2ee);
+      const sealed = sealedBodies(cur.t);
+      const kept = sealed && keptBodies(sealed, all, cur.doc);
+      const given = Object.fromEntries(Object.entries(all).filter(([, x]) => x !== undefined));
+      const written = preparedBlobs(cur.t, given, isEncryptedDoc(given));
+      const fields = ownFields(kept ? { ...written, ...kept } : written);
       const size = checkDoc(cur.t, fields);
+      if (cur.t.e2ee) checkBodies(cur.t.e2ee, cur.doc._id, cur.doc, all, fields, tx.blobs.read);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
       if (!changed.length) return;
@@ -1862,8 +1875,11 @@ class EngineImpl implements Engine {
           let size = 0;
           const fieldsOf = (x: unknown) => {
             const given = checkFields(x, undefined, t.e2ee);
-            const f = ownFields(t.blobs ? (preparedBlobs(t.blobs, given) as Record<string, unknown>) : given);
+            const sealed = sealedBodies(t);
+            if (sealed) keptBodies(sealed, given, undefined);
+            const f = ownFields(preparedBlobs(t, given, isEncryptedDoc(given)));
             size = checkDoc(t, f);
+            if (t.e2ee) checkBodies(t.e2ee, undefined, undefined, given, f, tx.blobs.read);
             return f;
           };
           // `{ id }`: an id the caller generated (an `.e2ee()` envelope binds it in its AAD before the insert).
