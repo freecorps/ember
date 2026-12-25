@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 import { createReceivers } from "./test/workerd/receivers.ts";
 
 /** The webhooks component in workerd (real runtime: Worker + Shard DO, scheduler, action jobs), POSTing to fake receivers. */
@@ -15,5 +15,5 @@ export default defineConfig({
       miniflare: { outboundService: async (request: any) => (await receivers.handler(request as Request)) as any },
     }),
   ],
-  test: { include: ["test/workerd/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 20_000 },
+  test: { ...workerdTest, include: ["test/workerd/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 20_000 },
 });

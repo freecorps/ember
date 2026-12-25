@@ -124,6 +124,50 @@ describe("useBetterAuthToken", () => {
     expect([second === third, await last().fetchToken()]).toEqual([false, third]);
   });
 
+  describe("on a device whose clock is wrong (#819)", () => {
+    const MIN = 60_000;
+    /** `ahead`: how far this clock is ahead of the server's. Its tokens last 5 minutes; the page's is `age` old. */
+    function device(ahead: number, { page, iat = true }: { page?: number; iat?: boolean } = {}) {
+      vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
+      const mint = (age = 0) => {
+        const at = Math.floor((Date.now() - ahead - age) / 1000);
+        return `h.${btoa(JSON.stringify({ sid: "s1", n: ++made, exp: at + 300, ...(iat ? { iat: at } : {}) })).replace(/=/g, "")}.s`;
+      };
+      const auth = fake(page === undefined ? session("s1") : PENDING);
+      for (let i = 0; i < 9; i++) auth.answers.push(() => ({ data: { token: mint() } }));
+      render(createElement(Probe, { auth: auth.client, ...(page !== undefined && { token: mint(page) }) }));
+      /** How often `/token` was asked by `ms` from now, and whether the server takes what is given then. */
+      return async (ms: number) => {
+        vi.setSystemTime(Date.now() + ms);
+        const token = await last().fetchToken();
+        return [auth.asked.length, (JSON.parse(atob(token!.split(".")[1]!)) as { exp: number }).exp * 1000 > Date.now() - ahead];
+      };
+    }
+
+    it.each([[0], [60], [-60]])("%i min ahead: a token is kept for its life, and no longer", async (min) => {
+      const after = device(min * MIN);
+      expect([await after(0), await after(MIN), await after(3 * MIN), await after(MIN), await after(4 * MIN), await after(MIN)]).toEqual([[1, true], [1, true], [1, true], [2, true], [2, true], [3, true]]);
+    });
+
+    it.each([[60], [-60]])("%i min ahead: nobody knows how old the page's token is, so another is asked for", async (min) => {
+      const after = device(min * MIN, { page: 4 * MIN });
+      expect([await after(0), await after(4 * MIN), await after(MIN)]).toEqual([[1, true], [1, true], [2, true]]);
+    });
+
+    it("with the clock right, the page's token is used until its own end", async () => {
+      const after = device(0, { page: 2 * MIN });
+      expect([await after(0), await after(2 * MIN), await after(MIN)]).toEqual([[0, true], [0, true], [1, true]]);
+    });
+
+    it("a token that does not say when it was made: the clock decides, as ever", async () => {
+      const behind = device(-60 * MIN, { iat: false });
+      expect([await behind(0), await behind(6 * MIN)]).toEqual([[1, true], [1, false]]);
+      cleanup();
+      const ahead = device(60 * MIN, { iat: false });
+      expect([await ahead(0), await ahead(MIN)]).toEqual([[1, true], [2, true]]);
+    });
+  });
+
   it("a plain answer that comes after a fresh one does not replace it", async () => {
     const auth = fake(session("s1"));
     render(createElement(Probe, { auth: auth.client }));

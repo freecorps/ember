@@ -1,0 +1,62 @@
+// The declaration files that the TypeScript programs of a process share (src/shared-sources.ts): the same ones while they are the same on
+// disk and read with the same options, never one of the app's.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import ts from "typescript";
+import { afterAll, expect, it } from "vitest";
+import { shareDeclarations } from "../src/shared-sources.ts";
+import { TMP } from "./helpers.ts";
+
+const dir = join(TMP, `shared-sources-${process.pid}`);
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const pkg = join(dir, "node_modules/shelf/index.d.ts");
+const app = join(dir, "app.ts");
+const write = (type: string, code = `import { size } from "shelf";\nexport const n: number = size;\n`) => {
+  mkdirSync(join(dir, "node_modules/shelf"), { recursive: true });
+  writeFileSync(join(dir, "node_modules/shelf/package.json"), JSON.stringify({ name: "shelf", version: "1.0.0", types: "index.d.ts" }));
+  writeFileSync(pkg, `export declare const size: ${type};\n`);
+  writeFileSync(app, code);
+};
+const OPTIONS: ts.CompilerOptions = { strict: true, noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, types: [] };
+const programOf = (options = OPTIONS, own?: (f: string) => boolean) => ts.createProgram([app], options, shareDeclarations(ts.createCompilerHost(options, true), options, own));
+const errors = (p: ts.Program) => ts.getPreEmitDiagnostics(p).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+const lib = (p: ts.Program) => p.getSourceFiles().find((f) => f.fileName.endsWith("/lib.es5.d.ts"));
+
+it("a second program has the libraries and the packages of the first, and its own files of the app", () => {
+  write("number");
+  const [one, two] = [programOf(), programOf()];
+  expect(errors(one)).toEqual([]);
+  expect(errors(two)).toEqual([]);
+  expect(lib(one)).toBeDefined();
+  expect(lib(two)).toBe(lib(one));
+  expect(two.getSourceFile(pkg)).toBe(one.getSourceFile(pkg));
+  expect(two.getSourceFile(app)).not.toBe(one.getSourceFile(app));
+});
+
+it("a package that changed on disk is read again", () => {
+  write("number");
+  const one = programOf();
+  expect(errors(one)).toEqual([]);
+  // (As long as before: its time tells.)
+  write("string");
+  const two = programOf();
+  expect(errors(two)).toEqual(["Type 'string' is not assignable to type 'number'."]);
+  expect(lib(two)).toBe(lib(one));
+  expect(errors(one)).toEqual([]);
+});
+
+it("what one app declares for all is not seen by the next one", () => {
+  write("number", "declare global { interface Array<T> { shelved: T } }\nexport const x = [1].shelved;\n");
+  expect(errors(programOf())).toEqual([]);
+  write("number", "export const x = [1].shelved;\n");
+  expect(errors(programOf())).toEqual(["Property 'shelved' does not exist on type 'number[]'."]);
+});
+
+it("not shared: with options that change how a file is parsed, or a file that the host has another text of", () => {
+  write("number");
+  const one = programOf();
+  expect(lib(programOf({ ...OPTIONS, target: ts.ScriptTarget.ES2020, lib: ["lib.es2022.d.ts"] }))).not.toBe(lib(one));
+  const two = programOf(OPTIONS, (f) => f === pkg);
+  expect(two.getSourceFile(pkg)).not.toBe(one.getSourceFile(pkg));
+  expect(lib(two)).toBe(lib(one));
+});

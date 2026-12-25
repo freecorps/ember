@@ -7,6 +7,7 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { decodeJwt, type JSONWebKeySet } from "jose";
 import type { AuthEnv } from "./define.ts";
+import { countedAddress, REFUSED_PER_MINUTE, RefusedChecks } from "./refused-checks.ts";
 import { createSessionCheck, type SessionLookupSettings } from "./remote-session.ts";
 import { authBasePath } from "./types.ts";
 import { authUnavailable, classifyToken, createVerifier, toSessionInfo, type SessionInfo, type Verifier, type VerifyOptions, type VerifyResult } from "./verify-core.ts";
@@ -36,6 +37,12 @@ export interface SsoSettings {
    * claim. An origin with `/token`, or with no JWTs at all, needs nothing.
    */
   sessionsWithoutClaims?: boolean;
+  /**
+   * How many session tokens of one client address (IPv6: of one /64) the origin may refuse within a minute before no more of that address are
+   * asked about until the minute is over: 429 with `Retry-After` (#674). Default 120; `false`: no limit. Counted by each isolate for itself, so
+   * it is a brake and no guarantee. A token that the origin took within the last 10 minutes is asked about all the same.
+   */
+  refusedChecksPerMinute?: number | false;
   /** Env override for `sessionLookup.secretEnv` (tests). Default: `env` from `cloudflare:workers`. */
   env?: AuthEnv;
 }
@@ -144,6 +151,7 @@ export function remoteAuth(sso: SsoSettings) {
       drop(r);
       return { status: r.status, body: undefined };
     });
+  const brake = sso.refusedChecksPerMinute === false ? null : new RefusedChecks(sso.refusedChecksPerMinute ?? REFUSED_PER_MINUTE);
   let limited = false;
   /** An answer that says nothing about the token: only a 401 and `null` do. */
   const unsaid = (route: string, status: number): Error => {
@@ -265,17 +273,17 @@ export function remoteAuth(sso: SsoSettings) {
     },
     cookie: null,
     lookupBySessionId: false,
-    lookup: async (q, { sensitive }) => {
+    lookup: async (q, { sensitive, refused }) => {
       if (!("token" in q)) return null;
       const asked = Date.now();
       const end = asked + CHECK_MS;
       const use = q.renewal?.used ?? true;
       const [jwt, atOnce] = await Promise.all([exchange(q.token, use, end), sensitive ? sessionOf(q.token, use, end) : undefined]);
-      if (atOnce === null) return null;
-      if (jwt === "none" && !(await withoutToken(end))) return null;
+      if (atOnce === null) return refused?.(), null;
+      if (jwt === "none" && !(await withoutToken(end))) return refused?.(), null;
       // Better Auth's `/token` says 401 too when it cannot read its sessions: `get-session` tells the two apart.
       const live = atOnce ?? (jwt === null || jwt === "none" ? await sessionOf(q.token, use, end) : undefined);
-      if (live === null) return null;
+      if (live === null) return refused?.(), null;
       if (jwt === null) throw authUnavailable(`token at ${base} refused a session that its get-session has`);
       /**
        * The session is the one that is meant: the socket's, and the one that `get-session` spoke of. A JWT without `sid` is not
@@ -303,8 +311,12 @@ export function remoteAuth(sso: SsoSettings) {
     ...(sso.sensitive !== undefined ? { sensitive: sso.sensitive } : {}),
   });
   const verifyDetailed = async (token: string, o?: VerifyOptions): Promise<VerifyResult | null> => {
-    const r = await verifier.verifyDetailed(token, o);
+    // (A JWT is checked here, with no question to the origin. A renewal is the shard's own, for a token that was good.)
+    const from = brake && !o?.renewal && classifyToken(token) === "session-token" ? countedAddress(o?.client) : null;
+    if (from) brake!.admit(from, token);
+    const r = await verifier.verifyDetailed(token, from ? { ...o, refused: () => brake!.refused(from, token) } : o);
     if (r?.via === "jwt") jwtSeen = true;
+    else if (r && brake) brake.valid(token);
     return r;
   };
   const verify = async (token: string, o?: VerifyOptions) => (await verifyDetailed(token, o))?.identity ?? null;

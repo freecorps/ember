@@ -1,15 +1,20 @@
 // Holds the index of `ember migrate convex` (src/migrate/references.ts) to TypeScript's own: for every function of an app
 // that has a name, each use the language service's `findReferences` gives is in the index too, or the function is already
 // one whose callers are not all seen. What is returned is what the index misses.
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
 import { Analysis, isFnNode } from "../src/migrate/analyze.ts";
 import { isTest } from "../src/migrate/references.ts";
 
 const OPTIONS: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, strict: true, noEmit: true, skipLibCheck: true, types: [] };
-// The same libraries are parsed once for every app.
+// The same libraries are parsed once for every app: the registry forgets what no service uses, so one ends when the next one has run.
 const registry = ts.createDocumentRegistry();
+let before: ts.LanguageService | undefined;
+const done = (service: ts.LanguageService): void => {
+  before?.dispose();
+  before = service;
+};
 
 /** The language service over the files of `dir`, and what the codemod makes of them. */
 function open(dir: string): { service: ts.LanguageService; program: ts.Program; files: string[]; a: Analysis } {
@@ -17,7 +22,8 @@ function open(dir: string): { service: ts.LanguageService; program: ts.Program; 
   const service = ts.createLanguageService(
     {
       getScriptFileNames: () => files,
-      getScriptVersion: () => "1",
+      // (An app of a test before may have had another text at the same path.)
+      getScriptVersion: (f) => String(statSync(f, { throwIfNoEntry: false })?.mtimeMs),
       getScriptSnapshot: (f) => (ts.sys.fileExists(f) ? ts.ScriptSnapshot.fromString(readFileSync(f, "utf8")) : undefined),
       getCurrentDirectory: () => dir,
       getCompilationSettings: () => OPTIONS,
@@ -73,7 +79,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
     }
     return { missed: [...new Set(missed)], checked, found };
   } finally {
-    service.dispose();
+    done(service);
   }
 }
 
@@ -110,7 +116,7 @@ export function missedNames(dir: string): { missed: string[]; checked: number; f
     for (const f of files) visit(program.getSourceFile(f)!);
     return { missed: [...missed], checked, found };
   } finally {
-    service.dispose();
+    done(service);
   }
 }
 const inTypes = (n: ts.Node): boolean => ts.isParameter(n) && (ts.isTypeNode(n.parent) || ts.isTypeElement(n.parent) || !(n.parent as ts.FunctionLikeDeclaration).body);

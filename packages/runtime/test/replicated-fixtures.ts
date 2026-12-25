@@ -123,8 +123,8 @@ export async function world(storage: DurableObjectStorage) {
     },
     put: (table: string, doc: Record<string, unknown>) => w.run("w:put", { table, doc }),
     /** A publisher in the committed pull layout (D-73: marked heads, the log collected) unless `committed: false`. */
-    publisher(o: { graceMs?: number; maxRows?: number; turnBytes?: number; committed?: boolean } = {}): Publisher {
-      const p = new Publisher({ bucket, db: driver, manifest: () => schema.manifest, now: () => clock, graceMs: o.graceMs ?? 0, maxRows: o.maxRows, turnBytes: o.turnBytes });
+    publisher(o: { graceMs?: number; maxRows?: number; turnBytes?: number; hourly?: () => Promise<void>; committed?: boolean } = {}): Publisher {
+      const p = new Publisher({ bucket, db: driver, manifest: () => schema.manifest, now: () => clock, graceMs: o.graceMs ?? 0, maxRows: o.maxRows, turnBytes: o.turnBytes, hourly: o.hourly });
       if (o.committed !== false && !p.committed) p.commitLayout();
       return p;
     },

@@ -319,7 +319,9 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     sets(1); // (what is loaded once)
     const [small, large] = [sets(20), sets(80)];
     expect(small).toBeGreaterThan(20_000);
-    expect(large / small).toBeLessThan(8);
+    // (Four times the app, and not sixteen times the work. `sets(1)` parses the libraries: before it did, their 90,000 entries were in
+    // both numbers, and the bound was 8. 12 without them lets less through: 0.9 and 1.4 million entries, where it was 1.3 and 1.7.)
+    expect(large / small).toBeLessThan(12);
   });
   it("grows with the objects that hold each other, however many ways lead from one to another", () => {
     const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];
