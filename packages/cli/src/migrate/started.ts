@@ -785,6 +785,10 @@ export class StartedCalls {
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);
   }
+  /** Whether what the call `n` runs is not found, or not all of it. */
+  isOpen(n: ts.Node): boolean {
+    return this.db.runsOf(n).open.includes(n);
+  }
   /** What `n` reads, writes and changes as it runs. */
   touches(n: ts.Node): Touches {
     return this.db.of(n);

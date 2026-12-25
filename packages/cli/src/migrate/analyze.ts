@@ -18,6 +18,7 @@
 import ts from "typescript";
 import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
+import { HandedOut } from "./handed-out.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
 import { ComponentCalls } from "./component-calls.ts";
 import { Total } from "./total.ts";
@@ -1656,6 +1657,7 @@ export class Analysis {
     }
     this.at = undefined;
     this.callers = new Callers(this, this.actionMiddlewares);
+    this.handedOut = new HandedOut(this);
     this.addMiddlewares();
     // 2. Helpers: a parameter typed with a ctx type.
     for (const sf of sources) {
@@ -1769,6 +1771,7 @@ export class Analysis {
   readonly sharedWithActions = new Set<FnNode>();
   /** Who may call each function (callers.ts); from the end of step 1. */
   callers!: Callers;
+  handedOut!: HandedOut;
   /**
    * The function of a query or mutation builder becomes synchronous, whatever the type of its ctx: `(ctx: { auth: Auth })`.
    * Not when something else may call it: in an action `ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`,

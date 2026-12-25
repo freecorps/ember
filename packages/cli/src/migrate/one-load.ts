@@ -19,6 +19,7 @@
 import ts from "typescript";
 import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { fnOf, isIn, type Part } from "./held.ts";
+import { THERE } from "./handed-out.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
 interface Dep {
@@ -207,11 +208,36 @@ class OneLoad {
       return false;
     };
     let is = false;
-    for (const g of all) if ((is = this.a.callers.records.ends(g).some((e) => (e.call ? isFrom(e.at) : !(this.isOneRun && this.a.callers.isInput(g) && this.a.callers.registers(e.at, g)))))) break;
+    for (const g of all) if ((is = this.a.callers.records.ends(g).some((e) => (e.call ? isFrom(e.at) : this.isRunOutside(g, e.at, isFrom))))) break;
     if (is) this.called.set(f, true);
     else for (const g of all) this.called.set(g, false);
     return is;
   }
+  /** Whether they may run `g`, which goes out of sight at `at`. */
+  private isRunOutside(g: FnNode, at: ts.Node, isFrom: (n: ts.Node) => boolean): boolean {
+    // (The handler of another query or mutation: a run of its own, which is given no function and no cache. An `input` runs before one.)
+    if (this.a.callers.registers(at, g)) return !this.isOneRun || !(this.a.callers.isInput(g) || this.a.candidates.get(g)?.role === "handler");
+    const to = this.a.handedOut.to(at);
+    if (!to || !fnOf(to.call)) return true;
+    // (A closure of this run where it comes to the place; of another one, where a package that has it from there is gone to.)
+    return isFrom(to.call) || (to.name !== THERE && this.isGoneTo(to.name));
+  }
+  /** Whether they go to the package, or to one that may call it. Asked again while it is being told: not by what is known so far. */
+  private isGoneTo(name: string): boolean {
+    const hit = this.went.get(name);
+    if (hit !== undefined) return hit;
+    this.went.set(name, false);
+    // (Until no more is found: what one runs may go to another.)
+    for (let before = -1; before !== this.goneTo; ) {
+      before = this.goneTo;
+      this.called.clear();
+      for (const [x, is] of this.went) if (!is && this.a.handedOut.uses(x).some((n) => this.isRun(n))) this.went.set(x, true), this.goneTo++;
+    }
+    this.called.clear();
+    return this.went.get(name)!;
+  }
+  private readonly went = new Map<string, boolean>();
+  private goneTo = 0;
   /** Whether the calls run `f`. */
   private isActive(f: FnNode): boolean {
     return !!f.body && this.isRun(f.body);
