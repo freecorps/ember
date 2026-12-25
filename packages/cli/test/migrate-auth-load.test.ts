@@ -164,4 +164,15 @@ describe("a harmless option", () => {
     expect(r.converted).toEqual(r.original);
     expect(r.manual).toEqual([expect.stringMatching(/^`logger` was left out/)]);
   });
+  const SEE = { "convex/notes.ts": 'import { query } from "./_generated/server";\nexport const all = query({ args: {}, handler: async (ctx) => await ctx.db.query("notes").collect() });\n' };
+  const states = (files: Record<string, string>) => {
+    const r = snippet(Object.fromEntries(Object.entries({ "convex/convex.config.ts": CONFIG, "convex/http.ts": HTTP, ...files }).map(([f, text]) => [f.replace("convex/", ""), text])));
+    expect(r.outputs["auth.ts"] ?? "").not.toMatch(/login|seen/);
+    return r.findings.filter((f) => f.code === "module-state").map((f) => `${f.severity} ${f.message.slice(0, 6)}`);
+  };
+  it.each<[string, Record<string, string>]>([["with a query", SEE], ["with none", {}]])("a constant that only the options had goes with them, and has no item, %s", (_, more) => {
+    expect(states({ ...AUTH('appName: "Notes"'), ...more })).toEqual([]);
+    // (What a callback writes, it writes in auth.config.ts too.)
+    expect(states({ "convex/auth.ts": `${HEAD}const seen = { last: "" };\n${create(hook('if (seen.last === user.email) throw new Error("no"); seen.last = user.email;'))}`, ...more })).toEqual(["manual `seen`"]);
+  });
 });

@@ -317,7 +317,8 @@ export class FileRewriter {
     const isGone = (n: ts.Node): boolean => !ts.isSourceFile(n) && (!!this.st.auth?.owns(n) || !!this.st.routes?.has(n) || this.dropped.has(n) || isGone(n.parent));
     const all = this.a.caches.frozen.filter((s) => s.at.getSourceFile() === this.sf);
     const here = all.filter((s) => !isGone(s.at) && !this.e.consumed(s.at.getStart(this.sf), s.at.end));
-    for (const s of all) if (!here.includes(s)) this.a.moduleState(s);
+    // (One that is taken out had only gone code to name it, as Better Auth's options, of which auth.config.ts has a copy.)
+    for (const s of all) if (!here.includes(s) && !this.e.deleted(s.at.getStart(this.sf), s.at.end)) this.a.moduleState(s);
     const [first] = here;
     if (!first) return;
     const local = this.freeName(EMBER_SERVER, "deepFreeze");
