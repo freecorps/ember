@@ -58,7 +58,9 @@ export async function openTestAuth({ config, env, now }: { config: unknown; env:
     ensureReplicationTables(storage);
     for (const s of replicaJournalDDL(options, null, spec.tables.some((t) => t.model === "subscription"))) sql.exec(s);
   }
-  const store = new AuthTestStore(sql, options, now);
+  // Never the same twice, as Convex's: rows of one millisecond have an order.
+  let last = 0;
+  const store = new AuthTestStore(sql, options, () => (last = Math.max(now(), last + 0.001)));
   const claimsOf = sessionClaims(resolveAuthConfig(config, env), true);
   /** The users written in the transaction that is open. */
   let users = new Set<string>();
