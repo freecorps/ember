@@ -9,6 +9,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import { CLI_ROOT } from "../source.ts";
 import { exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, type TestPlace, type TestResult } from "../migrate/test-files.ts";
+import { type Left, readConfig } from "./config.ts";
 import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
 import { GUARD, MODULES } from "./names.ts";
 import { type Counted, type Holds, planNative } from "./native.ts";
@@ -47,8 +48,6 @@ const TALKS = /^convex\/|^@convex-dev\/|^convex-helpers\/react/;
 /** What checks the code, and is no part of the app. */
 const LINT_CONFIG = /(^|\/)\.?(eslint|prettier|stylelint|knip|commitlint|lint-staged)[\w.-]*$/;
 const JS_CONFIG = /(^|\/)[\w.-]+\.config\.[cm]?[jt]sx?$/;
-/** A module or folder of Convex's in a config: `convex/react`, `./convex`, `@convex-dev/agent`. */
-const IN_CONFIG = /(["'`])((?:[^"'`\n]*\/)?@?convex(?:\/[^"'`\n]*)?|@convex-dev\/[^"'`\n]*)\1/;
 const TESTS_DIR = /[/\\](tests?|__tests__|specs?|e2e)$/;
 const OTHER_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*)(["'])((?:convex|@convex-dev\/[^"'/]+|convex-helpers)(?:\/[^"']*)?|[^"']*\bconvex\/[^"']*)\1/;
 
@@ -118,6 +117,19 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       return names && !names.has(t.name) ? [missingExport(t)] : [];
     });
   const olds = new Set<string>();
+  const configs: { path: string; source: string; edits: Edit[]; imports: number }[] = [];
+  /** The imports of every file, as this run leaves them. */
+  const importsLeft = (): Left[] => {
+    const now = new Map(out.map((o) => [o.path, o.text]));
+    const of = (path: string, source: string, all: { fileName: string; pos: number }[]) => all.map((i) => ({ specifier: i.fileName, at: `${name(path)}:${source.slice(0, i.pos).split("\n").length}` }));
+    return [
+      ...read.flatMap(({ path, source }) => (otherApp(path) ? [] : of(path, now.get(path) ?? source, ts.preProcessFile(now.get(path) ?? source, true, true).importedFiles))),
+      ...layout.other.flatMap((path) => {
+        const source = readFileSync(path, "utf8");
+        return otherApp(path) ? [] : of(path, source, [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)(["'])([^"'\n]+)\1/g)].map((m) => ({ fileName: m[2]!, pos: m.index })));
+      }),
+    ];
+  };
   for (const { path, source, r } of read) {
     if (otherApp(path)) continue;
     if (tests.has(path)) {
@@ -151,14 +163,26 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       p.wrappers.add(w);
       p.stays.add(w);
     }
-    if (config) r.findings.push(...inConfig(source, LINT_CONFIG.test(posix(path)) ? "review" : "manual"));
     const old = needs.size ? resolver.ignoresExports(path) : undefined;
     if (old && !olds.has(old)) findings.push({ file: name(old), line: 1, severity: "manual", code: "config", message: "its `moduleResolution` does not read the `exports` of a package, and `tsc` finds no module of Ember's: set it to `bundler`" });
     if (old) olds.add(old);
     findings.push(...r.findings.sort((a, b) => a.line - b.line).map((f) => ({ file: name(path), ...f })));
+    if (config) {
+      configs.push({ path, source, edits, imports });
+      continue;
+    }
     if (!edits.length) continue;
     files.push({ file: name(path), imports });
     out.push({ path, text: applyEdits(source, edits) });
+  }
+  // After the rest: an alias can lead to Ember's folder when nothing that is left needs the old one.
+  let left: Left[] | undefined;
+  for (const { path, source, edits, imports } of configs) {
+    const c = readConfig(path, source, { layout, resolver, severity: LINT_CONFIG.test(posix(path)) ? "review" : "manual", left: () => (left ??= importsLeft()) });
+    findings.push(...c.findings.map((f) => ({ file: name(path), ...f })));
+    if (!edits.length && !c.edits.length) continue;
+    files.push({ file: name(path), imports: imports + c.edits.length });
+    out.push({ path, text: applyEdits(source, [...edits, ...c.edits]) });
   }
   for (const path of layout.other) {
     if (otherApp(path)) continue;
@@ -174,7 +198,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     const what = t.package ? `\`${t.name}\` leads to the Convex folder. Make it lead to the same modules in \`${to}\`` : `the alias \`${t.name}\` leads to the Convex folder. Point it at the same place in \`${to}\`, here and in the config of the bundler and of the tests if they have it`;
     findings.push({ file: name(t.file), line: t.line, severity: "manual", code: "alias", message: `${what}: ${t.imports} import${t.imports === 1 ? "" : "s"} in ${t.files.size} file${t.files.size === 1 ? "" : "s"} go${t.imports === 1 ? "es" : ""} through it, and need${t.imports === 1 ? "s" : ""} no edit` });
   }
-  for (const path of layout.json) if (!otherApp(path)) findings.push(...inJson(path, layout).flatMap(({ alias, ...f }) => (alias !== undefined && through.has(`${path}\0${alias}`) ? [] : [{ file: name(path), ...f }])));
+  for (const path of layout.json) if (!otherApp(path)) findings.push(...inJson(path, layout, resolver).flatMap(({ alias, ...f }) => (alias !== undefined && through.has(`${path}\0${alias}`) ? [] : [{ file: name(path), ...f }])));
 
   const components = join(emberDir, `${TEST_COMPONENTS}.ts`);
   if (withComponents && !existsSync(components)) {
@@ -325,17 +349,9 @@ function uploadFunctions({ convexDir, emberDir }: Layout): Set<string> {
   return found;
 }
 
-/** Modules and folders of Convex's in a bundler's, a test runner's or Metro's config. */
-function inConfig(source: string, severity: Finding["severity"] = "manual"): Omit<Finding, "file">[] {
-  return source.split("\n").flatMap((l, i) => {
-    const m = /^\s*(import|export)\b.*\bfrom\b|\brequire\s*\(|^\s*(\/\/|\*)/.test(l) ? null : IN_CONFIG.exec(l);
-    return m ? [{ line: i + 1, severity, code: "config", message: `\`${m[2]}\` in a config: the clients import from Ember now` }] : [];
-  });
-}
-
-function inJson(path: string, layout: Layout): (Omit<Finding, "file"> & { alias?: string })[] {
+function inJson(path: string, layout: Layout, resolver: Resolver): (Omit<Finding, "file"> & { alias?: string })[] {
   const source = readFileSync(path, "utf8");
-  if (!/[tj]sconfig[^/\\]*\.json$/.test(path)) return inConfig(source);
+  if (!/[tj]sconfig[^/\\]*\.json$/.test(path)) return readConfig(path, source, { layout, resolver, severity: "manual", left: () => [] }).findings;
   const lines = source.split("\n");
   const paths = (ts.readConfigFile(path, () => source).config as { compilerOptions?: { paths?: Record<string, unknown> } } | undefined)?.compilerOptions?.paths ?? {};
   // (An alias of the Convex folder: nothing uses it once the imports moved. Pointed at Ember's folder, it can stay.)

@@ -15,8 +15,9 @@ import {
   unsafeRef,
   v,
   type ApiFromModules,
+  type DataModelFromSchema,
 } from "@freecorps/ember-server";
-import { convexTest, defineTestApp, type ConvexTestOptions, type TestConvex } from "../src/convex-test.ts";
+import { convexTest, defineTestApp, type ComponentRegistration, type ConvexTestOptions, type TestConvex, type TestConvexForDataModel, type TestConvexForDataModelAndIdentity, type TestConvexRoot } from "../src/convex-test.ts";
 import { harnessCatalog } from "../src/catalog-layout.ts";
 
 const schema = defineSchema({
@@ -304,4 +305,31 @@ it("TestConvex<typeof schema>: a helper's `t`, with the schema's documents in `c
   const t = start();
   await t.mutation(api.gym.add, { name: "yoga" });
   expect([await seats(t), await seats(t.withIdentity({ name: "Ana" })), await any(t)]).toEqual([1, 1, 1]);
+});
+
+it("the types over a data model: what convexTest and withIdentity give, for a helper that names DataModel", async () => {
+  // As codegen's, of an app whose auth is replicated and that has a projection.
+  type Row = { document: { _id: string }; fieldPaths: "_id"; indexes: { by_id: ["_id"] }; ext: {} };
+  type DataModel = DataModelFromSchema<typeof schema> & { "projection:totals": Row; "auth:member": { document: { _id: string; _creationTime: number; userId: string }; fieldPaths: "_id" | "userId"; indexes: { by_userId: ["userId", "_creationTime"] }; ext: {} } };
+  const open = (): TestConvexForDataModelAndIdentity<DataModel> => start();
+  const seats = (t: TestConvexForDataModel<DataModel>) =>
+    t.run(async (ctx) => {
+      const n: number | undefined = (await ctx.db.query("classes").first())?.seats;
+      // @ts-expect-error a table that the data model does not have
+      expect(() => ctx.db.query("trainers")).toThrow();
+      return n;
+    });
+  const root: TestConvexRoot<DataModel> = open();
+  await root.mutation(api.gym.add, { name: "yoga" });
+  const ana: TestConvexForDataModel<DataModel> = root.withIdentity({ name: "Ana" });
+  expect([await seats(root), await seats(ana), await seats(ana.withIdentity({ name: "Bia" }))]).toEqual([1, 1, 1]);
+  // @ts-expect-error only what convexTest gives has it, in Convex's types
+  void ana.registerComponent;
+  // Both ways, as in Convex's types, where the two are one.
+  const named = (t: TestConvex<typeof schema>) => t.run((ctx) => ctx.db.query("classes").collect().length);
+  expect(await named(root)).toBe(1);
+  // @ts-expect-error the data model of another app
+  void ((): TestConvexForDataModelAndIdentity<{ trainers: DataModel["classes"] }> => start());
+  const install: ComponentRegistration<{ n: number }> = (t, name) => void t.registerComponent(name, schema, {});
+  void install;
 });
