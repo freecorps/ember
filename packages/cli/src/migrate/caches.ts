@@ -1488,6 +1488,7 @@ export class Caches {
         continue;
       }
       this.states.push(s);
+      if (s.promise) continue; // (Its item is at the declaration. Who awaits it is async for that alone.)
       this.keep([...s.refs, ...(s.whole ?? []), s.use], { k: "promise", why: `\`${s.name}\` (${where}), which outlives a call, and ${use} may change it: ${MODULE_WHY}`, root });
     }
   }

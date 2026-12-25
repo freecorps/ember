@@ -479,7 +479,8 @@ ${f('const cache = new Map<string, Promise<boolean>>();\n  const first = await o
   it.each<[string, string, RegExp]>([
     ["one of which counts what it has seen", KEPT + RULES.replace("known: (d: Item | null) => d !== null", "known: (d: Item | null) => { seen.push(d); return d !== null; }").replace("const RULES", "const seen: unknown[] = [];\nconst RULES") + PICK + USE(), /`seen` \(a\.ts:\d+\), which outlives a call/],
     ["one that is not seen", KEPT + RULES + "const LAST = [RULES.known].pop()!;\n" + PICK.replace("return RULES[kind](d)", "return LAST(d)") + USE(), /it changes something, or may: what `LAST\(d\)` \(a\.ts:\d+\) does is not known/],
-    ["which is given another later", KEPT + RULES + "export const swap = (by: any) => { (RULES as any)[by.kind] = by.rule; };\n" + PICK + USE(), /`RULES` \(a\.ts:\d+\), which outlives a call/],
+    ["which is given another later", 'import { action } from "./_generated/server";\n' + KEPT + RULES + "export const swap = (by: any) => { (RULES as any)[by.kind] = by.rule; };\nexport const swapped = action({ args: {}, handler: async (_ctx: any, by: any) => swap(by) });\n" + PICK + USE(), /`RULES` \(a\.ts:\d+\), which outlives a call/],
+    ["which is given another by a function that nothing deployed names", KEPT + RULES + "export const swap = (by: any) => { (RULES as any)[by.kind] = by.rule; };\n" + PICK + USE(), /what `RULES\[kind\]\(d\)` \(a\.ts:\d+\) does is not known/],
     ["which a package makes", KEPT + RULES.replace(/const RULES = .*\n/, "").concat('import { RULES } from "some-rules";\n') + PICK + USE(), /RULES\[kind\]\(d\)/],
   ])("%s: stays", (_, source, why) => stays(source, why));
 });

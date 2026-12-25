@@ -329,6 +329,22 @@ export class Records {
     const isCut = this.knots.isCut(() => void (out = this.values(callee, [])));
     return !out || (isCut && !out.length) ? undefined : [...new Set(out)];
   }
+  /**
+   * `calledAt` of `r.size`, in `[...READS, ...WRITES].reduce((sum, r) => sum + r.size(), 0)`: those of each in the list. (By itself: a
+   * call in a `reduce` that waits for the one before it is for who asks to know.)
+   */
+  calledInReduce(callee: ts.Expression): readonly FnNode[] | undefined {
+    const x = skipOuter(callee);
+    const of = ts.isPropertyAccessExpression(x) ? skipOuter(x.expression) : undefined;
+    const d = of && ts.isIdentifier(of) ? this.a.declOf(of) : undefined;
+    if (!d || !ts.isParameter(d) || !isFnNode(d.parent) || !ts.isIdentifier(d.name) || d.initializer || d.dotDotDotToken || this.references.isWritten(d)) return undefined;
+    const call = outerOf(d.parent).parent;
+    if (!ts.isCallExpression(call) || !isReduce(call) || skipOuter(call.arguments[0]!) !== d.parent || paramsOf(d.parent).indexOf(d) !== 1) return undefined;
+    if (!this.callsBack(call, 0) || !this.isArray(this.listOf(call))) return undefined;
+    const path = [(x as ts.PropertyAccessExpression).name.text];
+    const out = this.valuesSoFar(this.listOf(call), [ITEM, ...path]);
+    return out?.length && this.intact(d, path) ? [...new Set(out)] : undefined;
+  }
   /** `calledAt` for what is followed while another is asked for: none, where all that is known so far is that it goes round. */
   valuesSoFar(callee: ts.Expression, path: Path = []): readonly FnNode[] | undefined {
     const before = this.stop;
@@ -843,13 +859,13 @@ class Walk {
     return typeof name === "string" && (name === "name" || name === "length" || TELLS.has(name) || !(name in Function.prototype || name in Promise.prototype));
   }
   /** What a function given in place gets first. */
-  private callback(call: ts.CallExpression, i: number, path: Path): boolean {
+  private callback(call: ts.CallExpression, i: number, path: Path, at = 0): boolean {
     const cb = call.arguments[i];
     const fns = cb && this.r.valuesSoFar(cb);
     const [f, ...more] = fns ?? [];
     if (fns && !f) return true;
     if (!f || more.length || usesArguments(f)) return false;
-    const one = paramsOf(f)[0];
+    const one = paramsOf(f)[at];
     if (one) this.within(undefined, () => this.named(one.name, one.dotDotDotToken ? [ITEM, ...path] : path));
     return true;
   }
@@ -859,6 +875,11 @@ class Walk {
     if (ONE_OF_LIST.has(method)) return this.follow(call, one), true;
     const result = EACH.get(method);
     const cb = call.arguments[0];
+    // (`list.reduce((sum, one) => …, 0)`: the second it is given, and the fourth is the list.)
+    if (this.asksWrites && cb && isReduce(call)) {
+      if ((this.r.valuesSoFar(cb) ?? []).some((f) => paramsOf(f).some((p, i) => i > 2 || !!p.dotDotDotToken)) || !this.callback(call, 0, one, 1)) this.lost(call);
+      return true;
+    }
     if (!result || !cb) return false;
     // (The third thing it is given is the list.)
     if ((this.r.valuesSoFar(cb) ?? []).some((f) => paramsOf(f).length > 2) || !this.callback(call, 0, one)) this.lost(call);
@@ -999,6 +1020,11 @@ class Walk {
   }
 }
 
+/** `list.reduce(f, first)`. (Without a first value, that is one of the list.) */
+const isReduce = (call: ts.CallExpression): boolean => {
+  const callee = skipOuter(call.expression);
+  return ts.isPropertyAccessExpression(callee) && callee.name.text === "reduce" && call.arguments.length === 2 && !call.arguments.some(ts.isSpreadElement);
+};
 /** `rules.check` for the name `check` in it. */
 const whole = (r: ts.Identifier): ts.Node => (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
 const isIn = (n: ts.Node, outer: ts.Node): boolean => n.getSourceFile() === outer.getSourceFile() && n.pos >= outer.pos && n.end <= outer.end;
