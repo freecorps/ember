@@ -5,7 +5,7 @@
 // One transaction, `acceptHalfSaved`, whose last statements close the stored marks. A kill inside it leaves the shard
 // stopped, and accepting again ends the same.
 
-import { AUTH_COMMANDS_DDL, BLOBS_DDL, DUE_DDL, EmberError, FILES_DDL, forgetProjectionTargets, forgetReplicas, rebuildDerived, type IndexKind, type RebuildReport, type SqlDriver } from "@freecorps/ember-server";
+import { AUTH_COMMANDS_DDL, BLOBS_DDL, DUE_DDL, EmberError, FILES_DDL, forgetProjectionTargets, forgetReplicas, PROJECTION_TARGET_DDL, rebuildDerived, type IndexKind, type RebuildReport, type SqlDriver } from "@freecorps/ember-server";
 import { BOOKMARK_MARKS_DDL, INBOX_DDL, SKIPS_DDL } from "./auth-inbox.ts";
 import { SESSION_INBOX_DDL } from "./auth-session-inbox.ts";
 import { BROADCAST_DDL } from "./replicated.ts";
@@ -89,7 +89,7 @@ export function acceptHalfSaved(host: AcceptHost, accepted: PartialWriteAccepted
  * Tables that a transaction makes when they are first needed, several at once. The code that uses them looks for one and
  * takes the rest for granted, so what a cut left of a group is made whole here.
  */
-const GROUPS: ReadonlyArray<readonly string[]> = [INBOX_DDL, SESSION_INBOX_DDL, AUTH_COMMANDS_DDL, DUE_DDL, BROADCAST_DDL, PUBLISH_DDL, BLOBS_DDL];
+const GROUPS: ReadonlyArray<readonly string[]> = [INBOX_DDL, SESSION_INBOX_DDL, AUTH_COMMANDS_DDL, DUE_DDL, BROADCAST_DDL, PUBLISH_DDL, BLOBS_DDL, PROJECTION_TARGET_DDL];
 /** In two groups, so neither tells which one a cut left. */
 const SHARED: ReadonlySet<string> = new Set([BOOKMARK_MARKS_DDL, SKIPS_DDL]);
 const tableOf = (ddl: string): string | undefined => /^CREATE TABLE IF NOT EXISTS "?(\w+)/.exec(ddl)?.[1];

@@ -59,6 +59,7 @@
  * pinned head exactly or comes with the previous generation (`previous`, verified against the same pin), whose
  * admins then vote (strict majority). `replaces` is mandatory in every `recovery_reset`.
  */
+import { bytesToBase64 } from "@freecorps/ember-values";
 import { codecGuard, decode, decodeLabeled, encode, encodeLabeled, HASH_LENGTH, idFits, KEM_NAMES, MAX_ID_BYTES, signatureLength, SUITES, type Fields, type KemKey, type KemName, type Kind, type SignatureKey } from "./codec.ts";
 import { concat, constantTimeEqual, fromHex, hex, utf8, type Bytes } from "./crypto/bytes.ts";
 import { sign, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
@@ -832,11 +833,7 @@ export function verifiedPushKeys(chains: Iterable<UserChainState>): VerifiedPush
 }
 
 /** base64url without padding (how devices register their push keys, and how a sender names them). */
-const b64url = (b: Uint8Array): string => {
-  let s = "";
-  for (const x of b) s += String.fromCharCode(x);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
+const b64url = (b: Uint8Array): string => bytesToBase64(b, true);
 
 /**
  * A predicate over served push keys (base64url, or bytes): true only for a key a verified chain binds to an active

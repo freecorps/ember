@@ -65,3 +65,28 @@ export function jwtPayload(token: string): Readonly<Record<string, unknown>> | n
   payloads.set(token, payload);
   return payload;
 }
+
+/**
+ * When a token that arrives now ends, in ms of this device's clock; null when it does not say (no `exp`). `last`: the one
+ * that came before it here, if any (with the same times, it ends when that one does).
+ *
+ * That clock may be wrong, and `exp` is of the server's: with a clock far enough ahead every new token would look as if it
+ * had ended (#699). So a token with `iat` ends after its whole life, `exp - iat`, from now, unless the clock is taken at
+ * its word:
+ * - For the first token, when it says that some of its life is left: that one often comes from a cache or a rendered page,
+ *   well into its life, and the next one shows a clock that is wrong. The same for one with the `iat` of the last and
+ *   another `exp`: there `iat` is not when the token was made (the session's start, or 0).
+ * - For any other, when it leaves it at least half the time that a new one has until it is renewed (`before` ms ahead of
+ *   its end). One further into its life than that is held too long: the server's refusal is what renews it.
+ */
+export function tokenEnd(token: string, before: number, last: { token: string; end: number | null } | undefined): number | null {
+  const { exp, iat } = jwtPayload(token) ?? {};
+  if (typeof exp !== "number") return null;
+  const was = last && jwtPayload(last.token);
+  const same = was?.iat === iat;
+  if (same && was?.exp === exp) return last!.end;
+  const end = exp * 1000;
+  const life = typeof iat === "number" ? end - iat * 1000 : 0;
+  const left = end - Date.now();
+  return life <= 0 || (left <= life && (last && !same ? left - before >= (life - before) / 2 : left > 0)) ? end : Date.now() + life;
+}

@@ -552,7 +552,7 @@ export class AuthConfigWriter {
       return base ? { ...base, changes: [...base.changes, ...x.properties.filter((p) => p !== spread)] } : null;
     }
     if (!ts.isCallExpression(x)) return null;
-    const fn = this.a.functionOf(x.expression);
+    const fn = this.a.writtenFn(x.expression);
     if (fn?.body) {
       const m = this.oneOf(returned(fn), depth);
       // What else the function does may change it, through another name too.

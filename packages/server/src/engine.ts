@@ -69,7 +69,9 @@ import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
 import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from "./types.ts";
 import { checkAccess, resolveReference, scopesOf, TABLE_SEP, type ComponentScopes, type Scope } from "./components.ts";
+import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { deterministicSection } from "./env.ts";
+import { keepScope } from "./sync-value.ts";
 import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
 import { NO_TXN, TxnFrame, type TxnState, type TxnStateSlot } from "./txn.ts";
 import {
@@ -359,7 +361,8 @@ function nestedCall<T>(run: () => T): T {
     throw out;
   }
 }
-export type MutationBatchItem = { name: string; args: unknown; ctx: AuthCtx };
+/** `job`: a scheduled job, whose name an app gave: never one of the runtime's own functions. */
+export type MutationBatchItem = { name: string; args: unknown; ctx: AuthCtx; job?: true };
 export type MutationBatchResult = ({ ok: true } & MutationResult) | { ok: false; error: WireError };
 /**
  * `sensitive`: the caller's session must be re-checked in the Auth DO (mutations and actions). `component`: the
@@ -1156,6 +1159,12 @@ class EngineImpl implements Engine {
     if (!f) throw new EmberError("FunctionNotFound", `Function ${name} not found`);
     if (f.type !== type) throw new EmberError("InvalidFunction", `${name} is a ${f.type}, not a ${type}`);
     return { name, fn: f };
+  }
+
+  private resolveItem(item: MutationBatchItem): { name: string; fn: AnyRegisteredFunction } {
+    // (A job stored before its scheduling was refused.)
+    if (item.job && isRuntimeFunction(item.name)) throw runtimeFunctionError(item.name);
+    return this.resolve(item.name, "mutation");
   }
 
   /** Per scope: the options validating ids as that scope sees them, and its `ctx.db.sql` cache (built once each). */
@@ -2488,7 +2497,7 @@ class EngineImpl implements Engine {
     return this.upTo(opts.maxBytes, items, (item, i): MutationBatchResult => {
       let r: MutationBatchResult;
       try {
-        const { name, fn } = this.resolve(item.name, "mutation");
+        const { name, fn } = this.resolveItem(item);
         r = { ok: true, ...this.transaction(() => this.answered(name, this.mutate(name, fn, this.argsOf(item), item.ctx), i, opts.answer)) };
       } catch (e) {
         r = { ok: false, error: errorInfo(e) };
@@ -2502,7 +2511,7 @@ class EngineImpl implements Engine {
   private batchPass(items: MutationBatchItem[], opts: MutationBatchLimit & MutationAnswer): MutationBatchResult[] {
     return this.upTo(opts.maxBytes, items, (item, i): MutationBatchResult => {
       try {
-        const { name, fn } = this.resolve(item.name, "mutation");
+        const { name, fn } = this.resolveItem(item);
         return { ok: true, ...this.answered(name, this.mutate(name, fn, this.argsOf(item), item.ctx), i, opts.answer) };
       } catch (e) {
         throw new BatchItemFailed(e);
@@ -2765,7 +2774,7 @@ class EngineImpl implements Engine {
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return nestedCall(() => handOver(this.savepoint(st, () => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() }))));
+        return nestedCall(() => handOver(this.savepoint(st, () => keepScope(() => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() })))));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
@@ -2846,7 +2855,8 @@ class EngineImpl implements Engine {
     try {
       r = resolveReference(scope.path, ref as AnyFunctionReference);
       f = checkAccess(this.functions, r);
-    } catch {
+    } catch (e) {
+      if ((e as { code?: unknown }).code === "Forbidden") throw e;
       throw new EmberError("FunctionNotFound", `authCommands: onComplete ${String(ref)} is not a function of this app`);
     }
     if (f.type !== "mutation" || f.visibility !== "internal") throw new EmberError("InvalidFunction", `authCommands: onComplete ${r.name} must be an internal mutation`);
@@ -2915,7 +2925,8 @@ class EngineImpl implements Engine {
       let f: AnyRegisteredFunction | RegisteredHttpAction;
       try {
         f = checkAccess(this.functions, r);
-      } catch {
+      } catch (e) {
+        if (isRuntimeFunction(target)) throw e;
         throw new EmberError("FunctionNotFound", `Cannot schedule ${target}: function not found`);
       }
       if (f.type !== "mutation" && f.type !== "action") throw new EmberError("InvalidFunction", `Cannot schedule ${target}: only mutations and actions can be scheduled`);

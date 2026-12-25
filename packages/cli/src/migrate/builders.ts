@@ -644,7 +644,7 @@ function readsClaims(a: Analysis, fn: FnNode, seen = new Set<FnNode>()): boolean
     if (hit) return;
     if (isIdentityCall(n)) hit = identityUses(a, n).some((u) => !isKept(a, u));
     if (ts.isCallExpression(n)) {
-      const f = a.functionOf(n.expression);
+      const f = a.writtenFn(n.expression);
       const fns = f ? [f] : a.mayBeOwn(n.expression) ? a.callers.records.calledAt(skipOuter(n.expression)) : [];
       // (One of the app that is not told may read any.)
       hit ||= !fns || fns.some((g) => readsClaims(a, g, seen));
@@ -1542,7 +1542,7 @@ export function functionsBehind(a: Analysis): ReadonlyMap<ts.CallExpression, str
       const wrapped = a.wrapped.baseOf(x, (y) => a.builderKind(y));
       if (wrapped) return [x, ...customs(wrapped.base, seen)];
       // A factory: `withRole("admin")({ ... })`.
-      const f = a.functionOf(x.expression);
+      const f = a.writtenFn(x.expression);
       return f ? a.returnsOf(f).flatMap((r) => (r ? customs(r, seen) : [])) : [];
     }
     if (!ts.isIdentifier(x) && !ts.isPropertyAccessExpression(x)) return [];

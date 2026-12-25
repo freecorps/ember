@@ -553,6 +553,9 @@ describe("component hooks (crons, queues, email)", () => {
     const badCron = defineComponent({ name: "c", functions: {}, crons: () => [{ name: "x", schedule: "* * * * *", shard: "global:main", fn: "lib:missing" }] });
     expect(() => composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app: defineApp().use(badCron) })).toThrow(/not one of its functions/);
     const childCron = defineComponent({ name: "c", functions: {}, crons: () => [{ name: "x", schedule: "* * * * *", shard: "global:main", fn: "@kid/lib:tick" }] }).use(hooked, { name: "kid", config: { shard: "s:1" } });
+    // A module named like the runtime's own is the component's here.
+    const own = defineComponent({ name: "c", functions: { _ember: { tick: cb.internalMutation({ args: {}, handler: () => null }) } }, crons: () => [{ name: "x", schedule: "* * * * *", shard: "global:main", fn: "_ember:tick" }] });
+    expect(composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app: defineApp().use(own) }).crons).toMatchObject([{ name: "@c/x", fn: "@c/_ember:tick" }]);
     expect(() => composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app: defineApp().use(childCron) })).toThrow(/not one of its functions/);
   });
 

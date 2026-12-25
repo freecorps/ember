@@ -13,7 +13,7 @@
  * `E2EE_ERROR_CODES`, `isE2eeError` and the label types, so no caller can mint an error that `guard` would trust.
  */
 import { defineErrors, type AppError } from "@freecorps/ember-server";
-import { v } from "@freecorps/ember-values";
+import { v, type Shape } from "@freecorps/ember-values";
 import { E2EE_WKMS, type E2eeWkm } from "./envelope.ts";
 
 /** Which input was refused. A fixed label, never the value. */
@@ -272,6 +272,7 @@ export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 const MAX_META_LENGTH = 512;
 
 const label = v.string();
+const reasonOnly = v.object({ reason: label });
 /** `scope` / `table` as echoed in `data`: the same bound, in code points, that `fail` enforces at runtime. */
 const meta = v.string().max(MAX_META_LENGTH);
 /** `wkm` as echoed in `data`: one of the three modes, as `fail` enforces at runtime. */
@@ -291,7 +292,7 @@ export const e2eeErrors = defineErrors({
   },
   /** The value is not a well-formed `E2eeEnvelope` v1, or not the one the caller expects (scope, epoch, wkm). */
   E2eeInvalidEnvelope: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: invalid envelope",
   },
   /**
@@ -341,17 +342,17 @@ export const e2eeErrors = defineErrors({
   },
   /** A grant the client refuses (`E2EE_GRANT_REASONS`). */
   E2eeGrantInvalid: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: invalid grant",
   },
   /** A device pairing stopped (`E2EE_PAIRING_REASONS`). Nothing secret was sent unless both users confirmed the SAS. */
   E2eePairingFailed: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: device pairing failed",
   },
   /** A `.ember-backup` the import refuses (`E2EE_BACKUP_REASONS`). */
   E2eeBackupInvalid: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: invalid backup",
   },
   /** The platform has no CSPRNG (`crypto.getRandomValues`): refuse rather than fall back to anything weaker. */
@@ -366,42 +367,42 @@ export const e2eeErrors = defineErrors({
   },
   /** The client plugin has no keys (locked), or a `lock()` cancelled the operation (`E2EE_LOCKED_REASONS`). */
   E2eeLocked: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: locked",
   },
   /** The client plugin refused to weaken (or switch) the org policy it enforces (`E2EE_POLICY_REASONS`). */
   E2eePolicyRefused: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: org policy change refused",
   },
   /** A data migration stopped (`E2EE_MIGRATION_REASONS`): nothing of the batch in progress was written. */
   E2eeMigrationFailed: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: migration failed",
   },
   /** Key Transparency: two views of one log (`KT_SPLIT_VIEW_REASONS`). Fail-closed in every mode: alert the user. */
   KtSplitViewDetected: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: key transparency split view detected",
   },
   /** Key Transparency: a superseded key, head or STH (`KT_SUPERSEDED_REASONS`): never trusted. */
   KtSupersededKeyError: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: superseded key or head",
   },
   /** Key Transparency: a head or STH that is not authenticated (`KT_UNAUTHENTICATED_REASONS`). */
   KtUnauthenticatedHeadError: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: unauthenticated key transparency head",
   },
   /** Key Transparency: the witness comparison could not vouch for the head (`KT_WITNESS_REASONS`). */
   KtWitnessRequired: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: key transparency witness required",
   },
   /** Key Transparency: the witness's own storage cannot be trusted (`KT_WITNESS_STORAGE_REASONS`), so it vouches for nothing. */
   KtWitnessStorageRefused: {
-    data: v.object({ reason: label }),
+    data: reasonOnly,
     message: "e2ee: witness storage saved halfway: restore it, or start another witness",
   },
 });
@@ -475,31 +476,9 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   KtWitnessRequired: { reason: KT_WITNESS_REASONS },
   KtWitnessStorageRefused: { reason: KT_WITNESS_STORAGE_REASONS },
 };
-/** The fields `data` must have (the non-optional fields of each error's validator). */
-const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
-  E2eeInvalidInput: ["what", "reason"],
-  E2eeInvalidAad: ["component", "reason"],
-  E2eeInvalidEnvelope: ["reason"],
-  E2eeDecryptFailed: ["stage"],
-  E2eeUnsupported: ["what"],
-  E2eeKeyMissing: ["scope", "epoch", "wkm"],
-  E2eeSignatureInvalid: ["suite"],
-  E2eeSigchainInvalid: ["chain", "reason"],
-  E2eeSigchainReset: ["chain", "chainGen", "mode"],
-  E2eeGrantInvalid: ["reason"],
-  E2eePairingFailed: ["reason"],
-  E2eeBackupInvalid: ["reason"],
-  E2eeCryptoUnavailable: ["what"],
-  E2eeCryptoFailed: ["stage"],
-  E2eeLocked: ["reason"],
-  E2eePolicyRefused: ["reason"],
-  E2eeMigrationFailed: ["reason"],
-  KtSplitViewDetected: ["reason"],
-  KtSupersededKeyError: ["reason"],
-  KtUnauthenticatedHeadError: ["reason"],
-  KtWitnessRequired: ["reason"],
-  KtWitnessStorageRefused: ["reason"],
-};
+/** The fields `data` must have: the non-optional ones of the error's own validator (every `data` above is a `v.object`). */
+const required = (code: E2eeErrorCode): string[] =>
+  Object.entries((e2eeErrors[code].shape as Extract<Shape, { kind: "object" }>).fields).flatMap(([k, f]) => (f.optional ? [] : [k]));
 const isSize = (n: unknown): boolean => n === undefined || (typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
 
 /** Code points of `s` (what the `v.string().max()` validator counts), stopping past `max`. */
@@ -537,7 +516,7 @@ function dataIsAllowed(code: E2eeErrorCode, data: unknown): boolean {
       if (Object.keys(s).some((x) => x !== "expected" && x !== "got") || !isSize(s.expected) || !isSize(s.got)) return false;
     } else if (!rule.includes(value as string)) return false;
   }
-  return REQUIRED[code].every((k) => present.has(k));
+  return required(code).every((k) => present.has(k));
 }
 
 /**

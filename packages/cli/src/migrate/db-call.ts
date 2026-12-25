@@ -43,11 +43,16 @@ function mayBeUndefined(checker: ts.TypeChecker, e: ts.Expression): boolean {
 
 /** The table of `ctx.db.<op>(...args)`, by its name or by the type of what is given; undefined when it may be another. */
 export function dbTable(checker: ts.TypeChecker, op: string, args: readonly ts.Expression[]): string | undefined {
+  const names = dbTables(checker, op, args);
+  return names?.length === 1 ? names[0] : undefined;
+}
+/** Each table that it may be: `ctx.db.get(mark.id)` of an `Id<"docks"> | Id<"boats">`; undefined when it may be one that is not said. */
+export function dbTables(checker: ts.TypeChecker, op: string, args: readonly ts.Expression[]): string[] | undefined {
   const { table, id } = dbArgs(checker, op, args);
   const at = table ?? id;
   if (!at) return undefined;
   const x = skipOuter(at);
-  if (table && ts.isStringLiteralLike(x)) return x.text;
+  if (table && ts.isStringLiteralLike(x)) return [x.text];
   const t = checker.getTypeAtLocation(x);
   const names = new Set<string>();
   for (const p of t.isUnion() ? t.types : [t]) {
@@ -56,5 +61,5 @@ export function dbTable(checker: ts.TypeChecker, op: string, args: readonly ts.E
     if (!n?.isStringLiteral()) return undefined;
     names.add(n.value);
   }
-  return names.size === 1 ? [...names][0] : undefined;
+  return names.size ? [...names] : undefined;
 }

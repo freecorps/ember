@@ -87,6 +87,8 @@ async function bundle(entry: string) {
  * #793 (a restored edit is never written over a later one, whichever of them was sealed, sent, parked or refused first, in any tab):
  *   /offline 14 520 B, past 13.6 KiB -> 14.4 KiB (1.5% left, 0.5% with the 1%). It takes `unsafeRef` from ember-values now, not from
  *   ember-client, whose `import()` chunks kept what the entry does not use: ~2 KiB minified. /client 64 379 B stays under its own (1 B left with the 1%).
+ * What existed twice is gone (the base64url of grants.ts and sigchain.ts, the required fields that errors.ts listed beside its
+ *   validators): 80-350 B less in almost every entry, /client 64 134 B (0.4% left with the 1%). No ceiling moved.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */

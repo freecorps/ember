@@ -58,15 +58,18 @@ describe("the row of an item, in a helper", () => {
     ["after others that are spread", `async function add(ctx: MutationCtx, y: Doc<"docs">, z: Doc<"docs">) { void y; ${UP.replace("ROW", "z")} }`, "await add(ctx, ...([rows[0]!] as [Doc<'docs'>]), rows[0]!);"],
   ])("%s may be shared", (_, help, body) => expect(items(help, body)).toHaveLength(1));
   // (`DESK`: one row for all the elements.)
-  const other = (by: string) => said({ "a.ts": list(`const DESK = { _id: "desk" } as Doc<"docs">;\nconst fill = (xs: Doc<"docs">[]) => { xs[0] = DESK; };\nasync function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { void fill; ${by} ${UP.replace("ROW", "ys[0]!")} }`, "await add(ctx, d);") }).items;
+  const other = (by: string) => said({ "a.ts": list(`const DESK = { _id: "desk" } as Doc<"docs">;\nconst fill = (xs: Doc<"docs">[]) => { xs[0] = DESK; };\nconst turn = (xs: Doc<"docs">[]) => { xs.reverse(); };\nasync function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { void [fill, turn]; ${by} ${UP.replace("ROW", "ys[0]!")} }`, "await add(ctx, d);") }).items;
   it.each([
-    ["another row is put in", "ys[0] = DESK;"],
+    ["another row is put in", "ys[0] = { ...ys[0]!, _id: (ys[0] as any).other };"],
     ["its places are changed", "ys.reverse();"],
-    ["a function fills it", "fill(ys);"],
-    ["it has another name", "const zs = ys; zs[0] = DESK;"],
+    ["a function fills it", "turn(ys);"],
+    ["it has another name", "const zs = ys; zs.reverse();"],
   ])("a rest parameter does not have the element alone where %s: its read has an item", (_, by) =>
     expect(other(by).filter((m) => m.startsWith("review parallel-writes f: `ctx.db.get(ys[0]!._id)` reads "))).toHaveLength(1));
   it.each([
+    ["is put in", "ys[0] = DESK;"],
+    ["is put in by a function", "fill(ys);"],
+    ["is put in by another name", "const zs = ys; zs[0] = DESK;"],
     ["is put before the others", "ys.unshift(DESK);"],
     ["takes the place of one", "ys.splice(0, 1, DESK);"],
     ["is put in by a pattern", "[ys[0]] = [DESK];"],
@@ -79,9 +82,11 @@ describe("the row of an item, in a helper", () => {
   });
 });
 
-it("an item of a `Promise.all` that fails with no call in it is reported too", () => {
-  const { items } = said({ "a.ts": `${HEAD}export const f = mutation({ args: {}, handler: async (ctx) => {
-  try { await Promise.all([(async () => { await ctx.db.query("docs").first(); throw new Error("a"); })(), (() => { throw new Error("b"); })()]); } catch (e) { return String(e); }
-} });\n` });
-  expect(items.filter((m) => m.startsWith("review parallel-errors"))).toHaveLength(1);
+describe("an item of a `Promise.all` that fails with no call in it", () => {
+  const items = (second: string) => said({ "a.ts": `${HEAD}export const f = mutation({ args: {}, handler: async (ctx) => {
+  try { await Promise.all([(async () => { await ctx.db.query("docs").first(); throw new Error("a"); })(), ${second}]); } catch (e) { return String(e); }
+} });\n` }).items;
+  it("is reported too", () => expect(items('(async () => { throw new Error("b"); })()').filter((m) => m.startsWith("review parallel-errors"))).toHaveLength(1));
+  // (The list is not made then, and nothing waits for the first.)
+  it("stays async where it fails as it is made", () => expect(items('(() => { throw new Error("b"); })()').filter((m) => m.startsWith("manual async-handler mutation f "))).toHaveLength(1));
 });

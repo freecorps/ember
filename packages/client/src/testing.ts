@@ -171,6 +171,10 @@ export class FakeSocket implements WebSocketLike {
   readonly received: Array<ServerMessage | "pong"> = [];
   /** When set, outgoing server frames are queued instead of delivered. */
   held: string[] | null = null;
+  /** Told `authExpired` for a change or a channel message it did not get, or by hand; until its next `auth`. */
+  toldExpired = false;
+  /** Its access was revoked (until its next `auth`): every refusal says so, as the runtime's. */
+  revoked = false;
   /** When true, "ping" gets no "pong" (half-open socket). */
   silent = false;
   /** Feature "ephemeral" was confirmed: its member id and channels (name → member state). */
@@ -425,6 +429,7 @@ export class FakeEmberServer {
   expireAuth(shard?: string, notify = true): void {
     for (const s of this.open(shard)) {
       if (s.identity) s.identity = { ...s.identity, exp: 0 };
+      s.toldExpired = notify;
       if (notify) this.send(s, { t: "authExpired" });
     }
   }
@@ -432,7 +437,10 @@ export class FakeEmberServer {
   /** As the runtime's `revokeSockets`: every socket (optionally of one shard) gets `authExpired` with `revoked: true`. */
   revokeSockets(shard?: string): void {
     for (const s of this.open(shard)) {
+      // Its `hello` is still on its way: nothing to revoke.
+      if (!s.hello) continue;
       if (s.identity) s.identity = { ...s.identity, exp: 0 };
+      s.toldExpired = s.revoked = true;
       this.send(s, { t: "authExpired", revoked: true });
     }
   }
@@ -500,7 +508,7 @@ export class FakeEmberServer {
   }
 
   private chanBroadcast(ws: FakeSocket, name: string, m: ServerMessage): void {
-    for (const x of this.chanMembers(ws.shard, name)) if (x !== ws && !this.expired(x.identity)) this.send(x, m);
+    for (const x of this.chanMembers(ws.shard, name)) if (x !== ws && !this.blocked(x)) this.send(x, m);
   }
 
   private chanLeave(ws: FakeSocket, name: string): void {
@@ -515,12 +523,9 @@ export class FakeEmberServer {
     if (!ws.ephemeral) return this.send(ws, { t: "err", code: "bad_frame", message: "channels need feature ephemeral", ch: msg.ch, ...ref });
     const expired = { code: "auth_expired", message: 'the token expired; send {t:"auth"} with a fresh one' };
     if (msg.t === "leave") return this.chanLeave(ws, msg.ch);
-    if (this.expired(ws.identity)) {
-      this.send(ws, { t: "authExpired" });
-      return this.send(ws, msg.t === "join" ? { t: "left", ch: msg.ch, ...expired, ...ref } : { t: "err", ...expired, ch: msg.ch, ...ref });
-    }
+    if (msg.t === "pub" && !ws.chans.has(msg.ch)) return this.send(ws, { t: "err", code: "not_joined", message: `join ${msg.ch} first`, ch: msg.ch, ...ref });
+    if (this.blocked(ws)) return this.send(ws, msg.t === "join" && !ws.chans.has(msg.ch) ? { t: "left", ch: msg.ch, ...expired, ...ref } : { t: "err", ...expired, ch: msg.ch, ...ref });
     if (msg.t === "pub") {
-      if (!ws.chans.has(msg.ch)) return this.send(ws, { t: "err", code: "not_joined", message: `join ${msg.ch} first`, ch: msg.ch, ...ref });
       const refuse = this.opts.ephemeral && typeof this.opts.ephemeral === "object" ? this.opts.ephemeral.payload?.(msg.data, msg.ch) : undefined;
       if (refuse) return this.send(ws, { t: "err", code: refuse, message: `refused ${msg.ch} payload`, ch: msg.ch, ...ref });
       this.chanBroadcast(ws, msg.ch, { t: "msg", ch: msg.ch, from: ws.memberId, user: ws.identity?.subject ?? null, data: msg.data });
@@ -619,7 +624,7 @@ export class FakeEmberServer {
     // An expired token never runs anything anonymously: the frame is refused until the client sends `auth`.
     if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && this.expired(ws.identity)) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
-      this.send(ws, { t: "authExpired" });
+      this.send(ws, this.authExpired(ws));
       if (msg.t === "mut") return this.send(ws, { t: "mres", mid: msg.mid, ok: false, error });
       if (msg.t === "q") return this.send(ws, { t: "qres", qid: msg.qid, ok: false, error });
       return this.send(ws, { t: "err", ...error, qid: msg.qid });
@@ -689,6 +694,7 @@ export class FakeEmberServer {
           if (!id) return this.send(ws, this.refusal(msg.token));
         }
         ws.identity = id;
+        ws.toldExpired = ws.revoked = false;
         // Identity changed: every subscription of this socket is re-evaluated (new snap, or err for failing ones).
         for (const sub of ws.subs.values()) {
           this.evaluate(shard, ws, sub);
@@ -725,6 +731,20 @@ export class FakeEmberServer {
 
   private expired(identity: FakeIdentity | null): boolean {
     return identity?.exp !== undefined && identity.exp * 1000 <= this.now();
+  }
+
+  /** Its token expired or was revoked: it gets nothing, and is told so once until its next `auth` (runtime `expiredSocket`). */
+  private blocked(ws: FakeSocket): boolean {
+    if (!this.expired(ws.identity)) return false;
+    if (!ws.toldExpired) {
+      ws.toldExpired = true;
+      this.send(ws, this.authExpired(ws));
+    }
+    return true;
+  }
+
+  private authExpired(ws: FakeSocket): ServerMessage {
+    return ws.revoked ? { t: "authExpired", revoked: true } : { t: "authExpired" };
   }
 
   private refusal(token: string): ServerMessage {
@@ -865,7 +885,11 @@ export class FakeEmberServer {
     for (const ws of this.open(shard.name)) {
       // As the runtime (`deliverOne`): a socket whose token expired or was revoked gets nothing until its `auth`, which
       // evaluates every subscription again.
-      if (this.expired(ws.identity)) continue;
+      if (this.expired(ws.identity)) {
+        // Told once, when there is something for it.
+        if ([...ws.subs.values()].some((sub) => !sub.reads || [...sub.reads].some((t) => writes.has(t)))) this.blocked(ws);
+        continue;
+      }
       const changes: PatchChange[] = [];
       for (const sub of ws.subs.values()) {
         if (sub.reads && ![...sub.reads].some((t) => writes.has(t))) continue;

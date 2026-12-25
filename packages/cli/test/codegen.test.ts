@@ -86,6 +86,22 @@ function check(project: Project, file: string) {
   return { diags, lines: [...new Set(lines)].sort((a, b) => a - b), files, text: diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")) };
 }
 
+it("a cron whose function has no name is an error that says the file and the entry", async () => {
+  const project = sampleProject("codegen-crons");
+  try {
+    const crons = (...entries: string[]) => writeFileSync(join(project.root, "ember/crons.ts"), `export default [${entries.join(", ")}];`);
+    const good = `{ name: "a", schedule: "@daily", shard: "global:main", fn: "messages:trim" }`;
+    for (const bad of [`{ name: "b", schedule: "@daily", shard: "global:main" }`, "null", `{ name: "b", schedule: "@daily", shard: "global:main", fn: {} }`]) {
+      crons(good, bad);
+      await expect(codegen(project)).rejects.toThrow("crons.ts: entry 1 needs { name, schedule, shard, fn }");
+    }
+    crons(good, `{ name: "b", schedule: "@daily", shard: "global:main", fn: "_ember:replicaApply" }`);
+    await expect(codegen(project)).rejects.toThrow('crons.ts: "b" runs unknown function "_ember:replicaApply"');
+  } finally {
+    cleanup(project);
+  }
+});
+
 describe("ember codegen", () => {
   let project: Project;
   let result: CodegenResult;

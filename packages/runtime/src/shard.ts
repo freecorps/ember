@@ -151,7 +151,7 @@ import { type ProjectionInspection, ProjectionSender } from "./projection-sender
 import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures, sweepFailed } from "./pull-failures.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -2010,6 +2010,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       driver: this.driver,
       projections: this.isReplicatedSource ? (this.cfg.app?.projections ?? []) : [],
       epoch: () => this.epoch,
+      deploy: deployVersionId(this.env) ?? "",
       free: () => this.sendsAs() !== null,
       layout: () => this.openLayout(),
       ask: (b, a) => (gidxStub(this.env, b) as unknown as Shard).projPull(a),
@@ -4168,8 +4169,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * RPC (admin `POST /api/_ember/replicas/resync`, source `global:main`): resync one target, or all (`null`). In the pull
-   * layout (§8.4) `{ all }` snapshots every group at the next publish (`targets: null`: not enumerable) and `{ shard }`
-   * is not supported (F6).
+   * layout (§8.4) with `{ all }` every target loads the next publish's snapshot whole, once (`targets: null`: not enumerable), and
+   * `{ shard }` is not supported (F6).
    */
   async replicaResync(shard: string | null): Promise<{ ok: true; targets: number | null } | { ok: false; error: string }> {
     this.setShardName(REPLICATED_SOURCE);
@@ -4177,8 +4178,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.replicated.size) return { ok: false, error: "the schema has no .replicated() tables" };
     const pub = this.publisher;
     if (pub?.committed) {
-      if (shard !== null) return { ok: false, error: "NotSupported: in the pull layout targets are not enumerable; resync { all: true } republishes every group, and each target switches at its next check" };
-      pub.resyncAll();
+      if (shard !== null) return { ok: false, error: "NotSupported: in the pull layout targets are not enumerable; resync { all: true } has each one load the whole snapshot at its next check" };
+      const large = pub.resyncAll();
+      if (large.length) return { ok: false, error: `above the pull layout's cap: the group${large.length > 1 ? "s" : ""} of ${large.map((t) => t.join(", ")).join("; of ")}. Nothing was done, since the shards could not load it: reduce it, or split its tables by \`to\`, and resync then` };
       this.armAlarm();
       return { ok: true, targets: null };
     }
@@ -6368,7 +6370,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.warmAll();
     const attempts = forGood ? (job.attempts as number) + 1 : Math.min((job.attempts as number) + 1, (job.max_attempts as number) - 1);
     const now = Date.now();
-    const final = attempts >= (job.max_attempts as number);
+    // (One of the runtime's own functions is refused at every try.)
+    const final = attempts >= (job.max_attempts as number) || isRuntimeFunction(job.fn as string);
     const text = `${error.code}: ${error.message}`.slice(0, JOB_ERROR_MAX);
     const values = (lastError: string | null) => [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), lastError, now, job.id as number] as const;
     const write = (args: ReturnType<typeof values>) =>
@@ -6597,7 +6600,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // Each job's outcome, scheduled and cancelled jobs are written before the next job runs (`afterEach`), so it
         // sees them as on the single-job path (`ctx.scheduler.get`); a savepoint per job keeps a failing one alone.
         const results = this.engine.runMutationBatch(
-          jobs.map((job) => ({ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM })),
+          jobs.map((job) => ({ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM, job: true as const })),
           {
             maxBytes: GROUP_BYTES,
             afterEach: (r, i) => {
@@ -6671,7 +6674,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       committed = this.committing(() => this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
         const w0 = this.driver.rowsWritten;
-        const [r] = this.engine.runMutationBatch([{ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM }]);
+        const [r] = this.engine.runMutationBatch([{ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM, job: true }]);
         if (!r) throw new Error("engine returned no result");
         jobPoint = { fn: job.fn as string, at, error: r.ok ? null : r.error, rowsRead: this.driver.rowsRead - r0, rowsWritten: this.driver.rowsWritten - w0, usage: r.ok ? r.usage : undefined };
         if (JOB_TEST_FLAG && jobKillTest.kill?.(job.fn as string, job.args as string)) this.ctx.abort("test: the isolate died in a job");

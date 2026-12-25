@@ -7,7 +7,7 @@
 
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
-import { falls, isNull, isUndefined, rethrows } from "./held.ts";
+import { falls, isNull, isUndefined } from "./held.ts";
 
 /** What catches it: a `try`, a `.catch()`; not `sure`: a use that is not followed, where it may be. */
 export interface Catch {
@@ -25,9 +25,12 @@ export function guardedBy(n: ts.Node): readonly ts.Node[] {
   return callee.name.text === "allSettled" ? n.arguments : [];
 }
 
-/** The same where the code goes on after it: not by a `catch` that always throws; also by a `finally` that returns. */
+/**
+ * The same where the code goes on after it: not by a `catch` that always throws, by itself or by a function of the app whose code
+ * does (its type may say `never` of any); also by a `finally` that returns.
+ */
 export function endedBy(a: Analysis, n: ts.Node): readonly ts.Node[] {
-  const throws = (b: ts.Block) => rethrows(b, (e) => !!(a.checker.getTypeAtLocation(e).flags & ts.TypeFlags.Never));
+  const throws = (b: ts.Block) => a.held.rethrows(b);
   if (ts.isTryStatement(n)) {
     const { tryBlock, catchClause, finallyBlock } = n;
     if (finallyBlock && !falls(finallyBlock)) return catchClause ? [tryBlock, catchClause] : [tryBlock];

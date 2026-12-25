@@ -29,8 +29,12 @@ export const isProjectionTable = (table: string): boolean => table.startsWith("p
 
 /** How long a full table waits before it reads again what it left out, once it has room. */
 export const HOP_REFILL_MS = 60_000;
-/** A start asks every bucket whether there is more when the last such round is this old: a bucket that lost its data does not know that it owes. */
+/**
+ * A start asks buckets that it read to the end whether there is more, when the last such check is this old: one that lost its data does
+ * not know that it owes. It asks `HOP_TURN` of them, whose turn it is (#711), and all of them when the last to do that was another version.
+ */
 export const HOP_ROUND_MS = 300_000;
+export const HOP_TURN = 2;
 
 /** The table's manifest. Throws when a field of `value` cannot be one of a table. */
 export function projectionTableManifest({ manifest: p, value }: Pick<ProjectionDefinition, "manifest" | "value">): TableManifest {
@@ -76,15 +80,19 @@ export function schemaInService<S extends SchemaDefinition<GenericTables, Generi
   return withProjectionTables(withReplicas(composed, o.replicas), o.projections ?? []);
 }
 
-const DDL: readonly string[] = [
+/** Made at the first start that needs them, together. */
+export const PROJECTION_TARGET_DDL: readonly string[] = [
   // `layout`: the buckets' that the rows and the tokens are of. The `version` and the value's digest are the table's own, and a migration that changes them deletes
-  // these rows. `epoch`: the engine's. `round_at`: when every bucket had last been asked. `refill_at`: when what was left out may be read again.
-  "CREATE TABLE IF NOT EXISTS _ember_proj_targets (proj TEXT PRIMARY KEY, layout TEXT NOT NULL, epoch TEXT NOT NULL, round_at REAL NOT NULL, refill_at REAL NOT NULL) WITHOUT ROWID",
+  // these rows. `epoch`: the engine's. `round_at`: when the last check of a start ended (`HOP_ROUND_MS`). `refill_at`: when what was left out may be read again.
+  // `turn`: the bucket that the next check begins with. `full_by`: the deploy whose check of all buckets ended last; null: none did.
+  "CREATE TABLE IF NOT EXISTS _ember_proj_targets (proj TEXT PRIMARY KEY, layout TEXT NOT NULL, epoch TEXT NOT NULL, round_at REAL NOT NULL, refill_at REAL NOT NULL, turn INTEGER NOT NULL DEFAULT 0, full_by TEXT) WITHOUT ROWID",
   // `HopLane`, per bucket. `error`: why the last question to it, or its answer, came to nothing.
   "CREATE TABLE IF NOT EXISTS _ember_proj_lanes (proj TEXT NOT NULL, b INTEGER NOT NULL, token TEXT, step TEXT NOT NULL, at TEXT NOT NULL, rows INTEGER NOT NULL, short INTEGER NOT NULL, error TEXT, PRIMARY KEY (proj, b)) WITHOUT ROWID",
   // Shards whose row the table cannot take. The name is a tenant's: it goes with the row in the bucket.
   "CREATE TABLE IF NOT EXISTS _ember_proj_invalid (proj TEXT NOT NULL, b INTEGER NOT NULL, shard TEXT NOT NULL, PRIMARY KEY (proj, b, shard)) WITHOUT ROWID",
 ];
+/** Columns that a table from before #711 lacks. An earlier version names the columns that it writes, so it can go on with them. */
+const ADDED = [["turn", "INTEGER NOT NULL DEFAULT 0"], ["full_by", "TEXT"]] as const;
 /** All that is known of the buckets. */
 const KEPT = ["_ember_proj_targets", "_ember_proj_lanes", "_ember_proj_invalid"] as const;
 
@@ -190,7 +198,8 @@ export function projectionApplyFunction(projections: () => readonly ProjectionDe
 /**
  * For the operator. `rows` of the table, up to `maxRows`. `short`: some shards were left out, since it was full. `waiting`: buckets that it has
  * not read to the end. `invalid`: how many shards have a row that the table cannot take, and some of them. `failing`: buckets whose
- * last question came to nothing. `complete`: none of these, so the table has every row that the buckets had when it last asked them.
+ * last question came to nothing. `complete`: none of these, so the table has every row that each bucket had when it last asked that one. That
+ * is not the same time for all, and no start asks them all but the first late one after a deploy: one that lost its data since is not seen here.
  */
 export type ProjectionTargetStatus = {
   proj: string;
@@ -202,6 +211,9 @@ export type ProjectionTargetStatus = {
   failing: Array<{ b: number; error: string }>;
   complete: boolean;
 };
+
+/** Buckets that a start asks although it had read them to the end. `turn`: whose turn it is after that. `full`: they are all of them. */
+export type HopCheck = { lanes: number[]; turn: number; full: boolean };
 
 /** `global:main`'s side of every projection with a named target. */
 export class ProjectionTarget {
@@ -220,33 +232,54 @@ export class ProjectionTarget {
 
   /**
    * At a start, in a transaction, after the migration and before the first question. A table that is of another layout or history is
-   * emptied with what is known of the buckets, so they are asked for everything. Where the table itself is new, the migration
-   * that made it did that (`forgetTargetSql`).
+   * emptied with what is known of the buckets, so they are asked for everything; also when a part of that is missing. Where the table itself is new, the migration
+   * that made it did that (`forgetTargetSql`). Whose turn it is stays, also under another number of buckets.
    */
   open(epoch: string): void {
-    for (const s of DDL) this.exec(s);
+    // (Looked at first: a start that has nothing to change writes nothing, and "IF NOT EXISTS" counts as a write.)
+    const columns = this.exec(KEPT.map((t) => `SELECT '${t}' AS t, name FROM pragma_table_info('${t}')`).join(" UNION ALL "));
+    const old = new Set(columns.filter((c) => c.t === KEPT[0]).map((c) => c.name));
+    const whole = KEPT.every((t) => columns.some((c) => c.t === t));
+    if (!whole) for (const s of PROJECTION_TARGET_DDL) this.exec(s);
+    if (old.size) for (const [c, type] of ADDED) if (!old.has(c)) this.exec(`ALTER TABLE _ember_proj_targets ADD COLUMN ${c} ${type}`);
     const layout = JSON.stringify([this.layout.n, this.layout.incarnation]);
     for (const [id, p] of this.byId) {
-      const cur = this.exec("SELECT layout, epoch FROM _ember_proj_targets WHERE proj = ?", id)[0];
-      if (cur?.layout === layout && cur.epoch === epoch) continue;
+      const cur = this.exec("SELECT layout, epoch, turn FROM _ember_proj_targets WHERE proj = ?", id)[0];
+      if (whole && cur?.layout === layout && cur.epoch === epoch) continue;
       this.exec(`DELETE FROM ${quoted(p.name)}`);
       for (const t of KEPT) this.exec(`DELETE FROM ${t} WHERE proj = ?`, id);
-      this.exec("INSERT INTO _ember_proj_targets (proj, layout, epoch, round_at, refill_at) VALUES (?, ?, ?, 0, 0)", id, layout, epoch);
+      this.exec("INSERT INTO _ember_proj_targets (proj, layout, epoch, round_at, refill_at, turn) VALUES (?, ?, ?, 0, 0, ?)", id, layout, epoch, Number(cur?.turn ?? 0) % this.layout.n);
     }
   }
 
-  /** The lanes to ask about without a notice: those that are not at the end of their bucket, and all of them when the last round is too old (`round`). */
-  unfinished(at: number): Array<{ proj: string; lanes: number[]; round: boolean }> {
+  /**
+   * At a start, by the deploy `by`: the lanes to ask about without a notice. Always those that are not at the end of their bucket, and those
+   * whose last question came to nothing. When the last check is too old also those of `check`: all of them when `by` is not the last that did so, else the next in turn.
+   * These come first, and of them those that failed last: behind buckets that do not answer, a start could end before it asks them, every time.
+   */
+  unfinished(at: number, by: string): Array<{ proj: string; lanes: number[]; check: HopCheck | null }> {
+    const { n } = this.layout;
     return [...this.byId.keys()].map((proj) => {
-      const round = Math.abs(at - Number(this.exec("SELECT round_at FROM _ember_proj_targets WHERE proj = ?", proj)[0]!.round_at)) > HOP_ROUND_MS;
-      const done = new Set(round ? [] : this.exec("SELECT b FROM _ember_proj_lanes WHERE proj = ? AND step = 'follow'", proj).map((r) => Number(r.b)));
-      return { proj, round, lanes: Array.from({ length: this.layout.n }, (_, b) => b).filter((b) => !done.has(b)) };
+      const t = this.exec("SELECT round_at, turn, full_by FROM _ember_proj_targets WHERE proj = ?", proj)[0]!;
+      const full = t.full_by !== by;
+      const turn = Number(t.turn);
+      const next = Array.from({ length: full ? n : Math.min(HOP_TURN, n) }, (_, i) => (turn + i) % n);
+      const check = Math.abs(at - Number(t.round_at)) > HOP_ROUND_MS ? { lanes: next, turn: (turn + next.length) % n, full } : null;
+      const known = this.exec("SELECT b, step, error FROM _ember_proj_lanes WHERE proj = ?", proj);
+      const failed = new Set(known.filter((l) => l.error !== null).map((l) => Number(l.b)));
+      const done = new Set(known.filter((l) => l.step === "follow" && l.error === null).map((l) => Number(l.b)));
+      const checked = check?.lanes ?? [];
+      const rest = Array.from({ length: n }, (_, b) => b).filter((b) => !done.has(b));
+      return { proj, lanes: [...new Set([...checked.filter((b) => !failed.has(b)), ...checked, ...rest])], check };
     });
   }
 
-  /** Every bucket has answered since the round began. */
-  roundOver(proj: string, at: number): void {
-    this.exec("UPDATE _ember_proj_targets SET round_at = ? WHERE proj = ?", at, proj);
+  /**
+   * In a transaction. Every bucket of the check has answered, or its lane says why not (`failed`), and then every start asks it: the turn does not wait
+   * for one that cannot be reached. A check that ends before this is made again.
+   */
+  checked(proj: string, at: number, by: string, { turn, full }: HopCheck): void {
+    this.exec("UPDATE _ember_proj_targets SET round_at = ?, turn = ?, full_by = CASE WHEN ? THEN ? ELSE full_by END WHERE proj = ?", at, turn, full ? 1 : 0, by, proj);
   }
 
   /** The next question to a bucket, or the one of an operator about `shard`. */

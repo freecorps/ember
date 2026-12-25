@@ -228,7 +228,7 @@ describe("a target that cannot apply (#812)", () => {
     await s.delta(1, 2);
     await s.requests(60_000);
     expect(s.calls).toBe(calls);
-    // A snapshot written again does, at its seq too (an admin's resync).
+    // A snapshot written again does, at its seq too (the repair of a lost object).
     s.apply = null;
     await s.publish(1, "a", "-again");
     await s.requests(STALENESS_MS + 1_000);

@@ -141,6 +141,11 @@ const HOP_JOBS: Record<string, Omit<HopJob, "name">> = {
   "hop: bucket set back, crash": { ...alone, budget: { write: 1, markBucket: 1, restoreBucket: 1, crash: 1 } },
   "hop: bucket set back, first fill": { ...rest, start: "new", budget: { write: 1, markBucket: 1, restoreBucket: 1 } },
   "hop: bucket emptied": { ...rest, budget: { write: 1, wipe: 1, crash: 1 } },
+  "hop: bucket emptied, fail, crash": { ...alone, budget: { write: 1, wipe: 1, fail: 1, late: 1, crash: 1 } },
+  // The turn of the bucket that lost its data comes, whichever it was at first.
+  "hop: one of two buckets emptied": { ...pair, budget: { write: 1, wipe: 1, crash: 1 } },
+  "hop: both buckets emptied, late, fail": { ...pair, budget: { wipe: 2, late: 1, fail: 1 } },
+  "hop: one of two buckets set back": { ...pair, budget: { write: 1, markBucket: 1, restoreBucket: 1, crash: 1 } },
   "hop: bucket and main restored": { ...alone, budget: { write: 1, remove: 1, restoreBucket: 1, restoreMain: 1 } },
   "hop: long feed": { ...rest, budget: { write: 2, remove: 1, overflow: 1, crash: 1 } },
   // Another `version`, up and down, and a code without the projection.
@@ -198,6 +203,8 @@ const HOP_SEEDS: Record<HopBug, [job: string, breaks: RegExp]> = {
   "forgotten-in-the-bucket": ["hop: forget", /^2:/],
   "forgotten-by-any-answer": ["hop: forget", /^2:/],
   "nobody-asks-again": ["hop: bucket emptied", /^4:/],
+  "turn-never-moves-on": ["hop: one of two buckets emptied", /cycle|progress/i],
+  "failed-lane-ignored": ["hop: bucket emptied, fail, crash", /^4:/],
   "overflow-in-silence": ["hop: long feed", /^4:/],
   "bad-row-fails-the-answer": ["hop: a bad row", /cycle|progress/i],
   "bad-row-in-silence": ["hop: a bad row", /^5:/],
