@@ -172,8 +172,8 @@ export class SheetXml implements Handler {
       const i = Number(value);
       if (!Number.isInteger(i) || i < 0 || i >= strings.count) throw this.bad("a cell names a text that is not there");
       size += strings.size(i);
-      // Its size alone counts in the checking pass, and the row is refused before one more is made.
-      cell = this.batch && this.rowBytes + size <= this.book.limits.rowBytes ? strings.get(i) : "";
+      // Its size alone counts in the checking pass, which refuses a row that is too long before any of its texts is made.
+      cell = this.batch ? strings.get(i) : "";
     } else if (type === "str") {
       cell = unescape(value);
       size += Buffer.byteLength(cell);

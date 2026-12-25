@@ -124,7 +124,7 @@ export function stringsHandler(strings: Strings, part: string): Handler {
       if (!root || si) return 0;
       WHOLE.lastIndex = at;
       const m = WHOLE.exec(buf);
-      if (!m || m[1]!.length > MAX_TEXT) return 0;
+      if (!m) return 0;
       strings.add(unescape(decode(m[1]!, part)));
       return WHOLE.lastIndex;
     },

@@ -67,6 +67,19 @@ describe("rows and batches", () => {
     await expect(rows({ sheets: [sheet] })).rejects.toMatchObject({ code: "XlsxInvalid" });
   });
 
+  it("a cell that is in no row is none, and there is one set of rows", async () => {
+    expect(await rows({ sheets: [`<row r="1"><c r="A1"><v>1</v></c></row><c r="B1"><v>9</v></c><row r="2"><c r="A2"><v>2</v></c></row>`] })).toEqual([{ row: 1, cells: [1] }, { row: 2, cells: [2] }]);
+    const xml = `<worksheet><c r="A1"><v>9</v></c><sheetData><row r="1"/></sheetData><row r="2"><c r="A2"><v>9</v></c></row></worksheet>`;
+    expect(await rows({ sheets: [{ xml }] })).toEqual([]);
+    await expect(rows({ sheets: [`</sheetData><sheetData>`] })).rejects.toMatchObject({ code: "XlsxInvalid", data: { reason: "it has two sets of rows" } });
+  });
+
+  it("texts of more than a block, some in two", async () => {
+    const texts = Array.from({ length: 100 }, (_, i) => `${i} ${"é課x"[i % 3]!.repeat(32_000)}`);
+    const got = await rows({ sheets: [texts.map((_, i) => `<row><c t="s"><v>${i}</v></c></row>`).join("")], strings: texts.map((t) => `<t>${t}</t>`) });
+    expect(got.every((r, i) => r.cells[0] === texts[i]) && got.length).toBe(100);
+  });
+
   it("a batch ends at its rows", async () => {
     expect(await batches(many(5), 2)).toEqual([[1, 2], [3, 4], [5]]);
     expect(await batches(many(4), { rows: 2 })).toEqual([[1, 2], [3, 4]]);

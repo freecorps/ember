@@ -86,6 +86,15 @@ describe("a damaged zip", () => {
     expect(await refused(file)).toBe(is);
   });
 
+  it("a part whose own header leads past it", async () => {
+    const file = zip(changed(plain, { "xl/sharedStrings.xml": { method: 0, data: `<sst><si><t>${"a".repeat(30_000)}</t></si></sst>` } }));
+    expect(await refused(file)).toBe("read");
+    // The length of the extra field in the last header.
+    const at = Buffer.from(file).lastIndexOf(Buffer.from([0x50, 0x4b, 3, 4]));
+    new DataView(file.buffer).setUint16(at + 28, 0xffff, true);
+    expect(await refused(file)).toBe("XlsxInvalid: a part is damaged");
+  });
+
   it("read: a comment at the end, zip64, parts that are not packed, bytes in a `Blob`", async () => {
     const same = await all(good);
     for (const file of [zip(parts(plain), { comment: "a comment PK\x05\x06 with a mark" }), zip(parts(plain), { zip64: true }), zip(parts(plain).map((e) => ({ ...e, method: 0 }))), new Blob([good as never])]) expect(await all(file)).toEqual(same);
@@ -126,8 +135,9 @@ describe("XML", () => {
 describe("the source", () => {
   const file = book(plain);
   it("its own error is what the app gets", async () => {
-    const gone = Object.assign(new Error("changed"), { code: "FileChanged" });
-    for (const from of [0, 1, 3, 6]) {
+    // The second: one that looks like the inflater's.
+    for (const code of ["FileChanged", "Z_DATA_ERROR"]) for (const from of [0, 1, 3, 6]) {
+      const gone = Object.assign(new Error("changed"), { code });
       let reads = 0;
       const source = { size: file.length, read: async (at: number, n: number) => (reads++ < from ? file.subarray(at, at + n) : Promise.reject(gone)) };
       await expect(all(source)).rejects.toBe(gone);

@@ -170,7 +170,6 @@ export class Zip {
         if (size > part.size) throw invalid("a part is larger than it says", part.name);
         crc = crc32(b, crc);
         yield* this.cut(b);
-        if (this.closed) throw ended();
       }
     } catch (e) {
       if (this.closed) throw ended();

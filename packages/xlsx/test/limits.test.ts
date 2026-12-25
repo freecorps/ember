@@ -141,6 +141,18 @@ describe("a loop that stops in the middle frees the inflater and the strings", (
       expect(now()).toEqual(free);
       await expect(rows.next()).rejects.toThrow("until its loop goes on");
     }],
+    ["the outer loop, while the inner one waits for the file", async () => {
+      // Not packed: there is no inflater that ends with the loop.
+      const slow = zip(changed({ sheets: [`<row><c t="s"><v>0</v></c></row>`], strings: ["<t>a</t>"] }, { "xl/worksheets/sheet1.xml": { method: 0 } }));
+      const source = { size: slow.length, read: async (at: number, n: number) => (await new Promise((r) => setTimeout(r, 5)), slow.subarray(at, at + n)) };
+      let next!: Promise<unknown>;
+      for await (const s of read(source, {}, { held: (h) => (held = h) })) {
+        next = s.batches(10)[Symbol.asyncIterator]().next();
+        next.catch(() => undefined);
+        break;
+      }
+      await expect(next).rejects.toThrow("until its loop goes on");
+    }],
     ["an error of the file", async () => {
       const bad = book({ sheets: [`${one}<row><c><v>x</v></c></row>`], strings: ["<t>a</t>"] });
       await expect(all(bad, {}, { held: (h) => (held = h) })).rejects.toMatchObject({ code: "XlsxInvalid" });

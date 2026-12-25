@@ -113,6 +113,8 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
           const xml = new SheetXml(s, book, { rows: whole("rows", rows, 1), bytes: whole("bytes", bytes, 1), after: whole("after", after, 0) });
           open();
           for await (const b of zip.content(s.part)) {
+            // The loop may have ended while these were read, and its strings with it.
+            open();
             xml.xml.write(b);
             while (!xml.xml.run()) {
               yield xml.take();
