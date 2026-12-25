@@ -32,6 +32,8 @@ export const BLOB_BACKLOG_BYTES = 1024 * MiB;
 /** The bodies to copy to R2, and those that stay (`BLOB_KEEP_BYTES`): so what waits is counted without reading the small ones. */
 export const BLOBS_NEW = "_ember_blobs_new";
 export const BLOBS_KEPT = "_ember_blobs_kept";
+/** The two tables, as each is made. One without the other is what a cut left. */
+export const BLOBS_DDL: readonly string[] = [BLOBS_NEW, BLOBS_KEPT].map((t) => `CREATE TABLE IF NOT EXISTS ${q(t)} ("id" TEXT PRIMARY KEY, "bytes" BLOB NOT NULL) STRICT, WITHOUT ROWID`);
 /** The table a blob was first written in, for the numbers per table of the dashboard. */
 const TABLE_COLUMN = "tbl";
 
@@ -149,11 +151,19 @@ export function mapBlobs(plan: BlobPlan, value: unknown, to: (x: unknown, path: 
     const x = (value as Record<string, unknown>)[k];
     const y = mapBlobs(sub, x, to, path ? `${path}.${k}` : k);
     if (y === x) continue;
-    out ??= Object.assign(Object.create(Object.getPrototypeOf(value) as object | null), value) as Record<string, unknown>;
-    if (k === "__proto__") Object.defineProperty(out, k, { value: y, enumerable: true, writable: true, configurable: true });
-    else out[k] = y;
+    if (!out) {
+      out = Object.create(Object.getPrototypeOf(value) as object | null) as Record<string, unknown>;
+      for (const o of Object.keys(value)) own(out, o, (value as Record<string, unknown>)[o]);
+    }
+    own(out, k, y);
   }
   return out ?? value;
+}
+
+/** `o[k] = x` as a field of its own: a record may have the key `__proto__`, whose assignment would run the setter. */
+function own(o: Record<string, unknown>, k: string, x: unknown): void {
+  if (k === "__proto__") Object.defineProperty(o, k, { value: x, enumerable: true, writable: true, configurable: true });
+  else o[k] = x;
 }
 
 /** The ids of the bodies a stored document refers to, each as often as it does. */
@@ -248,6 +258,8 @@ export class BlobStore {
     private readonly options: FileStoreOptions,
     private readonly tx: BlobTx,
     private readonly backlog: BlobBacklog,
+    /** Reads that the transaction does not pay for: what the shard needs to know for itself. */
+    private readonly unpaid: Exec,
   ) {}
 
   /**
@@ -306,8 +318,9 @@ export class BlobStore {
       const content = made.get(id);
       if (content) this.insert(id, table, content, n, now);
       else if (n > 0) {
-        const r = this.exec(`UPDATE ${q(FILES_TABLE)} SET "refcount" = "refcount" + ?, "zero_since" = NULL, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB} RETURNING 1 AS x`, n, now, id);
-        if (!r.length) throw new EmberError("BlobRefUnknown", `The body ${id} is not in this shard any more`);
+        // Asked again: `prepare` and the validator each read the value, and a getter may give them different ones. One answer for all, whether the id exists or not.
+        const r = this.tx.read.has(id) && this.exec(`UPDATE ${q(FILES_TABLE)} SET "refcount" = "refcount" + ?, "zero_since" = NULL, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB} RETURNING 1 AS x`, n, now, id).length;
+        if (!r) throw new EmberError("BlobRefUnknown", `The body ${id} is not one that this mutation has read from a document of this shard, or it is gone`);
       } else {
         this.exec(
           `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB}`,
@@ -332,13 +345,15 @@ export class BlobStore {
         id, size, content.type, refs, blobKey(shard, id), randomToken(), now, now, table,
       ),
     );
-    this.exec(`INSERT INTO ${q(kept ? BLOBS_KEPT : BLOBS_NEW)} ("id", "bytes") VALUES (?, ?)`, id, content.bytes);
+    // Its own try: a cut may have left the column and one table only.
+    this.withTables(() => this.exec(`INSERT INTO ${q(kept ? BLOBS_KEPT : BLOBS_NEW)} ("id", "bytes") VALUES (?, ?)`, id, content.bytes));
   }
 
   /** `size` more bytes that wait for their copy, or `BlobBacklogFull`. */
   private wait(size: number): void {
     const max = this.options.blobBacklogBytes ?? BLOB_BACKLOG_BYTES;
-    this.backlog.bytes ??= Number(this.withTables(() => this.exec(`SELECT coalesce(sum(length("bytes")), 0) AS n FROM ${q(BLOBS_NEW)}`))[0]!.n);
+    // (Up to some 65,000 rows, once in the life of an engine: more than one mutation may read.)
+    this.backlog.bytes ??= Number(this.withTables(() => this.unpaid(`SELECT coalesce(sum(length("bytes")), 0) AS n FROM ${q(BLOBS_NEW)}`))[0]!.n);
     if (this.backlog.bytes + size > max) {
       throw new EmberError("BlobBacklogFull", `This shard has ${this.backlog.bytes} bytes of v.blob() bodies that wait for their copy to R2 (limit ${max}): nothing was written, retry later. Bodies up to ${BLOB_KEEP_BYTES} bytes and all other writes go on`, { bytes: this.backlog.bytes, limit: max });
     }
@@ -358,7 +373,7 @@ export class BlobStore {
       const tables = this.exec(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN ('${BLOBS_NEW}', '${BLOBS_KEPT}')`).length === 2;
       if (column && tables) throw e;
       if (!column) this.exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
-      for (const t of [BLOBS_NEW, BLOBS_KEPT]) this.exec(`CREATE TABLE IF NOT EXISTS ${q(t)} ("id" TEXT PRIMARY KEY, "bytes" BLOB NOT NULL) STRICT, WITHOUT ROWID`);
+      for (const s of BLOBS_DDL) this.exec(s);
       return run();
     }
   }

@@ -1,6 +1,6 @@
 // `v.blob()` in the Node harness (#244, docs/design/blob-fields.md, slice 1): through functions, HTTP and a component's scope. What a write
 // takes and stores is the engine's test (packages/server/test/blobs.test.ts).
-import { componentBuilders, defineApp, defineComponent, defineSchema, defineTable, mutationGeneric, queryGeneric, unsafeRef, v, type BlobRef } from "@freecorps/ember-server";
+import { componentBuilders, defineApp, defineComponent, defineSchema, defineTable, httpRouter, mutationGeneric, queryGeneric, unsafeRef, v, type BlobRef } from "@freecorps/ember-server";
 import { describe, expect, test } from "vitest";
 import { emberTest } from "../src/index.ts";
 
@@ -53,6 +53,28 @@ describe("v.blob() in emberTest", () => {
     await expect(t.mutation(M("pages:save"), { title: "b", html }, o)).rejects.toMatchObject({ code: "ValidationError" });
     await expect(t.mutation(M("pages:give"), { ref: html }, o)).rejects.toMatchObject({ code: "BlobRefUnknown" });
     await expect(t.mutation(M("pages:give"), { ref: html }, { shard: "org:b" })).rejects.toMatchObject({ code: "BlobRefUnknown" });
+  });
+
+  test("a typed route takes the content, answers the reference, and refuses one that is sent", async () => {
+    const http = httpRouter();
+    http.route({
+      method: "POST",
+      path: "/pages",
+      body: { title: v.string(), html: v.blob() },
+      returns: v.object({ html: v.blob() }),
+      handler: async (ctx, { body }) => {
+        const id = await ctx.runMutation(M("pages:save"), body);
+        return { html: ((await ctx.runQuery(Q("pages:get"), { id })) as Page).html };
+      },
+    });
+    using t = emberTest({ schema, modules: { pages }, http });
+    const post = async (html: unknown) => {
+      const res = await t.fetch("/pages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "a", html }) });
+      return [res.status, (await res.json()) as { html: unknown }] as const;
+    };
+    const [status, { html }] = await post("<p>á</p>");
+    expect([status, html]).toEqual([200, { id: expect.stringMatching(/^_storage_/), size: 9 }]);
+    expect((await post(html))[0]).toBe(400);
   });
 
   test("a component keeps bodies in its own tables", async () => {

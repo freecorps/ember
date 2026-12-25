@@ -7,13 +7,13 @@
 
 import { encodeJsonStable, validate, valueSize, type ObjectShape } from "@freecorps/ember-values";
 import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
-import { shapeHasBlobs } from "./blobs.ts";
+import { shapeHasBlobs, shapeHasRefs } from "./blobs.ts";
 import { writeShapeOf } from "./variants.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
-import { FILES_DDL, FILES_TABLE, fileKey, shapeHasFiles } from "./files.ts";
+import { FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, shapeHasFiles } from "./files.ts";
 import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWritePlan } from "./e2ee.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
@@ -300,12 +300,14 @@ export class Importer {
         }
         const at = Math.floor(Number.isFinite(r.createdAt) ? r.createdAt : Date.now());
         const token = hex(crypto.getRandomValues(new Uint8Array(24)));
-        this.d.driver.exec(
+        const { rows: done } = this.d.driver.exec(
           `INSERT INTO ${q(FILES_TABLE)} ("id", "sha256", "size", "content_type", "refcount", "state", "key", "etag", "token", "multipart", "created_at", "updated_at", "zero_since") ` +
             `VALUES (?, ?, ?, ?, 0, 'ready', ?, NULL, ?, 0, ?, ?, NULL) ON CONFLICT ("id") DO UPDATE SET "sha256" = excluded."sha256", "size" = excluded."size", ` +
-            `"content_type" = excluded."content_type", "state" = 'ready', "key" = excluded."key", "updated_at" = excluded."updated_at"`,
+            `"content_type" = excluded."content_type", "state" = 'ready', "key" = excluded."key", "updated_at" = excluded."updated_at" WHERE NOT (${IS_BLOB}) RETURNING 1 AS x`,
           r.id, r.sha256, r.size, r.contentType ?? null, fileKey(shard, r.sha256), token, at, Date.now(),
         );
+        // A row that is there and stays as it is: a body of a `v.blob()` field, which must not become a file.
+        if (!done.length) throw new EmberError("ValidationError", `import files: ${JSON.stringify(r.id)} is the id of a v.blob() body of this shard, not of a file`);
         written++;
       }
       this.touch(FILES_TABLE);
@@ -326,7 +328,7 @@ export class Importer {
       for (const table of touched) {
         const t = this.d.manifest.tables[table];
         if (!t) continue;
-        if (shapeHasFiles(t.document)) files = true;
+        if (shapeHasRefs(t.document)) files = true;
         const layout = tableLayout(table, t);
         const aggs = new Set(aggregatesOf(t).map((a) => a.name));
         for (const { index, objects } of ownedObjects(table, t, this.d.kinds, layout, false)) {

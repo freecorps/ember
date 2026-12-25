@@ -65,6 +65,8 @@ export interface InferOptions {
   generatedDir: string;
   /** The functions directory (types declared under it can be emitted by name). */
   projectDir: string;
+  /** The app has a `v.blob()`: its data model exports `BlobRef`. Without one, nothing is called so. */
+  blobs: boolean;
 }
 
 export interface InferResult {
@@ -411,7 +413,7 @@ class Inference {
       if (!program.isSourceFileDefaultLibrary(sf) && (!ts.isExternalModule(sf) || augments(sf))) globals.push(`${sf.fileName}@${v}`);
     }
     const docs = program.getSourceFile(resolve(o.generatedDir, "__ember_docs.ts"));
-    this.sharedKey = `${globals.join(",")}|${docs ? this.dependencyKey(docs) : ""}|${o.generatedDir}|${o.projectDir}`;
+    this.sharedKey = `${globals.join(",")}|${docs ? this.dependencyKey(docs) : ""}|${o.generatedDir}|${o.projectDir}|${o.blobs}`;
   }
 
   /** The versions of `sf` and of everything it imports, transitively (TypeScript's reference graph). */
@@ -737,7 +739,7 @@ const MAX_DEPTH = 16;
  * file has no conflicting declaration.
  */
 const GENERATED_NAMES: readonly string[] = [
-  "BlobRef", "Doc", "FileId", "Id", "E", "E2ee", "E2eeArgs", "ErrorSpec", "ShardSpec", "FunctionReference", "PaginationResult", "OnShard", "OnClaimShard",
+  "Doc", "FileId", "Id", "E", "E2ee", "E2eeArgs", "ErrorSpec", "ShardSpec", "FunctionReference", "PaginationResult", "OnShard", "OnClaimShard",
   "Query", "Mutation", "Action", "InternalQuery", "InternalMutation", "InternalAction", "_Types", "_Doc", "_FileId", "_Id", "_PaginationResult",
 ];
 
@@ -751,7 +753,7 @@ class TypePrinter {
   trail = "";
   private readonly checker: ts.TypeChecker;
   private readonly program: ts.Program;
-  private readonly o: Pick<InferOptions, "generatedDir" | "projectDir">;
+  private readonly o: Pick<InferOptions, "generatedDir" | "projectDir"> & { blobs?: boolean };
   private readonly docsOf: () => Map<string, ts.Type>;
   private docsCache: Map<string, ts.Type> | undefined;
   /**
@@ -761,12 +763,21 @@ class TypePrinter {
   private readonly inline: boolean;
   /** An `any` was printed (or is inside a type printed by the compiler). */
   sawAny = false;
-  constructor(checker: ts.TypeChecker, program: ts.Program, o: Pick<InferOptions, "generatedDir" | "projectDir">, docs: () => Map<string, ts.Type>, inline = false) {
+  constructor(checker: ts.TypeChecker, program: ts.Program, o: Pick<InferOptions, "generatedDir" | "projectDir"> & { blobs?: boolean }, docs: () => Map<string, ts.Type>, inline = false) {
     this.checker = checker;
     this.program = program;
     this.o = o;
     this.docsOf = docs;
     this.inline = inline;
+    if (o.blobs) this.usedNames.add("BlobRef");
+  }
+
+  /** `t` is the reference to a body, and no type of the app that only has its brand's name. */
+  private isBlobRef(t: ts.Type): boolean {
+    if (!this.o.blobs || !t.getProperty("__blob")) return false;
+    const props = this.checker.getPropertiesOfType(t);
+    const is = (name: string, flag: ts.TypeFlags) => props.some((p) => p.getName() === name && (this.checker.getTypeOfSymbol(p).flags & flag) !== 0);
+    return props.length === 3 && is("id", ts.TypeFlags.String) && is("size", ts.TypeFlags.Number) && is("__blob", ts.TypeFlags.BooleanLiteral);
   }
 
   /** The table whose id `t._id` is (with `_creationTime`): a candidate document of it. */
@@ -969,7 +980,7 @@ class TypePrinter {
         const generic = this.inline ? this.libGeneric(t, indent) : null;
         return generic ?? this.compilerText(t);
       }
-      if (!this.inline && t.getProperty("__blob")) return "BlobRef";
+      if (this.isBlobRef(t)) return "BlobRef";
       const doc = !this.inline && this.documentOf(t);
       if (doc) return `Doc<${JSON.stringify(doc)}>`;
       if (t.getCallSignatures().length || t.getConstructSignatures().length) return "unknown";

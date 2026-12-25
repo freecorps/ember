@@ -1465,7 +1465,7 @@ class EngineImpl implements Engine {
     let fileStore: FileStore | undefined;
     const files = () => (fileStore ??= new FileStore(filesExec, this.storageOpts));
     let blobStore: BlobStore | undefined;
-    const blobs = () => (blobStore ??= new BlobStore(filesExec, this.storageOpts, tx.blobs, this.blobBacklog));
+    const blobs = () => (blobStore ??= new BlobStore(filesExec, this.storageOpts, tx.blobs, this.blobBacklog, (s, ...p) => this.driver.exec(s, ...p).rows));
     const preparedBlobs = (plan: BlobPlan, value: unknown): unknown => blobs().prepare(plan, value, now, (n) => wroteBytes(tx.usage, n));
     /** Whether a write of the table goes in a savepoint: its counts (files, bodies) may refuse it once its row is written. */
     const counted = (t: ReturnType<EngineImpl["table"]>): boolean => t.hasFiles || t.blobs !== undefined;

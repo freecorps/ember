@@ -30,7 +30,7 @@ const schema = defineSchema({
   ...FLAG,
   tables: {
     notes: defineTable(note).index("by_title", ["title"]),
-    parts: defineTable({ list: v.optional(v.array(v.object({ name: v.string(), data: v.blob() }))), by: v.optional(v.record(v.blob())), any: v.optional(any()) }),
+    parts: defineTable({ list: v.optional(v.array(v.object({ name: v.string(), data: v.blob() }))), by: v.optional(v.record(v.blob())), deep: v.optional(v.object({ maybe: v.union(v.null(), v.blob()), data: v.optional(v.blob()) })), any: v.optional(any()) }),
     files: defineTable({ file: v.optional(v.file()) }),
     plain: defineTable({ x: v.number() }),
   },
@@ -286,6 +286,57 @@ describe("who can reach a body (docs/design/blob-fields.md §2)", () => {
     expect(t.count(body.id)).toBe(2);
   });
 
+  test("a getter that shows the check nothing, and the row a reference that was not read: whichever read of it gives that", () => {
+    const t = setup({
+      functions: {
+        g: {
+          forge: m({ id: any(), how: any(), from: any() }, (ctx, { id, how, from }) => {
+            let reads = 0;
+            const getter = { enumerable: true, get: () => (reads++ < from ? null : { id, size: 1 }) };
+            const old = ctx.db.insert("parts", { deep: { data: "own", maybe: null } });
+            const { data } = ctx.db.get(old).deep;
+            // With a body beside it, new or known, what holds them is copied after the check; alone, it is not.
+            for (const deep of [{ data: "new" }, { data }, {}]) {
+              reads = 0;
+              Object.defineProperty(deep, "maybe", getter);
+              if (how === "insert") ctx.db.insert("parts", { deep });
+              else ctx.db[how](old, { deep });
+            }
+          }),
+        },
+      },
+    });
+    const { body } = t.get(t.insert({ title: "a", body: "secret" }));
+    for (const how of ["insert", "replace", "patch"]) {
+      for (let from = 0; from < 12; from++) {
+        // The same answer for an id that exists and for one that does not.
+        const [real, made] = [body.id, "_storage_00000000000000000000000000"].map((id) => codeOf(() => t.run("g:forge", { id, how, from })));
+        expect([how, from, real]).toEqual([how, from, made]);
+        expect(["BlobRefUnknown", "ValidationError", "no error"]).toContain(real);
+      }
+    }
+    const held = t.sql(`SELECT "_json" AS j FROM "parts"`).map((r) => String(r.j));
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.filter((j) => j.includes(body.id))).toEqual([]);
+    expect(t.count(body.id)).toBe(1);
+  });
+
+  test("a record with the key __proto__ is written back as it was", () => {
+    const t = setup({
+      functions: { p: { same: m({ id: any() }, (ctx, { id }) => ctx.db.insert("parts", { by: ctx.db.get(id).by })) } },
+    });
+    const id = t.insert({ by: JSON.parse('{"__proto__":"p","a":"a"}') }, "parts");
+    const keys = (x: string) => {
+      const { by } = t.get(x) as unknown as { by: Record<string, { size: number }> };
+      return [Object.getPrototypeOf(by) === Object.prototype, Object.entries(by).map(([k, v]) => [k, v.size])];
+    };
+    const was = [true, [["__proto__", 1], ["a", 1]]];
+    expect(keys(id)).toEqual(was);
+    const copy = t.run("p:same", { id }) as string;
+    expect(keys(copy)).toEqual(was);
+    expect(t.files().map((f) => f.refcount)).toEqual([2, 2]);
+  });
+
   test("a row that a savepoint undid gives nothing to refer to", () => {
     const t = setup({
       functions: {
@@ -461,6 +512,27 @@ describe("limits", () => {
   });
 });
 
+test("the first count of the backlog is not of the mutation that asks: more bodies may wait than it may read", () => {
+  const real = createNodeSqliteDriver();
+  // This SQLite does not say what an aggregate read; a Durable Object's does.
+  const driver: SqlDriver = { ...real, exec: (s, ...p) => ({ ...real.exec(s, ...p), ...(s.includes('sum(length("bytes"))') && { rowsRead: 1001 }) }) };
+  const first = setup({ driver });
+  first.insert({ title: "a", body: BIG });
+  first.sql(`INSERT INTO "_ember_blobs_new" ("id", "bytes") SELECT 'w' || value, x'00' FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 1000) SELECT value FROM n)`);
+  const t = setup({ driver, limits: { rowsRead: 500 } });
+  t.insert({ title: "b", body: BIG });
+  // Counted all the same.
+  expect(codeOf(() => setup({ driver, blobBacklogBytes: 2 * BIG.length + 1000 }).insert({ title: "c", body: BIG }))).toBe("BlobBacklogFull");
+  expect(codeOf(() => setup({ driver, blobBacklogBytes: 3 * BIG.length + 1000 }).insert({ title: "c", body: BIG }))).toBe("no error");
+});
+
+test("ctx.db.sql gives a body as its reference, also beside null", () => {
+  const out = v.object({ title: v.string(), body: v.blob(), maybe: v.optional(v.union(v.null(), v.blob())) });
+  const t = setup({ functions: { s: { rows: query({ args: {}, handler: ((ctx: any) => ctx.db.sql(out)`SELECT title, json_extract(_json, '$.body') AS body, json_extract(_json, '$.maybe') AS maybe FROM notes ORDER BY title`) as never }) } } });
+  const [a, b] = [t.insert({ title: "a", body: "a" }), t.insert({ title: "b", body: "b", maybe: "bb" })].map((id) => t.get(id));
+  expect(t.engine.runQuery("s:rows", {}).value).toEqual([{ title: "a", body: a!.body, maybe: null }, { title: "b", body: b!.body, maybe: b!.maybe }]);
+});
+
 describe("a shard that has no blobs yet", () => {
   const tables = (t: ReturnType<typeof setup>) => t.sql(`SELECT "name" FROM "sqlite_master" WHERE "name" LIKE '_ember_blobs%' ORDER BY "name"`).map((r) => r.name);
   const column = (t: ReturnType<typeof setup>) => t.sql(`SELECT 1 AS x FROM pragma_table_info('_files') WHERE "name" = 'tbl'`).length === 1;
@@ -502,6 +574,9 @@ describe("a shard that has no blobs yet", () => {
     t.insert({ title: "a", body: "small" });
     t.sql(`DROP TABLE "_ember_blobs_new"`);
     expect(t.stored(t.get(t.insert({ title: "b", body: BIG })).body.id)?.in).toBe("new");
+    // The other one, whose insert is not after a count.
+    t.sql(`DROP TABLE "_ember_blobs_kept"`);
+    expect(t.stored(t.get(t.insert({ title: "c", body: "small" })).body.id)?.in).toBe("kept");
   });
 });
 
@@ -609,6 +684,21 @@ test("an import of a table with bodies is refused: it could not bring them", () 
   const r = t.engine.importer.documents("notes", [{ _id, ...doc }] as never);
   expect(r.written).toBe(0);
   expect(JSON.stringify(r)).toMatch(/v\.blob\(\) field, whose bodies cannot be imported yet/);
+});
+
+test("the import's delete lets a body go, and its files never take a body's row", () => {
+  const t = setup();
+  const id = t.insert({ title: "a", body: "a" });
+  const { body } = t.get(id);
+  const [was] = t.files();
+  const file = (x: string) => ({ id: x, sha256: "a".repeat(64), size: 3, contentType: "text/html", createdAt: 1 });
+  // The whole batch: also the file beside it.
+  expect(codeOf(() => t.engine.importer.files([file("other"), file(body.id)]))).toBe("ValidationError");
+  expect(t.files()).toEqual([was]);
+  t.engine.importer.begin({ tables: ["notes"] } as never);
+  t.engine.importer.delete("notes", [id]);
+  t.engine.importer.finish();
+  expect(t.files()).toEqual([{ ...was, refcount: 0, zero_since: expect.any(Number) }]);
 });
 
 describe("an optimistic mutation, on the client", () => {

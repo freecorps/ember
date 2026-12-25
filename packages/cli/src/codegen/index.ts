@@ -229,10 +229,11 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   generated.set("http.d.ts", httpDts(manifest));
   generated.set("validators.d.ts", VALIDATORS_DTS);
   generated.set("api.js", apiJs(Object.fromEntries(manifest.functions.filter((f) => f.shard && !f.name.startsWith("@")).map((f) => [f.name, f.shard!]))));
+  const blobs = usesBlobs(manifest);
   const shardKinds = (manifest.schema.shards ?? {}) as Record<string, { key: Shape }>;
   generated.set("shards.js", shardsJs(shardKinds));
   generated.set("shards.d.ts", shardsDts(shardKinds));
-  generated.set("errors.d.ts", errorsDts(errorCodes));
+  generated.set("errors.d.ts", errorsDts(errorCodes, blobs));
   generated.set("e2ee.d.ts", E2EE_DTS);
   generated.set("offline.js", offlineJs(manifest.functions, files));
   generated.set("offline.d.ts", offlineDts(manifest.functions));
@@ -246,7 +247,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // The api on disk is usually current: then one pass converges.
   const fromDisk = !!disk && disk.includes("export type Mutation<Args, Returns, Errors extends ErrorSpec>");
   let api = fromDisk ? disk! : apiDts(manifest, new Map(), known, out).text;
-  let types = onDisk("types.d.ts") ?? typesDts([]);
+  let types = onDisk("types.d.ts") ?? typesDts([], blobs);
   let infos = new Map<string, FunctionTypeInfo>();
   let named: NamedType[] = [];
   let crashes: string[] = [];
@@ -260,12 +261,12 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
       [join(out, "server.d.ts"), generated.get("server.d.ts")!],
       [join(out, "claims.d.ts"), generated.get("claims.d.ts")!],
     ]);
-    const r = oracle.infer({ modules: files.modules, wanted, inferReturns, virtualFiles, generatedDir: out, projectDir: project.dir });
+    const r = oracle.infer({ modules: files.modules, wanted, inferReturns, virtualFiles, generatedDir: out, projectDir: project.dir, blobs });
     infos = r.functions;
     named = r.named;
     crashes = r.crashes;
     const nextApi = apiDts(withInferredErrors(manifest, infos, known), infos, known, out, named).text;
-    const nextTypes = typesDts(named);
+    const nextTypes = typesDts(named, blobs);
     if (nextApi === api && nextTypes === types) {
       converged = true;
       break;
@@ -339,7 +340,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const rendered = apiDts(manifest, infos, known, out, named);
   generated.set("api.d.ts", rendered.text);
   generated.set("api.d.ts.map", rendered.map);
-  generated.set("types.d.ts", typesDts(named));
+  generated.set("types.d.ts", typesDts(named, blobs));
   const outside = outsideFiles(project, [...oracle.programFiles(), ...(loaded.inputs ?? [])]);
   const sources: SourcesStamp = { hash: sourcesHash(project, outside), ...(outside.length ? { files: outside } : {}) };
   generated.set("manifest.json", JSON.stringify({ ...manifest, sources }, null, 2) + "\n");
@@ -863,8 +864,8 @@ const usesBlobs = (m: EmberManifest): boolean => JSON.stringify([m.schema.tables
 const BLOB_REF_DTS = `/** A \`v.blob()\` in a document: the reference to its body, whose content only the server reads. */
 export type BlobRef = { readonly id: string; readonly size: number; readonly __blob: true };
 `;
-/** The start of an import from ./dataModel: apps without a `v.blob()` get the files they had. */
-const blobImport = (text: string): string => (/\bBlobRef\b/.test(text) ? "BlobRef, " : "");
+/** The start of an import from ./dataModel. `blobs`: the app has a `v.blob()` (`usesBlobs`); without one that file has no such name, whatever the text says. */
+const blobImport = (blobs: boolean, text: string): string => (blobs && /\bBlobRef\b/.test(text) ? "BlobRef, " : "");
 
 export function dataModelDts(manifest: EmberManifest): string {
   // Component tables (`<install>$<table>`) are not the app's: they stay out of its data model.
@@ -1073,7 +1074,7 @@ export function apiDts(
   e.push(`${HEADER}// Static function types: args from validators, returns from \`returns\` validators or the TypeScript
 // compiler, errors from \`errors:\` and the handlers. Imports only other generated files, so client code never
 // type-checks server code. Go to Definition on \`api.x.y\` opens the handler (api.d.ts.map).
-import type { ${blobImport([...contracts.values()].join("\n"))}Doc, FileId, Id${anyE2ee ? ", E2eeArgs" : ""} } from "./dataModel";
+import type { ${blobImport(usesBlobs(manifest), [...contracts.values()].join("\n"))}Doc, FileId, Id${anyE2ee ? ", E2eeArgs" : ""} } from "./dataModel";
 import type * as E from "./errors";
 ${named.length ? `import type { ${named.map((n) => n.name).join(", ")} } from "./types";\n` : ""}${anyE2ee ? E2EE_API_DTS : ""}
 /** An application error a function may throw (see ./errors). */
@@ -1250,14 +1251,14 @@ ${entries}
 `;
 }
 
-export function errorsDts(errors: ErrorManifest[]): string {
+export function errorsDts(errors: ErrorManifest[], blobs: boolean): string {
   const specs = errors.map((e) => {
     const data = e.data ? shapeToTs(e.data, "") : "undefined";
     const doc = e.message ? `/** ${e.message.replace(/\*\//g, "*\\/")} */\n` : "";
     return `${doc}export type ${e.code} = { readonly code: ${JSON.stringify(e.code)}; readonly data: ${data} };`;
   });
   return `${HEADER}// The app's error codes (defineErrors) and their payloads. No server code: safe for clients.
-import type { ${blobImport(specs.join("\n"))}FileId, Id } from "./dataModel";
+import type { ${blobImport(blobs, specs.join("\n"))}FileId, Id } from "./dataModel";
 
 ${specs.join("\n")}${specs.length ? "\n" : ""}
 /** Every application error of this app. */
@@ -1332,7 +1333,7 @@ export function httpDts(manifest: EmberManifest): string {
     return `${doc}  ${JSON.stringify(`${r.method} ${r.path}`)}: {\n    params: ${params};\n    query: ${query};\n    body: ${body};\n    returns: ${returns};\n    errors: ${errs};\n  };`;
   });
   return `${HEADER}// Typed routes of ember/http.ts. No server code: safe for clients (needs @freecorps/ember-client at runtime).
-import type { ${blobImport(routes.join("\n"))}FileId, Id } from "./dataModel";
+import type { ${blobImport(usesBlobs(manifest), routes.join("\n"))}FileId, Id } from "./dataModel";
 import type * as E from "./errors";
 
 export type Routes = {
@@ -1458,9 +1459,9 @@ export type { FileId as _FileId, Id as _Id };
 }
 
 /** Types the app's modules export and its functions return by name. */
-export function typesDts(named: NamedType[]): string {
+export function typesDts(named: NamedType[], blobs: boolean): string {
   return `${HEADER}// Types exported by ember/ modules that function results refer to by name. No server code: safe for clients.
-import type { ${blobImport(named.map((n) => n.text).join("\n"))}Doc, FileId, Id } from "./dataModel";
+import type { ${blobImport(blobs, named.map((n) => n.text).join("\n"))}Doc, FileId, Id } from "./dataModel";
 import type { PaginationResult } from "./api";
 
 ${named.map((n) => `export type ${n.name} = ${n.text};`).join("\n\n")}${named.length ? "\n\n" : ""}export type _Types = ${named.length ? named.map((n) => n.name).join(" | ") : "never"};

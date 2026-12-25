@@ -31,6 +31,25 @@ assert<Equal<(typeof api)["pages"]["save"]["_args"]["html"], string | Uint8Array
 export {};
 `;
 
+/** An app's own things that only sound like the reference: a type of that name, its text as a literal, and the brand on something else. */
+const NAMES = `import { v } from "@freecorps/ember-server";
+import { query } from "./_generated/server";
+export type BlobRef = { path: string; next: BlobRef | null };
+export const own = query({ handler: (): BlobRef => ({ path: "a", next: null }) });
+export const lit = query({ args: { kind: v.literal("BlobRef") }, returns: v.literal("BlobRef"), handler: () => "BlobRef" as const });
+export const branded = query({ handler: () => ({ __blob: true as const, n: 1 }) });
+`;
+const NAMES_TYPES = `import type { api } from "./_generated/api";
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+const assert = <T extends true>() => {};
+type R<F extends keyof (typeof api)["names"]> = (typeof api)["names"][F]["_returnType"];
+assert<Equal<R<"own">["path"], string>>();
+assert<Equal<R<"lit">, "BlobRef">>();
+assert<Equal<(typeof api)["names"]["lit"]["_args"]["kind"], "BlobRef">>();
+assert<Equal<R<"branded">["n"], number>>();
+export {};
+`;
+
 function project(name: string, field: string, types = "") {
   const p = sampleProject(name);
   writeFileSync(join(p.dir, "schema.ts"), SCHEMA(field));
@@ -71,6 +90,28 @@ describe("codegen: v.blob()", () => {
     expect(text).toContain('"html":{"anyOf":[{"type":"string"}');
     expect(text).toContain('"html":{"type":"object","properties":{"id":{"type":"string"}');
   });
+
+  it.each(["string", "blob"])("an app's own names stay its own, with a v.%s()", async (field) => {
+    const p = project(`codegen-blob-names-${field}`, field, NAMES_TYPES);
+    try {
+      writeFileSync(join(p.dir, "names.ts"), NAMES);
+      await codegen(p);
+      // Again, for the app's types against the generated ones.
+      expect((await codegen(p)).warnings).toEqual([]);
+      const [api, types, dm] = ["api.d.ts", "types.d.ts", "dataModel.d.ts"].map((f) => gen(p, f)) as [string, string, string];
+      const name = field === "blob" ? "names_BlobRef" : "BlobRef";
+      expect(types).toContain(`export type ${name} = {`);
+      expect(api).toMatch(new RegExp(`own: Query<\\{\\}, ${name}, never>`));
+      expect(api).toMatch(/branded: Query<\{\}, \{\s*__blob: true;\s*n: number;\s*\}, never>/);
+      expect(api).toMatch(/lit: Query<\{\s*kind: "BlobRef";?\s*\}, "BlobRef", never>/);
+      // What the data model does not export, nobody imports from it.
+      const imports = [api, types, gen(p, "errors.d.ts"), gen(p, "http.d.ts")].flatMap((t) => t.match(/import type \{[^}]*\} from "\.\/dataModel"/g) ?? []);
+      expect(imports.length).toBeGreaterThan(2);
+      expect([dm.includes("export type BlobRef"), imports.some((i) => i.includes("BlobRef"))]).toEqual([field === "blob", field === "blob"]);
+    } finally {
+      cleanup(p);
+    }
+  }, 180_000);
 
   it("an app without one has nothing of it", () => {
     for (const f of ["dataModel.d.ts", "api.d.ts", "server.d.ts", "ai/guidelines.md"]) expect(gen(texts, f), f).not.toMatch(/blob/i);
