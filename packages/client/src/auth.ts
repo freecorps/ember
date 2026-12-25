@@ -1,7 +1,6 @@
 // Whether the client is signed in, as a store. A function and not a client method, so apps that do not use it do not
 // bundle it (the client itself only says that something moved: `authMoved`).
 import type { AuthTokenFetcher, EmberClient } from "./client.ts";
-import { jwtPayload } from "./jwt.ts";
 
 export interface AuthState {
   /**
@@ -44,6 +43,7 @@ interface Host {
   reauthAll(): Promise<void>;
   behind(conn: AnyConn): boolean;
   expired(): boolean;
+  endOf(token: string | null): number | null;
 }
 
 function statusOf(c: Host): AuthState["status"] {
@@ -78,8 +78,7 @@ export function watchAuth(client: EmberClient): { subscribe(listener: () => void
       // Nothing else happens when the token expires while its renewal hangs.
       const atExpiry = () => {
         clearTimeout(timer);
-        const exp = c.token && jwtPayload(c.token)?.exp;
-        const left = typeof exp === "number" ? exp * 1000 - Date.now() : 0;
+        const left = (c.endOf(c.token) ?? 0) - Date.now();
         if (left > 0 && left < 2 ** 31 && !c.closed) timer = setTimeout(onMove, left);
       };
       const onMove = () => {

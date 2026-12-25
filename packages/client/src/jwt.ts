@@ -65,3 +65,21 @@ export function jwtPayload(token: string): Readonly<Record<string, unknown>> | n
   payloads.set(token, payload);
   return payload;
 }
+
+/**
+ * When a token that arrives now ends, in ms of this device's clock; null when it does not say (no `exp`).
+ *
+ * That clock may be wrong, and `exp` is of the server's: with a clock far enough ahead every new token would look as if it
+ * had ended (#699). So a token with `iat` ends after its whole life, `exp - iat`, from now, unless the clock leaves it at
+ * least half the time that a new one has until it is renewed (`before` ms ahead of its end). Then the clock is taken at its
+ * word: a token may come from a cache, some way into its life. One further into it than that is held too long: the
+ * server's refusal is what renews it.
+ */
+export function tokenEnd(token: string, before = 0): number | null {
+  const { exp, iat } = jwtPayload(token) ?? {};
+  if (typeof exp !== "number") return null;
+  const end = exp * 1000;
+  const life = typeof iat === "number" ? end - iat * 1000 : 0;
+  const left = end - Date.now();
+  return life <= 0 || (left <= life && left - before >= (life - before) / 2) ? end : Date.now() + life;
+}

@@ -1,0 +1,216 @@
+// When a token is renewed on a device whose clock is wrong (#699): by its own lifetime (`exp - iat`), not by that clock.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { unsafeRef, watchAuth, type EmberClientOptions } from "../src/index.ts";
+import { FakeBrowser, type FakeEmberServer } from "../src/testing.ts";
+import { makeClient, messagesServer, SHARD } from "./helpers.ts";
+import { hubLoadTracker, settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
+
+const me = unsafeRef<"query">("users:me");
+const send = unsafeRef<"mutation">("messages:send");
+const S = 1_000;
+const MIN = 60 * S;
+const HOUR = 60 * MIN;
+
+/** How far the device's clock is ahead of the server's. */
+let ahead = 0;
+const serverNow = () => Date.now() - ahead;
+const claims = (t: string) => JSON.parse(atob(t.split(".")[1]!)) as { sub: string; iat?: number; exp: number };
+let minted = 0;
+/** A token of the server's: `age` old, and living `life` in all. */
+const mint = (life: number, { age = 0, iat = true, sub = "ana" } = {}) => {
+  const at = Math.floor((serverNow() - age) / S);
+  return `h.${btoa(JSON.stringify({ sub, jti: ++minted, exp: at + life / S, ...(iat ? { iat: at } : {}) })).replace(/=+$/, "")}.sig`;
+};
+/** Tokens are checked by the server's clock; its sockets are expired by hand (`expireAuth`). */
+const serverOf = () => messagesServer({ verify: (t) => (claims(t).exp * S > serverNow() ? { subject: claims(t).sub } : null) });
+
+const open: Array<() => void> = [];
+beforeEach(() => {
+  useSimulatedTime();
+  vi.setSystemTime(1_800_000_000_000);
+  ahead = 0;
+});
+afterEach(() => {
+  for (const f of open.splice(0)) f();
+  useRealTime();
+});
+
+function start(source: () => string, opts: Partial<EmberClientOptions> = {}, server: FakeEmberServer = serverOf()) {
+  const asked: number[] = [];
+  const auth = () => {
+    asked.push(Date.now());
+    return source();
+  };
+  const c = makeClient(server, { auth, ...opts });
+  open.push(() => c.close());
+  const w = watchAuth(c);
+  const seen: string[] = [];
+  open.push(w.subscribe(() => seen.push(w.getSnapshot().status + (w.getSnapshot().refreshing ? "*" : ""))));
+  const values: unknown[] = [];
+  c.subscribe(me, {}, {}, (s) => values.push(s.status === "success" ? s.value : s.status));
+  return { c, server, asked, seen, now: () => w.getSnapshot(), values };
+}
+/** Minutes at a time: from one timer to the next (`elapse` goes by the millisecond). */
+const pass = async (ms: number) => void (await vi.advanceTimersByTimeAsync(ms));
+const authsOf = (s: FakeEmberServer) => s.history.flatMap((x) => x.sent).filter((m) => m !== "ping" && m.t === "auth").length;
+
+describe("a token's renewal and the device's clock (#699)", () => {
+  it.each([
+    ["right", 0],
+    ["an hour ahead", HOUR],
+    ["almost a lifetime ahead", 10 * MIN - 31 * S],
+    ["a little less than half a lifetime ahead", 4 * MIN],
+    ["an hour behind", -HOUR],
+    ["a little behind", -MIN],
+  ])("clock %s: a token of ten minutes is renewed before it ends, and not more than twice as often", async (_, off) => {
+    ahead = off;
+    const x = start(() => mint(10 * MIN));
+    await until(() => x.now().status === "authenticated" && x.values.at(-1) === "ana");
+    await pass(60 * MIN);
+    // Every 9.5 minutes with a clock that is right.
+    expect(x.asked.length).toBeGreaterThanOrEqual(6);
+    expect(x.asked.length).toBeLessThanOrEqual(14);
+    for (let i = 1; i < x.asked.length; i++) expect(x.asked[i]! - x.asked[i - 1]!).toBeLessThanOrEqual(9.5 * MIN + S);
+    expect(x.seen.filter((s) => s.endsWith("*") || s === "refused")).toEqual([]);
+    expect(authsOf(x.server)).toBe(x.asked.length - 1);
+  });
+
+  it.each([[60 * S, 29 * S], [60 * S, 40 * S], [60 * S, HOUR]])("short tokens (%i ms) and a clock %i ms ahead", async (life, off) => {
+    ahead = off;
+    const x = start(() => mint(life));
+    await pass(10 * MIN);
+    expect(x.asked.length).toBeLessThanOrEqual(10 * 4 + 1);
+    expect(x.now()).toEqual({ status: "authenticated", refreshing: false });
+  });
+
+  it("the clock an hour ahead: HTTP calls go with the token there is", async () => {
+    ahead = HOUR;
+    const x = start(() => mint(10 * MIN));
+    await until(() => x.values.at(-1) === "ana");
+    for (let i = 0; i < 5; i++) expect(await settled(x.c.query(me, {}, { transport: "http" }))).toBe("ana");
+    expect(x.asked).toHaveLength(1);
+  });
+
+  it("a token from a cache halfway through its life, on a clock that is right: renewed before it ends", async () => {
+    let first = true;
+    const x = start(() => {
+      const age = first ? 4.5 * MIN : 0;
+      first = false;
+      return mint(10 * MIN, { age });
+    });
+    await pass(5 * MIN + S);
+    expect(x.asked.map((t) => t - x.asked[0]!)).toEqual([0, 5 * MIN]);
+  });
+
+  it.each([["right", 0], ["an hour ahead", HOUR], ["an hour behind", -HOUR]])("a token from a cache near its end (clock %s): the server's refusal renews it", async (_, off) => {
+    ahead = off;
+    let first = true;
+    const x = start(() => {
+      const age = first ? 9 * MIN : 0;
+      first = false;
+      return mint(10 * MIN, { age });
+    });
+    await until(() => x.values.at(-1) === "ana");
+    await pass(MIN);
+    if (x.asked.length === 1) x.server.expireAuth(SHARD);
+    await until(() => x.asked.length === 2);
+    await until(() => !x.now().refreshing);
+    expect(x.now().status).toBe("authenticated");
+    await pass(9 * MIN);
+    expect(x.asked).toHaveLength(2);
+    await expect(settled(x.c.mutation(send, { channel: "g", body: "1" }))).resolves.toBeTypeOf("string");
+  });
+
+  it("refused, and the source has only that one: asked again with the backoff, as for one past its `exp`", async () => {
+    let token = mint(10 * MIN, { age: 9 * MIN });
+    const x = start(() => token, { onError: () => {} });
+    await until(() => x.values.at(-1) === "ana");
+    await pass(MIN + S);
+    x.server.expireAuth(SHARD);
+    await until(() => x.now().status === "refused");
+    const from = x.asked.length;
+    await pass(MIN);
+    expect(x.asked.length - from).toBeGreaterThanOrEqual(3);
+    expect(x.asked.length - from).toBeLessThanOrEqual(8);
+    token = mint(10 * MIN);
+    await pass(31 * S);
+    expect(x.now()).toEqual({ status: "authenticated", refreshing: false });
+    const then = x.asked.length;
+    await pass(9 * MIN);
+    expect(x.asked).toHaveLength(then);
+  });
+
+  it("the same token again does not start its life anew: not from the source, and not after `setAuth`", async () => {
+    ahead = HOUR;
+    const token = mint(10 * MIN);
+    const x = start(() => token);
+    await pass(5 * MIN);
+    x.c.setAuth(() => {
+      x.asked.push(Date.now());
+      return token;
+    });
+    await pass(4 * MIN);
+    const before = x.asked.length;
+    await pass(MIN);
+    expect(x.asked.length).toBeGreaterThan(before);
+  });
+
+  it.each([["right", 0, 2], ["behind by less than its life", -MIN, 2]])("without `iat` the clock decides (%s)", async (_, off, times) => {
+    ahead = off;
+    const x = start(() => mint(10 * MIN, { iat: false }));
+    await pass(9.5 * MIN + S - off);
+    expect(x.asked).toHaveLength(times);
+  });
+
+  it("the token ends while its renewal hangs: `watchAuth` says so, by the token's own life", async () => {
+    ahead = HOUR;
+    let first = true;
+    const token = mint(10 * MIN);
+    const x = start(() => (first ? ((first = false), token) : (new Promise<string>(() => {}) as unknown as string)));
+    await pass(9.9 * MIN);
+    expect(x.now().refreshing).toBe(false);
+    await pass(0.2 * MIN);
+    expect(x.seen.at(-1)).toBe("authenticated*");
+  });
+});
+
+describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
+  function tab(browser: FakeBrowser, server: FakeEmberServer, source: () => string) {
+    const t = browser.tab();
+    const hub = hubLoadTracker(t.BroadcastChannel);
+    const x = start(source, { multiTab: { locks: t.locks, BroadcastChannel: hub.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } }, server);
+    hub.track(x.c);
+    return x;
+  }
+
+  it.each([["right", 0], ["an hour ahead", HOUR], ["an hour behind", -HOUR]])("clock %s: each tab gets its values and its writes run, over one socket, through the renewals", async (_, off) => {
+    ahead = off;
+    const browser = new FakeBrowser();
+    const server = serverOf();
+    const a = tab(browser, server, () => mint(10 * MIN));
+    await until(() => a.c.tabRole === "leader");
+    const b = tab(browser, server, () => mint(10 * MIN));
+    await until(() => a.values.at(-1) === "ana" && b.values.at(-1) === "ana");
+    await pass(30 * MIN);
+    for (const x of [a, b]) {
+      await expect(settled(x.c.mutation(send, { channel: "g", body: "1" }))).resolves.toBeTypeOf("string");
+      expect(x.asked.length).toBeLessThanOrEqual(5);
+      expect(x.now()).toEqual({ status: "authenticated", refreshing: false });
+    }
+    expect(server.open(SHARD)).toHaveLength(1);
+  });
+
+  it("a tab that brings a token already over, while another's is good: nothing until it has a new one", async () => {
+    const browser = new FakeBrowser();
+    const server = serverOf();
+    const a = tab(browser, server, () => mint(10 * MIN));
+    await until(() => a.c.tabRole === "leader" && a.values.at(-1) === "ana");
+    let token = mint(10 * MIN, { age: HOUR });
+    const b = tab(browser, server, () => token);
+    await pass(5 * S);
+    expect(b.values.filter((v) => v === "ana")).toEqual([]);
+    token = mint(10 * MIN);
+    await pass(31 * S);
+    expect(b.values.at(-1)).toBe("ana");
+  });
+});

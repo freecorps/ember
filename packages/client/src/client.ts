@@ -13,7 +13,7 @@ import {
   type FunctionReference,
 } from "./functions.ts";
 import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
-import { jwtPayload } from "./jwt.ts";
+import { jwtPayload, tokenEnd } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
 import {
@@ -935,6 +935,8 @@ export class EmberClient {
   /** Stores of `fromAuth` functions: told when the token changes (its claim picks their shard). */
   private readonly claimListeners = new Set<() => void>();
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the token that came last ends (`tokenEnd`): counted once, from when it first came. */
+  private lasts: { token: string; end: number | null } | undefined;
   /** The last token the server refused with nothing newer to send instead (`watchAuth`). */
   private refused: string | null = null;
   /** `watchAuth`'s listeners (auth.ts): told whenever what it reads of the client may have changed. */
@@ -1387,6 +1389,12 @@ export class EmberClient {
     if (!token || token !== this.token) return;
     if (opaque(token) && token !== this.refused) this.opaqueEra++;
     this.refused = token;
+    // Held past its `exp`, as if it had just been made: the clock was right (`tokenEnd`). The next one is asked for.
+    const exp = jwtExp(token);
+    if (exp !== null && exp * 1000 <= Date.now() && !this.expired()) {
+      this.lasts = { token, end: exp * 1000 };
+      this.armRefresh(token);
+    }
     this.authMoved();
   }
 
@@ -1440,6 +1448,7 @@ export class EmberClient {
           if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
           this.token = t;
+          if (t && t !== this.lasts?.token) this.lasts = { token: t, end: tokenEnd(t, (this.options.refreshAuthBeforeExpiryMs ?? 30_000) || 0) };
           this.tokenKnown = true;
           this.tokenSeen = true;
           this.tokenError = null;
@@ -1690,14 +1699,19 @@ export class EmberClient {
   /** The token is inside its refresh window (`refreshAuthBeforeExpiryMs` before `exp`, or past it). */
   private refreshDue(token: string): boolean {
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
-    const exp = before === false ? null : jwtExp(token);
-    return exp !== null && exp * 1000 - (before as number) <= Date.now();
+    const end = before === false ? null : this.endOf(token);
+    return end !== null && end - (before as number) <= Date.now();
   }
 
-  /** `exp` of the current token has passed. */
+  /** When `token`, the current one, ends (`lasts`). */
+  private endOf(token: string | null): number | null {
+    return token && token === this.lasts?.token ? this.lasts.end : null;
+  }
+
+  /** The current token has ended. */
   private expired(): boolean {
-    const exp = this.token && jwtExp(this.token);
-    return typeof exp === "number" && exp * 1000 <= Date.now();
+    const end = this.endOf(this.token);
+    return end !== null && end <= Date.now();
   }
 
   private armRefresh(token: string | null): void {
@@ -1705,11 +1719,11 @@ export class EmberClient {
     this.refreshTimer = null;
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
     if (before === false || !token || this.closed) return;
-    const exp = jwtExp(token);
-    if (exp === null) return;
+    const end = this.endOf(token);
+    if (end === null) return;
     // Same token again from a due refresh (a fetcher caching it until closer to `exp`): 2 s, 4 s, ... up to 30 s,
     // instead of asking every second; a new token resets it.
-    this.askLater(Math.max(1_000, this.refreshBackoff(), exp * 1000 - Date.now() - before));
+    this.askLater(Math.max(1_000, this.refreshBackoff(), end - Date.now() - before));
   }
 
   private refreshBackoff(): number {
