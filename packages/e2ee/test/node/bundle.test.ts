@@ -84,6 +84,9 @@ async function bundle(entry: string) {
  *   75 KiB (0.7% left with the 1%); it runs on the operator's machine. In `.ember-backup`: /backup 57 780 B, its ceiling stays.
  * #691 (the encoders refuse what JSON would make `{}` of, by name): /offline 13 766 B, past 13.5 KiB with the 1% -> 13.6 KiB
  *   (1.2% left, 0.2% with the 1%). /custody 67 396 B and /client 64 317 B stay under theirs.
+ * #793 (a restored edit is never written over a later one, whichever of them was sealed, sent, parked or refused first, in any tab):
+ *   /offline 14 501 B, past 13.6 KiB -> 14.4 KiB (1.7% left, 0.7% with the 1%). It takes `unsafeRef` from ember-values now, not from
+ *   ember-client, whose `import()` chunks kept what the entry does not use: ~2 KiB minified. /client 64 375 B stays under its own.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -106,7 +109,7 @@ const CEILINGS = {
   multitab: 41 * KiB,
   migrations: 75 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 13.6 * KiB,
+  offline: 14.4 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,

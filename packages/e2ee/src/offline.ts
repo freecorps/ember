@@ -57,7 +57,8 @@
  * openDatabaseSync })` and use one of its databases for the local index (`expoSqliteSql`); keep the key in the
  * SecureStore (`@freecorps/ember-react-native`), never in AsyncStorage.
  */
-import { unsafeRef, type LocalQueryRequest, type LocalQueryResult, type PendingMutationRecord, type PendingStorage, type QueryUpdate, type StorageAdapter, type SyncSpec } from "@freecorps/ember-client";
+import type { LocalQueryRequest, LocalQueryResult, PendingMutationRecord, PendingStorage, QueryUpdate, StorageAdapter, SyncSpec } from "@freecorps/ember-client";
+import { unsafeRef } from "@freecorps/ember-values";
 import { e2eeMeta, type E2eeClient, type E2eeIdOrigin, type E2eeVerifiedOrg } from "./client-plugin.ts";
 import type { E2eeKeptCalls, E2eeOnRefused, E2eeRefusedCall } from "./blobs.ts";
 import { hex } from "./crypto/bytes.ts";
@@ -177,12 +178,12 @@ async function revalidate(e2ee: E2eeClient, inner: PendingStorage, records: Pend
     const { e2eeOrg: org, e2eePassed } = r as LinkedRecord;
     const st = sealed(e2ee)(r) && !theirs && !e2eePassed && !left.has(doc) && (org === undefined || org === e2ee.getState().orgId) ? e2ee.sealedEpoch(r.fn, r.args) : undefined;
     // A later call of its document goes as it is, and may have run already (its answer lost): sealed again, this one would be written over
-    // it. As it is, the server refuses it, and `e2eeRestoredMutations` knows by then how the later one ended.
+    // it. As it is, the server refuses it, and `e2eeRestoredMutations` knows by then how the later one ended. (Not a create: `isCreate`.)
     const fresh = (x: PendingMutationRecord) => {
       const at = docOf(e2ee, x) === doc && sealed(e2ee)(x) && samePerson(x, r) && e2ee.sealedEpoch(x.fn, x.args);
       return at && at.epoch >= at.current!;
     };
-    if (!st || st.current === undefined || st.epoch >= st.current || records.slice(i + 1).some(fresh)) {
+    if (!st || st.current === undefined || st.epoch >= st.current || (!isCreate(r) && records.slice(i + 1).some(fresh))) {
       out.push(r);
       continue;
     }
@@ -222,17 +223,23 @@ async function revalidate(e2ee: E2eeClient, inner: PendingStorage, records: Pend
 }
 
 /**
- * `f` for the parked copy `mid`, by one tab at a time (Web Locks). Where there are none (React Native has one process;
- * an old browser, an insecure page) two tabs may both be between their read and their write.
+ * `f` for the parked copy `mid`, by one tab at a time (Web Locks), and one after another here: a copy that is marked while it is removed would come back.
+ * Where there are no locks (React Native has one process; an old browser, an insecure page) two tabs may both be between their read and their write.
  */
 async function alone<T>(mid: string, f: () => Promise<T>): Promise<T> {
   type Locks = { request(name: string, f: () => Promise<unknown>): Promise<unknown> };
   const locks = (globalThis as { navigator?: { locks?: Locks } }).navigator?.locks;
-  let ran: Promise<T> | undefined;
-  // (A refused request, e.g. of a page being unloaded: as without locks.)
-  await locks?.request(`ember-e2ee:${mid}`, () => (ran = f())).catch(() => {});
-  return ran ?? f();
+  const mine = (turns.get(mid) ?? Promise.resolve()).then(async () => {
+    let ran: Promise<T> | undefined;
+    // (A refused request, e.g. of a page being unloaded: as without locks.)
+    await locks?.request(`ember-e2ee:${mid}`, () => (ran = f())).catch(() => {});
+    return ran ?? f();
+  });
+  const over = mine.catch(() => {}).then(() => void (turns.get(mid) === over && turns.delete(mid)));
+  turns.set(mid, over);
+  return mine;
 }
+const turns = new Map<string, Promise<void>>();
 
 /** `storage.remove(mid)`: false after a synchronous throw or a rejection (a cleanup never hides what follows it). */
 const removeQuietly = (storage: PendingStorage, mid: string): Promise<boolean> =>
@@ -307,6 +314,8 @@ const genIdOf = (r: PendingMutationRecord): E2eeIdOrigin | undefined => {
   const g = (r as LinkedRecord).e2eeGenId;
   return isObj(g) && typeof g.userId === "string" && typeof g.orgId === "string" && Number.isSafeInteger(g.chainGen) ? g : undefined;
 };
+/** It makes its document, under an id of the plugin's. It is written whatever ran after it: an insert goes over nothing (`DocumentExists`). */
+const isCreate = (r: PendingMutationRecord): boolean => !!genIdOf(r);
 const linkOf = (r: PendingMutationRecord): Link | undefined => {
   const l = (r as LinkedRecord).e2eeRetry;
   return isObj(l) && typeof l.of === "string" && Number.isSafeInteger(l.n) && l.n >= 1 ? l : undefined;
@@ -364,6 +373,8 @@ type Replacement = {
  * document id (`byDocId`): it has no envelope, and the client may seal it on its way out under one the handler never saw.
  */
 type Coordination = E2eeKeptCalls & {
+  /** `reader`. */
+  read(): Promise<LinkedRecord[]>;
   /** Every call this tab's client was given or made, by `callOf`, in order. */
   calls: Map<string, Call>;
   /** The waits of `e2eeRestoredMutations`, checked again when a call has ended. */
@@ -384,20 +395,40 @@ const wake = (w: Set<() => void>) => w.forEach((check) => check());
 
 /** The calls of `r`'s document that were made before it are not to be written over it: marked on disk (`e2eePassed`), whichever tab has them. */
 async function passEarlier(e2ee: E2eeClient, co: Coordination, r: PendingMutationRecord): Promise<void> {
+  // (Nothing was made before the document.)
+  if (isCreate(r)) return;
   const [doc, call] = [docKey(e2ee, r), callOf(r)];
-  for (const c of co.calls.values()) if (c.doc === doc) await c.parked;
+  // The mids they are kept under: their own, when the storage did not take the copy.
+  const kept = await Promise.all([...co.calls.values()].map((c) => c.doc === doc && c.parked));
   // (Of a call that another tab has removed by now, the order is the one it was loaded in.)
   const known = [...co.calls.keys()];
-  for (const x of inOrder(await co.inner.load())) {
+  for (const x of await co.read()) {
     if (callOf(x) === call) return;
+    if (x.e2eePassed || docKey(e2ee, x) !== doc || isCreate(x) || !(RETRY.test(x.mid) || kept.includes(x.mid)) || !samePerson(x, r)) continue;
     if (known.indexOf(callOf(x)) > known.indexOf(call)) continue;
-    if (docKey(e2ee, x) !== doc || !RETRY.test(x.mid) || !samePerson(x, r)) continue;
-    await alone(x.mid, async () => {
-      const on = await onDisk(co.inner, x, [x.mid]);
-      if (on && !on.e2eePassed) await co.inner.put({ ...on, e2eePassed: true } as LinkedRecord);
-    });
+    // (Once for all who share the read.)
+    if (!marks.has(x))
+      marks.set(x, alone(x.mid, async () => {
+        const on = await onDisk(co.inner, x, [x.mid]);
+        if (on && !on.e2eePassed) await co.inner.put({ ...on, e2eePassed: true } as LinkedRecord);
+      }));
+    await marks.get(x);
   }
 }
+const marks = new WeakMap<LinkedRecord, Promise<void>>();
+/**
+ * The records on disk, in order, as they are after the call. Whoever asks before a read has begun shares it, and the next one begins when it has
+ * ended: 200 calls that are answered together read the queue a few times, not 200.
+ */
+const reader = (inner: PendingStorage): (() => Promise<LinkedRecord[]>) => {
+  let last: Promise<unknown> = Promise.resolve();
+  let next: Promise<LinkedRecord[]> | undefined;
+  return () => {
+    next ??= last.then(async () => ((next = undefined), inOrder(await inner.load())));
+    last = next.catch(() => {});
+    return next;
+  };
+};
 /** Nothing of `doc` waits any more: its calls are forgotten. */
 const forget = (co: Coordination, doc: unknown) => {
   const all = [...co.calls].filter(([, c]) => c.doc === doc);
@@ -421,11 +452,15 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
   if (!e2ee || !inner) throw invalidInput("offline", "type");
   const feeds = (o.search ?? []).map((s) => ({ ...s, fns: new Set(typeof s.fn === "string" ? [s.fn] : s.fn) }));
   const pending = inner.persistPending;
-  const co: Coordination = { inner: pending, onRefused: o.onRefused, calls: new Map(), waiting: new Set(), holds: new Map(), replacing: new WeakMap(), byDocId: new Map(), byMid: new Map() };
+  const co: Coordination = { inner: pending, read: reader(pending), onRefused: o.onRefused, calls: new Map(), waiting: new Set(), holds: new Map(), replacing: new WeakMap(), byDocId: new Map(), byMid: new Map() };
+  /** The next `load()` is a client's at its start. Any other one (the app's, to show the queue) says nothing of what this client sends. */
+  let starts = true;
   const persistPending: PendingStorage = {
-    getClientId: () => pending.getClientId(),
+    getClientId: () => ((starts = true), pending.getClientId()),
     setClientId: (id) => pending.setClientId(id),
     load: async () => {
+      const mine = starts;
+      starts = false;
       // The boundary holds on the way back too: a record with plaintext (written before this wrapper, or by a build
       // without it) is removed from the disk and never handed out.
       let on = await pending.load();
@@ -437,9 +472,10 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       const loaded = inOrder(on).map((r) => withOrg(r));
       // (Before the calls made in this session, if there are some by now. Open until it is known which are handed out.)
       const made = new Map(co.calls);
-      co.calls.clear();
-      for (const r of loaded) co.calls.set(callOf(r), made.get(callOf(r)) ?? { doc: docKey(e2ee, r), r, open: true });
-      for (const [k, c] of made) co.calls.set(k, c);
+      if (mine) {
+        co.calls = new Map(loaded.map((r) => [callOf(r), { doc: docKey(e2ee, r), r, open: true }]));
+        for (const [k, c] of made) co.calls.set(k, c);
+      }
       const gone = superseded(loaded);
       // Refused in an earlier session and kept for the app: never sent again, whatever else is on disk.
       const refused = e2ee.blobs?.kept(e2ee, co, loaded);
@@ -464,21 +500,22 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
         kept.push(r);
       }
       const out = await revalidate(e2ee, pending, kept, o);
-      for (const [k, c] of co.calls) {
-        if (made.has(k) || !loaded.some((r) => callOf(r) === k)) continue;
-        const r = out.find((x) => callOf(x) === k);
-        if (r) c.r = r;
-        c.open = !!r && sealed(e2ee)(r);
-      }
+      if (mine)
+        for (const r of loaded) {
+          const k = callOf(r);
+          const c = co.calls.get(k);
+          if (!c || made.has(k)) continue;
+          c.r = out.find((x) => callOf(x) === k) ?? r;
+          c.open = out.includes(c.r) && sealed(e2ee)(c.r);
+        }
       return out;
     },
     put: (given) => {
       // Refused synchronously, before the inner storage sees anything.
       assertSealedRecord(e2ee, given);
-      const r0 = withOrg(given, e2ee.orgOf(given.args));
       // Whose generated id this is (kept with the record: a restart has only the wire args).
-      const origin = e2ee.generatedOrigin(r0.args) ?? genIdOf(r0);
-      const r = origin ? ({ ...r0, e2eeGenId: origin } as LinkedRecord) : r0;
+      const origin = e2ee.generatedOrigin(given.args);
+      const r = withOrg(origin ? ({ ...given, e2eeGenId: origin } as LinkedRecord) : given, e2ee.orgOf(given.args));
       const env = r.args?._e2ee;
       const idKey = docIdKey(e2ee, r);
       const rep = co.replacing.get(env as object) ?? co.byDocId.get(idKey!);
@@ -505,7 +542,8 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       const k = String(mid);
       const c = [...co.calls.values()].find((x) => x.r.mid === mid);
       // It ran, or nobody knows: the earlier ones are marked before this one leaves the disk. (Not marked: it stays, and is not acknowledged.)
-      if (c?.open)
+      const sent = c?.open;
+      if (c && sent)
         try {
           if (!e2ee.refused.has(c.r.args._e2ee as object)) {
             c.over ??= policyRefused("superseded");
@@ -527,14 +565,15 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
         co.byMid.delete(k);
         await rep.settled;
       }
-      return pending.remove(mid);
+      // (A parked copy that the client sent as it is: a later call may be marking it.)
+      return sent && RETRY.test(k) ? alone(k, async () => pending.remove(mid)) : pending.remove(mid);
     },
   };
   COORDINATION.set(persistPending, co);
   // Local results: what the inner store holds must be ciphertext too (plaintext there: no local value, never shown).
   const local = (r: LocalQueryResult | undefined): LocalQueryResult | undefined => (r && clean(e2ee, r.value) ? r : undefined);
   const adapter: StorageAdapter = {
-    load: () => inner.load(),
+    load: () => ((starts = true), inner.load()),
     persistPending,
     applyPatch(update: QueryUpdate) {
       assertNoPlaintext(e2ee, update.value);
@@ -646,9 +685,10 @@ export function e2eeRestoredMutations(o: {
     const call = co?.calls.get(callOf(record));
     if (call && !result.ok) {
       const { code, outcome } = (err0 ?? {}) as { code?: unknown; outcome?: unknown };
-      // Discarded: nor is anything made before it sent. Not known whether it ran: as if it had. Else nothing was written.
+      // Discarded: nor is anything made before it sent. Not known whether it ran: as if it had. The client closed: nobody knows yet. Else
+      // nothing was written.
       if (code === "discarded") call.over = err0;
-      else if (outcome !== "unknown") call.open = false;
+      else if (outcome !== "unknown" && code !== "closed") call.open = false;
       wake(waiting);
     }
     const slot = slotTaken(err0, record);
@@ -683,7 +723,7 @@ export function e2eeRestoredMutations(o: {
       const later = all.slice(all.indexOf(copy) + 1).filter((x) => docKey(e2ee, x) === doc);
       delete rest.e2eeBefore;
       if (later.length) rest.e2eeBefore = later.map(callOf).slice(0, 64);
-      others = later.some((x) => isSealed(x) && samePerson(x, record) && !linkOf(x) && !RETRY.test(x.mid) && !co.calls.has(x.mid));
+      others = !isCreate(record) && later.some((x) => isSealed(x) && samePerson(x, record) && !linkOf(x) && !RETRY.test(x.mid) && !co.calls.has(x.mid));
     };
     const write = async (mid: string, on?: typeof marked) => pending.put({ ...rest, mid, ...(on && { [on]: true }) });
     /** The parked copy cannot be read: left to the next start. */
@@ -707,8 +747,8 @@ export function e2eeRestoredMutations(o: {
     if (call) call.parked = put;
     /** The calls of its document that were made after it and that the client sends itself. */
     const later = () => {
-      const all = [...(co?.calls.values() ?? [])];
-      return call ? all.slice(all.indexOf(call) + 1).filter((c) => c.doc === doc && samePerson(c.r, record)) : [];
+      const all = call && !isCreate(record) ? [...co!.calls.values()] : [];
+      return all.slice(all.indexOf(call!) + 1).filter((c) => c.doc === doc && samePerson(c.r, record));
     };
     /** Why it is not sent any more, whatever its org: a later one went first. */
     const why = () => later().find((c) => c.over)?.over ?? (rest.e2eePassed && policyRefused("superseded"));
@@ -805,11 +845,15 @@ export function e2eeRestoredMutations(o: {
         // restart that finds the mark without the replacement never runs the copy too.
         if (co && before) await passEarlier(e2ee, co, record).catch(leave);
         if (!taken) await mark("e2eeSending");
-        // (A call that the client has sent in this turn is stored at its end: only then is it known here.)
-        await new Promise((r) => setTimeout(r));
         // ---- synchronous: whoever is unlocked now is who it is sent as. The mark awaited the storage: a re-unlock is
         // fine; another user or org, or the org's chain reset, is as if it had come before the call was sealed. Not another tab's.
-        if (taken || why() || !mine() || !here() || chainGen !== e2ee.getState().chainGen) continue;
+        const no = () => taken || !!why() || !mine() || !here() || chainGen !== e2ee.getState().chainGen;
+        if (no()) continue;
+        // Asked again when its turn comes, right before the client stores and sends it: an edit that was still being sealed goes first.
+        let again = false;
+        e2ee.gates.set(args, () => {
+          if ((again = no())) throw policyRefused("superseded");
+        });
         // Sealed, or in clear (a fresh id for a call of an "optional" table queued in clear): no envelope to key it by.
         const env = isObj(args._e2ee) ? args._e2ee : undefined;
         const idKey = env ? undefined : docIdKey(e2ee, { fn: record.fn, shard: record.shard, args });
@@ -818,7 +862,7 @@ export function e2eeRestoredMutations(o: {
           link: { of: kept ?? parked, n },
           place: rest.e2eeBefore ? { e2eeBefore: rest.e2eeBefore } : {},
           // Its store failed: the parked copy goes now (at most once: what the client did not store, a restart must not run).
-          onPut: (ok) => void (ok || drop()),
+          onPut: (ok) => void (ok || alone(parked, drop)),
           settled: new Promise<void>((r) => (decide = r)),
         };
         if (env) co?.replacing.set(env, rep);
@@ -831,6 +875,11 @@ export function e2eeRestoredMutations(o: {
         }
         if (env) co?.replacing.delete(env);
         if (co?.byDocId.get(idKey!) === rep) co.byDocId.delete(idKey!);
+        // Nothing was stored or sent.
+        if (again) {
+          decide();
+          continue;
+        }
         // Refused as stale again, or its fresh id's slot taken again or refused as stale (it never ran): its removal
         // goes, the parked copy stays, sealed and sent again (an exact id that exists is an answer, never retried).
         if (!out.ok && (stale(out.error) || (slot && slotTaken(out.error, { ...record, args })))) {
@@ -852,7 +901,7 @@ export function e2eeRestoredMutations(o: {
           return void o.onResult?.(record, out);
         }
         // Answered (or dropped after it was stored): the parked copy goes first, then the client's removal of this one.
-        await drop();
+        await alone(parked, drop);
         decide();
         return void o.onResult?.(record, out);
       }
@@ -866,7 +915,6 @@ export function e2eeRestoredMutations(o: {
     });
   };
 }
-
 
 // ------------------------------------------------------------------------------------------------ React Native
 

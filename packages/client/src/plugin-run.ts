@@ -81,6 +81,9 @@ export async function seal(c: Host, p: Call, wire: Promise<[Record<string, unkno
  * or `closed` there, its outcome ignored).
  */
 function retry(c: Host, p: Call, e: Error, ref: unknown, opts: unknown, reject: (e: unknown) => void): void {
+  try {
+    c.px.refused?.(p.record, e);
+  } catch {}
   const ig = p.ig;
   // Sent again (the refusal may be of its own earlier attempt), or sent as someone the client no longer was: not asked.
   if (typeof ig != "number") return reject(e);

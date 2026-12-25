@@ -50,22 +50,31 @@ const edits = async (...epochs: (1 | 2)[]) => {
   store(...made);
   const ran: string[] = [];
   /** Runs before each execution: throws for a refusal. */
-  const on: { edit?: (tag: string) => void; stale?: (tag: string) => void } = {};
+  const on: { edit?: (tag: string) => void | "nothing"; stale?: (tag: string) => void } = {};
+  /** The document's `folder`, and what a mutation does to it. */
+  const doc: { is?: string } = {};
+  const run = (write: (tag: string) => void) =>
+    ((_db: unknown, a: Record<string, any>) => {
+      if (a._e2ee.epoch < 2) {
+        on.stale?.(a.folder);
+        throw new FakeFunctionError("E2eeStaleEpoch", "stale", { scope: a._e2ee.scope, epoch: a._e2ee.epoch, current: 2 });
+      }
+      write(a.folder);
+      return null;
+    }) as never;
   const s = new FakeEmberServer({
     queries: {},
     mutations: {
-      "messages:edit": ((_db: unknown, doc: Record<string, any>) => {
-        if (doc._e2ee.epoch < 2) {
-          on.stale?.(doc.folder);
-          throw new FakeFunctionError("E2eeStaleEpoch", "stale", { scope: doc._e2ee.scope, epoch: doc._e2ee.epoch, current: 2 });
-        }
-        on.edit?.(doc.folder);
-        ran.push(doc.folder);
-        return null;
-      }) as never,
+      "messages:send": run((tag) => {
+        if (doc.is) throw new FakeFunctionError("DocumentExists", "exists", { id: MSG });
+        ran.push((doc.is = tag));
+      }),
+      "messages:edit": run((tag) => {
+        if (on.edit?.(tag) !== "nothing") ran.push((doc.is = tag));
+      }),
     },
   });
-  const boot = async (open: boolean, o: { put?: (r: Rec) => void; dead?: () => boolean; result?: (r: PendingMutationRecord, x: Result) => Result } = {}) => {
+  const boot = async (open: boolean, o: { put?: (r: Rec) => void; load?: () => unknown; send?: () => void; dead?: () => boolean; result?: (r: PendingMutationRecord, x: Result) => Result } = {}) => {
     const e2ee = e2eeClient({ manifest });
     if (open) unlock(e2ee);
     const told: unknown[] = [];
@@ -77,7 +86,7 @@ const edits = async (...epochs: (1 | 2)[]) => {
     };
     const persistPending = {
       ...p,
-      load: async () => structuredClone(await p.load()),
+      load: async () => (await o.load?.(), structuredClone(await p.load())),
       put: async (r: PendingMutationRecord) => {
         alive();
         o.put?.(r);
@@ -95,13 +104,13 @@ const edits = async (...epochs: (1 | 2)[]) => {
     const storage = e2eeOfflineStorage({ load: () => inner.load(), applyPatch: (u) => inner.applyPatch(u), runQueryLocally: (q) => inner.runQueryLocally(q), persistPending }, { e2ee, onRefused });
     // eslint-disable-next-line prefer-const
     let c: ReturnType<typeof client>;
-    const h = e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onRefused, onResult: (r, x) => told.push([r.mid, x.ok]) });
+    const h = e2eeRestoredMutations({ e2ee, client: () => (o.send?.(), c as never), storage, onRefused, onResult: (r, x) => told.push([r.mid, x.ok]) });
     c = client(s, [e2ee.plugin], { storage, onRestoredMutationResult: (r: PendingMutationRecord, x: Result) => h(r, o.result?.(r, x) ?? x) });
     await c.ready();
     const edit = (i: number): Promise<unknown> => (c.mutation as (ref: unknown, a: unknown, o: unknown) => Promise<unknown>).call(c, api.messages.edit, args(i), { shard: SHARD });
     return { c, e2ee, told, storage, edit, open: () => unlock(e2ee) };
   };
-  return { boot, ran, disk, left: () => [...disk.keys()], made, make, store, on, s };
+  return { boot, ran, doc, disk, left: () => [...disk.keys()], made, make, store, on, s };
 };
 /** `r` parked, as made before the calls `before`. */
 const parked = (r: Rec, before?: string[], n = 1): Rec => ({ ...r, mid: `${r.mid}.e2ee${n}`, ...(before && { e2eeBefore: before }) });
@@ -356,5 +365,161 @@ it("a copy that an earlier version parked says nothing of its place: it has the 
   await until(() => b.told.length === 2);
   await settle();
   expect([[...t.ran].sort(), t.left()]).toEqual([["e1", "e2"], []]);
+  b.c.close();
+});
+
+/** The first call makes the document, under an id of the plugin's: a restart does not know more of it than this. */
+const creates = (r: Rec): Rec => Object.assign(r, { fn: "messages:send", e2eeGenId: { userId: "ana", orgId: "acme", chainGen: 1 } });
+for (const open of [true, false])
+  for (const missing of ["returns quietly", "throws NotFound"]) {
+    it(`a stale create and a later edit, ${open ? "unlocked" : "locked"}, where an edit of a document that is not there ${missing}: the document is written`, async () => {
+      const t = await edits(1, 2);
+      creates(t.made[0]!);
+      t.on.edit = () => {
+        if (t.doc.is) return;
+        if (missing === "returns quietly") return "nothing";
+        throw new FakeFunctionError("NotFound", "no document");
+      };
+      const b = await t.boot(open);
+      await settle();
+      if (!open) b.open();
+      await until(() => b.told.length === 2);
+      await settle();
+      // (Locked, the edit came first and found nothing: the document as it was made.)
+      expect([t.doc.is, b.told.find((x) => (x as unknown[])[0] === "m1"), t.left()]).toEqual([open ? "e2" : "e1", ["m1", true], []]);
+      b.c.close();
+    });
+  }
+
+for (const later of ["runs", "is refused"] as const) {
+  it(`an edit that is still being sealed when the older one is sent, and ${later}: ${later === "runs" ? "the older one does not go after it" : "the older one is written"}`, async () => {
+    const t = await edits(1);
+    let mine: Promise<boolean> | undefined;
+    const b = await t.boot(false, {
+      // In the turn of the older one's `mutation()`, right before it.
+      send: () => {
+        mine ??= b.edit(2).then(
+          () => true,
+          () => false,
+        );
+      },
+    });
+    await settle();
+    t.on.edit = (tag) => {
+      if (tag === "e2" && later === "is refused") throw new FakeFunctionError("Forbidden", "no");
+    };
+    b.open();
+    await until(() => b.told.length === 1);
+    await settle();
+    expect([await mine, b.told, t.ran, t.left()]).toEqual(later === "runs" ? [true, [given("m1", 1)], ["e2"], []] : [false, [["m1", true]], ["e1"], []]);
+    b.c.close();
+  });
+}
+
+it("the storage does not take the older edit's copy, and it stays under its own mid: it is not written over the newer one at the next start", async () => {
+  const t = await edits(1, 2);
+  const a = await t.boot(false, {
+    put: (r) => {
+      if (r.mid !== "m1") throw new Error("quota");
+    },
+  });
+  await until(() => t.ran.length);
+  await settle();
+  expect([t.left(), t.disk.get("m1")!.e2eePassed]).toEqual([["m1"], true]);
+  a.c.close();
+  const b = await t.boot(true);
+  await until(() => b.told.length === 1);
+  await settle();
+  expect([b.told, t.ran, t.left()]).toEqual([[given("m1", 1)], ["e2"], []]);
+  b.c.close();
+});
+
+it("the client is closed while the newer edit is with the server: that is no end of it, and the older one is not marked as sent", async () => {
+  const t = await edits(1, 2);
+  t.on.stale = () => t.s.holdMutations(SHARD);
+  // (A tab that dies while its copy says so: the next start drops it, since it may have run.)
+  let sending = 0;
+  const a = await t.boot(true, { put: (r) => void ("e2eeSending" in r && sending++) });
+  await settle();
+  a.c.close();
+  await settle();
+  expect([t.left(), sending]).toEqual([["m2", "m1.e2ee1"], 0]);
+  delete t.on.stale;
+  const b = await t.boot(true);
+  await settle();
+  t.s.releaseMutations(SHARD);
+  await until(() => b.told.length === 2);
+  await settle();
+  expect([sorted(b.told), t.ran, t.left()]).toEqual([[given("m1.e2ee1", 1), ["m2", true]], ["e2"], []]);
+  b.c.close();
+});
+
+it("the app reads the queue while another tab's edit is in it: that edit is not one that this client sends, and nothing waits for it", async () => {
+  const t = await edits(1);
+  const b = await t.boot(false);
+  await settle();
+  t.disk.set("other-1", { ...(await t.make(2)), mid: "other-1" });
+  expect((await b.storage.persistPending.load()).map((r) => r.mid)).toEqual(["m1.e2ee1", "other-1"]);
+  b.open();
+  await until(() => b.told.length === 1);
+  expect([b.told, t.ran, t.left()]).toEqual([[given("m1", 1)], [], ["other-1"]]);
+  b.c.close();
+});
+
+it("40 edits that are answered together read the queue four times at most, and one that another tab parked is still found", async () => {
+  const t = await edits(1);
+  const older = t.made[0]!;
+  t.store();
+  let loads = 0;
+  // (A disk takes a while: what is answered meanwhile shares the next read.)
+  const b = await t.boot(true, { load: () => (loads++, tick(5)) });
+  t.disk.set("m1.e2ee1", parked(older));
+  t.s.holdMutations(SHARD);
+  const all = Array.from({ length: 40 }, (_, i) => b.edit(i + 2));
+  await until(() => t.s.heldMutations(SHARD) === 40);
+  await settle();
+  loads = 0;
+  t.s.releaseMutations(SHARD);
+  await Promise.all(all);
+  await settle();
+  // (And whoever marks the copy reads it under its lock.)
+  expect([t.left(), t.disk.get("m1.e2ee1")!.e2eePassed]).toEqual([["m1.e2ee1"], true]);
+  expect(loads).toBeLessThanOrEqual(4);
+  b.c.close();
+});
+
+it("a document that this session made: its call reads nothing, since nothing was made before it", async () => {
+  const t = await edits(1);
+  t.store();
+  let loads = 0;
+  const b = await t.boot(true, { load: () => loads++ });
+  loads = 0;
+  const { id: _id, ...fresh } = args(1);
+  await (b.c.mutation as (ref: unknown, a: unknown, o: unknown) => Promise<unknown>).call(b.c, api.messages.send, fresh, { shard: SHARD });
+  await settle();
+  expect([t.ran, t.left(), loads]).toEqual([["e1"], [], 0]);
+  b.c.close();
+});
+
+it("the newer edit is sent again after a reconnect, and then refused: the older one is written", async () => {
+  const t = await edits(1);
+  const b = await t.boot(false);
+  await settle();
+  t.s.holdMutations(SHARD);
+  b.open();
+  const mine = b.edit(2).then(
+    () => true,
+    () => false,
+  );
+  await until(() => t.s.heldMutations(SHARD) === 1);
+  t.on.edit = (tag) => {
+    if (tag === "e2") throw new FakeFunctionError("Forbidden", "no");
+  };
+  t.s.closeHolding(SHARD);
+  await until(() => t.s.heldMutations(SHARD) === 1);
+  t.s.releaseMutations(SHARD);
+  await until(() => b.told.length === 1);
+  await settle();
+  expect([await mine, b.told, t.ran, t.left()]).toEqual([false, [["m1", true]], ["e1"], []]);
   b.c.close();
 });

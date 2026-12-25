@@ -298,6 +298,38 @@ describe("plugins: retry", () => {
     client.close();
   });
 
+  it("`refused` hears every refusal by the server, also of a call that was sent again, and no failure of the client's; a throw in it changes nothing (#793)", async () => {
+    const { s } = srv();
+    const heard: string[] = [];
+    const told = (name: string): ClientPlugin => ({
+      name,
+      refused: (m, e) => {
+        heard.push(`${name} ${String(m.args.body)} ${String(code(e))}`);
+        if (name === "b") throw new Error("a hook of the app's");
+      },
+    });
+    const client = makeClient(s, { plugins: [composePlugins({ ...told("a"), mutationArgs: (x) => ({ wireArgs: { ...x } }) }, told("b"))] });
+    client.subscribe(api.messages.list, { channel: "c" }, {}, () => {});
+    await until(() => s.open(SHARD).length === 1);
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }))).toEqual({ err: "DocumentExists" });
+    expect(heard).toEqual(["a taken DocumentExists", "b taken DocumentExists"]);
+    // Its answer is lost: sent again on the next socket, and refused there.
+    const ws = s.open(SHARD)[0]!;
+    ws.hold();
+    const again = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    await tick();
+    ws.drop();
+    expect(await again).toEqual({ err: "DocumentExists" });
+    expect(heard.length).toBe(4);
+    // Accepted, or dropped by the client: not heard.
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "new" }))).toMatchObject({ ok: expect.anything() });
+    s.open(SHARD)[0]!.hold();
+    const last = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    client.close();
+    expect(await last).toEqual({ err: "closed" });
+    expect(heard.length).toBe(4);
+  });
+
   it("a JWT session's first call, made before its first token answer, is retried: the identity it was sent as is its own (S2)", async () => {
     const { s, ran } = srv();
     let asked = 0;
