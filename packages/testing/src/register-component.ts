@@ -39,6 +39,10 @@ async function componentOf({ name, schema, modules }: RegisteredComponent): Prom
   return component;
 }
 
+/** Better Auth's opener among them, whose modules are loaded. */
+export const authOpener = (registered: readonly RegisteredComponent[]): OpenTestAuth | undefined =>
+  registered.flatMap((r) => Object.values(r.modules)).flatMap((m) => (typeof m === "object" && m !== null ? Object.values(m) : [])).map((x) => (x as { [TEST_AUTH]?: OpenTestAuth } | null | undefined)?.[TEST_AUTH]).find((open) => open);
+
 /** `.use(child)` gives another object, of the same component. */
 const same = (a: AnyComponentDefinition, b: AnyComponentDefinition) => a.schema === b.schema && a.functions === b.functions;
 

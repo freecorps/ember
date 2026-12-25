@@ -606,7 +606,35 @@ await t.finishAllScheduledFunctions(vi.runAllTimers); // applies the command, th
 - **Two things do not run after a write**, and the console says so once: the profile sync (`users.sync`) and session events
   (`ember.replicate.events`). Call their functions yourself in a test that needs them.
 
-What differs from Convex:
+### Before every option is ported
+
+A suite runs while `ember/auth.config.ts` still has `todo("…")`s, as `ember migrate convex` leaves them. `register(t)` reads the
+file as `ember codegen` does, and the console names what is missing, once per test file. The calls of the adapter, the copies in
+the organizations' shards, the triggers and `t.withIdentity` work. What a missing option would decide is an error with its name:
+
+- **Better Auth itself does not start**, since what is missing may be the hook that refuses: a command of `ctx.authCommands` and
+  a call of `ctx.authAdmin` fail. If the app catches that error, the test's call fails all the same, or the next one does.
+- **A model, a field or a copied table (`auth:*`) that is not there** is refused, and so is a claim that `ember.claims` makes of a
+  field that is not there. Two things cannot be told apart, and the console says so: a function that reads such a field of a
+  copied row (`user.plan`) finds it absent, and nothing checks that a row the test writes has a required one, or a unique one once.
+- **An option of `ember` that says who has what** (`shards`, `replicate`, `claims`, `commands`, `hiddenUserFields`) as a `todo` fails
+  the first call of `t`. One inside a function (`claims: () => todo("…")`) throws when it runs, as every `todo` in a callback.
+- Outside this reading a `todo` throws as the file loads, so a test that imports `ember/auth.config.ts` itself fails until all are
+  ported. A module of the app that imports it finds `undefined` for an option that is missing.
+
+### "Directory import … is not supported"
+
+If Vitest stops with this error at `@opentelemetry/semantic-conventions`, two things came together: a `@better-auth/core` up to
+1.7.10, which imports that package, and a config that adds the `module` condition (`resolve.conditions`,
+`ssr.resolve.externalConditions`), under which Node is given a build that it cannot load. The versions of Better Auth that Ember
+works with do not import it: look for the old one with `npm ls @better-auth/core`, and update what brings it. Until then:
+
+```ts
+// vitest.config.ts
+export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, /@opentelemetry/] } } } });
+```
+
+### What differs from Convex
 
 - **A trigger that throws does not undo the write.** The call rejects with the trigger's error, and says that the auth row
   was kept: on Ember the trigger runs after the write, in another object. The row then holds back the organization's
@@ -719,7 +747,7 @@ What differs from Convex:
   `ember codegen` warns about them and goes on, and `ember deploy` refuses while one is left, inside a callback too. In
   place of an option it throws as the file loads, so auth answers 500. Inside a callback it throws when Better Auth calls
   it, which does not close what the callback guards: an `after` hook runs once the user is stored, and the error of a
-  `sendVerificationEmail` is only logged. `todo("…", "plugin")` takes the place of an element of `plugins`.
+  `sendVerificationEmail` is only logged. A test goes on without them ([how](#before-every-option-is-ported)). `todo("…", "plugin")` takes the place of an element of `plugins`.
 - Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):

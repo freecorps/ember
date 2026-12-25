@@ -10,7 +10,7 @@ export type AuthTodoAdds = "plugin" | "tables";
 /**
  * The recorder of one evaluation, put in the evaluated bundle by the CLI (`loadProjectCode`), which answers a number of
  * this call's own. Every Worker the CLI builds has `undefined` here at build time, so its recording branch is not in the bundle:
- * nothing in a deployed Worker can turn it on.
+ * nothing in a deployed Worker can turn it on. `@freecorps/ember-auth/test` has one of its own (`test-todos.ts`).
  */
 declare const __EMBER_AUTH_TODO__: ((what: string, adds: AuthTodoAdds | undefined) => number) | undefined;
 
@@ -34,8 +34,10 @@ export function todo(what: string, adds?: AuthTodoAdds): never {
     // Better Auth reads every element of `plugins`: this one does nothing.
     return (adds === "plugin" ? { id: `ember-todo-${n}` } : undefined) as never;
   }
-  throw new Error(`TODO(ember): ember/auth.config.ts is missing ${what}: port it (see the migration report)`, { cause: MARKER });
+  throw missingOption(what);
 }
+/** @internal What `todo()` throws. */
+export const missingOption = (what: string): Error => new Error(`TODO(ember): ember/auth.config.ts is missing ${what}: port it (see the migration report)`, { cause: MARKER });
 
 /** Whether a plugin is what `todo("…", "plugin")` stands in with, in the CLI's evaluation; never in a Worker. */
 export function isMissingPlugin(id: string): boolean {
