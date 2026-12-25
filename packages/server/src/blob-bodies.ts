@@ -18,6 +18,10 @@ export interface BlobReader {
    */
   url(ref: BlobRef, opts?: GetUrlOptions): string | null;
 }
+/** @internal `ctx.blobs` of mutations: also how many documents refer to a body now, for the e2ee migrations (which old bodies others still hold). */
+export interface MutationBlobs extends BlobReader {
+  references(ref: BlobRef): number;
+}
 /** `ctx.blobs` of actions. */
 export interface ActionBlobs {
   /** The content as it was written, a string or bytes; `null` when it is gone. As for `url`, the caller decides who may read it. */
@@ -129,8 +133,14 @@ export type BlobTableUsage = {
   /** Deleted or replaced: they stay for the grace, and are in none of the numbers above. */
   goneBodies: number;
   goneBytes: number;
+  /** When the last of them lost its last document; null: there is none. */
+  goneAt: number | null;
+  /** One of them is small enough to stay in the database until it is deleted, so a point-in-time restore has it for longer. */
+  goneHere: boolean;
 };
 export type BlobUsage = { tables: BlobTableUsage[]; /** Not every row was read: there is at least this much. */ atLeast: boolean };
+/** And what says when the deleted ones go: the grace, and this shard's last restore (nothing is deleted before the grace has passed since it). */
+export type BlobUsageDates = BlobUsage & { graceMs: number; restoredAt: number | null };
 /** What waits for its copy to R2. */
 export type BlobWaiting = { bodies: number; bytes: number; /** When the oldest was written. */ oldestAt: number | null; /** Past this many bytes, writes are refused (`BlobBacklogFull`). */ limit: number };
 
@@ -183,8 +193,8 @@ export class BlobBodies {
     // (The column comes with the first body.)
     if (this.isWaiting() === null) return { tables: [], atLeast: false };
     const groups = this.exec(
-      `SELECT ${IS_BLOB} AS blob, ${q(TABLE_COLUMN)} AS name, "refcount" > 0 AS held, "state" = 'local' AS here, count(*) AS n, coalesce(sum("size"), 0) AS bytes ` +
-        `FROM (SELECT "state", ${q(TABLE_COLUMN)}, "refcount", "size" FROM ${q(FILES_TABLE)} LIMIT ?) GROUP BY 1, 2, 3, 4`,
+      `SELECT ${IS_BLOB} AS blob, ${q(TABLE_COLUMN)} AS name, "refcount" > 0 AS held, "state" = 'local' AS here, count(*) AS n, coalesce(sum("size"), 0) AS bytes, max("zero_since") AS gone, min("size") AS least ` +
+        `FROM (SELECT "state", ${q(TABLE_COLUMN)}, "refcount", "size", "zero_since" FROM ${q(FILES_TABLE)} LIMIT ?) GROUP BY 1, 2, 3, 4`,
       rows,
     );
     const tables = new Map<string, BlobTableUsage>();
@@ -195,10 +205,12 @@ export class BlobBodies {
       if (!g.blob) continue;
       const table = String(g.name ?? "");
       let t = tables.get(table);
-      if (!t) tables.set(table, (t = { table, bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0 }));
+      if (!t) tables.set(table, (t = { table, bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0, goneAt: null, goneHere: false }));
       if (!g.held) {
         t.goneBodies += n;
         t.goneBytes += bytes;
+        t.goneAt = Math.max(t.goneAt ?? 0, Number(g.gone ?? 0));
+        t.goneHere ||= Number(g.least) <= BLOB_KEEP_BYTES;
         continue;
       }
       t.bodies += n;
@@ -307,6 +319,11 @@ export class BlobBodies {
     const at = (table: string) => this.rows(`SELECT "bytes" FROM ${q(table)} WHERE "id" = ?`, id)[0]?.bytes;
     const bytes = r.state === "local" ? (at(BLOBS_KEPT) ?? at(BLOBS_NEW)) : undefined;
     return { key: String(r.key), text: r.content_type === TEXT_TYPE, size: Number(r.size), bytes: bytes === undefined ? null : asBytes(bytes) };
+  }
+
+  /** How often documents refer to a body, after this transaction's writes so far; 0 for one that is not here. */
+  references(ref: unknown): number {
+    return Number(this.exec(`SELECT "refcount" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, blobIdOf(ref, "ctx.blobs.references"))[0]?.refcount ?? 0);
   }
 
   url(ref: unknown, opts: GetUrlOptions = {}, now: number): string | null {

@@ -9,7 +9,7 @@ import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
-import { BlobBodies, type BlobReader } from "./blob-bodies.ts";
+import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
@@ -2658,7 +2658,7 @@ class EngineImpl implements Engine {
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
       storage: this.mutationStorage(st, filesExec),
-      blobs: this.blobReader(st),
+      blobs: { ...this.blobReader(st), references: (ref) => (alive(st.tx), new BlobBodies(st.tx.exec, this.storageOpts).references(ref)) } satisfies MutationBlobs,
       tokens: { mint: (options: TokenMintOptions) => this.mintToken(scope, st, options) },
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
