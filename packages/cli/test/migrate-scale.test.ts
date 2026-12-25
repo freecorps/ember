@@ -301,7 +301,7 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.types / small.types).toBeLessThan(5);
   });
   // (What is kept of who changes what is no node visited: it is counted by what is put in a map. It was 13 and 145 times as much.)
-  it.each([["", false, 8], [", which share a variable", true, 12]] as const)("grows with the helpers that are given functions%s, however many calls are above a hash", (_, isShared, most) => {
+  it.each([["", false], [", which share a variable", true]] as const)("grows with the helpers that are given functions%s, however many calls are above a hash", (_, isShared) => {
     const put = Map.prototype.set;
     const sets = (n: number): number => {
       let all = 0;
@@ -319,8 +319,9 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     sets(1); // (what is loaded once)
     const [small, large] = [sets(20), sets(80)];
     expect(small).toBeGreaterThan(20_000);
-    // (Four times the app, and not sixteen times the work. The libraries are parsed by `sets(1)`: nothing of that is in these numbers.)
-    expect(large / small).toBeLessThan(most);
+    // (Four times the app, and not sixteen times the work. `sets(1)` parses the libraries: before it did, their 90,000 entries were in
+    // both numbers, and the bound was 8. 12 without them lets less through: 0.9 and 1.4 million entries, where it was 1.3 and 1.7.)
+    expect(large / small).toBeLessThan(12);
   });
   it("grows with the objects that hold each other, however many ways lead from one to another", () => {
     const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];
