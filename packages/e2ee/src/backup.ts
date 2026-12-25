@@ -112,8 +112,9 @@ const STORAGE_ID = /^_storage_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** Whether a document's field is a `v.blob()`: a sealed body, one that is not sent yet, or the reference of one in clear. */
 const blobIn = (x: unknown): "sealed" | "pending" | "clear" | undefined => {
   if (typeof x !== "object" || x === null) return undefined;
-  if ("sealed" in x && "fid" in x) return "sealed";
-  if ("pending" in x && "text" in x && "size" in x) return "pending";
+  const { sealed, fid, pending, size, text } = x as Record<string, unknown>;
+  if (typeof sealed === "object" && sealed !== null && fid instanceof Uint8Array && fid.length === 16) return "sealed";
+  if (typeof pending === "string" && typeof size === "number" && typeof text === "boolean") return "pending";
   return isBodyRef(x) && STORAGE_ID.test(x.id) ? "clear" : undefined;
 };
 
@@ -225,8 +226,12 @@ export interface BackupWriter {
   addRows(table: string, rows: Iterable<BackupRow> | AsyncIterable<BackupRow>, o?: { openBody?: BackupOpenBody }): Promise<void>;
   /** A file's bytes under its `FileId`. */
   addFile(fileId: string, data: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>, o?: { contentType?: string }): Promise<void>;
-  /** Writes the manifest and its signature, and the last chunk. */
-  finish(): Promise<BackupManifest>;
+  /**
+   * Writes the manifest and its signature, and the last chunk. Refused (`ValidationError` with the file and its row) while a row's
+   * `files` name one that `addFile` was not given: add it and call this again, or say `externalFiles` for files that are kept
+   * elsewhere (the reader then has to say it too).
+   */
+  finish(o?: { externalFiles?: boolean }): Promise<BackupManifest>;
   /**
    * Gives up: wipes the signing key and the backup keys this writer holds, right away, and makes it unusable. What
    * was already handed to `sink` is an unfinished backup (no manifest, no signature: an import refuses it); discard
@@ -313,6 +318,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   let aborted = false;
   /** Whether the current operation changed the output (buffered or emitted bytes). */
   let touched = false;
+  /** The files that rows name, each with the first row that does. */
+  const referenced = new Map<string, string>();
   const wipe = () => {
     zeroize(signerSecret, keys?.encKey, keys?.commitKey);
     for (const p of parts) zeroize(p);
@@ -455,6 +462,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
               if (bodies.size) no([...bodies].join(", "), "is more than one row of a backup takes (16 MiB as JSON)");
               throw invalidInput("entry", "length");
             }
+            for (const f of files) if (!referenced.has(f)) referenced.set(f, `${r.id} of ${table}`);
             batch.push(b);
             batchLen += b.length;
             if (batchLen >= BACKUP_LIMITS.dataRecord) await flush();
@@ -484,8 +492,13 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           return undefined;
         }),
       ),
-    finish: () =>
-      guardBusy(async () => {
+    finish: async (f = {}) => {
+      // (Before anything is written: the file can still be added.)
+      if (!done && !busy && !failed && f.externalFiles !== true) {
+        const added = new Set(entries.flatMap((e) => (e.kind === "file" ? [e.name] : [])));
+        for (const [file, row] of referenced) if (!added.has(file)) throw new EmberError("ValidationError", `e2ee: file ${file}, which ${row} names, is not in the backup: add it with addFile, or say externalFiles when it is kept elsewhere`);
+      }
+      return guardBusy(async () => {
         const manifest: BackupManifest = {
           v: 1,
           backupId: base64url(backupId),
@@ -510,7 +523,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         done = true;
         zeroize(signerSecret, keys?.encKey, keys?.commitKey);
         return manifest;
-      }),
+      });
+    },
     abort: () => {
       if (done || failed) return;
       failed = true;

@@ -551,7 +551,9 @@ describe("`.ember-backup`", () => {
       ] as const)
         await expect(add(fields)).rejects.toMatchObject({ code: "ValidationError", message: expect.stringMatching(`e2ee: ${path} of m1 is a v.blob() inside another value`.replace(/[[\]().]/g, "\\$&")) });
     }
-    // The file's bytes are in the backup under its id, or the reader refuses the backup.
+    // Ordinary data with a body's field names is none, and is written as it is.
+    for (const x of [{ pending: 2, text: "to pack", size: "XL" }, { sealed: true, fid: 7 }, { sealed: {}, fid: new Uint8Array(15) }, { pending: "p1", size: 3, text: "yes" }]) await add({ title: x, list: [x], deep: { a: x } });
+    // The file's bytes are in the backup under its id, or `finish()` refuses.
     await add({ attachments: [{ id: clear.id, size: 3 }], cover: clear }, { files: [clear.id] });
     await expect(add({ attachments: [{ id: clear.id, size: 3 }] }, { files: [`_storage_${"1".repeat(26)}`] })).rejects.toMatchObject({ code: "ValidationError" });
     await add({ bytes: [new Uint8Array(3)], more: { id: "shoe", size: 1 } });

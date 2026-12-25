@@ -387,7 +387,8 @@ userId, schemaVersion, now })`, then `addRows(table, rows)` / `addFile(fileId, b
 }, sink })` verifies the whole file first, then commits each entry only once its hash matched (a sink keeps what
 `write` gets staged until `commit()`); `resealRow` re-seals a
 row for its destination scope and epoch. The content of `v.blob()` fields goes with the rows through `addRows(table, rows, { openBody })`; without it
-such a row is refused by name. A plaintext export needs `allowPlaintext: true` and an `onPlaintextExport`
+such a row is refused by name. `finish()` refuses while a file that a row's `files` name was not added, unless you say `{ externalFiles: true }`.
+A plaintext export needs `allowPlaintext: true` and an `onPlaintextExport`
 hook (write it to `audit.log`), awaited before the first byte.
 
 React Native / Expo (`@freecorps/ember-e2ee/rn`): `secureStoreLocalSlot(SecureStore, { options: { requireAuthentication:
@@ -1073,7 +1074,8 @@ const html = await openBody(await client.query(api.pages.bodyUrl, { id }), doc.b
 - **Upgrade every client before the first sealed body.** An older one refuses an envelope with a body in it, and with it the whole result
   of that query.
 - **A `v.string()` that becomes a `v.blob()`.** Until `reshape-fields` has run, a document from before has its text in `doc.body` instead of an `E2eeBody`, and no URL.
-  `openBody(url, doc.body)` takes both, with `null` for the URL. An edit that passes such a `doc.body` back makes it a body. (The table's other documents open as always.)
+  `openBody(url, doc.body)` takes both, with `null` for the URL. An edit that passes such a `doc.body` back makes it a body; one
+  that leaves `body` out drops the text: always pass `doc.body` back. (The table's other documents open as always.)
 - **Backups.** `addRows("pages", rows, { openBody: async (body, { id }) => openBody(await urlOf(id), body) })` puts the content in the backup, and
   `resealRow(row, { …, chainGen })` gives the new sealed bytes: write `{ ...clear, _e2ee, ...bodies }`.
   A clear `v.blob()` inside an array, an object or a record is refused, with its path.
