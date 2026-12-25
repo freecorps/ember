@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
 // Seconds per file, so that the shards of ci.yml stay balanced: one run of every file on 2026-12-25 on a desktop with
@@ -124,6 +124,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/codegen-blob.test.ts": 6.5,
   "test/migrate-patterns.test.ts": 6.4,
   "test/migrate-several.test.ts": 6.4,
+  "test/migrate-tests.test.ts": 40,
   "test/migrate-client.test.ts": 6.2,
   "test/codegen-dashboard.test.ts": 6.1,
   "test/keys.test.ts": 6.1,
@@ -174,6 +175,8 @@ export default defineConfig({
   // Bounded to 2 workers: heavy files run TS programs, esbuild, and workerd.
   test: {
     environment: "node",
+    // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
+    exclude: [...configDefaults.exclude, "test/fixtures/**"],
     testTimeout: 60_000,
     hookTimeout: 60_000,
     fileParallelism: true,
