@@ -16,11 +16,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { isProjectionTable, refsOf, type ForeignIds, type ImportBody, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
+import { isProjectionTable, refsOf, REPLICATED_SOURCE, type ForeignIds, type ImportBody, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { sendBodies, type OutBody } from "./import-bodies.ts";
-import { AdminClient, finishImport, type ImportTarget } from "./import-convex.ts";
+import { copiesLack, LiveCopies, unsourced, unsourcedLine, type Unsourced } from "./import-copies.ts";
+import { AdminClient, finishImport, isCopy, type ImportTarget } from "./import-convex.ts";
 import { ZipReader, ZipWriter } from "./zip.ts";
 
 export const EXPORT_FORMAT = "ember-export";
@@ -31,7 +32,7 @@ export interface ExportManifest {
   version: 1 | 2;
   project: string;
   createdAt: number;
-  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Files and bodies that its documents name, or that it lists, and whose bytes it did not have. */ missing?: string[] }>;
+  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Files and bodies that its documents name, or that it lists, and whose bytes it did not have. */ missing?: string[]; /** `.replicated()` tables with rows here, which are copies and not in the export. */ copies?: string[]; /** Of those, the rows that the source did not have either: no shard of the export has them. */ unsourced?: Record<string, Unsourced> }>;
 }
 
 type ShardEntry = ExportManifest["shards"][number];
@@ -52,6 +53,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
       (entry.missing ??= []).push(id);
       log(`warning: ${entry.name}: the shard does not have the bytes of ${id}, a file or the body of a v.blob() field: the export is without them`);
     };
+    const copies = new LiveCopies(admin);
     /** The runtime says what its documents name, and gives a body by its id. */
     let says = false;
     let local: ((table: string, docs: readonly unknown[]) => string[]) | undefined;
@@ -80,6 +82,16 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         entry.tables[t.name] = n;
       }
       if (meta.projections?.length) log(`${shard}: ${meta.projections.join(", ")} left out: a projection's rows are other shards', and come back by themselves`);
+      if (meta.copies?.length) log(`${shard}: ${meta.copies.join(", ")} left out: here they are copies, whose rows come from their source`);
+      // (`<source>:<table>` has another source, and only its applier ever wrote it.)
+      const copied = meta.copies?.filter((t) => !t.includes(":")) ?? [];
+      if (copied.length) entry.copies = copied;
+      for (const t of copied) {
+        const u = await copies.check(shard, t);
+        if (!u) continue;
+        (entry.unsourced ??= {})[t] = u;
+        log(unsourcedLine(shard, t, u, "they are not in the export"));
+      }
       // (Also when it had none at first: a document that came since may name one.)
       if (meta.files || named.size) {
         let n = 0;
@@ -145,6 +157,8 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
       if (bytes) await zip.add(`files/${sha}`, bytes);
       else for (const { entry, id } of has) lack(entry, id);
     }
+    const alone = withoutSource(manifest);
+    if (alone) log(alone);
     await zip.add("ember-export.json", JSON.stringify(manifest, null, 2));
     await zip.close();
     renameSync(partial, o.out);
@@ -162,7 +176,19 @@ const IDS_PER_CALL = 100;
 /** What an export lacks, in words; null: nothing. */
 export function exportLacks(m: ExportManifest): string | null {
   const some = m.shards.filter((s) => s.missing?.length);
-  return some.length ? `the export is not whole: it lacks ${some.map((s) => `${s.missing!.length} file(s) or v.blob() bodies of ${s.name}`).join(", ")} (named above, and in its ember-export.json)` : null;
+  const files = some.length ? `it lacks ${some.map((s) => `${s.missing!.length} file(s) or v.blob() bodies of ${s.name}`).join(", ")} (named above, and in its ember-export.json)` : null;
+  const all = [files, copiesLack(m.shards)].filter((x) => x !== null);
+  return all.length ? `the export is not whole: ${all.join("; ")}` : null;
+}
+
+/**
+ * What an export without `global:main` means for the copies that its shards had; null: it is in it, or there were none. (An export of an
+ * earlier version names no copies: it has their rows.)
+ */
+function withoutSource(m: ExportManifest): string | null {
+  if (m.shards.some((s) => s.name === REPLICATED_SOURCE)) return null;
+  const tables = [...new Set(m.shards.flatMap((s) => s.copies ?? []))].sort();
+  return tables.length ? `warning: ${REPLICATED_SOURCE} is not among the shards of the export, which has no row of ${tables.join(", ")} for that reason: ${tables.length === 1 ? "it is" : "they are"} .replicated(), and the shards have copies only` : null;
 }
 
 /** The files and bodies that documents name, by the schema of this project. */
@@ -194,7 +220,7 @@ async function bodyOf(admin: AdminClient, shard: string, id: string, size: numbe
 type ImportEmberState = { version: 1; zip: { path: string; size: number; mtimeMs: number }; url: string; done: Record<string, number>; finished: string[] };
 
 export interface EmberImportReport {
-  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true }>;
+  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true; /** Rows of `.replicated()` tables that the export has, or had, in this shard's copy and not at their source: not imported. */ unsourced?: Record<string, Unsourced> }>;
 }
 
 /** `ember import ember <zip>`: every shard of an `ember export`, resumable per (shard, table). */
@@ -218,17 +244,48 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
     const save = () => writeFileSync(file, JSON.stringify(state, null, 2));
     const admin = new AdminClient(o.target);
     const report: EmberImportReport = { shards: [] };
+    const documents = (shard: string, table: string) => zip.entry(`shards/${b64url(shard)}/${table}/documents.jsonl`);
+    const rowsOf = async function* (shard: string, table: string): AsyncGenerator<{ _id: string }> {
+      const entry = documents(shard, table);
+      if (entry) for await (const text of zip.lines(entry)) yield decodeJson(text) as { _id: string };
+    };
+    /** The ids that each `.replicated()` table has at its source, in the export. */
+    const sources = new Map<string, Set<string>>();
+    const sourceOf = async (table: string): Promise<Set<string>> => {
+      let ids = sources.get(table);
+      if (!ids) {
+        sources.set(table, (ids = new Set()));
+        for await (const { _id } of rowsOf(REPLICATED_SOURCE, table)) ids.add(_id);
+      }
+      return ids;
+    };
+    const alone = withoutSource(manifest);
+    if (alone) log(alone);
     for (const s of manifest.shards) {
       const r = { name: s.name, documents: 0, invalid: 0, files: 0, blobs: 0, skippedTables: [] } as EmberImportReport["shards"][number];
       report.shards.push(r);
-      if (state.finished.includes(s.name)) continue;
       const tables = Object.keys(s.tables).filter((t) => {
-        if (local.tables[t] && !t.includes("$")) return true;
+        if (local.tables[t] && !t.includes("$") && !isCopy(local, t, s.name)) return true;
         r.skippedTables.push(t);
         return false;
       });
-      const own = r.skippedTables.filter((t) => !isProjectionTable(t));
-      if (own.length < r.skippedTables.length) log(`${s.name}: ${r.skippedTables.filter(isProjectionTable).join(", ")} not imported: a projection's rows come back by themselves, from the index buckets`);
+      // `s.unsourced`: what the export saw. One made by an earlier version has the copies themselves, compared here. Said in every run: a
+      // second one, with nothing left to do, brings those rows no more than the first.
+      const held = { ...s.unsourced };
+      for (const t of r.skippedTables) {
+        if (t.includes(":") || !isCopy(local, t, s.name)) continue;
+        const u = await unsourced(rowsOf(s.name, t), await sourceOf(t));
+        if (u) held[t] = u;
+      }
+      for (const [t, u] of Object.entries(held)) log(unsourcedLine(s.name, t, u, "they are not imported"));
+      if (Object.keys(held).length) r.unsourced = held;
+      if (state.finished.includes(s.name)) continue;
+      const projections = r.skippedTables.filter(isProjectionTable);
+      if (projections.length) log(`${s.name}: ${projections.join(", ")} not imported: a projection's rows come back by themselves, from the index buckets`);
+      // An export made before the runtime left them out has them. (`<source>:<table>`: no table of a schema has a colon in its name.)
+      const copies = r.skippedTables.filter((t) => !isProjectionTable(t) && (t.includes(":") || isCopy(local, t, s.name)));
+      if (copies.length) log(`${s.name}: ${copies.join(", ")} not imported: here they are copies, whose rows come from their source`);
+      const own = r.skippedTables.filter((t) => !projections.includes(t) && !copies.includes(t));
       if (own.length) log(`warning: ${s.name}: tables not in ember/schema.ts, not imported: ${own.join(", ")}`);
       await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, blobs: true, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
       const bodiesEntry = zip.entry(`shards/${b64url(s.name)}/_blobs/documents.jsonl`);
@@ -256,7 +313,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
       }
       for (const t of tables) {
         const key = `${s.name}\u0000${t}`;
-        const entry = zip.entry(`shards/${b64url(s.name)}/${t}/documents.jsonl`);
+        const entry = documents(s.name, t);
         if (!entry) continue;
         const from = state.done[key] ?? 0;
         let line = 0;

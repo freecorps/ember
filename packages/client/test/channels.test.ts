@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeClient, messagesServer, tick, until } from "./helpers.ts";
 import { elapse, hubLoadTracker, until as untilSimulated, useRealTime, useSimulatedTime } from "./sim-time.ts";
 import { FakeBrowser, FakeEmberServer, type FakeServerOptions, type FakeSocket, type FakeTab } from "../src/testing.ts";
-import type { ChannelMessage, EmberClient } from "../src/index.ts";
+import type { ConnectivityEvent } from "../src/connectivity.ts";
+import { unsafeRef, type ChannelMessage, type EmberClient } from "../src/index.ts";
 import type { MultiTabOptions } from "../src/multitab.ts";
 
 const open: EmberClient[] = [];
@@ -263,6 +264,536 @@ describe("client.channel()", () => {
     }
   });
 
+  describe("a token source given to `setAuth` that has not answered yet (#690)", () => {
+    /** `a` with a source whose token comes with `answer`. */
+    function pending(a: EmberClient) {
+      let answer!: (token: string | null) => void;
+      const token = new Promise<string | null>((r) => (answer = r));
+      a.setAuth(() => token);
+      return answer;
+    }
+    /** What the client sent about channels, and its `auth`s, in order. */
+    const out = (ws: FakeSocket, from = 0) =>
+      ws.sent.slice(from).flatMap((m) => (typeof m !== "object" ? [] : m.t === "auth" ? [`auth ${m.token}`] : m.t === "join" || m.t === "pub" || m.t === "leave" ? [`${m.t} ${m.ch}`] : []));
+    const msg = (ch: string, data: string) => JSON.stringify({ t: "msg", ch, from: "m-x", user: "x", data });
+
+    async function joined(token: string, name: string, opts: Parameters<typeof messagesServer>[0] = {}) {
+      const s = server(opts);
+      const a = client(s, token);
+      const ch = a.channel<string, unknown>(name);
+      const got: string[] = [];
+      ch.subscribe((m) => got.push(m.data));
+      await until(() => ch.status() === "joined");
+      const ws = s.history[0]!;
+      return { s, a, ch, got, ws, from: ws.sent.length };
+    }
+
+    it("`publish` sends nothing and says so; once in as the new user, it goes out as them", async () => {
+      const { s, a, ch, ws, from } = await joined("user:ana", "room:1");
+      const b = client(s, "user:zoe").channel<string>("room:1");
+      const heard: Array<[string | null, string]> = [];
+      b.subscribe((m) => heard.push([m.user, m.data]));
+      await until(() => b.status() === "joined");
+      const seen: string[] = [];
+      ch.onChange(() => seen.push(ch.status()));
+      const answer = pending(a);
+      expect([ch.publish("whose?"), ch.status(), ch.self()]).toEqual([false, "connecting", null]);
+      expect(seen).toEqual(["connecting"]);
+      await tick(5);
+      expect(out(ws, from)).toEqual([]);
+      answer("user:bia");
+      await until(() => ch.status() === "joined");
+      expect(ch.members().map((m) => m.user).sort()).toEqual(["bia", "zoe"]);
+      expect(ch.publish("hi")).toBe(true);
+      await until(() => heard.length > 0);
+      expect(heard).toEqual([["bia", "hi"]]);
+      expect(out(ws, from)).toEqual(["auth null", "auth user:bia", "join room:1", "pub room:1"]);
+    });
+
+    it("a channel opened then joins once the socket is the new user's, and takes nothing that was the user before's", async () => {
+      const { a, ch: old, got, ws, from } = await joined("user:ana", "vip");
+      const answer = pending(a);
+      const [vip, room] = [a.channel<string>("vip"), a.channel<string>("room:1")];
+      const fresh: string[] = [];
+      for (const c of [vip, room]) c.subscribe((m) => fresh.push(m.data));
+      // The handle that was there keeps the list (it may be the same user's); one opened since never sees it.
+      expect([old.members().length, vip.members()]).toEqual([1, []]);
+      ws.deliver(msg("vip", "for ana"));
+      ws.deliver(JSON.stringify({ t: "members", ch: "vip", join: [{ id: "m-y", user: "y" }] }));
+      ws.deliver(JSON.stringify({ t: "joined", ch: "room:1", self: "m-0", members: [{ id: "m-0", user: "ana" }] }));
+      await tick(5);
+      expect([vip.status(), vip.members(), room.status(), room.members(), out(ws, from)]).toEqual(["connecting", [], "connecting", [], []]);
+      answer("user:bia");
+      await until(() => room.status() === "joined" && vip.status() === "refused");
+      expect([room.members().map((m) => m.user), vip.members(), old.members(), vip.error()?.code]).toEqual([["bia"], [], [], "channel_denied"]);
+      expect(out(ws, from)).toEqual(["auth null", "auth user:bia", "join vip", "join room:1"]);
+      expect([got, fresh]).toEqual([[], []]);
+      ws.deliver(msg("room:1", "for bia"));
+      await until(() => fresh.length > 0);
+      expect(fresh).toEqual(["for bia"]);
+    });
+
+    it("what the shard sent before it ran the `auth` is not taken either", async () => {
+      const { a, ch, got, ws } = await joined("user:ana", "room:1");
+      const late = a.channel("room:2");
+      await until(() => late.status() === "joined");
+      ws.hold();
+      late.setState({ n: 1 }); // its `joined` (as ana) is still on its way below
+      a.signIn("user:bia");
+      await until(() => out(ws).includes("auth user:bia"));
+      const again = a.channel<string>("room:1");
+      again.subscribe((m) => got.push(m.data));
+      late.leave();
+      const reopened = a.channel("room:2");
+      ws.held!.unshift(msg("room:1", "for ana"), JSON.stringify({ t: "left", ch: "room:1", code: "channel_denied", message: "nobody" }), JSON.stringify({ t: "err", ch: "room:1", code: "invalid_payload", message: "ana's" }));
+      const lists: unknown[] = [];
+      for (const c of [again, reopened]) c.onChange(() => lists.push([c.status(), c.error()?.code, ...c.members().filter((m) => m.self).map((m) => m.user)]));
+      ws.release();
+      await until(() => again.status() === "joined" && reopened.status() === "joined");
+      expect(got).toEqual([]);
+      expect(new Set(lists.map((x) => JSON.stringify(x)))).toEqual(new Set([JSON.stringify(["joined", undefined, "bia"])]));
+      expect(ch.members().map((m) => m.user)).toEqual(["bia"]);
+    });
+
+    it("`setState` waits for it: the shard gets the state from the new user, and one it refuses goes back to the last", async () => {
+      const { s, a, ch, ws, from } = await joined("user:ana", "room:1", { ephemeral: { authorize: () => true, state: (st) => (st === "bad" ? "invalid_state" : undefined) } });
+      let answer = pending(a);
+      ch.setState("new");
+      await tick(5);
+      expect(out(ws, from)).toEqual([]);
+      answer("user:bia");
+      await until(() => ch.status() === "joined");
+      expect(ch.members().map((m) => [m.user, m.state])).toEqual([["bia", "new"]]);
+      answer = pending(a);
+      ch.setState("bad");
+      answer("user:cai");
+      await until(() => ch.status() === "joined");
+      expect(ch.members().map((m) => [m.user, m.state])).toEqual([["cai", "new"]]);
+      expect(ws.sent.flatMap((m) => (typeof m === "object" && m.t === "join" ? [m.state] : []))).toEqual([undefined, "new", "bad", "new"]);
+      expect(s.history).toHaveLength(1);
+    });
+
+    it("too many joins at once: the shard keeps the member and says so; in again a second later", async () => {
+      const { a, ch, ws } = await joined("user:ana", "room:1");
+      ws.hold();
+      a.signIn("user:bia");
+      await until(() => out(ws).at(-1) === "join room:1" && ws.held!.length > 0);
+      const { ref } = ws.sent.at(-1) as { ref: number };
+      ws.held!.splice(0, ws.held!.length, JSON.stringify({ t: "err", ch: "room:1", code: "rate_limited", message: "slow down", ref }));
+      ws.release();
+      await until(() => ch.error()?.code === "rate_limited");
+      expect([ch.status(), ch.publish("x")]).toEqual(["connecting", false]);
+      await until(() => ch.status() === "joined", 3_000);
+      expect(ch.members().map((m) => m.user)).toEqual(["bia"]);
+    });
+
+    const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify({ sub: "ana", ...claims })).toString("base64url")}.y`;
+    it.each([
+      ["the same token", { exp: 4e9 }, [], [1]],
+      ["a renewed one", { exp: 5e9 }, ["auth"], [1]],
+      // Who may read a channel may depend on it: as for another user.
+      ["one of another org", { exp: 4e9, org: "b" }, ["auth"], [1, 0]],
+    ])("it answers for the same user, with %s: in again, the list on the screen meanwhile unless it may be another's", async (_, claims, auths, shown) => {
+      const { a, ch, ws, from } = await joined(jwt({ exp: 4e9 }), "room:1", { verify: () => ({ subject: "ana" }) });
+      const lists: number[] = [];
+      ch.onChange(() => lists.push(ch.members().length));
+      const answer = pending(a);
+      answer(jwt(claims));
+      await until(() => ch.status() === "joined");
+      expect([...new Set(lists)]).toEqual(shown);
+      expect(out(ws, from).map((x) => x.replace(/^auth .*/, "auth")).sort()).toEqual([...auths, "join room:1"]); // (a renewal may follow it)
+      expect(ch.publish("hi")).toBe(true);
+    });
+
+    it("another org's token from the same source: what is on its way for the one before is not taken", async () => {
+      const s = server({ verify: () => ({ subject: "ana" }) });
+      let token = jwt({ exp: 1 });
+      const a = makeClient(s, { auth: () => token, onError: () => {} });
+      open.push(a);
+      const ch = a.channel<string>("room:1");
+      const got: string[] = [];
+      ch.subscribe((m) => got.push(m.data));
+      await until(() => ch.status() === "joined");
+      const ws = s.history[0]!;
+      ws.hold();
+      token = jwt({ exp: 4e9, org: "b" });
+      ws.held!.push(JSON.stringify({ t: "authExpired" }));
+      ws.release();
+      ws.hold();
+      await until(() => out(ws).length === 3);
+      expect(out(ws)[2]).toBe("join room:1");
+      ws.held!.unshift(msg("room:1", "org a's"));
+      ws.release();
+      await until(() => ch.status() === "joined");
+      ws.deliver(msg("room:1", "org b's"));
+      await until(() => got.length > 0);
+      expect(got).toEqual(["org b's"]);
+    });
+
+    it("a socket that opens meanwhile, as nobody, joins nothing until then", async () => {
+      const { s, a, ch } = await joined("user:ana", "room:1");
+      let answer!: (token: string) => void;
+      // The attempt under way got its token from the source before; the socket opens as the new one is asked.
+      a.setAuth(() => new Promise<string>((r) => (answer = r)));
+      s.history[0]!.drop();
+      await tick(20);
+      expect(s.history.slice(1).flatMap((ws) => out(ws))).toEqual([]);
+      answer("user:bia");
+      await until(() => ch.status() === "joined");
+      expect(ch.members().map((m) => m.user)).toEqual(["bia"]);
+      expect(s.history.at(-1)!.sent.filter((m) => typeof m === "object" && m.t === "join")).toHaveLength(1);
+    });
+
+    it("a join whose answer comes meanwhile is asked for again, though the token turns out to be the same", async () => {
+      const { a, ws } = await joined("user:ana", "room:1");
+      ws.hold();
+      const late = a.channel("room:2");
+      await until(() => out(ws).at(-1) === "join room:2");
+      const answer = pending(a);
+      ws.release();
+      await tick(5);
+      expect(late.status()).toBe("connecting");
+      answer("user:ana");
+      await until(() => late.status() === "joined");
+    });
+
+    it("another user's token from the same source between a socket's `hello` and its `ready`: one join, after their `auth`", async () => {
+      let token = "user:ana";
+      const s = server({
+        verify: (t) => {
+          if (s.history.length === 1 && t === "user:ana") s.history[0]!.hold(); // (its `ready` waits)
+          return { subject: t.slice(5) };
+        },
+      });
+      const a = makeClient(s, { auth: () => token });
+      open.push(a);
+      const ch = a.channel("room:1");
+      await until(() => s.history[0]?.held?.length === 1);
+      token = "user:bia";
+      const elsewhere = a.channel("room:1", { shard: "org:other" });
+      await until(() => elsewhere.status() === "joined");
+      s.history[0]!.release();
+      await until(() => ch.status() === "joined");
+      expect(ch.members().map((m) => m.user)).toEqual(["bia"]);
+      expect(out(s.history[0]!)).toEqual(["auth user:bia", "join room:1"]);
+    });
+
+    describe("a new source that fails first", () => {
+      const failing = (a: EmberClient, times = 1) => {
+        const asked = { n: 0 };
+        a.setAuth(async () => {
+          if (++asked.n <= times) throw new Error("network");
+          return "user:bia";
+        });
+        return asked;
+      };
+
+      it("a channel from before is in once it answers", async () => {
+        const { a, ch } = await joined("user:ana", "room:1", {});
+        const asked = failing(a);
+        await until(() => ch.status() === "joined", 4_000);
+        expect([asked.n, ch.members().map((m) => m.user)]).toEqual([2, ["bia"]]);
+      });
+
+      it("one opened after the failure too, with no channel before it", async () => {
+        const s = server();
+        const a = client(s, "user:ana");
+        const off = a.subscribe(unsafeRef<"query">("messages:list"), { channel: "g" }, {}, () => {});
+        await until(() => s.subscriptionCount("org:acme") === 1);
+        off();
+        const asked = failing(a);
+        await until(() => asked.n === 1);
+        await tick(20);
+        expect(asked.n).toBe(1);
+        const ch = a.channel("room:1");
+        await until(() => ch.status() === "joined");
+        expect([asked.n, ch.members().map((m) => m.user)]).toEqual([2, ["bia"]]);
+      });
+
+      it("states set meanwhile do not ask ahead of the backoff; the last one goes", async () => {
+        const { a, ch } = await joined("user:ana", "room:1");
+        const asked = failing(a, 2);
+        await until(() => asked.n === 1);
+        for (let i = 0; i <= 20; i++) {
+          ch.setState(i);
+          await tick(5);
+        }
+        expect(asked.n).toBe(1);
+        await until(() => ch.status() === "joined", 9_000);
+        expect([asked.n, ch.members()[0]]).toMatchObject([3, { user: "bia", state: 20 }]);
+      }, 12_000);
+
+      it("the page hidden meanwhile: asked when it is back", async () => {
+        let emit!: (e: ConnectivityEvent) => void;
+        const s = server();
+        const a = client(s, "user:ana", { connectivity: { subscribe: (e) => ((emit = e), () => {}) } });
+        const ch = a.channel("room:1");
+        await until(() => ch.status() === "joined");
+        emit("background");
+        const asked = failing(a);
+        await tick(2_300);
+        ch.setState(1);
+        await tick(5);
+        expect([asked.n, ch.status()]).toEqual([1, "connecting"]);
+        emit("foreground");
+        await until(() => ch.status() === "joined");
+        expect(ch.members()).toMatchObject([{ user: "bia", state: 1 }]);
+      });
+
+      it("offline meanwhile: in once online", async () => {
+        let emit!: (e: ConnectivityEvent) => void;
+        const s = server();
+        const a = client(s, "user:ana", { connectivity: { subscribe: (e) => ((emit = e), () => {}) } });
+        const ch = a.channel("room:1");
+        await until(() => ch.status() === "joined");
+        const asked = failing(a);
+        await until(() => asked.n === 1);
+        emit("offline");
+        emit("online");
+        await until(() => ch.status() === "joined", 4_000);
+        expect(ch.members().map((m) => m.user)).toEqual(["bia"]);
+      });
+    });
+
+    describe("with no socket open, the list of the user before goes once it is known who is next", () => {
+      async function offline(token = "user:ana") {
+        let emit!: (e: ConnectivityEvent) => void;
+        let now: string | null = token;
+        const s = server();
+        const a = client(s, null, { auth: () => now, connectivity: { subscribe: (e) => ((emit = e), () => {}) } });
+        const ch = a.channel("room:1");
+        await until(() => ch.status() === "joined");
+        emit("offline");
+        await until(() => s.open("org:acme").length === 0);
+        expect(ch.members()).toHaveLength(1);
+        const seen: string[] = [];
+        ch.onChange(() => seen.push(`${ch.status()} ${ch.members().map((m) => m.user).join()}`));
+        return { a, ch, seen, back: () => emit("online"), become: (t: string | null) => void (now = t) };
+      }
+
+      it.each([
+        ["another user's token", "user:bia", []],
+        ["nobody", null, []],
+        ["the same user's", "user:ana", ["ana"]],
+      ])("`setAuth` with %s", async (_, token, left) => {
+        const { a, ch, seen, back } = await offline();
+        a.setAuth(() => token);
+        await tick(5);
+        expect(ch.members().map((m) => m.user)).toEqual(left);
+        expect(seen).toEqual(left.length ? [] : ["connecting "]);
+        back();
+        await until(() => ch.status() === "joined");
+        expect(ch.members().map((m) => m.user)).toEqual([token ? token.slice(5) : null]);
+      });
+
+      it("signed out: at once", async () => {
+        const { a, ch, seen } = await offline();
+        a.setAuth(undefined);
+        expect([ch.members(), seen]).toEqual([[], ["connecting "]]);
+      });
+
+      it("the same source renews a token that does not say whose it is: the list stays, as on an open socket", async () => {
+        const { ch, seen, back, become } = await offline("user:ana");
+        become("user:ana:4000000000");
+        back();
+        await until(() => ch.status() === "joined");
+        expect(seen).toEqual(["connecting ana", "joined ana"]);
+      });
+
+      it("the same source answers for someone else on the way back", async () => {
+        const jwt = (sub: string, n: number) => `x.${btoa(JSON.stringify({ sub, n }))}.y`;
+        const s = server({ verify: (t) => ({ subject: (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub }) });
+        let token = jwt("ana", 1);
+        const a = client(s, null, { auth: () => token });
+        const ch = a.channel("room:1");
+        await until(() => ch.status() === "joined");
+        const seen: string[] = [];
+        ch.onChange(() => seen.push(`${ch.status()} ${ch.members().map((m) => m.user).join()}`));
+        token = jwt("bia", 1);
+        s.history[0]!.drop();
+        await until(() => seen.at(-1)?.startsWith("joined"));
+        // (Until the source has answered nobody can tell; then never ana's.)
+        expect(seen).toEqual(["connecting ana", "connecting ", "connecting ", "joined bia"]);
+      });
+    });
+
+    describe("a listener that leaves other channels as it is told", () => {
+      const two = async (then: (a: EmberClient, second: ReturnType<EmberClient["channel"]>) => void) => {
+        const { s, a, ch, ws, from } = await joined("user:ana", "room:1");
+        const second = a.channel("room:2");
+        await until(() => second.status() === "joined");
+        let done = false;
+        const arm = (when: () => boolean) =>
+          ch.onChange(() => {
+            if (done || !when()) return;
+            done = true;
+            then(a, second);
+          });
+        return { s, a, ch, ws, from: from + 1, arm };
+      };
+      const rooms = (s: { open(shard: string): FakeSocket[] }) => s.open("org:acme").flatMap((x) => [...x.chans.keys()]).sort();
+
+      it("another user signs in: the one left is not joined again", async () => {
+        const { s, a, ch, ws, from, arm } = await two((_, second) => second.leave());
+        arm(() => !ch.members().length);
+        a.signIn("user:bia");
+        await until(() => ch.status() === "joined");
+        await tick(5);
+        expect(out(ws, from)).toEqual(["auth null", "auth user:bia", "join room:1", "leave room:2"]);
+        expect(rooms(s)).toEqual(["room:1"]);
+      });
+
+      it("another socket: the same", async () => {
+        const { s, ch, ws, arm } = await two((_, second) => second.leave());
+        arm(() => s.history.length === 2 && ch.status() === "connecting");
+        ws.drop();
+        await until(() => s.history.length === 2 && ch.status() === "joined");
+        await tick(5);
+        expect(out(s.history[1]!)).toEqual(["join room:1", "leave room:2"]);
+        expect(rooms(s)).toEqual(["room:1"]);
+      });
+
+      it.each(["sign-in", "socket"])("left and opened again (%s): in once, as the new handle", async (how) => {
+        let again: ReturnType<EmberClient["channel"]> | undefined;
+        const { s, a, ch, ws, from, arm } = await two((c, second) => {
+          second.leave();
+          again = c.channel("room:2");
+        });
+        arm(how === "socket" ? () => s.history.length === 2 && ch.status() === "connecting" : () => !ch.members().length);
+        if (how === "socket") ws.drop();
+        else a.signIn("user:bia");
+        await until(() => again?.status() === "joined");
+        await tick(5);
+        const sentNow = how === "socket" ? out(s.history[1]!) : out(ws, from);
+        expect(sentNow.filter((x) => x.endsWith("room:2"))).toEqual(["leave room:2", "join room:2"]);
+        expect([rooms(s), again!.members().length]).toEqual([["room:1", "room:2"], 1]);
+      });
+    });
+
+    it("data and state that JSON does not carry are refused at the call here too, and the state given before stays (#691)", async () => {
+      const { a, ch, ws, from } = await joined("user:ana", "room:1");
+      const answer = pending(a);
+      const bad = { at: new Date(0) };
+      const refused = expect.objectContaining({ code: "bad_args" });
+      expect(() => ch.publish(bad as never)).toThrow(refused);
+      ch.setState({ n: 1 });
+      expect(() => ch.setState(bad)).toThrow(refused);
+      expect(() => a.channel("room:2", { state: bad })).toThrow(refused);
+      answer("user:bia");
+      await until(() => ch.status() === "joined");
+      await tick(5);
+      expect(ch.members()).toMatchObject([{ user: "bia", state: { n: 1 } }]);
+      expect(out(ws, from)).toEqual(["auth null", "auth user:bia", "join room:1"]);
+    });
+
+    it("a refused channel asked for again and left before the answer: the shard does not keep it", async () => {
+      let open = false;
+      const s = server({ ephemeral: { authorize: () => open } });
+      const a = client(s, "user:ana");
+      const ch = a.channel("room:1");
+      await until(() => ch.status() === "refused");
+      const ws = s.open("org:acme")[0]!;
+      open = true;
+      ws.hold();
+      a.signIn("user:ana");
+      await until(() => sent(s, "join").length === 2);
+      expect(ch.status()).toBe("refused");
+      ch.leave();
+      await tick(5);
+      expect([...ws.chans.keys()]).toEqual([]);
+    });
+
+    it("a channel opened as the socket goes: one next socket, and what is asked on it while its token is renewed is answered", async () => {
+      let n = 0;
+      const auth = async (o?: { fresh?: boolean }) => {
+        if (o?.fresh) await tick(80); // longer than the backoff
+        return o?.fresh || !n ? `user:ana:${++n}` : `user:ana:${n}`;
+      };
+      const s = server({ verify: (t) => ({ subject: t.split(":")[1]!, exp: 4_000_000_000 }) });
+      const a = client(s, null, { auth, backoff: { initialMs: 60 }, random: () => 0 });
+      const ch = a.channel("room:1");
+      await until(() => ch.status() === "joined");
+      let second: ReturnType<EmberClient["channel"]> | undefined;
+      ch.onChange(() => void (ch.status() === "connecting" && (second ??= a.channel("room:2"))));
+      s.open("org:acme")[0]!.drop();
+      await until(() => second?.status() === "joined");
+      s.revokeSockets();
+      await tick();
+      const me = unsafeRef<"query">("users:me");
+      a.subscribe(me, {}, {}, () => {});
+      await until(() => a.localQueryResult(me, {})?.value === "ana", 500);
+      expect(s.history).toHaveLength(2);
+    });
+
+    it.each(["signs in", "signs out"])("someone %s: no channel of any shard gives the list before, or takes a message, once one is told", async (how) => {
+      const s = server();
+      const a = client(s, "user:ana");
+      const all = ["org:acme", "org:other"].map((shard) => a.channel("room:1", { shard }));
+      await until(() => all.every((c) => c.status() === "joined"));
+      const wrong: unknown[] = [];
+      let told = 0;
+      for (const c of all)
+        c.onChange(() => {
+          // (Until the source answers, the lists may be the same user's.)
+          if (how === "signs in" && all.every((x) => x.members().length)) return;
+          told++;
+          for (const x of all) if (x.members().some((m) => m.user === "ana") || (x.status() === "joined" && x.members().length === 0)) wrong.push([x.shard, x.status(), x.members()]);
+        });
+      if (how === "signs in") a.signIn("user:bia");
+      else a.setAuth(undefined);
+      await until(() => all.every((c) => c.status() === "joined"));
+      expect(told).toBeGreaterThanOrEqual(2);
+      expect(wrong).toEqual([]);
+      expect(all.map((c) => c.members()[0]?.user)).toEqual(how === "signs in" ? ["bia", "bia"] : [null, null]);
+    });
+
+    it("a channel opened by who is told that another one waits joins once", async () => {
+      const { a, ch, ws, from } = await joined("user:ana", "room:1");
+      let late: ReturnType<EmberClient["channel"]> | undefined;
+      ch.onChange(() => {
+        // (Emptied: the `auth` is out, and the channels join again one after the other.)
+        if (!ch.members().length) late ??= a.channel("room:2");
+      });
+      a.signIn("user:bia");
+      await until(() => late?.status() === "joined");
+      expect(out(ws, from).filter((x) => x === "join room:2")).toHaveLength(1);
+    });
+
+    it("on the next socket an answer without a `ref` counts again", async () => {
+      const hello = (t: string) => {
+        if (s.history.length === 2 && !s.history[1]!.held) s.history[1]!.hold(); // (nothing gets out before the test looks)
+        return { subject: t.slice(5) };
+      };
+      const { s, a, ch, ws } = await joined("user:ana", "room:1", { verify: (t) => (t === "user:bia" ? hello(t) : { subject: t.slice(5) }) });
+      a.signIn("user:bia");
+      await until(() => ch.members()[0]?.user === "bia");
+      ws.drop();
+      await until(() => s.history[1]?.held?.some((x) => x.includes('"ready"')) === true);
+      const next = s.history[1]!;
+      // Its `ready` first: the channel asks to be in, and the answer to that is what is replaced.
+      const ready = next.held!.splice(0, next.held!.length);
+      next.release();
+      for (const x of ready) next.deliver(x);
+      next.hold();
+      await until(() => next.held!.some((x) => x.includes('"joined"')));
+      next.held!.splice(0, next.held!.length, ...next.held!.filter((x) => !x.includes('"joined"')), JSON.stringify({ t: "left", ch: "room:1", code: "channel_denied", message: "no" }));
+      next.release();
+      await until(() => ch.status() !== "connecting");
+      expect([ch.status(), ch.error()?.code]).toEqual(["refused", "channel_denied"]);
+    });
+
+    it("left meanwhile: the user before is out at once", async () => {
+      const { a, ch, ws, from } = await joined("user:ana", "room:1");
+      pending(a);
+      ch.leave();
+      await until(() => out(ws, from).length > 0);
+      expect(out(ws, from)).toEqual(["leave room:1"]);
+      const again = a.channel("room:1");
+      await tick(5);
+      expect([again.status(), out(ws, from)]).toEqual(["connecting", ["leave room:1"]]);
+    });
+  });
+
   it("the fake server's own decoder takes ref on join and pub (a non-negative integer, as the runtime's)", async () => {
     const s = new FakeEmberServer({ ephemeral: true });
     const a = client(s, null);
@@ -491,6 +1022,35 @@ describe("client.channel()", () => {
       b.close();
       await until(() => cc!.members().length === 1);
       expect(cc!.members()[0]!.user).toBe("bia");
+    });
+
+    it("multiTab: a tab whose new token source has not answered neither publishes nor hears as the user of the others", async () => {
+      const s = server();
+      const browser = new FakeBrowser();
+      const tab = () => tabClient(s, "user:ana", browser.tab(), { openTimeoutMs: 2_000, clientIdTimeoutMs: 100 });
+      const a = tab();
+      await until(() => a.tabRole === "leader");
+      const b = tab();
+      const [ca, cb] = [a, b].map((x) => x.channel<string>("room:mt"));
+      const heard: string[] = [];
+      ca!.subscribe((m) => heard.push(`${m.user}: ${m.data}`));
+      await until(() => ca!.status() === "joined" && cb!.status() === "joined");
+      let answer!: (t: string) => void;
+      const token = new Promise<string>((r) => (answer = r));
+      b.setAuth(() => token);
+      const again = b.channel<string>("room:mt");
+      const got: string[] = [];
+      for (const ch of [cb!, again]) ch.subscribe((m) => got.push(m.data));
+      expect([cb!.publish("whose?"), again.members()]).toEqual([false, []]);
+      ca!.publish("for ana's tabs");
+      await elapse(20);
+      expect([heard, got, sent(s, "join").length]).toEqual([[], [], 1]);
+      answer("user:bia");
+      await until(() => again.status() === "joined" && ca!.members().length === 2);
+      expect(again.members().find((m) => m.self)?.user).toBe("bia");
+      expect(cb!.publish("hi")).toBe(true);
+      await until(() => heard.length === 1);
+      expect([heard, got]).toEqual([["bia: hi"], []]);
     });
 
     it("multiTab: concurrent stateless joins coalesce to one shard join, and a refusal notifies every waiting tab", async () => {
