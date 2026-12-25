@@ -19,7 +19,8 @@
 import ts from "typescript";
 import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { fnOf, isIn, type Part } from "./held.ts";
-import { THERE } from "./handed-out.ts";
+import { WORK } from "./records.ts";
+import { fnAt, has } from "./run-by.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
 interface Dep {
@@ -105,6 +106,17 @@ export interface Asked {
  */
 export function isOwn(a: Analysis, keys: Keys, asked: readonly Asked[], x: Actor): boolean {
   return new OneLoad(a, keys, x, true).isOwn(asked);
+}
+/** What the call `c` leaves out of what `f` takes, as text: two calls that leave out the same are one for `isOwn`. Undefined: nothing that is seen. */
+export function leftOut(f: FnNode, c: ts.CallExpression): string | undefined {
+  const all = paramsOf(f).map((_, i) => {
+    if (c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return "?";
+    const x = c.arguments[i] && skipOuter(c.arguments[i]!);
+    if (!x || !isGiven(x)) return "";
+    const names = ts.isObjectLiteralExpression(x) ? x.properties.map((p) => (!ts.isSpreadAssignment(p) && !!p.name && !ts.isComputedPropertyName(p.name) ? keyOf(p.name) : undefined)) : [undefined];
+    return names.includes(undefined) ? "?" : JSON.stringify(names.toSorted());
+  });
+  return all.every((x) => x === "?") ? undefined : all.join();
 }
 /** Whether what `x` and `y` (or the items that both are) get from a cache goes by who asks first; `looks`: where it is asked for what is not loaded there. */
 export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], looks: readonly ts.Node[], x: Actor, y: Actor): Other | undefined {
@@ -193,51 +205,20 @@ class OneLoad {
   private readonly called = new Map<FnNode, boolean>();
   /** Whether they run a function that is written in what they run: not one that is only made there (`{ one: …, all: … }`). */
   private isCalled(f: FnNode): boolean {
-    const hit = this.called.get(f);
-    if (hit !== undefined) return hit;
-    // (All that may lead to it, before any says no: two that call each other are both run when one is.)
-    const all = new Set([f]);
-    const isFrom = (n: ts.Node): boolean => {
-      for (let p: ts.Node | undefined = n; p; p = p.parent) {
-        if (p === this.by.at || this.by.runs.has(p)) return true;
-        if (!isFnNode(p) || p === n) continue;
-        const known = this.called.get(p);
-        if (known === undefined) all.add(p);
-        return known ?? false;
-      }
-      return false;
-    };
-    let is = false;
-    for (const g of all) if ((is = this.a.callers.records.ends(g).some((e) => (e.call ? isFrom(e.at) : this.isRunOutside(g, e.at, isFrom))))) break;
-    if (is) this.called.set(f, true);
-    else for (const g of all) this.called.set(g, false);
+    let is = this.called.get(f);
+    if (is !== undefined) return is;
+    const runBy = this.isOneRun ? this.a.oneRun : this.a.twoRuns;
+    const above = runBy.of(f);
+    is =
+      above.all ||
+      [this.by.at, ...this.by.runs].some((n) => {
+        const g = fnAt(n);
+        if (g) return has(above, runBy.idOf(g));
+        return runBy.placesIn(fnOf(n)).some((p) => isIn(p.at, n) && has(above, p.to));
+      });
+    this.called.set(f, is);
     return is;
   }
-  /** Whether they may run `g`, which goes out of sight at `at`. */
-  private isRunOutside(g: FnNode, at: ts.Node, isFrom: (n: ts.Node) => boolean): boolean {
-    // (The handler of another query or mutation: a run of its own, which is given no function and no cache. An `input` runs before one.)
-    if (this.a.callers.registers(at, g)) return !this.isOneRun || !(this.a.callers.isInput(g) || this.a.candidates.get(g)?.role === "handler");
-    const to = this.a.handedOut.to(at);
-    if (!to || !fnOf(to.call)) return true;
-    // (A closure of this run where it comes to the place; of another one, where a package that has it from there is gone to.)
-    return isFrom(to.call) || (to.name !== THERE && this.isGoneTo(to.name));
-  }
-  /** Whether they go to the package, or to one that may call it. Asked again while it is being told: not by what is known so far. */
-  private isGoneTo(name: string): boolean {
-    const hit = this.went.get(name);
-    if (hit !== undefined) return hit;
-    this.went.set(name, false);
-    // (Until no more is found: what one runs may go to another.)
-    for (let before = -1; before !== this.goneTo; ) {
-      before = this.goneTo;
-      this.called.clear();
-      for (const [x, is] of this.went) if (!is && this.a.handedOut.uses(x).some((n) => this.isRun(n))) this.went.set(x, true), this.goneTo++;
-    }
-    this.called.clear();
-    return this.went.get(name)!;
-  }
-  private readonly went = new Map<string, boolean>();
-  private goneTo = 0;
   /** Whether the calls run `f`. */
   private isActive(f: FnNode): boolean {
     return !!f.body && this.isRun(f.body);
@@ -246,6 +227,12 @@ class OneLoad {
   // --------------------------------------------------------------------------------- a cache of their own
   // What is not listed here is from outside, or leaves.
 
+  /** Whether more has been followed for all that ask than an app needs: it is said once, and what is asked then is not told to be theirs. */
+  private isOver(at: ts.Node): boolean {
+    if (++this.a.owned <= WORK) return false;
+    this.a.tooFar ??= at;
+    return true;
+  }
   isOwn(asked: readonly Asked[]): boolean {
     const here = asked.filter((x) => this.isRun(x.at));
     return here.length > 0 && here.every((x) => !!x.on && this.isMade(x.on, "", x.slot));
@@ -302,7 +289,7 @@ class OneLoad {
   private isGivenNew(d: ts.ParameterDeclaration, f: FnNode, path: string, slot: string | undefined): boolean {
     if (d.dotDotDotToken || this.a.callers.isRegistered(f) || usesArguments(f) || f.asteriskToken || (d.initializer && !this.isMade(d.initializer, path, slot))) return false;
     const i = paramsOf(f).indexOf(d);
-    return this.a.callers.records.ends(f).every(({ at, call }) => {
+    return this.a.oneRun.endsOf(f).every(({ at, call }) => {
       if (!call) return false;
       if (!this.isRun(at)) return true;
       const c = outerOf(at).parent;
@@ -370,6 +357,7 @@ class OneLoad {
   private readonly kept = new Map<string, boolean>();
   /** Whether what the variable or the parameter `d` has at `path` stays in the call: it is asked there, or handed to a function that keeps it so. */
   private keeps(d: ts.Declaration, path: string): boolean {
+    if (this.isOver(d)) return false;
     const { name } = d as ts.NamedDeclaration;
     if (name && ts.isObjectBindingPattern(name)) return this.keepsIn(name, path);
     const key = `${d.getSourceFile().fileName}:${d.pos}${path}`;
@@ -443,6 +431,7 @@ class OneLoad {
     return is;
   }
   private isLetAt(x: ts.Node): boolean {
+    if (this.isOver(x)) return false;
     const p = x.parent;
     if (ts.isExpressionStatement(p) || ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
     if (ts.isAwaitExpression(p)) return this.isLet(p);
@@ -455,7 +444,7 @@ class OneLoad {
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
       const f = fnOf(x);
       if (!f?.body || f.body === this.by.at || f.asteriskToken || this.a.callers.isRegistered(f)) return false;
-      return this.a.callers.records.ends(f).every(({ at, call }) => {
+      return this.a.oneRun.endsOf(f).every(({ at, call }) => {
         if (call && !this.isRun(at)) return true;
         const c = outerOf(at).parent;
         return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c);
@@ -486,13 +475,25 @@ class OneLoad {
     const hit = this.here.get(g);
     if (hit !== undefined) return hit;
     this.here.set(g, true);
-    const is = this.a.callers.records.ends(g).every(({ at }) => !this.isRun(at) || (isIn(at, home) ? this.isOfRun(at, home) : ts.isExpression(at) && this.isBorn(at, "", home)));
+    const is = this.a.oneRun.endsOf(g).every(({ at }) => !this.isRun(at) || (isIn(at, home) ? this.isOfRun(at, home) : ts.isExpression(at) && this.isBorn(at, "", home)));
     this.here.set(g, is);
     return is;
   }
   /** Whether what `e` has at `path` is made in the calls by `home`, or by a function written there, or is nothing. (Nobody puts another one there: `isLet`.) */
   private isBorn(e: ts.Expression, path: string, home: FnNode, depth = 0): boolean {
     const x = skipOuter(e);
+    let of = this.born.get(x);
+    if (!of) this.born.set(x, (of = new Map()));
+    const key = `${home.pos}:${home.getSourceFile().fileName}${path}`;
+    let is = of.get(key);
+    if (is !== undefined) return is;
+    // (A function that hands itself what it was given: not told.)
+    of.set(key, false);
+    of.set(key, (is = !this.isOver(x) && this.isBornAt(x, path, home, depth)));
+    return is;
+  }
+  private readonly born = new Map<ts.Node, Map<string, boolean>>();
+  private isBornAt(x: ts.Expression, path: string, home: FnNode, depth: number): boolean {
     if (depth > MOST_DEEP) return false;
     const to = (y: ts.Expression, at = path): boolean => this.isBorn(y, at, home, depth + 1);
     if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
@@ -522,7 +523,7 @@ class OneLoad {
     // (Who runs `f` as what these calls are the body of; else each of the calls that they make of it.)
     if (f.body === this.by.at ? !this.by.by || !this.isLeftOut(of, f, this.by.by, at) : !this.isActive(f)) return false;
     const i = paramsOf(f).indexOf(of);
-    return this.a.callers.records.ends(f).every((y) => {
+    return this.a.oneRun.endsOf(f).every((y) => {
       if (!this.isRun(y.at)) return true;
       const c = outerOf(y.at).parent;
       if (!y.call || !ts.isCallExpression(c) || c.expression !== outerOf(y.at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
@@ -617,7 +618,7 @@ class OneLoad {
     return undefined;
   }
   private isRoot(f: FnNode): boolean {
-    return this.a.callers.isRegistered(f) && !this.a.callers.records.ends(f).some((e) => e.call);
+    return this.a.callers.isRegistered(f) && !this.a.oneRun.endsOf(f).some((e) => e.call);
   }
   private differ(x: Way, y: Way, isKnown: boolean): string | undefined {
     const place = (n: Need): string => {
@@ -725,7 +726,7 @@ class OneLoad {
     else if (isIn(this.by.at, by)) out.push({ ...way, isHere: true });
     if (this.a.callers.isRegistered(by) || usesArguments(by) || by.asteriskToken) return [...out, lost(by)];
     const isActive = this.isActive(by);
-    const ends = this.a.callers.records.ends(by);
+    const ends = this.a.oneRun.endsOf(by);
     for (const { at, call } of ends) {
       if (call && isActive && (!this.isRun(at) || (by === this.by.at && at === by))) continue;
       const c = outerOf(at).parent;

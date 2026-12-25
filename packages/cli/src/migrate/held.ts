@@ -15,7 +15,7 @@ import ts from "typescript";
 import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
-import { isOwn, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
+import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
 export interface Effects {
@@ -505,7 +505,7 @@ export class Held {
     }
     return undefined;
   }
-  private readonly askedOf = new Map<Cache, { asked: Asked[]; own: Map<ts.Node, boolean> }>();
+  private readonly askedOf = new Map<Cache, { asked: Asked[]; own: Map<ts.Node, Map<string, boolean>> }>();
   /**
    * Where the failure of `n` may be caught by code that comes to the cache `c` again (`swallowed`, for that cache). It does not
    * where all that is run there asks a cache of its own, made there and gone with it (`isOwn`, one-load.ts), and `n` writes
@@ -555,8 +555,11 @@ export class Held {
       of = { asked: [...all].map((n) => ({ at: n, on: on(n), slot })), own: new Map() };
       this.askedOf.set(c, of);
     }
-    let is = of.own.get(by ?? at);
-    if (is === undefined) of.own.set(by ?? at, (is = isOwn(this.a, this.keys(), of.asked, { at, runs: new Set(), ...(by ? { by } : {}) })));
+    const out = by && leftOut(at.parent as FnNode, by);
+    const own = of.own.get(at) ?? new Map<string, boolean>();
+    of.own.set(at, own);
+    let is = own.get(out ?? "?");
+    if (is === undefined) own.set(out ?? "?", (is = isOwn(this.a, this.keys(), of.asked, { at, runs: new Set(), ...(by && out !== undefined ? { by } : {}) })));
     return is;
   }
   /**
