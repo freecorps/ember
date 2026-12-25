@@ -51,13 +51,14 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run && vitest run -c vitest.workerd.config.ts"
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.file-end.config.ts"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
     "@freecorps/ember-values": "workspace:*"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.5.1"
+    "@cloudflare/vitest-plugin": "^1.5.1",
+    "@cloudflare/workers-types": "^5.20261104.1"
   }
 }
