@@ -21,6 +21,7 @@ import { Callers } from "./callers.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
 import { ComponentCalls } from "./component-calls.ts";
 import { Total } from "./total.ts";
+import { inOrder } from "./type-order.ts";
 import type { State } from "./module-state.ts";
 import { Generators } from "./generators.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
@@ -489,7 +490,7 @@ export class Analysis {
     this.files = files;
     this.rel = rel;
     this.name = name;
-    this.checker = program.getTypeChecker();
+    this.checker = inOrder(program);
   }
 
   // ---------------------------------------------------------------------------------------------- symbols

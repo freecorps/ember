@@ -209,6 +209,18 @@ it.each([
   ["on the object that has them", `export const put = (k: string, v: any) => { (CARDS as any)[k] = v; };`, true],
   ["by its name", `export const put = (v: any) => { const o: any = CARDS.book; o.safeParse = v; };`, true],
   ["by its name, in a loop", `export const put = (v: any) => { for (const [, o] of Object.entries(CARDS)) (o as any).safeParse = v; };`, true],
+  ["by `Object.assign`", `export const put = (v: any) => { Object.assign(CARDS.book, v); };`, true],
+  ["by `Object.assign`, of what is not known", `export const put = (v: unknown) => { Object.assign(CARDS.book, {}, v); };`, true],
+  ["by `Object.assign`, of a list", `export const put = (...vs: any[]) => { Object.assign(CARDS.book, ...vs); };`, true],
+  ["by `Reflect.set`", `export const put = (k: string, v: any) => { Reflect.set(CARDS.book, k, v); };`, true],
+  ["by `Reflect.set`, of any object", `export const put = (o: any, k: string, v: any) => { Reflect.set(o, k, v); };`, true],
+  ["by `Reflect.set`, of its name", `export const put = (v: any) => { Reflect.set(CARDS.book, "safeParse", v); };`, true],
+  ["by `Reflect.set`, of another name", `export const put = (v: any) => { Reflect.set(CARDS.book, "title", v); };`, false],
+  ["by `Reflect.set`, of a text", `export const put = (k: string, v: string) => { Reflect.set(CARDS.book, k, v); };`, false],
+  ["by `Object.setPrototypeOf`", `export const put = (v: any) => { Object.setPrototypeOf(CARDS.book, v); };`, true],
+  ["by `Reflect.setPrototypeOf`", `export const put = (v: any) => { Reflect.setPrototypeOf(CARDS.book, v); };`, true],
+  ["by `Object.assign`, on an object of the app", `export const put = (v: any) => { const o = { n: 1 }; Object.assign(o, v); return o; };`, false],
+  ["by `Object.assign`, of texts", `export const put = (v: { at: string }) => { Object.assign(CARDS.book, v); };`, false],
 ] as Array<[what: string, more: string, isItem: boolean, made?: string]>)("a package's object out of one of the app's, beside a hash: %s", (_, more, isItem, made) => {
   const { findings } = migrateFiles({
     ...DESK,

@@ -427,6 +427,14 @@ interface Pending {
   reject(e: EmberError, server?: boolean): void;
 }
 
+/**
+ * What the shard answers a `mut` before it looks at its `mid`, so whatever an earlier send of it did: an identity that is
+ * over or cannot be checked, a function that is not there (any more), a shard that runs nothing.
+ */
+const BEFORE_MID = /^(auth_expired|unauthenticated|auth_unavailable|reauth_required|FunctionNotFound|InvalidFunction|MigrationRefused|MigrationFailed|StorageFormatTooNew|RuntimeSchemaTooNew|PartialWrite|TransactionGuardOff)$/;
+/** A send of it had no answer, or it is an earlier session's (whose sends nobody knows). */
+const mayHaveRun = (p: Pending): boolean => !!p.open || !p.by;
+
 interface Conn {
   /** RUM: when the current socket was created (until its `ready`), and when the last heartbeat ping went (until its pong). */
   rumOpenAt?: number | undefined;
@@ -471,7 +479,7 @@ interface Conn {
    */
   authGen?: number;
   /** One-shot callers belong only to this socket; never persisted or replayed on another socket. */
-  queries: Map<string, { resolve: (value: unknown) => void; reject: (error: EmberError) => void; retry: () => void }>;
+  queries: Map<string, { resolve: (value: unknown) => void; reject: (error: EmberError) => void; retry: (why?: EmberError) => void }>;
   /**
    * The server confirmed feature "ack" on the current socket: settled mutations are acknowledged (`{t:"ack"}`), so the
    * shard never writes a dedup row for them. `acks` waits for the next flush; `ackGen` is the socket they belong to
@@ -756,6 +764,9 @@ const snapOf = (status: QuerySnapshot["status"], value?: unknown, error?: unknow
 const LOADING: QuerySnapshot = snapOf("loading");
 
 const OPEN = 1;
+
+/** A query is never answered as anyone but who asked it. */
+const notSent = () => new EmberError("identity_changed", "the signed-in identity changed before the query was sent");
 
 function randomId(random: () => number, len = 16): string {
   const c = typeof crypto !== "undefined" ? (crypto as Crypto) : undefined;
@@ -1514,8 +1525,9 @@ export class EmberClient {
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
-          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff).
-          if (this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || this.chans.has(c.shard))) this.retrySource();
+          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff). So does a
+          // subscription that is live as the user before, and one that has no shard until the token names it.
+          if (this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
           this.refreshMisses++;
@@ -1677,7 +1689,7 @@ export class EmberClient {
     const switched = this.answeredAs !== undefined && this.answeredAs !== owner;
     this.answeredAs = owner;
     // setAuth emits once, at its end (and told plugins of a sign-out itself)
-    if (switched && !this.settingAuth) this.emitIdentityChange(id ? "identityChanged" : "authExpired");
+    const tell = () => switched && !this.settingAuth && this.emitIdentityChange(id ? "identityChanged" : "authExpired");
     if (this.serializedOwner === undefined) this.serializedOwner = owner;
     else if (this.serializedOwner !== owner) this.serializedOwner = null;
     for (const [key, h] of this.hydrated) {
@@ -1689,6 +1701,7 @@ export class EmberClient {
     this.storedCurrent = true;
     const prev = this.storedIdentity;
     if (prev === id || (prev && id && prev.subject === id.subject && prev.issuer === id.issuer)) {
+      tell();
       // A replaced source answered (maybe after a failed fetch) for the same user: local reads were suspended until it
       // said who it is (a failed one read nothing); they start again. A plain refresh did not suspend them: nothing.
       if (suspended) this.rereadLocal();
@@ -1696,9 +1709,11 @@ export class EmberClient {
       return;
     }
     this.storedIdentity = id;
-    this.dropValues((s) => !!s.owner?.identity && s.owner.key !== owner);
     // The same fetcher now answers for someone else (or for nobody): what waits out its grace was not theirs.
     this.identityChanged(!!prev);
+    // (After it: a query asked by a listener is the new identity's.)
+    tell();
+    this.dropValues((s) => !!s.owner?.identity && s.owner.key !== owner);
     // A local value read for the previous identity is not this one's: read again (or nothing) under the new one.
     this.rereadLocal();
     // (Last: it calls the listeners, and nothing of the user before may be left.)
@@ -3079,13 +3094,14 @@ export class EmberClient {
         conn.queries.set(qid, {
           resolve,
           reject,
-          retry: () => {
+          retry: (why) => {
             // Over HTTP it would run with the token of whoever is signed in now: the caller asked as the identity of
             // `gen` (a sign-in/out since must never answer it with someone else's data).
             if (gen !== this.authGen || idGen !== this.identityGen) return reject(new EmberError("identity_changed", "the signed-in identity changed before the query was answered"));
             // Decode only on fallback, so a caller changing args while q is in flight cannot change the retry.
             const { args } = parse(frame) as Extract<ClientMessage, { t: "q" }>;
-            void this.http("query", fn, args, shard).then(resolve, reject);
+            // (Refused there too, no newer token to be had: as it was refused here.)
+            void this.http("query", fn, args, shard).then(resolve, (e: EmberError) => reject(why && e.code === "unauthenticated" ? why : e));
           },
         });
         // Feature "batch": in this turn's frame, with the subscriptions and mutations sent alongside.
@@ -3153,9 +3169,12 @@ export class EmberClient {
   private async post(kind: "query" | "mutation" | "action", payload: string, path: string = kind, by?: Asker): Promise<HttpAnswer> {
     if (!this.fetchImpl) throw new EmberError("no_fetch", "no fetch implementation available");
     const gen = this.authGen;
+    // Who a query is asked as (null: nobody knows yet).
+    const asked = this.tokenKnown ? this.identityGen : null;
     let token = await this.httpToken(!!by);
     // Whoever the call runs as: a 401 is retried only for them (a renewed JWT), never as someone the fetcher now answers for.
     const idGen = this.identityGen;
+    if (!by && asked !== null && asked !== idGen) throw notSent();
     const url = `${this.httpBase}/api/${path}`;
     // An answer that is not Ember's (a redirect, a proxy's, one cut short) says nothing of what ran.
     const bad = (why: string) => new EmberError("bad_response", why, undefined, kind === "query" ? {} : { outcome: "unknown" });
@@ -3251,7 +3270,7 @@ export class EmberClient {
   private flushQueries(shard: string): void {
     const current = (i: QueuedQuery) => {
       if (i.authGen === this.authGen && (i.identityGen === null || i.identityGen === this.identityGen)) return true;
-      i.reject(new EmberError("identity_changed", "the signed-in identity changed before the query was sent"));
+      i.reject(notSent());
       return false;
     };
     const items = (this.queryQueue.get(shard) ?? []).filter(current);
@@ -4251,11 +4270,11 @@ export class EmberClient {
 
   /**
    * Takes a pending mutation out for good (never sent again): out of storage, its optimistic effect rolled back. By
-   * default because who called it is not signed in any more. (Of a restored one nobody knows whether it went out.)
+   * default because who called it is not signed in any more.
    */
   private drop(p: Pending, error?: EmberError): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
-    const ran = p.open || !p.by;
+    const ran = mayHaveRun(p);
     error ??= new EmberError("identity_changed", ran ? "called as another identity; it was not sent again, and may have run before" : "called as another identity: it was not sent", undefined, { outcome: ran ? "unknown" : "rejected" });
     this.pendingByMid.delete(p.record.mid);
     this.rumMutAt.delete(p.record.mid);
@@ -4605,7 +4624,12 @@ export class EmberClient {
         if (!q) return;
         conn.queries.delete(String(m.qid));
         if (m.ok) q.resolve(m.value);
-        else q.reject(errorFromWire(m.error, "Error"));
+        else {
+          const err = errorFromWire(m.error, "Error");
+          // The token ended on the way: asked once more over HTTP, which renews it first, and never as anyone else.
+          if (err.code === "auth_expired") q.retry(err);
+          else q.reject(err);
+        }
         this.release(conn.shard);
         return;
       }
@@ -4620,13 +4644,13 @@ export class EmberClient {
           this.rumMutAt.delete(String(m.mid));
           this.rumRecord("ack", conn.shard, conn.colo, sentAt);
         };
+        p.open!--;
         if (!m.ok && m.error.code === "auth_expired" && (!p.authRetried || conn.revokedRetry)) {
           this.refusedSince(conn, p.sentAuthSeq);
           // Refused before running (not deduped): re-auth, then resend once with the same mid. Refused while a revocation
           // is being retried (§5.1): it waits for that fresh `auth` (`reauth` joins it) and the refusal does not count,
           // so the backoff, not the one resend, bounds it.
           const revoked = !!conn.revokedRetry;
-          p.open!--;
           if (!revoked) p.authRetried = true;
           if (!revoked && conn.authSeq > p.sentAuthSeq) {
             this.sendMut(conn, p);
@@ -4670,8 +4694,10 @@ export class EmberClient {
           // A cached value is not shown next to a refusal (expired or revoked access, a failing query).
           if (!sub.confirmed && sub.local) this.forgetCached(sub);
           if (m.code === "auth_expired") {
-            // The server dropped this `sub`: subscribe again once a fresh token is sent.
+            // The server dropped this `sub`: subscribe again once a fresh token is sent. Under another qid: a second refusal
+            // of this one (a tab's subscription can be on the shared socket twice) says nothing of the next.
             conn.qids.delete(sub.qid);
+            sub.qid = this.nextQid();
             this.refusedSince(conn, sub.sentAuthSeq);
             if (!conn.revokedRetry && sub.sentAuthSeq !== undefined && conn.authSeq > sub.sentAuthSeq) {
               // An `auth` already went after it (a renewal sent before this refusal came back): the frames run in
@@ -4901,7 +4927,9 @@ export class EmberClient {
       if (isThen(v)) v.then(p.resolve, (e: unknown) => p.reject(plugErr(e)));
       else p.resolve(v);
     }
-    else p.reject(errorFromWire(m.error, "Error", "rejected"), true);
+    // (Of a send before, whose answer never came, such a refusal says nothing: that one may have run. And the shard that
+    // finds a `PartialWrite` may have saved this very call, as over HTTP.)
+    else p.reject(errorFromWire(m.error, "Error", m.error.kind !== "app" && (m.error.code === "PartialWrite" || (mayHaveRun(p) && BEFORE_MID.test(m.error.code))) ? "unknown" : "rejected"), true);
     this.emitState();
     this.release(conn.shard);
   }

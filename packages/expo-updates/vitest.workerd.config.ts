@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 /** The component in workerd: real runtime (Worker + Shard DO, R2 in Miniflare, caches.default), a fresh signing key. */
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -21,5 +21,5 @@ export default defineConfig({
       },
     }),
   ],
-  test: { include: ["test/workerd/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 20_000 },
+  test: { ...workerdTest, include: ["test/workerd/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 20_000 },
 });

@@ -199,10 +199,19 @@ const PROFILE: Lane = { queue: PROFILE_QUEUE, epochKey: "outbox_epoch", announce
 /** #235: session events' own, so a restore is noticed by each queue for itself. */
 const SESSIONS: Lane = { queue: SESSION_QUEUE, epochKey: "session_epoch", announceKey: "session_announce", lineages: new WeakMap(), pace: new WeakMap() };
 /**
- * What `outbox_announce` holds: the epoch, the cursor over the targets (null: every page sent) and the targets whose call
- * failed, each with its tries and when it is next due (#396 re-check: retried until it answers). Kept until both are done.
+ * What `outbox_announce` holds: the epoch, and the cursor over the targets (null: every page sent). Kept until that is null
+ * and no target is left in `UNTOLD`. A runtime from before #593 kept those in `retry` and its cursor in `after`. It finds `""`
+ * there now, so after a rollback it tells every target again, which changes nothing at one that was told.
  */
-type Announcement = { epoch: string; after: string | null; retry?: Record<string, { tries: number; at: number }> };
+type Announcement = { epoch: string; cursor: string | null };
+type StoredAnnouncement = { epoch: string; after: string | null; cursor?: string | null; retry?: Record<string, { tries: number; at: number }> };
+/**
+ * The targets whose call failed, each with its tries and when it is next due (#396 re-check: retried until it answers): a row for
+ * each and not one value (#593), since every app shard can fail at once. `queue`: the lane's `announceKey`.
+ */
+const UNTOLD = "_ember_auth_untold";
+const UNTOLD_DDL = `CREATE TABLE IF NOT EXISTS ${UNTOLD} ("queue" TEXT NOT NULL, "target" TEXT NOT NULL, "tries" INTEGER NOT NULL, "at" INTEGER NOT NULL, PRIMARY KEY ("queue", "target")) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ${UNTOLD}_due ON ${UNTOLD} ("queue", "at")`;
 /**
  * What `outbox_epoch` holds: the epoch, the platform's bookmark generation it was minted or last checked under (null:
  * unreadable then) and why it was minted; or, after the rebuild of the outbox, only that (`rebuilt`) and the epoch it
@@ -223,7 +232,7 @@ function bookmarkGeneration(bookmark: string): string | null {
 const epochOrder = (epoch: string | null | undefined): { g: number; t: number } => (epoch && LINEAGE_EPOCH.test(epoch) ? { g: parseInt(epoch.slice(0, 8), 16), t: parseInt(epoch.slice(8, 20), 16) } : { g: 0, t: 0 });
 
 function readLineage(sql: SqlStorage, lane: Lane): StoredLineage | null {
-  sql.exec(`CREATE TABLE IF NOT EXISTS ${OUTBOX_META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS ${OUTBOX_META} (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n${UNTOLD_DDL}`);
   const v = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, lane.epochKey).toArray()[0]?.value;
   try {
     const p: unknown = typeof v === "string" ? JSON.parse(v) : null;
@@ -232,6 +241,32 @@ function readLineage(sql: SqlStorage, lane: Lane): StoredLineage | null {
     // Unreadable: as none (a new epoch is minted).
   }
   return null;
+}
+
+const putUntold = (sql: SqlStorage, lane: Lane, target: string, o: { tries: number; at: number }) =>
+  sql.exec(`INSERT INTO ${UNTOLD} ("queue", "target", "tries", "at") VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET "tries" = excluded."tries", "at" = excluded."at"`, lane.announceKey, target, o.tries, o.at);
+
+function writeAnnouncement(sql: SqlStorage, lane: Lane, epoch: string, cursor: string | null): void {
+  sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, lane.announceKey, JSON.stringify({ epoch, after: "", cursor } satisfies StoredAnnouncement));
+}
+
+function dropAnnouncement(sql: SqlStorage, lane: Lane): void {
+  sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
+  sql.exec(`DELETE FROM ${UNTOLD} WHERE "queue" = ?`, lane.announceKey);
+}
+
+/** The announcement in progress; one that a runtime from before #593 left is taken over, its `retry` as rows. */
+function readAnnouncement(sql: SqlStorage, lane: Lane, transaction: <T>(f: () => T) => T = (f) => f()): Announcement | null {
+  const v = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey).toArray()[0]?.value;
+  if (typeof v !== "string") return null;
+  const { epoch, after, cursor, retry } = JSON.parse(v) as StoredAnnouncement;
+  if (cursor !== undefined) return { epoch, cursor };
+  transaction(() => {
+    dropAnnouncement(sql, lane);
+    for (const [t, o] of Object.entries(retry ?? {})) putUntold(sql, lane, t, o);
+    writeAnnouncement(sql, lane, epoch, after);
+  });
+  return { epoch, cursor: after };
 }
 
 /**
@@ -258,7 +293,8 @@ function mintLineage(lane: Lane, storage: DurableObjectStorage, why: LineageWhy,
   const epoch = g.toString(16).padStart(8, "0") + t.toString(16).padStart(12, "0") + [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("");
   transaction(() => {
     sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, lane.epochKey, JSON.stringify({ epoch, gen, why } satisfies StoredLineage));
-    sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, lane.announceKey, JSON.stringify({ epoch, after: "" } satisfies Announcement));
+    dropAnnouncement(sql, lane);
+    writeAnnouncement(sql, lane, epoch, "");
     // Inside, like a row's: the drain announces it, and an audit that sends no row (`appSyncAudit`) arms nothing itself.
     void storage.setAlarm(alarmTime(Date.now()));
   });
@@ -600,7 +636,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       for (const t of triggers) sql.exec(`DROP TRIGGER "${t}"`);
       for (const t of [SESSION_JOURNAL_TABLE, SESSION_OUTBOX, SESSION_SEV_TABLE]) sql.exec(`DROP TABLE IF EXISTS "${t}"`);
       rebuilt(sql, SESSIONS);
-      sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key IN (?, 'session_convert')`, SESSIONS.announceKey);
+      dropAnnouncement(sql, SESSIONS);
+      sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = 'session_convert'`);
     });
     console.warn("ember: auth session events are off (no ember.replicate.events.session, or a version of @freecorps/ember-auth without them): their tables are dropped, with any event not sent yet, and what happens to sessions until they are on again is not sent either");
   };
@@ -677,51 +714,65 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     // A late answer may have ended this lineage while the pass waited: what is owed now is the newer one's, sent under it.
     const over = () => ({ ...counts, next: Date.now() });
     if (!current()) return over();
-    const owed = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey).toArray()[0]?.value;
-    const announce = typeof owed === "string" ? (JSON.parse(owed) as Announcement) : null;
-    if (announce && announce.epoch !== epoch) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
-    else if (announce) {
-      const retry = { ...announce.retry };
+    const owed = readAnnouncement(sql, lane, transaction);
+    if (owed && owed.epoch !== epoch) transaction(() => dropAnnouncement(sql, lane));
+    else if (owed) {
+      const noneLeft = () => sql.exec(`SELECT 1 FROM ${UNTOLD} WHERE "queue" = ? LIMIT 1`, lane.announceKey).toArray().length === 0;
+      /** The app shards a late answer came from during this pass: told, whatever the pass itself saw of them. */
+      const answered = new Set<string>();
       // A late answer: that app shard was told, so it is not told again.
       const told = async (t: string) => {
         if (ends.length) {
           await endLineage(lane, storage, env, self, epoch, ends.splice(0));
           return armAt(storage, Date.now());
         }
-        const v = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey).toArray()[0]?.value;
-        const a = typeof v === "string" ? (JSON.parse(v) as Announcement) : null;
-        if (a?.epoch !== epoch || !a.retry?.[t]) return;
-        delete a.retry[t];
-        if (a.after === null && !Object.keys(a.retry).length) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
-        else sql.exec(`UPDATE ${OUTBOX_META} SET value = ? WHERE key = ?`, JSON.stringify(a), lane.announceKey);
+        answered.add(t);
+        transaction(() => {
+          const a = readAnnouncement(sql, lane);
+          if (a?.epoch !== epoch) return;
+          sql.exec(`DELETE FROM ${UNTOLD} WHERE "queue" = ? AND "target" = ?`, lane.announceKey, t);
+          if (a.cursor === null && noneLeft()) dropAnnouncement(sql, lane);
+        });
       };
       const common = { sql, queue: lane.queue, source: self, lineage, send, timeoutMs: sendTimeout, late: { waitMs: late.waitMs, open: late.open, current, told }, onEnd: (e: LineageEnd) => ends.push(e) };
-      const now = Date.now();
       // As many as there is room for among the open sends (#597): by their number alone, since these hold no rows.
       const room = () => Math.max(0, Math.min(ANNOUNCE_PAGE, OPEN_SENDS - late.open.size));
-      const due = Object.keys(retry).filter((t) => retry[t]!.at <= now).slice(0, room());
+      const due = sql.exec(`SELECT "target", "tries" FROM ${UNTOLD} WHERE "queue" = ? AND "at" <= ? ORDER BY "at" LIMIT ?`, lane.announceKey, Date.now(), room()).toArray().map((r) => ({ t: String(r.target), tries: Number(r.tries) }));
+      const failed = new Map<string, { tries: number; at: number }>();
       // One without an answer yet is due past its timeout: until then the answer it may give counts.
-      const again = (t: string, tries: number, out: string[]) => (retry[t] = { tries, at: Date.now() + (out.includes(t) ? sendTimeout : 0) + announceDelay(tries) });
-      const asked = due.length ? await announceLineage({ ...common, after: "", only: due }) : { failed: [] as string[], out: [] as string[] };
-      for (const t of due) {
-        if (!asked.failed.includes(t)) delete retry[t];
-        else {
-          const tries = retry[t]!.tries + 1;
-          again(t, tries, asked.out);
-          if (tries === maxAttempts) console.warn(`ember: auth ${lane.queue.label}: lineage ${epoch} still not announced to ${t} after ${tries} tries (retrying every ${announceDelay(tries)} ms)`);
-        }
+      const again = (t: string, tries: number, out: string[]) => failed.set(t, { tries, at: Date.now() + (out.includes(t) ? sendTimeout : 0) + announceDelay(tries) });
+      if (due.length) {
+        const asked = await announceLineage({ ...common, after: "", only: due.map((d) => d.t) });
+        for (const { t, tries } of due) if (asked.failed.includes(t)) again(t, tries + 1, asked.out);
       }
-      let after = announce.after;
-      if (after !== null && room() > 0) {
-        const page = await announceLineage({ ...common, after, limit: room() });
-        after = page.after;
+      let { cursor } = owed;
+      if (cursor !== null && room() > 0) {
+        const page = await announceLineage({ ...common, after: cursor, limit: room() });
+        cursor = page.after;
         for (const t of page.failed) again(t, 1, page.out);
       }
       if (!current()) return over();
-      if (after === null && !Object.keys(retry).length) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
-      else {
-        sql.exec(`UPDATE ${OUTBOX_META} SET value = ? WHERE key = ?`, JSON.stringify({ epoch, after, retry } satisfies Announcement), lane.announceKey);
-        const at = after !== null ? Date.now() : Math.min(...Object.values(retry).map((r) => r.at));
+      // An answer proved this lineage over: the newer one before anything here is marked told, or an object that dies between
+      // the two would have lost the refusal.
+      if (ends.length) {
+        await endLineage(lane, storage, env, self, epoch, ends.splice(0));
+        return over();
+      }
+      // Nothing was due and no page went: nothing is written, unless a late answer was the last one.
+      const idle = !due.length && !failed.size && cursor === owed.cursor && !(cursor === null && noneLeft());
+      const left = idle || transaction(() => {
+        for (const { t } of due) if (!failed.has(t)) sql.exec(`DELETE FROM ${UNTOLD} WHERE "queue" = ? AND "target" = ?`, lane.announceKey, t);
+        for (const [t, f] of failed) if (!answered.has(t)) putUntold(sql, lane, t, f);
+        const end = cursor === null && noneLeft();
+        if (end) dropAnnouncement(sql, lane);
+        else writeAnnouncement(sql, lane, epoch, cursor);
+        return !end;
+      });
+      for (const [t, { tries }] of failed) {
+        if (tries === maxAttempts && !answered.has(t)) console.warn(`ember: auth ${lane.queue.label}: lineage ${epoch} still not announced to ${t} after ${tries} tries (retrying every ${announceDelay(tries)} ms)`);
+      }
+      if (left) {
+        const at = cursor !== null ? Date.now() : Number(sql.exec(`SELECT MIN("at") AS "at" FROM ${UNTOLD} WHERE "queue" = ?`, lane.announceKey).one().at);
         next = Math.min(next ?? Infinity, room() > 0 ? at : Math.max(at, openUntil(late.open)));
       }
     }

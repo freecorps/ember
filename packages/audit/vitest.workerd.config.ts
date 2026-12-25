@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 /**
  * The audit component in workerd: real runtime (Worker, Shard and System DOs, alarms), the cron and R2 in miniflare.
@@ -11,6 +11,7 @@ import { workerdSourceResolve } from "../../vitest.shared.mjs";
 export default defineConfig({
   ...workerdSourceResolve,
   test: {
+    ...workerdTest,
     testTimeout: 30_000,
     hookTimeout: 20_000,
     projects: [

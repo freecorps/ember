@@ -31,6 +31,7 @@ import { reportReservedTables } from "./reserved-tables.ts";
 import { MOST_DEEP, MOST_HANDED, STEPS, WORK } from "./records.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
+import { shareDeclarations } from "../shared-sources.ts";
 import { streamItems } from "./streams.ts";
 import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, testFiles, type TestResult } from "./test-files.ts";
 import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, triggersOrderItem, unloadedTriggersItems } from "./trigger-writes.ts";
@@ -128,7 +129,7 @@ function hostWith(texts: ReadonlyMap<string, string>, options: ts.CompilerOption
   host.readFile = (f) => texts.get(f) ?? readFile(f);
   host.fileExists = (f) => texts.has(f) || fileExists(f);
   host.directoryExists = (d) => dirs.has(d) || !!directoryExists?.(d);
-  return host;
+  return shareDeclarations(host, options, (f) => texts.has(f));
 }
 
 /** `aliases`: the options of the nearest tsconfig.json, for a folder without its own. */

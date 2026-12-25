@@ -19,6 +19,7 @@ import { installSingletonHook, singletonScope, singletonScopesReady } from "./si
 import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
+import { heldBack } from "./token-checks.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { installModuleEnv, moduleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
@@ -164,12 +165,15 @@ async function rpc<T>(call: PlatformCall, f: () => Promise<T>): Promise<T> {
 }
 
 /** 503 `{ ok: false, error: { code, message } }` with `Retry-After`: the same call may be sent again (#424). */
-function retryLater(code: string, message: string): Response {
-  const res = error(503, code, message);
-  res.headers.set("retry-after", String(PLATFORM_RETRY_AFTER_S));
+function retryLater(code: string, message: string, status = 503, afterS = PLATFORM_RETRY_AFTER_S): Response {
+  const res = error(status, code, message);
+  res.headers.set("retry-after", String(afterS));
   res.headers.set("cache-control", "no-store");
   return res;
 }
+
+/** The address that a request comes from: Cloudflare's to write, on every request over the internet. */
+const addressOf = (request: Request): string | null => request.headers.get("cf-connecting-ip");
 
 /** A C0 control character or DEL: in no credential, and never written to a log line as is. */
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
@@ -497,8 +501,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
    * whose `waitUntil` keeps the hook's background work (the JWKS refresh after its TTL) alive past the response.
    * A hook that throws could not check the token (the Auth DO's session lookup failed): never taken as invalid, it
    * throws `PlatformFailure` `auth_unavailable` for `call` (#424), so the request fails closed with a 503, not a 401.
+   * `client`: the address to count the token under (`addressOf`), so the hook may hold it back: a 429 (#674).
    */
-  const verify = async (token: string | null, sensitive: boolean, ctx: ExecutionContext, call: PlatformCall): Promise<Identity | null | undefined> => {
+  const verify = async (client: string | null, token: string | null, sensitive: boolean, ctx: ExecutionContext, call: PlatformCall): Promise<Identity | null | undefined> => {
     if (!token) return undefined;
     if (!config.auth) return null;
     // A control character (a newline or NUL in `?token=`; no header carries one) is in no credential: invalid, before
@@ -506,6 +511,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (CONTROL_CHAR.test(token)) return null;
     const opts: EmberAuthVerifyOptions = sensitive ? { sensitive: true } : {};
     if (typeof ctx?.waitUntil === "function") opts.waitUntil = (p) => ctx.waitUntil(p);
+    if (client) opts.client = client;
     try {
       const identity = (await config.auth.verify(token, opts)) ?? null;
       return identity && outsideIdentity(identity);
@@ -526,6 +532,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const known = e instanceof PlatformFailure ? e : null;
     const thrown = known ? known.thrown : e;
     const code = known?.code ?? (retryableThrow(e) ? "unavailable" : "internal");
+    // The hook holds this client's tokens back for now (#674): no failure, and as many as the client sends, so neither logged nor told to `onError`.
+    const held = code === "auth_unavailable" ? heldBack(thrown) : null;
+    if (held !== null) return retryLater(code, `too many session tokens from this address were refused: retry in ${held} s`, 429, held);
     const { silent, ...call }: PlatformCall = known ? known.call : { fn: `${labelOf(request.method, 16)} ${labelOf(pathOf(request))}`, kind: "http", shard: null };
     // Names a request chose (the function, the shard) escaped and bounded, as `reportFunctionError` reports them.
     console.error(`ember: ${call.kind} ${labelOf(call.fn)}${call.shard ? ` on ${labelOf(call.shard)}` : ""}: ${code}: ${labelOf(messageOf(thrown), 300)}`);
@@ -657,7 +666,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // One report for the request: its functions, as one label (escaped and bounded where it is logged or reported).
     const call: PlatformCall = { fn: [...new Set(items.map((i) => i.fn))].join(", "), kind: "query", shard };
     // Queries are never `sensitive` (as in `POST /api/query`).
-    const identity = await verify(tok, false, ctx, call);
+    const identity = await verify(addressOf(request), tok, false, ctx, call);
     if (identity === null) return error(401, "unauthenticated", "invalid token");
     reached(shard);
     const t0 = performance.now();
@@ -749,7 +758,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // Signed in (or claiming to be): never cached, anywhere; the same checks as POST (revocation in the shard). A
       // session cookie or another scheme only takes the call off the cache: the identity comes from a bearer token.
       prewarm(env, ctx, shard, tok, false);
-      const identity = await verify(tok, false, ctx, call);
+      const identity = await verify(addressOf(request), tok, false, ctx, call);
       if (identity === null) return new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
       const r = await run(identity ?? null);
       return send(r.body, r.ok, { "cache-control": "private, no-store" });
@@ -844,7 +853,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         // No function runs yet: a platform failure here is answered and logged (never the URL: it may carry the
         // token), not told to `onError`.
         const upgrade: PlatformCall = { fn: "GET /ws", kind: "http", shard, silent: true };
-        const identity = await verify(tok, false, ctx, upgrade);
+        const identity = await verify(addressOf(request), tok, false, ctx, upgrade);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
         const headers = new Headers(request.headers);
         for (const k of [...headers.keys()]) if (k.startsWith("x-ember-")) headers.delete(k);
@@ -1064,7 +1073,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // Pre-warm the claim's shard while the token is verified (an unverified hint: the routing below uses the verified claim).
           const hint = kindPath === "/api/action" ? undefined : claimShardOf(spec, tok ? { subject: "", claims: unverifiedJwtPayload(tok) ?? {} } : null);
           if (hint && checkShard(hint)) prewarm(env, ctx, hint, tok, sensitive);
-          const identity = await verify(tok, sensitive, ctx, { fn: fnName, kind: callKind, shard: null });
+          const identity = await verify(addressOf(request), tok, sensitive, ctx, { fn: fnName, kind: callKind, shard: null });
           if (identity === null) return error(401, "unauthenticated", "invalid token");
           if (!identity) return error(400, "Unauthenticated", `${fnName} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim: not signed in`);
           const routed = claimShardOf(spec, identity);
@@ -1083,7 +1092,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
         if (kindPath === "/api/action") {
           // Actions run here, in the Worker; they reach shards through ctx.runQuery/runMutation (RPC).
-          const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
+          const identity = verified ? verified.identity : await verify(addressOf(request), tok, sensitive, ctx, call);
           if (identity === null) return error(401, "unauthenticated", "invalid token");
           const runner = actions(env);
           // An unknown or invalid call fails here, before the shard is asked about the identity: it wakes no DO.
@@ -1106,7 +1115,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const s = stub(env, shard);
         // Pre-warm while the token is verified (not awaited: the call below queues behind the boot).
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
-        const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
+        const identity = verified ? verified.identity : await verify(addressOf(request), tok, sensitive, ctx, call);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
         reached(shard);
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
@@ -1135,9 +1144,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         if (hit && "methodMismatch" in hit) return error(405, "method_not_allowed", `${request.method} is not allowed on ${url.pathname}`);
         if (hit) {
           // Optional auth: a valid bearer token sets ctx.auth; a missing or invalid one runs anonymous (webhooks). One
-          // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in.
+          // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in. No address: the bearer
+          // of a webhook is often a secret of its sender's, which no auth hook knows, and many of them are no reason to refuse the next (#674).
           const label = `http:${hit.route.method} ${hit.route.path ?? hit.route.pathPrefix + "*"}`;
-          const identity = (await verify(bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
+          const identity = (await verify(null, bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
           const res = await actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
           return isEmbedPage(config.dashboards, hit.route, url.pathname) ? withEmbedPolicy(res) : res;
         }

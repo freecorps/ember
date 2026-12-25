@@ -69,7 +69,8 @@ has its shard ask for them again before `ember.jwtTtl` is over: either way a cha
 (`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
 socket has traffic. It is no use of an API key, and it extends a session only when the client itself sent something
 since the last time: a tab that only listens does not keep its session alive (one that sends a JWT does, since it asks
-`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too:
+`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too (and `shardOf` with
+several Auth shards, so that one which does not answer holds back only its own tokens):
 without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
 until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, a session
 token is exchanged for a JWT at the origin's `/token` at each check, so it has the claims of the origin's JWTs.
@@ -639,6 +640,23 @@ What differs from Convex:
   - **Rate limits at the origin.** Every check of a session token is a request to its `/token` from a few of Cloudflare's
     addresses, so a limit per address counts all users as one. An Ember origin exempts `/token` and `/get-session`. A
     plain Better Auth one needs `rateLimit: { customRules: { "/token": false, "/get-session": false } }`.
+  - **A limit here**: after 120 session tokens of one client address (IPv6: of one /64) that the origin refused within a
+    minute, no more of that address are asked about until the minute is over: HTTP 429 with `Retry-After`, and nobody is
+    signed out. Tokens that were good within the last 10 minutes are not held back. Each isolate counts for itself, so it is
+    a brake and not a guarantee. `auth.refusedChecksPerMinute` in `ember.json` is another number, or `false` for no limit.
+    - **Change it if a server of yours calls Ember for its visitors** (SSR on Node or Vercel, a backend for the page, a
+      reverse proxy outside Cloudflare) with their session tokens. All of them then come from that server's address: one
+      visitor's 120 bad tokens within a minute answer 429 to every visitor whose token is new to that isolate. Set `false`,
+      or a number that all of them together do not reach, and limit by visitor in that server. A Worker that calls over a
+      service binding and sends on the visitor's `cf-connecting-ip` needs no change.
+    - **A proxy Worker of the same zone** must drop the `x-real-ip` that a visitor sends (`x-forwarded-*` too): Cloudflare
+      makes `cf-connecting-ip` out of it there, so a visitor could escape the count or use up another's.
+    - **The same token counts each time.** A tab that keeps asking with a session that ended can hold back others behind its
+      address, while their tokens are new to that isolate.
+    - **Not counted:** the bearers of your own HTTP routes (`ember/http.ts`), about each of which the origin is asked, and
+      what the origin or a firewall answers with 400, 403 or 431, which is no refusal of a session.
+    - A burst can pass the limit, and with shards a client that can name them has a count in each isolate. An older
+      `@freecorps/ember-runtime` or `@freecorps/ember-auth` ignores the setting and says nothing.
   - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
     but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
