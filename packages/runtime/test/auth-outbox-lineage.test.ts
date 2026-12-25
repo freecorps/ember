@@ -1049,7 +1049,7 @@ describe("#597: an answer that comes after the pass went on without its send (N 
   it("120 app shards that never answer the announcement: 100 calls are out, no more", async () => {
     // A send lets go of its place after 10 s, which a slow machine takes for the passes below: here none ends before the test.
     const real = globalThis.setTimeout;
-    vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void, ms?: number, ...p: unknown[]) => real(f, ms !== undefined && ms > 5_000 ? 60_000 : ms, ...p)) as typeof setTimeout);
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void, ms?: number) => real(f, ms !== undefined && ms > 5_000 ? 60_000 : ms)) as typeof setTimeout);
     const w = await start(() => new Promise(() => {}));
     await inDO(w.a, (_i, st) => {
       for (let i = 0; i < 117; i++) st.storage.sql.exec(`INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") VALUES (?, ?, 'profile', NULL, 1, 1)`, `u${i}`, `org:${w.world}-silent${i}`);
