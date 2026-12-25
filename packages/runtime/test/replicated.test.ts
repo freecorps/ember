@@ -279,9 +279,9 @@ describe(".replicated() source (global:main)", () => {
       const tries = () => t.calls.filter((c) => c.target === "org:b").length;
       return { t, driver, run, id, drain, due, b, tries };
     };
-    const REFUSED = "replicaApply: x is not an id of fxRates";
+    const REFUSED = "ValidationError: replicaApply: x is not an id of fxRates";
 
-    for (const why of [REFUSED, `Document for plans is invalid: owner: Expected Id<"customers">, got an id of no table`]) {
+    for (const why of [REFUSED, `Document for plans is invalid: owner: Expected Id<"customers">, got an id of no table`, "Document for plans is invalid: owner: Value matches no member of the union (string)"]) {
       it(`gets one more try an hour, and is well again once it passes: ${why.slice(0, 40)}…`, async () => {
         await runInDurableObject(box(), async (_i, state) => {
           let error: string | null = why;
@@ -351,6 +351,56 @@ describe(".replicated() source (global:main)", () => {
         await w.drain();
         expect(w.tries()).toBe(0);
         expect(w.b()).toMatchObject({ dead: 1, last_error: "org:b is down" });
+      });
+    });
+
+    it("an id error of the app's own code on the target is another reason", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await parked(state, () => "ValidationError: db.get(): x is not an id of fxRates");
+        w.due();
+        expect(nextBroadcastAt(w.driver)).toBeNull();
+      });
+    });
+
+    it("what an earlier version left parked gets its resync once, whatever the error says, and once the target can be reached", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const meta = () => state.storage.sql.exec(`SELECT k FROM _ember_bcast_meta WHERE k = 'parked_once'`).toArray().length;
+        const boot = () => syncBroadcastTargets(source(state.storage).driver, schema.manifest);
+        let error: string | null = "Network connection lost.";
+        const { driver } = source(state.storage);
+        syncBroadcastTargets(driver, schema.manifest);
+        // Nothing parked: nothing written.
+        const rows = driver.rowsWritten;
+        expect([syncBroadcastTargets(driver, schema.manifest), driver.rowsWritten - rows, meta()]).toEqual([0, 0, 0]);
+        const w = await parked(state, () => error);
+        expect(nextBroadcastAt(w.driver)).toBeNull();
+        boot();
+        expect([meta(), nextBroadcastAt(w.driver)]).toEqual([1, w.b().next_at]);
+        expect(w.b()).toMatchObject({ dead: 1, last_error: "Network connection lost.; to be tried once more" });
+        // Still not reached: the try is to come, an hour later.
+        await w.drain();
+        await w.drain();
+        expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([1, true]);
+        // It answers with another refusal: that was the try, and no later start gives one more.
+        error = "ValidationError: Document for fxRates is invalid: rate: Expected number";
+        w.due();
+        await w.drain();
+        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([2, null, `Network connection lost.; last try: ${error}`]);
+        boot();
+        expect([w.tries(), nextBroadcastAt(w.driver)]).toEqual([2, null]);
+      });
+    });
+
+    it("and one that is well by then has its copy", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        let error: string | null = "Network connection lost.";
+        syncBroadcastTargets(source(state.storage).driver, schema.manifest);
+        const w = await parked(state, () => error);
+        syncBroadcastTargets(w.driver, schema.manifest);
+        error = null;
+        await w.drain();
+        expect(w.b()).toMatchObject({ dead: 0, last_error: null });
+        expect(w.t.state.get("org:b")!.rows.size).toBe(1);
       });
     });
 

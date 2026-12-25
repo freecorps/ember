@@ -133,6 +133,31 @@ describe("the applier learns the numbers of the rows it writes", () => {
     expect(w.map()).toEqual({ convex: { [PLANS]: "plans" } });
   });
 
+  test.each(Object.entries(ways))("%s with an id in it that this shard knows as another table's: written as it is, and the rows after it", (_, args) => {
+    const s = defineSchema({ tables: { ...tables, plans: defineTable({ name: v.string(), customer: v.optional(v.id("customers")), either: v.optional(v.union(v.id("customers"), v.null())) }).replicated() }, shards: schema.shards });
+    // (Its trigger's own writes are checked as ever.)
+    const seen: unknown[] = [];
+    const trigger = defineTriggers({
+      plans: (ctx: any, c: any) => {
+        try {
+          ctx.db.insert("rates2", { owner: c.newDoc.customer });
+        } catch (e) {
+          seen.push((e as Error).message);
+        }
+      },
+    } as never);
+    const w = open("org:new", { schema: defineSchema({ tables: { ...s.tables, rates2: defineTable({ owner: v.id("customers") }) }, shards: s.shards }), triggers: trigger });
+    w.engine.importer.begin({ foreignIds: { convex: { [RATES]: "rates", [CUSTOMERS]: "customers" } }, tables: ["customers"] });
+    const [id, wrong] = [planId(), makeConvexId(RATES, rnd)];
+    const given = args(id) as any;
+    for (const r of [...(given.rows ?? []), ...(given.snapshot?.rows ?? []), ...(given.pull?.snapshot.rows ?? [])]) Object.assign(r.doc, { customer: wrong, either: wrong });
+    w.apply(given);
+    expect(w.read((db) => db.get(id)).value).toMatchObject({ name: "pro", customer: wrong, either: wrong });
+    expect(seen).toEqual([`Document for rates2 is invalid: owner: Expected Id<"customers">, got an id of rates`]);
+    // An Ember id of another table is refused, as ever.
+    expect(err(() => w.apply(whole([{ table: "plans", doc: { ...plan(id), customer: makeId("orders", T0, rnd) } }]))).message).toMatch(/got an id of orders/);
+  });
+
   test("a number of another table: refused with the number and both tables, and the map stays", () => {
     const w = open("org:old");
     w.engine.importer.begin({ foreignIds: { convex: { [PLANS]: "customers" } }, tables: ["customers"] });
@@ -217,7 +242,7 @@ describe("an unknown number in the app's functions", () => {
   const byId = q((ctx, a) => ctx.db.get(a.id), { id: v.id("plans") });
   const echo = q((_ctx, a) => a.id, { id: v.string() }, v.id("plans"));
 
-  test("accepted as an argument, in a document and in a result; a known number of another table is refused in each", () => {
+  test("accepted as an argument, in a document and in a result; a known number of another table is refused as an argument and in a document", () => {
     const w = open("org:new");
     const id = planId();
     expect(w.engine.runQuery(byId, { id }).value).toBeNull();
@@ -232,7 +257,9 @@ describe("an unknown number in the app's functions", () => {
     w.engine.importer.begin({ foreignIds: { convex: { [PLANS]: "customers" } }, tables: ["customers"] });
     const other = /Expected Id<"plans">, got an id of customers/;
     expect(() => w.engine.runQuery(byId, { id })).toThrow(other);
-    expect(() => w.engine.runQuery(echo, { id })).toThrow(other);
+    // Not in a result: the value may be one that was stored before the number was known.
+    expect(w.engine.runQuery(echo, { id }).value).toBe(id);
+    for (const mine of [order, "nope"]) expect(() => w.engine.runQuery(echo, { id: mine })).toThrow(/Expected Id<"plans">/);
     expect(() => w.tx((db) => db.insert("orders", { plan: id }))).toThrow(other);
   });
 
@@ -260,10 +287,11 @@ describe("an unknown number in the app's functions", () => {
     const [id, other] = [planId(), planId()];
     const watched = [w.read((db) => db.get(id)), w.read((db) => db.get("plans", id)), w.read((db) => db.normalizeId("customers", id))];
     expect(watched.map((x) => x.value)).toEqual([null, null, id]);
-    const unrelated = w.apply({ prev: 0, rows: [upsert(1, "plans", plan(other))] }).changes;
+    // (The first delivery tells the number, which is an answer too: the test below. The queries above asked before it.)
+    w.apply({ prev: 0, rows: [upsert(1, "plans", plan(planId()))] });
+    const unrelated = w.apply({ prev: 1, rows: [upsert(2, "plans", plan(other))] }).changes;
     for (const x of watched) expect(w.engine.matches(x.readSet, unrelated)).toBe(false);
-    // (That delivery told the number. The queries above asked before it, and are the ones that must hear of the next.)
-    const changes = w.apply({ prev: 1, rows: [upsert(2, "plans", plan(id))] }).changes;
+    const changes = w.apply({ prev: 2, rows: [upsert(3, "plans", plan(id))] }).changes;
     for (const x of watched) expect(w.engine.matches(x.readSet, changes)).toBe(true);
     expect(w.read((db) => db.get(id)).value).toMatchObject({ name: "pro" });
     expect(w.read((db) => db.normalizeId("customers", id)).value).toBeNull();
@@ -276,18 +304,52 @@ describe("an unknown number in the app's functions", () => {
     w.apply({ prev: 0, rows: [upsert(1, "plans", plan(planId()))] });
     expect(w.read((db) => db.get(order)).value).toMatchObject({ customer: id });
     expect(err(() => w.tx((db) => db.patch(order, { note: "x" })))).toMatchObject({ code: "ValidationError", message: 'Document for orders is invalid: customer: Expected Id<"customers">, got an id of plans' });
+    // A list that says what it returns still has it (a result, and the rows of `ctx.db.sql`); what names its table does not.
+    const row = v.object({ _id: v.id("orders"), customer: v.id("customers") });
+    const list = q(({ db }) => db.query("orders").collect().map((o: Doc) => ({ _id: o._id, customer: o.customer })), {}, v.array(row));
+    expect(w.engine.runQuery(list, {}).value).toEqual([{ _id: order, customer: id }]);
+    expect(w.read((db) => db.sql(row)`SELECT _id, customer FROM orders`).value).toEqual([{ _id: order, customer: id }]);
+    expect(() => w.read((db) => db.get("customers", id))).toThrow(/is not an id of customers/);
     // Out of it: the write that gives the field a value that is one of its table.
     w.tx((db) => db.patch(order, { customer: db.insert("customers", { name: "c" }), note: "x" }));
   });
 
-  test("ctx.db.sql takes it as a value of its column, and refuses one known as another table's", () => {
+  test("the same in a union field: the write names the id's table and the ones the field takes", () => {
+    const either = v.union(v.id("customers"), v.id("rates"), v.null());
+    const w = open("org:new", { schema: defineSchema({ tables: { ...tables, orders: defineTable({ who: either, many: v.optional(v.array(either)) }) }, shards: schema.shards }) });
+    const id = planId();
+    const order = w.tx((db) => db.insert("orders", { who: id }));
+    w.apply({ prev: 0, rows: [upsert(1, "plans", plan(planId()))] });
+    const says = 'Value matches no member of the union (string): an id of plans, expected Id<"customers"> or Id<"rates">';
+    expect(err(() => w.tx((db) => db.patch(order, { many: [] }))).message).toBe(`Document for orders is invalid: who: ${says}`);
+    expect(err(() => w.tx((db) => db.patch(order, { who: null, many: [id] }))).message).toBe(`Document for orders is invalid: many[0]: ${says}`);
+    // (No id at all: as ever.)
+    expect(err(() => w.tx((db) => db.patch(order, { who: "x" }))).message).toBe("Document for orders is invalid: who: Value matches no member of the union (string)");
+  });
+
+  test("a query that asked about an id's table runs again when another row tells it, once for each number", () => {
+    const w = open("org:new");
+    const id = planId();
+    const asked = [w.read((db) => db.normalizeId("customers", id)), w.read((db) => db.get("customers", id))];
+    const other = w.read((db) => db.normalizeId("customers", customerId()));
+    expect(asked.map((x) => x.value)).toEqual([id, null]);
+    const { changes } = w.apply({ prev: 0, rows: [upsert(1, "plans", plan(planId()))] });
+    for (const x of asked) expect(w.engine.matches(x.readSet, changes)).toBe(true);
+    expect(w.engine.matches(other.readSet, changes)).toBe(false);
+    expect(w.read((db) => db.normalizeId("customers", id)).value).toBeNull();
+    const again = w.apply({ prev: 1, rows: [upsert(2, "plans", plan(planId()))] }).changes;
+    for (const x of asked) expect(w.engine.matches(x.readSet, again)).toBe(false);
+  });
+
+  test("ctx.db.sql takes it as a value of its column, known as another table's or not", () => {
     const w = open("org:new");
     const id = planId();
     const order = w.tx((db) => db.insert("orders", { plan: id }));
     const found = () => w.read((db) => db.sql(v.object({ _id: v.id("orders"), plan: v.id("plans") }))`SELECT _id, plan FROM orders WHERE plan = ${id}`).value;
     expect(found()).toEqual([{ _id: order, plan: id }]);
     w.engine.importer.begin({ foreignIds: { convex: { [PLANS]: "customers" } }, tables: ["customers"] });
-    expect(found).toThrow(/got an id of customers/);
+    expect(found()).toEqual([{ _id: order, plan: id }]);
+    expect(() => w.read((db) => db.sql(v.object({ _id: v.id("plans") }))`SELECT _id FROM orders`)).toThrow(/Expected Id<"plans">, got an id of orders/);
   });
 
   test("a table turned into a union table: a stored id of an unknown number is one of its variants, a known other one is not", () => {

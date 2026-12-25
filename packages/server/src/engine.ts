@@ -33,7 +33,7 @@ import {
   type RegisteredHttpAction,
   type Visibility,
 } from "./functions.ts";
-import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { anyForeign, convexTableNumber, FOREIGN_IDS_META, FOREIGN_NUMBERS, foreignTableOf, isForeignId, parseForeignIds, unionIdNote, type ForeignIds } from "./foreignIds.ts";
 import { argsKey, notEncodable } from "./answer.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
@@ -1165,7 +1165,8 @@ class EngineImpl implements Engine {
     if (!x) {
       // `isForeignId`: an id whose table number this shard does not know (foreignIds.ts "Unknown numbers").
       const args: ValidateOptions = { tableOfId: (id) => this.scopes.tableOfIdIn(scope, id, this.foreignOf), ...(scope.path.length ? {} : { acceptId: isForeignId }) };
-      x = { validate: args, returns: { ...args, blobs: "reference" }, sql: new SqlCache(scope.tables.keys()) };
+      // (Results and rows of `ctx.db.sql` in the app's scope: a stored id that turned out to be another table's must not stop the read.)
+      x = { validate: args, returns: { ...args, ...(args.acceptId ? { tableOfId: anyForeign(args.tableOfId!) } : {}), blobs: "reference" }, sql: new SqlCache(scope.tables.keys()) };
       this.perScope.set(scope, x);
     }
     return x;
@@ -1174,8 +1175,10 @@ class EngineImpl implements Engine {
   private readonly componentValidation: ValidateOptions = { tableOfId: (id) => this.tableOfId(id), blobs: "reference" };
   /** Of the app's tables (and the rows of a named target): an id whose table number this shard does not know is accepted (foreignIds.ts "Unknown numbers"). */
   private readonly appValidation: ValidateOptions = { ...this.componentValidation, acceptId: isForeignId };
-  private docValidation(table: string): ValidateOptions {
-    return table.includes(TABLE_SEP) ? this.componentValidation : this.appValidation;
+  /** Of the app's rows that the replication applier writes: only their source can put a wrong id inside them right. */
+  private readonly copyValidation: ValidateOptions = { ...this.appValidation, tableOfId: anyForeign((id) => this.tableOfId(id)) };
+  private docValidation(table: string, copy: boolean): ValidateOptions {
+    return table.includes(TABLE_SEP) ? this.componentValidation : copy ? this.copyValidation : this.appValidation;
   }
   /** Whether `id` can be one of `table` (physical) as `scope` sees it: the table it names, or none that this shard knows. */
   private mayBeOf(scope: Scope, id: string, table: string | undefined): boolean {
@@ -1284,7 +1287,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, blobs: of ? of.blobs : newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1329,15 +1332,17 @@ class EngineImpl implements Engine {
     /**
      * An id whose table number this shard does not know: no document here has it (foreignIds.ts), and the only ones that
      * may arrive without a new epoch are copies. A point read in each replicated table, so the copy's arrival runs the
-     * query again.
+     * query again, and one of the number (`FOREIGN_NUMBERS`), so another row that tells its table does too.
      */
     const watchUnknown = (id: string): void => {
-      if ((!tx.readSet && !touched) || !isForeignId(id)) return;
-      const { lo, hi } = pointRange([id]);
-      for (const table of (this.replicatedNames ??= replicatedTablesOf(this.manifest))) {
+      const number = tx.unwatched || (!tx.readSet && !touched) ? undefined : convexTableNumber(id);
+      if (number === undefined) return;
+      const watch = (table: string, key: string) => {
         touched?.add(table);
-        tx.readSet?.push({ table, index: "by_id", lo, hi, kind: "db" });
-      }
+        tx.readSet?.push({ table, index: "by_id", ...pointRange([key]), kind: "db" });
+      };
+      for (const table of (this.replicatedNames ??= replicatedTablesOf(this.manifest))) watch(table, id);
+      if (this.replicatedNames.length) watch(FOREIGN_NUMBERS, String(number));
     };
     const getById = (id: string): Doc | null => {
       alive(tx); // a mutation's row cache answers without SQL, also for a `by_id` query built before the end
@@ -1475,7 +1480,7 @@ class EngineImpl implements Engine {
           return rows;
         },
         scoped.sql,
-        scoped.validate,
+        scoped.returns,
       ),
     };
     return { db, getRaw };
@@ -1630,11 +1635,15 @@ class EngineImpl implements Engine {
       if (t.e2ee) {
         // `.e2ee()` (e2ee.ts): no covered field beside `_e2ee`, the envelope's structure, then the schema. Always run,
         // whatever `schemaValidation` says (invariant §2.2.1).
-        const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation(t.name) : null);
+        const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation(t.name, replica) : null);
         if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       } else if (this.manifest.schemaValidation) {
-        const r = validate(writeShapeOf(t.manifest), fields, this.docValidation(t.name));
-        if (!r.ok) throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
+        const shape = writeShapeOf(t.manifest);
+        const r = validate(shape, fields, this.docValidation(t.name, replica));
+        if (!r.ok) {
+          const note = r.message.includes("no member of the union") ? unionIdNote(shape, fields, r.path, (id) => this.tableOfId(id)) : "";
+          throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}${note}`, { path: r.path });
+        }
       }
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {
@@ -2212,6 +2221,8 @@ class EngineImpl implements Engine {
     this.ensureMigrated();
     const name = `projection ${p.name}`;
     const tx = this.tx([]);
+    // (`map` must read only what `from` names; an id of an unknown number is read nowhere, and is no reason to refuse it.)
+    tx.unwatched = true;
     const touched = new Set<string>();
     let value: unknown;
     try {
@@ -2227,7 +2238,7 @@ class EngineImpl implements Engine {
     // An aggregate is read from tables of its own, which change with its table's commits.
     const named = new Set(p.manifest.from.flatMap((t) => [t, ...(this.table(t).aggregates ?? []).map((a) => aggregateTable(t, a.name))]));
     for (const t of touched) if (!named.has(t)) throw new EmberError("InvalidFunction", `${name}: map read ${t}, which from does not name: its changes would not make the row due`);
-    const r = validate(p.value, value, this.scoped(this.scopes.root).validate);
+    const r = validate(p.value, value, this.scoped(this.scopes.root).returns);
     if (!r.ok) throw new EmberError("ValidationError", `${name}: map returned another value than declared: ${r.path}: ${r.message}`, { path: r.path });
     const json = toJSONValue(value);
     const bytes = new TextEncoder().encode(JSON.stringify(json)).length;
@@ -2759,6 +2770,11 @@ class EngineImpl implements Engine {
       x[REPLICA_FOREIGN] = (next?: ForeignIds): ForeignIds | undefined => {
         if (next) {
           st.tx.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, FOREIGN_IDS_META, JSON.stringify(next));
+          for (const n of Object.keys(next.convex ?? {})) {
+            if (this.foreign?.convex?.[n] !== undefined) continue;
+            const doc = { _id: n, _creationTime: st.now } as unknown as Doc;
+            st.changes.set(`${FOREIGN_NUMBERS}:${n}`, { table: FOREIGN_NUMBERS, id: n, before: null, after: doc });
+          }
           this.foreign = next;
         } else this.refreshForeign();
         return this.foreign;

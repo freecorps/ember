@@ -14,6 +14,7 @@ import { config } from "./worker.ts";
 
 const PLANS = 10_001;
 const NOTES = 10_002;
+const ORDERS = 10_003;
 const rnd = seededRandom(803);
 const T0 = 1_700_000_000_000;
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
@@ -21,6 +22,9 @@ const functions = {
   t: {
     plan: query({ args: { id: v.id("plans") }, handler: (ctx: QueryCtx, a: { id: string }) => (ctx.db as any).get(a.id)?.name ?? null }),
     note: query({ args: { id: v.id("notes") }, handler: (ctx: QueryCtx, a: { id: string }) => (ctx.db as any).get(a.id)?.body ?? null }),
+    add: mutation({ args: { name: v.string(), note: v.optional(v.id("notes")) }, handler: (ctx: MutationCtx, a: { name: string }) => (ctx.db as any).insert("plans", a) }),
+    asks: query({ args: { id: v.string() }, handler: (ctx: QueryCtx, a: { id: string }) => (ctx.db as any).normalizeId("notes", a.id) }),
+    names: query({ args: {}, handler: (ctx: QueryCtx) => (ctx.db as any).query("plans").collect().map((p: { name: string }) => p.name) }),
     order: mutation({ args: { plan: v.id("plans") }, handler: (ctx: MutationCtx, a: { plan: string }) => (ctx.db as any).insert("orders", a) }),
     rename: mutation({ args: { id: v.id("plans"), name: v.string() }, handler: (ctx: MutationCtx, a: { id: string; name: string }) => (ctx.db as any).patch(a.id, { name: a.name }) }),
   },
@@ -30,7 +34,7 @@ const cfg: EmberConfig = {
   app: appWithoutScreens,
   schema: defineSchema({
     shards: { team: defineShard({ key: v.string() }) },
-    tables: { plans: defineTable({ name: v.string() }).replicated(), notes: defineTable({ body: v.string() }), orders: defineTable({ plan: v.id("plans") }) },
+    tables: { plans: defineTable({ name: v.string(), note: v.optional(v.id("notes")) }).replicated(), notes: defineTable({ body: v.string() }), orders: defineTable({ plan: v.id("plans") }) },
   }),
   functions,
 };
@@ -96,6 +100,34 @@ describe("ids of a table number the shard does not know", () => {
     // A write in `global:main` reaches it as a delta.
     expect(await call("/api/mutation", { fn: "t:rename", args: { id, name: "max" }, shard: "global:main" })).toMatchObject({ ok: true });
     await pushUntil(async () => (await call("/api/query", { fn: "t:plan", args: { id }, shard })).value === "max");
+    c.close();
+  });
+
+  it("a wrong id that global:main took for a possible one does not stop the copies to a shard that knows its number", async () => {
+    const shard = "team:tenant";
+    expect(await call("/api/_ember/import/begin", { shard, foreignIds: { convex: { [NOTES]: "notes", [ORDERS]: "orders" } }, tables: ["notes"] })).toMatchObject({ ok: true });
+    expect(await call("/api/_ember/import/finish", { shard })).toMatchObject({ ok: true });
+    const add = (args: Record<string, unknown>) => call("/api/mutation", { fn: "t:add", args, shard: "global:main" });
+    const names = async (): Promise<string[]> => (await call("/api/query", { fn: "t:names", args: {}, shard })).value;
+    expect(await add({ name: "first" })).toMatchObject({ ok: true });
+    await pushUntil(async () => (await names()).includes("first"));
+    expect(await add({ name: "wrong", note: makeConvexId(ORDERS, rnd) })).toMatchObject({ ok: true });
+    expect(await add({ name: "after" })).toMatchObject({ ok: true });
+    await pushUntil(async () => (await names()).includes("after"));
+    expect((await names()).filter((x) => ["first", "wrong", "after"].includes(x))).toEqual(["first", "wrong", "after"]);
+  });
+
+  it("a live query that asked whose table an id is hears it when another row tells the number", async () => {
+    const shard = "team:asks";
+    const c = await connect(shard);
+    await hello(c);
+    const id = makeConvexId(PLANS, rnd);
+    c.send({ t: "sub", qid: "a", fn: "t:asks", args: { id } });
+    expect(await c.waitFor(is("snap", (m) => m.qid === "a"))).toMatchObject({ value: id });
+    let seen: unknown = null;
+    void c.waitFor(is("patch", (m) => m.changes.some((x) => x.qid === "a")), 10_000).then((m) => (seen = m));
+    await pushUntil(async () => seen !== null);
+    expect(seen).toMatchObject({ changes: [{ qid: "a", value: null }] });
     c.close();
   });
 

@@ -23,7 +23,7 @@ import { passes } from "./filter.ts";
 import { EmberError } from "./errors.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, flattenFunctions, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
-import { foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
+import { anyForeign, foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import type { IndexKind } from "./indexKinds.ts";
@@ -279,7 +279,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
     throw new EmberError("AsyncHandler", "query handlers must be synchronous");
   }
   if (fn.returns) {
-    const rr = validate(fn.returns, value, { tableOfId, acceptId, blobs: "reference" });
+    const rr = validate(fn.returns, value, { tableOfId: anyForeign(tableOfId), acceptId, blobs: "reference" });
     if (!rr.ok) throw new EmberError("ValidationError", `Invalid return value: ${rr.path}: ${rr.message}`, { path: rr.path });
   }
   return { value, readSet };

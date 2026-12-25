@@ -138,7 +138,10 @@ export function syncBroadcastTargets(db: Db, m: Pick<SchemaManifest, "tables">, 
   }
   ensureBroadcastTables(db);
   const version = replicatedVersion(m);
-  if (rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = 'version'`)[0]?.v === version) return 0;
+  if (rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = 'version'`)[0]?.v === version) {
+    tryParkedOnce(db, now);
+    return 0;
+  }
   return db.transaction(() => {
     let n = 0;
     for (const t of rows(db, `SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
@@ -179,14 +182,34 @@ export function resyncTarget(db: Db, m: Pick<SchemaManifest, "tables">, shard: s
 /** A target parked because it did not know an imported id's table number (#803) gets its resync again this often. */
 const PARKED_RETRY_MS = 60 * 60_000;
 /**
- * What such a refusal says: the applier's own (server replica.ts), and the validation's, of a target from before unknown numbers were accepted.
- * With the target's upgrade, or once the clash is gone, the same resync passes. Any other refusal stays parked until a resync is asked for.
+ * What such a refusal says (parts, in order): the applier's own (server replica.ts), and the validation's, of a target from before unknown
+ * numbers were accepted (a union names no table there). With the target's upgrade, or once the clash is gone, the same resync passes. Any
+ * other refusal stays parked until a resync is asked for.
  */
-const FOREIGN_REFUSALS = ["is not an id of", "got an id of no table"];
+const FOREIGN_REFUSALS = [["replicaApply: ", " is not an id of "], ["got an id of no table"], ["Value matches no member of the union (string)"]];
 /** Between that refusal and a later try's other failure, in `last_error`. */
 const LAST_TRY = "; last try: ";
-const foreignRefusal = (err: string): boolean => FOREIGN_REFUSALS.some((x) => err.includes(x));
-const PARKED_FOREIGN = `(${FOREIGN_REFUSALS.map((x) => `t.last_error LIKE '%${x}%'`).join(" OR ")})`;
+/** After the error of a target that was parked for any other reason when its source first ran this version (`tryParkedOnce`). */
+const ONCE = "; to be tried once more";
+const like = (parts: readonly string[]) => `t.last_error LIKE '%${parts.join("%")}%'`;
+const foreignRefusal = (err: string): boolean => FOREIGN_REFUSALS.some(([a, b]) => err.includes(a!) && (b === undefined || err.includes(b, err.indexOf(a!) + a!.length)));
+const PARKED_FOREIGN = `(${[...FOREIGN_REFUSALS, [ONCE]].map(like).join(" OR ")})`;
+
+/**
+ * The targets that are parked when a source first runs this version get their resync once more: what an earlier version kept may be the
+ * failure that came after the refusal, a lost connection for one. In the order and at the pace of the hourly tries. `parked_once` in the
+ * meta says that it is done; with nothing parked, nothing is written.
+ */
+function tryParkedOnce(db: Db, now: number): void {
+  if (!rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE dead = 1 LIMIT 1`).length) return;
+  if (rows(db, `SELECT 1 AS x FROM ${BROADCAST_META} WHERE k = 'parked_once'`).length) return;
+  db.transaction(() => {
+    db.exec(`UPDATE ${BROADCAST_TARGETS} AS t SET last_error = coalesce(last_error, '') || ?, next_at = ? WHERE dead = 1 AND NOT coalesce(${PARKED_FOREIGN}, 0)`, ONCE, now);
+    db.exec(`INSERT INTO ${BROADCAST_META} (k, v) VALUES ('parked_once', '1')`);
+  });
+}
+/** Whether the target answered (`<code>: <message>`, shard.ts `drainReplicated`), and not that it could not be reached. */
+const answered = (err: string): boolean => /^\w+: /.test(err);
 
 const DUE = `((dead = 0 AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${BROADCAST_LOG} l WHERE l.seq > t.scan_seq))) OR (dead = 1 AND ${PARKED_FOREIGN}))`;
 
@@ -329,7 +352,9 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     const attempts = t.attempts + 1;
     if (t.dead) {
       // One try, and it stays parked. Another failure (the target is down) does not replace what it is parked for, or this would be its last try.
-      const why = (t.last_error ?? "").split(LAST_TRY)[0]!;
+      let why = (t.last_error ?? "").split(LAST_TRY)[0]!;
+      // (Its one try was that of a target that could not be reached: it is still to come.)
+      if (answered(err)) why = why.replace(ONCE, "");
       const text = foreignRefusal(err) ? err : `${why}${LAST_TRY}${err}`;
       db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, next_at = ?, last_error = ? WHERE target = ? AND dead = 1`, attempts, Date.now() + PARKED_RETRY_MS, text, t.target);
       return;
