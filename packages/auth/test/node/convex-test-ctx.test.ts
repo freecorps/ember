@@ -748,6 +748,22 @@ describe("what several Auth shards refuse", () => {
   });
 });
 
+it("a row that a hook writes: an integer id never given before, though the newest row is gone", async () => {
+  const hook = async () => {
+    const at = (await getCurrentAdapter(undefined as never)) as { create(o: object): Promise<{ id: unknown }> };
+    made.push((await at.create({ model: "organization", data: { name: "new", slug: `new${made.length}`, createdAt: new Date() } })).id);
+  };
+  const made: unknown[] = [];
+  const own = config({}, { databaseHooks: { user: { update: { before: hook } } }, advanced: { database: { generateId: "serial" } } });
+  const w = start({ "../ember/auth.config.ts": { default: own } });
+  const { id, ana } = await world(w);
+  const gone = await w.create("organization", org("gone"));
+  await w.t.mutation(w.adapter.deleteOne, { input: { model: "organization", where: [{ field: "_id", value: gone }] } });
+  for (const name of ["A", "B"]) await w.admin(undefined, "user", "update", by("id", ana), { name });
+  expect([id, gone, ...made]).toEqual(["1", "2", "3", "4"]);
+  expect(await w.create("organization", org("last"))).toBe("5");
+});
+
 describe("what production does after a write, and a test does not", () => {
   it("the profile sync and the session events: said once", async () => {
     const warned = mute("warn");
