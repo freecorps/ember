@@ -94,6 +94,7 @@ import { useFlag } from "@freecorps/ember-flags/react";
 import { connect, embedPage, type DashboardBridge } from "@freecorps/ember-dashboard-sdk";
 import { EmberProvider, useMutation, useQuery } from "@freecorps/ember-react";
 import { EmberAuthProvider } from "@freecorps/ember-auth/react";
+import { register as registerAuth, type BetterAuthTestApi } from "@freecorps/ember-auth/test";
 import { emberAuthReactStart, keepTokenPrivate } from "@freecorps/ember-auth/react-start";
 import { ConvexProviderWithAuth, ConvexReactClient, useQuery as useConvexQuery, usePaginatedQuery } from "@freecorps/ember-convex-compat/react";
 import { ConvexHttpClient } from "@freecorps/ember-convex-compat/browser";
@@ -120,6 +121,7 @@ export const online = (): readonly { user: string | null; state: { name: string 
 export const fresh = (): boolean => useFlag("newCheckout", false);
 export const embedded = (): Promise<number> => { const dash: DashboardBridge = connect(); return dash.query<number>("lib:count", {}); };
 export const useGeneralAsOnConvex = (): FunctionReturnType<typeof api.messages.count> | undefined => useConvexQuery(api.messages.count, { channel: "general" } satisfies FunctionArgs<typeof api.messages.count>);
+export const authApi: (t: Parameters<typeof registerAuth>[0]) => BetterAuthTestApi = registerAuth;
 export const start = [EmberAuthProvider, emberAuthReactStart, keepTokenPrivate] as const;
 export const convexNames = [ConvexProviderWithAuth, ConvexReactClient, usePaginatedQuery, ConvexHttpClient, ConvexQueryClient, convexQuery, ConvexError] as const;
 export type ConvexAuthClient = AuthClient;
@@ -333,6 +335,18 @@ try {
        if (se.sentry?.name !== "sentry" || typeof se.parseEnvelope !== "function" || typeof se.symbolicate !== "function" || typeof se.sentryErrorReporter !== "function" || typeof sc.init !== "function" || typeof sc.captureException !== "function") throw new Error("missing sentry exports");
        const env = se.parseEnvelope(se.serializeEnvelope({ event_id: "a" }, [{ header: { type: "event" }, payload: { message: "m" } }]));
        if (env.items.length !== 1 || env.items[0].header.type !== "event") throw new Error("sentry envelope round trip");`,
+    ),
+    nodeCheck(
+      "auth/test on node: convexTest over the auth database, with ember-runtime/auth-replicas",
+      `const { convexTest } = await import("@freecorps/ember-testing/convex-test");
+       const { register } = await import("@freecorps/ember-auth/test");
+       const { defineAuth } = await import("@freecorps/ember-auth");
+       const { defineSchema } = await import("@freecorps/ember-server");
+       const t = convexTest(defineSchema({ tables: {} }), { "../ember/_generated/api.js": {}, "../ember/auth.config.js": { default: defineAuth({ emailAndPassword: { enabled: true } }) } });
+       const { adapter } = register(t);
+       const user = await t.mutation(adapter.create, { input: { model: "user", data: { name: "Ana", email: "ana@x.test", emailVerified: true, createdAt: 1, updatedAt: 1 } } });
+       if ((await t.query(adapter.findOne, { model: "user" }))?._id !== user._id || user.createdAt !== 1) throw new Error("missing auth/test exports");
+       t.close();`,
     ),
     nodeCheck(
       "convex-compat on node: every entry",

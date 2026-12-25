@@ -103,6 +103,7 @@ On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/e
 | `@freecorps/ember-auth/react` | `EmberAuthProvider`, `useBetterAuthToken`: the browser's tokens from a Better Auth React client |
 | `@freecorps/ember-auth/reserved-tables` | `RESERVED_AUTH_TABLES`, `isReservedAuthTable`: the table names an app may not use with auth, with no Better Auth in its import graph: what `ember codegen` and `ember migrate convex` share |
 | `@freecorps/ember-auth/session-lookup` | `signSessionLookup` / `verifySessionLookupRequest`: the origin side of the signed session check a backend you are moving away from answers |
+| `@freecorps/ember-auth/test` | `register(t)`: Better Auth's rows in a `convexTest` ([below](#testing-a-suite-that-comes-from-convex)) |
 
 ## TanStack Start
 
@@ -523,6 +524,61 @@ holding every plugin, fakes for the third parties in the same isolate (`fakes.ts
 and tests that drive HTTP as a browser would. Each test ends by checking the Ember JWT in a shard (`ctx.auth`) and
 what reached the profile outbox. `schema.test.ts` checks that the tables codegen sees are the ones the `Auth` object
 migrated, and that secret fields are hidden.
+
+## Testing: a suite that comes from Convex
+
+`@freecorps/ember-auth/test` has the names of `@convex-dev/better-auth/test` (0.13.1), for the `convexTest` of
+[`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme):
+
+```ts
+import { register } from "@freecorps/ember-auth/test";
+import { convexTest } from "@freecorps/ember-testing/convex-test";
+import schema from "../ember/schema";
+
+const t = convexTest(schema, import.meta.glob("../ember/**/*.ts"));
+const { adapter } = register(t); // before the first call of t
+const now = Date.now();
+const user = await t.run((ctx) =>
+  ctx.runMutation(adapter.create, { input: { model: "user", data: { name: "Ana", email: "ana@gym.test", emailVerified: true, createdAt: now, updatedAt: now } } }),
+);
+```
+
+It opens an auth database for the test, with the tables of the `ember/auth.config.ts` among the modules. It runs in
+Node, and needs `@freecorps/ember-runtime` installed (`bun add @freecorps/ember-runtime`).
+
+- **The calls** are `create`, `findOne`, `findMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`, `consumeOne`
+  and `incrementOne`, with Convex's arguments and documents: `_id` and `_creationTime`, no `id`, dates as numbers. As in
+  Convex's adapter, no default, transform or database hook of Better Auth runs, so give every required field.
+- **Secret fields are answered** (`token`, `password`), as on Convex. `ctx.authAdmin`, the `auth:*` tables and the
+  triggers never have them.
+- **Only the test's own code may call it**: `t.query`, `t.mutation`, `t.run`, and a function given to `t.query`,
+  `t.mutation` or `t.action`. The app's functions have `ctx.authCommands` and `ctx.authAdmin` instead.
+- **An organization's rows are in its shard when the call ends** (`ember.replicate`), and the app's triggers have run
+  there. Within a `t.run` the shard gets them when the run ends. If the suite also calls the trigger's function by hand,
+  it runs twice: remove that call.
+- **`t.withIdentity({ subject, sessionId })`** of a session that the test wrote has the claims of Ember's token: `org`
+  (the active organization), `sid`, `email` and those of `ember.claims`. A claim you give wins, also `org: undefined`.
+
+What differs from Convex:
+
+- **A trigger that throws does not undo the write.** The call rejects with the trigger's error, and says that the auth row
+  was kept: on Ember the trigger runs after the write, in another object. The row then holds back the organization's
+  later ones, whose calls reject too, until the test does one of two things: change the row (`updateOne`) to one that the
+  trigger takes, or delete it (`deleteOne`). The shard gets the row as it is then, not the versions that it refused.
+- **A user who is in no organization reaches no shard**, so a trigger on `auth:user` does not run for them until they
+  become a member. The console says so, once per test.
+- **The tables have references.** A `member` of a user that does not exist is refused, and deleting a user deletes their
+  sessions, accounts and memberships. A second `member` row of one person in one organization is refused too, as in
+  production.
+- **`onCreateHandle`, `onUpdateHandle` and `onDeleteHandle` are refused**: triggers are in `ember/triggers.ts`.
+- **The order of rows.** Without `sortBy` they come in the order they were written; Convex's may come in the order of an
+  index. With a `sortBy` that no index of the component serves they come sorted; Convex's come unsorted, with
+  `unservedSort` in the answer.
+- **A page has `numItems` rows while there are as many.** Convex's may have fewer, or none, when a filter that no index
+  serves reads more than 200 rows for it: go on until `isDone`, as there.
+- **A field set to `null` is absent** in the document that comes back, and `gte null` and `lte null`, which on Convex tell
+  the two apart, are refused. So is a date with a fraction of a millisecond, which Ember's tables do not hold.
+- `updateOne` that finds no row answers `null`, as 0.13.1 does; versions up to 0.12.7 threw.
 
 ## Worth knowing
 
