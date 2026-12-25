@@ -51,11 +51,27 @@ describe("the row of an item, in a helper", () => {
     ["by a parameter", `async function add(ctx: MutationCtx, y: Doc<"docs">) { ${UP.replace("ROW", "y")} }`, "await add(ctx, d);"],
     ["by a rest parameter", `async function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { ${UP.replace("ROW", "ys[0]!")} }`, "await add(ctx, d);"],
     ["by a rest parameter that is gone over", `async function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { for (const y of ys) { ${UP.replace("ROW", "y")} } }`, "await add(ctx, d);"],
+    ["by a rest parameter that is counted, and spread into a call", `const many = (...xs: unknown[]) => xs.length;\nasync function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { if (ys.length > 9 || many(...ys) > 9) return; ${UP.replace("ROW", "ys[0]!")} }`, "await add(ctx, d);"],
   ])("%s is its own", (_, help, body) => expect(items(help, body)).toEqual([]));
   it.each([
     ["of a rest parameter that has another row too", `async function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { for (const y of ys) { ${UP.replace("ROW", "y")} } }`, "await add(ctx, d, rows[0]!);"],
     ["after others that are spread", `async function add(ctx: MutationCtx, y: Doc<"docs">, z: Doc<"docs">) { void y; ${UP.replace("ROW", "z")} }`, "await add(ctx, ...([rows[0]!] as [Doc<'docs'>]), rows[0]!);"],
   ])("%s may be shared", (_, help, body) => expect(items(help, body)).toHaveLength(1));
+  // (`DESK`: one row for all the elements.)
+  const other = (by: string) => said({ "a.ts": list(`const DESK = { _id: "desk" } as Doc<"docs">;\nconst fill = (xs: Doc<"docs">[]) => { xs[0] = DESK; };\nasync function add(ctx: MutationCtx, ...ys: Doc<"docs">[]) { void fill; ${by} ${UP.replace("ROW", "ys[0]!")} }`, "await add(ctx, d);") }).items;
+  it.each([
+    ["another row is put in", "ys[0] = DESK;"],
+    ["its places are changed", "ys.reverse();"],
+    ["a function fills it", "fill(ys);"],
+    ["it has another name", "const zs = ys; zs[0] = DESK;"],
+  ])("a rest parameter does not have the element alone where %s: its read has an item", (_, by) =>
+    expect(other(by).filter((m) => m.startsWith("review parallel-writes f: `ctx.db.get(ys[0]!._id)` reads "))).toHaveLength(1));
+  it.each([
+    ["is put before the others", "ys.unshift(DESK);"],
+    ["takes the place of one", "ys.splice(0, 1, DESK);"],
+    ["is put in by a pattern", "[ys[0]] = [DESK];"],
+    ["is put in by a loop", "for (ys[0] of [DESK]) break;"],
+  ])("nor where another row %s: the function stays async", (_, by) => expect(other(by).filter((m) => m.startsWith("manual async-handler mutation f "))).toHaveLength(1));
   it("a table that is not known is not said to be another one", () => {
     const [item, ...more] = items("", 'const o: any = await ctx.db.get((d as any).other); await ctx.db.insert("audit", { note: o.body } as any); await ctx.db.insert("docs", { body: "a" } as any);');
     expect(more).toEqual([]);

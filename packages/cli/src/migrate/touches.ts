@@ -2848,6 +2848,18 @@ export class Database {
     return dbTable(this.a.checker, segs[2]!, x.arguments) ?? ALL;
   }
 
+  /** Whether the rest parameter `p` has what it was given all along: each use of it is `p[i]` or `p.length`, read, `for (const x of p)`, or `f(...p)`. */
+  private isAsGiven(p: ts.ParameterDeclaration): boolean {
+    return this.a.refsOf(p).every((r) => {
+      if (r === p.name) return true;
+      const x = outerOf(r);
+      const by = x.parent;
+      if (ts.isForOfStatement(by)) return by.expression === x;
+      if (ts.isSpreadElement(by)) return ts.isCallExpression(by.parent);
+      const isPart = (ts.isElementAccessExpression(by) || (ts.isPropertyAccessExpression(by) && by.name.text === "length")) && by.expression === x;
+      return isPart && writeOf(outerOf(by) as ts.Expression) === undefined && !(ts.isCallExpression(outerOf(by).parent) && (outerOf(by).parent as ts.CallExpression).expression === outerOf(by));
+    });
+  }
   /**
    * What `each`, that runs for every element of a list, does with a row that another element may write: a query of a table
    * that it also writes, or a `get` or a write by an id that is not the element, nor its own `_id` (`line.product`: two
@@ -2900,7 +2912,7 @@ export class Database {
               if (spread >= 0 && spread <= i) return; // (Which argument it is, is not known.)
               if (!p.dotDotDotToken) isMine(args[i]) && rowIn(p, to);
               // (`...lines`, of the element alone: each of them is it.)
-              else if (spread < 0 && args.length > i && args.slice(i).every(isMine) && !this.a.reassigned(p)) to.add(p);
+              else if (spread < 0 && args.length > i && args.slice(i).every(isMine) && this.isAsGiven(p)) to.add(p);
             });
             run(g, to);
           } else if (!segs) for (const h of this.a.handedTo(n.expression) ?? []) if (h.body) hits.push(...this.sharedRead(h, isMine(n.arguments[0]), asked));
