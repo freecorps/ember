@@ -40,6 +40,7 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
     "MigrationRefused MigrationFailed StorageFormatTooNew RuntimeSchemaTooNew TransactionGuardOff",
   401: "unauthenticated",
   413: "too_large",
+  429: "auth_unavailable",
   503: "auth_unavailable Unavailable",
 };
 

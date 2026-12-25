@@ -27,6 +27,11 @@ export interface AuthSettings {
    */
   sessionsWithoutClaims?: boolean;
   /**
+   * With `from`: how many session tokens of one client address the origin may refuse within a minute, before no more of that address are asked
+   * about until the minute is over (HTTP 429). Default 120; false: no limit. Counted in each isolate: a brake, not a guarantee (#674).
+   */
+  refusedChecksPerMinute?: number | false;
+  /**
    * With `from`: the issuer (`iss`) of the origin's JWTs, when it is not the origin of `from`: Better Auth's `jwt.issuer`, or
    * the origin served under another hostname than its own. A credential of another issuer is refused (#651).
    */
@@ -281,6 +286,8 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
       if (extra.length) fail(`${at}.sessionLookup: unknown key ${extra[0]}`);
     }
     if (o.sessionsWithoutClaims !== undefined && typeof o.sessionsWithoutClaims !== "boolean") fail(`${at}.sessionsWithoutClaims must be a boolean`);
+    const r = o.refusedChecksPerMinute;
+    if (r !== undefined && r !== false && !(typeof r === "number" && Number.isInteger(r) && r >= 1 && r <= 1_000_000)) fail(`${at}.refusedChecksPerMinute must be an integer from 1 to 1000000, or false for no limit`);
     if (o.issuer !== undefined && (typeof o.issuer !== "string" || !/^\S{1,2048}$/.test(o.issuer))) fail(`${at}.issuer must be the issuer of auth.from's JWTs, as in their "iss"`);
     if (o.syncShard !== undefined && (typeof o.syncShard !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}:\S{1,190}$/.test(o.syncShard)))
       fail(`${at}.syncShard must be a shard name <kind>:<key>`);
