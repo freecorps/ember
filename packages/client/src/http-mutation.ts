@@ -32,7 +32,7 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
   400:
     // The Worker's own, and a plain `throw` of the function (its transaction is undone).
     "bad_request bad_shard unauthenticated Error " +
-    "Unauthenticated WrongShard FunctionNotFound InvalidFunction AsyncHandler ValidationError NotFound DocumentExists DocumentTooLarge BlobTooLarge BlobRefUnknown BlobBacklogFull " +
+    "Unauthenticated WrongShard FunctionNotFound InvalidFunction AsyncHandler ValidationError NotFound DocumentExists DocumentTooLarge BlobTooLarge BlobRefUnknown E2eeBodyConflict BlobBacklogFull " +
     "TooManyReads TooManyDocumentsRead TooManyBytesRead TooManyWrites TooManyBytesWritten LimitExceeded QueryError InvalidCursor " +
     "IndexNotReady PrivateSql ReadOnlyTable FileNotFound FileInUse EnvNotPublic TokenSecretMissing TriggerLoop InvalidTxnState " +
     "TxnStateFlushed TxnStateRolledBack CommandNotRoutable CommandKeyReused ResultNotEncodable SchemaError Unavailable " +

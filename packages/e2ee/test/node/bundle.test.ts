@@ -73,6 +73,11 @@ async function bundle(entry: string) {
  * #514: every entry reaches `v`, and /custody had 116 B left on CI. Entries that never read the envelope's validator or
  *   `paginationOptsValidator` now leave them out. The minified bytes are the same on macOS and on CI: only gzip differs,
  *   up to 1.1% larger there, so elsewhere than on Linux a size counts 1% more against its ceiling.
+ * #244 slice 5 (`v.blob()` in an `.e2ee()` table), on macOS: /blobs is new, 20 274 B (sealing and opening a body with
+ *   /files' format, the refused calls of the offline store): 22 KiB. /client 64 335 B (the hook points for it: the
+ *   reference beside `_e2ee`, `_e2ee.bodies`, the checks that a key is in no clear argument), past 63 KiB -> 63.5 KiB (0.1% left
+ *   with the 1%). /offline 12 910 B (its hook points, and the order of restored calls, #782), past 12.5 KiB -> 12.75 KiB
+ *   (0.3% left). An app without such a field does not load /blobs.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -91,14 +96,15 @@ const CEILINGS = {
   pairing: 54 * KiB,
   backup: 58 * KiB,
   rn: 48 * KiB,
-  client: 63 * KiB,
+  client: 63.5 * KiB,
   multitab: 41 * KiB,
   migrations: 72 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 12.5 * KiB,
+  offline: 12.75 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,
+  blobs: 22 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -136,6 +142,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/multitab", `export * from "@freecorps/ember-e2ee/multitab";`, CEILINGS.multitab],
     ["@freecorps/ember-e2ee/migrations (everything)", `export * from "@freecorps/ember-e2ee/migrations";`, CEILINGS.migrations],
     ["@freecorps/ember-e2ee/blind-index", `export * from "@freecorps/ember-e2ee/blind-index";`, CEILINGS.blindIndex],
+    ["@freecorps/ember-e2ee/blobs", `export * from "@freecorps/ember-e2ee/blobs";`, CEILINGS.blobs],
     ["@freecorps/ember-e2ee/offline", `export * from "@freecorps/ember-e2ee/offline";`, CEILINGS.offline],
     ["@freecorps/ember-e2ee/search (everything)", `export * from "@freecorps/ember-e2ee/search";`, CEILINGS.search],
     ["@freecorps/ember-e2ee/search/worker", `export * from "@freecorps/ember-e2ee/search/worker";`, CEILINGS.searchWorker],

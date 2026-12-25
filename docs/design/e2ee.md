@@ -205,7 +205,7 @@ export type E2eeTableConfig<F extends string = string> = {
      - If `mode === "optional"` → normal validation against the full table validator.
    - `doc` with `_e2ee`:
      - Validates `_e2ee` against the `E2eeEnvelope` shape.
-     - **Forbids** the presence of any `.e2ee()`-covered field in plaintext on the document (if present → `EmberError("ValidationError", "e2ee: plaintext fields not allowed alongside _e2ee")`).
+     - **Forbids** the presence of any `.e2ee()`-covered field in plaintext on the document (if present → `EmberError("ValidationError", "e2ee: plaintext fields not allowed alongside _e2ee")`). The one exception is a `v.blob()` field: it holds the reference to a body that the client sealed, and the envelope names it in `bodies` (blob-fields.md §10).
      - Validates all **unencrypted** fields normally (required/optional/refinements).
      - On `patch(id, partial)`: if the stored document has `_e2ee`, allows updating plaintext metadata (e.g., `folder`, `readAt`) **without** re-encrypting `_e2ee`; to change encrypted fields, the client sends the complete new `_e2ee`. Rejects a `patch` attempting to set an encryptable field in plaintext on a doc that has `_e2ee` (unless it is an explicit `replace` removing `_e2ee` in `optional` mode).
 3. **File refcounting (`packages/server/src/files.ts`):**

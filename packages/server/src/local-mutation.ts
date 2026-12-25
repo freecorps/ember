@@ -22,7 +22,8 @@ import type { ForeignIds } from "./foreignIds.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
-import { blobPlan, mapBlobs, shapeHasBlobs } from "./blobs.ts";
+import { bodyAt, checkBodies, keptBodies } from "./e2ee-bodies.ts";
+import { blobPlan, mapBlobs, noteBodies, shapeHasBlobs, type KnownBodies } from "./blobs.ts";
 import { shapeHasFiles } from "./files.ts";
 import { decodeRow, tableLayout } from "./layout.ts";
 import { localIds, OFFLINE_UNSUPPORTED, type LocalReader, type LocalRowChange, type LocalSchema } from "./local.ts";
@@ -197,6 +198,18 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     }
     return t;
   };
+  /** The table's plan when it has a `v.blob()` among its encrypted fields, whose rules a write then follows as on the server (e2ee-bodies.ts). */
+  const sealedBodies = (name: string): E2eeWritePlan | undefined => {
+    const plan = (table(name), plans.get(name));
+    return plan?.bodies.size ? plan : undefined;
+  };
+  const known: KnownBodies = new Map();
+  /** `doc`, its sealed bodies noted: a write may keep or copy those of the documents this call has read. */
+  const saw = (name: string, doc: Doc): Doc => {
+    const plan = sealedBodies(name);
+    if (plan) noteBodies(known, blobPlan([plan.document])!, doc, (path) => bodyAt(doc, path, plan.bodies));
+    return doc;
+  };
   const readSet: ReadSet = [];
   const getById = (id: string): Doc | null => {
     if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
@@ -204,6 +217,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     if (!t) return null;
     const doc = layer.get(t, id);
     count(doc ? 1 : 0);
+    if (doc) saw(t, doc);
     // (The handler's own: this one is the overlay's, whose changes the queries then read.)
     return handOver(doc) as Doc | null;
   };
@@ -212,13 +226,13 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       const rows = layer.scan(t.name, index, lo, hi, asc, n);
       count(rows.length);
       // (Named: `key` is a getter of the class of a SQL row, which a spread leaves out.)
-      return rows.map((r) => ({ key: r.key, doc: handOver(r.doc) as Doc }));
+      return rows.map((r) => ({ key: r.key, doc: handOver(saw(t.name, r.doc)) as Doc }));
     },
     pluginQuery: (kind, t, spec, arg) => {
       if (!layer.pluginQuery) throw unsupported(`${kind.kind} index ${t.name}.${spec.name}`);
       const out = layer.pluginQuery(t.name, kind, spec, arg);
       count(out.docs.length);
-      return { ...out, docs: out.docs.map((d) => handOver(d) as (typeof out.docs)[number]) };
+      return { ...out, docs: out.docs.map((d) => handOver(saw(t.name, d as Doc)) as (typeof out.docs)[number]) };
     },
     table,
     readSet,
@@ -273,7 +287,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const t = typeof id === "string" ? tableOfId(id) : undefined;
     const doc = t ? layer.get(t, id) : null;
     if (!t || !doc) throw new EmberError("NotFound", `Document ${id} not found`);
-    return { table: t, doc };
+    return { table: t, doc: saw(t, doc) };
   };
   let lastCreationTime = o.lastCreationTime ?? 0;
   const named = (args: IArguments, most: 2 | 3) => isTableFirst(args, most, (t) => Object.hasOwn(m.tables, t));
@@ -282,17 +296,25 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const cur = current(id);
     const { _id, _creationTime, ...old } = cur.doc;
     const fields: Record<string, unknown> = { ...old };
-    for (const [k, x] of Object.entries(withPendingBlobs(cur.table, checkFields(value, cur.doc, cur.table, true)))) {
+    const given = checkFields(value, cur.doc, cur.table, true);
+    const sealed = sealedBodies(cur.table);
+    if (sealed) keptBodies(sealed, given, cur.doc);
+    for (const [k, x] of Object.entries(withPendingBlobs(cur.table, given))) {
       if (x === undefined) delete fields[k];
       else fields[k] = x;
     }
     checkDoc(cur.table, fields);
+    if (sealed) checkBodies(sealed, id, cur.doc, given, fields, known);
     layer.put(cur.table, normalize(cur.table, _id as string, _creationTime as number, fields));
   };
   const replace = (id: string, value: unknown): void => {
     const cur = current(id);
-    const fields = Object.fromEntries(Object.entries(withPendingBlobs(cur.table, checkFields(value, cur.doc, cur.table))).filter(([, x]) => x !== undefined));
+    const given = checkFields(value, cur.doc, cur.table);
+    const sealed = sealedBodies(cur.table);
+    const kept = sealed && keptBodies(sealed, given, cur.doc);
+    const fields = { ...Object.fromEntries(Object.entries(withPendingBlobs(cur.table, given)).filter(([, x]) => x !== undefined)), ...kept };
     checkDoc(cur.table, fields);
+    if (sealed) checkBodies(sealed, id, cur.doc, given, fields, known);
     layer.put(cur.table, normalize(cur.table, cur.doc._id as string, cur.doc._creationTime as number, fields));
   };
   const remove = (id: string): void => layer.remove(current(id).table, id);
@@ -311,8 +333,12 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     },
     insert: (name: string, value: unknown, options?: { id?: string }): string => {
       const fieldsOf = (x: unknown) => {
-        const f = withPendingBlobs(name, checkFields(x, undefined, name));
+        const given = checkFields(x, undefined, name);
+        const sealed = sealedBodies(name);
+        if (sealed) keptBodies(sealed, given, undefined);
+        const f = withPendingBlobs(name, given);
         checkDoc(name, f);
+        if (sealed) checkBodies(sealed, undefined, undefined, given, f, known);
         return f;
       };
       if (options?.id !== undefined) {

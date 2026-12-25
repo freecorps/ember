@@ -55,7 +55,8 @@ function e2eeGuard(manifest: () => SchemaManifest, table: string, stored: Record
   } else {
     for (const k of Object.keys(next)) if (special(k)) refuse(`${k} cannot be written`);
   }
-  if (sealed) for (const f of e2ee.fields) if (next[f] !== undefined) refuse(`${f} is encrypted in this document`);
+  // (The one it may hold beside `_e2ee` is the reference to a sealed `v.blob()`: as it is, or not at all.)
+  if (sealed) for (const f of e2ee.fields) if (next[f] !== undefined && !same(stored?.[f], next[f])) refuse(`${f} is encrypted in this document`);
 }
 
 /** The `_ember` module, bound to the composed schema. */

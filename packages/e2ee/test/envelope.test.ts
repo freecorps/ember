@@ -248,6 +248,23 @@ describe("sealing", () => {
   });
 });
 
+describe("the names of sealed bodies (`bodies`)", () => {
+  it("go in clear, are copied, and only an id of 16 bytes is one", async () => {
+    const doc = { shard: "org:a", table: "t", docId: "t_1" };
+    const key = { wkm: "scope-aes-gcm", scopeKey: randomBytes(32) } as const;
+    const bodies: Record<string, string> = { body: "A".repeat(22) };
+    const envelope = await sealEnvelope({ ...base, doc, key, fields: { x: 1 }, bodies });
+    bodies.body = "B";
+    expect(envelope.bodies).toEqual({ body: "A".repeat(22) });
+    expect(isE2eeEnvelope(envelope)).toBe(true);
+    expect((await openEnvelope({ doc, envelope, key })).fields).toEqual({ x: 1 });
+    for (const name of ["", "A".repeat(21), `${"A".repeat(21)}B`, "A".repeat(23), "+".repeat(22), 1, ["A".repeat(22)]]) {
+      await expect(sealEnvelope({ ...base, doc, key, fields: { x: 1 }, bodies: { body: name as string } })).rejects.toMatchObject({ code: "E2eeInvalidInput" });
+      await expect(openEnvelope({ doc, envelope: { ...envelope, bodies: { body: name as string } }, key })).rejects.toMatchObject({ code: "E2eeInvalidEnvelope" });
+    }
+  });
+});
+
 describe("@freecorps/ember-e2ee/seal (zero-access)", () => {
   it.each(["hpke-x25519", "hpke-x25519-mlkem768"] as const)("%s: seals with the public key only; opens with the secret key", async (wkm) => {
     const kp = generateHpkeKeyPair(wkm === "hpke-x25519" ? HPKE_CLASSIC : HPKE_PQ_HYBRID);
