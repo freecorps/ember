@@ -112,6 +112,11 @@ All tables live in the shard of whoever calls, next to the app's tables:
 | `messages` | `order` (one per prompt), `stepOrder`, `role` (user/assistant/tool/system), `parts`, `text`, `status`, `model`, `provider`, `usage`, `finishReason`, `error` |
 | `deltas` | `message`, `seq`, `text`, `reasoning`: batches of text (and reasoning) still being streamed |
 
+Two replies to one prompt (`sendMessage` without a new one, while the first still runs) have the same `order`, and take
+turns in it: each step gets the next free `stepOrder`, so the steps of one may stand between those of the other. The model
+is always given a tool's results right after the step that called it, and never a step's call without its result (it is
+still running, or was stopped). Messages that your app saved are given as they are, in the order they were saved.
+
 **Parts:**
 - `text` and `reasoning`
 - `tool-call` (`toolCallId`, `toolName`, `args`)
