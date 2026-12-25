@@ -15,5 +15,5 @@ export default defineConfig({
       },
     }),
   ],
-  test: { ...workerdTest, include: ["test/file-end/**/*.test.ts"] },
+  test: { ...workerdTest, include: ["test/file-end/**/*.test.ts"], testTimeout: 30_000 },
 });

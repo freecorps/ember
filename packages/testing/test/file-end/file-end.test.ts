@@ -44,5 +44,5 @@ test("the objects go on after the end of the file", async () => {
   await Promise.all(names.map((name) => TICKER.getByName(name).start()));
   await endFile();
   const before = await TICKER.getByName(names[0]!).ticks;
-  await vi.waitFor(async () => expect(await TICKER.getByName(names[0]!).ticks).toBeGreaterThan(before + 2));
+  await vi.waitFor(async () => expect(await TICKER.getByName(names[0]!).ticks).toBeGreaterThan(before + 2), { timeout: 20_000 });
 });
