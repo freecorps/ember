@@ -5,7 +5,6 @@
 //   Field names starting with "$" are rejected by validation, so tags cannot collide with user data.
 // - JSON Schema of a Shape (for OpenAPI / tooling), describing the wire form.
 
-import { builtIn } from "./built-in.ts";
 import { literalValue, type Shape } from "./shape.ts";
 import { isPlainObject } from "./validate.ts";
 
@@ -89,6 +88,21 @@ export function base64ToBytes(s: string): Uint8Array {
   return out;
 }
 
+/** `out[k] = value`, a "__proto__" key too: it is data (JSON.parse and JSON.stringify take it as such), never a prototype. */
+function put(out: object, k: string, value: unknown): void {
+  if (k === "__proto__") Object.defineProperty(out, k, { value, enumerable: true, writable: true, configurable: true });
+  else (out as Record<string, unknown>)[k] = value;
+}
+
+/**
+ * The name of a built-in that is no Ember value ("Date", "Map", "ArrayBuffer", "Promise", ...): its data is not in its
+ * fields, so JSON would make `{}` of it. "" for anything else: an object of an app's class is its own fields as JSON.
+ */
+function builtIn(x: object): string {
+  const name = isPlainObject(x) ? "Object" : Object.prototype.toString.call(x).slice(8, -1);
+  return name === "Object" ? "" : name;
+}
+
 /**
  * Ember value -> JSON-safe value (tags for bigint, bytes and non-finite / negative-zero numbers). Throws for what JSON
  * does not carry (`unencodable` says where it is): a function, a symbol, a `Date`, a `Map`, a `Set`, an `ArrayBuffer` or another built-in.
@@ -114,9 +128,7 @@ export function toJSONValue(x: unknown): JSONValue {
       const out: Record<string, JSONValue> = {};
       for (const [k, item] of Object.entries(x)) {
         if (item === undefined) continue;
-        // A "__proto__" key is data (JSON.stringify writes it), never the copy's prototype.
-        if (k === "__proto__") Object.defineProperty(out, k, { value: toJSONValue(item), enumerable: true, writable: true, configurable: true });
-        else out[k] = toJSONValue(item);
+        put(out, k, toJSONValue(item));
       }
       return out;
     }
@@ -133,9 +145,7 @@ export function fromJSONValue(x: unknown): unknown {
   if (tag !== NOT_A_TAG) return tag;
   const out: Record<string, unknown> = {};
   for (const [k, item] of Object.entries(x)) {
-    // A "__proto__" key is data (as JSON.parse made it), never the object's prototype.
-    if (k === "__proto__") Object.defineProperty(out, k, { value: fromJSONValue(item), enumerable: true, writable: true, configurable: true });
-    else out[k] = fromJSONValue(item);
+    put(out, k, fromJSONValue(item));
   }
   return out;
 }
@@ -183,9 +193,7 @@ function reviveInPlace(x: unknown): unknown {
     if (typeof item !== "object" || item === null) continue;
     const r = reviveInPlace(item);
     if (r === item) continue;
-    // A "__proto__" key is data (as JSON.parse made it), never the object's prototype.
-    if (k === "__proto__") Object.defineProperty(o, k, { value: r, enumerable: true, writable: true, configurable: true });
-    else o[k] = r;
+    put(o, k, r);
   }
   return o;
 }
@@ -327,6 +335,61 @@ function stableJson(x: unknown): string {
     default:
       throw new Error(`Cannot convert ${typeof x} to JSON`);
   }
+}
+
+// ---------------------------------------------------------------------------------------------- what is refused
+//
+// Apart from the encoders, which only name it: most bundles never say where it is, and carry none of this.
+
+const INSTEAD: Record<string, string> = {
+  Date: "its getTime() or toISOString()",
+  Map: "Object.fromEntries(map) or [...map]",
+  Set: "[...set]",
+  ArrayBuffer: "new Uint8Array(buffer)",
+};
+
+/**
+ * Why `x` cannot be encoded, or undefined when it can: the first function, symbol or built-in object in it that is no
+ * Ember value, as `Cannot convert Date to JSON (at when.from): give its getTime() or toISOString()`. `root` is what `x`
+ * itself is called in the path. Throws on a cycle, as the encoders do.
+ */
+export function unencodable(x: unknown, root = ""): string | undefined {
+  const found = refused(x);
+  if (!found) return undefined;
+  const at = root ? root + found.path : found.path.replace(/^\./, "");
+  const give = Object.prototype.hasOwnProperty.call(INSTEAD, found.what) ? `: give ${INSTEAD[found.what]!}` : "";
+  return `Cannot convert ${found.what} to JSON${at && ` (at ${at})`}${give}`;
+}
+
+/** `encode(x)`; when it refuses, its error says where (`unencodable`). */
+export function encodeOrSay<T>(encode: (x: unknown) => T, x: unknown): T {
+  try {
+    return encode(x);
+  } catch (e) {
+    const why = unencodable(x);
+    throw why ? new Error(why) : e;
+  }
+}
+
+/** The path is made on the way out: nothing is allocated for a value that has nothing to refuse. */
+function refused(x: unknown): { what: string; path: string } | undefined {
+  if (typeof x === "function" || typeof x === "symbol") return { what: typeof x, path: "" };
+  if (typeof x !== "object" || x === null || x instanceof Uint8Array) return undefined;
+  if (Array.isArray(x)) {
+    for (let i = 0; i < x.length; i++) {
+      const found = refused(x[i]);
+      if (found) return { what: found.what, path: `[${i}]${found.path}` };
+    }
+    return undefined;
+  }
+  const what = builtIn(x);
+  if (what) return { what, path: "" };
+  for (const k in x) {
+    if (!Object.prototype.hasOwnProperty.call(x, k)) continue;
+    const found = refused((x as Record<string, unknown>)[k]);
+    if (found) return { what: found.what, path: `.${k}${found.path}` };
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------------------------- JSON Schema

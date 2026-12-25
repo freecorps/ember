@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { base64ToBytes, bytesToBase64, encodeJson, encodeJsonStable, fromJSONValue, parseValue, stringifyValue, toJSONValue } from "../src/json.ts";
-import { encodeOrSay, unencodable } from "../src/unencodable.ts";
+import { base64ToBytes, bytesToBase64, encodeJson, encodeJsonStable, encodeOrSay, fromJSONValue, parseValue, stringifyValue, toJSONValue, unencodable } from "../src/json.ts";
 
 /** The two-pass definitions the fast paths must match byte for byte. */
 const refStringify = (x: unknown) => JSON.stringify(toJSONValue(x));
