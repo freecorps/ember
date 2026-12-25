@@ -10,7 +10,7 @@
 // Also `ember import` into a replicated table (#371): its batches log their rows as a commit does, so push delivers
 // them, the pull layout publishes them as a delta, and the migration's pause refuses them whole.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineSchema, defineShard, defineTable, makeId, mutation, query, seededRandom, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
@@ -738,5 +738,49 @@ describe("ember import into a replicated table (#371)", () => {
     expect((await admin("migration", { abort: true })).body.ok).toBe(true);
     expect((await importApi("batch", { shard: "global:main", table: "rates", docs: [rate("USD", 2)] })).body).toMatchObject({ ok: true, value: { written: 1 } });
     await pushed(shards, ["EUR=1", "GBP=3", "USD=2"]);
+  });
+
+  it("a batch into a copy is refused with nothing written (#456): on a shard that global:main sends the rows to, and into a replica table on any shard", async () => {
+    const [shard] = await pushEnvironment();
+    const team = shard!;
+    // The same environment with a replica table; no source sends it anything here.
+    worker = createEmberWorker({ ...cfg, replicas: { tables: [{ name: "auth:member", source: "auth", idType: "string", fields: [{ name: "role", type: "string", optional: false }] }] } });
+    for (const s of ["global:main", team]) await evictDurableObject(stub(s));
+    expect(await q<string[]>(team, "t:rates")).toEqual(["EUR=1"]);
+    const all = (s: string) =>
+      runInDurableObject(stub(s), (_i: Shard, st) => ({
+        rates: st.storage.sql.exec(`SELECT * FROM "rates"`).toArray(),
+        member: st.storage.sql.exec(`SELECT * FROM "auth:member"`).toArray(),
+        meta: st.storage.sql.exec(`SELECT "key", "value" FROM "_ember_meta" WHERE "key" IN ('foreign_ids', 'classic_tables', 'import_touched')`).toArray(),
+      }));
+    const before = { [team]: await all(team), "global:main": await all("global:main") };
+    const [copied] = before[team]!.rates as Array<{ _id: string }>;
+    const member = { _id: makeId("auth:member", Date.now(), rnd), _creationTime: Date.now(), id: "m1", role: "owner" };
+    const foreignIds = { convex: { 10061: "rates" } };
+    for (const [s, table, why, body] of [
+      [team, "rates", `rates is a replicated table: import it in global:main, which sends its rows to the other shards; in ${team} it is a copy`, { docs: [rate("USD", 2)], deletes: [copied!._id] }],
+      [team, "auth:member", "auth:member is a replica table: its rows come from its source, and are not imported", { docs: [member] }],
+      ["global:main", "auth:member", "auth:member is a replica table: its rows come from its source, and are not imported", { docs: [member] }],
+    ] as const) {
+      const refused = { status: 403, body: { ok: false, error: { code: "ReadOnlyTable", message: why } } };
+      // The due indexes wait up to 15 minutes for an import's next call: a refused one is no import.
+      const hold = await runInDurableObject(stub(s), (i: Shard) => vi.spyOn((i as unknown as { due: { holdForImport(now: number): void } }).due, "holdForImport"));
+      expect(await importApi("begin", { shard: s, tables: [table], foreignIds })).toEqual(refused);
+      // An import that an earlier version of the runtime began goes on to its batches.
+      expect(await importApi("batch", { shard: s, table, ...body })).toEqual(refused);
+      expect(await importApi("batch", { shard: s, table, docs: body.docs, strict: true })).toEqual(refused);
+      expect(await importApi("batch", { shard: s, table, deletes: [copied!._id] })).toEqual(refused);
+      expect(await all(s)).toEqual(before[s]);
+      expect(hold).not.toHaveBeenCalled();
+      hold.mockRestore();
+    }
+    // The shard's own tables import as before, and the ids of its copies are known to it.
+    expect((await importApi("begin", { shard: team, tables: ["notes"], foreignIds })).body.ok).toBe(true);
+    expect((await importApi("batch", { shard: team, table: "notes", docs: [{ _id: makeId("notes", Date.now(), rnd), _creationTime: Date.now(), body: "n" }] })).body).toMatchObject({ ok: true, value: { written: 1 } });
+    // What an export is told: the copy is not one of the shard's tables.
+    const about = async (s: string) => ((await runInDurableObject(stub(s), (i: Shard) => i.importMeta(s))) as { value: { tables: Array<{ name: string }>; copies?: string[] } }).value;
+    expect(await about(team)).toMatchObject({ tables: [{ name: "notes", rows: 1 }], copies: ["rates"] });
+    expect(await about("global:main")).toMatchObject({ tables: [{ name: "notes", rows: 0 }, { name: "rates", rows: 1 }] });
+    expect(await about("global:main")).not.toHaveProperty("copies");
   });
 });

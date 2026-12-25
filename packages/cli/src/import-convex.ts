@@ -20,6 +20,7 @@ import {
   DocSetHash,
   isImportConfig,
   parseId,
+  REPLICATED_SOURCE,
   shapeHasBlobs,
   storageDigestDoc,
   storedDocument,
@@ -252,6 +253,9 @@ export interface Pipeline {
   unsure(table: string): string[];
 }
 
+/** Whether `shard` has only a copy of `table`: a `.replicated()` table is written in `global:main`. */
+export const isCopy = (m: SchemaManifest, table: string, shard: string): boolean => m.tables[table]?.replicated !== undefined && shard !== REPLICATED_SOURCE;
+
 export function documentShape(m: SchemaManifest, table: string): ObjectShape {
   return m.tables[table]!.document;
 }
@@ -339,7 +343,11 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
     state.set(t, "done");
     order.push(t);
   };
-  for (const t of [...tables].sort()) visit(t, []);
+  const sorted = [...tables].sort();
+  // The `.replicated()` ones first: a wrong `route` of theirs stops the import, which has written little by then. (Not with a `store`: the
+  // state of a delta run says how far it came by the place in this order.)
+  if (!store) for (const t of sorted) if (m.tables[t]?.replicated) visit(t, []);
+  for (const t of sorted) visit(t, []);
   const parents = new Set([...via.values()].flatMap((v) => v.parents));
   const parentShard = new Map<string, Map<string, string | null>>([...parents].map((p) => [p, new Map()]));
   const unsure = new Map<string, Map<string, number>>();
@@ -378,6 +386,9 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
           if (!shard) why = "skipped";
         }
         if (shard !== null && !SHARD_RE.test(shard)) throw new Error(`import.config route: ${table} ${doc._id} → ${JSON.stringify(shard)} is not a shard name (kind:key)`);
+        if (shard !== null && isCopy(m, table, shard)) {
+          throw new Error(`import.config: ${table} ${doc._id} → ${JSON.stringify(shard)}, but ${table} is a .replicated() table: its documents go to ${JSON.stringify(REPLICATED_SOURCE)} alone, which sends them to the other shards`);
+        }
       }
       const out = doc ?? converted;
       if (store) store.set(table, String(out._id), shard);
@@ -385,6 +396,20 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
       return { doc: out, shard, ...(why ? { why } : {}) };
     },
   };
+}
+
+/**
+ * What an earlier version of the CLI, or a `.replicated()` added since, leaves in a state file: documents of such a table that went to a shard
+ * other than `global:main`. They are recorded as imported, and `global:main`, which alone gives them to the shards, does not have them.
+ */
+export function refuseCopies(m: SchemaManifest, sent: Iterable<{ table: string; shard: string }>): void {
+  const found = [...sent].filter((x) => isCopy(m, x.table, x.shard)).map((x) => `${x.table} to ${JSON.stringify(x.shard)}`);
+  if (!found.length) return;
+  throw new Error(
+    `an earlier run of this import sent documents of .replicated() tables to shards that have only a copy of them (${found.slice(0, 5).join(", ")}${found.length > 5 ? ", ..." : ""}), and ${JSON.stringify(REPLICATED_SOURCE)}, their source, may lack them. ` +
+      `Run it again with --fresh: every document is sent again, over what the app changed since, and those of such a table go to ${JSON.stringify(REPLICATED_SOURCE)}. ` +
+      `A row that Convex has deleted since can stay in such a copy: \`ember export\` names it, and docs/design/contracts.md ("Copies are not imported") says how it goes away`,
+  );
 }
 
 export async function loadImport(project: Project): Promise<{ manifest: SchemaManifest; config: ImportConfig; documentSize: number }> {
@@ -595,7 +620,11 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         rmSync(files.invalid, { force: true });
       }
       state = existsSync(files.state) ? (JSON.parse(readFileSync(files.state, "utf8")) as ImportState) : null;
-      if (state) log(`resuming the import recorded in ${files.state} (--fresh starts over)`);
+      if (state) {
+        const at = (k: string) => ({ shard: k.slice(0, k.lastIndexOf(" ")), table: k.slice(k.lastIndexOf(" ") + 1) });
+        refuseCopies(manifest, (state.prepared ?? []).map(at));
+        log(`resuming the import recorded in ${files.state} (--fresh starts over)`);
+      }
       state ??= { version: 1, zip: files.zip, url: o.target!.url, tables: {}, files: { line: 0, done: false, imported: 0 }, begun: [], prepared: [], finished: [] };
       report.stateFile = files.state;
       report.invalidFile = files.invalid;
@@ -1004,6 +1033,8 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
     let compared = 0;
     for (const shard of [...shards].sort()) {
       for (const table of tables) {
+        // Not a copy: the import writes none, and its rows follow the source's in their own time.
+        if (isCopy(manifest, table, shard)) continue;
         const got = new DocSetHash();
         let after = 0;
         for (;;) {

@@ -179,6 +179,36 @@ afterAll(async () => {
 });
 
 describe("targets pull under the test flag", () => {
+  it("`import/hash?pull=1` (#456): an idle shard, which no request makes check, asks its source first; false when it cannot", async () => {
+    const t = target();
+    const hash = async (shard: string, pull: boolean) => {
+      const res = await worker.fetch!(
+        new Request(`https://x/api/_ember/import/hash?${new URLSearchParams({ shard, table: "rates", ...(pull ? { pull: "1" } : {}) })}`, { headers: { authorization: `Bearer ${String((env as unknown as { EMBER_ADMIN_TOKEN: string }).EMBER_ADMIN_TOKEN)}` } }) as never,
+        env as never,
+        createExecutionContext(),
+      );
+      return ((await res.json()) as { value: { count: number; sum: string; checked?: boolean } }).value;
+    };
+    await write("t:setRate", { base: "GONE", rate: 9 });
+    await published();
+    expect(await q(t, "t:rates")).toContain("GONE=9");
+    await write("t:delRate", { base: "GONE" });
+    await published();
+    advance(HEAD_TTL_MS); // within the shard's staleness: a request would not check either
+    const source = await hash("global:main", true);
+    // The source has no copy to check.
+    expect(source).not.toHaveProperty("checked");
+    const before = await hash(t, false);
+    expect(before.count).toBe(source.count + 1);
+    expect(before).not.toHaveProperty("checked");
+    r2.failGets = true;
+    resetPullHeads();
+    expect(await hash(t, true)).toEqual({ ...before, checked: false });
+    r2.failGets = false;
+    resetPullHeads();
+    expect(await hash(t, true)).toEqual({ ...source, checked: true });
+  });
+
   it("has the flag on", () => {
     expect(REPLICAS_TEST_FLAG).toBe(true);
   });

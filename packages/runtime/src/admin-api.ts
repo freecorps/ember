@@ -346,7 +346,7 @@ export interface AdminShardRpc {
   blobRead: FileRpc["blobRead"];
   blobUsage(shard: string): Promise<ImportOutcome<BlobUsageDates>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
-  importHash(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportHashPage>>;
+  importHash(shard: string, table: string, after: number, limit: number, o?: { pull?: boolean }): Promise<ImportOutcome<ImportHashPage & { checked?: boolean }>>;
   importMeta(shard: string, o?: { blobs?: boolean }): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[] }): Promise<ImportOutcome<ImportExportPage>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
@@ -1683,7 +1683,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
 async function handleImport(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const p = url.pathname.slice("/api/_ember/import/".length);
   const done = <T>(r: ImportOutcome<T>) =>
-    r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, r.code === "ValidationError" || r.code === "ImportNotBegun" ? 400 : r.code === "ImportConflict" || r.code === "BlobsNotUnderstood" || statusOf(r.code) === 409 ? 409 : r.code === "StorageError" ? 503 : 500);
+    r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, r.code === "ValidationError" || r.code === "ImportNotBegun" ? 400 : r.code === "ReadOnlyTable" ? 403 : r.code === "ImportConflict" || r.code === "BlobsNotUnderstood" || statusOf(r.code) === 409 ? 409 : r.code === "StorageError" ? 503 : 500);
   if (p === "hash" || p === "meta" || p === "export") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const q = url.searchParams;
@@ -1693,7 +1693,7 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     const blobs = q.get("blobs") === "1";
     if (p === "meta") return done(await stub.importMeta(shard, { blobs }));
     const [table, after, limit] = [q.get("table") ?? "", Number(q.get("after") ?? 0) || 0, Number(q.get("limit") ?? 1000) || 1000];
-    if (p === "hash") return done(await stub.importHash(shard, table, after, limit));
+    if (p === "hash") return done(await stub.importHash(shard, table, after, limit, { pull: q.get("pull") === "1" }));
     const ids = q.get("ids");
     return done(await stub.importExport(shard, table, after, limit, { blobs, ...(ids === null ? {} : { ids: ids.split(",").filter(Boolean) }) }));
   }

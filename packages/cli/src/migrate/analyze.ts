@@ -522,12 +522,12 @@ export class Analysis {
   eachFile(run: (sf: ts.SourceFile) => void, of = (sf: ts.SourceFile): boolean => this.files.has(sf.fileName)): void {
     this.each(this.program.getSourceFiles().filter(of), (sf) => sf, run);
   }
-  /** `Promise.<name>(...)` → `<name>`: of the language's `Promise`, not of one that the app has under that name. */
+  /** `Promise.<name>(...)` → `<name>`: of the language's `Promise`, not of one that the app has, or imports, under that name. */
   promiseStatic(e: ts.Expression): string | undefined {
     const x = skipOuter(e);
     const c = ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;
     const on = c && ts.isPropertyAccessExpression(c) ? skipOuter(c.expression) : undefined;
-    return on && ts.isIdentifier(on) && on.text === "Promise" && !this.inProjectDecl(on) ? (c as ts.PropertyAccessExpression).name.text : undefined;
+    return on && ts.isIdentifier(on) && on.text === "Promise" && this.isGlobal(on) ? (c as ts.PropertyAccessExpression).name.text : undefined;
   }
   inProject(n: ts.Node): boolean {
     return this.files.has(n.getSourceFile().fileName);
@@ -746,7 +746,7 @@ export class Analysis {
       const call = arg.parent;
       if (!ts.isCallExpression(call) || call.expression === arg) return false;
       const callee = skipOuter(call.expression);
-      if (key === undefined && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && !this.inProjectDecl(callee.expression)) return ["keys", "values", "entries", "freeze"].includes(callee.name.text);
+      if (key === undefined && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && this.isGlobal(callee.expression)) return ["keys", "values", "entries", "freeze"].includes(callee.name.text);
       const f = this.made(callee);
       const p = f && paramsOf(f)[call.arguments.indexOf(arg)];
       if (!p || p.dotDotDotToken || p.initializer || call.arguments.some(ts.isSpreadElement)) return false;
@@ -2636,7 +2636,7 @@ export class Analysis {
     const read = (x: ts.Node): boolean => {
       const u = upParens(x);
       const q = u.parent;
-      if (ts.isNewExpression(q) && ts.isIdentifier(q.expression) && q.expression.text === "Uint8Array" && !this.inProjectDecl(q.expression) && q.arguments?.length === 1 && q.arguments[0] === u) return true;
+      if (ts.isNewExpression(q) && ts.isIdentifier(q.expression) && q.expression.text === "Uint8Array" && this.isGlobal(q.expression) && q.arguments?.length === 1 && q.arguments[0] === u) return true;
       return ts.isPropertyAccessExpression(q) && q.expression === u && q.name.text === "byteLength";
     };
     if (read(aw)) return true;
@@ -2898,10 +2898,17 @@ export class Analysis {
     return out;
   }
 
-  /** Whether a name is one the app declares: `fetch`, `crypto` or `console` that is not is the global. */
+  /** Whether a name is one the app declares. */
   inProjectDecl(id: ts.Identifier): boolean {
     const d = this.declOf(id);
     return !!d && this.inProject(d);
+  }
+  /**
+   * Whether a name of the language is the language's: no declaration of the app, and no import (`import { Promise } from "acme"`).
+   * (`fetch` and `crypto` are asked for by `inProjectDecl`: those of a package do the same.)
+   */
+  isGlobal(id: ts.Identifier): boolean {
+    return !this.inProjectDecl(id) && !this.symbolOf(id)?.declarations?.some((d) => ts.isImportSpecifier(d) || ts.isImportClause(d) || ts.isNamespaceImport(d));
   }
   private byType(e: ts.Expression): Klass {
     const what = e.getText().replace(/\s+/g, " ").slice(0, 60);
@@ -3030,7 +3037,7 @@ export class Analysis {
     if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression) || e.expression.name.text !== "from") return undefined;
     const base = e.expression.expression;
     const [list, fn] = e.arguments;
-    if (!ts.isIdentifier(base) || base.text !== "Array" || this.inProjectDecl(base) || !list || e.arguments.length > 2 || e.arguments.some(ts.isSpreadElement)) return undefined;
+    if (!ts.isIdentifier(base) || base.text !== "Array" || !this.isGlobal(base) || !list || e.arguments.length > 2 || e.arguments.some(ts.isSpreadElement)) return undefined;
     return { list, ...(fn ? { fn } : {}) };
   }
 
@@ -3116,7 +3123,7 @@ export class Analysis {
     if (ts.isCallExpression(p) && p.arguments[0] === n) {
       const ps = this.promiseStatic(p);
       if (ps && ps !== "resolve" && ps !== "reject") return;
-      if (ts.isPropertyAccessExpression(p.expression) && p.expression.expression.getText() === "Array" && ["from", "isArray"].includes(p.expression.name.text) && !this.inProjectDecl(p.expression.expression as ts.Identifier)) return;
+      if (ts.isPropertyAccessExpression(p.expression) && p.expression.expression.getText() === "Array" && ["from", "isArray"].includes(p.expression.name.text) && this.isGlobal(p.expression.expression as ts.Identifier)) return;
     }
     other();
   }

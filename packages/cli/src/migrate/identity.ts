@@ -391,7 +391,7 @@ const GIVES = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestion
 /** `console.error(…)`, of the global `console`: it reads what it is given, and writes nothing to it. */
 const isConsole = (a: Analysis, callee: ts.Expression): boolean => {
   const c = skipOuter(callee);
-  return ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && c.expression.text === "console" && !a.inProjectDecl(c.expression);
+  return ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && c.expression.text === "console" && a.isGlobal(c.expression);
 };
 
 interface Identities {

@@ -1916,7 +1916,7 @@ export class Database {
     if (this.isTrap(e, by) || (by === TO_TEXT && parts.some((p) => this.isTrapped(p, by))) || (by === TO_JSON && this.isTrapIn(e))) return all();
     if (this.isData(t)) return;
     for (const m of ms) {
-      if (!this.isLater(m) && by !== TO_JSON && !parts.some((p) => this.mayBe(m.parent, p)) && !from.some((x) => x.made === m.parent) && !isGivenOne) continue;
+      if (!this.isLater(m) && by !== TO_JSON && !parts.some((p) => this.mayBe(m.parent, p)) && !from.some((x) => x.made === m.parent) && !isGivenOne && !this.isMixedIn(m, parts, from)) continue;
       const f = this.codeOf(m);
       f ? this.enter({ f, on: e }, own) : all();
     }
@@ -1926,7 +1926,7 @@ export class Database {
    * Whether the member `m` may have come to the object by a spread, by `Object.assign`, or from the class above its own: it is then in
    * no literal, and no class, that has the rest of the object (`{ name: "a", ...part }`, `Object.assign({ name }, { go })`).
    */
-  private isMixedIn(m: ts.Node, parts: readonly ts.Type[]): boolean {
+  private isMixedIn(m: ts.Node, parts: readonly ts.Type[], from: readonly Source[] = []): boolean {
     const { checker } = this.a;
     let to = this.mixes.get(m);
     if (!to) {
@@ -1940,7 +1940,7 @@ export class Database {
       if (ts.isClassLike(m.parent)) to = [...to, ...this.written.derived.filter((c) => c !== m.parent && has(checker.getTypeAtLocation(c)))];
       this.mixes.set(m, to);
     }
-    return to.some((x) => ("kind" in x ? isOpen(checker.getTypeAtLocation(x)) || parts.some((p) => this.mayBe(x, p)) : parts.some((p) => this.isAlike(p, x) || this.isOneOf(p, x))));
+    return to.some((x) => ("kind" in x ? isOpen(checker.getTypeAtLocation(x)) || from.some((y) => y.made === x) || parts.some((p) => this.mayBe(x, p)) : [...parts, ...from.flatMap((y) => (y.made ? [y.t] : []))].some((p) => this.isAlike(p, x) || this.isOneOf(p, x))));
   }
   private readonly mixes = new Map<ts.Node, ReadonlyArray<ts.Type | ts.Node>>();
   /** Whether the object literal that `d` holds goes to something that may put a method in it: all but what reads it, and what `names` has. */
@@ -2848,6 +2848,18 @@ export class Database {
     return dbTable(this.a.checker, segs[2]!, x.arguments) ?? ALL;
   }
 
+  /** Whether the rest parameter `p` has what it was given all along: each use of it is `p[i]` or `p.length`, read, `for (const x of p)`, or `f(...p)`. */
+  private isAsGiven(p: ts.ParameterDeclaration): boolean {
+    return this.a.refsOf(p).every((r) => {
+      if (r === p.name) return true;
+      const x = outerOf(r);
+      const by = x.parent;
+      if (ts.isForOfStatement(by)) return by.expression === x;
+      if (ts.isSpreadElement(by)) return ts.isCallExpression(by.parent);
+      const isPart = (ts.isElementAccessExpression(by) || (ts.isPropertyAccessExpression(by) && by.name.text === "length")) && by.expression === x;
+      return isPart && writeOf(outerOf(by) as ts.Expression) === undefined && !(ts.isCallExpression(outerOf(by).parent) && (outerOf(by).parent as ts.CallExpression).expression === outerOf(by));
+    });
+  }
   /**
    * What `each`, that runs for every element of a list, does with a row that another element may write: a query of a table
    * that it also writes, or a `get` or a write by an id that is not the element, nor its own `_id` (`line.product`: two
@@ -2866,12 +2878,17 @@ export class Database {
       if (seen.has(f) || !f.body) return;
       seen.add(f);
       const mine = new Set(items);
+      const isRest = (e: ts.Expression): boolean => {
+        const d = ts.isIdentifier(skipOuter(e)) ? this.a.declOf(skipOuter(e)) : undefined;
+        return !!d && mine.has(d) && ts.isParameter(d) && !!d.dotDotDotToken;
+      };
       /** The element, its id, the row that it is the id of, or one that is made here. */
       const isMine = (e: ts.Expression | undefined): boolean => {
         const x = e && skipOuter(e);
         if (!x) return false;
         if (ts.isAwaitExpression(x)) return isMine(x.expression);
-        if (ts.isIdentifier(x)) return mine.has(this.a.declOf(x) as ts.Node);
+        if (ts.isIdentifier(x)) return mine.has(this.a.declOf(x) as ts.Node) && !isRest(x);
+        if (ts.isElementAccessExpression(x)) return isRest(x.expression);
         if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && isMine(x.expression);
         const segs = ts.isCallExpression(x) ? this.a.ctxPath(x.expression) : undefined;
         return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(dbArgs(this.a.checker, "get", (x as ts.CallExpression).arguments).id)) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
@@ -2879,16 +2896,24 @@ export class Database {
       const visit = (n: ts.Node): void => {
         if (hit) return;
         if (ts.isVariableDeclaration(n) && isMine(n.initializer)) rowIn(n, mine);
+        if (ts.isForOfStatement(n) && isRest(n.expression) && ts.isVariableDeclarationList(n.initializer)) rowIn(n.initializer.declarations[0]!, mine);
         if (ts.isCallExpression(n)) {
           const segs = this.a.ctxPath(n.expression);
           const g = segs ? undefined : this.functionOf(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;
           if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(dbArgs(this.a.checker, op, n.arguments).id))) {
             const table = this.tableOf(n);
-            if (isShared(new Set([table]), writes)) hit = { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) };
+            if (isShared(new Set([table]), writes)) hit = { read: n, table, isWrite: !READS.has(op) };
           } else if (g) {
             const to = new Set<ts.Node>();
-            paramsOf(g).forEach((p, i) => !p.dotDotDotToken && isMine(n.arguments[i]) && rowIn(p, to));
+            const args = [...n.arguments];
+            const spread = args.findIndex(ts.isSpreadElement);
+            paramsOf(g).forEach((p, i) => {
+              if (spread >= 0 && spread <= i) return; // (Which argument it is, is not known.)
+              if (!p.dotDotDotToken) isMine(args[i]) && rowIn(p, to);
+              // (`...lines`, of the element alone: each of them is it.)
+              else if (spread < 0 && args.length > i && args.slice(i).every(isMine) && this.isAsGiven(p)) to.add(p);
+            });
             run(g, to);
           } else if (!segs) for (const h of this.a.handedTo(n.expression) ?? []) if (h.body) hits.push(...this.sharedRead(h, isMine(n.arguments[0]), asked));
         }

@@ -10119,7 +10119,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    this.holdForImport();
+    // (Not for a table that is refused below: nothing is imported, and the due indexes would wait 15 minutes for its end.)
+    if (!this.engine.importer.copyHere(o.table)) this.holdForImport();
     // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
     // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
     let logged = false;
@@ -10213,8 +10214,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  async importHash(shard: string, table: string, after: number, limit: number): Promise<FileResult<ImportHashPage>> {
-    return this.importOp(shard, false, () => this.engine.importer.hash(table, after, limit));
+  /**
+   * `pull` (an older runtime ignores it): a target of the pull layout checks its source first, since
+   * no admin call is a request that would (§6.1), and an idle shard keeps rows that the source has deleted. `checked` false: it could not.
+   */
+  async importHash(shard: string, table: string, after: number, limit: number, o?: { pull?: boolean }): Promise<FileResult<ImportHashPage & { checked?: boolean }>> {
+    this.setShardName(shard);
+    const checked = o?.pull && !this.refused ? await this.puller?.checkNow() : undefined;
+    return this.importOp(shard, false, () => ({ ...this.engine.importer.hash(table, after, limit), ...(checked === undefined ? {} : { checked }) }));
   }
 
   async importMeta(shard: string, o?: { blobs?: boolean }): Promise<FileResult<ImportMeta>> {
