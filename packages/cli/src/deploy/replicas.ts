@@ -7,6 +7,7 @@
 import { CloudflareApiError, type CfClient } from "./cf.ts";
 import { isConflict } from "./files.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
+import { directFetch } from "../direct-fetch.ts";
 
 export const REPLICAS_BINDING = "EMBER_REPLICAS";
 export const REPLICAS_LAYOUT_VAR = "EMBER_REPLICAS_LAYOUT";
@@ -147,7 +148,7 @@ export async function readPreviousReplicated(exec: (sql: string, ...p: unknown[]
 export async function readReplicasStatus(o: { url: string; adminToken: string; env: string; fetch?: typeof fetch }): Promise<ReplicasFacts["status"]> {
   const url = apiUrl(checkCredentialUrl(o.url), "/api/_ember/replicas?source=global:main");
   try {
-    const res = await (o.fetch ?? fetch)(url, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
+    const res = await directFetch(o.fetch)(url, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
     if (!res.ok) return null;
     const b = (await res.json()) as { sources?: Record<string, { enabled?: unknown; publish?: { layout?: unknown } }> };
     const s = b.sources?.["global:main"];
@@ -167,7 +168,7 @@ export async function readReplicasStatus(o: { url: string; adminToken: string; e
 export async function readReplicasPause(o: { url: string; adminToken: string; env: string; fetch?: typeof fetch }): Promise<{ at: number; refused: number } | null> {
   const url = apiUrl(checkCredentialUrl(o.url), "/api/_ember/replicas/migration");
   try {
-    const res = await (o.fetch ?? fetch)(url, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
+    const res = await directFetch(o.fetch)(url, { headers: { authorization: `Bearer ${o.adminToken}`, "x-ember-env": o.env } });
     if (!res.ok) return null;
     const p = ((await res.json()) as { paused?: unknown }).paused;
     return p && typeof p === "object" && typeof (p as { at?: unknown }).at === "number" ? { at: (p as { at: number }).at, refused: Number((p as { refused?: unknown }).refused ?? 0) } : null;

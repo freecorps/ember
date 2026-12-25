@@ -479,6 +479,9 @@ describe("files: S3 calls and a redirect (#749)", () => {
       const why = "failed (307): HTTP 307: a redirect to https://elsewhere.test, not an answer of the bucket's";
       await expect(s3Multipart.create(c, "k", null)).rejects.toThrow(`CreateMultipartUpload ${why}`);
       await expect(s3Multipart.complete(c, "k", "u", [])).rejects.toThrow(`CompleteMultipartUpload ${why}`);
+      // Followed all the same: the 200 of another address completes nothing.
+      globalThis.fetch = (async () => Object.defineProperty(new Response("<ETag>theirs</ETag>"), "redirected", { value: true })) as typeof fetch;
+      await expect(s3Multipart.complete(c, "k", "u", [])).rejects.toThrow("CompleteMultipartUpload failed (0): a redirect, not an answer of the bucket's");
     } finally {
       globalThis.fetch = real;
     }

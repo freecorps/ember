@@ -1,7 +1,7 @@
 // Live logs (tail.ts): the dashboard Worker opens the tail session with its own token, relays filtered events as
 // NDJSON, never hands the tail URL or the token to the browser, and deletes the session when the stream ends.
-import { describe, expect, it } from "vitest";
-import { tailRecord, type TailConnector, type TailEvent, type TailSocket } from "../src/tail.ts";
+import { describe, expect, it, vi } from "vitest";
+import { tailRecord, workersTailConnector, type TailConnector, type TailEvent, type TailSocket } from "../src/tail.ts";
 import { handleApi, type DashboardEnv } from "../src/worker.ts";
 import { jobHistorySql, parseJobHistory } from "../src/metrics-sql.ts";
 import { seeded } from "./helpers.ts";
@@ -128,6 +128,32 @@ describe("GET /api/logs", () => {
     expect(JSON.stringify(lines)).not.toMatch(/secret-capability|tail-token|SECRET/);
     expect(t.calls.at(-1)).toMatchObject({ method: "DELETE", url: expect.stringMatching(/\/tails\/tail-1$/), redirect: "manual" });
     expect(t.socket.closed).toBe(true);
+  });
+
+  it("a redirect starts no tail, and nothing of its answer or of its address goes to the browser", async () => {
+    const asked: unknown[] = [];
+    const fetchImpl = (async (_: unknown, init?: RequestInit) => {
+      asked.push(init?.redirect);
+      return Response.json({ success: true, result: { id: "t", url: "wss://x" }, errors: [{ message: "SECRET" }] }, { status: 307, headers: { location: "https://elsewhere.test/p?token=SECRET" } });
+    }) as typeof fetch;
+    const url = new URL("https://dash.example/api/logs?project=chat&env=prod");
+    const env: DashboardEnv = { DASHBOARD_TOKEN: "dash", REGISTRY: seeded().binding, CF_ACCOUNT_ID: "acc", CF_TAIL_TOKEN: "tail-token" };
+    const res = await handleApi(new Request(url, { headers: { authorization: "Bearer dash" } }), env, url, fetchImpl, { connectTail: () => Promise.reject(new Error("connected")) });
+    const text = await res.text();
+    expect([res.status, text]).toEqual([502, expect.stringContaining("HTTP 307: a redirect to https://elsewhere.test, not an answer of the Cloudflare API")]);
+    expect(text).not.toContain("SECRET");
+    expect(asked).toEqual(["manual"]);
+  });
+
+  it("the tail's socket, whose address is a credential, is opened there and nowhere else", async () => {
+    const asked: Array<[string, unknown]> = [];
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => (asked.push([u, init?.redirect]), new Response(null, { status: 307, headers: { location: "https://elsewhere.test/p?token=SECRET" } })));
+    try {
+      await expect(workersTailConnector("wss://tail.example/capability")).rejects.toThrow(/^tail WebSocket refused \(307\)$/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(asked).toEqual([["https://tail.example/capability", "manual"]]);
   });
 
   it("the browser going away closes the tail and deletes the session", async () => {

@@ -20,6 +20,7 @@ import type { Project } from "./config.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { AdminClient, finishImport, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 export interface ConvexDeltaOptions {
   project: Project;
@@ -127,18 +128,19 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-class ConvexStream {
+/** `get` is what every read of it goes through. */
+export class ConvexStream {
   private readonly base: string;
   private readonly key: string;
   private readonly fetchImpl: typeof fetch;
-  constructor(base: string, key: string, fetchImpl: typeof fetch = fetch) {
+  constructor(base: string, key: string, fetchImpl?: typeof fetch) {
     checkCredentialUrl(base, { what: "the Convex deploy key" });
     this.base = base;
     this.key = key;
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = directFetch(fetchImpl, "Convex");
   }
 
-  private async get(path: string, params: Record<string, string | undefined>): Promise<Record<string, unknown>> {
+  async get(path: string, params: Record<string, string | undefined>): Promise<Record<string, unknown>> {
     const url = new URL(path, this.base);
     for (const [k, v] of Object.entries(params)) if (v !== undefined) url.searchParams.set(k, v);
     url.searchParams.set("format", "json");
@@ -152,7 +154,8 @@ class ConvexStream {
         last = new Error(`Convex ${url.pathname}: ${res.status} ${text.slice(0, 300)}`);
         if (res.status < 500 && res.status !== 429) throw last;
       } catch (e) {
-        if (e === last) throw e;
+        // (With a `status`: a redirect, which would be one again.)
+        if (e === last || (e as { status?: unknown }).status !== undefined) throw e;
         last = e as Error;
       }
     }

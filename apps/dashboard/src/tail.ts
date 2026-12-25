@@ -5,6 +5,8 @@
 // Events become structured records filtered like `ember logs`: by function and shard (needs EMBER_TRACE=1 on the
 // project: one `ember:exec {json}` line per execution), and errors only.
 
+import { redirected } from "@freecorps/ember-values";
+
 export interface TailEvent {
   outcome?: string;
   eventTimestamp?: number;
@@ -173,6 +175,8 @@ export async function relayTail(o: RelayOptions): Promise<ReadableStream<Uint8Ar
   // Called unbound: Workers' global fetch throws "Illegal invocation" when called as a method of another object.
   const fetchFn = o.fetch;
   const created = await fetchFn(base, { method: "POST", redirect: "manual", headers, body: "{}" });
+  const why = redirected(created, base, false, "the Cloudflare API");
+  if (why) throw new Error(`could not start a tail on ${o.worker}: ${why}`);
   const body = (await created.json().catch(() => null)) as { success?: boolean; result?: { id?: string; url?: string }; errors?: Array<{ message?: string }> } | null;
   if (!created.ok || !body?.success || !body.result?.id || !body.result.url) {
     throw Object.assign(new Error(`could not start a tail on ${o.worker}: ${body?.errors?.map((e) => e.message).join("; ") || created.status}`), { status: created.status });

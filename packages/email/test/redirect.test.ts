@@ -1,6 +1,6 @@
 // A redirect is no answer of the Cloudflare API's (#749): the REST transport and the domain onboarding ask with
 // `redirect: "manual"`, and say it in their error.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CfError, findZone, resolveAccountId } from "../src/cloudflare/index.ts";
 import { restTransport, setEmailTransport, TransportError } from "../src/index.ts";
 import { harness } from "./harness.ts";
@@ -36,6 +36,31 @@ describe("the REST transport", () => {
   it("fails for good when a custom fetch followed it: the email may have gone out", async () => {
     const { f } = redirecting(ok({ message_id: "m" }));
     await expect(restTransport({ accountId: "acc", apiToken: "tok", fetch: f }).send(msg)).rejects.toMatchObject({ message: `Email Sending: ${FOLLOWED}`, code: "E_REDIRECTED", permanent: true });
+  });
+
+  it("nor again when only the address that answered tells: a platform's fetch that knows no `redirect`", async () => {
+    vi.stubGlobal("fetch", async () => Object.defineProperty(ok({ message_id: "m" }), "url", { value: "https://elsewhere.test/x" }));
+    try {
+      await expect(restTransport({ accountId: "acc", apiToken: "tok" }).send(msg)).rejects.toMatchObject({ message: `Email Sending: ${FOLLOWED}`, permanent: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("nor when the address that it was followed to refused: that says nothing of what it did", async () => {
+    const { f } = redirecting(Response.json({ success: false }, { status: 502 }));
+    await expect(restTransport({ accountId: "acc", apiToken: "tok", fetch: f }).send(msg)).rejects.toMatchObject({ message: `Email Sending: ${FOLLOWED}`, permanent: true });
+    vi.stubGlobal("fetch", async () => Object.defineProperty(new Response("", { status: 502 }), "url", { value: "https://elsewhere.test/x" }));
+    try {
+      await expect(restTransport({ accountId: "acc", apiToken: "tok" }).send(msg)).rejects.toMatchObject({ message: `Email Sending: ${FOLLOWED}`, permanent: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a custom fetch may have an address of its own", async () => {
+    const proxy = (async () => Object.defineProperty(ok({ message_id: "m" }), "url", { value: "https://proxy.test/x" })) as unknown as typeof fetch;
+    await expect(restTransport({ accountId: "acc", apiToken: "tok", fetch: proxy }).send(msg)).resolves.toMatchObject({ messageId: "m" });
   });
 
   it("in the component: queued again with backoff, sent once the address answers; followed, failed with no second try", async () => {

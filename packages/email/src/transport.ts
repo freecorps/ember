@@ -154,8 +154,8 @@ export function restTransport(o: { accountId: string; apiToken: string; fetch?: 
         body: JSON.stringify(b),
       });
       const why = redirected(res, url, !o.fetch, "the Cloudflare API");
-      // Tried again: nothing was sent. Not when a custom `fetch` followed it all the same: the email may have gone out.
-      if (why) throw new TransportError(`Email Sending: ${why}`, "E_REDIRECTED", res.redirected);
+      // Tried again: nothing was sent. Not when it was followed all the same: the email may have gone out.
+      if (why) throw new TransportError(`Email Sending: ${why}`, "E_REDIRECTED", res.redirected || res.status < 300 || res.status >= 400);
       const body = (await res.json().catch(() => null)) as { success?: boolean; errors?: Array<{ code?: number | string; message?: string }>; result?: Record<string, unknown> } | null;
       if (!res.ok || body?.success !== true) {
         const e = body?.errors?.[0];

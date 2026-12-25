@@ -342,7 +342,8 @@ async function s3Fetch(c: S3Config, method: string, key: string, query: string, 
   const signed = signRequest({ method, url, headers, credentials: c.credentials, date: Date.now(), payloadHash: body ? sha256HexOf(body) : EMPTY_SHA256 });
   const res = await fetch(url, { method, redirect: "manual", headers: signed, ...(body ? { body } : {}) });
   const why = redirected(res, url, true, "the bucket's");
-  if (why) return { status: res.status, text: why };
+  // (0 when it was followed all the same: the 200 of another address is no upload of ours.)
+  if (why) return { status: res.redirected || res.status < 300 || res.status >= 400 ? 0 : res.status, text: why };
   return { status: res.status, text: await res.text() };
 }
 

@@ -17,11 +17,20 @@ describe("CfClient and a redirect", () => {
     const e = await cf.call("GET", "/queues").catch((x: unknown) => x);
     expect(e).toBeInstanceOf(CloudflareApiError);
     expect((e as Error).message).toContain(message);
+    // It was not done by anybody.
+    expect(e).not.toMatchObject({ earlierUnknown: true });
+  });
+
+  it("after a try that may have been done, it says so", async () => {
+    let n = 0;
+    const { asked, cf } = client(() => (n++ ? new Response(null, { status: 307 }) : new Response("bad gateway", { status: 502 })));
+    expect(await cf.request("POST", "/queues", {})).toMatchObject({ status: 307, success: false, earlierUnknown: true });
+    expect(asked).toHaveLength(2);
   });
 
   it.each([200, 404, 503])("followed by a custom fetch, a %i is another address's: not a result, not \"not there\", not a reason to try again", async (status) => {
     const { asked, cf } = client(() => Object.defineProperty(Response.json({ success: true, result: 1 }, { status }), "redirected", { value: true }));
-    expect(await cf.request("GET", "/queues")).toMatchObject({ status: 0, success: false, errors: [{ message: "a redirect, not an answer of the Cloudflare API" }] });
+    expect(await cf.request("GET", "/queues")).toMatchObject({ status: 0, success: false, earlierUnknown: true, errors: [{ message: "a redirect, not an answer of the Cloudflare API" }] });
     expect(asked).toHaveLength(1);
   });
 });

@@ -132,6 +132,15 @@ describe("dashboard API", () => {
     expect(r.totals).toBeUndefined();
   });
 
+  it("functions: a redirect is an error that shows nothing of its answer or of its address", async () => {
+    const env: DashboardEnv = { DASHBOARD_TOKEN: "dash-secret", REGISTRY: registry(), CF_API_TOKEN: "cf", CF_ACCOUNT_ID: "acc", METRICS_DATASET: "ember_spike_metrics" };
+    const res = await get("/api/functions?project=chat&env=prod", env, auth, (async () => new Response('<a href="https://elsewhere.test/p?token=SECRET">Moved</a>', { status: 307, headers: { location: "https://elsewhere.test/p?token=SECRET" } })) as typeof fetch);
+    const text = await res.text();
+    expect(text).toContain("Analytics Engine SQL → HTTP 307: a redirect to https://elsewhere.test, not an answer of the Cloudflare API");
+    expect(text).not.toContain("SECRET");
+    expect(res.ok).toBe(false);
+  });
+
   it("functions with totals=1: the unranked totals by kind beside the 200 ranked rows (the Health screen's figures)", async () => {
     const { functionTotalsSql } = await import("../src/metrics-sql.ts");
     const sql = functionTotalsSql({ dataset: "ember_metrics", project: "chat", env: "prod", sinceHours: 24 });

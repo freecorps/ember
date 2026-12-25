@@ -44,7 +44,7 @@ async function call<T>(c: CfCreds, method: string, path: string, body?: unknown)
   });
   const why = redirected(res, url, !c.fetch, "the Cloudflare API");
   // Followed all the same (a custom `fetch`), the status is another address's: a 404 of it does not say "not there".
-  if (why) throw new CfError(`${method} ${path.replace(c.accountId, "<account>")}: ${why}`, res.redirected ? 0 : res.status, []);
+  if (why) throw new CfError(`${method} ${path.replace(c.accountId, "<account>")}: ${why}`, res.redirected || res.status < 300 || res.status >= 400 ? 0 : res.status, []);
   const j = (await res.json().catch(() => null)) as { success?: boolean; result?: T; errors?: Array<{ code: number; message: string }> } | null;
   if (!res.ok || !j?.success) {
     const errs = j?.errors ?? [];

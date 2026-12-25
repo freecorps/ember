@@ -105,7 +105,11 @@ export class CfClient {
       }
       // The token goes to the API's address and nowhere else. Not tried again: the same request, the same answer.
       const why = redirected(res, url, this.ownFetch, "the Cloudflare API");
-      if (why) return { status: res.redirected ? 0 : res.status, success: false, result: undefined as T, errors: [{ code: 0, message: why }], ...(earlierUnknown ? { earlierUnknown } : {}) };
+      if (why) {
+        // Followed all the same (a custom `fetch`): another address took the request, and may have done it.
+        const followed = res.redirected || res.status < 300 || res.status >= 400;
+        return { status: followed ? 0 : res.status, success: false, result: undefined as T, errors: [{ code: 0, message: why }], ...(earlierUnknown || followed ? { earlierUnknown: true } : {}) };
+      }
       if (res.status === 429 || res.status >= 500) {
         const retryAfter = Number(res.headers.get("retry-after"));
         const ms = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt);
