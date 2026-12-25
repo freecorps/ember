@@ -3,7 +3,7 @@
 // refcounts and alarm GC, action helpers (store/get/thumbnail with a mock Images binding).
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_PART_SIZE, fileKey, proxySigner, s3Signer, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
+import { DEFAULT_PART_SIZE, defineApp, type FileIds, fileKey, FileStore, proxySigner, s3Signer, type SqlRow, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
@@ -142,6 +142,44 @@ describe("files: several files of one object", () => {
     expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
   });
 
+  it("fileIds unique: each store is a file of its own, and the object goes with the last", async () => {
+    const shard = "org:unique";
+    const stub = shardStub(shard);
+    const gone = async (id: string) => {
+      await mutate(shard, "files:deleteFile", { id });
+      await runDurableObjectAlarm(stub);
+      await expect.poll(() => query(shard, "files:meta", { id })).toBeNull();
+    };
+    try {
+      setEmberConfig({ ...config, app: defineApp({ storage: { fileIds: "unique" } }) } as never);
+      const data = enc.encode("one logo of two companies");
+      const key = fileKey(shard, await sha(data));
+      const [a, b] = [await storage(shard).store(data, { contentType: PNG }), await storage(shard).store(data)];
+      const ticket = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length, contentType: "text/plain" })) as UploadTicket;
+      expect(ticket).toMatchObject({ exists: true });
+      const ids = [a, b, ticket.storageId];
+      expect(new Set(ids).size).toBe(3);
+      const read = (id: string) => storage(shard).get(id).then(async (f) => f && [f.contentType, new TextDecoder().decode(await f.arrayBuffer())]);
+      const text = "one logo of two companies";
+      expect(await Promise.all(ids.map(read))).toEqual([[PNG, text], ["application/octet-stream", text], ["text/plain", text]]);
+      // Confirming a ticket of content that is there says so, and changes nothing.
+      expect(await (await confirm(shard, ticket)).json()).toMatchObject({ file: { storageId: ticket.storageId, state: "ready" } });
+      const doc = await mutate(shard, "files:add", { title: "named", file: b });
+      await gone(a);
+      await gone(ticket.storageId);
+      expect(await read(b)).toEqual(["application/octet-stream", text]);
+      // The sweep of objects without a row leaves it too.
+      expect(await deleteOrphans(env.EMBER_FILES, shardStub(shard) as unknown as FileRpc, shard, [key])).toEqual([]);
+      expect(await env.EMBER_FILES.head(key)).not.toBeNull();
+      await mutate(shard, "files:remove", { id: doc });
+      await gone(b);
+      expect(await env.EMBER_FILES.head(key)).toBeNull();
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
   it("the object of a refused upload goes when no other file has it", async () => {
     const shard = "org:shared-alone";
     const data = enc.encode("nobody else's");
@@ -151,6 +189,113 @@ describe("files: several files of one object", () => {
     expect((await confirm(shard, t)).status).toBe(400);
     await runDurableObjectAlarm(shardStub(shard));
     await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
+  });
+
+  it("what storing the same bytes once more reads does not grow with their copies", async () => {
+    const shard = "org:many-copies";
+    const id = await storage(shard).store(enc.encode("a default avatar"), { contentType: PNG });
+    const sha256 = await sha(enc.encode("a default avatar"));
+    const key = fileKey(shard, sha256);
+    await runInDurableObject(shardStub(shard), (_i: Shard, state) => {
+      const { sql } = state.storage;
+      let rows = 0;
+      /** The rows read by each thing that asks about one content, or one key. Nothing of it stays. */
+      const reads = (fileIds: FileIds) => {
+        const store = new FileStore((q, ...p) => {
+          const cursor = sql.exec(q, ...p);
+          const out = cursor.toArray();
+          rows += cursor.rowsRead;
+          return out as SqlRow[];
+        }, { shard: () => shard, fileIds, signer: proxySigner({ secret: "s", baseUrl: "https://app.test" }) });
+        const now = Date.now();
+        const count = (fn: () => unknown) => {
+          let n = 0;
+          try {
+            state.storage.transactionSync(() => {
+              rows = 0;
+              fn();
+              n = rows;
+              throw new Error("undo");
+            });
+          } catch (e) {
+            if ((e as Error).message !== "undo") throw e;
+          }
+          return n;
+        };
+        const upload = count(() => store.generateUploadUrl({}, now));
+        return {
+          store: count(() => store.register({ sha256, size: 3, contentType: null, etag: null }, now)),
+          ticket: count(() => store.generateUploadUrl({ sha256 }, now)),
+          confirm: count(() => store.markReady(store.generateUploadUrl({}, now).storageId, { size: 3, etag: null, sha256, key }, now)) - upload,
+          sweep: count(() => store.orphans([key], false, now)),
+          event: count(() => store.pendingAt("t/none")),
+        };
+      };
+      const few = [reads("unique"), reads("shared")];
+      const max = (r: Record<string, number>) => Math.max(...Object.values(r));
+      expect(Math.max(...few.map(max))).toBeLessThan(20);
+      const columns = `"sha256", "size", "content_type", "refcount", "state", "key", "token", "created_at", "updated_at"`;
+      sql.exec(`INSERT INTO "_files" ("id", ${columns}) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) SELECT 'copy' || i, ${columns} FROM n, "_files" WHERE "id" = ?`, id).toArray();
+      expect([reads("unique"), reads("shared")]).toEqual(few);
+      // Deleted all at once, and not collected yet: "shared" looks for one that is alive, but not at all of them.
+      sql.exec(`UPDATE "_files" SET "zero_since" = 0`).toArray();
+      expect(max(reads("unique"))).toBeLessThan(20);
+      expect(max(reads("shared"))).toBeLessThan(400);
+      sql.exec(`DELETE FROM "_files" WHERE "id" LIKE 'copy%'`).toArray();
+    });
+  });
+
+  it("a refused checksum leaves the object too, and the next store of the content writes the right bytes", async () => {
+    const shard = "org:shared-foreign";
+    const data = enc.encode("the right bytes");
+    const foreign = enc.encode("other bytes, same");
+    const key = fileKey(shard, await sha(data));
+    const t = (await mutate(shard, "files:generate", { sha256: await sha(data) })) as UploadTicket;
+    const id = await storage(shard).store(data, { contentType: PNG });
+    await mutate(shard, "files:add", { title: "kept", file: id });
+    // Nothing of Ember's writes this: somebody with the bucket's credentials.
+    await env.EMBER_FILES.put(key, foreign, { sha256: await sha(foreign) });
+    expect(await (await confirm(shard, t)).json()).toMatchObject({ error: { code: "checksum_mismatch" } });
+    await runDurableObjectAlarm(shardStub(shard));
+    await expect.poll(() => query(shard, "files:meta", { id: t.storageId })).toBeNull();
+    expect(await env.EMBER_FILES.head(key)).not.toBeNull();
+    const bytes = async () => new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer());
+    expect(await storage(shard).store(data)).toBe(id);
+    expect(await bytes()).toEqual(data);
+    // A confirmation of a `t/` upload finds it in the same way.
+    await env.EMBER_FILES.put(key, foreign, { sha256: await sha(foreign) });
+    const { ticket } = await uploadSingle(shard, data, { sha: false });
+    expect((await confirm(shard, ticket)).status).toBe(200);
+    expect(await bytes()).toEqual(data);
+  });
+
+  it.each([false, true])("an upload that failed while it was being confirmed is refused, and leaves no object (sha256 in the ticket: %s)", async (hashed) => {
+    const shard = `org:aborted-${hashed}`;
+    const data = enc.encode("aborted at the last moment");
+    const { ticket } = await uploadSingle(shard, data, { sha: hashed });
+    const real = shardStub(shard) as unknown as FileRpc;
+    const racing = new Proxy(real, {
+      get: (_t, p) => async (...args: never[]) => {
+        if (p === "fileReady") await real.fileFail(shard, ticket.storageId);
+        return (real as unknown as Record<PropertyKey, (...a: never[]) => unknown>)[p]!(...args);
+      },
+    });
+    expect(await confirmUpload(env.EMBER_FILES, racing, shard, ticket.storageId, ticket.token)).toMatchObject({ ok: false, status: 409, code: "upload_failed" });
+    await runDurableObjectAlarm(shardStub(shard));
+    await expect.poll(() => query(shard, "files:meta", { id: ticket.storageId })).toBeNull();
+    for (const key of [fileKey(shard, await sha(data)), tmpKey(shard, ticket.storageId)]) await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
+  });
+
+  it("a type that the bucket has and a header or a ticket could not have is not taken", async () => {
+    const shard = "org:types-odd";
+    const types = [];
+    for (const type of [`text/${"x".repeat(251)}`, `text/${"x".repeat(250)}`, "text/plain; name=\u4e2d", "text/plain"]) {
+      const t = (await mutate(shard, "files:generate", {})) as UploadTicket;
+      await env.EMBER_FILES.put(tmpKey(shard, t.storageId), enc.encode(type), { httpMetadata: { contentType: type } });
+      expect((await confirm(shard, t)).status).toBe(200);
+      types.push(((await query(shard, "files:meta", { id: t.storageId })) as { contentType: string | null }).contentType);
+    }
+    expect(types).toEqual([null, `text/${"x".repeat(250)}`, null, "text/plain"]);
   });
 
   it.each([false, true])("each has the type that it was sent with (sha256 in the ticket: %s)", async (hashed) => {

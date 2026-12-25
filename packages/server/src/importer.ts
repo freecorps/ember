@@ -381,7 +381,7 @@ export class Importer {
         // As `register` and `markReady` (FileStore): while a GC turn or an orphan sweep holds this key (a `deleting`
         // row), its object is about to be deleted, and a row written now would be left without it. The whole batch is
         // refused (nothing written); the caller repeats it once the delete is over.
-        if (this.d.driver.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'deleting' LIMIT 1`, fileKey(shard, r.sha256)).rows.length) {
+        if (this.d.driver.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE +"key" = ? AND "state" = 'deleting' LIMIT 1`, fileKey(shard, r.sha256)).rows.length) {
           throw new EmberError("StorageError", `the object of file ${r.id} is being garbage collected; repeat import/files shortly`);
         }
         const at = Math.floor(Number.isFinite(r.createdAt) ? r.createdAt : Date.now());

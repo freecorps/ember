@@ -31,7 +31,7 @@
 import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
 import { anyComponents, EmberError, isAppDefinition } from "@freecorps/ember-server";
-import { AUTH_HOST, type AuthHost, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, FILE_IDS, type FileIdsDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { AuthOfTest } from "./test-auth.ts";
@@ -454,8 +454,17 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
             throw new Error(`ctx.authAdmin: ${needsAuth}`);
           },
         };
+    let warned = false;
+    // As Convex, unless the app says otherwise. An app that says nothing has the other in production.
+    const fileIds: FileIdsDefault = {
+      value: "unique",
+      told: () => {
+        if (!warned) console.warn('convexTest: the same bytes were stored twice, and each `store` gave an id of its own, as in Convex. In production the second gives the id of the first, until ember.config.ts has defineApp({ storage: { fileIds: "unique" } }).');
+        warned = true;
+      },
+    };
     base = emberTest({
-      ...{ [AUTH_HOST]: host },
+      ...{ [AUTH_HOST]: host, [FILE_IDS]: fileIds },
       schema,
       modules: loaded,
       clock: wallClock,

@@ -3,7 +3,7 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, AnyDataModel, AuthAdminHost, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, AuthAdminHost, FileIds, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
 import type { SystemReader } from "./system-tables.ts";
 
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
@@ -15,6 +15,13 @@ export const ALONE: unique symbol = Symbol("ember.testing.alone");
 export const SHARD: unique symbol = Symbol("ember.testing.shard");
 /** The option of `emberTest` that `convexTest` gives it. */
 export const AUTH_HOST: unique symbol = Symbol("ember.testing.authHost");
+
+/** The option of `emberTest` that says how files get their ids where the app does not (`defineApp({ storage: { fileIds } })`). `told`: some content was stored twice. */
+export const FILE_IDS: unique symbol = Symbol("ember.testing.fileIds");
+export interface FileIdsDefault {
+  value: FileIds;
+  told(): void;
+}
 
 /** A job's run of an action, as the runtime's: `ctx.authAdmin` derives the ids of its writes from it. */
 export interface AuthRun {

@@ -4,7 +4,7 @@
 // (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
-import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, parseFileKey, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
+import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, parseFileKey, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileIds, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
 import type { FileId } from "@freecorps/ember-values";
 
 export const STORAGE_ORIGIN = "http://ember.test";
@@ -63,10 +63,14 @@ export function memoryStorage(opts: {
   now: () => number;
   /** What to await before the shard's database is used (held-run.ts): `convexTest`'s open `t.run`. */
   wait?: (what: string) => Promise<void> | undefined;
+  /** `defineApp({ storage: { fileIds } })`. */
+  fileIds?: FileIds;
+  /** Told that `store` got bytes that a file of the shard has. */
+  again?: () => void;
   /** Told of each object `store` puts in the bucket. */
   added?: (key: string) => void;
 }): ActionStorage {
-  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner });
+  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner, ...(opts.fileIds ? { fileIds: opts.fileIds } : {}) });
   const tx = <T>(fn: (f: FileStore) => T): T => {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
@@ -113,9 +117,11 @@ export function memoryStorage(opts: {
       const sha = await sha256Hex(bytes);
       const key = fileKey(opts.shard, sha);
       const contentType = o?.contentType ?? (data instanceof Blob && data.type ? data.type : null);
-      // Content-addressed: the same bytes are one object (and one ready row) per shard.
+      // Content-addressed: the same bytes are one object per shard (and one ready row, unless `fileIds` is "unique").
       for (let w; (w = opts.wait?.("ctx.storage.store")); ) await w;
-      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null }, opts.now()).id) as FileId;
+      const there = opts.bucket.objects.get(key);
+      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null, ...(there ? { objectType: there.contentType } : {}) }, opts.now()).id) as FileId;
+      if (there) opts.again?.();
       if (!opts.bucket.objects.has(key)) {
         opts.bucket.objects.set(key, { bytes, contentType: contentType ?? "application/octet-stream" });
         opts.added?.(key);
