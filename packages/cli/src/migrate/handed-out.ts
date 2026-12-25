@@ -42,7 +42,53 @@ export class HandedOut {
     if (!ts.isCallExpression(call) || i < 0) return undefined;
     if (this.isLibrary(call.expression) && this.a.callers.records.callsBack(call, i)) return { call, name: THERE };
     const name = this.packageOf(call.expression);
-    return name === undefined ? undefined : { call, name: name === "convex" ? THERE : name };
+    if (name === undefined || (!this.isStream(call.expression) && (this.mayBeDb(this.lastOf(call)) || this.mayBeDb(skipOuter(call.expression))))) return undefined;
+    return { call, name: name === "convex" ? THERE : name };
+  }
+  /** `stream(ctx.db, schema)…filterWith(f)`, `mergedStream`: by its source, it gives no database but the one that it was given. */
+  private isStream(callee: ts.Expression): boolean {
+    const x = skipOuter(callee);
+    const ds = ts.isPropertyAccessExpression(x) ? this.a.symbolOf(x.name)?.declarations : undefined;
+    return !!ds?.length && ds.every((d) => /\/convex-helpers\/(?:.*\/)?server\/stream\.(?:d\.)?ts$/.test(d.getSourceFile().fileName));
+  }
+  /** `await filter(q, f).order("desc").first()`: what comes of the call, where the objects before that go nowhere. */
+  private lastOf(call: ts.CallExpression): ts.Expression {
+    let last: ts.Expression = call;
+    for (;;) {
+      const p = outerOf(last).parent;
+      const up = ts.isPropertyAccessExpression(p) && p.expression === outerOf(last) ? outerOf(p).parent : undefined;
+      if (!up || !ts.isCallExpression(up) || up.expression !== outerOf(p)) return ts.isAwaitExpression(p) ? last : call;
+      last = up;
+    }
+  }
+  /**
+   * Whether what `e` gives, or a method of what it is one of, may be a ctx or a database, by its type: `wrap(ctx.db, rule)`, whose
+   * function each `ctx.db.get` runs then.
+   */
+  private mayBeDb(e: ts.Expression): boolean {
+    const { checker } = this.a;
+    const parts = (t: ts.Type): readonly ts.Type[] => (t.isUnionOrIntersection() ? t.types.flatMap(parts) : [t]);
+    // (`map<T>(f: (id: Id) => Promise<T>): Promise<T[]>`: what the function that it is given makes. Not `wrap<D>(db: D): D`.)
+    const isMade = (t: ts.Type, by: ts.Signature | undefined): boolean => {
+      const of = by?.declaration?.parameters.map((p) => (ts.isParameter(p) ? p.type : undefined)) ?? [];
+      const has = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === t.symbol?.name) || !!ts.forEachChild(n, has);
+      return !!by?.typeParameters?.some((p) => p.symbol === t.symbol) && of.some((n) => n && has(n)) && of.every((n) => !n || !has(n) || (ts.isFunctionTypeNode(n) && !n.parameters.some(has)));
+    };
+    const lists = new Set<ts.Type>();
+    const is = (t: ts.Type, depth: number, by?: ts.Signature): boolean =>
+      !isMade(t, by) &&
+      parts(checker.getAwaitedType(t) ?? t).some((x) => {
+        if (x.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) return true;
+        const has = (name: string): boolean => !!x.getProperty(name);
+        // (A query of Convex's, by its type: `filter(ctx.db.query("tanks"), f)`.)
+        if (this.packageOfAll(x.symbol?.declarations ?? []) === "convex" && this.hasCode(x, e)) return true;
+        if ((has("get") && has("query")) || ["db", "insert", "patch", "getUserIdentity", "runQuery"].some(has)) return true;
+        // (`Value`, that is one of `Value[]`.)
+        if (checker.isArrayType(x)) return !lists.has(x) && !!lists.add(x) && is(checker.getTypeArguments(x as ts.TypeReference)[0]!, depth, by);
+        return depth > 0 && x.getProperties().some((p) => checker.getTypeOfSymbolAtLocation(p, e).getCallSignatures().some((c) => is(c.getReturnType(), depth - 1, c)));
+      });
+    const at = ts.isPropertyAccessExpression(e) ? e.expression : ts.isCallExpression(e) ? e : undefined;
+    return !!at && is(checker.getTypeAtLocation(at), 1);
   }
   /** Where the app goes to the package `name`, or to one that may call it. */
   uses(name: string): readonly ts.Node[] {
@@ -84,7 +130,7 @@ export class HandedOut {
       if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) {
         const callee = skipOuter(ts.isTaggedTemplateExpression(n) ? n.tag : n.expression);
         // (`box.next()`, of what has no type, or one of the app: it may be a package's.)
-        if (this.packageOf(callee) === undefined && !this.isLibrary(callee) && !this.a.ctxPath(callee) && this.a.started.isOpen(n)) add(ANY, n);
+        if (this.packageOf(callee) === undefined && this.a.started.isOpen(n)) add(ANY, n);
         if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) add(this.packageOfType(callee.expression), n);
         for (const x of ts.isTaggedTemplateExpression(n) ? [] : (n.arguments ?? [])) if (!ts.isFunctionLike(x) && !ts.isLiteralExpression(x) && !ts.isObjectLiteralExpression(x)) add(this.packageOfType(ts.isSpreadElement(x) ? x.expression : x), n);
       } else if (ts.isForOfStatement(n) || ts.isAwaitExpression(n) || ts.isSpreadElement(n) || ts.isYieldExpression(n)) {
@@ -92,7 +138,7 @@ export class HandedOut {
       } else if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || ts.isTemplateSpan(n) || (ts.isVariableDeclaration(n) && !ts.isIdentifier(n.name))) {
         // (A getter.)
         const of = ts.isVariableDeclaration(n) ? n.initializer : n.expression;
-        if (of && this.hasCode(of)) add(this.packageOfType(of), n);
+        if (of && this.hasCode(this.a.checker.getTypeAtLocation(of), of)) add(this.packageOfType(of), n);
       }
       ts.forEachChild(n, visit);
     };
@@ -118,9 +164,9 @@ export class HandedOut {
     return !!ds?.length && ds.every((d) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   }
   /** More than data: a method, or a getter. */
-  private hasCode(e: ts.Expression): boolean {
+  private hasCode(t: ts.Type, e: ts.Expression): boolean {
     const { checker } = this.a;
-    return checker.getNonNullableType(checker.getTypeAtLocation(e)).getProperties().some((p) => !!(p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) || checker.getTypeOfSymbolAtLocation(p, e).getCallSignatures().length > 0);
+    return checker.getNonNullableType(t).getProperties().some((p) => !!(p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) || checker.getTypeOfSymbolAtLocation(p, e).getCallSignatures().length > 0);
   }
   private packageOfType(e: ts.Expression): string | undefined {
     const { checker } = this.a;
