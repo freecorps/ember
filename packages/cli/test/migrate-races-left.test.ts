@@ -5,6 +5,42 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { app, compare, HEAD } from "./migrate-app.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
 
+/** What makes a line of a list, and code that calls it: long, and all of it over when it gives its text. */
+const LINE = `interface Format { mark: string; guards: boolean }
+interface Cell { text: string; free: boolean }
+interface Loan { title: string | undefined; raw?: unknown }
+type Flag = "loans" | "fines";
+interface Desk { flags: Readonly<Partial<Record<Flag, boolean>>>; loans: boolean; fines: boolean; name: string }
+type On = { [K in keyof Desk]: Desk[K] extends boolean ? K : never }[keyof Desk];
+type Group = { count: number; net: Map<string, { cents: number }> };
+const FORMAT: Format = { mark: ";", guards: true };
+const quoted = (t: string, mark: string): string => (t.includes(mark) || /["\\\\n]/.test(t) ? \`"\${t.replaceAll('"', '""')}"\` : t);
+const check = (f: Format): void => { if (f.mark.length !== 1) throw new Error("one mark"); };
+const cellOf = (text: string | undefined, free: boolean): Cell => ({ text: text ?? "", free });
+function lineOf(format: Format) {
+  check(format);
+  return (cells: readonly Cell[]) => cells.map(({ text, free }) => quoted(free && format.guards ? \`'\${text}\` : text, format.mark)).join(format.mark);
+}
+`;
+const LINES = `export function shelfLines(loans: readonly Loan[], withHead = true): string[] {
+  const write = lineOf(FORMAT);
+  const cell = (t: string | undefined) => cellOf(t, true);
+  const out = withHead ? [write(["Title"].map((h) => cell(h)))] : [];
+  loans.forEach(({ title }) => { for (const l of [title]) out.push(write([cell(l)])); });
+  return out;
+}
+export function summary(desk: Desk, needs: readonly On[], flags: readonly Flag[], ids: readonly string[], raw: unknown): string {
+  if (needs.some((f) => desk[f] !== true) || flags.some((f) => desk.flags[f] !== true)) return "flag";
+  const groups = new Map<string, Group>();
+  for (const id of ids) {
+    let g = groups.get(id);
+    if (!g) groups.set(id, (g = { count: 0, net: new Map() }));
+    g.count++;
+    g.net.set(id, { cents: 1 });
+  }
+  return groups.size + shelfLines(ids.map((id) => ({ title: id, raw }))).join();
+}
+`;
 const FILES = {
   "../node_modules/bells/package.json": '{ "name": "bells", "version": "0.0.0", "type": "module", "main": "index.js", "types": "index.d.ts" }',
   "../node_modules/bells/index.js": `const turns = async () => { for (let i = 0; i < 4; i++) await null; };
@@ -30,6 +66,7 @@ export function wait(x: { at: string }): number { queueMicrotask(() => { x.at = 
 const WIDE = new Map<string, (s: string) => string>([["a", (s) => s + s]]);
 export function sizeOf(x: { at: string }): number { return (WIDE.get(x.at)?.(x.at) ?? "").length; }
 `,
+  "../lib/line.ts": `${LINE}${LINES}`,
 };
 const TURNS = `for (let i = 0; i < 4; i++) await null;`;
 const SHELF = `const shelf = { at: "a" }; const mark = async (x: { at: string }) => { ${TURNS} x.at = "b"; };`;
@@ -188,6 +225,26 @@ const LOOKUPS_NONE: readonly Row[] = [
   ["one that is generic too makes it", `${SHELF} ${FIND} ${CACHE()} type Kept_I = ReturnType<typeof shelfOf_I<string, Book>>; const keep_I = <V>(read: (id: string) => Promise<V | null>) => shelfOf_I(read); ${LABEL} const books_I: Kept_I = keep_I(find_I); const desks_I = keep_I(find_I); ${LOOKED()}`],
   ["it is one for all calls", `${SHELF} ${LOOKED()}`, `${FIND} ${CACHE()} ${LABEL} ${MADE_OF("find_I")}`],
 ];
+/** `make` changes `shelf` after its hash; the call beside it has done what it does by then. (`LATER` waits, and is only made.) */
+const MAKES = (call: string): string => `const shelf = { at: "a" }; const mark = async (x: { at: string }) => { ${TURNS} x.at = "b"; }; const loose = { go: () => 1 }; const make = async () => { const key = await hash("t"); shelf.at += "z"; return key; }; ${call} return a + shelf.at + JSON.stringify(b);`;
+const BESIDE = (e: string): string => `const [a, b] = await Promise.all([make(), ${e}]);`;
+const LATER = `later: async () => { await null; shelf.at = "never"; }`;
+const WRITES: readonly Row[] = [
+  ["it is async", MAKES(`const lineOf = (x: { at: string }) => async (cells: readonly string[]) => { await mark(x); return cells.join(); }; const write = lineOf(shelf); const ask = () => { void write(["a"]); return 1; }; ${BESIDE("ask()")}`)],
+  ["it leaves a call", MAKES(`const lineOf = (x: { at: string }) => (cells: readonly string[]) => { void mark(x); return cells.join(); }; const ask = () => { const write = lineOf(shelf); return write(["a"]); }; ${BESIDE("ask()")}`)],
+  ["one of two is not found", MAKES(`const kept = new Map<string, (cells: readonly string[]) => string>([["b", () => { void mark(shelf); return "b"; }]]); const lineOf = (x: { at: string }) => { const own = (cells: readonly string[]) => cells.join(); return x.at === "" ? own : kept.get("b")!; }; const ask = () => { const write = lineOf(shelf); return write(["a"]); }; ${BESIDE("ask()")}`)],
+  ["it is set again", MAKES(`const lineOf = () => (cells: readonly string[]) => cells.join(); const other = (x: { at: string }) => (cells: readonly string[]) => { void mark(x); return cells.join(); }; const ask = () => { let write = lineOf(); if (shelf.at) write = other(shelf); return write(["a"]); }; ${BESIDE("ask()")}`)],
+  ["a getter that one of the names has", MAKES(`const desk = { get dues() { void mark(shelf); return true; }, seats: false }; const needs: readonly (keyof typeof desk)[] = ["dues"]; const ask = () => needs.some((f) => desk[f] !== true); ${BESIDE("ask()")}`)],
+  ["a map that is made with a Promise", MAKES(`const ask = () => { const g = { net: new Map([["a", mark(shelf)]]) }; return g.net.size; }; ${BESIDE("ask()")}`)],
+];
+const WRITES_NONE: readonly Row[] = [
+  ["a file outside of the app writes lines", MAKES(BESIDE("shelfLines([{ title: \"b\", raw: loose }]).join()"))],
+  ["the same in a branch", MAKES(BESIDE("shelf.at ? shelfLines([{ title: \"b\", raw: loose }]) : null"))],
+  ["each return has a function", MAKES(`const lineOf = (n: number) => { const all = (cells: readonly string[]) => cells.join(); if (n) return all; return (cells: readonly string[]) => cells[0]; }; const ask = () => { const write = lineOf(1); return { line: write(["a"]), ${LATER} }; }; ${BESIDE("ask()")}`)],
+  ["a key that is one of some names", MAKES(`type Flag = "loans" | "fines"; const desk: { flags: Readonly<Partial<Record<Flag, boolean>>> } = { flags: { loans: true } }; const needs: readonly Flag[] = ["loans"]; const ask = () => ({ flag: needs.some((f) => desk.flags[f] !== true), ${LATER} }); ${BESIDE("ask()")}`)],
+  ["an empty map in an object", MAKES(`const groups = new Map<string, { count: number; net: Map<string, { cents: number }> }>(); const ask = () => { let g = groups.get("a"); if (!g) groups.set("a", (g = { count: 0, net: new Map() })); g.count++; return { n: g.count, ${LATER} }; }; ${BESIDE("ask()")}`)],
+  ["all of it", MAKES(BESIDE(`shelf.at ? summary({ flags: { loans: true }, loans: true, fines: true, name: "" }, ["loans"], ["loans"], ["a"], loose) : null`))],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -198,11 +255,12 @@ describe.each([
   ["members", all("a member that came by another object", MEMBERS, MEMBERS_NONE)],
   ["stamped", all("a function that makes others", STAMPED, STAMPED_NONE)],
   ["looked up", all("a cache of any type", LOOKUPS, LOOKUPS_NONE)],
+  ["written", all("a function that another gave", WRITES, WRITES_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; ${HEAD}`;
+    const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; ${HEAD}`;
     a = await app(`races-left-${which.replace(" ", "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });

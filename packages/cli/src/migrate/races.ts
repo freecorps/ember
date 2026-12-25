@@ -468,7 +468,7 @@ export class Races {
     return new Map(paramsOf(f).flatMap((p, i) => of(p, i)));
   });
   /** What `d` of `f` is for who has the call `c`: of a parameter, also what the call gives for it. (What is its own is nothing to another run, nor to who calls it.) */
-  private givenAs(d: ts.Node, f: FnNode, x: Around, isRead: boolean): ReadonlySet<ts.Node> {
+  private givenAs(d: ts.Node, f: FnNode, x: Pick<Around, "c" | "isCallee">, isRead: boolean): ReadonlySet<ts.Node> {
     const out = new Set<ts.Node>();
     const { isCallee } = x;
     const i = this.names(f).get(d);
@@ -527,8 +527,8 @@ export class Races {
     // (A function that is declared there is asked where it is called.)
     if (ts.isFunctionDeclaration(n) || (ts.isVariableStatement(n) && n.declarationList.declarations.every((d) => d.initializer && isFnNode(skipOuter(d.initializer))))) return;
     const { sees, changes } = this.db.outline(n);
-    for (const d of changes.keys()) add(to.changes, d, { n, d });
-    for (const d of sees) add(to.sees, d, { n, d });
+    for (const d of changes.keys()) for (const y of this.namesOf(d, n, false)) add(to.changes, y, { n, d });
+    for (const d of sees) for (const y of this.namesOf(d, n, true)) add(to.sees, y, { n, d });
     for (const d of this.db.calledIn(n)) for (const what of ["sees", "calls"] as const) add(to[what], d, { n, d });
     if (this.isOpen(n)) for (const what of ["sees", "changes"] as const) add(to[what], ANY, { n, d: ANY });
   }
@@ -807,7 +807,30 @@ export class Races {
     const { sees, changes } = left?.outline ?? this.db.outline(n);
     const given = left ? this.givenTo(left.calls) : this.givenIn(n);
     const lost = given.isOpen || this.isOpen(n, left) ? [ANY] : [];
-    return { sees: new Set([...sees, ...given.sees, ...lost]), changes: new Set([...changes.keys(), ...given.changes, ...lost]) };
+    const all = (ds: Iterable<ts.Node>, isRead: boolean): ts.Node[] => [...ds].flatMap((d) => [...this.namesOf(d, n, isRead)]);
+    return { sees: new Set([...all(sees, true), ...given.sees, ...lost]), changes: new Set([...all(changes.keys(), false), ...given.changes, ...lost]) };
+  }
+  /** `d`, that `n` reads or changes; of a parameter of a function that made what `n` calls, also what is given for it: `shelf`, of `const write = lineOf(shelf)`. */
+  private namesOf(d: ts.Node, n: ts.Node, isRead: boolean): Iterable<ts.Node> {
+    let of = d;
+    while (ts.isBindingElement(of)) of = of.parent.parent;
+    const f = ts.isParameter(of) ? of.parent : undefined;
+    return !f || !isFnNode(f) || isIn(n, f) ? [d] : (isRead ? this.seenAs : this.changedAs)(d, f);
+  }
+  private readonly seenAs = kept((d: ts.Node, f: FnNode): ReadonlySet<ts.Node> => this.madeWith(d, f, true));
+  private readonly changedAs = kept((d: ts.Node, f: FnNode): ReadonlySet<ts.Node> => this.madeWith(d, f, false));
+  private madeWith(d: ts.Node, f: FnNode, isRead: boolean): ReadonlySet<ts.Node> {
+    const out = new Set<ts.Node>([d]);
+    const next: Array<[FnNode, ts.Node]> = [[f, d]];
+    for (const [g, e] of next)
+      for (const c of this.callsOf(g))
+        for (const y of this.givenAs(e, g, { c, isCallee: this.isCalleeOf(c, g) }, isRead)) {
+          if (out.has(y)) continue;
+          out.add(y);
+          const home = homeOf(c);
+          if (home && this.names(home).has(y)) next.push([home, y]);
+        }
+    return out;
   }
   /** Whether one that reads or changes `of` (`what`) does so with `d`. */
   private hasOf(of: Done, what: "sees" | "changes", d: ts.Node): boolean {

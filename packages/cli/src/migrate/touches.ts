@@ -609,7 +609,14 @@ export class Database {
   }
   /** By its type: a Promise, a list that has some, or anything. `isGeneric`: not for a type that a caller gives, where none gives a Promise. */
   isThenable(e: ts.Expression, isGeneric = false): boolean {
-    return this.mayWait(this.a.checker.getTypeAtLocation(e), isGeneric);
+    const t = this.a.checker.getTypeAtLocation(e);
+    // (`new Map()`: nothing is in it yet, whatever its type says. One of a type that a caller gives a Promise for is made to have some.)
+    if (this.isEmpty(e)) return this.a.checker.getTypeArguments(t as ts.TypeReference).some((y) => partsOf(y).some((x) => !!(x.flags & ts.TypeFlags.Instantiable) && this.mayWait(x, true)));
+    return this.mayWait(t, isGeneric);
+  }
+  /** `new Map()`, of the language and given nothing. */
+  private isEmpty(e: ts.Expression): boolean {
+    return ts.isNewExpression(e) && !e.arguments?.length && ts.isIdentifier(e.expression) && /^(Weak)?(Map|Set)$/.test(e.expression.text) && this.isLibrary(this.a.declOf(e.expression));
   }
   private mayWait(t: ts.Type, isGeneric: boolean, depth = 0): boolean {
     const { checker } = this.a;
@@ -637,6 +644,12 @@ export class Database {
     return is;
   }
   private readonly givenPromise = new Map<ts.Node, boolean>();
+  /** The names that a key may be, by its type: `f` of `flags[f]`, of a `"loans" | "fines"`. Undefined: it may be any. */
+  private keysOf(k: ts.Expression): readonly string[] | undefined {
+    if (ts.isStringLiteralLike(k)) return [k.text];
+    const all = partsOf(this.a.checker.getTypeAtLocation(k));
+    return all.length && all.every((t) => t.isStringLiteral() || t.isNumberLiteral()) ? all.map((t) => String((t as ts.LiteralType).value)) : undefined;
+  }
   /** Whether a read of `x` runs code of the app. */
   isAccessor(x: ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.BindingElement): boolean {
     const { accessors } = this.written;
@@ -1283,7 +1296,7 @@ export class Database {
         const k = skipOuter(x.argumentExpression);
         const isIndex = !!(checker.getTypeAtLocation(k).flags & ts.TypeFlags.NumberLike);
         if (isIndex) this.asked(x.expression, all);
-        else read(x.expression, ts.isStringLiteralLike(k) ? k.text : undefined);
+        else for (const name of this.keysOf(k) ?? [undefined]) read(x.expression, name);
         const g = this.variableOf(x);
         if (g) this.names(g, own.sees);
       }
@@ -1801,7 +1814,26 @@ export class Database {
   private targets(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
     // (`desk.seats()`, `RULES[kind](row)`, `const run = RUNS[name]; run(row)`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
-    return this.byName(x) ?? ((ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);
+    return this.byName(x) ?? this.returnedTo(x) ?? ((ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);
+  }
+  /** `const write = lineOf(FORMAT)`: the functions that `lineOf` returns, where each `return` of it has one that is written there. */
+  private returnedTo(x: ts.Expression): FnNode[] | undefined {
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !d.initializer || !ts.isVariableDeclarationList(d.parent) || !(d.parent.flags & ts.NodeFlags.Const) || !this.isSeen(d)) return undefined;
+    const call = skipOuter(d.initializer);
+    if (!ts.isCallExpression(call) || this.making.has(d)) return undefined;
+    this.making.add(d); // (`const make = make();`)
+    const f = this.functionOf(call.expression);
+    this.making.delete(d);
+    if (!f?.body || isAsync(f) || f.asteriskToken || this.a.builderKind(call.expression) || this.a.candidates.get(f)?.mixed || (ts.isPropertyAccessExpression(skipOuter(call.expression)) && !ts.isFunctionDeclaration(f))) return undefined;
+    const all = this.a.returnsOf(f).map((r) => {
+      const y = r && skipOuter(r);
+      if (!y || isFnNode(y)) return y || undefined;
+      const v = ts.isIdentifier(y) ? this.a.declOf(y) : undefined;
+      const isOwn = !!v && this.isIn(v, f) && (ts.isFunctionDeclaration(v) || (ts.isVariableDeclaration(v) && ts.isVariableDeclarationList(v.parent) && !!(v.parent.flags & ts.NodeFlags.Const)));
+      return isOwn && !this.a.reassigned(v) ? this.a.bodyOf(v) : undefined;
+    });
+    return all.length && all.every((g) => g?.body) ? [...new Set(all as FnNode[])] : undefined;
   }
   private byName(x: ts.Expression): FnNode[] | undefined {
     const f = this.functionOf(x);
@@ -2256,7 +2288,7 @@ export class Database {
   /** The function that `ids.map(e)` runs, or those that all who call the function around it hand over as `e`, a parameter of it. */
   private callbacks(e: ts.Expression): readonly FnNode[] | undefined {
     const f = this.callback(e);
-    return f ? [f] : this.a.handedTo(e);
+    return f ? [f] : (this.returnedTo(skipOuter(e)) ?? this.a.handedTo(e));
   }
   /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
   private isLibrary(d: ts.Node | undefined): boolean {
