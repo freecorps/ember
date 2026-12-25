@@ -10,7 +10,7 @@ import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIn
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
-import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan } from "./blobs.ts";
+import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -82,10 +82,10 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
-import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
+import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 import { mintToken, tokenKeys, type MintedToken, type TokenKeys, type TokenMintOptions } from "./tokens.ts";
 import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
 
@@ -448,6 +448,11 @@ type TriggerHooks = {
 /** State shared by a mutation and the mutations / queries it calls (one transaction). */
 type MutationState = {
   tx: ReturnType<EngineImpl["tx"]>;
+  /**
+   * In the replication applier only: the same transaction with the app's limits, for the triggers its writes run (`tx`
+   * has no counters there). Its usage starts again at each row the applier writes and adds up in `tx`'s.
+   */
+  appTx: ReturnType<EngineImpl["tx"]> | undefined;
   now: number;
   random: () => number;
   changes: Map<string, RowChange>;
@@ -1214,6 +1219,8 @@ class EngineImpl implements Engine {
 
   /** The limits a top-level call of `fn` runs with: the project's, then the function's own (`query({ limits })`). */
   private limitsOf(fn: AnyRegisteredFunction): Limits {
+    // A replicated group arrives whole, in one transaction: what bounds it is the cap its source refuses commits above.
+    if (isGroupApplier(fn)) return (this.applierLimits ??= uncounted(this.limits));
     if (!fn.limits) return this.limits;
     let l = this.fnLimits.get(fn);
     if (!l) this.fnLimits.set(fn, (l = Object.freeze({ ...this.limits, ...fn.limits })));
@@ -1222,6 +1229,7 @@ class EngineImpl implements Engine {
   /** `ctx.sql` statements already checked (`privateSqlRefusal`), oldest first. */
   private readonly refusals = new Map<string, { name: string | undefined }>();
   private tableNames: string[] | undefined;
+  private applierLimits: Limits | undefined;
   /** `limitsOf` per function (merged once, not per call). */
   private readonly fnLimits = new WeakMap<AnyRegisteredFunction, Limits>();
 
@@ -1234,8 +1242,11 @@ class EngineImpl implements Engine {
     return pushed;
   }
 
-  /** One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). */
-  private tx(readSet: ReadSet | null, limits: Limits = this.limits) {
+  /**
+   * One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). `of`: a
+   * second budget of the same transaction (`MutationState.appTx`), which shares its documents and bodies.
+   */
+  private tx(readSet: ReadSet | null, limits: Limits = this.limits, of?: { rows: Map<string, SqlRow> | undefined; blobs: BlobTx }) {
     const { driver } = this;
     const usage = newUsage(limits);
     const exec = (sql: string, ...params: SqlValue[]): SqlRow[] => {
@@ -1268,12 +1279,12 @@ class EngineImpl implements Engine {
     };
     // A mutation's documents as last read (by id or a small scan), until it writes them: a read-modify-write reads
     // its document once. Queries keep none (they never write).
-    const rows: Map<string, SqlRow> | undefined = readSet ? undefined : new Map();
+    const rows: Map<string, SqlRow> | undefined = of ? of.rows : readSet ? undefined : new Map();
     // `ctx.meta`: one per transaction, shared by the nested calls and triggers that spend its budget.
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, blobs: newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -2486,8 +2497,11 @@ class EngineImpl implements Engine {
 
   /** What a mutation starts with. */
   private mutationState(fn: AnyRegisteredFunction, ctx: AuthCtx | undefined): MutationState {
+    const tx = this.tx(null, this.limitsOf(fn));
     return {
-      tx: this.tx(null, this.limitsOf(fn)),
+      tx,
+      // The applier's own writes have no counters; the app's code they run (triggers) has the app's, per write.
+      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.limits, tx) : undefined,
       now: this.now(),
       random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
       changes: new ChangeMap(),
@@ -2526,10 +2540,14 @@ class EngineImpl implements Engine {
     } finally {
       this.mutating = false;
       const u = st.tx.usage;
+      if (st.appTx) addUsage(u, st.appTx.usage);
       // (Bodies twice: each is also held as the string or bytes it came as, see BLOB_MUTATION_BYTES.)
       this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes + st.tx.blobs.bytes;
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
-      if (!late) st.tx.ended = fnName;
+      if (!late) {
+        st.tx.ended = fnName;
+        if (st.appTx) st.appTx.ended = fnName;
+      }
     }
     const result = this.mutationResult(st, value);
     if (!late) return result;
@@ -2572,19 +2590,28 @@ class EngineImpl implements Engine {
 
   /** Flushes the call's transaction states (txn.ts), each with the ctx a trigger gets, counted as a trigger run. */
   private flushTxn(st: MutationState): void {
+    this.renewApp(st);
     st.txn.flush(
       () => this.triggerCtx(st, "flushCtx"),
       (slot) => {
-        if (++st.runs.n > st.tx.limits.triggerRuns) {
-          throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${st.tx.limits.triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
+        const { triggerRuns } = (st.appTx ?? st.tx).limits;
+        if (++st.runs.n > triggerRuns) {
+          throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
         }
       },
     );
   }
 
+  /** In the replication applier: the app's budget starts again. What it copies may be of any size, and that is not a trigger's doing. */
+  private renewApp(st: MutationState): void {
+    if (!st.appTx) return;
+    addUsage(st.tx.usage, st.appTx.usage);
+    st.runs.n = 0;
+  }
+
   /** App scope, the mutation's transaction, identity, clock and random; one level deeper for nested calls. */
   private triggerCtx(st: MutationState, of: "flushCtx" | "trigger"): Record<string, unknown> {
-    return (st.txn[of] ??= this.mutationCtx(this.scopes.root, { ...st, depth: st.depth + 1 }, false, of === "trigger"));
+    return (st.txn[of] ??= this.mutationCtx(this.scopes.root, { ...st, tx: st.appTx ?? st.tx, appTx: undefined, depth: st.depth + 1 }, false, of === "trigger"));
   }
 
   /**
@@ -2609,8 +2636,11 @@ class EngineImpl implements Engine {
       st.cmds.n = cmds;
       st.cmds.ready = false;
       changes.rollback(mark);
-      st.scheduled.splice(0, st.scheduled.length, ...scheduled);
-      st.cancelled.splice(0, st.cancelled.length, ...cancelled);
+      // (Not `splice(..., ...scheduled)`: as many arguments as a large group's triggers scheduled jobs overflow the stack.)
+      st.scheduled.length = 0;
+      for (const j of scheduled) st.scheduled.push(j);
+      st.cancelled.length = 0;
+      for (const id of cancelled) st.cancelled.push(id);
       if (st.trig && st.trig.queue.length > queued) st.trig.queue.length = queued;
       st.txn.rollback(gets);
       throw e;
@@ -2640,8 +2670,9 @@ class EngineImpl implements Engine {
       // Every write with triggers gets its savepoint, also inside a trigger (a trigger catching its own write's error
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this
       // write enqueues (FIFO, no interleaving); the outermost write drains before it returns.
-      write: (op) =>
-        this.savepoint(st, () =>
+      write: (op) => {
+        this.renewApp(st);
+        return this.savepoint(st, () =>
           st.txn.alone(
             () => {
               const r = op();
@@ -2650,7 +2681,8 @@ class EngineImpl implements Engine {
             },
             () => this.flushTxn(st),
           ),
-        ),
+        );
+      },
     };
   }
 
@@ -2660,8 +2692,9 @@ class EngineImpl implements Engine {
     try {
       // The queue grows while it drains: writes made by a trigger fire theirs after the ones already queued.
       for (let i = 0; i < trig.queue.length; i++) {
-        if (++st.runs.n > st.tx.limits.triggerRuns) {
-          throw new EmberError("TriggerLoop", `Too many trigger runs in one mutation (limit ${st.tx.limits.triggerRuns}): a trigger's writes keep firing triggers`);
+        const { triggerRuns } = (st.appTx ?? st.tx).limits;
+        if (++st.runs.n > triggerRuns) {
+          throw new EmberError("TriggerLoop", `Too many trigger runs in one mutation (limit ${triggerRuns}): a trigger's writes keep firing triggers`);
         }
         const { fn, change } = trig.queue[i]!;
         const r = fn(this.triggerCtx(st, "trigger"), change);
@@ -2730,6 +2763,7 @@ class EngineImpl implements Engine {
         } else this.refreshForeign();
         return this.foreign;
       };
+      x[REPLICA_FLUSH] = (): void => this.flushTxn(st);
     }
     return c;
   }
