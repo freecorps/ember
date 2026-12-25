@@ -106,20 +106,29 @@ export type CronsExport = CronJobs | readonly CronDef[];
 
 /** Normalizes a `crons.ts` default export to a list (accepts undefined / null as empty). */
 export function cronList(x: unknown): CronDef[] {
-  const list = cronsOf(x);
-  for (const c of list) {
-    const name = cronFunctionName(c);
-    if (isRuntimeFunction(name)) throw new Error(`cron "${c.name}": ${runtimeFunctionError(name).message}`);
-  }
-  return list;
-}
-
-function cronsOf(x: unknown): CronDef[] {
   if (x === undefined || x === null) return [];
   if (x instanceof CronJobs) return [...x.jobs];
   if (Array.isArray(x)) return [...x];
   if (typeof x === "object" && Array.isArray((x as { jobs?: unknown }).jobs)) return [...(x as { jobs: CronDef[] }).jobs];
   throw new Error("crons.ts must `export default` cronJobs() or an array of { name, schedule, shard, fn }");
+}
+
+/** The app's crons (`cronList`): none names one of the runtime's own functions. (An entry whose function has no name is codegen's to refuse.) */
+export function appCrons(x: unknown): CronDef[] {
+  const list = cronList(x);
+  for (const c of list as Array<CronDef | null | undefined>) {
+    const name = c?.fn ? nameOrNull(c.fn) : null;
+    if (name !== null && isRuntimeFunction(name)) throw new Error(`cron "${c!.name}": ${runtimeFunctionError(name).message}`);
+  }
+  return list;
+}
+
+function nameOrNull(fn: CronDef["fn"]): string | null {
+  try {
+    return getFunctionName(fn as never);
+  } catch {
+    return null;
+  }
 }
 
 /** Function name of a cron's `fn` (reference or string). */

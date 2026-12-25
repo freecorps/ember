@@ -997,3 +997,16 @@ describe("routable tokens (ctx.tokens)", () => {
     expect([await inBox("check", theirs), await inBox("check", ours), await inBox("check", (await inBox("mintInAction")) as string)]).toEqual([true, false, true]);
   });
 });
+
+it("an action that names one of the runtime's own functions is refused as the runtime refuses it (#817)", async () => {
+  const ref = unsafeRef<"mutation">("_ember:replicaApply");
+  const fns = {
+    run: action({ args: {}, handler: async (ctx) => ctx.runMutation(ref, {} as never) }),
+    later: action({ args: {}, handler: async (ctx) => ctx.scheduler.runAfter(0, ref, {} as never) }),
+  };
+  const api = anyApi as unknown as ApiFromModules<{ fns: typeof fns }>;
+  using t = emberTest({ schema: defineSchema({}), modules: { fns } });
+  for (const fn of [api.fns.run, api.fns.later]) {
+    await expect(t.action(fn)).rejects.toMatchObject({ code: "Forbidden", message: "_ember:replicaApply is one of Ember's own functions: app and component code cannot call it" });
+  }
+});

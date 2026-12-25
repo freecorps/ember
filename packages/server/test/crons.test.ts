@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cronFunctionName, cronJobs, cronList, makeFunctionReference, type CronDef } from "../src/index.ts";
+import { appCrons, cronFunctionName, cronJobs, cronList, makeFunctionReference, type CronDef } from "../src/index.ts";
 
 describe("cronJobs()", () => {
   it("builds CronDefs with shard/tz defaults, per-cron overrides and schedule helpers", () => {
@@ -40,6 +40,14 @@ describe("cronJobs()", () => {
     expect(cronList({ jobs: arr })).toEqual(arr);
     expect(cronList(undefined)).toEqual([]);
     expect(() => cronList(42)).toThrow(/crons.ts/);
-    expect(() => cronList([...arr, { ...arr[0]!, name: "b", fn: "_ember:replicaApply" }])).toThrow(/cron "b": _ember:replicaApply is one of Ember's own functions/);
+  });
+
+  it("appCrons refuses the runtime's own functions, and leaves an entry with no readable name to codegen", () => {
+    const a: CronDef = { name: "a", schedule: "@daily", shard: "global:main", fn: "x:y" };
+    const named = (fn: CronDef["fn"]) => () => appCrons([a, { ...a, name: "b", fn }]);
+    expect(named("_ember:replicaApply")).toThrow(/cron "b": _ember:replicaApply is one of Ember's own functions/);
+    expect(named(makeFunctionReference<"mutation">("_ember:dataInsert"))).toThrow(/cron "b": _ember:dataInsert is one of/);
+    const odd = [a, null, { name: "b" }, { name: "c", fn: {} }];
+    expect(appCrons(odd)).toEqual(odd);
   });
 });

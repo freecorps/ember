@@ -14,7 +14,7 @@ type Loose = {
   runQuery(fn: unknown, args: unknown): unknown;
   scheduler: { runAfter(ms: number, fn: unknown, args: unknown): unknown };
   onShard(s: string): Loose;
-  shards: { fanOut(shards: string[], fn: unknown, args: unknown): unknown };
+  shards: { list(kind: string): Promise<{ shards: Array<{ shard: string }> }>; fanOut(kind: string, fn: unknown, args: unknown): unknown };
 };
 const OTHER = "org:runtime-functions-other";
 const callArgs = { how: v.string(), fn: v.string(), args: v.any() };
@@ -32,7 +32,7 @@ const call = (ctx: unknown, x: { how: string; fn: string; args?: unknown }): unk
     case "onShard":
       return c.onShard(OTHER).runMutation(ref, x.args);
     case "fanOut":
-      return c.shards.fanOut([OTHER], ref, x.args);
+      return c.shards.fanOut("org", ref, x.args);
   }
 };
 const none = defineSchema({ tables: {} });
@@ -47,6 +47,7 @@ const functions = {
   t: {
     call: mutation({ args: callArgs, handler: (ctx, x) => call(ctx, x) as never }),
     act: action({ args: callArgs, handler: async (ctx, x) => (await call(ctx, x)) as never }),
+    org: action({ args: {}, handler: async (ctx) => (await (ctx as unknown as Loose).shards.list("org")).shards.map((s) => s.shard) }),
     state: mutation({
       args: {},
       handler: (ctx) => {
@@ -111,6 +112,12 @@ describe("app and component code cannot call the runtime's own functions", () =>
     ["onShard", "_ember:replicaApply", page],
     ["fanOut", "_ember:replicaApply", page],
   ];
+  // (Else a fan-out would reach no shard, and nothing be written for that reason.)
+  it("the other shard is one that a fan-out reaches", async () => {
+    await run(OTHER, "t:state", {});
+    await vi.waitFor(async () => expect((await runAction(OTHER, "t:org", {})).value).toContain(OTHER), { timeout: 10_000, interval: 50 });
+  });
+
   it.each(inActions)("action, ctx %s of %s", async (how, fn, args) => {
     const shard = `org:rf-${crypto.randomUUID()}`;
     expect(await runAction(shard, "t:act", { how, fn, args })).toMatchObject(refused(fn.replace("&", "")));
@@ -147,6 +154,11 @@ describe("app and component code cannot call the runtime's own functions", () =>
     const rates = defineTable({ at: v.number() }).index("by_at", ["at"]).due("at", unsafeRef<"mutation">("_ember:replicaApply"));
     const due = defineSchema({ tables: { rates } });
     expect(() => make({ schema: due })).toThrow("Table rates: index by_at: .due(): _ember:replicaApply is one of Ember's own functions");
+    setEmberConfig(config);
+  });
+
+  it("a module named like the runtime's stops the Worker from being made", () => {
+    expect(() => make({ functions: { ...functions, _ember: { mine: functions.t.state } } })).toThrow("_ember:mine: the module name _ember is reserved for Ember's own functions");
     setEmberConfig(config);
   });
 
