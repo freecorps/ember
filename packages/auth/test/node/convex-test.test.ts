@@ -317,16 +317,17 @@ describe("the gyms' shards", () => {
   it("a secret field: the adapter of the test answers it; the shard's table and the triggers do not have it", async () => {
     const { t, adapter, create, find } = start();
     given.length = 0;
-    const ana = await create(user("Ana", { pin: "4711" }));
+    // (Words with a space: digits alone may turn up in an id or a time.)
+    const ana = await create(user("Ana", { pin: "pin one" }));
     const iron = await create(org("iron"));
     await create(member(iron._id, ana._id));
-    await t.mutation(adapter.updateOne, { input: { model: "user", update: { pin: "0815", name: "Anna" } } });
-    expect([ana.pin, (await find("user"))!.pin]).toEqual(["4711", "0815"]);
+    await t.mutation(adapter.updateOne, { input: { model: "user", update: { pin: "pin two", name: "Anna" } } });
+    expect([ana.pin, (await find("user"))!.pin]).toEqual(["pin one", "pin two"]);
     const rows = (await t.query(api.gym.users, {}, { shard: `gym:${iron._id}` } as never)) as object[];
     expect(rows).toMatchObject([{ name: "Anna", email: "ana@gym.test" }]);
     expect(given.map((c) => c.operation)).toEqual(["insert", "update"]);
     for (const doc of [...rows, ...given.flatMap((c) => [c.newDoc, c.oldDoc]).filter((d) => d !== null)]) expect(doc).not.toHaveProperty("pin");
-    expect(JSON.stringify([rows, given])).not.toMatch(/4711|0815/);
+    expect(JSON.stringify([rows, given])).not.toMatch(/pin (one|two)/);
   });
 
   it("a trigger sees the .replicated() tables as they are when its row is delivered", async () => {

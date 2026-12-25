@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { configDefaults, defineConfig } from "vitest/config";
-import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.shared.mjs";
+import { weightedShardSequencer, workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 // The bucketed catalog's slice-2 test flag (catalog §13, W24) is a build-time constant of the `catalog` project only:
 // every other runtime test runs the build that ships (the flag off), never a Worker var or secret.
@@ -97,6 +97,7 @@ export default defineConfig({
   ],
   // test/directory-model, test/replicated-model, test/gidx-model and test/projection-model are the Node model checks (vitest.model.config.ts).
   test: {
+    ...workerdTest,
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
