@@ -503,6 +503,12 @@ describe("a value that outlives the call", () => {
     expect(of({ "flag.ts": flag })).toBe("");
     expect(of({ "flag.ts": flag, "by.ts": by })).toMatch(STAYS);
   });
+  // (`fill` may put another `mark` in any object, for all that its types say: what is written in this one is looked at all the same.)
+  it.each(["by a method of an object, given ctx", "by a method that gives the object itself", "by a method that a class overrides"])("in an app that gives an object its functions by a key, elsewhere: refused, %s", (name) => {
+    const fill = "export function fill(to: Record<string, unknown>, key: string, f: () => unknown) { to[key] = f; }\nexport function swap<T extends object, K extends keyof T>(to: T, key: K, f: T[K]) { to[key] = f; }\nexport class Of { ok = false; mark() { return this; } }\nexport const other = new Of();\nother.mark = () => other;\n";
+    const r = migrateFiles({ "a.ts": HEAD + REFUSED[name]!, "fill.ts": fill });
+    expect(r.findings.filter((x) => x.severity === "manual" && x.file === "a.ts").map((x) => x.message).join("\n")).toMatch(STAYS);
+  });
   const refused = Object.keys(REFUSED).map((k, i) => [k, i] as const);
   it.each(refused.filter(([k]) => THROWS.has(k)))("frozen, and what writes to it throws: %s", async (_, i) => {
     const file = fileOf("refused", i);

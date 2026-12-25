@@ -4,7 +4,7 @@
 // nothing moves, then the first step of the queue runs (with the reads right behind it), and so on until the queue is
 // empty, after the handler has answered too. A rejection nobody handles ends the function.
 import { createRequire } from "node:module";
-import { deepFreeze, runAll, syncValue, syncValues } from "@freecorps/ember-server";
+import { AppError, deepFreeze, defineErrors, keep, notMigrated, runAll, syncRun, syncValue, syncValues, v } from "@freecorps/ember-server";
 import type tsTypes from "typescript";
 
 const ts = createRequire(import.meta.url)("typescript") as typeof tsTypes;
@@ -17,6 +17,9 @@ export type Outcome = { value?: unknown; error?: string; rows: Rows };
 class Db {
   readonly rows: Rows;
   private n = 0;
+  private asked = 0;
+  /** `ctx.meta`: how many reads were done so far. */
+  readonly meta = { getTransactionMetrics: () => ({ documentsRead: { used: this.asked } }) };
   constructor(rows: Rows) {
     this.rows = structuredClone(rows);
   }
@@ -25,10 +28,12 @@ class Db {
     return [list, list.findIndex((r) => r._id === id)];
   }
   get(id: string): Row | null {
+    this.asked++;
     const [list, i] = this.at(id);
     return i < 0 ? null : structuredClone(list[i]!);
   }
   collect(table: string): Row[] {
+    this.asked++;
     return structuredClone(this.rows[table] ?? []);
   }
   insert(table: string, doc: object): string {
@@ -50,15 +55,21 @@ class Db {
   }
 }
 type Handler = (ctx: unknown, args: unknown) => unknown;
+/** What `ctx.runQuery` is given here: the query itself. */
+type Ref = (db: Db, args: unknown) => unknown;
 
 /** Loads the handler `name` of a module's source; `modules`: what it imports. */
 export function load(source: string, name: string, modules: Record<string, unknown> = {}): Handler {
+  return (loadModule(source, modules)[name] as { handler: Handler }).handler;
+}
+/** All that a module exports: the `errors.ts` that the codemod writes. */
+export function loadModule(source: string, modules: Record<string, unknown> = {}): Record<string, unknown> {
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const exports: Record<string, { handler: Handler }> = {};
+  const exports: Record<string, unknown> = {};
   const builder = (def: unknown) => def;
-  const require = (id: string) => modules[id] ?? (id === "@freecorps/ember-server" ? { deepFreeze, runAll, syncValue, syncValues } : undefined) ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };
+  const require = (id: string) => modules[id] ?? (id === "@freecorps/ember-server" ? { AppError, deepFreeze, defineErrors, keep, notMigrated, runAll, syncValue, syncValues, v } : undefined) ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };
   new Function("exports", "require", js)(exports, require);
-  return exports[name]!.handler;
+  return exports;
 }
 
 /**
@@ -93,9 +104,16 @@ export function unchecked(code: string): string {
   return out + code.slice(at);
 }
 
-const query = (collect: (table: string) => unknown) => (table: string) => {
+const query = (collect: (table: string) => unknown, next?: () => Promise<unknown>) => (table: string) => {
   const q = { withIndex: () => q, filter: () => q, order: () => q, collect: () => collect(table) };
-  return q;
+  // (`for await`: each row is asked for.)
+  const rows = async function* () {
+    for (const row of (await collect(table)) as unknown[]) {
+      await next!();
+      yield row;
+    }
+  };
+  return next ? Object.assign(q, { [Symbol.asyncIterator]: rows }) : q;
 };
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -119,11 +137,13 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
   const ctx = {
     db: {
       get: (id: string) => step(true, () => db.get(id)),
-      query: query((t) => step(true, () => db.collect(t))),
+      query: query((t) => step(true, () => db.collect(t)), () => step(true, () => undefined)),
       insert: (t: string, doc: object) => step(false, () => db.insert(t, doc)),
       patch: (id: string, doc: object) => step(false, () => db.patch(id, doc)),
       delete: (id: string) => step(false, () => db.delete(id)),
     },
+    runQuery: (ref: Ref, args: unknown) => step(false, () => ref(db, args)),
+    meta: { getTransactionMetrics: () => step(true, () => db.meta.getTransactionMetrics()) },
   };
   const unhandled: unknown[] = [];
   const onUnhandled = (e: unknown) => void unhandled.push(e);
@@ -158,9 +178,9 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
 /** The converted handler as Ember runs it. */
 export function runEmber(handler: Handler, args: unknown, rows: Rows): Outcome {
   const db = new Db(rows);
-  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) } };
+  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) }, runQuery: (ref: Ref, args: unknown) => ref(db, args), meta: db.meta };
   try {
-    const value = handler(ctx, args);
+    const value = syncRun("mutation", "f", () => handler(ctx, args)); // (which ends with a failure under `keep` that nothing read)
     if (typeof (value as { then?: unknown } | null)?.then === "function") return { error: "AsyncHandler", rows };
     return { value, rows: db.rows };
   } catch (e) {

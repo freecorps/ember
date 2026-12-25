@@ -93,7 +93,7 @@ callers: they are not deployed. The function of an action's builder is not one e
 synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`), and one that gets an instance of a class that a query
 made and kept in module state. Missed by the walk, and stopped by the check below: a function that reads `this` and is put in an object after it is written
 (`R.run = function (this: …) { … }`) or is typed `any` or `Function`, and a function that gets the ctx inside an object, from a rest parameter or from module
-state. The reading of one function ends after 50,000 steps and that of the app after 500,000 (`records.ts`; a generated app of 600 modules takes a tenth): what is
+state. A helper is read once for each parameter, and each member of it, that something is handed to it by, however many call it. The reading of one function ends after 50,000 steps and that of the app after 500,000 (`records.ts`; a generated app of 600 modules takes a tenth): what is
 left is unknown, so the time has a ceiling.
 
 **And the converted code checks itself.** The walk is not a proof: JavaScript has more ways to reach a function than it follows, and one missed way would

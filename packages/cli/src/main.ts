@@ -294,7 +294,9 @@ Commands:
          [--allow-missing]
                                           Import a Convex snapshot ZIP keeping its ids, _creationTime and storage ids,
                                           routed into shards by ember/import.config.ts (defineImport). Streams the ZIP,
-                                          uploads in batches, resumes from .ember/import/ (--fresh starts over);
+                                          uploads in batches, resumes from .ember/import/. A run whose route gives a
+                                          document another shard than an earlier one stops; --fresh sends all again,
+                                          and names the copies that stay in the old shards;
                                           --dry-run reads, routes and validates without uploading. Dev by default.
                                           Every import does all that it can, then exits 1 when the documents of a
                                           shard name files or v.blob() bodies that the shard does not have (a snapshot

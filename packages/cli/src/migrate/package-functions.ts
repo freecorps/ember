@@ -59,7 +59,7 @@ export function packageFunctions(a: Analysis, sf: ts.SourceFile): Packaged[] {
     };
     if (v && ts.isVariableDeclaration(v) && v.initializer && !isFnNode(skipOuter(v.initializer))) return next(v.initializer);
     if (v && ts.isBindingElement(v) && ts.isVariableDeclaration(v.parent.parent)) return next(v.parent.parent.initializer);
-    const f = isMade ? a.functionOf(x) : undefined;
+    const f = isMade ? a.writtenFn(x) : undefined;
     for (const r of f ? a.returnsOf(f) : []) {
       const z = r && next(r);
       if (z) return z;

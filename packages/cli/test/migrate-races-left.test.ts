@@ -163,6 +163,9 @@ const OUTSIDE: readonly Row[] = [
 ];
 const OUTSIDE_NONE: readonly Row[] = [["only reads, with a function that is not found", `${SHELF} const n = sizeOf(shelf); const key = await hash("t"); return [key, shelf.at, n];`]];
 const MARKS = `class Marks { constructor() { void mark(shelf); } }`;
+/** A class that has the `up` of the one above it do something, which no other row has the like of (`own_I`), and one that asks it while a hash is made. */
+const DECK = (does: string): string => `class Deck_I { at = "a"; own_I = 1; up() { ${does} } } class Bow_I extends Deck_I { turn() { super.up(); } }`;
+const BOW = `const bow = new Bow_I(); const turned = (async () => { await null; bow.turn(); })(); const key = await hash("t"); const { at } = bow; await turned; return [key, at];`;
 const MADE: readonly Row[] = [
   ["a class of a package, given a function", `${SHELF} new Bell(() => { shelf.at = "b"; }); ${READ}`],
   ["a class of the app, given a function", `${SHELF} class Own { constructor(f: () => void) { void (async () => { ${TURNS} f(); })(); } } new Own(() => { shelf.at = "b"; }); ${READ}`],
@@ -176,8 +179,11 @@ const MADE: readonly Row[] = [
   ["a tag of a package, given a function", `${SHELF} ring\`x\${() => { shelf.at = "b"; }}\`; ${READ}`],
   ["a getter, by a text", `const { shelf } = DESK_I; void DESK_I["go"]; ${READ}`, `const DESK_I = { shelf: { at: "a" }, get go() { void (async () => { ${TURNS} DESK_I.shelf.at = "b"; })(); return 1; } };`],
   ["a getter, taken out", `const { shelf } = DESK_I; const { go } = DESK_I; void go; ${READ}`, `const DESK_I = { shelf: { at: "a" }, get go() { void (async () => { ${TURNS} DESK_I.shelf.at = "b"; })(); return 1; } };`],
+  ["an object that a method of the class above it changes, meanwhile", BOW, DECK(`this.at = "b";`)],
 ];
 const MADE_NONE: readonly Row[] = [
+  ["an object that a method of the class above it only reads, meanwhile", BOW, DECK("return this.at;")],
+  ["an object that a method of the class above it changed before", `const bow = new Bow_I(); bow.turn(); const key = await hash("t"); return [key, bow.at];`, DECK(`this.at = "b";`)],
   ["those of the language", `${SHELF} const s = new Set(["a"]); const e = new Error("x"); const key = await hash("t"); return [key, shelf.at, s.size, e.message, new Date(0).getTime(), new Map().size, new Uint8Array(2).length];`],
   ["a class of a package, given a number", `${SHELF} const s = new Count(3); const key = await hash("t"); return [key, shelf.at, s.size];`],
   ["a class of the app that keeps what it is given", `${SHELF} class Own { n = 1; constructor(public x: string) {} } const s = new Own(shelf.at); const key = await hash("t"); return [key, shelf.at, s.x];`],
@@ -692,6 +698,7 @@ const OF_DESK = (trap: string, more = "", put = `void (async () => { await null;
 const guard = (desk: Desk): Desk => new Proxy(desk, { get(t: any, k, r) { ${trap} return Reflect.get(t, k, r); } }); ${more}`;
 const USE_DESK = "const g = guard(new Desk()); g.put(shelf);";
 const OF_CTX = (trap: string): string => `const own = new Proxy(ctx, { get(t: any, k, r) { ${trap} return Reflect.get(t, k, r); } }); const again = own as MutationCtx; void again; void own.runMutation(null as any, {});`;
+const LATER_S = `void (async () => { await null; s.at = "b"; })();`;
 it.each([
   ["a method of what a `Proxy` is over", OF_DESK(`if (k === "put") return desk.put;`), USE_DESK, true],
   ["a method of what a `Proxy` is over, which starts nothing", OF_DESK(`if (k === "put") return desk.put;`, "", "return this.n + (s ? 1 : 0);"), USE_DESK, false],
@@ -710,6 +717,7 @@ it.each([
   ["a guarded `ctx`, of which a read starts something", GUARD({ get: LATER_B }), USE_GUARD, true],
   ["a guarded `ctx`, whose `db` the app writes to", GUARD({ pre: `(db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
   ["a guarded `ctx`, whose `db` the app writes to by the `ctx`", GUARD({ pre: `(ctx.db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
+  ["a function out of a list, for each of another", `const OPS: Array<(s: { at: string }) => void> = [(s) => { ${LATER_S} }];`, "[shelf].map(OPS[0]!);", true],
   ["an object that nothing writes to", OWN_MODULE("void then;"), `const kick = () => ({ ...base, later: async () => { ${LATER_B} } }).later; kick();`, true],
   ["an object that its module's own name writes to", OWN_MODULE("(me as any).base.then = then;"), USE_BASE, true],
   ["an object that its module's own name writes to, by a key", OWN_MODULE(`for (const k of ["base"]) (me as any)[k].then = then;`), USE_BASE, true],

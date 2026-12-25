@@ -8,9 +8,13 @@ import { Analysis, isFnNode } from "../src/migrate/analyze.ts";
 import { isTest } from "../src/migrate/references.ts";
 
 const OPTIONS: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, strict: true, noEmit: true, skipLibCheck: true, types: [] };
-// The same libraries are parsed once for every app: the registry forgets what no service uses, so one ends when the next has its program.
+// The same libraries are parsed once for every app: the registry forgets what no service uses, so one ends when the next one has run.
 const registry = ts.createDocumentRegistry();
 let before: ts.LanguageService | undefined;
+const done = (service: ts.LanguageService): void => {
+  before?.dispose();
+  before = service;
+};
 
 /** The language service over the files of `dir`, and what the codemod makes of them. */
 function open(dir: string): { service: ts.LanguageService; program: ts.Program; files: string[]; a: Analysis } {
@@ -34,8 +38,6 @@ function open(dir: string): { service: ts.LanguageService; program: ts.Program; 
     registry,
   );
   const program = service.getProgram()!;
-  before?.dispose();
-  before = service;
   const a = new Analysis(program, new Set(files), (f) => relative(dir, f));
   a.run();
   return { service, program, files, a };
@@ -43,36 +45,42 @@ function open(dir: string): { service: ts.LanguageService; program: ts.Program; 
 
 export function missedReferences(dir: string): { missed: string[]; checked: number; found: number } {
   const { service, program, files, a } = open(dir);
-  const missed: string[] = [];
-  let [checked, found] = [0, 0];
-  const visit = (n: ts.Node): void => {
-    const at = isFnNode(n) ? nameOf(n) : undefined;
-    if (isFnNode(n) && at) {
-      checked++;
-      const index = new Set<ts.Node>([...a.callers.references.of(at.of), ...a.callers.references.ofKin(at.of)]);
-      const unseen = a.callers.unseen(n);
-      // (`o.run`, by the type of a parameter that is given the object: found by its value, records.ts.)
-      const followed = (u: ts.Node) => a.callers.records.ends(n).some((e) => e.call && e.at.getSourceFile() === u.getSourceFile() && e.at.pos <= u.pos && u.end <= e.at.end);
-      // (Objects typed by one interface have one `run` there: this one is the other's.)
-      const anothers = (u: ts.Node) => ts.isPropertyAccessExpression(u.parent) && a.callers.records.calledAt(u.parent)?.includes(n) === false;
-      for (const s of service.findReferences(at.name.getSourceFile().fileName, at.name.getStart()) ?? [])
-        for (const r of s.references) {
-          const sf = program.getSourceFile(r.fileName)!;
-          const u = tokenAt(sf, r.textSpan.start);
-          if (sf.isDeclarationFile || isTest(program, sf) || !isUse(u)) continue;
-          // (`{ handler }` declares another member of that name: a use of the variable `handler` only.)
-          if (ts.isShorthandPropertyAssignment(u.parent) && !ts.isVariableDeclaration(at.of) && !ts.isFunctionDeclaration(at.of)) continue;
-          found++;
-          if (!index.has(u) && !unseen && !followed(u) && !anothers(u)) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
-        }
+  try {
+    const missed: string[] = [];
+    let [checked, found] = [0, 0];
+    const visit = (n: ts.Node): void => {
+      const at = isFnNode(n) ? nameOf(n) : undefined;
+      if (isFnNode(n) && at) {
+        checked++;
+        const index = new Set<ts.Node>([...a.callers.references.of(at.of), ...a.callers.references.ofKin(at.of)]);
+        const unseen = a.callers.unseen(n);
+        // (`o.run`, by the type of a parameter that is given the object: found by its value, records.ts.)
+        // (Or handed to what calls it, `each(ids, o.run)`: the call that hands it over is part of what was found.)
+        const isIn = (u: ts.Node, x: ts.Node) => x.getSourceFile() === u.getSourceFile() && x.pos <= u.pos && u.end <= x.end;
+        const followed = (u: ts.Node) => a.callers.records.ends(n).some((e) => e.call && (isIn(u, e.at) || !!e.by?.arguments.some((x) => isIn(u, x))));
+        // (Objects typed by one interface have one `run` there: this one is the other's.)
+        const anothers = (u: ts.Node) => ts.isPropertyAccessExpression(u.parent) && a.callers.records.calledAt(u.parent)?.includes(n) === false;
+        for (const s of service.findReferences(at.name.getSourceFile().fileName, at.name.getStart()) ?? [])
+          for (const r of s.references) {
+            const sf = program.getSourceFile(r.fileName)!;
+            const u = tokenAt(sf, r.textSpan.start);
+            if (sf.isDeclarationFile || isTest(program, sf) || !isUse(u)) continue;
+            // (`{ handler }` declares another member of that name: a use of the variable `handler` only.)
+            if (ts.isShorthandPropertyAssignment(u.parent) && !ts.isVariableDeclaration(at.of) && !ts.isFunctionDeclaration(at.of)) continue;
+            found++;
+            if (!index.has(u) && !unseen && !followed(u) && !anothers(u)) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
+          }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const f of files) {
+      const sf = program.getSourceFile(f)!;
+      if (!isTest(program, sf)) visit(sf);
     }
-    ts.forEachChild(n, visit);
-  };
-  for (const f of files) {
-    const sf = program.getSourceFile(f)!;
-    if (!isTest(program, sf)) visit(sf);
+    return { missed: [...new Set(missed)], checked, found };
+  } finally {
+    done(service);
   }
-  return { missed: [...new Set(missed)], checked, found };
 }
 
 /**
@@ -81,31 +89,35 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
  */
 export function missedNames(dir: string): { missed: string[]; checked: number; found: number } {
   const { service, program, files, a } = open(dir);
-  const missed = new Set<string>();
-  let [checked, found] = [0, 0];
-  const isMember = (u: ts.Node): boolean => {
-    const p = u.parent;
-    return (ts.isPropertyAccessExpression(p) && p.name === u) || (ts.isPropertyAssignment(p) && p.name === u) || (ts.isBindingElement(p) && p.propertyName === u) || ts.isElementAccessExpression(p) && ts.isStringLiteralLike(u);
-  };
-  // (`{ f }` of a call, for what a pattern `({ f })` takes: the `f` there is another variable.)
-  const isAnothers = (u: ts.Node, n: ts.Declaration): boolean => ts.isShorthandPropertyAssignment(u.parent) && !program.getTypeChecker().getShorthandAssignmentValueSymbol(u.parent)?.declarations?.includes(n);
-  const visit = (n: ts.Node): void => {
-    if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) && n.name && ts.isIdentifier(n.name) && n.name.text !== "this" && !inTypes(n)) {
-      checked++;
-      const index = new Set<ts.Node>(a.references.of(n));
-      for (const s of service.findReferences(n.getSourceFile().fileName, n.name.getStart()) ?? [])
-        for (const r of s.references) {
-          const sf = program.getSourceFile(r.fileName)!;
-          const u = tokenAt(sf, r.textSpan.start);
-          if (sf.isDeclarationFile || !isUse(u) || isMember(u) || isAnothers(u, n)) continue;
-          found++;
-          if (!index.has(u)) missed.add(`${n.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
-        }
-    }
-    ts.forEachChild(n, visit);
-  };
-  for (const f of files) visit(program.getSourceFile(f)!);
-  return { missed: [...missed], checked, found };
+  try {
+    const missed = new Set<string>();
+    let [checked, found] = [0, 0];
+    const isMember = (u: ts.Node): boolean => {
+      const p = u.parent;
+      return (ts.isPropertyAccessExpression(p) && p.name === u) || (ts.isPropertyAssignment(p) && p.name === u) || (ts.isBindingElement(p) && p.propertyName === u) || ts.isElementAccessExpression(p) && ts.isStringLiteralLike(u);
+    };
+    // (`{ f }` of a call, for what a pattern `({ f })` takes: the `f` there is another variable.)
+    const isAnothers = (u: ts.Node, n: ts.Declaration): boolean => ts.isShorthandPropertyAssignment(u.parent) && !program.getTypeChecker().getShorthandAssignmentValueSymbol(u.parent)?.declarations?.includes(n);
+    const visit = (n: ts.Node): void => {
+      if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) && n.name && ts.isIdentifier(n.name) && n.name.text !== "this" && !inTypes(n)) {
+        checked++;
+        const index = new Set<ts.Node>(a.references.of(n));
+        for (const s of service.findReferences(n.getSourceFile().fileName, n.name.getStart()) ?? [])
+          for (const r of s.references) {
+            const sf = program.getSourceFile(r.fileName)!;
+            const u = tokenAt(sf, r.textSpan.start);
+            if (sf.isDeclarationFile || !isUse(u) || isMember(u) || isAnothers(u, n)) continue;
+            found++;
+            if (!index.has(u)) missed.add(`${n.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
+          }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const f of files) visit(program.getSourceFile(f)!);
+    return { missed: [...missed], checked, found };
+  } finally {
+    done(service);
+  }
 }
 const inTypes = (n: ts.Node): boolean => ts.isParameter(n) && (ts.isTypeNode(n.parent) || ts.isTypeElement(n.parent) || !(n.parent as ts.FunctionLikeDeclaration).body);
 

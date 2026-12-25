@@ -4,7 +4,7 @@
 //
 // What is still to be read is on disk, and so is what a bucket owes. In memory is only who has given notice since.
 
-import { DIR_PROTOCOL, partitionOf, ProjectionTarget, targetsOf, type DirLayoutRecord, type HopAnswer, type ProjectionApplied, type ProjectionApplyArgs, type ProjectionDefinition, type ProjectionHopAsk, type ProjectionHopRow, type ProjectionTargetStatus } from "@freecorps/ember-server";
+import { DIR_PROTOCOL, partitionOf, ProjectionTarget, targetsOf, type DirLayoutRecord, type HopAnswer, type HopCheck, type ProjectionApplied, type ProjectionApplyArgs, type ProjectionDefinition, type ProjectionHopAsk, type ProjectionHopRow, type ProjectionTargetStatus } from "@freecorps/ember-server";
 import { withTimeout } from "./directory-merge.ts";
 import type { DirAnswer, DirLayoutArgs } from "./directory.ts";
 import { backoffMs } from "./index-sender.ts";
@@ -28,6 +28,8 @@ export type ProjectionPullerHost = {
   driver: DoSqlDriver;
   projections: readonly ProjectionDefinition[];
   epoch(): string;
+  /** Names the deploy that runs. */
+  deploy: string;
   /** It may read and write: no refused migration, no restore under way. */
   free(): boolean;
   /** The layout, once this shard knows that it is open (`IndexSenderHost.layout`). */
@@ -50,9 +52,12 @@ export class ProjectionPuller {
   private readonly pending = new Set<Lane>();
   private running = 0;
   private open: { target: ProjectionTarget; layout: DirLayoutRecord; epoch: string } | null = null;
-  /** Per projection: the buckets that have not answered in the round under way. */
-  private readonly rounds = new Map<string, Set<number>>();
+  /** Per projection: the check that this start makes, and its buckets that are still to answer. */
+  private readonly checks = new Map<string, { check: HopCheck; left: Set<number> }>();
   private fallback = 0;
+  /** Turns in a row that threw, and when the next one is due. */
+  private threw = 0;
+  private again = 0;
 
   constructor(private readonly host: ProjectionPullerHost) {
     this.targets = targetsOf(host.projections);
@@ -77,9 +82,9 @@ export class ProjectionPuller {
     const target = new ProjectionTarget(this.host.driver, this.targets, layout);
     this.host.driver.transaction(() => target.open(epoch));
     this.pending.clear();
-    this.rounds.clear();
-    for (const { proj, lanes, round } of target.unfinished(Date.now())) {
-      if (round) this.rounds.set(proj, new Set(lanes));
+    this.checks.clear();
+    for (const { proj, lanes, check } of target.unfinished(Date.now(), this.host.deploy)) {
+      if (check) this.checks.set(proj, { check, left: new Set(check.lanes) });
       for (const b of lanes) this.pending.add(this.lane(proj, b));
     }
     return (this.open = { target, layout, epoch });
@@ -130,16 +135,26 @@ export class ProjectionPuller {
   nextAt(now: number): number | null {
     if (!this.active || !this.host.free()) return null;
     // Not opened yet: the turn does it.
-    if (this.open?.epoch !== this.host.epoch()) return this.host.layout() ? now : null;
+    if (this.open?.epoch !== this.host.epoch()) return this.host.layout() ? Math.max(now, this.again) : null;
     if (this.running) return this.fallback > now ? this.fallback : (this.fallback = now + PROJECTION_PULLER.fallbackMs);
     const at = [...this.pending].map((l) => l.retryAt);
     const refill = this.open.target.refillAt();
     if (refill !== null) at.push(refill);
-    return at.length ? Math.max(now, Math.min(...at)) : null;
+    return at.length ? Math.max(now, this.again, Math.min(...at)) : null;
   }
 
-  /** In an alarm turn, before it arms. The questions go on after it. */
+  /** In an alarm turn, before it arms: it does not throw, or nothing of the shard would be armed. The questions go on after it. */
   turn(): void {
+    try {
+      this.begin();
+      this.threw = this.again = 0;
+    } catch (e) {
+      this.again = Date.now() + backoffMs(++this.threw);
+      console.error("ember: the tables of the projections could not be brought up to date", e);
+    }
+  }
+
+  private begin(): void {
     const o = this.ready();
     if (!o) return;
     const now = Date.now();
@@ -187,9 +202,21 @@ export class ProjectionPuller {
     if (!o || o.epoch !== this.host.epoch() || !this.host.free()) return;
     try {
       this.host.driver.transaction(() => o.target.failed(proj, b, e.message));
+      this.asked(o, proj, b);
     } catch (x) {
       console.error(`ember: could not note that index bucket ${b} failed`, x);
     }
+  }
+
+  /** The bucket has answered, or it is on disk that it did not. Once that is so of all of them, the check is over. */
+  private asked(o: NonNullable<ProjectionPuller["open"]>, proj: string, b: number): void {
+    const c = this.checks.get(proj);
+    if (this.open !== o || !c?.left.delete(b) || c.left.size) return;
+    this.checks.delete(proj);
+    this.host.driver.transaction(() => {
+      this.host.driver.guard.loneWrite();
+      o.target.checked(proj, Date.now(), this.host.deploy, c.check);
+    });
   }
 
   /** Nothing runs any more. An alarm is needed for what waits. */
@@ -218,11 +245,7 @@ export class ProjectionPuller {
     // Under a new token it is asked again.
     if (erase && !("over" in r.answer)) l.erase.shift()!.done();
     this.told(proj, b, done);
-    const round = this.rounds.get(proj);
-    if (round?.delete(b) && !round.size && this.open === o) {
-      this.rounds.delete(proj);
-      this.host.driver.transaction(() => o.target.roundOver(proj, Date.now()));
-    }
+    this.asked(o, proj, b);
     return done.again;
   }
 

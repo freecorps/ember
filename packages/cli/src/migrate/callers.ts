@@ -12,7 +12,7 @@
 // has. References: references.ts.
 
 import ts from "typescript";
-import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, lazy, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, COMPONENT_CALLBACKS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { Records, type End } from "./records.ts";
 import { isInNamespace, isTest, textOf, type References } from "./references.ts";
@@ -30,6 +30,12 @@ export class Callers {
   private readonly registered = new Map<FnNode, Set<ts.Node>>();
   /** Those that are the function of a customization of convex-helpers. */
   private readonly inputs = new Set<FnNode>();
+  /** Those of a `customCtx`, which return what goes on the ctx itself. */
+  private readonly onlyCtx = new Set<FnNode>();
+  /** `triggers.register(table, fn)`, each of them. */
+  readonly triggers: ts.CallExpression[] = [];
+  /** `customMutation(mutation, …)`, and one of which it is not known what it makes. */
+  private readonly customs: ts.CallExpression[] = [];
   /** The uses of each function, class or object of the app. */
   readonly references: References;
   /** Where each function is called. */
@@ -121,6 +127,14 @@ export class Callers {
   private runsKnown(fn: FnNode | undefined): boolean {
     return !!fn && this.units.has(fn) && !this.registered.has(fn) && !this.unitOf(fn) && !this.unknown.has(fn);
   }
+  /** Whether it is an `input`: what it returns as `ctx` is on that of each handler. */
+  isInput(fn: FnNode): boolean {
+    return this.inputs.has(fn);
+  }
+  /** Whether it is an `input` by `customCtx`: what it returns is on the ctx of each handler, member by member. */
+  givesOnlyCtx(fn: FnNode): boolean {
+    return this.onlyCtx.has(fn);
+  }
   /** Whether queries or mutations use it: they lose something when it stays asynchronous. */
   isUsed(fn: FnNode): boolean {
     return !this.isNamed(fn) || this.registered.has(fn) || this.records.ends(fn).some((e) => e.call && this.isKnown(e.at));
@@ -176,6 +190,7 @@ export class Callers {
       if (ts.isCallExpression(n)) {
         const kind = this.kindOf(n.expression);
         const own = this.kindOf(n);
+        if (own !== "query" && own !== "action" && (own || CUSTOM_BUILDERS.has(this.a.importOf(n.expression)?.name ?? "")) && this.isMade(n)) this.customs.push(n);
         if (kind === "query" || kind === "mutation") add(this.a.handlerOf(n), n);
         else if (own && this.isMade(n)) {
           // `customQuery(query, …)`, `query.use(…)` (not a factory of the app: what it does with an argument is its own)
@@ -184,9 +199,14 @@ export class Callers {
           const fn = input ?? (mw && (this.a.functionOf(mw) ?? this.a.handlerOf(n)));
           if (fn && (own !== "action" || guarded.has(fn))) add(fn, n);
           if (input) this.inputs.add(input);
+          const of = mw && skipOuter((ts.isIdentifier(skipOuter(mw)) && this.a.constInit(skipOuter(mw) as ts.Identifier)) || mw);
+          if (input && of && ts.isCallExpression(of) && this.a.importOf(of.expression)?.name === "customCtx") this.onlyCtx.add(input);
         } else {
           add(this.a.components.callback(n)?.fn, n);
-          if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
+          if (this.registersTrigger(n)) {
+            this.triggers.push(n);
+            add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
+          }
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)
           const r = this.a.importOf(n.expression);
           if (r && (isEmber(r.module) || r.name === "defineTriggers") && !Object.hasOwn(BUILDERS, r.name)) for (const x of n.arguments) if (ts.isObjectLiteralExpression(x)) for (const p of x.properties) add(ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.a.functionOf(p.initializer) : undefined, n);
@@ -206,6 +226,36 @@ export class Callers {
     for (let p = r.parent; calls && p && !isFnNode(p); p = p.parent) if (calls.has(p)) return true;
     return false;
   }
+
+  /** What runs after the handler of a mutation, in its transaction: each `onSuccess` that an `input` of the app returns; the builder of which it is not seen. */
+  readonly afterHandlers = lazy((): FnNode[] | ts.CallExpression => {
+    const out: FnNode[] = [];
+    for (const n of this.customs) {
+      const given = n.arguments.at(-1);
+      let mw = given && skipOuter(given);
+      for (let i = 0; mw && ts.isIdentifier(mw) && i < 8; i++) {
+        const init = this.a.constInit(mw);
+        if (!init) break;
+        mw = skipOuter(init);
+      }
+      const from = mw && this.a.importOf(ts.isCallExpression(mw) ? mw.expression : mw);
+      // (`customCtx(fn)`: what `fn` returns is the ctx.)
+      if (from && /^convex-helpers\//.test(from.module) && (from.name === "customCtx" || from.name === "NoOp")) continue;
+      const input = given && (this.a.middlewareOf(given) ?? this.a.functionOf(given));
+      if (!input?.body) return n;
+      for (const r of this.a.returnsOf(input)) {
+        const x = r && skipOuter(r);
+        const init = x && ts.isIdentifier(x) ? this.a.constInit(x) : x;
+        const o = init && skipOuter(init);
+        if (!o || !ts.isObjectLiteralExpression(o) || o.properties.some((p) => ts.isSpreadAssignment(p) || (p.name && ts.isComputedPropertyName(p.name)))) return n;
+        if (!o.properties.some((p) => keyOf(p.name) === "onSuccess")) continue;
+        const hook = this.a.memberFn(o, "onSuccess");
+        if (!hook?.body) return n;
+        out.push(hook);
+      }
+    }
+    return out;
+  });
 
   /** `triggers.register(table, fn)` of convex-helpers, wherever it is written: `fn` runs in the mutation that writes. */
   private registersTrigger(call: ts.CallExpression): boolean {

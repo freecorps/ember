@@ -8,13 +8,18 @@ import { describe, expect, it, vi } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
 
-const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, members: 0, most: Infinity }));
+const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, looks: 0, members: 0, most: Infinity }));
 // What the codemod asks of TypeScript, counted (what TypeScript does by itself is not).
 vi.mock("typescript", async (original) => {
   const { default: ts } = await original<{ default: typeof tsTypes }>();
   const forEachChild: typeof ts.forEachChild = (node, one, many) => {
     if (++count.nodes > count.most) throw new Error(`more than ${count.most} nodes visited`);
     return ts.forEachChild(node, one, many);
+  };
+  // (What is walked again and again of what is known already asks nothing else.)
+  const isIdentifier: typeof ts.isIdentifier = (node): node is tsTypes.Identifier => {
+    count.looks++;
+    return ts.isIdentifier(node);
   };
   const createProgram = (...args: unknown[]) => {
     const program = (ts.createProgram as (...a: unknown[]) => tsTypes.Program)(...args);
@@ -36,7 +41,7 @@ vi.mock("typescript", async (original) => {
     };
     return program;
   };
-  return { default: { ...ts, forEachChild, createProgram } };
+  return { default: { ...ts, forEachChild, isIdentifier, createProgram } };
 });
 
 /** Helpers that every module gives its constants to, and gets them back from. */
@@ -85,8 +90,9 @@ export const rename = mutation({ handler: async (ctx: MutationCtx, { id }: { id:
 };
 
 const SERVER = `type Reader = { get(id: string): Promise<unknown> };
-export type QueryCtx = { db: Reader };
-export type MutationCtx = { db: Reader & { insert(table: string, doc: object): Promise<string> } };
+type Runs = { runQuery(ref: unknown, args: object): Promise<any> };
+export type QueryCtx = Runs & { db: Reader };
+export type MutationCtx = Runs & { db: Reader & { insert(table: string, doc: object): Promise<string> } };
 export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
 `;
 const ITEMS = `import { mutation, type MutationCtx, type QueryCtx } from "./_generated/server";
@@ -134,6 +140,18 @@ ${Array.from({ length: 30 }, (_, k) => `  const s${k} = await l0_${(i + k) % n}(
   return [both, seen, all];
 } });
 `).join("")}`;
+/** `n` handlers that catch a `Promise.all` whose trigger adds to a set on the ctx, and then run the same `n` helpers. */
+const caught = (n: number) => `${ITEMS}import { customMutation, customCtx } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+type Run = { names: Set<string> };
+const triggers = new Triggers<any, MutationCtx>();
+triggers.register("logs", async (ctx, change: { newDoc: { name: string } | null }) => { const run = (ctx as { run?: Run }).run; if (run && change.newDoc) run.names.add(change.newDoc.name); });
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+async function tell(ctx: MutationCtx, id: Id) { const d = await sure(ctx, id); await ctx.db.insert("logs", { name: d.name }); }
+${inTurn(n)}${handlers(n, "own", () => "try { await Promise.all(ids.map((x) => tell(ctx, x))); } catch (e) { console.warn(e); }")}`;
+/** `n` functions that one function gives, which runs what it is given, each called by ten handlers. */
+const loaders = (n: number) => `${ITEMS}const guard = (load: (ctx: QueryCtx, id: Id) => Promise<Item>) => async (ctx: QueryCtx, id: Id) => { const d = await load(ctx, id); return d.name.length; };
+${Array.from({ length: n }, (_, i) => `const g${i} = guard(async (ctx, id) => await sure(ctx, id));\n`).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => Array.from({ length: 10 }, (_, j) => `await g${(i + j) % n}(ctx, id);`).join(" "))}`;
 /**
  * `n` helpers, each of which calls the next two, gives functions of its own to two others that run them, and calls the one it is given;
  * `n` actions that run the helpers out of a table, for each item of a list. `isShared`: what one of those functions changes, the other reads after a hash.
@@ -170,6 +188,26 @@ ${Array.from({ length: n }, (_, i) => `  const s${i}: Shelf = { at: "a", all: []
   const note${i} = async () => { const { name } = await sure(ctx, id); pick(s${i}).at = name; await ctx.db.insert("notes", { name }); };
 `).join("")}${Array.from({ length: n }, (_, i) => `  await Promise.all([note${i}(), note${(i + 1) % n}()]);\n`).join("")}} });
 `;
+/** An object with `n` loads, made by each of `n` handlers and handed to a helper that asks for two of them, by way of another. */
+const desk = (n: number) => `${ITEMS}const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= load()); };
+type Desk = { ${Array.from({ length: n }, (_, i) => `l${i}: () => Promise<Item>;`).join(" ")} };
+function newDesk(ctx: QueryCtx, id: Id): Desk { return { ${Array.from({ length: n }, (_, i) => `l${i}: once(async () => await sure(ctx, id)),`).join(" ")} }; }
+${Array.from({ length: n }, (_, i) => `async function u${i}(desk: Desk) { return (await desk.l${i}()).name + (await desk.l${(i + 1) % n}()).name; }\nconst by${i} = async (desk: Desk) => await u${i}(desk);\n`).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => `const desk = newDesk(ctx, id); await by${i}(desk);`)}`;
+/** `n` helpers in a chain that are given an object with loads, on the ctx too and as an option, each of which a handler starts with. */
+const handed = (n: number) => `${ITEMS}const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= load()); };
+type Desk = { one: () => Promise<Item>; two: () => Promise<Item> };
+type Ctx = MutationCtx & { say?: (x: string) => string };
+const own = (ctx: MutationCtx): Ctx => ({ ...ctx, say: (x: string) => x });
+function newDesk(ctx: Ctx, id: Id): Desk { return { one: once(async () => await sure(ctx, id)), two: once(async () => await sure(ctx, id)) }; }
+${Array.from({ length: n }, (_, i) => `async function a${i}(ctx: Ctx, desk: Desk): Promise<string> { ctx.say?.("a"); ${i ? `await a${i - 1}(ctx, desk); ` : ""}return (await desk.one()).name; }
+async function b${i}(ctx: Ctx, id: Id, given: { desk?: Desk } = {}): Promise<string> { const desk = given.desk ?? newDesk(ctx, id); await a${i}(ctx, desk); ${i ? `await b${i - 1}(ctx, id, { desk }); ` : ""}return (await desk.two()).name; }
+`).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => `await b${i}(own(ctx), id);`)}`;
+/** The same as `caught`, in an app that gives the ctx to a package in `n` places. */
+const allowed = (n: number) => `import { allows } from "some-limits";\n${caught(n).replaceAll("=> { try {", "=> { if (!allows(ctx)) return 0; try {")}`;
+/** `n` helpers that take one member of the ctx, beside `n` objects, casts and calls that might bring another one. */
+const parts = (n: number) => `${ITEMS}${Array.from({ length: n }, (_, i) => `interface Box${i} { id: Id; at: number }
+async function names${i}(ctx: { runQuery: QueryCtx["runQuery"] }, box: Box${i}) { const rows: { name: string }[] = await ctx.runQuery("names", { id: box.id }); return rows.length + box.at; }
+`).join("")}${handlers(n, "mutation", (i) => `const box = { ...{ id }, at: ids.length } as Box${i}; const n = await names${i}(ctx, box); if (n > 99) return n;`)}${inTurn(1)}`;
 /** `n` types of a package that all name each other, and actions that call it before a hash. */
 const typed = (calls: number, n: number): Record<string, string> => ({
   "../node_modules/desk/package.json": '{ "name": "desk", "version": "0.0.0", "type": "module", "main": "index.js", "types": "index.d.ts" }',
@@ -183,6 +221,10 @@ interface Work {
   nodes: number;
   names: number;
   types: number;
+  /** How often a node is asked whether it is a name. */
+  looks: number;
+  /** The steps by which functions are followed, of which an app has only so many (records.ts). */
+  followed: number;
   members: number;
   out: string;
   manual: string[];
@@ -198,11 +240,11 @@ function workOf(files: Record<string, string>, most = Infinity): Work {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
     writeFileSync(join(dir, name), text);
   }
-  Object.assign(count, { nodes: 0, names: 0, types: 0, members: 0, most });
+  Object.assign(count, { nodes: 0, names: 0, types: 0, looks: 0, members: 0, most });
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
     const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
-    return { ...count, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
+    return { ...count, followed: r.followed, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
   } finally {
     count.most = Infinity;
     rmSync(join(dir, ".."), { recursive: true, force: true });
@@ -304,13 +346,43 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
   });
+  it("grows with the loads of one object and with those who are handed it, not with the one times the other", () => {
+    const [small, large] = [40, 160].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": desk(n) })) as [Work, Work];
+    expect([small, large].map((w) => w.out.match(/= mutation\(\{ args: \{\}, handler: \(ctx/g)?.length)).toEqual([40, 160]);
+    expect(large.followed / small.followed).toBeLessThan(5);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+  });
+  it("grows with the helpers that hand an object and the ctx to each other, not with the ways from one to the last", () => {
+    const [small, large] = [15, 60].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": handed(n) })) as [Work, Work];
+    expect([small, large].map((w) => w.out.match(/= mutation\(\{ args: \{\}, handler: \(ctx/g)?.length)).toEqual([15, 60]);
+    expect(large.followed / small.followed).toBeLessThan(5);
+    // (So long a chain that it is not followed to its end: that is said, and nothing breaks.)
+    const { followed, review } = workOf({ "_generated/server.d.ts": SERVER, "a.ts": handed(400) });
+    expect(review.filter((m) => m.startsWith("follow-limit: "))).toHaveLength(1);
+    expect(followed).toBeLessThan(500_000);
+  });
+  it.each<[string, (n: number) => string, RegExp]>([
+    ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
+    ["caught calls, in an app that gives the ctx to a package (which stay)", allowed, /await Promise\.all\(ids\.map/g],
+    ["helpers that take one member of the ctx", parts, /\nfunction names\d+\(ctx/g],
+    ["loads of one memo that are kept, for what follows writes what they read", (n) => memos(n).replaceAll('insert("logs"', 'insert("items"'), /= mutation\(\{ args: \{\}, handler: \(ctx/g],
+    ["functions that one function gives, each called by several others", loaders, /= mutation\(\{ args: \{\}, handler: \(ctx/g],
+  ])("grows with the %s", (_, source, done) => {
+    const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "../node_modules/some-limits/index.d.ts": "export declare function allows(ctx: unknown): boolean;\n", "a.ts": source(n) })) as [Work, Work];
+    expect([small, large].map((w) => w.out.match(done)?.length)).toEqual([20, 80]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
+    expect(large.looks / small.looks).toBeLessThan(5);
+  });
   // (Two ways at each step: a function that is made was put down once for each way that leads to it.)
   it("grows with the steps by which a function is handed on, not with the ways through them", () => {
     const steps = (n: number) => `import { action, mutation } from "./_generated/server"; const encoder = new TextEncoder();
 async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
 export const add = mutation({ args: {}, handler: async () => await hash("a") });
 type Shelf = { at: number };
-const m0 = (s: Shelf) => () => { s.at += 1; };
+const m0 = (s: Shelf) => () => { void (async () => { await null; s.at += 1; })(); };
 ${Array.from({ length: n }, (_, i) => `const m${i + 1} = (s: Shelf) => (s.at ? m${i}(s) : m${i}(s));`).join("\n")}
 const kick = (shelf: Shelf) => { const own = { go: m${n}(shelf) }; own.go(); };
 export const run = action({ args: {}, handler: async () => {

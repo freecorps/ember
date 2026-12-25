@@ -5,6 +5,7 @@
 // nothing to say. Both only look at the conversion; what changes an answer runs in test/migrate-started.test.ts.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ModuleState } from "../src/migrate/module-state.ts";
+import { load, runConvex, runEmber } from "./convex-sim.ts";
 import { type Files, migrateFiles } from "./migrate-oracle.ts";
 
 const HEAD = 'import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";\n';
@@ -22,6 +23,14 @@ interface Effect {
   more?: Files;
 }
 const box = (act: string, pre = ""): Effect => ({ pre: `${BOX}${pre}`, act, look: "box.n" });
+const SERVER = `import type { Doc, Id } from "./dataModel";
+interface Query { collect(): Promise<Doc<"docs">[]>; first(): Promise<Doc<"docs"> | null> }
+export interface GenericDatabaseReader { query(t: "docs"): Query; system: { query(t: string): Query; stats: { isReady: boolean } } }
+export interface QueryCtx { db: { query(t: "docs"): Query; get(id: Id<"docs">): Promise<Doc<"docs"> | null> }; auth: { getUserIdentity(): Promise<{ subject: string } | null> } }
+export interface MutationCtx extends QueryCtx {}
+export declare const query: (f: { args: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
+export declare const mutation: typeof query;
+`;
 const log = (act: string, pre: string): Effect => ({ pre: `${LOG}${pre}`, act, look: "LOG.n" });
 /** Functions made of what they are given: `make(LOG)` has one that changes `LOG`, and one that reads it. */
 const MAKE = "function make(at: { n: number }) { return { hit: () => { at.n++; }, hits: () => at.n }; }\n";
@@ -251,8 +260,18 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy`, in a text": log("void `${client}`;", CLIENT),
   "a `Proxy` in what `JSON.stringify` is given": log("JSON.stringify(all);", `${CLIENT}const all = { inner: { client } };\n`),
   "a `Proxy` that is waited for": log("await client;", CLIENT),
+  "a method of what makes a `Proxy` of all that it has": log("void named.title;", "interface Listing { (): void; title: string }\ninterface Lists { list: Listing }\ndeclare const plain: Lists;\nconst wrap = <T extends object>(x: T): T => new Proxy(x, { get(target, k) { LOG.n++; return wrap(Reflect.get(target, k, target) as object); } });\nconst named: { title: string } = wrap(plain).list;\n"),
+  "a method of what makes a `Proxy` of all that is a function": log("void named.title;", "interface Listing { (): void; title: string }\ninterface Lists { list: Listing }\ndeclare const plain: Lists;\nconst wrap = <T extends object>(x: T): T => new Proxy(x, { get(target, k) { LOG.n++; const value = Reflect.get(target, k, target) as unknown; if (typeof value !== \"function\") return value; return wrap(value); } });\nconst named: { title: string } = wrap(plain).list;\n"),
+  "a `Proxy` of what a row has, behind the type of a row": log("void row.title;", `interface Titled { title: string }\ninterface Row extends Titled { _id: string & { __tableName: "docs" } }\nconst titled: Titled = new Proxy<Titled>({ title: "a" }, ${TRAPS});\nconst row = titled as Row;\n`),
+  "an accessor that a constructor puts on what is a row in the end": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Base { constructor() { Object.defineProperty(this, "title", { get: () => { LOG.n++; return "a"; } }); } save(): void {} }\nclass Model extends Base { _id = "docs:a" as Row["_id"]; declare title: string; }\nrows.push(new Model());\n`),
+  "a `Proxy` that a constructor gives for what is a row in the end": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Base { constructor() { return new Proxy(this, ${TRAPS}); } save(): void {} }\nclass Model extends Base { _id = "docs:a" as Row["_id"]; title = "a"; }\nrows.push(new Model());\n`),
+  "a `Proxy` that is given an id later": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nconst watch = <T extends object>(x: T): T => new Proxy(x, ${TRAPS});\nrows.push(Object.assign(watch<Titled>({ title: "a", save() {} }), { _id: "docs:a" as Row["_id"] }));\n`),
+  "an accessor that a function puts on what has an id too": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nfunction count(x: Titled) { Object.defineProperty(x, "title", { get: () => { LOG.n++; return "a"; } }); }\nconst made = { _id: "docs:a" as Row["_id"], title: "a", save() {} };\ncount(made);\nrows.push(made);\n`),
+  "a `Proxy` of a database of the app's own that has an id": { ...log("void rows[0]!.title;", `import type { GenericDatabaseReader } from "./_generated/server";\ninterface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Shelf implements GenericDatabaseReader { _id = "docs:a" as Row["_id"]; title = "a"; query(): any {} system: any = {}; }\nconst watch = (db: GenericDatabaseReader): GenericDatabaseReader => new Proxy<GenericDatabaseReader>(db, ${TRAPS});\nrows.push(watch(new Shelf()) as unknown as Row);\n`), more: { "_generated/server.d.ts": SERVER } },
   "a `Proxy` of a list, by a number": log("void names[0];", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy` of a list, gone over": log("for (const x of names) void x;", `const names = new Proxy(["a"], ${TRAPS});\n`),
+  "a `Proxy` of a list that has no type": log("void names[0];", `const names: string[] = new Proxy(["a"] as any, ${TRAPS});\n`),
+  "a `Proxy` of a row that has no type": log("void row.title;", `interface Row { _id: string; _creationTime: number; title: string }\nconst row: Row = new Proxy({ title: "a" } as any, ${TRAPS});\n`),
   "a `Proxy`, in a field of a class": log("new Uses().ask();", `${CLIENT}class Uses { inner = client; ask() { return this.inner.name; } }\n`),
   "an accessor by `Object.defineProperty`": log("void plain.name;", `${CLIENT_TYPE}const plain: Client = { name: "a", size: 1 };\nObject.defineProperty(plain, "name", { get: () => ++LOG.n });\n`),
   "an accessor by `Object.defineProperty`, behind a wider interface": log("void named.name;", `${CLIENT_TYPE}const plain: Client = { name: "a", size: 1 };\nObject.defineProperty(plain, "name", { get() { return ++LOG.n; }, enumerable: true });\nconst named: { name: string } = plain;\n`),
@@ -445,10 +464,12 @@ const STILL: Record<string, string> = {
   "a member of what a function makes, that reads what it is given": 'await ctx.db.query("docs").first(); return isNamed("a") || names.has("b");',
   "what a callback is given to put somewhere, by a function that is given where": 'const out: string[] = []; await fill(ctx, out, await ctx.db.query("docs").collect()); return out;',
   "the entries of a record": 'await ctx.db.query("docs").first(); const out: string[] = []; for (const [k, names] of Object.entries(ROLES)) for (const name of names) out.push(k + name); for (const k in ROLES) out.push(k); return JSON.stringify({ out, roles: ROLES });',
+  "a row of a table that is a type parameter": 'const row = (await ctx.db.query("docs").first()) as AnyRow<"docs"> | null; return row ? ownerOf(row) : null;',
+  "a name that may be there": 'const user = (await ctx.db.query("docs").first()) as { name?: string | null } | null; return user?.name ?? "a";',
   "a row by its id": 'const doc = await ctx.db.query("docs").first(); const same = doc && (await ctx.db.get(doc._id)); return same?.body ?? null;',
 };
 const STILL_PRE = `import { v } from "convex/values";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import * as limits from "./limits";
 import { MAX } from "./limits";
 const LIMIT = 3;
@@ -476,6 +497,8 @@ const { isNamed } = makeNames(ORDER);
 const names = makeNames(ORDER);
 async function each<T>(xs: readonly T[], fn: (x: T) => Promise<void>) { for (const x of xs) await fn(x); }
 async function fill(ctx: QueryCtx, out: string[], docs: readonly { body: string }[]) { await each(docs, async (d) => { await ctx.db.query("docs").first(); out.push(d.body); }); }
+type AnyRow<T extends string> = { [x: string]: any; _id: Id<T> };
+function ownerOf<T extends string>(row: AnyRow<T>) { return row.ownerId === "a" ? row.title : null; }
 type Nested = number | Nested[];
 function sum(x: Nested): number { return typeof x === "number" ? x : x.reduce<number>((n, y) => n + sum(y), 0); }
 void v; void (null as unknown as Doc<"docs">);
@@ -485,20 +508,14 @@ const MODEL = `import type { GenericId } from "convex/values";
 export type Id<T extends string> = GenericId<T>;
 export type Doc<T extends string> = { _id: Id<T>; _creationTime: number; body: string; tags?: string[] };
 `;
-const SERVER = `import type { Doc, Id } from "./dataModel";
-interface Query { collect(): Promise<Doc<"docs">[]>; first(): Promise<Doc<"docs"> | null> }
-export interface QueryCtx { db: { query(t: "docs"): Query; get(id: Id<"docs">): Promise<Doc<"docs"> | null> }; auth: { getUserIdentity(): Promise<{ subject: string } | null> } }
-export interface MutationCtx extends QueryCtx {}
-export declare const query: (f: { args: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
-export declare const mutation: typeof query;
-`;
 /** Beside them, an app that has every one of those forms, of names that none of them asks for. */
 const NOISE = `let n = 0;
 export class Noise { get noise() { return ++n; } set noise(x: number) { n = x; } toJSON() { return ++n; } toString() { return String(++n); } valueOf() { return ++n; } }
 export const steps = { noisy: true, *[Symbol.iterator]() { yield ++n; } };
 `;
 /** One that traps what is read of a few objects of its own. */
-const TRAPPED = `let n = 0;
+const TRAPPED = `import type { GenericDatabaseReader } from "./_generated/server";
+let n = 0;
 interface Store { insert(table: string): void; patch(table: string, row: object): void; size: number }
 const store: Store = { insert() {}, patch() {}, size: 0 };
 function insert() { n++; }
@@ -521,6 +538,9 @@ export function narrow(db: Db): { db: Db } {
   });
   return { db: wrap(db) };
 }
+export const deep = <R extends object>(reader: R): R => new Proxy(reader, { get(target, key) { n++; const value = Reflect.get(target, key, target) as unknown; if (typeof value === "function") return value.bind(target); return typeof value === "object" && value !== null ? deep(value) : value; } });
+export const other = <R extends object>(reader: R): R => new Proxy(reader, { get(target, key) { const value = Reflect.get(target, key, target) as unknown; if (key !== "system") return typeof value === "function" ? value.bind(target) : value; return other(value as object); } });
+export const both = (db: GenericDatabaseReader) => [deep(db), other(db)];
 export const lazy = new Proxy({} as Store, { get: () => ++n }) as Store;
 Object.defineProperty(store, "size", { get: () => ++n });
 Object.setPrototypeOf(store, { drop() { n++; } });
@@ -553,5 +573,380 @@ describe("what has no effect converts, with nothing to say", () => {
     const left = names.filter((_, i) => /handler: async/.test(new RegExp(`export const f${i} = .*`).exec(r.outputs["a.ts"]!)![0]));
     expect(left.filter((n) => !except.includes(n)).map((n) => [n, r.findings.filter((f) => f.message.includes(` f${names.indexOf(n)} `)).map((f) => f.message)])).toEqual([]);
     expect(r.findings.filter((f) => f.severity !== "info" && f.code !== "sync-value" && f.file === "a.ts" && !except.some((n) => f.message.includes(` f${names.indexOf(n)} `))).map((f) => f.message)).toEqual([]);
+  });
+});
+
+describe("what a trigger is told of a write, where the app has a `Proxy`", () => {
+  const P = `export interface Mailer { send(to: string): string; name: string }
+export const lazy = (make: () => Mailer): Mailer => new Proxy({} as Mailer, { get: (_t, k) => Reflect.get(make(), k) });
+export const mailer = () => lazy(() => ({ send: (to) => to, name: "a" }));
+`;
+  const APP = `import { mutation } from "./fn";
+import type { MutationCtx } from "./_generated/server";
+async function mark(ctx: MutationCtx, shelf: string) { const rows: { _id: string; shelf: string }[] = await ctx.db.query("books").collect(); await Promise.all(rows.filter((r) => r.shelf === shelf).map((r) => ctx.db.patch(r._id, { n: 1 }))); }
+export const m = mutation({ args: {}, handler: async (ctx, { id }: { id: string }) => { try { await mark(ctx, id); } catch { return "no"; } return "yes"; } });
+`;
+  const PATCH = 'await ctx.db.patch(d.shelf, { name: "t" });';
+  const TOUCH = `async function touch(ctx: MutationCtx, d: any) { if (d?.shelf) ${PATCH} }\n`;
+  const app = (body: string, { more = TOUCH, other = "", register = `triggers.register("books", async (ctx, change) => { ${body} });` } = {}) => ({
+    "fn.ts": `import { customMutation, customCtx } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+import { mutation as raw, type MutationCtx } from "./_generated/server";
+import { mailer } from "./p";
+export const triggers = new Triggers<any>();
+${more}${register}
+export const mutation = customMutation(raw, customCtx(triggers.wrapDB));
+`,
+    "a.ts": APP,
+    "p.ts": `${P}${other}`,
+  });
+  /** What is said of the `Promise.all` of `mark`, and what it becomes. */
+  const mark = (files: Record<string, string>) => {
+    const r = migrateFiles(files);
+    return { why: r.findings.filter((x) => x.code === "async-helper").map((x) => x.message).join("\n"), out: r.outputs["a.ts"] ?? "" };
+  };
+  const CALL = "await touch(ctx, change.newDoc);";
+  it.each<[string, Record<string, string>]>([
+    ["read there", app(`if (change.newDoc?.shelf) await ctx.db.patch(change.newDoc.shelf, { name: change.id });`)],
+    ["by a `const` of either row", app(`const d = change.newDoc ?? change.oldDoc; if (d) ${PATCH}`)],
+    ["by a `const`, cast", app(`const d = (change.newDoc ?? change.oldDoc) as { shelf: string } | null; if (d) ${PATCH}`)],
+    ["by a pattern", app(`const { newDoc: d } = change; if (d) ${PATCH}`)],
+    ["by the pattern of the parameter", app("", { register: `triggers.register("books", async (ctx, { newDoc: d }) => { if (d) ${PATCH} });` })],
+    ["a member of a member of it", app(`const d = change.newDoc; if (d?.meta.a.b) ${PATCH}`)],
+    ["by a helper that is given a row", app("await touch(ctx, change.newDoc ?? change.oldDoc);")],
+    ["by a helper that is given all of it", app("await seen(ctx, change);", { more: `${TOUCH}async function seen(ctx: MutationCtx, of: any) { ${CALL.replace("change", "of")} }\n` })],
+    ["by a helper that asks for an object of anything", app(CALL, { more: TOUCH.replace("d: any", "d: Record<string, any> | null") })],
+    ["by a trigger with a name", app("", { more: `${TOUCH}async function booksChanged(ctx: MutationCtx, change: any) { ${CALL} }\n`, register: 'triggers.register("books", booksChanged);' })],
+    ["where a number is put in it", app(`const d = change.newDoc; if (d) d.seen = 1; ${CALL}`)],
+    ["where a helper gives a member of it", app(`if (shelfOf(change.newDoc) === "a") ${CALL}`, { more: `${TOUCH}const shelfOf = (d: any): string => d?.shelf;\n` })],
+  ])("%s: it is a row, which runs nothing", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).not.toMatch(/not known/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  // (The row of a table that is a type parameter has any member: `{ [x: string]: any; _id: Id<T> }`.)
+  const TYPED = `type Id<T> = string & { __tableName: T };
+type Tables = Record<string, { document: any }>;
+type Row<DM extends Tables, T extends keyof DM> = T extends keyof DM ? { [x: string]: any; _id: Id<T> } & DM[T]["document"] : never;
+export type Change<DM extends Tables, T extends keyof DM> = { id: Id<T> } & ({ operation: "insert"; oldDoc: null; newDoc: Row<DM, T> } | { operation: "delete"; oldDoc: Row<DM, T>; newDoc: null });
+export declare class Triggers<DM extends Tables> { register<T extends keyof DM>(table: T, f: (ctx: any, change: Change<DM, T>) => Promise<void>): void; wrapDB: <C>(ctx: C) => C }
+`;
+  const generic = (body: string, more = "") => {
+    const files = app("", { more: `${more}${'type Data = { books: { document: { shelf: string } }; shelves: { document: { shelf: string } } };\n'}`, register: `const TABLES = ["books", "shelves", "logs"] as const;\nfunction follow<T extends "books" | "shelves">(table: T) {\n  triggers.register(table, async (ctx, change) => { const d = change.newDoc ?? change.oldDoc; if (!d) return; ${body} });\n}\nfor (const t of TABLES) if (t !== "logs") follow(t);` });
+    return { ...files, "fn.ts": files["fn.ts"].replace("Triggers<any>", "Triggers<Data>"), "../node_modules/convex-helpers/server/triggers.d.ts": TYPED };
+  };
+  it("of a table that a loop gives the function that registers it: it is a row, too", () => {
+    const { why, out } = mark(generic("await ctx.db.patch(d.shelf, { name: change.id });"));
+    expect(why).not.toMatch(/not known/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  it("of such a table, which is given what a `Proxy` may be: stays not known", () => {
+    const { why, out } = mark(generic("(d as any).meta = mailer(); await ctx.db.patch(d.shelf, { name: change.id });"));
+    expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+  // What a trigger makes of such a row, and a `Proxy` of the app that may be of anything.
+  const ANYTHING = 'export const lazy = <T extends object>(make: () => T): T => new Proxy({} as T, { get: (_t, k) => Reflect.get(make(), k) });\nexport const card = lazy(() => ({ shelf: "a" }));\n';
+  const made = (body: string, more = "", register?: string) => {
+    const files = generic(body, more);
+    if (register) files["fn.ts"] = files["fn.ts"].replace("const TABLES", `${register}\nconst TABLES`);
+    return { ...files, "fn.ts": files["fn.ts"].replace("import { mailer }", "import { card, mailer }"), "p.ts": P + ANYTHING, "a.ts": APP.replace("{ _id: string; shelf", "{ _id: string; _creationTime: number; shelf") };
+  };
+  const NOTE = 'async function note(ctx: MutationCtx, to: { shelf: string; of?: string }) { await ctx.db.insert("logs", { name: to.shelf + (to.of ?? "") }); }\n';
+  const TEXT = `const SKIP = ["seen", "count"] as const;
+function textOf(doc: object | null) {
+  if (!doc) return "";
+  const copy: Record<string, unknown> = { ...doc };
+  for (const k of SKIP) delete copy[k];
+  return JSON.stringify(copy);
+}
+`;
+  const DUE = `type Due = { shelf: string };
+function put(all: Map<string, Due>, d: Due) { all.set(d.shelf, d); }
+async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.insert("logs", { name: d.shelf + now }); }
+`;
+  const EACH = 'for (const x of all.values()) if (x.shelf) await apply(ctx.innerDb, x, Date.now());';
+  const SAME = 'if (textOf(change.oldDoc) === textOf(change.newDoc)) return; await ctx.db.insert("logs", { name: d.shelf });';
+  const MAP = "const all = new Map<string, Due>();";
+  it.each<[string, Record<string, string>]>([
+    ["is read, by `||`", made('const e = change.newDoc || change.oldDoc; if (e) await ctx.db.insert("logs", { name: e.shelf });')],
+    ["is read, by `? :`", made('const e = change.newDoc ? change.newDoc : change.oldDoc; if (e) await ctx.db.insert("logs", { name: e.shelf });')],
+    ["gives a member to a helper, in an object", made("await note(ctx, { shelf: d.shelf, of: change.id });", NOTE)],
+    ["gives it in an object that has a name", made("const to = { shelf: d.shelf, of: change.id }; await note(ctx, to);", NOTE)],
+    ["gives it to a helper of a helper", made("await twice(ctx, { shelf: d.shelf });", `${NOTE}async function twice(ctx: MutationCtx, to: { shelf: string }) { await note(ctx, to); await note(ctx, { ...to, of: "b" }); }\n`)],
+    ["is copied, without some of its members, to be compared", made(SAME, TEXT)],
+    ["is put in a `Map` that is made there", made(`${MAP} all.set(d.shelf, d); ${EACH}`, DUE)],
+    ["is put in a `Map` by a helper that is given it", made(`${MAP} for (const e of [change.oldDoc, change.newDoc]) if (e) put(all, e); ${EACH}`, DUE)],
+    ["is put in a `Map` as an object of its members", made(`${MAP} put(all, { shelf: d.shelf }); ${EACH}`, DUE)],
+    ["is put in a list", made("const all: Due[] = []; all.push(d); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
+    ["is scheduled", made('await ctx.scheduler.runAfter(0, "a:m" as any, { id: change.id, shelf: d.shelf }); await ctx.db.insert("logs", { name: d.shelf });')],
+  ])("of such a table, which %s: it is a row, too", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).not.toMatch(/not known/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["gives a helper an object that has a `Proxy`", made("await note(ctx, { shelf: d.shelf, of: card as any });", NOTE.replace("to.of ??", "(to.of as any)?.shelf ??"))],
+    ["gives a helper an object, and another call gives it a `Proxy`", made("await note(ctx, { shelf: d.shelf }); await note(ctx, card);", NOTE)],
+    ["gives a helper an object that has an accessor", made("await note(ctx, { get shelf() { return card.shelf; } });", NOTE)],
+    ["gives a helper an object that has another prototype", made("await note(ctx, { __proto__: card, of: d.shelf } as any);", NOTE)],
+    ["gives a helper an object that a `Proxy` is put in later", made("const to: any = { of: d.shelf }; to.shelf = card; await note(ctx, to);", NOTE.replace("to.shelf +", "(to.shelf as any).shelf +"))],
+    ["gives a helper an object that a package is given too", made("const to = { shelf: d.shelf }; install(to); await note(ctx, to);", `import { install } from "watch-rows";\n${NOTE}`)],
+    ["gives a helper an object that `Object.setPrototypeOf` is given too", made("const to = { shelf: d.shelf }; Object.setPrototypeOf(to, card); await note(ctx, to);", NOTE)],
+    ["gives a helper that a package may call", made("await note(ctx, { shelf: d.shelf }); install(note);", `import { install } from "watch-rows";\n${NOTE}`)],
+    ["gives a helper that puts a `Proxy` in it", made("await note(ctx, { shelf: d.shelf });", NOTE.replace("{ await", "{ (to as any).shelf = card; await"))],
+    ["is copied with a `Proxy` in the copy", made(SAME, TEXT.replace("for (const k", "copy.more = card; for (const k"))],
+    ["is copied by a function that a `Proxy` is given to", made(`textOf(card); ${SAME}`, TEXT)],
+    ["is copied over a `Proxy`", made(SAME, TEXT.replace("{ ...doc }", "{ ...card, ...doc }"))],
+    ["is put in a `Map` that has a `Proxy` too", made(`${MAP} put(all, d); all.set("b", card); ${EACH}`, DUE)],
+    ["is put in a `Map` by a helper that is given a `Proxy` too", made(`${MAP} put(all, d); put(all, card); ${EACH}`, DUE)],
+    ["is put in a `Map` that starts with something", made(`const all = new Map<string, Due>([["b", card]]); put(all, d); ${EACH}`, DUE)],
+    ["is put in a `Map` that a package is given", made(`${MAP} put(all, d); install(all); ${EACH}`, `import { install } from "watch-rows";\n${DUE}`)],
+    ["is put in a `Map` of another file's", { ...made(`put(all, d); ${EACH}`, `export const all = new Map<string, Due>();\n${DUE}`), "b.ts": 'import { all } from "./fn";\nimport { card } from "./p";\nall.set("b", card);\n' }],
+    ["is taken out of a `Map`, and given a `Proxy`", made(`${MAP} put(all, d); for (const x of all.values()) (x as any).meta = card; ${EACH}`, DUE)],
+    ["is taken out of a `Map` by its key, and given a `Proxy`", made(`${MAP} put(all, d); (all.get(d.shelf) as any).meta = card; await ctx.db.patch(d.shelf, { name: "t" });`, DUE)],
+    ["is taken out of a `Map` by a helper, and given a `Proxy`", made(`${MAP} put(all, d); spoil(all); ${EACH}`, `${DUE}function spoil(all: Map<string, Due>) { all.forEach((x) => { (x as any).meta = card; }); }\n`)],
+    ["is put in a list that another one is spread in", made("const all: Due[] = []; all.push(d); all.push(...[card]); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
+  ])("of such a table, which %s: stays not known", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `|but an element changes `put\(all, d\)`/);
+    expect(out).not.toContain("runAll(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["is given another row", app(`change.newDoc = mailer(); ${CALL}`)],
+    ["is given what a `Proxy` may be, by a `const`", app(`const d = change.newDoc; d.meta = mailer(); ${CALL}`)],
+    ["is given it by a helper", app(CALL, { more: TOUCH.replace("{ if", "{ d.meta = mailer(); if") })],
+    ["is given it by a helper that takes a row of texts", app(`fix(change.newDoc as { title: string }); ${CALL}`, { more: `${TOUCH}const fix = (d: { title: string }) => void ((d as any).title = mailer());\n` })],
+    ["is given it by who has it back from a helper", app(`const d = same(change.newDoc); d.meta = mailer(); ${CALL}`, { more: `${TOUCH}const same = (d: any) => d;\n` })],
+    ["is given it by a closure", app(`const d = () => change.newDoc; d().meta = mailer(); ${CALL}`)],
+    ["is given it by `Object.assign`", app(`Object.assign(change.newDoc, { shelf: mailer() }); ${CALL}`)],
+    ["is given an accessor", app(`change.newDoc = { get shelf() { return mailer().name; } }; ${CALL}`)],
+    ["is given it by another trigger", app(CALL, { other: 'import { triggers } from "./fn";\ntriggers.register("shelves", async (_ctx: any, change: any) => { change.newDoc.meta = mailer(); });\n' })],
+    ["is handed to a package", app(`install(change); ${CALL}`, { more: `import { install } from "watch-rows";\n${TOUCH}` })],
+    ["is of a `Triggers` that a package is handed", app(CALL, { other: 'import { install } from "watch-rows";\nimport { triggers } from "./fn";\ninstall(triggers);\n' })],
+    ["is of an app that makes a `Proxy` of a row", app(CALL, { other: 'interface Book { _id: string; _creationTime: number; shelf: string }\nexport const watched = (r: Book): Book => new Proxy(r, { get: (t, k) => Reflect.get(t, k) });\n' })],
+    ["goes by a variable that is set again", app(`let d = change.newDoc; d = mailer(); if (d?.shelf) ${PATCH}`)],
+    ["goes to a helper that is given something else too", { ...app(CALL, { more: `export ${TOUCH}` }), "b.ts": 'import { mutation } from "./fn";\nimport { touch } from "./fn";\nexport const go = mutation({ args: {}, handler: async (ctx, { row }: { row: any }) => { await touch(ctx, row); } });\n' }],
+  ])("%s: stays not known", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+});
+
+describe("a row that goes by a part of its type, where the app has a `Proxy`", () => {
+  const app = (helper: string, given = "r", more = "") => ({
+    "a.ts": `import { mutation, type MutationCtx } from "./_generated/server";
+import { card, lazy } from "./p";
+interface Book { _id: string; _creationTime: number; owner: string }
+interface Shelf { _id: string; _creationTime: number; owner: string; floor: number }
+${helper}
+async function mark(ctx: MutationCtx, by: string) { const rows: Book[] = await ctx.db.query("books").collect(); await Promise.all(rows.map(async (r) => { if (owns(${given}, by)) await ctx.db.patch(r._id, { n: 1 }); })); }
+export const m = mutation({ args: {}, handler: async (ctx, { id }: { id: string }) => { try { await mark(ctx, id); } catch { return "no"; } return "yes"; } });
+${more}`,
+    "p.ts": `export const lazy = <T extends object>(make: () => T): T => new Proxy({} as T, { get: (_t, k) => Reflect.get(make(), k) });
+export const card = lazy(() => ({ owner: "a", send: (to: string) => to }));
+`,
+  });
+  const mark = (files: Record<string, string>) => {
+    const r = migrateFiles(files);
+    return { why: r.findings.filter((x) => x.code === "async-helper").map((x) => x.message).join("\n"), out: r.outputs["a.ts"] ?? "" };
+  };
+  const OWNS = "function owns(record: { owner: string }, by: string) { return record.owner === by; }";
+  it.each<[string, Record<string, string>]>([
+    ["a `Pick` of one of two rows", app('function owns(record: Pick<Book | Shelf, "owner">, by: string) { return record.owner === by; }')],
+    ["what has that member", app(OWNS)],
+    ["a `const` of it", app("function owns(record: { owner: string }, by: string) { const mine = record; return mine.owner === by; }")],
+    ["through a second helper", app(`${OWNS.replace("owns", "isOf")}\nconst owns = (one: { owner: string }, by: string) => isOf(one, by);`)],
+    ["which a second caller gives another row", app(OWNS, "r", 'export const n = mutation({ args: {}, handler: async (ctx) => { const s: Shelf | null = await ctx.db.query("shelves").first(); return !!s && owns(s, "a"); } });\n')],
+  ])("%s: it is a row, which runs nothing", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toBe("");
+    expect(out).toContain("runAll(rows.map(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["which a second caller gives a `Proxy`", app(OWNS, "r", 'export const n = mutation({ args: {}, handler: async () => owns(card, "a") });\n')],
+    ["which a second caller gives what it is given", app(OWNS, "r", 'export const n = mutation({ args: {}, handler: async (_ctx, { one }: { one: any }) => owns(one, "a") });\n')],
+    ["which is the row or a `Proxy`", app(OWNS, "by ? r : card")],
+    ["which is set again", app("function owns(record: { owner: string }, by: string) { if (!by) record = lazy(() => ({ owner: by })); return record.owner === by; }")],
+    ["which goes where its calls are not seen", app(OWNS, "r", 'import { install } from "watch-rows";\ninstall(owns);\n')],
+    ["which is made of the row", app(OWNS, "{ ...r, ...card }")],
+  ])("%s: stays not known", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+});
+
+describe("what has an `_id` and any member by its type, where the app has a `Proxy` of what a ctx has", () => {
+  const APIS = `${SERVER}export interface Scheduler { runAfter(ms: number, f: unknown): Promise<string>; cancel(id: string): Promise<void> }
+export interface StorageReader { getUrl(id: string): Promise<string | null> }
+export interface Auth { getUserIdentity(): Promise<{ subject: string } | null> }
+export interface Mailer { send(to: string): void }
+`;
+  const ANY_CARD = "type Card = { [x: string]: any; _id: string };";
+  /** Two at a time read a card, of which only the type is known (a `let` is not followed to the read); the app makes a `Proxy` of `mine.of`, which goes by Convex's type of it. */
+  const app = (of: string, { card = ANY_CARD, more = "" } = {}): Files => ({
+    "a.ts": `${HEAD}${card}
+const shelfOf = (card: Card): string => card.shelf;
+export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} let cards: Card[] = []; cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; return cards.map((x) => shelfOf(x)); })) });
+`,
+    "p.ts": `import type { ${of} } from "./_generated/server";
+declare const mine: { of: ${of} };
+export const watched = new Proxy<${of}>(mine.of, { get: (t, k) => Reflect.get(t, k) });
+${more}`,
+    "_generated/dataModel.d.ts": MODEL,
+    "_generated/server.d.ts": APIS,
+  });
+  const isSync = (files: Files) => /export const f = query\(\{ args: \{\}, handler: \(ctx/.test(migrateFiles(files).outputs["a.ts"] ?? "");
+  /** `handler` with a `ctx.auth`, which asks as `ctx.db` does (one step in Convex, at once in Ember), and may fail. */
+  const signedIn = (handler: ReturnType<typeof load>, fails: boolean): ReturnType<typeof load> => (ctx: any, args) => {
+    const end = () => {
+      if (fails) throw new Error("no identity");
+      return null;
+    };
+    const getUserIdentity = () => {
+      const asked: unknown = ctx.db.get("docs:a");
+      return asked instanceof Promise ? asked.then(end) : end();
+    };
+    return handler({ ...ctx, auth: { getUserIdentity } }, args);
+  };
+  const DB = "GenericDatabaseReader";
+  it.each<[string, Files]>([
+    ["the database", app(DB)],
+    ["the scheduler", app("Scheduler")],
+    ["the storage", app("StorageReader")],
+    ["the auth", app("Auth")],
+    ["the database, and an id of a table", app(DB, { card: 'type Card = { [x: string]: any; _id: string & { __tableName: "docs" } };' })],
+    ["the database, which a function is given by a cast of one", app(DB, { more: `export const made = (db: ${DB}, use: (db: ${DB}) => void) => use(db as any);\n` })],
+    ["the database, which is given another member", app(DB, { more: 'function mark(x: any, k: "seen" | "at") { x[k] = 1; x.n = 2; Reflect.set(x, "m", 3); }\nmark(mine.of, "at");\n' })],
+    ["the database, where an object written there is given an id", app(DB, { more: "export function made(k: string) { const out: Record<string, unknown> = {}; out[k] = 1; out._id = k; return out; }\nmade(\"a\");\n" })],
+  ])("%s: it is a row, which that is not", async (_, files) => {
+    expect(isSync(files)).toBe(true);
+    // (`a.ts` against the original. `p.ts` is not run: `mine` is only declared, for what it would have is Convex's. What `f` reads is a row, which no `Proxy` of `p.ts` is of.)
+    const out = migrateFiles(files).outputs["a.ts"]!;
+    const rows = { docs: ["a", "b"].map((name, i) => ({ _id: `docs:${name}`, _creationTime: i, body: name, shelf: `shelf ${name}` })) };
+    for (const [fails, gives] of [[false, { value: [["shelf a", "shelf b"], ["shelf a", "shelf b"]] }], [true, { error: "no identity" }]] as const) {
+      const answer = await runConvex(signedIn(load(files["a.ts"]!, "f"), fails), {}, rows);
+      expect(answer).toMatchObject(gives);
+      expect(runEmber(signedIn(load(out, "f"), fails), {}, rows)).toEqual(answer);
+    }
+  });
+  /** A row by its own name, in functions that give it on in an object: whoever has it there may put anything in it. (`p.ts` gives an id to anything, and anything as a database.) */
+  const OF_ANY = APIS.replace('get(id: Id<"docs">): Promise<Doc<"docs"> | null>', "get(id: string): Promise<{ [x: string]: any; _id: string } | null>");
+  const one = ({ read = "return card.shelf;", seen = "", get = "return row;", more = "", other = "" } = {}): Files => ({
+    ...app(DB, { more: `export function mark(x: any, k: string, use: (db: ${DB}) => void) { x[k] = 1; use(x); }\n${other}` }),
+    "_generated/server.d.ts": OF_ANY,
+    "a.ts": `${HEAD}type Card = { [x: string]: any; _id: string };
+type Marks = { shelf?: string; body?: string };
+const count = (...all: unknown[]) => all.length;
+${more}
+async function cardOf(ctx: QueryCtx, id: string): Promise<Card> {
+  const row = await ctx.db.get(id);
+  if (!row) throw new Error("none");
+  ${get}
+}
+const shelfOf = (card: Marks) => { ${read} };
+async function seen(ctx: QueryCtx, id: string) {
+  const card = await cardOf(ctx, id);
+  ${seen}
+  const shelf = shelfOf(card as unknown as Marks);
+  return { card, shelf };
+}
+export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} const { card, shelf } = await seen(ctx, "docs:a"); return [count(shelf, card), shelf]; })) });
+`,
+  });
+  it.each<[string, Files]>([
+    ["the row", one()],
+    ["the row, of which a member is replaced", one({ seen: "card.at = { of: 1 };" })],
+    ["the row, or another one", one({ get: 'return row.body ? row : (await ctx.db.get("docs:b"))!;' })],
+  ])("a member of %s is read: no `Proxy` is one", async (_, files) => {
+    expect(isSync(files)).toBe(true);
+    const rows = { docs: ["a", "b"].map((name, i) => ({ _id: `docs:${name}`, _creationTime: i, body: name, shelf: `shelf ${name}` })) };
+    const answer = await runConvex(signedIn(load(files["a.ts"]!, "f"), false), {}, rows);
+    expect(answer).toMatchObject({ value: [[2, "shelf a"], [2, "shelf a"]] });
+    expect(runEmber(signedIn(load(migrateFiles(files).outputs["a.ts"]!, "f"), false), {}, rows)).toEqual(answer);
+  });
+  const GET = "{ get: (t: any, k: string) => String(t[k]) + k }";
+  it.each<[string, Files]>([
+    ["the row is given an accessor", one({ seen: 'Object.defineProperty(card, "shelf", { get: () => "x" });' })],
+    ["it is given one by who has it", one({ more: 'const mark = (x: Marks) => { Object.defineProperty(x, "shelf", { get: () => "x" }); };', seen: "mark(card);" })],
+    ["the app's own database gives another object", one({ seen: "", more: `export const store = { get: async (row: Card): Promise<Card> => new Proxy(row as Marks, ${GET}) as unknown as Card };` })],
+    ["it is anything's accessor", one({ other: 'export const under = (x: any) => { Object.defineProperty(x, "shelf", { get: () => "x" }); };\n' })],
+    ["another prototype is given to anything", one({ other: "export const under = (x: any, y: object) => { Object.setPrototypeOf(x, y); };\n" })],
+    ["it is another object for some", one({ get: `return row.body ? row : new Proxy(row, ${GET});` })],
+    ["a member of it is a `Proxy`", one({ seen: `card.at = new Proxy({ of: 1 }, ${GET});`, read: "return (card as any).at.of;" })],
+    ["one of a list is a `Proxy`", one({ get: `const rows = [row]; rows[0] = new Proxy(row, ${GET}); return rows[0]!;` })],
+    ["a `Proxy` goes by what the row is read as", one({ more: `export const watch = (x: Marks): Marks => new Proxy<Marks>(x, ${GET});` })],
+    ["every object has an accessor", one({ other: 'Object.defineProperty(Object.prototype, "shelf", { get: () => "" });\n' })],
+  ])("where %s: stays not known", (_, files) => {
+    expect(isSync(files)).toBe(false);
+  });
+  /** The same row, which is read, given on, and changed before the list: no item changes it, and all that is asked is what a read of it runs. */
+  const before = ({ hold = 'const card = await cardOf(ctx, "docs:a");', seen = "", at = "shelfOf(card as unknown as Marks)", more = "" } = {}): Files => {
+    const files = one({ more });
+    const [from] = /export const f = [\s\S]*$/.exec(files["a.ts"]!)!;
+    return { ...files, "a.ts": files["a.ts"]!.replace(from, () => `export const f = query({ args: {}, handler: async (ctx) => { ${hold} ${seen} count(card); return await Promise.all([1, 2].map(async (n) => { ${WAIT} return [n, ${at}]; })); } });\n`) };
+  };
+  // (A `Bell` goes by a type that no row has, and has all that a `Held` says of its member.)
+  const BELL = `type Bell = { shelf: string; ring: number };
+type Held = { _id: string; at?: { shelf: string } };
+const bellOf = (): Bell => new Proxy<Bell>({ shelf: "a", ring: 1 }, ${GET});`;
+  const CARDS = 'const cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; const card = cards[0]!; count(cards);';
+  const FIRST = "cards[0] = bellOf() as unknown as Card;";
+  it.each<[string, Files]>([
+    ["", before()],
+    [", and a `Proxy` goes by a type that no row has", before({ more: BELL })],
+  ])("a row is read before the list%s: no `Proxy` is one", async (_, files) => {
+    expect(isSync(files)).toBe(true);
+    const rows = { docs: [{ _id: "docs:a", _creationTime: 0, body: "a", shelf: "shelf a" }] };
+    const answer = await runConvex(signedIn(load(files["a.ts"]!, "f"), false), {}, rows);
+    expect(answer).toEqual({ value: [[1, "shelf a"], [2, "shelf a"]], rows: expect.anything() });
+    expect(runEmber(signedIn(load(migrateFiles(files).outputs["a.ts"]!, "f"), false), {}, rows)).toEqual(answer);
+  });
+  it.each<[string, Files]>([
+    ["it is given an accessor", before({ seen: 'Object.defineProperty(card, "shelf", { get: () => "x" });' })],
+    ["it is given one by who has it", before({ more: 'const mark = (x: Marks) => { Object.defineProperty(x, "shelf", { get: () => "x" }); };', seen: "mark(card);" })],
+    ["a `Proxy` goes by the type of a row", before({ more: `export const wrap = (x: Card): Card => new Proxy(x, ${GET});` })],
+    ["a member of it is a `Proxy`", before({ more: BELL, seen: "const held = card as Held; held.at = bellOf();", at: "held.at!.shelf" })],
+    ["such a member is taken out of it", before({ more: BELL, seen: "const held = card as Held; held.at = bellOf(); const { at } = held;", at: "at!.shelf" })],
+    ["one of a list is a `Proxy`", before({ more: BELL, hold: CARDS, seen: FIRST, at: "shelfOf(cards[0] as Marks)" })],
+    ["the list is gone over", before({ more: BELL, hold: CARDS, seen: FIRST, at: "(() => { const out: unknown[] = []; for (const one of cards) out.push(shelfOf(one as Marks)); return out; })()" })],
+    ["a callback is given each of the list", before({ more: BELL, hold: CARDS, seen: FIRST, at: "cards.map((one) => shelfOf(one as Marks))" })],
+  ])("a row that is read before the list, where %s: stays not known", (_, files) => {
+    expect(isSync(files)).toBe(false);
+  });
+  const given = (body: string, x = "any") => app(DB, { more: `function mark(x: ${x}, k: string) { ${body} }\nmark(mine.of, "a");\n` });
+  it.each<[string, Files]>([
+    ["what is not in the list", app("Mailer")],
+    ["a type of the app that has such a name", { ...app(DB), "p.ts": app(DB)["p.ts"]!.replace(/import .*;/, `interface ${DB} { query(t: string): unknown }`) }],
+    ["a row that names a member of the database", app(DB, { card: ANY_CARD.replace("_id", "query: any; _id") })],
+    ["a row that may have no id", app(DB, { card: ANY_CARD.replace("_id", "_id?") })],
+    ["a row whose id may be null", app(DB, { card: ANY_CARD.replace("string }", "string | null }") })],
+    ["a row whose id is anything", app(DB, { card: ANY_CARD.replace("_id: string", "_id: any") })],
+    ["what may be called", app(DB, { card: ANY_CARD.replace("_id: string }", "_id: string; (): void }") })],
+    ["a database that is given an id", given("x._id = k;")],
+    ["a database that is given an id, by its type", given(`(x as ${DB} & { _id: string })._id = k;`, DB)],
+    ["a database that is given a member by a name that is not known", given("x[k] = 1;")],
+    ["a database that is given an id by `Reflect`", given('Reflect.set(x, "_id", k);', DB)],
+    ["a database that is given an id by a descriptor", given('Object.defineProperty(x, "_id", { value: k });', DB)],
+    ["a database that is given an id by `Object.assign`", given("Object.assign(x, { _id: k });", DB)],
+    ["a database that is given an id on its way", app(DB, { more: '(mine as any).of._id = "a";\n' })],
+    ...(
+      [
+        ["a row that goes by it, by a cast", `use(row as unknown as ${DB});`],
+        ["a row that goes by it, by `any`", "use(row as any);"],
+        ["what is read of a text", 'use(JSON.parse("{}"));'],
+        ["an object with a name that is worked out", 'use({ ["_" + "id"]: 1 } as any);'],
+        ["what has more of any type in it", "const more: any = row; use({ ...more });"],
+        ["any, by a name", `const more: any = row; const to: ${DB} = more; use(to);`],
+        ["any, that is put in a member", `const more: any = row; const box: { of: ${DB} } = { of: more }; use(box.of);`],
+        ["any, that a function gives", `const more: any = row; const make = (): ${DB} => more; use(make());`],
+        ["any, for what has a database", `const more: any = row; const from = (c: { db: ${DB} }) => use(c.db); from(more);`],
+      ] as const
+    ).map(([what, body]): [string, Files] => [what, app(DB, { more: `export function made(row: { _id: string; at: number }, use: (db: ${DB}) => void) { ${body} }\n` })]),
+    ["a class of the app that is a database and has an id", app(DB, { more: `export class Model implements ${DB} { _id = "a"; query(): any { return this; } system: any; }\n` })],
+  ])("%s: stays not known", (_, files) => {
+    expect(isSync(files)).toBe(false);
   });
 });

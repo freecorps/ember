@@ -137,7 +137,7 @@ export class ComponentOptions {
     const x = skipOuter(e);
     const callee = ts.isCallExpression(x) && !x.questionDotToken ? skipOuter(x.expression) : undefined;
     // (By its own name: a member of an object or of a class may be another function's by then.)
-    const of = callee && ts.isIdentifier(callee) ? this.a.functionOf(callee) : undefined;
+    const of = callee && ts.isIdentifier(callee) ? this.a.writtenFn(callee) : undefined;
     if (!of || isAsync(of) || (!ts.isArrowFunction(of) && of.asteriskToken)) return undefined;
     const all = this.a.returnsOf(of);
     return all.length && all.every((r) => r !== null && ts.isObjectLiteralExpression(skipOuter(r))) ? { of, all: all as ts.Expression[] } : undefined;
