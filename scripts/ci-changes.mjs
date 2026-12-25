@@ -336,6 +336,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   // Sort longest dir first so nested workspaces match specifically if ever added.
   const byDir = [...packages].sort((a, b) => b.dir.length - a.dir.length);
   const directlyAffected = new Set();
+  const testOnly = new Set();
   let packOnlyChanged = false;
 
   for (const file of normalized) {
@@ -346,10 +347,16 @@ export function detectChanges(files, packages = readWorkspaces()) {
     }
     const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
     if (!owner) return allOn(`global file changed: ${file}`);
+    // Keep top-level test entry points private to these suites. Move shared code into a
+    // helper so it propagates to dependents and TEST_READS, just like models and fixtures.
+    if (/^packages\/(?:runtime|cli)\/test\/[^/]+\.test\.ts$/.test(file)) {
+      testOnly.add(owner.name);
+      continue;
+    }
     directlyAffected.add(owner.name);
   }
 
-  if (directlyAffected.size === 0) {
+  if (directlyAffected.size === 0 && testOnly.size === 0) {
     return {
       all: false,
       reason: packOnlyChanged ? "packaging metadata only (LICENSE / package README)" : "docs / inert files only",
@@ -398,7 +405,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     }
   }
 
-  const tested = new Set(affected);
+  const tested = new Set([...affected, ...testOnly]);
   for (const [reader, reads] of Object.entries(TEST_READS)) {
     if (reads.some((name) => affected.has(name))) tested.add(reader);
   }
@@ -425,9 +432,10 @@ export function detectChanges(files, packages = readWorkspaces()) {
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
     .map((p) => p.name);
 
+  const changed = new Set([...directlyAffected, ...testOnly]);
   return {
     all: false,
-    reason: `affected ${affected.size} workspace(s) from ${[...directlyAffected].sort().join(", ")}`,
+    reason: `${tested.size} workspace(s) in scope from ${[...changed].sort().join(", ")}`,
     types: true,
     pack,
     test_runtime: has("@freecorps/ember-runtime"),
