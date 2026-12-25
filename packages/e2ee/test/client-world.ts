@@ -6,10 +6,11 @@
 import type { E2eeClientManifest } from "@freecorps/ember-server";
 import { EmberClient, anyApi, type ClientPlugin, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer } from "@freecorps/ember-client/testing";
-import { getCryptoProvider, type CryptoProvider } from "../src/crypto/index.ts";
+import { generateSigningKeyPair, getCryptoProvider, type CryptoProvider } from "../src/crypto/index.ts";
+import type { E2eeClient } from "../src/client-plugin.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey, type ScopeRef } from "../src/keys.ts";
-import { verifyOrgSigchain, type OrgEvent } from "../src/sigchain.ts";
-import { makeOrg, makeUser, memberKey, orgEvent, pub, type TestUser } from "./chains.ts";
+import { linkRef, signLink, signingKeyId, verifyOrgSigchain, type OrgEvent, type SignedLink } from "../src/sigchain.ts";
+import { append, makeOrg, makeUser, memberKey, orgEvent, pub, signer, type TestUser } from "./chains.ts";
 
 export const SHARD = "org:acme";
 /** Storage ids (`_storage_<ULID>`): only these go in `_e2ee.files` (FILE_A sorts before FILE_B). */
@@ -77,6 +78,26 @@ export function world(o: { user?: TestUser; orgId?: string } = {}) {
     return k;
   };
   return { ana, org, secrets, ref, verify, fill, event: (e: OrgEvent) => orgEvent(org, ana, e) };
+}
+
+/** The org acme (`w`) after a reset: what unlocks its generation 2, as ana, with the scopes `names` under new keys. */
+export function resetOrg(w: ReturnType<typeof world>, names: string[]): (e2ee: E2eeClient) => void {
+  const [ana, root] = [w.ana, generateSigningKeyPair("classic")];
+  const chain: SignedLink[] = [
+    signLink({ chain: "org", entity: "acme", chainGen: 2, seq: 1, prevHash: null, time: 1, event: { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root), creatorUserId: "ana", creatorMasterKey: pub(ana.master), replaces: linkRef(w.org.chain.at(-1)!, "org"), approvers: [] }, signers: [signer(root), signer(ana.master)] }),
+  ];
+  append(chain, "org", "acme", memberKey(ana), [signer(ana.master)]);
+  const keys = names.map((scope) => {
+    const [secret, ref] = [newScopeSecret(), { orgId: "acme", chainGen: 2, scope, epoch: 1 }];
+    const publicKey = scopePublicKey(secret, "x25519", ref);
+    append(chain, "org", "acme", scope === "org:acme" ? { type: "rotate_org_epoch", epoch: 1, publicKey } : { type: "create_scope", scope, epoch: 1, publicKey, corporate: false }, [signer(ana.master)]);
+    return [ref, secret] as const;
+  });
+  const org = verifyOrgSigchain(chain, { orgId: "acme", pin: w.verify().pin, previous: w.org.chain, acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root)), verifiedBy: "user-confirmation" } });
+  return (e2ee) => {
+    for (const [ref, secret] of keys) e2ee.keyring.addScope(ref, secret, "x25519");
+    e2ee.unlock({ userId: "ana", org });
+  };
 }
 
 /** The app on a fake server: messages (required, per mailbox), notes (optional, org scope), inbound (zero-access ok). */

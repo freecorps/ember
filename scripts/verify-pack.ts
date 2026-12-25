@@ -289,7 +289,7 @@ try {
        c.close();`,
     ),
     nodeCheck(
-      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, migrations/convex, email, email/cloudflare, email/schema, agent, agent/convex, workpool, workpool/convex, rate-limit/convex, {workpool,rate-limit,migrations,agent}/test, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)",
+      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, migrations/convex, email, email/cloudflare, email/schema, agent, agent/convex, workpool, workpool/convex, rate-limit/convex, {workpool,rate-limit,migrations,agent}/test, presence, flags, flags/eval, webhooks, webhooks/verify, xlsx, expo-updates, dashboard-sdk, sentry, sentry/client)",
       `const m = await Promise.all(["@freecorps/ember-values", "@freecorps/ember-server", "@freecorps/ember-server/testing", "@freecorps/ember-client", "@freecorps/ember-push", "@freecorps/ember-rate-limit", "@freecorps/ember-workflows", "@freecorps/ember-email", "@freecorps/ember-email/cloudflare", "@freecorps/ember-email/schema", "@freecorps/ember-migrations"].map((p) => import(p)));
        if (typeof m[1].defineSchema !== "function" || typeof m[0].v?.string !== "function" || typeof m[2].createNodeSqliteDriver !== "function" || typeof m[3].EmberClient !== "function") throw new Error("missing exports");
        if (typeof m[1].defineComponent !== "function" || m[5].rateLimit?.name !== "rateLimit" || m[6].workflows?.name !== "workflows" || m[4].pushComponent?.name !== "push" || m[10].migrations?.name !== "migrations" || typeof m[10].Migrations !== "function") throw new Error("missing component exports");
@@ -325,6 +325,9 @@ try {
        // The Standard Webhooks test vector, through the published /verify entry (WebCrypto on Node).
        const sig = await wv.signWebhook("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, '{"test": 2432232314}');
        if (sig !== "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=") throw new Error("webhook signature vector: " + sig);
+       const xl = await import("@freecorps/ember-xlsx");
+       const none = await xl.readXlsx(new Uint8Array(30))[Symbol.asyncIterator]().next().catch((e) => e);
+       if (!xl.xlsxErrors.XlsxInvalid.is(none) || typeof xl.xlsxRow.validate !== "function") throw new Error("missing xlsx exports");
        const eu = await import("@freecorps/ember-expo-updates");
        if (eu.expoUpdates?.name !== "expoUpdates" || typeof eu.renderResponse !== "function" || typeof eu.resolvePlan !== "function") throw new Error("missing expo-updates exports");
        const ds = await import("@freecorps/ember-dashboard-sdk");
@@ -504,6 +507,28 @@ try {
        // What eas-cli's bundled resolver asks Node for: app.plugin.js, through exports.
        const js = createRequire(process.cwd() + "/")("@freecorps/ember-expo-push/app.plugin.js");
        if ((js.default ?? js) !== plugin) throw new Error("app.plugin.js is not the config plugin");`,
+    ),
+    nodeCheck(
+      "the prebuilt dashboard needs no package: its Worker runs from a folder without node_modules (npm, pnpm and bun lay them out differently)",
+      `const { cpSync, mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+       const { join } = await import("node:path");
+       const { build } = await import("esbuild");
+       const dir = mkdtempSync(join((await import("node:os")).tmpdir(), "ember-dashboard-"));
+       try {
+         cpSync("node_modules/@freecorps/ember-cli/dist/dashboard", dir, { recursive: true });
+         for (const f of ["app.js", "worker.js"]) {
+           // Everything that it asks for is marked external, so that each name is listed.
+           const { metafile } = await build({ entryPoints: [join(dir, f)], bundle: true, write: false, metafile: true, format: "esm", packages: "external", logLevel: "silent" });
+           const names = Object.values(metafile.outputs).flatMap((o) => o.imports.map((i) => i.path));
+           if (names.length) throw new Error(f + " imports " + names.join(", "));
+         }
+         const { createDashboard } = await import("file://" + join(dir, "worker.js"));
+         const res = await createDashboard({ html: "<p>dash</p>", js: "", css: "" }).fetch(new Request("https://dash.example/app.css"), {});
+         if (!(res instanceof Response)) throw new Error("the Worker gave no answer");
+         if (!readFileSync(join(dir, "worker.js"), "utf8").includes("not an answer of")) throw new Error("the Worker lost the check of redirects (ember-values)");
+       } finally {
+         rmSync(dir, { recursive: true, force: true });
+       }`,
     ),
     nodeCheck(
       "dashboard builds from the prebuilt copy in the CLI package",

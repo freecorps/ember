@@ -79,7 +79,7 @@ type Bodies = Readonly<Record<string, "required" | "optional" | "nullable">>;
 type Obj = Record<string, unknown>;
 /** A body to seal in: its descriptor and, not sent yet, its sealed bytes. */
 type Part = { d: E2eeBodyDescriptor; bytes?: Uint8Array };
-/** `e2eeOrg`: the org whose keys sealed the call (absent: stored by a version without it, or sealed by the app). */
+/** `e2eeOrg`: offline.ts. */
 type Marked = PendingMutationRecord & { e2eeRefused?: { message: string; data?: unknown }; e2eeOrg?: string };
 /** Where a refused call is kept, and who is told of it. */
 export type E2eeKeptCalls = { inner: PendingStorage; onRefused: E2eeOnRefused | undefined };
@@ -250,12 +250,6 @@ export class E2eeBlobs {
   /** @internal Whether `x` is the reference beside an envelope: exactly `{ id, size }`. */
   isRef = isBodyRef;
 
-  /** @internal `record` with the org it was sealed for, when that is known. */
-  ofOrg(e2ee: E2eeClient, record: PendingMutationRecord): PendingMutationRecord {
-    const org = e2ee.orgOf(record.args);
-    return org === undefined ? record : ({ ...record, e2eeOrg: org } as Marked);
-  }
-
   /** @internal A lock: the handles go. */
   lock(): void {
     this.pending.clear();
@@ -278,6 +272,11 @@ export class E2eeBlobs {
       );
     void stored.then(() => this.report(e2ee, at, record, e));
     return stored;
+  }
+
+  /** @internal What a call was made of. */
+  open(e2ee: E2eeClient, record: PendingMutationRecord): Promise<E2eeRefusedCall> {
+    return open(e2ee, record);
   }
 
   /** @internal The mids of the refused calls among the stored ones: the app is told of each, once in a session. */

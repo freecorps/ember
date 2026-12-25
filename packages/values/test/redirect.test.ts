@@ -100,3 +100,7 @@ it("what is left of the answer is given up, whatever its body can do", async () 
   expect(cancel).toHaveBeenCalledOnce();
   await new Promise((r) => setTimeout(r)); // (A rejection that nobody took would fail this file.)
 });
+
+it("says whose answer was asked for, when it is not Ember's", () => {
+  expect(redirected(answer({ status: 302 }), "https://api.push.example", true, "APNs")).toBe("HTTP 302: a redirect, not an answer of APNs");
+});

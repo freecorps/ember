@@ -1,0 +1,956 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`files of real programs > contains_chartsheets.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "data",
+    "rowCount": 10,
+    "rows": [
+      {
+        "cells": [
+          "x",
+          "y",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          0,
+          0,
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          1,
+          0.31296179620778664,
+        ],
+        "row": 3,
+      },
+      {
+        "cells": [
+          2,
+          0.5944807685248221,
+        ],
+        "row": 4,
+      },
+      {
+        "cells": [
+          3,
+          0.8162731085894214,
+        ],
+        "row": 5,
+      },
+      {
+        "cells": [
+          4,
+          0.9560556573276295,
+        ],
+        "row": 6,
+      },
+      {
+        "cells": [
+          5,
+          0.9997846620634563,
+        ],
+        "row": 7,
+      },
+      {
+        "cells": [
+          6,
+          0.9430667322569474,
+        ],
+        "row": 8,
+      },
+      {
+        "cells": [
+          7,
+          0.7916002371658313,
+        ],
+        "row": 9,
+      },
+      {
+        "cells": [
+          8,
+          0.560602798839214,
+        ],
+        "row": 10,
+      },
+    ],
+  },
+  {
+    "hidden": false,
+    "index": 2,
+    "name": "moredata",
+    "rowCount": 10,
+    "rows": [
+      {
+        "cells": [
+          "month",
+          "count",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          "january",
+          18,
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          "february",
+          10,
+        ],
+        "row": 3,
+      },
+      {
+        "cells": [
+          "march",
+          15,
+        ],
+        "row": 4,
+      },
+      {
+        "cells": [
+          "april",
+          11,
+        ],
+        "row": 5,
+      },
+      {
+        "cells": [
+          "may",
+          17,
+        ],
+        "row": 6,
+      },
+      {
+        "cells": [
+          "june",
+          20,
+        ],
+        "row": 7,
+      },
+      {
+        "cells": [
+          "july",
+          12,
+        ],
+        "row": 8,
+      },
+      {
+        "cells": [
+          "august",
+          5,
+        ],
+        "row": 9,
+      },
+      {
+        "cells": [
+          "september",
+          14,
+        ],
+        "row": 10,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > dateIssue.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Sheet1",
+    "rowCount": 2,
+    "rows": [
+      {
+        "cells": [
+          "Date",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          "2020-11-20",
+        ],
+        "row": 2,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > empty_with_no_properties.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Sheet1 - Text",
+    "rowCount": 2,
+    "rows": [
+      {
+        "cells": [
+          "This is cell A1 in Sheet 1",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          "This is cell G5",
+        ],
+        "row": 5,
+      },
+    ],
+  },
+  {
+    "hidden": false,
+    "index": 1,
+    "name": "Sheet2 - Numbers",
+    "rowCount": 30,
+    "rows": [
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          1,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.01,
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          2,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.02,
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          3,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.03,
+        ],
+        "row": 3,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          4,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.04,
+        ],
+        "row": 4,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          5,
+          null,
+          null,
+          "This is cell G5",
+          null,
+          null,
+          null,
+          0.05,
+        ],
+        "row": 5,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          6,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.06,
+        ],
+        "row": 6,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          7,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.07,
+        ],
+        "row": 7,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          8,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.08,
+        ],
+        "row": 8,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          9,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.09,
+        ],
+        "row": 9,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          10,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.1,
+        ],
+        "row": 10,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          11,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.11,
+        ],
+        "row": 11,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          12,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.12,
+        ],
+        "row": 12,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          13,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.13,
+        ],
+        "row": 13,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          14,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.14,
+        ],
+        "row": 14,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          15,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.15,
+        ],
+        "row": 15,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          16,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.16,
+        ],
+        "row": 16,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          17,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.17,
+        ],
+        "row": 17,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          18,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.18,
+        ],
+        "row": 18,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          19,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.19,
+        ],
+        "row": 19,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          20,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.2,
+        ],
+        "row": 20,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          21,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.21,
+        ],
+        "row": 21,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          22,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.22,
+        ],
+        "row": 22,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          23,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.23,
+        ],
+        "row": 23,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          24,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.24,
+        ],
+        "row": 24,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          25,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.25,
+        ],
+        "row": 25,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          26,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.26,
+        ],
+        "row": 26,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          27,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.27,
+        ],
+        "row": 27,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          28,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.28,
+        ],
+        "row": 28,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          29,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.29,
+        ],
+        "row": 29,
+      },
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          30,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          0.3,
+        ],
+        "row": 30,
+      },
+    ],
+  },
+  {
+    "hidden": false,
+    "index": 2,
+    "name": "Sheet3 - Formulas",
+    "rowCount": 1,
+    "rows": [
+      {
+        "cells": [
+          null,
+          null,
+          null,
+          5,
+        ],
+        "row": 2,
+      },
+    ],
+  },
+  {
+    "hidden": false,
+    "index": 3,
+    "name": "Sheet4 - Dates",
+    "rowCount": 1,
+    "rows": [
+      {
+        "cells": [
+          "1973-05-20",
+          null,
+          "1973-05-20T09:15:02",
+        ],
+        "row": 1,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > gold.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Values",
+    "rowCount": 6,
+    "rows": [
+      {
+        "cells": [
+          "Text",
+          "I am Text",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          "Number",
+          3.14,
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          "Integer",
+          5,
+        ],
+        "row": 3,
+      },
+      {
+        "cells": [
+          "Date",
+          "2016-05-17",
+        ],
+        "row": 4,
+      },
+      {
+        "cells": [
+          "Formula",
+          "I am Text",
+        ],
+        "row": 5,
+      },
+      {
+        "cells": [
+          "Hyperlink",
+          "exceljs",
+        ],
+        "row": 6,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > google-sheets.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Sheet1",
+    "rowCount": 3,
+    "rows": [
+      {
+        "cells": [
+          "BEGIN",
+          "HIDDEN",
+          "VISIBLE",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          "HIDDEN",
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          "VISIBLE",
+        ],
+        "row": 3,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > legacy_drawing.xlsm 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Sheet1",
+    "rowCount": 1,
+    "rows": [
+      {
+        "cells": [
+          null,
+          "comment",
+        ],
+        "row": 5,
+      },
+    ],
+  },
+  {
+    "hidden": false,
+    "index": 1,
+    "name": "Sheet2",
+    "rowCount": 0,
+    "rows": [],
+  },
+]
+`;
+
+exports[`files of real programs > libre-calc-as-office-open-xml-spreadsheet.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Sheet1",
+    "rowCount": 3,
+    "rows": [
+      {
+        "cells": [
+          "BEGIN",
+          "HIDDEN",
+          "VISIBLE",
+        ],
+        "row": 1,
+      },
+      {
+        "cells": [
+          "HIDDEN",
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          "VISIBLE",
+        ],
+        "row": 3,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > test-issue-988.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "Sheet1",
+    "rowCount": 5,
+    "rows": [
+      {
+        "cells": [
+          1,
+          "a",
+        ],
+        "row": 2,
+      },
+      {
+        "cells": [
+          2,
+          "e",
+        ],
+        "row": 3,
+      },
+      {
+        "cells": [
+          3,
+          "i",
+        ],
+        "row": 4,
+      },
+      {
+        "cells": [
+          4,
+          "o",
+        ],
+        "row": 5,
+      },
+      {
+        "cells": [
+          5,
+          "u",
+        ],
+        "row": 6,
+      },
+    ],
+  },
+]
+`;
+
+exports[`files of real programs > test-pr-567.xlsx 1`] = `
+[
+  {
+    "hidden": false,
+    "index": 0,
+    "name": "foo",
+    "rowCount": 1,
+    "rows": [
+      {
+        "cells": [
+          " leading",
+          "trailing ",
+          " both ",
+        ],
+        "row": 1,
+      },
+    ],
+  },
+]
+`;

@@ -141,6 +141,9 @@ Urgency follows Brigade's relay as its README documents it (Brigade's `low`/`hig
   (new only if the cache still holds it, so concurrent sends refresh once and a token another send already replaced
   is reused).
 - 429 and 5xx answers and network errors are retried twice with backoff (`Retry-After` is honoured).
+- A redirect is never followed: the send fails with `RequestFailed`, and its message says it was a redirect. So
+  `productionUrl`, `sandboxUrl`, `sendUrl`, `receiptsUrl` and `tokenUrl` are the final addresses, and a `fetch` of your
+  own has to pass `init.redirect` on.
 - `timeoutMs` is a deadline for each send, retries and the token it needs included; `signal` aborts it. Either way the
   ticket is `RequestFailed`. A caller's deadline only stops that caller waiting for a token exchange other sends share.
 - **An app's own payload** (its envelope, its keys): `AddressedPushMessage.payload = { apns?, fcmData? }` is sent as

@@ -4,6 +4,7 @@
  * TTL 15 min for its `page`, 1 h for `high`, 4 h for `low`, at most 30 days, 0 = try once; priority 5 only for `low`;
  * `time-sensitive` only for `page`. Ember names them `high`, `normal`, `low`.
  */
+import { redirected } from "@freecorps/ember-values";
 import type { PushCriticalSound, PushFallback, PushInterruptionLevel, PushMessage, PushUrgency } from "./types.ts";
 
 /** What a device shows for a sealed push it cannot open (and, with `encryption: "required"`, a device with no key). */
@@ -254,6 +255,35 @@ export function limitedFetch(fetchFn: typeof fetch, limiter: PushLimiter): typeo
   }) as typeof fetch;
 }
 
+/** The answer was a redirect. Never tried again within the send: the same request would get the same answer. */
+export class PushRedirected extends Error {
+  override name = "PushRedirected";
+  constructor(
+    message: string,
+    /** The redirect's own status; none when it was followed all the same (that one is another address's). */
+    readonly httpStatus?: number,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * The `fetch` of a send (`custom`, or the platform's): the provider's token goes to the configured address and nowhere
+ * else, so a redirect is not followed (#749). It throws `PushRedirected`, before anything of the answer is read: a
+ * redirect says nothing of a device or of a key. Under `limitedFetch`, never over it: that one's answer is a copy, which
+ * does not say `redirected`.
+ */
+export function directFetch(custom: typeof fetch | undefined, of: string): typeof fetch {
+  const f = (custom ?? globalThis.fetch)?.bind(globalThis);
+  if (!f) throw new Error("@freecorps/ember-push: no fetch available; pass options.fetch");
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const res = await f(input, { ...init, redirect: "manual" });
+    const why = redirected(res, String(input), !custom, of);
+    if (why) throw new PushRedirected(why, !res.redirected && res.status >= 300 && res.status < 400 ? res.status : undefined);
+    return res;
+  }) as typeof fetch;
+}
+
 export interface RetryOptions {
   /** Retries on 429 / 5xx / network errors (default 2), exponential backoff from `retryDelayMs` (default 1000). */
   retries?: number;
@@ -304,7 +334,7 @@ export function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined):
 
 /**
  * `fetch` with retries for transient answers. A `Retry-After` header (seconds) wins over the backoff. The last
- * response is returned whatever its status; a network error on the last try throws.
+ * response is returned whatever its status; a network error on the last try throws, and a redirect on any.
  */
 export async function fetchWithRetry(
   fetchFn: typeof fetch,
@@ -325,7 +355,7 @@ export async function fetchWithRetry(
       res = await fetchFn(url, signal ? { ...init(), signal } : init());
     } catch (e) {
       // Aborted (the caller's signal or deadline): not a network error to retry.
-      if (signal?.aborted || attempt >= retries) throw signal?.aborted ? signal.reason : e;
+      if (signal?.aborted || attempt >= retries || e instanceof PushRedirected) throw signal?.aborted ? signal.reason : e;
       await sleep(delay);
       delay *= 2;
       continue;
