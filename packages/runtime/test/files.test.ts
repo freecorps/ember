@@ -399,7 +399,40 @@ describe("files: refcount + GC", () => {
   });
 });
 
+/** `[offset, length]` and what `read` answers; the same list as in packages/testing/test/harness.test.ts. */
+const PARTS: Array<[number[], string]> = [
+  [[0, 11], "hello parts"], [[6, 5], "parts"], [[10, 1], "s"], [[3, 0], ""], [[11, 0], ""],
+  [[6, 6], "ValidationError"], [[12, 0], "ValidationError"], [[-1, 2], "ValidationError"], [[0, -1], "ValidationError"], [[0.5, 1], "ValidationError"], [[0, 2 ** 53], "ValidationError"],
+];
+
 describe("files: actions", () => {
+  it("ctx.storage.open: the parts asked for; a part outside the file, and a file deleted or replaced meanwhile, are errors", async () => {
+    const shard = "org:files-open";
+    const run = async (fn: string, args: unknown) => {
+      const res = await SELF.fetch("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: `files:${fn}`, args, shard }) });
+      return ((await res.json()) as any).value;
+    };
+    const text = "hello parts";
+    const id = await run("store", { text, contentType: "text/plain" });
+    const reads = PARTS.map(([p]) => p);
+    const about = { storageId: id, size: 11, sha256: await sha(enc.encode(text)), contentType: "text/plain" };
+    expect(await run("parts", { id, reads })).toEqual({ about, got: PARTS.map(([, answer]) => answer) });
+    expect(await run("parts", { id: "nope", reads })).toBeNull();
+
+    // Another object under its key, which only something outside Ember writes: never a part of each.
+    const bucket = env.EMBER_FILES;
+    const key = (await bucket.list({ prefix: `f/` })).objects.map((o) => o.key).find((k) => k.endsWith(about.sha256))!;
+    const storage = actionStorage(env as never, shard, () => shardStub(shard) as unknown as FileRpc);
+    const f = (await storage.open(id))!;
+    expect(new TextDecoder().decode(await f.read(0, 5))).toBe("hello");
+    await bucket.put(key, "HELLO PARTS");
+    await expect(f.read(6, 5)).rejects.toMatchObject({ code: "FileChanged" });
+    await bucket.delete(key);
+    await expect(f.read(6, 5)).rejects.toMatchObject({ code: "FileChanged" });
+    expect(await f.read(6, 0)).toHaveLength(0);
+    expect(await storage.open(id)).toBeNull();
+  });
+
   it("ctx.storage.store/get/getUrl and ctx.images.thumbnail (mock Images binding)", async () => {
     const shard = "org:files8";
     const res = await SELF.fetch("http://ember/api/action", {

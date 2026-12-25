@@ -59,7 +59,7 @@ from a shard:
 
 ## Files: `ctx.storage`
 
-`ctx.storage` of actions and HTTP actions (`store`, `get`, `getUrl`, `getMetadata`, `delete`, `generateUploadUrl`)
+`ctx.storage` of actions and HTTP actions (`store`, `get`, `open`, `getUrl`, `getMetadata`, `delete`, `generateUploadUrl`)
 works in memory: the shard's real `_files` table, a Map in place of the R2 bucket. Ids, metadata (`sha256` lowercase
 hex, `size`, `contentType`, `state`), dedup by content per shard, reference counts (`FileInUse`) and the GC (an
 explicit `delete` at once, a file nothing references after 24 h of `t.advance`) are the runtime's.

@@ -531,6 +531,18 @@ const files = {
   }),
   meta: query({ args: { id: v.string() }, handler: (ctx: Q, { id }: any) => ctx.storage.getMetadata(id) }),
   deleteFile: mutation({ args: { id: v.string() }, handler: (ctx: M, { id }: any) => ctx.storage.delete(id) }),
+  store: action({ args: { text: v.string(), contentType: v.string() }, handler: async (ctx: ActionCtx, { text, contentType }: { text: string; contentType: string }) => ctx.storage.store(text, { contentType }) }),
+  parts: action({
+    args: { id: v.string(), reads: v.array(v.array(v.number())) },
+    handler: async (ctx: ActionCtx, { id, reads }: { id: string; reads: number[][] }) => {
+      const f = await ctx.storage.open(id);
+      if (!f) return null;
+      const { read, ...about } = f;
+      const got: string[] = [];
+      for (const [offset, length] of reads) got.push(await read(offset!, length!).then((b) => new TextDecoder().decode(b), (e: { code?: string }) => e.code ?? String(e)));
+      return { about, got };
+    },
+  }),
   storeAndThumb: action({
     args: { text: v.string() },
     handler: async (ctx: ActionCtx, { text }: { text: string }) => {

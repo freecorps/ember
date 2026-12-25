@@ -30,6 +30,8 @@ export type EmberErrorCode =
   | "InvalidCursor"
   | "FileNotFound"
   | "FileInUse"
+  /** A part of a file (`ctx.storage.open`) whose object was deleted or replaced after it was opened. */
+  | "FileChanged"
   | "StorageError"
   /** More than 2 MiB in one `v.blob()` field. */
   | "BlobTooLarge"
