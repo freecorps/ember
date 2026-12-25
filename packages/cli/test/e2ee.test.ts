@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { loadProject } from "../src/config.ts";
-import { checkKeyFileMode, e2eeControl, e2eeExitCode, e2eeMigrate, e2eeModule, e2eeSide, e2eeStatus, readKeyFile, type E2eeJob, type E2eeModules } from "../src/e2ee.ts";
+import { checkKeyFileMode, e2eeControl, e2eeExitCode, e2eeMigrate, e2eeModule, e2eeSide, e2eeStatus, oldBodyDates, readKeyFile, type E2eeJob, type E2eeModules } from "../src/e2ee.ts";
 import { TMP } from "./helpers.ts";
 
 const root = join(TMP, `e2ee-cli-${process.pid}`);
@@ -123,6 +123,95 @@ describe("ember e2ee", () => {
     expect(await e2eeControl({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" }, "resume")).toEqual([{ shard: "org:c", ok: true }]);
     expect(r.jobs.get("org:c/notes:encrypt")!).toMatchObject({ state: "running", run: 2 });
     expect(await e2eeControl({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" }, "cancel")).toEqual([{ shard: "org:c", ok: true }]);
+  });
+
+  describe("the old bodies of v.blob() fields: a job that is done says until when they stay", () => {
+    const DAY = 24 * 3_600_000;
+    const T = Date.parse("2026-12-25T10:00:00.000Z");
+    const usage = (x: object = {}, t: object = {}) => ({ ok: true, tables: [{ table: "other", goneAt: T + 9 * DAY, goneHere: true }, { table: "pages", goneAt: T, goneHere: true, ...t }], atLeast: false, graceMs: 31 * DAY, restoredAt: null, ...x });
+    const days = (b: object) => {
+      const d = oldBodyDates("pages", T, b as never);
+      return [d.deletedFrom, d.restorableUntil, d.urlsUntil].map((x) => (Date.parse(x!) - T) / DAY);
+    };
+
+    it("the dates: the grace, a restore after it, bodies in R2 only, later edits, a shard too large to be read whole", () => {
+      expect(days(usage())).toEqual([31, 61, 7]);
+      // A shorter grace. What is in R2 only left the shard's history 30 days after its copy, not after its deletion.
+      expect(days(usage({ graceMs: 2 * DAY }))).toEqual([2, 32, 7]);
+      expect(days(usage({ graceMs: 2 * DAY }, { goneHere: false }))).toEqual([2, 30, 7]);
+      expect(days(usage({}, { goneHere: false }))).toEqual([31, 31, 7]);
+      // A restore of the shard, before the job's end and after it.
+      expect(days(usage({ restoredAt: T - DAY }))).toEqual([31, 61, 7]);
+      expect(days(usage({ restoredAt: T + 5 * DAY }))).toEqual([36, 66, 7]);
+      // Edits after the job replace bodies of their own; the job's last one may have gone some time before its end.
+      expect(days(usage({}, { goneAt: T + 20 * DAY }))).toEqual([31, 61, 7]);
+      expect(days(usage({}, { goneAt: T - 3 * DAY }))).toEqual([28, 58, 4]);
+      // Not every row read: the job's end, and as if a small one were there. The same when the bodies are gone by now.
+      expect(days(usage({ atLeast: true }, { goneAt: T - 3 * DAY, goneHere: false }))).toEqual([31, 61, 7]);
+      expect(days(usage({ atLeast: true, tables: [] }))).toEqual([31, 61, 7]);
+      expect(days(usage({ tables: [] }))).toEqual([31, 31, 7]);
+    });
+
+    const job = (x: Partial<E2eeJob>): E2eeJob => ({ name: "pages:encrypt", direction: "encrypt", table: "pages", side: "server", state: "done", run: 1, cursor: null, batchSize: 50, processed: 9, changed: 9, conflicts: 0, batches: 1, finishedAt: T, ...x });
+    /** `status` / `list` over these jobs, and what the shard answers for the dates. */
+    async function status(jobs: E2eeJob[], answer: () => Response | Promise<Response>, json = false) {
+      const [lines, asked]: [string[], string[]] = [[], []];
+      const fetch = (async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") return new Response(encodeJson({ ok: true, value: jobs }), { status: 200 });
+        asked.push(`${new URL(url).pathname}${new URL(url).search} ${(init?.headers as Record<string, string>).authorization}`);
+        return answer();
+      }) as unknown as typeof globalThis.fetch;
+      const outs = await e2eeStatus({ url: "http://127.0.0.1:8787", adminToken: "tok", project: project(), fetch, log: (l) => lines.push(l), shard: "org:a", json });
+      return { outs, lines, asked };
+    }
+
+    it("`status` says them below the job, for one that is done and replaced bodies only", async () => {
+      const { lines, asked, outs } = await status([job({ bodiesReplaced: 1204, bodiesHeld: 3 })], () => Response.json(usage()));
+      expect(asked).toEqual(["/api/_ember/blobs?shard=org%3Aa Bearer tok"]);
+      expect(lines.slice(1)).toEqual([
+        "      1,204 clear bodies are no longer used. They are deleted from 2027-01-26 on, and can come back in a point-in-time restore until 2027-02-25.",
+        "      Later if this shard is restored before then.",
+        "      A URL signed before now works until it ends, 2027-01-02 at the latest.",
+        "      3 more were still in another document when they were replaced: they stay until that one is migrated as well, or deleted.",
+      ]);
+      expect(outs[0]!.oldBodies).toEqual({ replaced: 1204, held: 3, deletedFrom: "2027-01-25T10:00:00.000Z", restorableUntil: "2027-02-24T10:00:00.000Z", urlsUntil: "2027-01-01T10:00:00.000Z" });
+      expect(e2eeExitCode(outs, "status")).toBe(0);
+
+      const others = await status([job({}), job({ state: "running", bodiesReplaced: 5 }), job({ state: "failed", bodiesReplaced: 5 })], () => Response.json(usage()));
+      expect([others.asked, others.lines.length]).toEqual([[], 3]);
+      const rekey = await status([job({ direction: "rekey", bodiesReplaced: 2 })], () => Response.json(usage()));
+      expect(rekey.lines[1]).toMatch(/^ +2 old bodies are no longer used\. /);
+    });
+
+    it("a shard that does not say them: \"not known\", never \"done\" alone; --json has the dates, or null and why", async () => {
+      const no = { deletedFrom: null, restorableUntil: null, urlsUntil: null };
+      const old = usage();
+      for (const [answer, why] of [
+        [() => Response.json({ ok: false, error: { code: "not_found", message: "unknown admin endpoint" } }, { status: 404 }), "unknown admin endpoint"],
+        [() => new Response("<html>", { status: 502 }), "HTTP 502"],
+        [() => Promise.reject(new Error("fetch failed")), "fetch failed"],
+        [() => Response.json({ ...old, graceMs: undefined }), "the deployed runtime does not say them: deploy again"],
+      ] as const) {
+        const { lines, outs } = await status([job({ bodiesReplaced: 2 })], answer);
+        expect(lines[1]).toBe(`      2 clear bodies are no longer used, but they may not be gone yet: it is not known until when they stay (${why}).`);
+        expect(outs[0]).toMatchObject({ job: { state: "done" }, oldBodies: { replaced: 2, held: 0, ...no, unknown: why } });
+      }
+      const { lines } = await status([job({ bodiesReplaced: 2 })], () => Response.json(usage()), true);
+      expect(JSON.parse(lines.join("\n"))[0].oldBodies).toEqual({ replaced: 2, held: 0, deletedFrom: "2027-01-25T10:00:00.000Z", restorableUntil: "2027-02-24T10:00:00.000Z", urlsUntil: "2027-01-01T10:00:00.000Z" });
+    });
+
+    it("the client side asks before anything runs that the app exports readBody", async () => {
+      const blob = { optional: false, shape: { kind: "blob" } };
+      const pages = { idPrefix: "pages", document: { kind: "object", fields: { title: { optional: false, shape: { kind: "string" } }, body: blob } }, indexes: [], e2ee: { mode: "required", scope: "org", fields: ["title", "body"], wkms: ["scope-aes-gcm"] } };
+      const m = { ...manifest, schema: { tables: { ...manifest.schema.tables, pages } } };
+      const r = runner();
+      const o = { url: "http://127.0.0.1:8787", adminToken: "tok", fetch: r.fetch, log: () => {}, shard: "org:a", direction: "rekey" as const, keyFile: "keys.json" };
+      await expect(e2eeMigrate({ ...o, table: "pages", project: project(m) })).rejects.toThrow("pages has an encrypted v.blob(), and e2eeMigrate does not export readBody");
+      const has = { ...m, functions: [...m.functions, { name: "e2eeMigrate:readBody", type: "action", visibility: "internal" }] };
+      await expect(e2eeMigrate({ ...o, table: "pages", project: project(has) })).rejects.toThrow(/--witness <url>, or --no-kt/);
+      await expect(e2eeMigrate({ ...o, table: "notes", project: project(m) })).rejects.toThrow(/--witness <url>, or --no-kt/);
+      expect(r.calls).toEqual([]);
+    });
   });
 
   it("the client side needs a key file, a witness (or --no-kt) and the typed confirmation; it runs the e2ee runner here, as the key's admin", async () => {
