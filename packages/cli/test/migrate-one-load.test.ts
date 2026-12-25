@@ -1,0 +1,149 @@
+// `ember migrate convex` (#238): calls that go on by turns and ask one cache (one-load.ts). In Convex the one that comes to the
+// cache first starts the load, and once synchronous it is the one that is written first. So the list converts only when all of
+// them start the same load, and each that does is compared with the original: a value, a failed load, and an empty list.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
+import { load, type Rows, runConvex, runEmber } from "./convex-sim.ts";
+import { TMP } from "./helpers.ts";
+
+const HEAD = `import { query, type QueryCtx } from "./_generated/server";
+type TankId = string & { __tableName: "tanks" };
+type Tank = { _id: TankId; _creationTime: number; litres: number; keeper?: string };
+type Notes = { said: Map<string, Promise<string>>; last?: Promise<string> };
+async function measure(ctx: QueryCtx, id: TankId, unit: string | undefined): Promise<string> {
+  const tank = (await ctx.db.get(id)) as Tank | null;
+  if (!tank) throw new Error("no " + id);
+  return tank.litres + " " + unit;
+}
+function level(ctx: QueryCtx, notes: Notes, id: TankId, unit: string | undefined): Promise<string> {
+  const known = notes.said.get(id);
+  if (known) return known;
+  const asked = measure(ctx, id, unit);
+  notes.said.set(id, asked);
+  return asked;
+}
+/** Asks after another read, so that it comes to the cache after who does not. */
+async function later(ctx: QueryCtx, notes: Notes, id: TankId, unit: string | undefined): Promise<string> {
+  await ctx.db.query("tanks").collect();
+  return await level(ctx, notes, id, unit);
+}
+export const one = query({ handler: async (ctx: QueryCtx, { id }: { id: TankId }) => await level(ctx, { said: new Map() }, id, "l") });
+`;
+const ROWS: Rows = { tanks: ["a", "b"].map((x, i) => ({ _id: `tanks:${x}`, _creationTime: i, litres: i + 1, keeper: "k" + i })) };
+const ASKS = [
+  { ids: ["tanks:a", "tanks:b"], id: "tanks:a" },
+  { ids: ["tanks:a", "tanks:none"], id: "tanks:none" },
+  { ids: [], id: "tanks:b" },
+];
+let seq = 0;
+function run(body: string, more = "") {
+  const source = `${HEAD}${more}\nexport const f = query({ handler: async (ctx: QueryCtx, { ids, id }: { ids: TankId[]; id: TankId }) => { void ids; void id; ${body} } });\n`;
+  const dir = join(TMP, `migrate-one-load-${process.pid}-${seq++}`, "convex");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.ts"), source);
+  let r: MigrateResult;
+  try {
+    r = migrateConvex({ src: dir, dryRun: true });
+  } finally {
+    rmSync(join(dir, ".."), { recursive: true, force: true });
+  }
+  return { source, out: r.outputs["a.ts"]!, said: r.findings.filter((x) => x.severity === "manual").map((x) => x.message) };
+}
+const NEW = "const notes: Notes = { said: new Map() }; ";
+const pair = (x: string, y: string, before = "") => `${before}${NEW}return await Promise.all([later(ctx, notes, id, ${x}), level(ctx, notes, id, ${y})]);`;
+
+/** Beside the one that loads: `then` runs when that has begun. */
+const LOOK = (then: string) => `const look = async () => { await ctx.db.get(id); ${then} }; return await Promise.all([look(), level(ctx, notes, id, "l")]);`;
+/** Two that ask one cache in the way of `body`, one of them later. */
+const own = (body: string) => `const read = new Map<string, Promise<string>>(); const get = async (id: TankId, waits: boolean) => { if (waits) await ctx.db.query("tanks").collect(); ${body} }; return await Promise.all([get(id, true), get(id, false)]);`;
+
+/** One function that both call, of which the one that waits says so. */
+const GET = (body: string) => `const get = async (waits: boolean): Promise<string> => { if (waits) await ctx.db.get(id); ${body} }; return await Promise.all([get(true), get(false)]);`;
+
+/** `[what, the handler, what is declared beside it]` */
+const SAME: Array<[what: string, body: string, more?: string]> = [
+  ["a literal", pair('"l"', '"l"')],
+  ["a constant of the module", pair("UNIT", "UNIT"), 'const UNIT = "l";\n'],
+  ["a member of an enum", pair("Unit.litre", "Unit.litre"), 'enum Unit { litre = "l", pint = "pt" }\n'],
+  ["one variable from outside of the calls", pair("unit", "unit", 'const unit = ids.length ? "l" : "pt"; ')],
+  ["the time, asked once before them", pair("at", "at", 'const at = String(Date.now() > 0); ')],
+  ["a member of what was read before them", pair("tank?.keeper", "tank?.keeper", "const tank = (await ctx.db.get(ids[0] ?? id)) as Tank | null; ")],
+  ["one that a helper hands on at another place", `const unit = String(ids.length); ${NEW}return await Promise.all([later(ctx, notes, id, unit), told(unit, notes, id, ctx)]);`, "async function told(unit: string, notes: Notes, id: TankId, ctx: QueryCtx) { return await level(ctx, notes, id, unit); }\n"],
+  ["a field of one object, by its name and by a pattern", `${NEW}const by = { notes, id, unit: String(ids.length) }; return await Promise.all([slow(ctx, by), quick(ctx, by), quick(ctx, { ...by, id })]);`, "async function slow(ctx: QueryCtx, by: { notes: Notes; id: TankId; unit: string }) { return await later(ctx, by.notes, by.id, by.unit); }\nasync function quick(ctx: QueryCtx, { notes, id, unit }: { notes: Notes; id: TankId; unit: string }) { return await level(ctx, notes, id, unit); }\n"],
+  ["the default of a helper, where that is a literal", `${NEW}return await Promise.all([told(ctx, notes, id), told(ctx, notes, id)]);`, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, unit = \"l\") { return await later(ctx, notes, id, unit); }\n"],
+  ["what a helper that only reads gives for the same", `${NEW}return await Promise.all(ids.map(async (x) => await level(ctx, notes, x, await unitOf(ctx, id))));`, "async function unitOf(ctx: QueryCtx, id: TankId) { return ((await ctx.db.get(id)) as Tank | null)?.keeper; }\n"],
+  ["the items of a list, and one id twice", `${NEW}return await Promise.all([...ids, ...ids].map(async (x) => await level(ctx, notes, x, "l")));`],
+  ["a function that calls itself for each and hands on what it has", `${NEW}return await down(ctx, notes, id, "l", 2);`, "async function down(ctx: QueryCtx, notes: Notes, id: TankId, unit: string, more: number): Promise<unknown> { const own = await level(ctx, notes, id, unit); return more ? [own, await Promise.all([id, id].map(async (x) => await down(ctx, notes, x, unit, more - 1)))] : own; }\n"],
+  ["a variable that the first to ask fills", `let one: Promise<string> | undefined; const get = () => (one ??= measure(ctx, id, "l")); const slow = async () => { await ctx.db.get(id); return await get(); }; return await Promise.all([slow(), get()]);`],
+  // What differs, where it does not show.
+  ["another unit, that is in the key", "const sizes: Sizes = { by: new Map() }; return await Promise.all([by(ctx, sizes, id, true), by(ctx, sizes, id, false)]);", "type Sizes = { by: Map<string, Promise<string>> };\nfunction by(ctx: QueryCtx, sizes: Sizes, id: TankId, big: boolean): Promise<string> { const key = `${id}:${big}`; const known = sizes.by.get(key); if (known) return known; const asked = measure(ctx, id, big ? \"hl\" : \"l\"); sizes.by.set(key, asked); return asked; }\n"],
+  ["another unit in a list that starts when the first is done", `${NEW}const first = await Promise.all(ids.map((x) => level(ctx, notes, x, "l"))); return [first, await Promise.all(ids.map((x) => later(ctx, notes, x, "pt")))];`],
+  ["another unit for each round, of which one waits for the other", `${NEW}const out: string[][] = []; for (const unit of ["l", "pt"]) out.push(await Promise.all(ids.map((x) => level(ctx, notes, x, unit)))); return out;`],
+  ["another unit for each item, with a cache of its own", `return await Promise.all(ids.map(async (x, i) => { ${NEW}return [await level(ctx, notes, x, String(i)), await level(ctx, notes, x, "l")]; }));`],
+  ["another unit for each of two caches", `const [x, y] = [gauge(ctx, "l"), gauge(ctx, "pt")]; return [await Promise.all(ids.map((k) => x.read(k))), await Promise.all(ids.map((k) => y.read(k)))];`, `function gauge(ctx: QueryCtx, unit: string) { ${NEW}return { read: async (id: TankId) => await later(ctx, notes, id, unit) }; }\n`],
+  ["another unit, with a new cache that a helper is given each time", "return await Promise.all(ids.map(async (x, i) => await level(ctx, { said: new Map() }, x, String(i))));"],
+  ["another unit, with a new cache where a helper is given none", "return await Promise.all(ids.map(async (x, i) => await told(ctx, x, String(i))));", "async function told(ctx: QueryCtx, id: TankId, unit: string, notes: Notes = { said: new Map() }) { return await level(ctx, notes, id, unit); }\n"],
+  // Those that ask before they load, each in its own way.
+  ["`has`, and then `get`", own("if (!read.has(id)) read.set(id, measure(ctx, id, \"l\")); return await read.get(id)!;")],
+  ["`??`, and then `set`", own("const asked = read.get(id) ?? measure(ctx, id, \"l\"); read.set(id, asked); return await asked;")],
+  ["a variable that is given the load where there is none", own("let asked = read.get(id); if (!asked) { asked = measure(ctx, id, \"l\"); read.set(id, asked); } return await asked;")],
+  ["a variable that `??=` loads in a statement of its own", `let one: Promise<string> | undefined; ${GET("one ??= measure(ctx, id, \"l\"); return await one;")}`],
+  ["a field that `??=` loads in a statement of its own", `${NEW}${GET("notes.last ??= measure(ctx, id, \"l\"); return await notes.last;")}`],
+  ["one that asks when the first is done", `${NEW}const first = await level(ctx, notes, id, "l"); const known = notes.said.get(id); return [first, known ? await known : "not yet"];`],
+  ["one that asks alone, whatever it gives", `${NEW}return await Promise.all([level(ctx, notes, id, String(Date.now() > 0)), ctx.db.get(id)]);`],
+  ["a member that nobody asks for there", `const g = gauge(ctx); return await Promise.all(ids.map(async (x) => { const own = ids.length > 5 ? gauge(ctx) : g; return await own.litres(x); }));`, `function gauge(ctx: QueryCtx) { ${NEW}return { litres: async (id: TankId) => await level(ctx, notes, id, "l"), pints: async (id: TankId) => await level(ctx, notes, id, "pt") }; }\nexport const pints = query({ handler: async (ctx: QueryCtx, { id }: { id: TankId }) => await gauge(ctx).pints(id) });\n`],
+];
+/** `[what, the handler, what the item says, what is declared beside it]` */
+const OTHER: Array<[what: string, body: string, says: RegExp, more?: string]> = [
+  ["another literal", pair('"l"', '"pt"'), /`unit` is not in its key, and is not the same for all who ask: `later\(ctx, notes, id, "l"\)` \(a\.ts:\d+\) and `level\(ctx, notes, id, "pt"\)` \(a\.ts:\d+\)/],
+  ["a call that is started in a line before", `${NEW}const slow = later(ctx, notes, id, "l"); const quick = await level(ctx, notes, id, "pt"); return [await slow, quick];`, /between `later\(ctx, notes, id, "l"\)` and what waits for it, and what each gets from one cache goes by who asks first: `unit` is not in its key/],
+  ["two lists beside each other", `${NEW}return await Promise.all([...ids.map((x) => later(ctx, notes, x, "l")), ...ids.map((x) => level(ctx, notes, x, "pt"))]);`, /`unit` is not in its key, and is not the same/],
+  ["two members of one object, handed to a helper", `const g = gauge(ctx); return await Promise.all([all(ids, g.litres), all(ids, g.pints)]);`, /`unit` is not in its key, and is not the same .* `later\(ctx, notes, id, "l"\)` \(a\.ts:\d+\)/, `function gauge(ctx: QueryCtx) { ${NEW}return { litres: async (id: TankId) => await later(ctx, notes, id, "l"), pints: async (id: TankId) => await level(ctx, notes, id, "pt") }; }\nasync function all(ids: TankId[], read: (id: TankId) => Promise<string>) { return await Promise.all(ids.map(read)); }\n`],
+  ["the place in the list", `${NEW}return await Promise.all([...ids, ...ids].map(async (x, i) => { if (!i) await ctx.db.get(x); return await level(ctx, notes, x, String(i)); }));`, /`unit` is not in its key, and is not known to be the same for all who ask: `i` \(a\.ts:\d+\)/],
+  ["a list of units", `${NEW}return await Promise.all(["l", "pt"].map(async (unit) => await level(ctx, notes, id, unit)));`, /`unit` is not in its key, and is not known to be the same for all who ask: `unit`/],
+  ["the default of a helper, and another", `${NEW}return await Promise.all([told(ctx, notes, id), level(ctx, notes, id, "pt")]);`, /`unit` is not in its key, and is not the same/, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, unit = \"l\") { return await later(ctx, notes, id, unit); }\n"],
+  ["the time, asked by each", `${NEW}return await Promise.all([told(ctx, notes, id), told(ctx, notes, id)]);`, /`unit` is not in its key, and is not known to be the same for all who ask: `Date\.now\(\)` \(a\.ts:\d+\)/, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: number = Date.now()) { return await later(ctx, notes, id, String(at)); }\n"],
+  ["the time of one, and what another is given", `${NEW}return await Promise.all([told(ctx, notes, id, "l"), told(ctx, notes, id)]);`, /is not the same for all who ask: `told\(ctx, notes, id, "l"\)` \(a\.ts:\d+\) and `Date\.now\(\)` \(a\.ts:\d+\)/, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: any = Date.now()) { return await later(ctx, notes, id, at); }\n"],
+  ["a variable that is given twice", pair("unit", "unit", 'let unit = "l"; if (ids.length) unit = "pt"; '), /is not known to be the same for all who ask/],
+  ["a ctx of its own", `const own = { ...ctx, db: ctx.db, tag: 1 } as QueryCtx; ${NEW}return await Promise.all([later(own, notes, id, "l"), level(ctx, notes, id, "l")]);`, /`ctx` is not in its key/],
+  ["another for each function below", `${NEW}return await down(ctx, notes, id, 0);`, /`unit` is not in its key/, "async function down(ctx: QueryCtx, notes: Notes, id: TankId, at: number): Promise<unknown> { const own = await level(ctx, notes, id, \"l\" + at); return at < 2 ? [own, await Promise.all([id, id].map(async (x) => await down(ctx, notes, x, at + 1)))] : own; }\n"],
+  ["two objects that are given one cache", `${NEW}const [x, y] = [gauge(ctx, notes, "l"), gauge(ctx, notes, "pt")]; return await Promise.all([x.read(id), y.read(id)]);`, /`unit` is not in its key, and is not the same/, "const gauge = (ctx: QueryCtx, notes: Notes, unit: string) => ({ read: async (id: TankId) => await later(ctx, notes, id, unit) });\n"],
+  ["a field that holds one", `${NEW}const slow = async () => { await ctx.db.get(id); return await last("l"); }; const last = (unit: string) => (notes.last ??= measure(ctx, id, unit)); return await Promise.all([slow(), last("pt")]);`, /what each gets from one cache goes by who asks first: `unit` is not in its key/],
+  ["a variable that holds one", `let one: Promise<string> | undefined; const get = (unit: string) => (one ??= measure(ctx, id, unit)); const slow = async () => { await ctx.db.get(id); return await get("l"); }; return await Promise.all([slow(), get("pt")]);`, /what each gets from one cache goes by who asks first: `unit` is not in its key/],
+  // One that asks for what it does not load.
+  ["one that asks whether it is there", `${NEW}${LOOK("const known = notes.said.get(id); return known ? await known : \"not yet\";")}`, /`notes\.said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
+  ["one that asks by `has`", `${NEW}${LOOK("if (notes.said.has(id)) return await notes.said.get(id)!; return \"not yet\";")}`, /`notes\.said\.has\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
+  ["one that waits for what may not be there", `${NEW}${LOOK("return await notes.said.get(id);")}`, /`notes\.said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
+  ["one that asks a variable", `let one: Promise<string> | undefined; const get = () => (one ??= measure(ctx, id, "l")); const look = async () => { await ctx.db.get(id); return one ? await one : "not yet"; }; return await Promise.all([look(), get()]);`, /asks whether it has been loaded, and does not load it/],
+  ["one that loads a variable only sometimes", `let one: Promise<string> | undefined; ${GET("if (waits) one ??= measure(ctx, id, \"l\"); return (await one) ?? \"not yet\";")}`, /`await one` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
+  ["one that loads a variable on one side of `&&`", `let one: Promise<string> | undefined; ${GET("waits && (one ??= measure(ctx, id, \"l\")); return (await one) ?? \"not yet\";")}`, /`await one` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
+  ["one that loads an entry only sometimes", `const said = new Map<string, Promise<string>>(); ${GET("if (waits) if (!said.has(id)) said.set(id, measure(ctx, id, \"l\")); return (await said.get(id)) ?? \"not yet\";")}`, /`said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
+  ["one that asks how many there are", `${NEW}${LOOK("return notes.said.size;")}`, /one reads or changes what the other writes/],
+  // The other orders of one entry, which what each reads and changes (touches.ts) has refused before.
+  ["another load for the same key", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), keeper(ctx, notes, id)]);`, /one reads or changes what the other writes/, "async function nameOf(ctx: QueryCtx, id: TankId): Promise<string> { return ((await ctx.db.get(id)) as Tank | null)?.keeper ?? \"none\"; }\nfunction keeper(ctx: QueryCtx, notes: Notes, id: TankId): Promise<string> { const known = notes.said.get(id); if (known) return known; const asked = nameOf(ctx, id); notes.said.set(id, asked); return asked; }\n"],
+  ["one that forgets the key", `${NEW}const forget = async () => { await ctx.db.get(id); notes.said.delete(id); return ""; }; return await Promise.all([level(ctx, notes, id, "l"), forget(), later(ctx, notes, id, "l")]);`, /one reads or changes what the other writes/],
+  ["one that puts another there", `${NEW}const put = async () => { await ctx.db.get(id); notes.said.set(id, measure(ctx, id, "pt")); return ""; }; return await Promise.all([later(ctx, notes, id, "l"), put()]);`, /one reads or changes what the other writes/],
+  ["a field that one of them changes", `${NEW}const by = { unit: "l" }; const change = async () => { await ctx.db.get(id); by.unit = "pt"; return await level(ctx, notes, id, by.unit); }; return await Promise.all([change(), level(ctx, notes, id, by.unit)]);`, /one reads or changes what the other writes/],
+  ["a field that is changed between two calls", `${NEW}const by = { unit: "l" }; const slow = later(ctx, notes, id, by.unit); by.unit = "pt"; const quick = await level(ctx, notes, id, by.unit); return [await slow, quick];`, /`by\.unit = "pt";` between/],
+];
+
+describe("calls that go on by turns and ask one cache", () => {
+  it.each(SAME.map(([what, body, more = ""]) => [what, body, more] as const))("convert with %s", async (_, body, more) => {
+    const { source, out, said } = run(body, more);
+    expect(said.filter((x) => !/kept-load/.test(x))).toEqual([]);
+    expect(out).not.toContain("async");
+    for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+  it.each(OTHER.map(([what, body, says, more = ""]) => [what, body, says, more] as const))("stay as they are with %s", (_, body, says, more) => {
+    const { out, said } = run(body, more);
+    expect(out).toMatch(/f = query\(\{ (args: \{\}, )?handler: async/);
+    expect(said.join("\n")).toMatch(says);
+  });
+  it("would answer another thing in the order that is written", async () => {
+    const units = async (body: string) => (await runConvex(load(run(body).source, "f"), ASKS[0]!, ROWS)) as { value: string[] };
+    expect((await units(pair('"l"', '"pt"'))).value).toEqual(["1 pt", "1 pt"]);
+    expect((await units(pair('"l"', '"pt"').replace("Promise.all([later", "Promise.all([level"))).value).toEqual(["1 l", "1 l"]);
+  });
+});

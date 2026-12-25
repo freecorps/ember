@@ -1,5 +1,5 @@
 // Promises kept before they are awaited (#238 item 6): in a cache, in a variable, and handed to a helper.
-import { syncValues, syncValue, v } from "@freecorps/ember-server";
+import { type Kept, keep, syncValues, syncValue, v } from "@freecorps/ember-server";
 import { mutation, query, type QueryCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 
@@ -80,5 +80,45 @@ export const renameTwice = mutation({
     const count = syncValue(allNotes()).length;
     ctx.db.patch(id, { body: `${before?.body}!` });
     return { before: before?.body, after: syncValue(load(id))?.body, stored: ctx.db.get(id)?.body, same: syncValue(allNotes()).length === count };
+  },
+});
+
+/** What one call has loaded: a load that failed is remembered too. */
+type Loaded = { teams: Map<string, Kept<number>>; labels: Map<string, Kept<string>> };
+function once<T>(cache: Map<string, Kept<T>>, key: string, make: () => T): T {
+  const hit = cache.get(key);
+  if (hit) return hit.read();
+  const made = keep(() => make());
+  cache.set(key, made);
+  return made.read();
+}
+function teamsCalled(ctx: QueryCtx, name: string): number {
+  const all = ctx.db.query("teams").collect();
+  let count = 0;
+  for (const team of all) if (team.name === name) count++;
+  if (count === 0) throw new Error(`no team ${name}`);
+  return syncValue(count);
+}
+const labelOf = (ctx: QueryCtx, loaded: Loaded, name: string): string =>
+  once(loaded.labels, name, () => {
+    const count = once(loaded.teams, name, () => teamsCalled(ctx, name));
+    return `${name}: ${count}`;
+  });
+
+/** A team that is not there is made, and still answers as it did in this call. */
+export const ensureTeams = mutation({
+  args: { names: v.array(v.string()) },
+  handler: (ctx, { names }) => {
+    const loaded: Loaded = { teams: new Map(), labels: new Map() };
+    const out: string[] = [];
+    for (const name of names) {
+      try {
+        out.push(labelOf(ctx, loaded, name));
+      } catch (e) {
+        out.push((e as Error).message);
+        ctx.db.insert("teams", { name, limits: {} });
+      }
+    }
+    return out;
   },
 });

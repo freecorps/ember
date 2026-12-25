@@ -82,3 +82,43 @@ export const renameTwice = mutation({
     return { before: before?.body, after: (await load(id))?.body, stored: (await ctx.db.get(id))?.body, same: (await allNotes()).length === count };
   },
 });
+
+/** What one call has loaded: a load that failed is remembered too. */
+type Loaded = { teams: Map<string, Promise<number>>; labels: Map<string, Promise<string>> };
+function once<T>(cache: Map<string, Promise<T>>, key: string, make: () => Promise<T>): Promise<T> {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const made = make();
+  cache.set(key, made);
+  return made;
+}
+async function teamsCalled(ctx: QueryCtx, name: string): Promise<number> {
+  const all = await ctx.db.query("teams").collect();
+  let count = 0;
+  for (const team of all) if (team.name === name) count++;
+  if (count === 0) throw new Error(`no team ${name}`);
+  return count;
+}
+const labelOf = (ctx: QueryCtx, loaded: Loaded, name: string): Promise<string> =>
+  once(loaded.labels, name, async () => {
+    const count = await once(loaded.teams, name, () => teamsCalled(ctx, name));
+    return `${name}: ${count}`;
+  });
+
+/** A team that is not there is made, and still answers as it did in this call. */
+export const ensureTeams = mutation({
+  args: { names: v.array(v.string()) },
+  handler: async (ctx, { names }) => {
+    const loaded: Loaded = { teams: new Map(), labels: new Map() };
+    const out: string[] = [];
+    for (const name of names) {
+      try {
+        out.push(await labelOf(ctx, loaded, name));
+      } catch (e) {
+        out.push((e as Error).message);
+        await ctx.db.insert("teams", { name, limits: {} });
+      }
+    }
+    return out;
+  },
+});

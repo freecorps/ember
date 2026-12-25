@@ -1,6 +1,6 @@
 // `ember migrate convex` (#238): a record of rules, some of which wait; a memo whose loads are judged one by one; the error
-// of a failed load under another name. Each has rows that convert (compared with the original by convex-sim.ts) and rows
-// that stay.
+// of a failed load under another name. Each has rows that convert (compared with the original by convex-sim.ts), and rows
+// that stay or that keep the failed load.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -49,7 +49,7 @@ function run(source: string) {
   return { out: r.outputs["a.ts"] ?? HEAD + source, why: r.findings.filter((x) => x.severity === "manual").map((x) => x.message).join("\n") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
-const HELPERS = { "./_generated/server": { query: builder, mutation: builder, action: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder }, "convex-helpers/server/triggers": { Triggers: class {} } };
+const HELPERS = { "./_generated/server": { query: builder, mutation: builder, action: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder }, "convex-helpers/server/triggers": { Triggers: class {} }, "some-errors": { told: (e: Error) => e.message } };
 /** The converted `f` against the original: rows that are there, that are missing, that are asked for twice. */
 async function converts(source: string): Promise<string> {
   const { out, why } = run(source);
@@ -59,6 +59,10 @@ async function converts(source: string): Promise<string> {
   for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x", "items:a"], []])
     for (const id of ["items:x", "items:b"]) expect(runEmber(load(out, "f", HELPERS), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + source, "f", HELPERS), { ids, id }, rows));
   return out;
+}
+/** What converts since the failed load is kept, as Convex keeps its Promise: each that asks again gets the same error. */
+async function keeps(source: string): Promise<void> {
+  expect(await converts(source)).toMatch(/\b(k|emberK)eep\(\(\) => /);
 }
 /** What stays async, which Ember refuses to run, with an item that says why. */
 function stays(source: string, why: RegExp): void {
@@ -121,12 +125,12 @@ ${f(`const out: string[] = []; for (const k of ids) { try { await add(ctx, k); }
   ])("%s: converts", async (_, source) => {
     await converts(source);
   });
-  it.each<[string, string, RegExp]>([
-    ["its table is written in the loop", loop({ more: LOGS, inTry: 'await ctx.db.patch(id, { name: "x" });' }), /it reads a table that f \(a\.ts:\d+\) writes/],
-    ["its table is written after the loop, and it is loaded again", loop({ more: LOGS, after: 'await ctx.db.insert("items", { name: "x" }); for (const k of ids) { try { out.push(await known(ctx, k)); } catch { out.push("!"); } }' }), /it reads a table that f \(a\.ts:\d+\) writes/],
-    ["another one, whose table is written, is caught too", loop({ more: LOGS, after: 'try { out.push(String(await logsOf(ctx))); } catch {} await ctx.db.insert("logs", { name: "x" }); try { out.push(String(await logsOf(ctx))); } catch {}' }), /it reads a table that \w+ \(a\.ts:\d+\) writes/],
-  ])("%s: stays", (_, source, why) => {
-    stays(source, why);
+  it.each<[string, string]>([
+    ["its table is written in the loop", loop({ more: LOGS, inTry: 'await ctx.db.patch(id, { name: "x" });' })],
+    ["its table is written after the loop, and it is loaded again", loop({ more: LOGS, after: 'await ctx.db.insert("items", { name: "x" }); for (const k of ids) { try { out.push(await known(ctx, k)); } catch { out.push("!"); } }' })],
+    ["another one, whose table is written, is caught too", loop({ more: LOGS, after: 'try { out.push(String(await logsOf(ctx))); } catch {} await ctx.db.insert("logs", { name: "x" }); try { out.push(String(await logsOf(ctx))); } catch {}' })],
+  ])("%s: keeps", async (_, source) => {
+    await keeps(source);
   });
 });
 
@@ -154,11 +158,12 @@ describe("the error of a failed load, under another name", () => {
     ["kept in a closure that runs later", caught("const err = e; later.push(() => errs.add(err));", "", `${KEEP} const later: Array<() => unknown> = [];`, "for (const go of later) go(); out.push(errs.size);")],
     ["kept by a callback that a helper gives it to", caught("told(e, (x) => errs.add(x));", "function told(e: unknown, to: (x: unknown) => unknown) { to(e); }\n", KEEP, "out.push(errs.size);")],
     ["kept by the method of a class that extends the one it names", caught("const by: By = ids.length ? new Keeps() : new By(); by.told(e, errs);", "class By { told(_e: unknown, _all: Set<unknown>): void {} }\nclass Keeps extends By { told(e: unknown, all: Set<unknown>): void { all.add(e); } }\n", KEEP, "out.push(errs.size);")],
-    ["taken apart by a helper", caught("out.push(told(e as Error));", "const told = ({ stack }: Error) => stack;\n")],
+    // (The first line alone: the others name lines of the code, which is written again.)
+    ["taken apart by a helper", caught("out.push(told(e as Error));", "const told = ({ stack }: Error) => stack?.split(\"\\n\")[0];\n")],
     ["written to by a helper", caught("told(e as Error); out.push((e as Error).message);", 'function told(e: Error) { e.message += "!"; }\n')],
     ["given to a package", caught("out.push(told(e));", 'import { told } from "some-errors";\n')],
     ["written as text by a class of its own", caught("out.push((e as Error).toString());", "class Odd extends Error { n = 0; toString() { return String(++this.n); } }\nexport const odd = () => new Odd();\n")],
-  ])("%s: stays", (_, source) => {
-    stays(source, /more is done with the error than to read its message|outlives a call/);
+  ])("%s: keeps", async (_, source) => {
+    await keeps(source);
   });
 });

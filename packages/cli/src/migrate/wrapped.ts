@@ -44,7 +44,7 @@ export class Wrapped {
     this.bases.set(call, undefined);
     if (!this.a.files.has(call.getSourceFile().fileName) || call.arguments.some(ts.isSpreadElement)) return undefined;
     // (Asked of every call: first what the function called returns, which most answer at once.)
-    const callee = this.a.functionOf(call.expression);
+    const callee = this.a.writtenFn(call.expression);
     if (!callee || !this.givesFunctions(callee)) return undefined;
     const given = call.arguments.filter((x) => kindOf(x));
     const [fn, ...others] = given.length === 1 ? (this.records.calledAt(call.expression) ?? []) : [];

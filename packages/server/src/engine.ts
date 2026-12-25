@@ -71,6 +71,7 @@ import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from
 import { checkAccess, resolveReference, scopesOf, TABLE_SEP, type ComponentScopes, type Scope } from "./components.ts";
 import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { deterministicSection } from "./env.ts";
+import { keepScope } from "./sync-value.ts";
 import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
 import { NO_TXN, TxnFrame, type TxnState, type TxnStateSlot } from "./txn.ts";
 import {
@@ -2773,7 +2774,7 @@ class EngineImpl implements Engine {
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return nestedCall(() => handOver(this.savepoint(st, () => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() }))));
+        return nestedCall(() => handOver(this.savepoint(st, () => keepScope(() => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() })))));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,

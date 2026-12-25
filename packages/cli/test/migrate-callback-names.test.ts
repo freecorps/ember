@@ -9,6 +9,12 @@ const BATCH = "async function inBatches<T, R>(items: T[], fn: (x: T) => Promise<
 const LENT = "const isLent = async (ctx: QueryCtx, id: string): Promise<boolean> => (await ctx.db.get(id as any)) !== null;";
 /** Of the ids that hold a row, those that `keep` lets through. */
 const SHELF = `async function shelf(ctx: QueryCtx, ids: string[], keep?: (id: string) => Promise<boolean>) { const all = await Promise.all(ids.map((id) => ctx.db.get(id as any))); const open = ids.filter((_, i) => all[i] !== null); const oks = keep ? await Promise.all(open.map(keep)) : []; return keep ? open.filter((_, i) => oks[i]).length : open.length; }`;
+/** What a factory gives: an object with functions that have its `ctx`. */
+const RULES = `function rules(ctx: QueryCtx, by: string) { return { lent: async (x: string) => (await ctx.db.get(x as any)) !== null && by !== "", named: async (x: string) => x.length > by.length }; }
+type Rules = ReturnType<typeof rules>;`;
+/** Those that a rule lets through; `type`: of the rule. */
+const allowed = (type: string) => `async function allowed(ctx: QueryCtx, ids: string[], least?: number, fn?: ${type}) { const all = await Promise.all(ids.map((x) => ctx.db.get(x as any))); const oks = fn ? await Promise.all(ids.map(fn)) : []; return all.filter((row, i) => row !== null && (!fn || oks[i])).length >= (least ?? 1); }`;
+const RULE = "(x: string) => Promise<boolean>";
 const BODY = "(await ctx.db.get(x as any) as any).body";
 
 /** `use`: what the handler does, with `ids`, the row's id three times. */
@@ -25,10 +31,17 @@ const CONVERTED: Record<string, { pre: string; use: string; kind?: "mutation"; a
   "by Array.from": { pre: "async function every<T, R>(items: T[], fn: (x: T) => Promise<R>): Promise<R[]> { return await Promise.all(Array.from(items, fn)); }", use: `return await every(ids, async (x) => ${BODY});` },
   "also of an action, which hands over something else": { pre: BATCH, use: `return await inBatches(ids, async (x) => ${BODY});`, also: 'return await inBatches(["a", "b", "c"], async (x) => { await new Promise((r) => setTimeout(r, 1)); return x.toUpperCase(); });' },
   "called one after another, also by an action": { pre: "async function each<T, R>(items: T[], fn: (x: T) => Promise<R>): Promise<R[]> { const out: R[] = []; for (const x of items) out.push(await fn(x)); return out; }", use: `return await each(ids, async (x) => ${BODY});`, also: 'return await each(["a", "b"], async (x) => { await new Promise((r) => setTimeout(r, 1)); return x.toUpperCase(); });' },
+  "a member of what a factory gives": { pre: `${RULES}\n${allowed(RULE)}`, use: 'const may = rules(ctx, "ana"); return [await allowed(ctx, ids, undefined, may.lent), await allowed(ctx, ids, 3, may.named), await allowed(ctx, ids)];' },
+  "the same, typed by the object": { pre: `${RULES}\n${allowed('Rules["lent"]')}`, use: 'const may = rules(ctx, "ana"); return [await allowed(ctx, ids, 1, may.lent), await allowed(ctx, ids, 4, may.lent)];' },
+  "the same, of a type that is written": { pre: `interface Rules { lent: (x: string) => Promise<boolean> }\nfunction rules(ctx: QueryCtx): Rules { return { lent: async (x) => (await ctx.db.get(x as any)) !== null }; }\n${allowed('Rules["lent"]')}`, use: "const may = rules(ctx); return await allowed(ctx, ids, 1, may.lent);" },
+  "a member that has a name first, or is given only sometimes": { pre: `${RULES}\n${allowed('Rules["lent"]')}`, use: 'const lent = rules(ctx, "ana").lent; const may = ids.length ? rules(ctx, "ana").lent : undefined; const none = ids.length ? undefined : rules(ctx, "").lent; return [await allowed(ctx, ids, 1, lent), await allowed(ctx, ids, 3, may), await allowed(ctx, ids, 1, none), await allowed(ctx, ids, 3, none ?? rules(ctx, "").lent), await allowed(ctx, ids, 3, ids.length > 5 ? undefined : may)];' },
+  "one of two members": { pre: `${RULES}\n${allowed(RULE)}`, use: 'const may = rules(ctx, "ana"); const one = ids.length > 5 ? may.lent : may.named; return [await allowed(ctx, ids, 3, one), await allowed(ctx, ids, 3, ids.length > 5 ? may.named : may.lent)];' },
+  "of an object that is an option": { pre: `${RULES}\nasync function lentOf(ctx: QueryCtx, ids: string[], given: { may?: Rules; most?: number } = {}) { const may = given.may ?? rules(ctx, "ana"); let n = 0; for (const x of ids) if (n < (given.most ?? 9) && (await may.lent(x))) n++; return n; }`, use: 'return [await lentOf(ctx, ids), await lentOf(ctx, ids, { most: 1 }), await lentOf(ctx, ids, { may: rules(ctx, "") }), await lentOf(ctx, ids, { may: rules(ctx, "ana"), most: 2 })];' },
+  "a member, given to map there": { pre: RULES, use: 'const may = rules(ctx, "ana"); return await Promise.all(ids.map(may.lent));' },
 };
 /** The same, by a function around it. (Not of `Array.from`, which has no such row, nor of the action's: what one may run is asked for all that call it.) */
 const called = (s: string) => s.replace(/\.map\((fn|keep)\)/g, ".map((y) => $1(y))");
-const NAMES = /\b(inBatches|isLent|shelf|each|every)\b/g;
+const NAMES = /\b(inBatches|isLent|shelf|each|every|rules|Rules|allowed|lentOf)\b/g;
 const handler = (kind: string, name: string, ctx: string, body: string) => `export const ${name} = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx: ${ctx}, args: any) => { const ids: string[] = [args.id, args.id, args.id]; ${body} } });\n`;
 const manualOf = (r: App["r"]) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.line}: ${f.message}`);
 
@@ -68,6 +81,42 @@ const STAYS: Record<string, { code: string; item: RegExp }> = {
   "the same, of a helper with a ctx": { code: `async function every(ctx: QueryCtx, items: string[], fn: (x: string) => Promise<any> = far) { return [await Promise.all(items.map(fn)), await ctx.db.get(items[0] as any)]; }\n${query("return await every(ctx, ids);")}`, item: /far/ },
   "one that is given another value in the helper": { code: `async function every(ctx: QueryCtx, items: string[], fn?: (x: string) => Promise<any>) { fn ??= far; return [await Promise.all(items.map(fn)), await ctx.db.get(items[0] as any)]; }\n${query("return await every(ctx, ids);")}`, item: /stays async/ },
   "one that the helper keeps, and an action calls": { code: `const tools: any = {};\nasync function every(ctx: QueryCtx, items: string[], fn: (c: QueryCtx, x: string) => Promise<any>) { tools.run = (c: any) => fn(c, items[0]!); return await ctx.db.get(items[0] as any); }\nconst name = async (ctx: QueryCtx, x: string) => { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return who.name; };\n${query("return await every(ctx, ids, name);")}export const act = action({ args: {}, handler: async (ctx: any) => await tools.run(ctx) });\n`, item: /`tools` outlives a call/ },
+  ...Object.fromEntries(
+    ([
+      ["that is written to", "const may = rules(ctx, 'ana'); may.lent = far;"],
+      ["that is written to by its name", "const may = rules(ctx, 'ana'); may['lent'] = far;"],
+      ["that a helper writes to", "const may = rules(ctx, 'ana'); swap(may);"],
+      ["that is merged into", "const may = rules(ctx, 'ana'); Object.assign(may, { lent: far });"],
+      ["of a copy that is written to", "const may = { ...rules(ctx, 'ana') }; may.lent = far;"],
+      ["of a copy with one of its own", "const may = { ...rules(ctx, 'ana'), lent: far };"],
+      ["of an object that may be another", "let may = rules(ctx, 'ana'); if (ids.length) may = { lent: far, named: far };"],
+    ] as const).map(([what, body]) => [`a member of what a factory gives, ${what}`, { code: `${RULES}\n${allowed(RULE)}\nfunction swap(of: Rules) { of.lent = far; }\n${query(`${body} return await allowed(ctx, ids, 1, may.lent);`)}`, item: /see stays async/ }]),
+  ),
+  ...Object.fromEntries(
+    // (One of them hands over what the type names; the other, of the same type, what does I/O.)
+    [allowed('Rules["lent"]'), called(allowed('Rules["lent"]'))].map((by, i): [string, { code: string; item: RegExp }] => [
+      `a member of an object that another factory gives by the same type${i ? ", called there" : ""}`,
+      { code: `${RULES}\nfunction others(): Rules { return { lent: far, named: far }; }\n${by}\n${query("const may = rules(ctx, 'ana'); return await allowed(ctx, ids, 1, may.lent);")}${query("const may = others(); return await allowed(ctx, ids, 1, may.lent);", "other")}`, item: /see stays async.*other stays async/s },
+    ]),
+  ),
+  ...Object.fromEntries(
+    ([
+      ["that has a name first, of one that is written to", "const may = rules(ctx, 'ana'); may.lent = far; const keep = may.lent;", "keep"],
+      ["on a condition, or I/O", "const keep = ids.length ? rules(ctx, 'ana').lent : far;", "keep"],
+      ["or else I/O", "const keep = ids.length ? rules(ctx, 'ana').lent : undefined;", "keep ?? far"],
+      ["whose name is given another", "let keep = rules(ctx, 'ana').lent; if (ids.length) keep = far;", "keep"],
+      ["of an object that may be another's", "const may: Rules = ids.length ? rules(ctx, 'ana') : { lent: far, named: far }; const keep = may.lent;", "keep"],
+    ] as const).map(([what, body, keep]) => [`a member of what a factory gives, ${what}`, { code: `${RULES}\n${allowed(RULE)}\n${query(`${body} return await allowed(ctx, ids, 1, ${keep});`)}`, item: /see stays async/ }]),
+  ),
+  ...Object.fromEntries(
+    ([
+      ["that is given one with I/O", "given: { may?: Rules } = {}", "{ may: { lent: far, named: far } }"],
+      ["that is given one with I/O later", "given: { may?: Rules } = {}", "o", "const o: { may?: Rules } = {}; o.may = { lent: far, named: far };"],
+      ["that is given one with I/O that has a name", "given: { may?: Rules } = {}", "o", "const mine = { lent: far, named: far }; const o: { may?: Rules } = {}; o.may = mine;"],
+      ["that is given one that is not known", "given: { may?: Rules } = {}", "JSON.parse(ids[0])"],
+      ["that has one with I/O when it is not given", "given: { may?: Rules } = { may: { lent: far, named: far } }", "{}"],
+    ] as Array<[what: string, given: string, arg: string, first?: string]>).map(([what, given, arg, first = ""]) => [`an object that is an option, ${what}`, { code: `${RULES}\nasync function lent(ctx: QueryCtx, ids: string[], ${given}) { const may = given.may ?? rules(ctx, "ana"); let n = 0; for (const x of ids) if (await may.lent(x)) n++; return n; }\n${query(`${first} await lent(ctx, ids, ${arg});`)}`, item: /see stays async/ }]),
+  ),
   "of a helper that is called where nothing is seen": { code: `${BATCH}\nexport const tools: any = { inBatches };\n${query(`return await tools.inBatches(ids, ${READ});`)}`, item: /see stays async/ },
 };
 describe("what stays async, by its name and called", () => {

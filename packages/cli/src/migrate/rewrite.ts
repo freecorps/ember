@@ -1028,7 +1028,7 @@ export class FileRewriter {
       }
       return undefined;
     };
-    for (const p of paramsOf(this.a.functionOf(n.expression))) {
+    for (const p of paramsOf(this.a.writtenFn(n.expression))) {
       const hit = (p.initializer && this.builderIn(p.initializer)) ?? inName(p.name);
       if (hit) return hit;
     }

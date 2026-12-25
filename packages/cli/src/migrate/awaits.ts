@@ -34,6 +34,7 @@ export class Awaits {
     if (seen.has(x)) return true; // (`q = q.next()`: what the other values are)
     seen.add(x);
     const to = (y: ts.Expression) => this.plain(y, seen);
+    if (a.caches.isKeptRead(e)) return true; // (`hit.read()`: `keep` refused a Promise)
     if (ts.isAwaitExpression(x) || ts.isLiteralExpression(x) || ts.isTemplateExpression(x) || isFnNode(x) || ts.isClassExpression(x)) return true;
     if (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x) || ts.isTypeOfExpression(x) || ts.isVoidExpression(x) || ts.isDeleteExpression(x) || ts.isArrayLiteralExpression(x)) return true;
     if (x.kind === ts.SyntaxKind.NullKeyword || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return true;
@@ -166,8 +167,8 @@ export class Awaits {
     if (ts.isIdentifier(x)) {
       // (Named once more, something may be put in it.)
       const init = a.constInit(x);
-      const d = init && (a.declOf(x) as ts.VariableDeclaration);
-      return !!d && a.constUses(d)?.length === 1 && to(init!);
+      if (init) return a.constUses(a.declOf(x) as ts.VariableDeclaration)?.length === 1 && to(init);
+      return a.givesSync(x) && a.generators.given(x).calls.every((c) => this.isDirect(skipOuter(c.expression)));
     }
     if (!ts.isCallExpression(x)) return false;
     const callee = skipOuter(x.expression);

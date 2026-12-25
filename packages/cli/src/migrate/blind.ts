@@ -73,14 +73,14 @@ export class Blind {
       if (!d) return ts.isIdentifier(e) || isLocal(e) || isPlain(a.checker.getTypeAtLocation(e));
       if (!a.inProject(d) || isInside(d)) return true;
       if (ts.isClassLike(d)) return false;
-      const f = ts.isIdentifier(e) ? a.functionOf(e) : undefined;
+      const f = ts.isIdentifier(e) ? a.writtenFn(e) : undefined;
       if (f) return this.is(f);
       return isPlain(a.checker.getTypeAtLocation(e));
     };
     /** Whether an argument is no function, nor anything that may be one. */
     const isValue = (e: ts.Expression): boolean => {
       const x = skipOuter(e);
-      return !isFnNode(x) && !ts.isSpreadElement(x) && !(ts.isIdentifier(x) && a.functionOf(x)) && typesOf(a, e).every(isNoFunction);
+      return !isFnNode(x) && !ts.isSpreadElement(x) && !(ts.isIdentifier(x) && a.writtenFn(x)) && typesOf(a, e).every(isNoFunction);
     };
     /** A constant of the app with plain values only, written there, that nothing changes: `RANK[book.kind]`. No key of it gives a `ctx`. */
     const isTable = (e: ts.Expression): boolean => {
