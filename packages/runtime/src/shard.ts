@@ -106,7 +106,7 @@ import {
   DEFAULT_CREATE_ENGINE,
   blobGraceOf,
   compactFormatOf,
-  fileIdsOf,
+  fileRulesOf,
   filesGraceOf,
   indexBuildBudgetOf,
   SYSTEM,
@@ -1428,14 +1428,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.hasExternal = this.externalTables.size > 0;
     this.replicated = replicatedSet(this.cfg.schema.manifest);
     const blobBacklog: BlobBacklog = { bytes: undefined };
-    const fileIds = fileIdsOf(this.cfg);
     const [filesGrace, blobGrace] = [filesGraceOf(this.cfg, env), blobGraceOf(this.cfg, env)];
     this.storageOpts = {
       shard: () => this.shardName,
       signer: fileSignerFromEnv(env, this.cfg.basePath),
       ...(filesGrace !== undefined ? { gcGraceMs: filesGrace } : {}),
       ...(this.cfg.files?.urlTtlSeconds !== undefined ? { urlTtlSeconds: this.cfg.files.urlTtlSeconds } : {}),
-      ...(fileIds ? { fileIds } : {}),
+      ...fileRulesOf(this.cfg),
       onWrite: () => {
         this.nextFilesAt = undefined;
         this.blobs.changed();
@@ -7947,8 +7946,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * File GC (PLAN §7): rows unreferenced for the grace period are claimed (`deleting`), their objects deleted from
-   * R2 unless another live row shares the key, then the rows go. A failed delete is retried a minute later.
+   * File GC (PLAN §7): rows unreferenced for the grace period are claimed (`deleting`; not the stored files of an app that keeps
+   * them), their objects deleted from R2 unless another live row shares the key, then the rows go. A failed delete is retried a minute later.
    */
   private async filesGc(): Promise<number> {
     const due = this.files.nextGcAt();

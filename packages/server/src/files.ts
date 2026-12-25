@@ -36,6 +36,8 @@ export const MAX_PARTS = 10_000;
 export const DEFAULT_URL_TTL_S = 3600;
 /** `getUrl` signs with time rounded down to this window, so a query's value is stable while it re-runs. */
 export const URL_TIME_WINDOW_MS = 5 * 60_000;
+/** @internal The message of the refusal while the object of the same content is being deleted: over within moments, as a rule. */
+export const OBJECT_BUSY = "the object is being garbage collected; retry shortly";
 /** A GC turn whose object deletes failed is retried after this. */
 export const GC_RETRY_MS = 60_000;
 /**
@@ -552,6 +554,12 @@ type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
  */
 export type FileIds = "shared" | "unique";
 
+/**
+ * What the collector does with a stored file that no `v.file()` field names: "collect", deletes it after the grace period; "keep",
+ * leaves it until `ctx.storage.delete`, as Convex does. Uploads that failed, or that nobody finished, go either way.
+ */
+export type UnreferencedFiles = "collect" | "keep";
+
 export interface FileStoreOptions {
   /** This shard's name (`<kind>:<key>`): the object key prefix. */
   shard: () => string | null;
@@ -561,6 +569,8 @@ export interface FileStoreOptions {
   urlTtlSeconds?: number;
   /** `defineApp({ storage: { fileIds } })` (default "shared"). */
   fileIds?: FileIds;
+  /** `defineApp({ storage: { unreferenced } })` (default "collect"). */
+  unreferenced?: UnreferencedFiles;
   /** The most bytes of `v.blob()` bodies that may wait for their copy (default `BLOB_BACKLOG_BYTES`). Tests lower it. */
   blobBacklogBytes?: number;
   /** What waits for its copy, shared by the engine, which writes it, and the shard, which copies it. */
@@ -771,8 +781,7 @@ export class FileStore {
 
   /** Throws StorageError (retry later) while a GC turn is deleting the object behind `key`. */
   private notBeingDeleted(key: string): void {
-    if (this.isDeleting(key))
-      throw err("StorageError", "the object is being garbage collected; retry shortly");
+    if (this.isDeleting(key)) throw err("StorageError", OBJECT_BUSY);
   }
 
   /**
@@ -908,7 +917,7 @@ export class FileStore {
     return new Set(rows.map((r) => String(r.v)));
   }
 
-  /** When the next GC turn is due (ms), or null when nothing is collectable. */
+  /** When the next GC turn is due (ms), or null when nothing is collectable (or to be kept: `keepDue`). */
   nextGcAt(): number | null {
     // Ordered seeks instead of a CASE over every unreferenced row: a turn that failed to delete its objects (retried a
     // minute later; `_files_deleting`), the oldest unreferenced pending upload (held `pendingHoldMs`) and the oldest
@@ -937,11 +946,24 @@ export class FileStore {
   }
 
   /**
+   * `unreferenced: "keep"`: the stored files whose grace period is over wait for the collector no more, for good: also once the app
+   * says "collect" again, as nobody was told that they would go. (`zero_since` is null, as for a file that an import brought
+   * and that no document names.) One that was deleted (`zero_since` = 0) goes on waiting. Returns how many stay.
+   */
+  keepDue(now: number): number {
+    return this.write(
+      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = NULL, "updated_at" = ? WHERE ${UNREFERENCED} AND "state" = 'ready' AND "zero_since" > 0 AND "zero_since" <= ? RETURNING 1 AS x`,
+      now, now - this.graceMs,
+    ).length;
+  }
+
+  /**
    * GC phase 1 (in a transaction): rows unreferenced for longer than the grace period become `deleting`. Returns
    * them with whether their object may be deleted (no live row shares the key). Rows left `deleting` by a crashed
    * turn are returned again.
    */
   gcBegin(now: number, limit = 100): Array<{ id: string; key: string; deleteObject: boolean }> {
+    if (this.options.unreferenced === "keep") this.keepDue(now);
     // Stale `deleting` rows (a turn that crashed or failed) are retried; fresh ones are claimed.
     this.write(`UPDATE ${q(FILES_TABLE)} SET "updated_at" = ? WHERE "state" = 'deleting' AND "updated_at" <= ?`, now, now - GC_RETRY_MS);
     this.write(

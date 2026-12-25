@@ -8,7 +8,7 @@ import {
   type CronsExport,
   type HttpRouter,
   type ReplicaTableSpec,
-  type FileIds,
+  type FileStoreOptions,
 } from "@freecorps/ember-server";
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
@@ -537,8 +537,11 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
   return own ?? fromApp;
 }
 
-/** `defineApp({ storage: { fileIds } })`. (An app defined by an older @freecorps/ember-server has no `storage`.) */
-export const fileIdsOf = (cfg: Pick<EmberConfig, "app">): FileIds | undefined => (cfg.app as { storage?: { fileIds?: FileIds } } | undefined)?.storage?.fileIds;
+/** What `defineApp({ storage })` says of files. (An app defined by an older @freecorps/ember-server has no `storage`.) */
+export function fileRulesOf(cfg: Pick<EmberConfig, "app">): Pick<FileStoreOptions, "fileIds" | "unreferenced"> {
+  const { fileIds, unreferenced } = (cfg.app as { storage?: Pick<FileStoreOptions, "fileIds" | "unreferenced"> } | undefined)?.storage ?? {};
+  return { ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}) };
+}
 
 /** A Worker variable as a number. An empty one is none: `Number("")` is 0. */
 const numberOf = (raw: unknown): unknown => (typeof raw === "string" ? (raw.trim() ? Number(raw) : Number.NaN) : raw);

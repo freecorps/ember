@@ -142,6 +142,66 @@ describe("files: several files of one object", () => {
     expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
   });
 
+  it("unreferenced keep: a stored file stays past the grace period, until it is deleted", async () => {
+    const shard = "org:kept";
+    const stub = shardStub(shard);
+    try {
+      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep" } }) } as never);
+      const [kept, deleted] = [await storage(shard).store(enc.encode("a logo")), await storage(shard).store(enc.encode("an old logo"))];
+      const upload = await uploadSingle(shard, enc.encode("uploaded"));
+      expect((await confirm(shard, upload.ticket)).status).toBe(200);
+      const doc = await mutate(shard, "files:add", { title: "named", file: upload.ticket.storageId });
+      await mutate(shard, "files:remove", { id: doc });
+      await sleep(1050);
+      await runDurableObjectAlarm(stub);
+      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 3, ready: 3 });
+      // Nothing is left to wait for.
+      await expect.poll(() => runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files" WHERE "zero_since" IS NOT NULL`).one().n)).toBe(0);
+      await mutate(shard, "files:deleteFile", { id: deleted });
+      await runDurableObjectAlarm(stub);
+      await expect.poll(() => query(shard, "files:meta", { id: deleted })).toBeNull();
+      expect((await stub.inspect()).stats.filesCollected).toBe(1);
+      for (const [id, text] of [[kept, "a logo"], [upload.ticket.storageId, "uploaded"]] as const) {
+        expect(new TextDecoder().decode(await (await storage(shard).get(id))!.arrayBuffer())).toBe(text);
+      }
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
+  it("a store waits for the delete of an earlier file of the same bytes, but not for ever", async () => {
+    const shard = "org:busy";
+    const data = enc.encode("deleted and stored again");
+    const key = fileKey(shard, await sha(data));
+    const real = shardStub(shard) as unknown as FileRpc;
+    await env.EMBER_FILES.put(key, data, { sha256: await sha(data) });
+    // A delete that is under way: the shard's row for it, then the object, then the row goes.
+    const claim = async () => ((await real.fileOrphans(shard, [key], true)) as { value: Array<{ id: string }> }).value.map((o) => o.id);
+    const claimed = await claim();
+    let tries = 0;
+    const counted = new Proxy(real, {
+      get: (_t, p) => async (...args: never[]) => {
+        if (p === "fileRegister" && ++tries === 3) {
+          await env.EMBER_FILES.delete(key);
+          await real.fileOrphansDone(shard, claimed);
+        }
+        return (real as unknown as Record<PropertyKey, (...a: never[]) => unknown>)[p]!(...args);
+      },
+    });
+    const id = await actionStorage(env as never, shard, () => counted).store(data);
+    expect(tries).toBe(3);
+    expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
+    // One that does not end: the error of the shard, after six tries.
+    const other = enc.encode("never done");
+    const stuck = fileKey(shard, await sha(other));
+    await env.EMBER_FILES.put(stuck, other);
+    await real.fileOrphans(shard, [stuck], true);
+    tries = 10;
+    await expect(actionStorage(env as never, shard, () => counted).store(other)).rejects.toMatchObject({ code: "StorageError", message: expect.stringMatching(/being garbage collected/) });
+    expect(tries).toBe(16);
+  });
+
   it("fileIds unique: each store is a file of its own, and the object goes with the last", async () => {
     const shard = "org:unique";
     const stub = shardStub(shard);

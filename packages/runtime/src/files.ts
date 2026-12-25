@@ -23,6 +23,7 @@ import {
   checkFilePart,
   EmberError,
   EMPTY_SHA256,
+  OBJECT_BUSY,
   ORPHAN_CLAIM_MS,
   emberObjectKey,
   equalText,
@@ -754,6 +755,9 @@ function unwrap<T>(r: FileResult<T>): T {
   throw Object.assign(new Error(r.message), { code: r.code });
 }
 
+/** How long `store` waits between its tries while the object of the same bytes is being deleted: 3.1 s in all. A turn that failed is retried after 60 s, which it does not wait for. */
+const BUSY_WAITS_MS = [100, 200, 400, 800, 1600];
+
 /** Best effort: the cleanup of a failed `store` must not hide its error. */
 async function dropUnreferenced(rpc: FileRpc, bucket: R2Bucket, shard: string, key: string): Promise<void> {
   try {
@@ -814,7 +818,14 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       if (wrote) head = await put();
       let r: FileResult<string>;
       try {
-        r = await rpc().fileRegister(shard, { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}) });
+        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}) };
+        r = await rpc().fileRegister(shard, info);
+        // The shard is deleting an earlier file of these bytes: soon over, and the object is written again below.
+        for (const ms of BUSY_WAITS_MS) {
+          if (r.ok || r.message !== OBJECT_BUSY) break;
+          await new Promise((done) => setTimeout(done, ms));
+          r = await rpc().fileRegister(shard, info);
+        }
       } catch (e) {
         if (wrote) await dropUnreferenced(rpc(), b, shard, key);
         throw e;

@@ -31,7 +31,7 @@
 import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
 import { anyComponents, EmberError, isAppDefinition } from "@freecorps/ember-server";
-import { AUTH_HOST, type AuthHost, FILE_IDS, type FileIdsDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { AuthOfTest } from "./test-auth.ts";
@@ -254,6 +254,12 @@ const nativeSetTimeout = globalThis.setTimeout;
 const realSetTimeout = nativeSetTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
 /** Of whatever `Date` is at the call. (Out here: made in a test's scope it would hold the test, `openTestAuth`.) */
+/** What the console says, once per test, when Convex's rule for files made a difference and the app does not say that it has it. */
+const FILE_RULE_WARNINGS: Record<keyof FileRules, string> = {
+  fileIds: 'convexTest: the same bytes were stored twice, and each `store` gave an id of its own, as in Convex. In production the second gives the id of the first, until ember.config.ts has defineApp({ storage: { fileIds: "unique" } }).',
+  unreferenced: 'convexTest: a file that no v.file() field names is still there a day later, as in Convex. In production it is deleted, until ember.config.ts has defineApp({ storage: { unreferenced: "keep" } }).',
+};
+
 const wallClock = () => Date.now();
 /** How far ahead a job is that no test waits for in real time. */
 const FAR_MS = 60_000;
@@ -454,17 +460,18 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
             throw new Error(`ctx.authAdmin: ${needsAuth}`);
           },
         };
-    let warned = false;
+    const warned = new Set<keyof FileRules>();
     // As Convex, unless the app says otherwise. An app that says nothing has the other in production.
-    const fileIds: FileIdsDefault = {
-      value: "unique",
-      told: () => {
-        if (!warned) console.warn('convexTest: the same bytes were stored twice, and each `store` gave an id of its own, as in Convex. In production the second gives the id of the first, until ember.config.ts has defineApp({ storage: { fileIds: "unique" } }).');
-        warned = true;
+    const fileRules: FileRulesDefault = {
+      fileIds: "unique",
+      unreferenced: "keep",
+      told: (rule) => {
+        if (!warned.has(rule)) console.warn(FILE_RULE_WARNINGS[rule]);
+        warned.add(rule);
       },
     };
     base = emberTest({
-      ...{ [AUTH_HOST]: host, [FILE_IDS]: fileIds },
+      ...{ [AUTH_HOST]: host, [FILE_RULES]: fileRules },
       schema,
       modules: loaded,
       clock: wallClock,

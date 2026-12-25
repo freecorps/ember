@@ -21,6 +21,7 @@ import {
   v,
   type EmberError,
   type FileIds,
+  type UnreferencedFiles,
   type UploadTicket,
 } from "../src/index.ts";
 import { DEFAULT_URL_TTL_S, GC_RETRY_MS, ORPHAN_CLAIM_MS, URL_TIME_WINDOW_MS } from "../src/files.ts";
@@ -64,8 +65,8 @@ const functions = {
 
 const S3 = { accountId: "acct", bucket: "ember-app-prod", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } };
 
-function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_000 }, fileIds?: FileIds, driver = createNodeSqliteDriver()) {
-  const ids = fileIds ? { fileIds } : {};
+function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_000 }, fileIds?: FileIds, driver = createNodeSqliteDriver(), unreferenced?: UnreferencedFiles) {
+  const ids = { ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}) };
   const engine = createEngine({
     schema,
     functions,
@@ -172,6 +173,89 @@ describe("keys", () => {
     const huge = partPlan(500 * 1024 ** 3);
     expect(huge.parts).toBeLessThanOrEqual(10_000);
     expect(partPlan(1, 1024).partSize).toBe(5 * 1024 ** 2);
+  });
+});
+
+describe("a stored file that no document names (`unreferenced`)", () => {
+  const start = (unreferenced?: UnreferencedFiles, from?: { now: { t: number }; driver: ReturnType<typeof createNodeSqliteDriver> }) => setup("s3", from?.now, "unique", from?.driver, unreferenced);
+  /** The GC turns that are due within a year. */
+  const collect = ({ store, now }: ReturnType<typeof start>) => {
+    const gone: string[] = [];
+    for (let at; (at = store.nextGcAt()) !== null && at <= now.t + 365 * 86_400_000; ) {
+      now.t = Math.max(now.t, at);
+      const due = store.gcBegin(now.t).map((x) => x.id);
+      store.gcFinish(due);
+      gone.push(...due);
+    }
+    return gone;
+  };
+
+  test("keep: it stays, whether no document ever named it or the last one let it go; the turn is asked for once", () => {
+    const s = start("keep");
+    const never = s.stored().id;
+    const uploaded = s.ready(s.upload({}).storageId).id;
+    const dropped = s.stored().id;
+    const doc = s.engine.runMutation("posts:insert", { doc: { title: "x", cover: dropped } }).value;
+    s.engine.runMutation("posts:remove", { id: doc });
+    expect(s.store.nextGcAt()).toBe(s.now.t + 1000);
+    expect(collect(s)).toEqual([]);
+    expect(s.store.nextGcAt()).toBeNull();
+    expect([never, uploaded, dropped].map((id) => s.store.getMetadata(id)?.state)).toEqual(["ready", "ready", "ready"]);
+    // It is a file as any other: a document may name it, and let it go again.
+    const again = s.engine.runMutation("posts:insert", { doc: { title: "y", cover: never } }).value;
+    expect(code(() => s.engine.runMutation("files:del", { id: never }))).toBe("FileInUse");
+    s.engine.runMutation("posts:remove", { id: again });
+    expect(collect(s)).toEqual([]);
+    s.engine.runMutation("files:del", { id: never });
+    expect(collect(s)).toEqual([never]);
+  });
+
+  test("keep: a deleted file goes, before and after its grace period, and so do failed and abandoned uploads", () => {
+    const s = start("keep");
+    const [now, later] = [s.stored().id, s.stored().id];
+    const failed = s.upload({}).storageId;
+    const pending = s.upload({}).storageId;
+    // Named once, and let go before it was confirmed: still an upload that nobody finished.
+    const named = s.upload({}).storageId;
+    s.engine.runMutation("posts:remove", { id: s.engine.runMutation("posts:insert", { doc: { title: "x", cover: named } }).value });
+    s.engine.runMutation("files:del", { id: now });
+    s.store.markFailed(failed, s.now.t);
+    expect(s.store.gcBegin(s.now.t).map((x) => x.id).sort()).toEqual([now, failed].sort());
+    s.store.gcFinish([now, failed]);
+    expect(collect(s).sort()).toEqual([pending, named].sort());
+    s.engine.runMutation("files:del", { id: later });
+    expect(collect(s)).toEqual([later]);
+  });
+
+  test("collect, also where nothing is said: it goes after the grace period", () => {
+    for (const rule of [undefined, "collect"] as const) {
+      const s = start(rule);
+      const id = s.stored().id;
+      expect(collect(s), rule).toEqual([id]);
+    }
+  });
+
+  test("a change to keep saves the files that wait; one to collect takes none that was kept", () => {
+    const before = start();
+    const waiting = before.stored().id;
+    before.now.t += 999;
+    const keep = start("keep", before);
+    const kept = keep.stored().id;
+    before.now.t += 5000;
+    expect(collect(keep)).toEqual([]);
+    before.now.t += 90 * 86_400_000;
+    const after = start("collect", before);
+    const next = after.stored().id;
+    expect(collect(after)).toEqual([next]);
+    expect([waiting, kept].map((id) => after.store.getMetadata(id)?.state)).toEqual(["ready", "ready"]);
+    // A turn of "keep" decides only of files whose day is over: a younger one goes on waiting, and goes under "collect".
+    const [young, deleted] = [keep.stored().id, keep.stored().id];
+    keep.engine.runMutation("files:del", { id: deleted });
+    keep.store.gcFinish(keep.store.gcBegin(before.now.t).map((x) => x.id));
+    expect(collect(after)).toEqual([young]);
+    // Named and let go from now on, it is as any other.
+    after.engine.runMutation("posts:remove", { id: after.engine.runMutation("posts:insert", { doc: { title: "x", cover: kept } }).value });
+    expect(collect(after)).toEqual([kept]);
   });
 });
 

@@ -233,9 +233,10 @@ export interface EmberConfigParts {
   files?: boolean;
 }
 
-const FILE_IDS = `  // Each file that is stored has an id of its own, as in Convex, also when the bytes are there already (they are kept once).
-  // Without this, \`ctx.storage.store\` of bytes that the shard has answers the id of the file that has them.
-  storage: { fileIds: "unique" },
+const FILE_RULES = `  // Files as in Convex. "unique": each file that is stored has an id of its own, also when the bytes are there already (they
+  // are kept once). "keep": a file stays until \`ctx.storage.delete\`. Without it, one that no \`v.file()\` field names is
+  // deleted after 24 hours.
+  storage: { fileIds: "unique", unreferenced: "keep" },
 `;
 
 /** `ember.config.ts` for a Convex app. */
@@ -251,7 +252,7 @@ export function emberConfigFile({ own, publicEnv = [], files = false }: EmberCon
     return `// ${installs.length ? `From ${from} (\`ember migrate convex\`): the app's components.` : "The app's settings (`ember migrate convex`)."}
 import { defineApp } from "@freecorps/ember-server";
 ${imports}
-export default defineApp(${files ? `{\n${FILE_IDS}}` : ""})${chain};
+export default defineApp(${files ? `{\n${FILE_RULES}}` : ""})${chain};
 `;
   }
   const list = publicEnv.length
@@ -267,7 +268,7 @@ import { defineApp, v } from "@freecorps/ember-server";
 ${imports}
 export default defineApp({
   env: ${reindent(env, 2)},
-${list}${files ? FILE_IDS : ""}})${chain};
+${list}${files ? FILE_RULES : ""}})${chain};
 `;
 }
 

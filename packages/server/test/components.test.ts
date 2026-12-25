@@ -198,6 +198,8 @@ describe("composition", () => {
     expect(() => defineApp({ storage: { compactFormat: "3" as unknown as 3 } })).toThrow(/defineApp: storage.compactFormat must be 2 or 3/);
     expect(() => defineApp({ storage: { fileIds: "own" as "unique" } })).toThrow(/^defineApp: storage.fileIds must be "shared" or "unique" \(got "own"\)$/);
     expect(defineApp({ storage: { fileIds: "unique" } }).storage).toEqual({ fileIds: "unique" });
+    expect(() => defineApp({ storage: { unreferenced: true as unknown as "keep" } })).toThrow(/^defineApp: storage.unreferenced must be "collect" or "keep" \(got true\)$/);
+    expect(defineApp({ storage: { fileIds: "shared", unreferenced: "keep" } }).storage).toEqual({ fileIds: "shared", unreferenced: "keep" });
     expect(() => defineApp({ storage: { format: 2 } as unknown as { compactFormat: 2 } })).toThrow(/defineApp: unknown storage option "format"/);
     expect(() => defineApp({ storage: null as unknown as {} })).toThrow(/defineApp: storage must be an object/);
   });

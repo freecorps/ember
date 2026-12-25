@@ -109,7 +109,7 @@ import { collectFiles, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, S
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, FILE_IDS, type FileIdsDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
@@ -605,10 +605,14 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const overrides = Object.fromEntries(Object.entries(options.limits ?? {}).filter(([, v]) => v !== undefined));
   const limits = options.app || options.limits ? { ...options.app?.limits, ...overrides } : undefined;
 
-  const ownFileIds = options.app?.storage.fileIds;
-  const fileIdsDefault = ownFileIds ? undefined : (options as { [FILE_IDS]?: FileIdsDefault })[FILE_IDS];
-  const fileIds = ownFileIds ?? fileIdsDefault?.value ?? "shared";
-  const again = () => fileIdsDefault?.told();
+  const ownRules = options.app?.storage;
+  const rulesDefault = (options as { [FILE_RULES]?: FileRulesDefault })[FILE_RULES];
+  const fileRules: FileRules = {
+    fileIds: ownRules?.fileIds ?? rulesDefault?.fileIds ?? "shared",
+    unreferenced: ownRules?.unreferenced ?? rulesDefault?.unreferenced ?? "collect",
+  };
+  const told = (rule: keyof FileRules) => void (ownRules?.[rule] ?? rulesDefault?.told(rule));
+  const collect = (shard: string) => collectFiles(drivers.get(shard)!, shard, bucket, now(), { ...fileRules, told });
 
   const engineOf = (shard: string): Engine => {
     if (closed) throw new Error("emberTest: this harness is closed (t.close())");
@@ -626,7 +630,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...(triggers ? { triggers } : {}),
         scheduledFunctions: readerOf(shard),
         // `ctx.storage` of queries and mutations over the shard's `_files`, with the test deployment's URLs.
-        storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls, fileIds },
+        storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls, ...fileRules },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
         ...(authHost ? { authShards: authHost.shards } : {}),
@@ -994,8 +998,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           bucket,
           now,
           wait: (what) => runs.wait(what),
-          fileIds,
-          again,
+          rules: { ...fileRules, told },
         }),
         blobs: memoryBlobs({
           driver: () => {
@@ -1167,8 +1170,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           },
           bucket,
           now,
-          fileIds,
-          again,
+          rules: { ...fileRules, told },
           added: (key) => void added.push(key),
         });
         const inline = {
@@ -1208,7 +1210,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           logChanges(shard, r.changes);
           queue(shard, r.scheduled, r.cancelled);
           // As after an action's `ctx.storage.delete`: the shard's GC turn takes the object of a file the run deleted.
-          if (r.files) collectFiles(drivers.get(shard)!, shard, bucket, now());
+          if (r.files) collect(shard);
           opts?.end?.commit();
           return value;
         } catch (e) {
@@ -1255,7 +1257,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const url = new URL(path, STORAGE_ORIGIN);
       const request = new Request(url, init);
       // The URLs `ctx.storage` hands out (downloads, proxy uploads) are the test deployment's: served here.
-      const stored = await serveStorage(request, url, { bucket, driverOf: (s) => drivers.get(s) ?? null, now });
+      const stored = await serveStorage(request, url, { bucket, driverOf: (s) => drivers.get(s) ?? null, now, collect });
       if (stored) return stored;
       // An explicit router with no routes still answers (404); only no router at all is a setup error.
       const routes = routesNow();
@@ -1349,7 +1351,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         }
         reach(until);
         // The shards' file GC runs on their alarm: files stored and never referenced go after the grace period.
-        for (const [shard, d] of drivers) collectFiles(d, shard, bucket, now());
+        for (const shard of drivers.keys()) collect(shard);
         return n;
       },
       async finishScheduled(maxJobs = 1000) {

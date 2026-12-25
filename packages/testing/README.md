@@ -62,7 +62,7 @@ from a shard:
 `ctx.storage` of actions and HTTP actions (`store`, `get`, `open`, `getUrl`, `getMetadata`, `delete`, `generateUploadUrl`)
 works in memory: the shard's real `_files` table, a Map in place of the R2 bucket. Ids, metadata (`sha256` lowercase
 hex, `size`, `contentType`, `state`), dedup by content per shard (`storage.fileIds` of `app`), reference counts (`FileInUse`) and the GC (an
-explicit `delete` at once, a file nothing references after 24 h of `t.advance`) are the runtime's.
+explicit `delete` at once, a file nothing references after 24 h of `t.advance`, unless `app` has `storage.unreferenced: "keep"`) are the runtime's.
 
 ```ts
 const id = await t.action(api.files.save, { text: "hello" });   // ctx.storage.store("hello", { contentType: "text/plain" })
@@ -156,6 +156,9 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
 - The same bytes stored twice are two files, as in Convex, unless the app has `storage: { fileIds: "shared" }`. In production
   it is so only with `defineApp({ storage: { fileIds: "unique" } })`, which `ember migrate convex` writes: without it, the
   console says so when a test stores the same bytes twice.
+- A stored file that no `v.file()` field names stays, as in Convex, unless the app has `storage: { unreferenced: "collect" }`.
+  In production it is so only with `unreferenced: "keep"`, which the command writes as well: without it, such a file is deleted
+  after 24 hours, and the console says so when a test's clock goes past them.
 - Components: the `ember.config.ts` among the modules is the app, so what it installs is there, with its config, as in the
   Worker (its `limits` and declared `env` too). The option `app` wins over it. A suite may go on registering them, before
   the first call of `t` (later is an error): `register(t, name?)` of
