@@ -305,7 +305,7 @@ describe("plugins: retry", () => {
       name,
       refused: (m, e) => {
         heard.push(`${name} ${String(m.args.body)} ${String(code(e))}`);
-        if (name === "b") throw new Error("a hook of the app's");
+        if (name === "a") throw new Error("a hook of the app's");
       },
     });
     const client = makeClient(s, { plugins: [composePlugins({ ...told("a"), mutationArgs: (x) => ({ wireArgs: { ...x } }) }, told("b"))] });

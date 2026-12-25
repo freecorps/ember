@@ -166,7 +166,13 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
       const t = ps.filter((p) => p.mutationArgs);
       return t.length === 1 ? t[0]!.retry?.(m, e) : undefined;
     },
-    refused: (m, e) => ps.forEach((p) => p.refused?.(m, e)),
+    // (One that throws hides it from no other.)
+    refused: (m, e) =>
+      ps.forEach((p) => {
+        try {
+          p.refused?.(m, e);
+        } catch {}
+      }),
     ownsArgs: (a) => ps.some((p) => p.ownsArgs?.(a)),
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),
     result: (v, c) => pipe(v, rev.map((p) => (x: unknown) => (p.result ? p.result(x, c) : x))),

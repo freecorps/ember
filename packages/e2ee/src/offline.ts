@@ -314,7 +314,10 @@ const genIdOf = (r: PendingMutationRecord): E2eeIdOrigin | undefined => {
   const g = (r as LinkedRecord).e2eeGenId;
   return isObj(g) && typeof g.userId === "string" && typeof g.orgId === "string" && Number.isSafeInteger(g.chainGen) ? g : undefined;
 };
-/** It makes its document, under an id of the plugin's. It is written whatever ran after it: an insert goes over nothing (`DocumentExists`). */
+/**
+ * It makes its document, under an id of the plugin's. It is written whatever ran after it: an insert goes over nothing (`DocumentExists`).
+ * (Of a function that inserts. One that writes over a document that is there may not leave its id to the plugin: contracts.md.)
+ */
 const isCreate = (r: PendingMutationRecord): boolean => !!genIdOf(r);
 const linkOf = (r: PendingMutationRecord): Link | undefined => {
   const l = (r as LinkedRecord).e2eeRetry;
@@ -356,8 +359,8 @@ function superseded(records: readonly PendingMutationRecord[]): Set<string> {
 /** A replacement `e2eeRestoredMutations` sent, as the wrapper sees the client store it (by its envelope). */
 type Replacement = {
   link: Link;
-  /** The parked copy's place. */
-  place: Pick<LinkedRecord, "e2eeBefore">;
+  /** The parked copy's place, and that it makes its document. */
+  place: Pick<LinkedRecord, "e2eeBefore" | "e2eeGenId">;
   /** The client's mid for it, once the client stored (or tried to store) it: it went out after that. */
   mid?: string;
   /** Its store settled (true: on disk, linked). */
@@ -851,18 +854,21 @@ export function e2eeRestoredMutations(o: {
         if (no()) continue;
         // Asked again when its turn comes, right before the client stores and sends it: an edit that was still being sealed goes first.
         let again = false;
-        e2ee.gates.set(args, () => {
-          if ((again = no())) throw policyRefused("superseded");
-        });
         // Sealed, or in clear (a fresh id for a call of an "optional" table queued in clear): no envelope to key it by.
         const env = isObj(args._e2ee) ? args._e2ee : undefined;
+        if (env)
+          e2ee.gates.set(env, () => {
+            if ((again = no())) throw policyRefused("superseded");
+          });
         const idKey = env ? undefined : docIdKey(e2ee, { fn: record.fn, shard: record.shard, args });
+        /** Where the parked copy is: under its own mid, or the refused record's when the storage did not take it. */
+        const at = kept ?? parked;
         let decide!: () => void;
         const rep: Replacement = {
-          link: { of: kept ?? parked, n },
-          place: rest.e2eeBefore ? { e2eeBefore: rest.e2eeBefore } : {},
+          link: { of: at, n },
+          place: { ...(rest.e2eeBefore && { e2eeBefore: rest.e2eeBefore }), ...(origin && { e2eeGenId: origin }) },
           // Its store failed: the parked copy goes now (at most once: what the client did not store, a restart must not run).
-          onPut: (ok) => void (ok || alone(parked, drop)),
+          onPut: (ok) => void (ok || alone(at, drop)),
           settled: new Promise<void>((r) => (decide = r)),
         };
         if (env) co?.replacing.set(env, rep);
@@ -889,7 +895,7 @@ export function e2eeRestoredMutations(o: {
           continue;
         }
         // Its body was replaced meanwhile: the parked copy becomes the one that is kept for the app.
-        const refused = out.ok ? undefined : keep(out.error, { ...rest, mid: kept ?? parked });
+        const refused = out.ok ? undefined : keep(out.error, { ...rest, mid: at });
         if (refused) {
           await refused;
           return decide();
@@ -901,7 +907,7 @@ export function e2eeRestoredMutations(o: {
           return void o.onResult?.(record, out);
         }
         // Answered (or dropped after it was stored): the parked copy goes first, then the client's removal of this one.
-        await alone(parked, drop);
+        await alone(at, drop);
         decide();
         return void o.onResult?.(record, out);
       }

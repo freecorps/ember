@@ -549,7 +549,7 @@ export class E2eeClient {
 
   /** @internal The envelopes of this session's calls that the server refused: they were not written (`/offline`). */
   readonly refused = new WeakSet<object>();
-  /** @internal Of args given back by `reseal`: throws when they are not to be sent after all, in the turn in which they would be. */
+  /** @internal By the envelope of args given back by `reseal` (another plugin may have copied the args): throws when they are not to be sent after all, in the turn in which they would be. */
   readonly gates = new WeakMap<object, () => undefined>();
 
   /** Called on every lock, with why (`multiTab` broadcasts it). */
@@ -1098,7 +1098,7 @@ export class E2eeClient {
     if (Object.hasOwn(args, "_e2ee")) {
       // Sealed by the app itself: only a valid envelope with nothing of it in clear beside it (never plaintext out).
       if (!isE2eeEnvelope(args._e2ee) || !this.sealedOnly(args, f.fields, t)) throw invalidInput("envelope", "format");
-      return { wireArgs: inClear(args), confirm: this.gates.get(args)! };
+      return { wireArgs: inClear(args), confirm: this.gates.get(args._e2ee)! };
     }
     const s = this.session;
     if (!s) throw locked("locked");
