@@ -87,6 +87,15 @@ async function settled(a: ReturnType<typeof auth>, shard: string) {
   await until(async () => Number((await sql(shard, `SELECT COUNT(*) AS n FROM "_ember_auth_inbox"`))[0]!.n), (n) => n === 0);
 }
 
+/** What an Auth shard still has to announce: the epoch, the cursor over its app shards, and those that were tried in vain. */
+const owedIn = (st: DurableObjectState, queue = "outbox_announce") => {
+  const v = st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = ?`, queue).toArray()[0]?.value;
+  if (v === undefined) return null;
+  const { epoch, cursor } = JSON.parse(String(v)) as { epoch: string; cursor: string | null };
+  const rows = st.storage.sql.exec(`SELECT "target", "tries", "at" FROM _ember_auth_untold WHERE "queue" = ?`, queue).toArray() as Array<{ target: string; tries: number; at: number }>;
+  return { epoch, cursor, untold: Object.fromEntries(rows.map(({ target, ...o }) => [target, o])) };
+};
+
 type Snapshot = { tables: Map<string, Record<string, unknown>[]>; sequence: Record<string, unknown>[] };
 const isOwnTable = (name: string) => !name.startsWith("sqlite_") && !name.startsWith("_cf_");
 
@@ -656,13 +665,11 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     // The app shard down for the announcement: every change of its mark aborts.
     await sql(shard, `CREATE TRIGGER "down" BEFORE UPDATE ON "_ember_auth_inbox_hw" BEGIN SELECT RAISE(ABORT, 'down'); END`);
     await pitr(a, point);
-    type Owed = { epoch: string; after: string | null; retry?: Record<string, { tries: number; at: number }> } | null;
-    const owedIn = (st: DurableObjectState) => (st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_announce'`).toArray().map((r) => JSON.parse(String(r.value)))[0] ?? null) as Owed;
     // One turn, and what is owed before and after it, read in the same call: the shard's own alarm tries again 20 ms after a
     // failed try, so a read in a later call may already see one more.
     const turn = (due: boolean) =>
       inDO(a, async (i, st) => {
-        if (due) st.storage.sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.retry."${shard}".at', 0) WHERE key = 'outbox_announce'`);
+        if (due) st.storage.sql.exec(`UPDATE _ember_auth_untold SET "at" = 0`);
         const before = owedIn(st);
         await (i as unknown as { alarm(): Promise<void> }).alarm();
         return { before, after: owedIn(st), alarm: await st.storage.getAlarm() };
@@ -671,10 +678,10 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     const e2 = (await lineageOf(a))!.epoch;
     expect(e2 > e1).toBe(true);
     expect(await heldEpoch(shard)).toBe(e1);
-    expect(first.after).toEqual({ epoch: e2, after: null, retry: { [shard]: { tries: 1, at: expect.any(Number) } } });
+    expect(first.after).toEqual({ epoch: e2, cursor: null, untold: { [shard]: { tries: 1, at: expect.any(Number) } } });
     // Still down at the next try: one more, the backoff doubled; then it answers.
     const again = await turn(true);
-    expect(again.after?.retry?.[shard]?.tries).toBe(again.before!.retry![shard]!.tries + 1);
+    expect(again.after?.untold[shard]?.tries).toBe(again.before!.untold[shard]!.tries + 1);
     expect(again.alarm).not.toBeNull();
     await sql(shard, `DROP TRIGGER "down"`);
     await turn(true);
@@ -865,6 +872,105 @@ describe("#597: an answer that comes after the pass went on without its send (N 
     await until(w.owed, (v) => v === null, 5_000);
     expect(w.calls.map((c) => c.to).sort()).toEqual(["x", "y", "z"]);
   }, 40_000);
+
+  /**
+   * An Auth shard that sent a row to each of `n` app shards more. Their calls go to `answer` and to no object; `pass` runs
+   * the Auth shard's alarm, here alone, and says what is owed after it.
+   */
+  const many = async (n: number, answer: (target: string, epoch: string) => Promise<unknown>) => {
+    const w = await start((_c, real) => real());
+    // As long as a shard per user is called.
+    const prefix = `org:${w.world}-${"m".repeat(22)}`;
+    const target = (i: number) => prefix + String(i).padStart(5, "0");
+    const inside = <T>(f: (i: { env: Record<string, unknown>; alarm(): Promise<void> }, st: DurableObjectState) => Promise<T>) =>
+      inDO(w.a, async (i, st) => {
+        const o = i as unknown as { env: Record<string, unknown>; alarm(): Promise<void> };
+        const real = o.env;
+        await st.storage.deleteAlarm();
+        o.env = { ...real, SHARD: { idFromName: (name: string) => name, get: (name: string) => ({ authInbox: (_t: string, _s: number, _r: unknown[], l: { epoch: string }) => answer(name, l.epoch) }) } };
+        try {
+          return await f(o, st);
+        } finally {
+          o.env = real;
+          await st.storage.deleteAlarm();
+        }
+      });
+    await inside(async (_i, st) => {
+      st.storage.sql.exec(`DELETE FROM "_ember_auth_user_sev"`);
+      // (As @freecorps/ember-auth makes it.)
+      st.storage.sql.exec(`CREATE INDEX IF NOT EXISTS "_ember_auth_user_sev_pseq" ON "_ember_auth_user_sev" ("target", "source", "pseq")`);
+      st.storage.sql.exec(`INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i + 1 < ?) SELECT 'u' || i, ? || substr('0000' || i, -5), 'profile', NULL, 1, 1 FROM c`, n, prefix);
+    });
+    return { ...w, target, inside };
+  };
+  const OK = { mark: 1, key: null };
+
+  it("40,000 app shards that all fail (#593): the alarm goes on, a pass reads what is due, and each is told once it answers", async () => {
+    const N = 40_000;
+    let down = true;
+    const told = new Map<string, number>();
+    const w = await many(N, async (t) => {
+      if (down) throw new Error("down");
+      told.set(t, (told.get(t) ?? 0) + 1);
+      return OK;
+    });
+    await w.inside(async (i, st) => {
+      const { sql } = st.storage;
+      const { epoch } = JSON.parse(String(sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_epoch'`).one().value)) as { epoch: string };
+      sql.exec(`INSERT INTO _ember_replication_meta (key, value) VALUES ('outbox_announce', ?)`, JSON.stringify({ epoch, after: "" }));
+      const left = () => Number(sql.exec(`SELECT COUNT(*) AS n FROM _ember_auth_untold`).one().n);
+      const cursor = () => (JSON.parse(String(sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_announce'`).toArray()[0]?.value ?? "{}")) as { cursor?: string | null }).cursor;
+      // Not due again while the pages go on: what is due is tried first.
+      for (let p = 0; p <= N / 50 && cursor() !== null; p++) {
+        await i.alarm();
+        sql.exec(`UPDATE _ember_auth_untold SET "at" = ? WHERE "queue" = 'outbox_announce' AND "at" < ?`, Date.now() + 3_600_000, Date.now() + 1_800_000);
+      }
+      expect([cursor(), left()]).toEqual([null, N]);
+      // Cloudflare takes 2 MB in a row, and workerd here more: one value for all of them was 3 MB.
+      expect(Number(sql.exec(`SELECT MAX(LENGTH(value)) AS n FROM _ember_replication_meta`).one().n)).toBeLessThan(1_000);
+      expect(await st.storage.getAlarm()).not.toBeNull();
+      down = false;
+      // Due one after the other, and 50 a pass.
+      sql.exec(`UPDATE _ember_auth_untold SET "at" = 0`);
+      await i.alarm();
+      expect([told.size, left()]).toEqual([50, N - 50]);
+      for (let p = 0; p <= N / 50 && cursor() !== undefined; p++) await i.alarm();
+      expect([told.size, Math.max(...told.values()), cursor()]).toEqual([N, 1, undefined]);
+    });
+  }, 120_000);
+
+  it("what a runtime from before #593 still owed is taken over: its cursor, and its failed app shards with their tries", async () => {
+    const seen: string[] = [];
+    const w = await many(4, async (t) => (seen.push(t), t.endsWith("0") ? Promise.reject(new Error("down")) : OK));
+    const owed = await w.inside(async (i, st) => {
+      const { epoch } = JSON.parse(String(st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_epoch'`).one().value)) as { epoch: string };
+      // Of an announcement before it, which that runtime knew nothing of.
+      st.storage.sql.exec(`INSERT INTO _ember_auth_untold ("queue", "target", "tries", "at") VALUES ('outbox_announce', ?, 9, 0)`, w.target(1));
+      const later = Date.now() + 3_600_000;
+      st.storage.sql.exec(`INSERT INTO _ember_replication_meta (key, value) VALUES ('outbox_announce', ?)`, JSON.stringify({ epoch, after: w.target(1), retry: { [w.target(0)]: { tries: 3, at: 0 }, [w.target(1)]: { tries: 2, at: later } } }));
+      await i.alarm();
+      return { is: owedIn(st), epoch, later, raw: JSON.parse(String(st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_announce'`).one().value)) as unknown };
+    });
+    expect(seen.sort()).toEqual([w.target(0), w.target(2), w.target(3)]);
+    expect(owed.is).toEqual({ epoch: owed.epoch, cursor: null, untold: { [w.target(0)]: { tries: 4, at: expect.any(Number) }, [w.target(1)]: { tries: 2, at: owed.later } } });
+    // That runtime, back after a rollback, reads `after` and tells every app shard again: none is left out.
+    expect(owed.raw).toEqual({ epoch: owed.epoch, after: "", cursor: null });
+  });
+
+  it("a newer epoch replaces an announcement: nobody is left of the one before it", async () => {
+    let down = true;
+    const w = await many(3, async () => (down ? Promise.reject(new Error("down")) : OK));
+    await w.inside(async (i, st) => {
+      const { sql } = st.storage;
+      sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.epoch', 'gone') WHERE key = 'outbox_epoch'`);
+      sql.exec(`INSERT INTO _ember_replication_meta (key, value) VALUES ('outbox_announce', '{"epoch":"older","after":"","cursor":null}')`);
+      sql.exec(`INSERT INTO _ember_auth_untold ("queue", "target", "tries", "at") VALUES ('outbox_announce', 'org:nobody', 1, 0), ('session_announce', 'org:other', 1, 0)`);
+      await i.alarm();
+      down = false;
+      expect(sql.exec(`SELECT "queue", "target" FROM _ember_auth_untold`).toArray()).toEqual([{ queue: "session_announce", target: "org:other" }]);
+      expect(owedIn(st)).toBeNull();
+    });
+  });
 
   it("120 app shards that never answer the announcement: 100 calls are out, no more", async () => {
     const w = await start(() => new Promise(() => {}));
