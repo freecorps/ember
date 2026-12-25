@@ -1,0 +1,65 @@
+{
+  "name": "@freecorps/ember-xlsx",
+  "version": "0.11.0",
+  "description": "Reads an XLSX in an Ember action: rows in batches, limits on size, rows, columns and shared strings checked before the first row, dates as text, and memory that does not grow with the rows.",
+  "keywords": [
+    "ember",
+    "convex",
+    "cloudflare",
+    "workers",
+    "xlsx",
+    "excel",
+    "spreadsheet",
+    "import",
+    "streaming"
+  ],
+  "homepage": "https://github.com/freecorps/ember/tree/main/packages/xlsx#readme",
+  "bugs": {
+    "url": "https://github.com/freecorps/ember/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/freecorps/ember.git",
+    "directory": "packages/xlsx"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@freecorps/ember-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts",
+    "bench": "bun --conditions=@freecorps/ember-source bench/run.ts",
+    "bench:cells": "sh -c 'esbuild bench/cells.ts --bundle --platform=node --format=esm --conditions=@freecorps/ember-source --log-level=error | node --input-type=module - \"$@\"' --"
+  },
+  "dependencies": {
+    "@freecorps/ember-server": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.1",
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-runtime": "workspace:*",
+    "@freecorps/ember-testing": "workspace:*",
+    "esbuild": "0.28.2",
+    "exceljs": "4.4.0",
+    "miniflare": "5.20261103.0-beta",
+    "saxes": "^6.0.0",
+    "wrangler": "^4.157.0"
+  }
+}

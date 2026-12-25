@@ -25,6 +25,7 @@ const REST_WEIGHTS = {
   "@freecorps/ember-presence": 10,
   "@freecorps/ember-webhooks": 9,
   "@freecorps/ember-workpool": 9,
+  "@freecorps/ember-xlsx": 9,
   "@freecorps/ember-example-todo": 9,
   "@freecorps/ember-example-chat": 8,
   "@freecorps/ember-email": 7,
