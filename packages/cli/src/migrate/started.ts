@@ -646,6 +646,8 @@ export class StartedCalls {
     if (this.isSafe(n)) return;
     if (this.a.held.startsLoad(n)) return this.add(root, n, "calls", `\`${norm(n, 60)}\` without waiting for it, and it starts what a cache keeps for whoever asks next: they wait for the same load in Convex, and get its error where they do, and once synchronous it ends, or fails, here. Await it`, n);
     if (around(n).tried) return this.missed(root, n);
+    const on = isSettle(n) ? skipOuter((skipOuter(n.expression) as ts.PropertyAccessExpression).expression) : undefined;
+    if (on && this.holds(on)) return this.add(root, n, "calls", `\`${norm(n, 60)}\` without waiting for it, on what a cache keeps: that is a value once synchronous, and has no \`.then\`. Await it, and go on with what it gives`, n);
     const catcher = this.catcher(at);
     if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` without waiting for it: its error goes nowhere, and once synchronous it may be caught (${this.a.where(catcher)}). Await it, in a \`try\` if it may fail`, n);
     else if (!this.db.isAtOnce(n) && !this.db.isRead(n)) this.add(root, n, "calls", `\`${norm(n, 60)}\` without waiting for it, and it changes something: in Convex what comes after it runs before it ends, and once synchronous after it. Await it, where it is meant to be done`, n);
@@ -782,7 +784,7 @@ export class StartedCalls {
     const none = { reads: new Set<string>(), writes: new Set<string>() };
     const { sees } = this.db.of(n);
     const does = this.db.of(isFnNode(x) ? (x.body ?? x) : x);
-    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }));
+    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }) || this.db.meet(sees, does.changes.keys()));
   }
   /** Whether what `x` runs may write a table that `n` reads. */
   isWrittenBy(n: ts.Node, x: ts.Node): boolean {

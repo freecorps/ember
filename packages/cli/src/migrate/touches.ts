@@ -14,7 +14,7 @@
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, LOGICAL, outerOf, skipOuter, usesArguments, writeOf, paramsOf } from "./analyze.ts";
-import { dbArgs, dbTable } from "./db-call.ts";
+import { dbArgs, dbTable, dbTables } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { Knots } from "./knots.ts";
 import { ChangedParts } from "./parts.ts";
@@ -32,6 +32,22 @@ const PURE = new Set(
 );
 
 const isPure = (name: string): boolean => PURE.has(name) || (/^(get|to|is)[A-Z]/.test(name) && name !== "getRandomValues");
+/**
+ * What changes nothing of the object that it is called on, by the interface of the language that declares it: the name alone may be
+ * another's. (`load.then(f)` gives another Promise; what `f` changes of the row that it gets is asked where `f` is.)
+ */
+const LEAVES = new Map(
+  Object.entries({
+    Promise: "then catch finally",
+    Object: "valueOf hasOwnProperty propertyIsEnumerable",
+    Set: "union intersection difference symmetricDifference",
+    ReadonlySet: "union intersection difference symmetricDifference",
+    Collator: "compare resolvedOptions",
+    PluralRules: "select resolvedOptions",
+    NumberFormat: "formatRange formatRangeToParts resolvedOptions",
+    DateTimeFormat: "formatRange formatRangeToParts resolvedOptions",
+  }).map(([k, v]) => [k, new Set(v.split(" "))]),
+);
 /** Of those, the ones that make a new list or object, of the same elements. */
 const NEW = new Set("map filter slice concat flat flatMap split keys values entries from of fromEntries toSorted toReversed Array".split(" "));
 /** What Convex has on a ctx. */
@@ -533,6 +549,87 @@ export class Database {
     if (!p) return [undefined];
     const all = spread >= 0 && spread <= i ? args.slice(spread) : p.dotDotDotToken ? args.slice(i) : args.slice(i, i + 1);
     return [...all, ...(p.initializer ? [p.initializer] : []), ...defaultsIn(p.name)];
+  }
+  /**
+   * Whether one of `changed` may be one of `seen`, by any name: in two functions that call each other one object goes by a
+   * parameter of each. Each is followed to what the calls give for it, up to where it was made. Where that is not seen, or
+   * where the app has put it on a ctx, only what cannot be it by what it is does not count: `isApart`.
+   */
+  meet(seen: ReadonlySet<Held>, changed: Iterable<Held>): boolean {
+    const [x, y] = [this.makers(seen), this.makers(changed)];
+    if (!x.size || !y.size) return false;
+    if (y.has("any") || [...y].some((d) => x.has(d))) return true;
+    if (!x.has("any") && !x.has("ctx")) return false;
+    // (What it reads there itself has no name that says what it is; what a name of it was given is what the name says.)
+    const of = [...x].flatMap((d) => (typeof d !== "string" ? [this.objectsOf(d)] : seen.has(d) && d !== USED ? [undefined] : []));
+    return [...y].some((d) => typeof d === "string" || (!this.isAlone(d) && of.some((o) => this.mayShare(o, this.objectsOf(d)))));
+  }
+  private readonly objects = new Map<ts.Node, ReadonlySet<ts.Type> | undefined>();
+  /** The types of the objects that a name may have, with those that are in them; undefined: they do not say. */
+  private objectsOf(d: ts.Node): ReadonlySet<ts.Type> | undefined {
+    if (this.objects.has(d)) return this.objects.get(d);
+    const { checker } = this.a;
+    const all = new Set<ts.Type>();
+    const isSaid = (t: ts.Type, depth: number): boolean =>
+      partsOf(t).every((p) => {
+        if (isValue(p) || p.getCallSignatures().length || all.has(p)) return true;
+        if (isOpen(p) || !depth) return false;
+        all.add(p);
+        const args = (p as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(p as ts.TypeReference) : [];
+        if (this.isOfLibrary(p)) return args.length > 0 && args.every((y) => isSaid(y, depth - 1));
+        return [...p.getProperties().map((q) => checker.getTypeOfSymbol(q)), ...checker.getIndexInfosOfType(p).map((q) => q.type)].every((y) => isSaid(y, depth - 1));
+      });
+    const is = (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) && isSaid(checker.getTypeAtLocation(d), 6);
+    this.objects.set(d, is ? all : undefined);
+    return is ? all : undefined;
+  }
+  /** Whether an object may be of a type of each: one that is given where the other is asked for. */
+  private mayShare(x: ReadonlySet<ts.Type> | undefined, y: ReadonlySet<ts.Type> | undefined): boolean {
+    const { checker } = this.a;
+    return !x || !y || [...x].some((p) => [...y].some((q) => checker.isTypeAssignableTo(p, q) || checker.isTypeAssignableTo(q, p)));
+  }
+  /** Each of `all`, and what the calls of its function give for a parameter; "any" for one that is not all seen. */
+  private makers(all: Iterable<Held>): ReadonlySet<Held> {
+    const to = new Set<Held>(all);
+    for (const d of to) {
+      const v = typeof d === "string" ? undefined : ownerOf(d);
+      if (!v || !(ts.isParameter(v) || isRuns(v) || ts.isClassLike(v))) continue; // (a variable: what it was made of is there too)
+      const f = ts.isParameter(v) && isFnNode(v.parent) ? v.parent : undefined;
+      if (f && this.a.candidates.get(f)?.role === "handler" && paramsOf(f)[1] === v) continue; // (what a caller sends)
+      const by = f && outerOf(f as ts.Expression).parent;
+      const calls = f && (this.a.callsOf(f) ?? (by && ts.isCallExpression(by) && by.expression !== outerOf(f as ts.Expression) && this.isLibrary(this.a.checker.getResolvedSignature(by)?.declaration) ? [by] : undefined));
+      if (!calls) to.add("any");
+      for (const x of calls ?? []) {
+        const given = this.argsOf({ f: f!, x }, v as ts.ParameterDeclaration);
+        if (!given.length) to.add("any");
+        for (const e of given) {
+          const of = new Map<Held, string>();
+          if (e && ts.isExpression(e)) this.changed(e, "", of, e, true);
+          else of.set(e ?? "any", "");
+          for (const z of of.keys()) to.add(z);
+        }
+      }
+    }
+    return to;
+  }
+  /** Whether `d` is a list, a map or a set that is made for a `const`, and that nothing but that name has: it is given to nobody, and put in nothing. */
+  private isAlone(d: ts.Node): boolean {
+    if (!ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !d.initializer || !this.fnAround(d)) return false;
+    const made = skipOuter(d.initializer);
+    const isNew = (ts.isArrayLiteralExpression(made) && !made.elements.length) || (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && ["Map", "Set"].includes(made.expression.text) && this.isLibrary(this.a.declOf(made.expression)));
+    return isNew && !this.a.reassigned(d) && this.a.refsOf(d).every((r) => {
+      const x = outerOf(r);
+      const p = x.parent;
+      if (ts.isReturnStatement(p) || ts.isForOfStatement(p) || ts.isSpreadElement(p)) return true;
+      // (`return [out, await look(id)];`: it is over by then.)
+      if (ts.isArrayLiteralExpression(p) || ts.isShorthandPropertyAssignment(p) || (ts.isPropertyAssignment(p) && p.initializer === x)) return ts.isReturnStatement(outerOf((ts.isArrayLiteralExpression(p) ? p : p.parent) as ts.Expression).parent);
+      if (!isWrittenTo(p) || p.expression !== x) return false;
+      const by = outerOf(p).parent;
+      // (`out.sort()` gives the list itself, and `out.map((x, i, all) => …)` hands it on.)
+      if (ts.isCallExpression(by) && by.expression === outerOf(p))
+        return this.isLibrary(this.a.checker.getResolvedSignature(by)?.declaration) && (ts.isExpressionStatement(outerOf(by).parent) || isPure(memberName(p) ?? "") || isValue(this.a.checker.getTypeAtLocation(by))) && by.arguments.every((e) => { const f = skipOuter(e); return isFnNode(f) ? paramsOf(f).length < 3 && !usesArguments(f) : !this.callbacks(e); });
+      return writeOf(p) !== undefined || isValue(this.a.checker.getTypeAtLocation(p));
+    });
   }
   /** Whether it is known to do nothing but read. */
   isRead(n: ts.Node): boolean {
@@ -2075,6 +2172,9 @@ export class Database {
       if ((member === "db" || member === "innerDb") && op && segs.length === 3) {
         if (a.passesOn.has(x)) return; // (what `ctx.db.insert("logs", …)` asked for, which is counted there)
         const t = this.tableOf(x as ts.CallExpression);
+        // (`ctx.db.get(mark.id)`, an id of one of several tables: it reads any of them.)
+        const each = t === ALL && READS.has(op) ? dbTables(a.checker, op, x.arguments ?? []) : undefined;
+        if (each) return each.forEach((y) => own.reads.add(y));
         if (t === ALL) own.unknown ??= x;
         if (READS.has(op)) return void own.reads.add(t);
         own.writes.add(t);
@@ -2127,7 +2227,7 @@ export class Database {
       this.within(x, of && !isStatic ? of : undefined, name, own, all);
       const on = isStatic ? (["assign", "freeze", "seal", "preventExtensions"].includes(name) ? x.arguments?.[0] : undefined) : FILLS_ARGUMENT.has(name) ? x.arguments?.[x.arguments.length - 1] : (of ?? x.arguments?.[0]);
       if (of && (name === "test" || name === "exec") && a.checker.getTypeAtLocation(of).symbol?.name === "RegExp") return this.isStateless(of) ? undefined : this.changed(of, "", own.changes, n);
-      if (isPure(name) || isStatic && !on || ts.isNewExpression(x)) return;
+      if (isPure(name) || isStatic && !on || ts.isNewExpression(x) || this.isLeftBy(x)) return;
       if (!on) {
         own.unknown ??= x;
         return void own.changes.set("any", "");
@@ -2145,6 +2245,13 @@ export class Database {
     const of = ts.isPropertyAccessExpression(callee) ? this.objectOf(callee.expression) : undefined;
     if (of && isPure(name)) own.sees.add(of);
     else if (of) change(own.changes, of, "");
+  }
+  /** Whether `x` calls such a method of the language, and the app has none of that name that may be there instead, on an object or a prototype. */
+  private isLeftBy(x: ts.CallExpression): boolean {
+    const d = this.a.checker.getResolvedSignature(x)?.declaration;
+    const by = d && ts.isMethodSignature(d) && ts.isInterfaceDeclaration(d.parent) && this.isLibrary(d) ? d : undefined;
+    const name = by && nameOf(by.name);
+    return !!name && !!LEAVES.get((by.parent as ts.InterfaceDeclaration).name.text)?.has(name) && !this.written.members.has(name) && !this.written.everywhere;
   }
   /** Whether a regular expression keeps no place in what it was last given: one with `g` or `y` does (`lastIndex`). */
   private isStateless(e: ts.Expression): boolean {
