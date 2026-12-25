@@ -186,8 +186,9 @@ export type MutationBatchOptions = MutationBatchLimit & { savepointEach?: boolea
 /**
  * `authCommands`: how many `ctx.authCommands` calls the mutation made (#235; absent when none). Their rows are already
  * in `_ember_auth_commands`, written in its transaction: the runtime arms its alarm to send them.
+ * `lateChanges`: only of a mutation whose ctx goes on (`lateCtx`): what was written since, or since the last call.
  */
-export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: Job[]; cancelled: string[]; files?: boolean; usage?: Usage; authCommands?: number };
+export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: Job[]; cancelled: string[]; files?: boolean; usage?: Usage; authCommands?: number; lateChanges?: () => RowChange[] };
 /**
  * `touched`: filled with every table the query opened (db.query / db.get), even when it throws.
  * `identity`: set to `read: true` when any part of the run (middlewares, `authorize`, the handler, nested
@@ -496,8 +497,8 @@ export interface Engine {
    */
   runProjection(p: ProjectionDefinition): { value: JSONValue; order: Record<string, Uint8Array> };
   /**
-   * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version and no
-   * change record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
+   * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version. The
+   * changes of those writes are what `lateChanges` of the result gives. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
    */
   runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: { lateCtx?: () => boolean } & MutationAnswer): MutationResult;
   /**
@@ -2446,13 +2447,15 @@ class EngineImpl implements Engine {
     };
   }
 
-  /** What a mutation that answered `value` did. */
-  private mutationResult(st: MutationState, value: unknown): MutationResult {
+  private changesOf(st: MutationState): RowChange[] {
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
-    const out = [...st.changes.values()].filter(
+    return [...st.changes.values()].filter(
       (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),
     );
-    return { value, changes: out, scheduled: st.scheduled, cancelled: st.cancelled, files: st.files.touched, usage: st.tx.usage, ...(st.cmds.n ? { authCommands: st.cmds.n } : {}) };
+  }
+  /** What a mutation that answered `value` did. */
+  private mutationResult(st: MutationState, value: unknown): MutationResult {
+    return { value, changes: this.changesOf(st), scheduled: st.scheduled, cancelled: st.cancelled, files: st.files.touched, usage: st.tx.usage, ...(st.cmds.n ? { authCommands: st.cmds.n } : {}) };
   }
 
   private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined, lateCtx?: () => boolean): MutationResult {
@@ -2472,7 +2475,16 @@ class EngineImpl implements Engine {
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
       if (!late) st.tx.ended = fnName;
     }
-    return this.mutationResult(st, value);
+    const result = this.mutationResult(st, value);
+    if (!late) return result;
+    // (`result` has those so far.)
+    st.changes.clear();
+    const lateChanges = (): RowChange[] => {
+      const out = this.changesOf(st);
+      st.changes.clear();
+      return out;
+    };
+    return { ...result, lateChanges };
   }
 
   /** Runs one mutation handler on the shared state (top-level or nested through `ctx.runMutation`). */

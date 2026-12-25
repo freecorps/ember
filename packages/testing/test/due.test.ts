@@ -51,6 +51,24 @@ const add = (expiresAt: number) => (ctx: Ctx) => ctx.db.insert("sessions", { exp
 const states = (t: EmberTest) => t.due.rows().map((r) => ({ id: r.id, state: r.state, attempts: r.attempts, ...(r.nextAt !== null ? { nextAt: r.nextAt - T0 } : {}) }));
 
 describe("due turns in the harness", () => {
+  it("a write of the due field after the first await of a t.run ends a row's retry, as a mutation's does (#656)", async () => {
+    const { t, calls, db } = harness(() => {
+      throw new Error("no");
+    });
+    const id = await db(add(T0));
+    await t.due.run();
+    expect(states(t)).toMatchObject([{ id, state: "retry", attempts: 1 }]);
+    await db(async (ctx) => {
+      await Promise.resolve();
+      ctx.db.patch(id, { note: "x" });
+      expect(states(t)).toMatchObject([{ id, state: "retry", attempts: 1 }]);
+      ctx.db.patch(id, { expiresAt: T0 + 60_000 });
+      expect(t.due.rows()).toEqual([]);
+    });
+    expect([await t.due.run(), t.due.rows(), calls.length]).toEqual([0, [], 1]);
+    t.close();
+  });
+
   it("advance delivers each row at its time, in order with the jobs, in every shard", async () => {
     const { t, calls, db } = harness();
     const late = await db(add(T0 + 2_000));
