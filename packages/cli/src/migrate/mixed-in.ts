@@ -152,7 +152,7 @@ export class MixedIn {
 
   private readonly ofMine = new Map<ts.Node, To>();
   private readonly ofParent = new Map<ts.Node, To>();
-  private any: To | undefined;
+  private ofApp: To | undefined;
   private of(m: ts.Node): readonly To[] {
     const cut = this.tell();
     let own = this.ofParent.get(m.parent);
@@ -162,7 +162,7 @@ export class MixedIn {
     }
     let mine = this.ofMine.get(m);
     if (!mine) this.ofMine.set(m, (mine = toOf([...(this.ofMember.get(m) ?? []), ...(ts.isClassLike(m.parent) ? (this.classes.get(m) ?? []) : [])])));
-    return [(this.any ??= toOf(this.ofAny)), own, mine];
+    return [(this.ofApp ??= toOf(this.ofAny)), own, mine];
   }
   /** The mixes that take what may be the object, or the class, at `o`. */
   private takenFrom(o: ts.Node, cut: ReadonlyArray<readonly [Taken, readonly Given[]]>): ReadonlySet<Mix> {
