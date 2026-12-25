@@ -453,9 +453,9 @@ describe("withIdentity({ subject, sessionId })", () => {
 
 describe("@freecorps/ember-runtime/auth-replicas", () => {
   it("loads in plain Node", () => {
-    const code = 'const m = await import("@freecorps/ember-runtime/auth-replicas"); process.stdout.write([m.authReplicaReader, m.ensureReplicationTables].map((f) => typeof f).join())';
+    const code = 'const m = await import("@freecorps/ember-runtime/auth-replicas"); process.stdout.write([m.authReplicaReader, m.ensureReplicationTables, m.authAdminHost, m.cmdSendPair].map((f) => typeof f).join())';
     const cwd = fileURLToPath(new URL("../..", import.meta.url).href);
-    expect(execFileSync(process.execPath, ["--conditions=@freecorps/ember-source", "--experimental-transform-types", "--input-type=module", "-e", code], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_OPTIONS: "" } })).toBe("function,function");
+    expect(execFileSync(process.execPath, ["--conditions=@freecorps/ember-source", "--experimental-transform-types", "--input-type=module", "-e", code], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_OPTIONS: "" } })).toBe("function,function,function,function");
   });
 });
 

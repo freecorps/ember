@@ -19,7 +19,8 @@
 // - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`): the same bytes stored twice in a
 //   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted;
 // - `t.registerComponent` takes Ember components, before the first call (register-component.ts), and Better Auth's
-//   (`@freecorps/ember-auth/test`, test-auth.ts), which only the test's own code calls;
+//   (`@freecorps/ember-auth/test`, test-auth.ts), which only the test's own code calls. With it the app's functions have
+//   `ctx.authCommands`, applied by the `finish*ScheduledFunctions`, and `ctx.authAdmin`; without it both are errors;
 // - `ctx.db.system` is there for the test's own code (`t.run`, functions given to `t.query` and `t.mutation`), not for the
 //   app's functions, which have none on Ember (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
 // - not supported, each with an error that says what to do: `transactionLimits` other than `false` (`limits`),
@@ -30,7 +31,7 @@
 import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
 import { anyComponents, isAppDefinition } from "@freecorps/ember-server";
-import { type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { AuthOfTest } from "./test-auth.ts";
@@ -93,13 +94,18 @@ export interface TestConvex<S extends AnySchema = AnySchema> {
   withIdentity(identity: TestIdentity): TestConvex<S>;
   /** The app's HTTP routes (`http` module's default export): `t.fetch("/webhook", { method: "POST", body })`. */
   fetch(pathQueryFragment: string, init?: RequestInit): Promise<Response>;
-  /** Waits for the scheduled functions that already started (their timers fired), and what they start meanwhile. */
+  /**
+   * Waits for the scheduled functions that already started (their timers fired), and what they start meanwhile. A command
+   * of `ctx.authCommands` is one: due as soon as its mutation commits.
+   */
   finishInProgressScheduledFunctions(): Promise<void>;
   /**
    * Runs scheduled functions until none is left: `advanceTimers` (e.g. `vi.runAllTimers`) fires the due timers, then
    * the started ones are awaited, `maxIterations` times at most (throws past it: a job that always reschedules). It is
    * called again and again while one runs, which may wait for a timer itself. As in convex-test, a function whose timer
-   * `advanceTimers` cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left out, without an error.
+   * `advanceTimers` cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left out, without an error. The commands
+   * of `ctx.authCommands` are applied too, and the `onComplete` of each runs. The other shards then have what was written in
+   * `.replicated()` tables.
    */
   finishAllScheduledFunctions(advanceTimers: () => void, maxIterations?: number): Promise<void>;
   /**
@@ -143,6 +149,11 @@ export interface ConvexTestOptions {
   replicas?: ReplicaTableSpec[];
   /** Project limits, as `defineApp({ limits })`. */
   limits?: Partial<Limits>;
+  /**
+   * How many Auth shards the test's Better Auth has (`register(t)`): with more than one, `ctx.authCommands` and
+   * `ctx.authAdmin` refuse what they refuse in production. Default: `ember.shards` of `ember/auth.config.ts`, else 1.
+   */
+  authShards?: number;
 }
 
 /** Module paths that are not function modules. */
@@ -197,6 +208,8 @@ export function defineTestApp(..._: unknown[]): never {
   return unsupported("defineTestApp", "call convexTest in each test: it installs the components of the ember.config.ts among its modules, and of its option `app`");
 }
 
+const needsAuth = "this test has no Better Auth: import { register } from \"@freecorps/ember-auth/test\"; register(t), right after convexTest(...), with ember/auth.config.ts among its modules";
+
 /** As fast as they come, whatever fakes the timers later. */
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
@@ -218,6 +231,18 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     unsupported("transactionLimits", "Ember's limits always hold, as in production, and are Ember's own (`Limits`). To change some: limits: { rowsRead: 100 }");
   }
   const inProgress = new Set<Promise<void>>();
+  const track = (work: Promise<unknown>) => {
+    const p: Promise<void> = work.then(
+      () => void inProgress.delete(p),
+      (e: unknown) => {
+        inProgress.delete(p);
+        throw e;
+      },
+    );
+    inProgress.add(p);
+  };
+  /** Whether something ran since `finishAllScheduledFunctions` last gave the shards the rows of `.replicated()` tables. */
+  let unsynced = true;
   let base: EmberTest | undefined;
   const timers = new Set<ReturnType<typeof setTimeout>>();
   let closed = false;
@@ -228,36 +253,94 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     base?.close();
     auth?.close();
   };
+  /** `run` at `at`, unless closed. A real timer far ahead never holds the test process open (fake ones have no unref). */
+  const later = (at: number, run: () => void) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (!closed) run();
+    }, Math.max(0, at - Date.now()));
+    (timer as { unref?: () => void }).unref?.();
+    timers.add(timer);
+    return timer;
+  };
   const start = ({ id, fn }: Job) => {
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
     // that exist now, and the timers the job arms wait for the next round (as in convex-test).
-    const p: Promise<void> = Promise.resolve()
-      .then(() => base!.runScheduled(id))
-      .then(
-        () => {
-          // Not run (its shard is not registered yet): it is due again later.
-          const again = closed ? undefined : base!.scheduled().find((j) => j.id === id);
-          if (again) arm(again);
-        },
-        // (Recorded as `failed` by emberTest.)
-        (e: unknown) => {
-          if (!closed) console.error(`Error when running scheduled function ${fn}`, explained(thrown.get(e as object) ?? e));
-        },
-      )
-      .finally(() => inProgress.delete(p));
-    inProgress.add(p);
+    unsynced = true;
+    track(
+      Promise.resolve()
+        .then(() => base!.runScheduled(id))
+        .then(
+          () => {
+            // Not run (its shard is not registered yet): it is due again later.
+            const again = closed ? undefined : base!.scheduled().find((j) => j.id === id);
+            if (again) arm(again);
+          },
+          // (Recorded as `failed` by emberTest.)
+          (e: unknown) => {
+            if (!closed) console.error(`Error when running scheduled function ${fn}`, explained(thrown.get(e as object) ?? e));
+          },
+        ),
+    );
   };
   const arm = (job: Job) => {
     if (closed) return;
-    const timer = setTimeout(() => {
-      timers.delete(timer);
+    later(job.runAt, () => {
       // A cancelled job is gone from `scheduled()`: its timer starts nothing (runScheduled would be a no-op).
-      if (closed || !base!.scheduled().some((j) => j.id === job.id)) return;
-      start(job);
-    }, Math.max(0, job.runAt - Date.now()));
-    // A real timer of a job far ahead never holds the test process open (fake timers have no unref).
-    (timer as { unref?: () => void }).unref?.();
-    timers.add(timer);
+      if (base!.scheduled().some((j) => j.id === job.id)) start(job);
+    });
+  };
+  /** The timer of each shard's commands, at the first that is due; null while they are sent. */
+  const sends = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> } | null>();
+  /** Why commands could not be sent at all: the app's Better Auth did not start. */
+  let unsent: { error: unknown } | undefined;
+  /** As the alarm of a shard after each of its transactions: its commands are sent when they are due. */
+  const armCommands = (shard: string) => {
+    const old = sends.get(shard);
+    if (closed || !auth || old === null) return;
+    const at = auth.commandsAt(shard);
+    if (at === (old?.at ?? null)) return;
+    if (old) {
+      clearTimeout(old.timer);
+      timers.delete(old.timer);
+      sends.delete(shard);
+    }
+    if (at === null) return;
+    const send = () => {
+      sends.set(shard, null);
+      unsynced = true;
+      track(
+        auth!
+          .send(shard)
+          .catch((error: unknown) => {
+            if (closed) return;
+            unsent = { error };
+            console.error(`The commands of ctx.authCommands in ${shard} could not be sent`, error);
+          })
+          .then(() => {
+            sends.delete(shard);
+            armCommands(shard);
+          }),
+      );
+    };
+    sends.set(shard, { at, timer: later(at, send) });
+  };
+  /** The shards with a transaction, when no Auth is there to send their commands to. */
+  const written = new Set<string>();
+  /** Throws when commands are left that this test cannot apply. */
+  const checkCommands = () => {
+    if (closed) return;
+    if (unsent) {
+      const { error } = unsent;
+      unsent = undefined;
+      throw error;
+    }
+    for (const shard of written) {
+      const { driver } = (base as EmberTest & HeldRunner)[SHARD](shard);
+      const table = "_ember_auth_commands";
+      if (!driver.exec("SELECT 1 FROM sqlite_master WHERE name = ?", table).rows.length || !driver.exec(`SELECT 1 FROM "${table}" LIMIT 1`).rows.length) continue;
+      throw new Error(`Commands of ctx.authCommands wait in ${shard}, and ${needsAuth}`);
+    }
   };
   const registered: RegisteredComponent[] = [];
   let installed: string[] = [];
@@ -295,11 +378,23 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     if (all.auth) {
       if (!authConfig) throw new Error(`t.registerComponent(${JSON.stringify(all.auth.name)}): Better Auth has the tables and the plugins of the app's ember/auth.config.ts, which is not among convexTest's modules`);
       const { default: config } = (await authConfig.load()) as { default?: unknown };
-      const opened = await all.auth.open({ config, env: opts.env ?? {}, now: () => Date.now() });
-      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, () => triggers);
+      const opened = await all.auth.open({ config, env: opts.env ?? {}, now: () => Date.now(), shards: opts.authShards });
+      const profileSync = !!(loaded.users as { sync?: unknown } | undefined)?.sync;
+      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
     }
+    else if (opts.authShards !== undefined) throw new Error('convexTest: authShards is how many Auth shards the test\'s Better Auth has, and it has none: import { register } from "@freecorps/ember-auth/test"; register(t)');
+    const host: AuthHost = auth
+      ? { shards: auth.shards, committed: armCommands, admin: (shard, run) => auth!.admin(shard, run) }
+      : {
+          shards: 1,
+          committed: (shard) => void written.add(shard),
+          admin: () => {
+            throw new Error(`ctx.authAdmin: ${needsAuth}`);
+          },
+        };
     base = emberTest({
+      ...{ [AUTH_HOST]: host },
       schema,
       modules: loaded,
       clock: () => Date.now(),
@@ -381,9 +476,11 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       finishInProgressScheduledFunctions: async () => {
         await load();
         await finishInProgress();
+        checkCommands();
       },
       finishAllScheduledFunctions: async (advanceTimers, maxIterations = 100) => {
-        await load();
+        const t = await load();
+        unsynced = true;
         const faked = globalThis.setTimeout;
         const advance = () => {
           if (globalThis.setTimeout !== faked) throw new Error("finishAllScheduledFunctions: timers were restored or replaced while waiting for scheduled functions.");
@@ -391,7 +488,14 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
         };
         let idle = 0;
         for (let i = 0; i < maxIterations; i++) {
+          checkCommands();
           advance();
+          if (!inProgress.size && unsynced) {
+            // What was written in `.replicated()` tables reaches the other shards, whose triggers may schedule more. No round.
+            unsynced = false;
+            track(t.syncReplicas());
+            i--;
+          }
           if (!inProgress.size) {
             // A timer from before the timers were faked fires by itself, within a few turns when it is due.
             if (!timers.size || idle++ >= MAX_IDLE_TURNS) return;
@@ -418,7 +522,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
             realClearTimeout(pump);
           }
         }
-        throw new Error(`finishAllScheduledFunctions: scheduled functions still pending after ${maxIterations} rounds (a job that always reschedules itself?)`);
+        throw new Error(`finishAllScheduledFunctions: scheduled functions still pending after ${maxIterations} rounds (a job that always reschedules itself? A command of ctx.authCommands that is tried again and again? The console says why)`);
       },
       ember: load,
       close,
