@@ -158,8 +158,6 @@ async function walk(seed: number): Promise<string[]> {
         // (Not of one in between, whose source never answered.)
         if (known()) before = who;
         who = u;
-        // (Its source answers: one that fails then is not asked again for a while.)
-        down = 0;
         upset();
         c.setAuth((o) => source(o));
       },
@@ -318,8 +316,7 @@ async function walk(seed: number): Promise<string[]> {
     if (ran.length > 1) bad(`write ${id} ran ${ran.length} times`);
     if (ran.length && ran[0] !== by) bad(`write ${id} of ${tab}, ${by}'s, ran as ${ran[0]}`);
     if (result?.ok && !ran.length) bad(`write ${id} did not run, and ${tab} was told that it did`);
-    // (An `auth_expired` speaks of the last time it was sent only.)
-    if (result?.outcome === "rejected" && result.code !== "auth_expired" && ran.length) bad(`write ${id} ran, and ${tab} was told that it did not`);
+    if (result?.outcome === "rejected" && ran.length) bad(`write ${id} ran, and ${tab} was told that it did not`);
   }
   for (const t of tabs) t.close();
   await pass(S);

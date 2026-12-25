@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AuthError, bindEmberAuth, createEmberAuthClient, createEmberClient, secureTokenStore } from "../src/index.ts";
-import { jwtExpMs } from "../src/auth.ts";
+import { jwtPayload } from "../src/auth.ts";
 import { fakeSecureStore } from "./fakes.ts";
 
 const b64url = (o: unknown) => btoa(JSON.stringify(o)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -289,7 +289,7 @@ describe("races and bindings", () => {
   });
 });
 
-describe("jwtExpMs", () => {
+describe("jwtPayload", () => {
   it("reads base64url payloads without padding, with `-`/`_`, and does not need atob", () => {
     // A payload whose base64 has `+`/`/` (so `-`/`_` in base64url) and needs padding.
     const payload = { exp: 1_900_000_000, sub: "\u00ff\u00fe~~~>>>???", pad: "x" };
@@ -301,16 +301,15 @@ describe("jwtExpMs", () => {
     const TD = globalThis.TextDecoder;
     try {
       (globalThis as { atob?: unknown }).atob = undefined;
-      expect(jwtExpMs(token)).toBe(1_900_000_000_000);
+      expect(jwtPayload(token)?.exp).toBe(1_900_000_000);
       (globalThis as { TextDecoder?: unknown }).TextDecoder = undefined;
-      expect(jwtExpMs(token)).toBe(1_900_000_000_000);
+      expect(jwtPayload(token)?.exp).toBe(1_900_000_000);
     } finally {
       globalThis.atob = atob0;
       globalThis.TextDecoder = TD;
     }
-    expect(jwtExpMs("not-a-jwt")).toBeNull();
-    expect(jwtExpMs("a.!!!.b")).toBeNull();
-    expect(jwtExpMs(`a.${btoa('{"exp":"soon"}')}.b`)).toBeNull();
+    expect(jwtPayload("not-a-jwt")).toBeNull();
+    expect(jwtPayload("a.!!!.b")).toBeNull();
   });
 });
 
@@ -327,5 +326,51 @@ describe("EmberAuthClient basePath", () => {
       await auth.signInEmail({ email: "a@x.test", password: "pw" }).catch(() => null);
       expect(urls, String(basePath)).toContain(path);
     }
+  });
+});
+
+describe("a token kept on a device whose clock is wrong (#819)", () => {
+  const MIN = 60_000;
+  /** `ahead`: how far the device's clock is ahead of the server's. Tokens of 5 minutes; `iat: false`: they do not say when they were made. */
+  async function device(ahead: number, iat = true) {
+    let server = 1_800_000_000_000;
+    let asked = 0;
+    const fetch = (async (input: RequestInfo | URL) => {
+      const json = (data: unknown, headers = {}) => new Response(JSON.stringify(data), { headers: { "content-type": "application/json", ...headers } });
+      if (String(input).endsWith("/sign-in/email")) return json({ token: "s1", user: { id: "u1", email: "a@x.dev", name: "A" } }, { "set-auth-token": "s1" });
+      const at = Math.floor(server / 1000);
+      return json({ token: `h.${b64url({ sub: "u1", n: ++asked, exp: at + 300, ...(iat ? { iat: at } : {}) })}.s` });
+    }) as typeof globalThis.fetch;
+    const auth = createEmberAuthClient({ url: "https://app.example.com/", fetch, tokenStore: secureTokenStore({ secureStore: fakeSecureStore() }), now: () => server + ahead });
+    await auth.signInEmail({ email: "a@x.dev", password: "pw" });
+    /** The `n` of the token given after `ms` more, and whether the server still takes it. */
+    return async (ms: number) => {
+      server += ms;
+      const p = jwtPayload((await auth.fetchToken())!) as { n: number; exp: number };
+      return [p.n, p.exp * 1000 > server];
+    };
+  }
+
+  /** By minute 0, 1, 3, 5, 9 and 12, of tokens that live 5 and are renewed half a minute before. */
+  const course = async (ahead: number) => {
+    const after = await device(ahead);
+    const seen = [];
+    for (const m of [0, 1, 2, 2, 4, 3]) seen.push(await after(m * MIN));
+    return { tokens: seen.map(([n]) => n), taken: seen.every(([, ok]) => ok) };
+  };
+
+  it.each([[0], [60], [-60], [-2]])("%i min ahead: kept for its life, and no longer", async (ahead) => {
+    expect(await course(ahead * MIN)).toEqual({ tokens: [1, 1, 1, 2, 2, 3], taken: true });
+  });
+
+  it("2 min ahead: the clock leaves a token some of its life and is taken at its word, so each is renewed early", async () => {
+    expect(await course(2 * MIN)).toEqual({ tokens: [1, 1, 2, 2, 3, 4], taken: true });
+  });
+
+  it("a token that does not say when it was made: the clock decides, as ever", async () => {
+    const behind = await device(-60 * MIN, false);
+    expect([await behind(0), await behind(6 * MIN)]).toEqual([[1, true], [1, false]]);
+    const ahead = await device(60 * MIN, false);
+    expect([await ahead(0), await ahead(MIN)]).toEqual([[1, true], [2, true]]);
   });
 });

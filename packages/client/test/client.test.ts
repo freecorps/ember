@@ -9,7 +9,7 @@ import {
   MemoryPendingStorage,
   type ConnectivityEvent,
   type FunctionReference,
-  type QuerySnapshot, unsafeRef } from "../src/index.ts";
+  type QuerySnapshot, unsafeRef, watchAuth } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 const api = anyApi as unknown as {
@@ -477,6 +477,28 @@ describe("protocol v1 semantics", () => {
     await until(() => c.last()?.status === "success");
     expect(c.seen.every((s) => s.status !== "error")).toBe(true);
     expect(server.subscriptionCount()).toBe(2);
+    client.close();
+  });
+
+  it("a second auth_expired for one sub, after it was sent again under the new token, is not that one's answer (#831)", async () => {
+    const server = messagesServer();
+    let asked = 0;
+    const client = makeClient(server, { auth: () => (asked++ ? "user:new" : "user:old"), onError: () => {} });
+    const auth = watchAuth(client);
+    client.subscribe(unsafeRef("users:me"), {}, {}, () => {});
+    await until(() => server.subscriptionCount() === 1);
+    server.expireAuth(SHARD, false);
+    const c = collect<number>();
+    client.subscribe(unsafeRef("messages:count"), {}, {}, c.cb);
+    await until(() => c.last()?.status === "success");
+    const ws = server.open()[0]!;
+    const subs = () => ws.sent.flatMap((m) => (m !== "ping" && m.t === "sub" && m.fn === "messages:count" ? [m.qid] : []));
+    expect(subs()).toHaveLength(2);
+    ws.deliver(JSON.stringify({ t: "err", qid: subs()[0], code: "auth_expired", message: "the token expired" }));
+    await tick(20);
+    expect({ asked, status: auth.getSnapshot().status, now: c.last()!.status, subs: subs().length }).toEqual({ asked: 2, status: "authenticated", now: "success", subs: 2 });
+    server.mutateDirect(SHARD, "messages:send", { channel: "e", body: "later" });
+    await until(() => c.last()!.value === 1);
     client.close();
   });
 

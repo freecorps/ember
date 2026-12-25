@@ -12,6 +12,8 @@ const inputs = async (entry: string) => {
 
 test("react-start and react are small and on their own", async () => {
   expect(await inputs("react-start")).toEqual({ files: ["react-start.ts", "types.ts"], imports: ["@tanstack/react-start/server"] });
-  expect(await inputs("react")).toEqual({ files: ["react.ts"], imports: ["react"] });
+  expect(await inputs("react")).toEqual({ files: ["react.ts"], imports: ["@freecorps/ember-values/token-end", "react"] });
+  // (The one module that says when a token ends, for the client too: it brings nothing else.)
+  expect(await inputs("../../values/src/token-end")).toEqual({ files: ["token-end.ts"], imports: [] });
   for (const entry of ["index", "worker", "lazy", "remote"]) expect((await inputs(entry)).files.filter((f) => /^react/.test(f))).toEqual([]);
 });
