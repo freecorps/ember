@@ -524,6 +524,11 @@ function isShown(ctx: QueryCtx, id: ItemId, o: { cache: Shown }): Promise<boolea
     ["handed on by a helper that calls itself", `${DESK()}${HELP.replace("(ctx: QueryCtx, desk: Desk)", "(ctx: QueryCtx, desk: Desk, again = 1): Promise<any[]>").replace("const out", "if (again) return await namesOf(ctx, desk, again - 1);\n  const out")}${f(USE)}`],
     ["one of two objects", `${DESK()}${HELP}${f(USE.replace("const desk = newDesk(ctx, ids);", "const [a, b] = [newDesk(ctx, ids), newDesk(ctx, [])];\n  const desk = ids.length ? a : b;"))}`],
     ["whose loads share the cache", `${DESK(BACK.replace("shown: newShown()", "shown").replace("await logsOf(ctx)", "((await isShown(ctx, ids[0]!, { cache: shown })) ? await logsOf(ctx) : NONE)"), `${ONCE}  const shown = newShown();\n`)}${HELP}${f(USE)}`],
+    ["whose load gives `undefined`, which counts as loaded", `type Desk = { last: () => Promise<string | undefined> };
+${ONCE}async function lastOf(ctx: QueryCtx) { const d = (await ctx.db.query("logs").first()) as { name: string } | null; return d?.name; }
+const newDesk = (ctx: QueryCtx): Desk => ({ last: once(async () => await lastOf(ctx)) });
+async function told(desk: Desk) { return (await desk.last()) ?? "none"; }
+${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(ctx, "new");\n  return [first, await told(desk), ids.length];')}`],
     ["whose load gives `null`, which counts as loaded", `type Desk = { last: () => Promise<{ name: string } | null> };
 ${ONCE}async function lastOf(ctx: QueryCtx) { return (await ctx.db.query("logs").first()) as { name: string } | null; }
 const newDesk = (ctx: QueryCtx): Desk => ({ last: once(async () => await lastOf(ctx)) });
@@ -553,11 +558,6 @@ const ALL = once(itemsOf);
     ["in an object that a package is given", `import { log as send } from "./other";\n${DESK()}${HELP}${f(USE.replace("const first", "send(desk);\n  const first"))}`, /`desk\.items\(\)`, a Promise|where the analysis does not look/],
     ["by a function that is given its load in a way that is not seen", `${DESK(BACK.replace("once(async () => await itemsOf(ctx))", "[once].pop()!(async () => await itemsOf(ctx))"))}${HELP}${f(USE)}`, /a Promise|not every call/],
     ["by a function that puts another in the place of its load", `${OTHER}${DESK(BACK, "const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; if (!ids.length) load = other as any; return () => (p ??= load()); };\n")}${HELP}${f(USE)}`, /./],
-    ["whose load gives `undefined`, which is loaded again", `type Desk = { last: () => Promise<string | undefined> };
-${ONCE}async function lastOf(ctx: QueryCtx) { const d = (await ctx.db.query("logs").first()) as { name: string } | null; return d?.name; }
-const newDesk = (ctx: QueryCtx): Desk => ({ last: once(async () => await lastOf(ctx)) });
-async function told(desk: Desk) { return (await desk.last()) ?? "none"; }
-${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(ctx, "new");\n  return [first, await told(desk), ids.length];')}`, /`undefined`/],
     ["whose failure is caught, and which is asked for again", `type Desk = { one: () => Promise<Item> };
 ${ONCE}const newDesk = (ctx: QueryCtx, id: ItemId): Desk => ({ one: once(async () => await sure(ctx, id)) });
 async function told(desk: Desk) { try { return (await desk.one()).name; } catch (e) { return e; } }

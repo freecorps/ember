@@ -382,9 +382,14 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
       const visit = (y: ts.Node): void => {
         if (bad || inType(y)) return;
         if (a.caches.usedBy(y) === c && !isOther(askedBy(y))) bad = y;
-        const f = ts.isCallExpression(y) ? a.functionOf(y.expression) : undefined;
-        const i = f && helpers.get(f);
-        if (f && i !== undefined) {
+        const fns = ts.isCallExpression(y) ? a.mayRun(y.expression) : [];
+        if (!fns) bad = y; // (not seen: it may)
+        for (const f of fns ?? []) {
+          const i = helpers.get(f);
+          if (i === undefined) {
+            nodes.add(f.body ?? f);
+            continue;
+          }
           const args = (y as ts.CallExpression).arguments;
           asked.add(f);
           if (args.some(ts.isSpreadElement) || !isOther(fieldOf(args[i])) || !isPlainHelper(a, c, f)) bad = y;
@@ -395,7 +400,7 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
             else bad = y;
           }
         }
-        if (!bad && i === undefined && (ts.isCallExpression(y) || ts.isNewExpression(y)) && !a.caches.usedBy(y) && held.isUnseen(y)) unseen ??= y;
+        if (!bad && !fns?.some((f) => helpers.has(f)) && (ts.isCallExpression(y) || ts.isNewExpression(y)) && !a.caches.usedBy(y) && held.isUnseen(y)) unseen ??= y;
         ts.forEachChild(y, visit);
       };
       visit(n);

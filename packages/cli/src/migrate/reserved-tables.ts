@@ -14,8 +14,10 @@ function tablesOf(a: Analysis): Map<string, ts.Node> {
   const read = (e: ts.Expression, depth: number): void => {
     // `...billingTables()`: what the function returns.
     const x = skipOuter(e);
-    const made = ts.isCallExpression(x) && depth < 8 ? a.writtenFn(x.expression) : undefined;
-    if (made) for (const r of returned(made)) read(r, depth + 1);
+    const made = ts.isCallExpression(x) && depth < 8 ? a.mayRun(x.expression) : [];
+    for (const f of made ?? []) for (const r of returned(f)) read(r, depth + 1);
+    // (Of one that is not seen, its type says them.)
+    if (!made) for (const p of a.checker.getTypeAtLocation(x).getProperties()) if (!out.has(p.name)) out.set(p.name, x);
     for (const o of (depth < 8 && literalsOf(a, e, ts.isObjectLiteralExpression)) || []) {
       for (const p of o.properties) {
         const name = keyOf(p.name);

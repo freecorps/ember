@@ -1,0 +1,150 @@
+// `ember migrate convex` (#245): a factory that a module calls as it loads, with an object that says what to make
+// (`defineTool({ name, lends })`). What it makes outlives a call, and so does the object: a member of it that is called may
+// change it by `this`, and a text that is made of it once (`size ??= …`) is kept for every tenant. Both are left alone where what
+// the app gives there is known and leaves it as it is; each other way to write it has an item.
+import { beforeAll, describe, expect, it } from "vitest";
+import { type App, app, compare, HEAD, holes, type Call } from "./migrate-app.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
+
+interface Parts { size: string; stopped: string; first: string; lend: string; find: string; more: string; use: string; json: string }
+const PARTS: Parts = {
+  size: "() => (size ??= JSON.stringify({ name: spec.name, about: spec.about }).length)",
+  stopped: "turn.dirty && (spec.access.stopped || spec.lends?.(input, turn.who) === true)",
+  first: "",
+  lend: "({ name, ...more, lends: (input) => toOthers(name, input) })",
+  find: '({ name: "find", about: "finds", input: { to: "x" }, access: {} })',
+  more: "",
+  use: "",
+  json: "",
+};
+const TOOLS = ({ size, stopped, first, json }: Parts) => `import { keep } from "guards";
+${json}
+export interface Who { id: string }
+export interface Turn { dirty: boolean; who: Who }
+export interface Input { to: string }
+export interface Tool { name: string; access: { stopped?: boolean }; size: () => number; build: (turn: Turn) => (input: Input) => boolean }
+export interface Spec { name: string; about: string; fields?: unknown; brief?: Record<string, string>; input: Input; access: { stopped?: boolean }; lends?: (input: Input, who: Who) => boolean }
+const NAME = /^[a-z]+$/;
+export function defineTool(spec: Spec): Tool {
+  if (!NAME.test(spec.name)) throw new Error(\`bad name \${spec.name}\`);
+  let size: number | undefined;
+  ${first}
+  return {
+    name: spec.name,
+    access: spec.access,
+    size: ${size},
+    build: (turn) => {
+      const stopped = (input: Input) => ${stopped};
+      return (input) => stopped(input) === true;
+    },
+  };
+}
+`;
+const LEND = ({ lend, find, more }: Parts) => `const toOthers = (name: string, input: Input) => input.to !== name;
+${more}
+const lendTool = (name: string, more: { about: string; input: Input; access: { stopped?: boolean } }) => defineTool${lend};
+export const TOOLS = [lendTool("lend", { about: "lends", input: { to: "a" }, access: {} }), lendTool("keep", { about: "keeps", input: { to: "a" }, access: { stopped: true } }), defineTool${find}];
+`;
+const USE = ({ use }: Parts) => `${use} const n = (await ctx.db.query("docs").collect()).length; return [n, TOOLS.filter((t) => !t.access.stopped).reduce((all, t) => all + t.size(), 0), TOOLS.map((t) => t.build({ dirty: true, who: { id: "a" } })({ to: "keep" })), TOOLS.map((t) => t.size())];`;
+
+const JSON_OF = `const LABELS: Record<string, string> = { a: "A" }; const jsonOf = (of: unknown, brief: Record<string, string>): unknown => { const out: Record<string, unknown> = {}; for (const [k, x] of Object.entries(brief)) out[k] = [LABELS[k] ?? k, x.trim()]; return { of: typeof of, out }; };`;
+/** A size of what a function of the app makes, of what a package made. */
+const PACKED = { json: JSON_OF, first: 'const fields = keep(spec.input); const brief = (spec.input ?? {}) as unknown as Record<string, string>;', size: "() => (size ??= JSON.stringify({ name: spec.name, about: spec.about, fields: jsonOf(fields, brief) }).length)" };
+const CONVERTED: Record<string, Partial<Parts>> = {
+  "a member that some give, and a size that is made once": {},
+  "a member that is called where it is there": { stopped: "(spec.lends ? spec.lends(input, turn.who) : false)" },
+  "a member that is a function with a name": { lend: "({ name, ...more, lends: toMe })", more: 'const toMe = (input: Input, who: Who) => input.to === who.id;' },
+  "a member that is a method": { lend: "({ name, ...more, lends(input) { return toOthers(name, input); } })" },
+  "a method that reads its object by `this`": { lend: "({ name, ...more, lends(input) { return this.about.length > input.to.length; } })" },
+  "a member that nobody gives": { lend: "({ name, ...more })" },
+  "a member that a spread brings": { lend: "({ name, ...more, ...RULE })", more: 'const RULE = { lends: (input: Input, who: Who) => input.to === who.id };' },
+  "an object that has a name first": { find: "(spec0)", more: 'const spec0: Spec = { name: "find", about: "finds", input: { to: "x" }, access: {}, lends: (input) => input.to === "keep" };' },
+  "a size that is made in a block": { size: "() => { if (!size) size = spec.about.length + 1; return size; }" },
+  "a size of a text of a module": { size: "() => (size ??= `${HEAD}${spec.name}`.trim().length)", first: 'const HEAD = "tool: ";' },
+  "a size of all its input": { size: "() => (size ??= JSON.stringify({ ...spec.input, name: spec.name }).length)" },
+  "a size of what a function of the app makes of a package's": PACKED,
+  "a size of a part of what it is given, beside a package's": { ...PACKED, find: '({ name: "find", about: "finds", input: { to: "x" }, fields: { to: 1 }, brief: { to: "to whom " }, access: {} })', first: "const fields = keep(spec.fields); const brief = (spec.brief ?? {}) as Record<string, string>;" },
+  "a size that is the text of it": { ...PACKED, size: "() => (size ??= String(jsonOf(fields, brief)).length + (spec.about ? 1 : 0))" },
+  "a size of a list of texts": { size: '() => (size ??= [spec.name, spec.about, "end"].join(" ").length * 2)' },
+};
+const manualOf = (r: App["r"]) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.code}: ${f.message}`);
+
+describe("what a factory is given as its module loads, as it was", () => {
+  const all = Object.values(CONVERTED).map((c): Parts => ({ ...PARTS, ...c }));
+  let a: App;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    const files = Object.fromEntries(all.map((p, i) => [`tools${i}.ts`, TOOLS(p)]));
+    const code = all.map((p, i) => `import { defineTool as defineTool${i}, type Input as Input${i}, type Spec as Spec${i}, type Who as Who${i} } from "./tools${i}";\n${LEND(p)}`.replace(/\b(defineTool|Input|Spec|Who|toOthers|lendTool|TOOLS|RULE|spec0|toMe)\b(?! as)/g, `$1${i}`) + `export const see${i} = query({ args: { id: v.id("docs") }, handler: async (ctx: QueryCtx) => { ${USE(p).replaceAll("TOOLS", `TOOLS${i}`)} } });\n`);
+    a = await app("specs", HEAD + code.join(""), files);
+    out = await compare(a, all.map((_, i): Call => ({ fn: `see${i}`, kind: "query" })), [undefined]);
+  }, 120_000);
+  it("converts and says nothing", () => expect(manualOf(a.r)).toEqual([]));
+  it.each(Object.keys(CONVERTED).map((name, i) => [name, i] as const))("answers the same: %s", (_name, i) => {
+    const got = out[`see${i}`]!;
+    expect(got.original[0]).toHaveProperty("value");
+    expect(holes({ [`see${i}`]: got })).toEqual({});
+  });
+});
+
+const SPEC0 = '{ name: "find", about: "finds", input: { to: "x" }, access: {}';
+/** `of`: the name that the item is about. */
+const STAYS: Record<string, Partial<Parts> & { of: string }> = {
+  "a method that writes its `this`": { of: "spec", lend: "({ name, ...more, lends(input) { this.about = input.to; return true; } })" },
+  "a function that writes its `this`": { of: "spec", lend: "({ name, ...more, lends: function (this: Spec, input: Input) { this.about = input.to; return true; } })" },
+  "a method that writes its `this`, given by one of two factories that call each other": { of: "spec", find: "(spec0)", more: `const spec0: Spec = ${SPEC0} }; const one = (n: number, spec: Spec): Tool => (n ? two(n - 1, spec) : defineTool(spec)); const two = (n: number, spec: Spec): Tool => one(n, { ...spec, lends(input) { this.about = input.to; return true; } }); export const FOUND = one(1, spec0);` },
+  "a function with a name that writes its `this`": { of: "spec", lend: "({ name, ...more, lends: mark })", more: "function mark(this: Spec, input: Input) { this.access.stopped = input.to.length > 3; return true; }" },
+  "one that keeps its `this`": { of: "spec", lend: "({ name, ...more, lends(input) { kept.push(this); return !!input; } })", more: "const kept: unknown[] = [];" },
+  "one that writes to the object by its first name": { of: "spec0", find: "(spec0)", more: `const spec0: Spec = ${SPEC0}, lends: (input) => { spec0.about = input.to; return true; } };` },
+  "one of many that is not known": { of: "spec", find: `(${SPEC0}, lends: ext.lends })`, more: "declare const ext: any;" },
+  "one that a package gives": { of: "spec", find: `(${SPEC0}, lends: lends as any })`, more: 'import { lends } from "some-rules";' },
+  "one that a spread brings, out of sight": { of: "spec", find: `(${SPEC0}, ...JSON.parse("{}") })` },
+  "one that is given later": { of: "spec", find: "(spec0)", more: `const spec0: Spec = ${SPEC0} };`, use: "spec0.lends = (input) => input.to === String(ctx.db); " },
+  "one that is given later in the factory": { of: "spec", stopped: "(spec.lends = (i) => i.to === turn.who.id, spec.lends(input, turn.who))" },
+  "an object that is merged into": { of: "spec", stopped: "(Object.assign(spec, { about: input.to }), spec.lends?.(input, turn.who) === true)" },
+  "an accessor that gives it": { of: "spec", find: `(${SPEC0}, get lends() { return (input: Input) => input.to === this.about; } })` },
+  "an object that is made out of sight": { of: "spec", find: "(JSON.parse(\"{}\") as Spec)" },
+  "a size of an argument": { of: "size", size: "(more = 0) => (size ??= spec.name.length + more)" },
+  "a size of who asks": { of: "size", first: "let last = \"\";", stopped: "((last = turn.who.id), false)", size: "() => (size ??= last.length)" },
+  "a size of a `let` of the module": { of: "size", more: "let count = 0;", first: "let calls = 0;", stopped: "++calls > 2", size: "() => (size ??= calls)" },
+  "a size that is made again": { of: "size", stopped: "((size = undefined), false)" },
+  "a size that is asked before it is made": { of: "size", size: "() => (size === undefined ? (size = spec.name.length) : -1)" },
+  "a size of who builds it": { of: "size", stopped: "(size ??= turn.who.id.length) > 3", size: "() => size ?? 0" },
+  "a size of who builds it, by a function of its own": { of: "size", stopped: "(() => (size ??= turn.who.id.length))() > 3", size: "() => 1" },
+  "an object of the call that made it, which a function changes": { of: "more", lend: "({ name, about: more.about, input: more.input, access: more.access, lends: (input) => { more.access.stopped = !input; return true; } })" },
+  "a size of the time": { of: "size", size: "() => (size ??= Date.now())" },
+  "a size that is drawn": { of: "size", size: "() => (size ??= Math.random())" },
+  "a size of what a call changes": { of: "size", stopped: "((spec.about = turn.who.id), false)", size: "() => (size ??= spec.about.length)" },
+  "a size of what a call changes further in": { of: "size", stopped: "((spec.input.to = turn.who.id), false)", size: "() => (size ??= JSON.stringify(spec.input).length)" },
+  "a size of a list that a call fills": { of: "size", first: "const seen: string[] = [];", stopped: "seen.push(turn.who.id) > 3", size: "() => (size ??= seen.length)" },
+  "a size of a map that a call fills": { of: "size", first: "const seen = new Map<string, number>();", stopped: "seen.set(turn.who.id, 1).size > 3", size: "() => (size ??= seen.size)" },
+  "a size of an accessor": { of: "size", find: `(${SPEC0.replace('about: "finds"', "get about() { return String(Date.now()); }")} })` },
+  "a size of a function of the app": { of: "size", first: "let n = 0; const next = () => ++n;", size: "() => (size ??= next())" },
+  "a size of a function in the object": { of: "size", size: "() => (size ??= Number(spec.lends?.({ to: \"\" }, { id: \"\" })))" },
+  "a size of a `toJSON`": { of: "size", more: "export const odd = { toJSON() { return Date.now(); } };", size: "() => (size ??= JSON.stringify(spec.input).length)" },
+  "an object that is said to be a number": { of: "size", size: "() => (size ??= ({ of: spec.name }) as unknown as number)" },
+  "a list that is said to be a number": { of: "size", size: "() => (size ??= spec.name.split(\"\") as unknown as number)" },
+  "a size of a function that reads a map of the module": { ...PACKED, of: "size", json: JSON_OF.replace("LABELS[k]", "NAMES.get(k)") + " const NAMES = new Map<string, string>(); export const nameIt = (k: string) => NAMES.set(k, k);" },
+  "a size of a function that writes to a map of the module": { ...PACKED, of: "size", json: JSON_OF.replace("return {", "NAMES.set(String(brief.to), 1); return {") + " const NAMES = new Map<string, number>();" },
+  "a size of a function that counts": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "++count") + " let count = 0;" },
+  "a size of a function that asks for the time": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "new Date().getTime()") },
+  "a size of a function that draws": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "Math.random()") },
+  "a size of a function that calls one that draws": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "drawn()") + " const drawn = () => Math.random();" },
+  "a size of a function that writes to what it is given": { ...PACKED, of: "size", json: JSON_OF.replace("return {", "brief.more = \"x\"; return {") },
+  "a size of a function that calls what it is given": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "(of as { go: () => number }).go()") },
+  "a size of a function that takes a function out of it": { ...PACKED, of: "size", json: JSON_OF.replace("const out", "const { go } = of as { go: () => number }; const n = go(); void n; const out") },
+  "a size of a factory that a call calls too": { ...PACKED, of: "size", use: 'const own = defineTool({ name: "own", about: String(ctx.db), input: { to: "x" }, access: {} }); void own.size();' },
+  "a size of a part that a call writes to": { ...PACKED, of: "size", first: "const fields = keep(spec.fields); const brief = (spec.brief ?? {}) as Record<string, string>;", stopped: "((brief.last = turn.who.id), false)" },
+  "a size of a part that a call writes to by the object": { ...PACKED, of: "size", first: "const fields = keep(spec.fields); const brief = (spec.brief ?? {}) as Record<string, string>;", stopped: "((spec.brief!.last = turn.who.id), false)" },
+  "a size of a part with an accessor": { ...PACKED, of: "size", first: "const fields = keep(spec.fields); const brief = (spec.brief ?? {}) as Record<string, string>;", find: `(${SPEC0}, brief: { get to() { return String(Date.now()); } } })` },
+  "two sizes that are made in one": { of: "size", first: "let other: number | undefined;", size: "() => (size ??= other ??= spec.name.length)" },
+  "a size by a key that is computed": { of: "size", size: "() => (size ??= String((spec as any)[process.pid ? \"name\" : \"about\"]).length)" },
+};
+describe("has an item, and the query stays async", () => {
+  it.each(Object.entries(STAYS))("%s", (_name, { of, ...c }) => {
+    const p = { ...PARTS, ...c };
+    const r = migrateFiles({ "tools.ts": TOOLS(p), "b.ts": `import { query, type QueryCtx } from "./_generated/server";\nimport { defineTool, type Input, type Spec, type Who } from "./tools";\n${LEND(p)}export const see = query({ args: {}, handler: async (ctx: QueryCtx) => { ${USE(p)} } });\n` });
+    expect(manualOf(r).filter((m) => m.startsWith("module-state")).join("\n")).toContain(`\`${of}\` outlives a call`);
+    expect(manualOf(r).join("\n")).toMatch(/query see stays async because it uses/);
+  });
+});

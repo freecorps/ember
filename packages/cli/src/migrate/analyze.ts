@@ -631,6 +631,30 @@ export class Analysis {
     return f && this.candidates.get(f)?.mixed && !this.reachesCopy(e) ? undefined : f;
   }
   /**
+   * The same, of a member that may be another (member-writes.ts): the one that is declared there, and in `more` whether an object
+   * that goes by the same type has its own. For who looks itself at what is put there: `functionOf` says that it is not known.
+   */
+  declaredFn(e: ts.Expression): { f: FnNode; more: boolean } | undefined {
+    const x = skipOuter(e);
+    const f = this.functionOf(x);
+    const d = !f && ts.isPropertyAccessExpression(x) ? this.declOf(x.name) : undefined;
+    const again = d && this.memberWrites.of(d);
+    const own = again ? this.fnOfDecl(d) : f;
+    return own && { f: own, more: !!again?.hasOther };
+  }
+  /**
+   * Every function that a call of `e` may run, for who must not miss one: `functionOf`, what a callback parameter is given, those of
+   * a record, and those that a member may be (`declaredFn`). None where nothing says that it is the app's; undefined when it is, and
+   * one of them is not seen.
+   */
+  mayRun(e: ts.Expression): readonly FnNode[] | undefined {
+    const x = skipOuter(e);
+    const f = this.functionOf(x);
+    const all = f ? [f] : (this.handedTo(x) ?? this.heldAt(x));
+    const d = !all && ts.isPropertyAccessExpression(x) ? this.declOf(x.name) : undefined;
+    return all ?? (d && this.memberWrites.of(d) ? this.memberWrites.insteadOf(d) : []);
+  }
+  /**
    * Whether what `e` names is replaced by the synchronous copy, where `e` is a helper that actions call too: its own name is,
    * and a use of it inside a function that converts. `R.open` of `const R = { open: check }` is not: `check` there is the
    * one that actions call, which stays async.
@@ -1839,10 +1863,14 @@ export class Analysis {
    * The type of a callback that returns a Promise: written there (`promiseFn`), or that of a member (`Checks["book"]`), which
    * goes with the function: of `type Checks = ReturnType<typeof checks>`, or a type that is written for it (written-types.ts).
    */
-  isCallback(t: ts.TypeNode | undefined): boolean {
+  isCallback(t: ts.TypeNode | undefined, depth = 0): boolean {
     if (!t || promiseFn(t)) return !!t;
-    const [of, ...more] = (ts.isUnionTypeNode(t) ? [...t.types] : [t]).filter((x) => x.kind !== ts.SyntaxKind.UndefinedKeyword);
-    if (!of || more.length || !ts.isIndexedAccessTypeNode(of)) return false;
+    const [of, ...more] = (ts.isUnionTypeNode(t) ? [...t.types] : [t]).filter((x) => !isNone(x));
+    if (!of || more.length) return false;
+    // (`type MayBook = Checks["book"]`, and `Checks["book"] | null`.)
+    const d0 = ts.isTypeReferenceNode(of) && !of.typeArguments && ts.isIdentifier(of.typeName) && depth < 4 ? this.declOf(of.typeName) : undefined;
+    if (d0 && ts.isTypeAliasDeclaration(d0) && !d0.typeParameters && this.inProject(d0) && !promiseFn(d0.type)) return this.isCallback(d0.type, depth + 1);
+    if (!ts.isIndexedAccessTypeNode(of)) return false;
     const [s, ...others] = this.checker.getTypeFromTypeNode(of).getCallSignatures();
     const d = s && !others.length ? s.declaration : undefined;
     return !!d && this.inProject(d) && (isFnNode(d) || ts.isMethodSignature(d) || ts.isFunctionTypeNode(d)) && !!this.checker.getPropertyOfType(this.checker.getApparentType(s!.getReturnType()), "then");
@@ -1862,7 +1890,7 @@ export class Analysis {
   }
   /** What keeps a function handed over as a callback from being synchronous (undefined: nothing). */
   callbackBlock(arg: ts.Expression | undefined, depth = 0): Klass | undefined {
-    if (!arg || !isGiven(arg)) return undefined;
+    if (!arg || !isGiven(arg) || skipOuter(arg).kind === ts.SyntaxKind.NullKeyword) return undefined;
     const own = this.callbackParam(arg);
     if (own) return own.c.mixed ? (this.sync.has(own.c.node) ? undefined : { k: "promise", why: this.asyncFnWhat(own.c.node), root: { kind: "async-function", at: arg, decl: own.c.node } }) : this.siteBlock(own.c, own.p, depth + 1);
     const fns = this.callbacksOf(arg);
@@ -1892,7 +1920,7 @@ export class Analysis {
       const call = ts.isCallExpression(callee.parent) && callee.parent.expression === callee && !callee.parent.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? callee.parent : undefined;
       if (!call) return undefined;
       const arg = isGiven(call.arguments[i]) ? call.arguments[i] : own.p.initializer; // (`fn = load`: of a call that gives none)
-      if (!arg) continue;
+      if (!arg || skipOuter(arg).kind === ts.SyntaxKind.NullKeyword) continue;
       const more = this.callbacksOf(arg) ?? this.handedTo(arg, depth + 1);
       if (!more) return undefined;
       out.push(...more);
@@ -2999,7 +3027,8 @@ export class Analysis {
     const stays = (why: string): Klass | undefined => (ts.isCallExpression(this.madeOf(callee.expression)) ? { k: "promise", why: `\`.${callee.name.text}()\` on \`${norm(callee.expression, 60)}\`, with ${why}: that is a value once synchronous, and has no \`.${callee.name.text}\`. Await it, and go on with what it gives`, root: { kind: "promise-method", at: e.expression } } : undefined);
     if (e.arguments.length !== 1) return stays(`${e.arguments.length} arguments`);
     if (returnedInTry(e)) return { k: "promise", why: `\`.${callee.name.text}()\` returned inside \`try\` (its rejection skips the \`catch\`; rewritten, the error would reach it)`, root: { kind: "promise-method", at: e.expression } };
-    const h = this.callbackOf(e.arguments[0]!);
+    // (`p.then(may)`, of one that may be none, is `p` then: only one that is there.)
+    const h = this.namedCallback(e.arguments[0]!);
     if (!h) return stays("a callback that is not known here");
     const c = this.candidateOf(h);
     if (c) return this.sync.has(h) ? { k: "sync" } : { k: "promise", why: `the \`.${callee.name.text}\` callback ${this.cascadeWhat(c)}`, io: c.blockers.some((b) => b.io), via: c };
@@ -3014,8 +3043,17 @@ export class Analysis {
     for (let i = 0; i < 8 && ts.isIdentifier(x); i++) x = skipOuter(this.constInit(x) ?? x);
     return x;
   }
-  /** The function a callback argument is: inline, or a function by (plain) name. */
+  /**
+   * The function a callback argument is: inline, a function by its name, or the only one that a member or a name may hold
+   * (`ids.map(input.may)`, of `input: { may: Checks["book"] | null }`), wherever it is written. It may be none there.
+   */
   callbackOf(e: ts.Expression): FnNode | undefined {
+    const f = this.namedCallback(e);
+    if (f) return f;
+    const [one, ...others] = this.heldCallbacks(e) ?? [];
+    return others.length ? undefined : one;
+  }
+  private namedCallback(e: ts.Expression): FnNode | undefined {
     const x = skipOuter(e);
     if (isFnNode(x)) return x;
     if (ts.isIdentifier(x)) return this.functionOf(x);
@@ -3029,11 +3067,16 @@ export class Analysis {
    * checks(ctx).book : undefined;`, `may ?? checks(ctx).book`. (Not one that is a parameter: `handedTo`.)
    */
   callbacksOf(e: ts.Expression): FnNode[] | undefined {
-    const f = this.callbackOf(e);
-    if (f) return [f];
+    const f = this.namedCallback(e);
+    return f ? [f] : this.heldCallbacks(e);
+  }
+  private readonly heldBy = new Map<ts.Expression, FnNode[] | null>();
+  private heldCallbacks(e: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(e);
-    if (this.callbackParam(x) || !(ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isConditionalExpression(x) || ts.isBinaryExpression(x))) return undefined;
-    const all = this.callers.records.calledAt(x);
+    if (this.typeless || this.callbackParam(x) || !(ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isConditionalExpression(x) || ts.isBinaryExpression(x))) return undefined;
+    let held = this.heldBy.get(x);
+    if (held === undefined) this.heldBy.set(x, (held = this.callers.records.calledAt(x) ?? null));
+    const all = held ?? undefined;
     // (Of one that actions call too, what is handed over is the one that stays asynchronous.)
     return all?.some((y) => this.candidates.get(y)?.mixed) ? undefined : all;
   }
@@ -3805,6 +3848,7 @@ export class Analysis {
     } else if (this.classifyLet(d.name, 0)?.k !== "sync" || !this.held.isPromise(d)) return;
     const plan = array ? null : this.held.slot(d);
     if (plan && typeof plan !== "string" && plan.has) return this.hasEdits(d, plan.has, e, count);
+    if (plan && typeof plan !== "string" && plan.box) return this.boxEdits(plan.box, e, count);
     const filled = array ? this.held.filledOf(d.name) : undefined;
     const thunks = filled && this.held.runAllOf(filled.all)?.filled.has(d) && d.type ? (ts.isArrayTypeNode(d.type) ? d.type.elementType : (d.type as ts.TypeReferenceNode).typeArguments![0]!) : undefined;
     if (d.type) this.unpromise(d.type, e, !!plan && typeof plan !== "string" && plan.nulls.length > 0);
@@ -3830,7 +3874,6 @@ export class Analysis {
     for (const r of plan.reads) e.replace(at(r), r.end, ts.isShorthandPropertyAssignment(r.parent) ? `${d.name.text}: ${d.name.text} ?? null` : `(${d.name.text} ?? null)`);
     count("presence test of a held Promise → === undefined");
   }
-  /** `const hit = cache.get(key); if (hit) return hit` → `if (cache.has(key)) return hit as Item`. */
   /** Not `keepEdits`' to write: the types of a cache of `Kept`s, and the names of its entries. */
   private isKeptAs(n: ts.VariableDeclaration | ts.AsExpression | ts.SatisfiesExpression): boolean {
     return this.caches.all.some((c) => !c.fail && c.keep && (ts.isVariableDeclaration(n) ? c.keep.names.has(n) : [...c.keep.types].some((t) => t.pos >= n.type.pos && t.end <= n.type.end)));
@@ -3863,6 +3906,21 @@ export class Analysis {
       }
     }
   }
+  /** `(p ??= load())` → `(p ??= { value: load() }).value`, and `Promise<Item> | undefined` → `{ value: Item } | undefined`. */
+  private boxEdits({ at, types }: NonNullable<SlotPlan["box"]>, e: Edits, count: (what: string) => void): void {
+    for (const t of types) {
+      const arg = t.typeArguments![0]!;
+      e.replace(t.getStart(), arg.getStart(), "{ value: ");
+      e.replace(arg.end, t.end, " }");
+    }
+    const isIn = ts.isParenthesizedExpression(at.parent) && !ts.isAwaitExpression(at.parent.parent); // (`await (…)` goes with its own)
+    e.insert(at.right.getStart(), "{ value: ");
+    e.insert(at.right.end, isIn ? " }" : " }).value");
+    if (isIn) e.insert(at.parent.end, ".value");
+    else e.insert(at.getStart(), "(");
+    count("held Promise asked for with ??= → { value }");
+  }
+  /** `const hit = cache.get(key); if (hit) return hit` → `if (cache.has(key)) return hit as Item`. */
   private hasEdits(d: ts.VariableDeclaration, plan: NonNullable<SlotPlan["has"]>, e: Edits, count: (what: string) => void): void {
     if (d.type) this.unpromise(d.type, e);
     const name = d.name.getText();
@@ -4311,3 +4369,5 @@ export class Analysis {
 }
 /** An argument that is there: not `undefined`, by its name. */
 export const isGiven = (e: ts.Expression | undefined): boolean => !!e && !(ts.isIdentifier(skipOuter(e)) && (skipOuter(e) as ts.Identifier).text === "undefined");
+/** `undefined`, `null`: what a type says beside the one that is meant. */
+export const isNone = (t: ts.TypeNode): boolean => t.kind === ts.SyntaxKind.UndefinedKeyword || (ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword);
