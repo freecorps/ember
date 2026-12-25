@@ -99,7 +99,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
+import { heldBack, renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -1221,7 +1221,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
     const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
     return identity ? outsideIdentity(identity) : null;
-  }, () => [...this.attachments.values()].map((a) => a.token));
+  }, () => [...this.attachments.values()].map((a) => a.token), (token, renewal) => this.cfg.auth?.shardOf?.(token, renewal));
   /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
   private readonly renewingEarly = new Set<string>();
   /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
@@ -8206,7 +8206,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const server = pair[1];
     const sid = crypto.randomUUID();
     if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
-    this.ctx.acceptWebSocket(server, [`sid:${sid}`]);
+    // The client's address goes with the socket as a tag, which a hibernation keeps: the auth hook counts by it (`EmberAuthVerifyOptions.client`).
+    const from = request.headers.get("cf-connecting-ip");
+    this.ctx.acceptWebSocket(server, [`sid:${sid}`, ...(from && from.length <= 64 ? [`ip:${from}`] : [])]);
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -8372,7 +8374,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
-          const v = await this.verifyToken(msg.token);
+          const v = await this.verifyToken(msg.token, ws);
           if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
@@ -8489,7 +8491,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // `token: null` = sign out: the socket continues anonymously.
         let identity: Identity | null = null;
         if (msg.token !== null) {
-          const v = await this.verifyToken(msg.token);
+          const v = await this.verifyToken(msg.token, ws);
           if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
@@ -8760,17 +8762,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * it (#217 b4: the refusal says so, and the client asks for a fresh token); `unavailable` when it could not be checked
    * (the hook threw), which says nothing about the token (#424).
    */
-  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
+  private async verifyToken(token: string, ws: WebSocket): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
     try {
-      const verified = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
+      const client = this.ctx.getTags(ws).find((t) => t.startsWith("ip:"))?.slice(3);
+      const verified = (await hook.verify(token, { waitUntil: this.waitUntil, ...(client ? { client } : {}) })) ?? null;
       const identity = verified && outsideIdentity(verified);
       if (isExpired(identity)) return { identity: null, revoked: false };
       if (this.isRevoked(identity)) return { identity: null, revoked: true };
       return { identity: identity && kept(identity), revoked: false };
     } catch (e) {
-      console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
+      // (One that the hook holds back is as many as its client sends.)
+      if (heldBack(e) === null) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
       return { identity: null, revoked: false, unavailable: true };
     }
   }
