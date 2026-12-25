@@ -3,11 +3,11 @@
 
 import { useEffect, useState } from "react";
 import { api, ApiError, path } from "../api.ts";
-import { ago, fmtBytes, fmtNum, fmtTime, short } from "../format.ts";
+import { ago, blobBacklogText, fmtBytes, fmtNum, fmtTime, short } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, ConfirmDialog, Empty, Loading, Mono, Problem, Section, Stat, Table } from "../ui.tsx";
 import { catalogState, migrationState, statusPath } from "./health.tsx";
-import type { Bookmark, ShardRow, StatusBody } from "./types.ts";
+import type { BlobUsageBody, BlobWaiting, Bookmark, ShardRow, StatusBody } from "./types.ts";
 
 /** How long the filter waits after the last keystroke (each search is one D1 query; no shard is woken). */
 export const SHARD_SEARCH_DEBOUNCE_MS = 250;
@@ -112,6 +112,58 @@ interface Inspection {
   rows: { read: number; written: number };
   jobs: unknown[];
   bookmarks: number;
+  /** Bodies of `v.blob()` fields; null: the shard never had one. Absent from an older runtime. */
+  blobs?: BlobWaiting | null;
+}
+
+/** The bodies of `v.blob()` fields. What waits comes with the shard's counters; the numbers per table read a row for each body, so only on demand. */
+function Bodies({ scope, waiting, size }: { scope: { project: string; env: string; shard: string }; waiting: BlobWaiting; size: number | undefined }) {
+  const [count, setCount] = useState(false);
+  const usage = useApi<BlobUsageBody>(count ? path("/api/blobs", scope) : null);
+  const atLeast = usage.data?.atLeast ? "at least " : "";
+  return (
+    <Section
+      title="Bodies (v.blob())"
+      id="bodies"
+      actions={
+        <button type="button" onClick={() => (count ? usage.reload() : setCount(true))} disabled={usage.loading}>
+          {count ? "Count again" : "Count per table"}
+        </button>
+      }
+    >
+      {waiting.bytes * 2 > waiting.limit ? (
+        <div className={waiting.bytes >= waiting.limit * 0.9 ? "notice bad" : "notice"}>{blobBacklogText(waiting)}</div>
+      ) : (
+        <p className={waiting.lastError ? "bad small" : "muted small"}>
+          {waiting.bodies ? `${fmtNum(waiting.bodies)} wait for their copy to R2 (${fmtBytes(waiting.bytes)}), the oldest written ${ago(waiting.oldestAt)}` : "None waits for its copy to R2"}
+          {waiting.lastError ? `; ${waiting.lastError}` : "."}
+        </p>
+      )}
+      {usage.error ? (
+        <Problem error={usage.error} />
+      ) : usage.data ? (
+        <>
+          <Table
+            label="Bodies per table"
+            empty="No bodies."
+            cols={[{ h: "Table" }, { h: "Bodies", num: true }, { h: "Bytes", num: true }, { h: "In the shard", num: true }, { h: "Deleted, kept for a restore", num: true }]}
+            rows={usage.data.tables.map((t) => [
+              <Mono>{t.table}</Mono>,
+              `${atLeast}${fmtNum(t.bodies)}`,
+              `${atLeast}${fmtBytes(t.bytes)}`,
+              `${fmtNum(t.hereBodies)} · ${fmtBytes(t.hereBytes)}`,
+              `${fmtNum(t.goneBodies)} · ${fmtBytes(t.goneBytes)}`,
+            ])}
+          />
+          <p className="muted small">
+            The rest is in R2. The shard's own database has {fmtBytes(size)}.{usage.data.atLeast ? " Only the first 100,000 files and bodies were counted." : ""}
+          </p>
+        </>
+      ) : count ? (
+        <Loading />
+      ) : null}
+    </Section>
+  );
 }
 
 function ShardDetail({ project, env, shard }: { project: string; env: string; shard: string }) {
@@ -211,6 +263,7 @@ function ShardDetail({ project, env, shard }: { project: string; env: string; sh
           </dl>
         )}
       </Section>
+      {i?.blobs && <Bodies scope={scope} waiting={i.blobs} size={st?.databaseSize} />}
       <Section
         title="Bookmarks"
         id="bookmarks"

@@ -223,6 +223,7 @@ Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, buildWeight, 
 Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2E in `docs/spikes/remote/files-e2e.md`).
 
 - `v.file()` stores a `storageId` (`_storage_<ULID>`). Each shard's `_files` system table holds `{sha256, size, contentType, refcount, state (pending|ready|deleting|failed), key, createdAt}`.
+- `v.blob()` ([#244](design/blob-fields.md)) is for text and bytes that a mutation has in hand: written in its transaction, copied to `b/…` after the commit, and named by a reference in the document. What follows is about `v.file()`.
 - **Per-shard keys and dedup:** `f/<base64url(shard)>/<sha256>`. Content is content-addressed and deduplicated **within the shard**, not across shards. Each shard owns its prefix, so the local refcount is the entire truth and GC needs no global registry or cross-shard coordination. The trade-off is storing identical content twice if uploaded to different shards.
 - **Upload:**
   - `ctx.storage.generateUploadUrl({contentType?, size?, sha256?, multipart?})` runs inside the mutation, which is synchronous. Therefore SigV4 signing is pure synchronous JS, verified against AWS test vectors and WebCrypto.

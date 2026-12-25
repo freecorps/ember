@@ -10,7 +10,6 @@ import { cleanup, sampleProject } from "./helpers.ts";
 
 const SCHEMA = (field: string) => `import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 export default defineSchema({
-  ${field === "blob" ? "unfinishedBlobs: true," : ""}
   tables: { pages: defineTable({ title: v.string(), html: v.${field}(), drafts: v.optional(v.array(v.${field}())) }) },
 });
 `;

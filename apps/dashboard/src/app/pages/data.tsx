@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError, path } from "../api.ts";
-import { fmtNum, text } from "../format.ts";
+import { fmtBytes, fmtNum, text } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, ConfirmDialog, Dialog, Empty, JsonView, Loading, Mono, Problem, Table } from "../ui.tsx";
 import type { SchemaTable, Shape } from "./types.ts";
@@ -47,6 +47,7 @@ export function shapeText(s: Shape): string {
 export function template(s: Shape): unknown {
   switch (s.kind) {
     case "string":
+    case "blob":
       return "";
     case "number":
       return 0;
@@ -228,6 +229,56 @@ function refOf(shape: Shape | undefined): { kind: "id"; table: string } | { kind
   return null;
 }
 
+type Body = { path: string; id: string; size: number };
+/** Whether a `v.blob()` field can stand in a value of this shape. */
+const hasBlob = (s: Shape): boolean =>
+  s.kind === "blob" || (s.kind === "object" ? Object.values(s.fields).some((f) => hasBlob(f.shape)) : s.kind === "array" ? hasBlob(s.item) : s.kind === "record" ? hasBlob(s.value) : s.kind === "union" && s.members.some(hasBlob));
+/** The `v.blob()` bodies in `value`, by the shape of its table. */
+function bodiesIn(shape: Shape, value: unknown, at = ""): Body[] {
+  if (!value || typeof value !== "object") return [];
+  const of = (key: string) => (at ? `${at}.${key}` : key);
+  const v = value as Record<string, unknown>;
+  if (shape.kind === "blob") return typeof v.id === "string" && typeof v.size === "number" ? [{ path: at, id: v.id, size: v.size }] : [];
+  if (shape.kind === "object") return Object.entries(shape.fields).flatMap(([k, f]) => bodiesIn(f.shape, v[k], of(k)));
+  if (shape.kind === "record") return Object.entries(v).flatMap(([k, x]) => bodiesIn(shape.value, x, of(k)));
+  if (shape.kind === "array") return Array.isArray(value) ? value.flatMap((x, i) => bodiesIn(shape.item, x, `${at}[${i}]`)) : [];
+  // Each place once, whichever members have it.
+  if (shape.kind === "union") return [...new Map(shape.members.flatMap((m) => bodiesIn(m, value, at)).map((b) => [b.path, b])).values()];
+  return [];
+}
+
+/** One body: its size, and its content once asked for, as text in a box. It is never rendered. */
+function BodyView({ scope, body }: { scope: { project: string; env: string; shard: string }; body: Body }) {
+  const [content, setContent] = useState<{ text: string; bytes: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const load = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const { blob, type } = await api.blob(path("/api/blobs/body", { ...scope, id: body.id }));
+      setContent({ text: await blob.text(), bytes: type !== "text/plain" });
+    } catch (e) {
+      setError(e as ApiError);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="body-view">
+      <p>
+        <Mono>{body.path}</Mono> <span className="muted">blob · {fmtBytes(body.size)}</span>{" "}
+        <button type="button" className="small" onClick={() => (content ? setContent(null) : void load())} disabled={busy} aria-label={`${content ? "Hide" : "Load"} the body of ${body.path}`}>
+          {content ? "Hide" : busy ? "Loading…" : "Load body"}
+        </button>
+      </p>
+      {error && <Problem error={error} />}
+      {content?.bytes && <p className="muted small">Written as bytes, shown as if they were UTF-8 text.</p>}
+      {content && <textarea className="editor" readOnly value={content.text} spellCheck={false} rows={12} aria-label={`Body of ${body.path}`} />}
+    </div>
+  );
+}
+
 interface RowLinks {
   project: string;
   env: string;
@@ -243,7 +294,15 @@ function Cell({ value, field, links }: { value: unknown; field: string; links?: 
     return info ? <E2eeBadge info={info} /> : <span className="muted">—</span>;
   }
   if (field.startsWith("_bi_")) return <span className="muted" title="Blind index (HMAC of an encrypted field): not the value">blind index</span>;
-  const ref = links ? refOf(links.fields[field]?.shape) : null;
+  const shape = links?.fields[field]?.shape;
+  const [body] = shape ? bodiesIn(shape, value, field) : [];
+  if (body?.path === field)
+    return (
+      <span className="muted" title={`${body.id}: open the document to load it`}>
+        blob · {fmtBytes(body.size)}
+      </span>
+    );
+  const ref = refOf(shape);
   if (ref && typeof value === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(value)) {
     const to =
       ref.kind === "id"
@@ -617,6 +676,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
         <EditorDialog
           title={`New document in ${table.name}`}
           initial={template(table.document) as Doc}
+          {...(hasBlob(table.document) ? { note: BLOB_NOTE } : {})}
           save={(doc) => api.post<{ value: string }>("/api/doc/insert", { project, env, shard, table: table.name, doc }).then((r) => r.value)}
           onClose={() => setCreating(false)}
           onSaved={(id) => {
@@ -746,7 +806,7 @@ function DocDialog({
       <EditorDialog
         title={`Edit ${id}`}
         initial={sealed ? Object.fromEntries(Object.entries(withoutSystem(doc)).filter(([k]) => !isE2eeField(k))) : withoutSystem(doc)}
-        {...(sealed ? { check: (d: Doc) => e2eeEditProblem(table, d), note: "🔒 Encrypted document: only its clear fields are shown and editable; the envelope is kept as it is." } : {})}
+        {...(sealed ? { check: (d: Doc) => e2eeEditProblem(table, d), note: "🔒 Encrypted document: only its clear fields are shown and editable; the envelope is kept as it is." } : hasBlob(table.document) ? { note: BLOB_NOTE } : {})}
         save={(d) => api.post<{ value: Doc }>("/api/doc/replace", { project, env, shard, table: table.name, id, doc: sealed ? { ...d, ...kept } : d }).then((r) => r.value)}
         onClose={() => setEditing(false)}
         onSaved={(d) => {
@@ -766,6 +826,9 @@ function DocDialog({
             </p>
           )}
           <JsonView value={shown(doc)} />
+          {bodiesIn(table.document, doc).map((b) => (
+            <BodyView key={b.path} scope={{ project, env, shard }} body={b} />
+          ))}
         </div>
         {s.isAdmin && !readOnlyIn(table, shard) && (
           <footer className="dialog-foot">
@@ -810,6 +873,8 @@ function DocDialog({
     </>
   );
 }
+
+const BLOB_NOTE = 'A stored v.blob() field shows as { id, size }. Leave it so to keep its body, or put a string (or {"$bytes": "<base64>"}) in its place to write a new one.';
 
 /** JSON editor for a document (tagged JSON: {"$int64": "1"}, {"$bytes": "<base64>"}). The engine validates on save. */
 function EditorDialog({

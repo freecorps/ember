@@ -63,6 +63,15 @@ describe("ember shards", () => {
     expect([bytes(0), bytes(1536), bytes(5 * 1024 ** 3)]).toEqual(["0 B", "1.5 KiB", "5.0 GiB"]);
   });
 
+  it("inspect: v.blob() bodies that wait for their copy, and since when; nothing about them in a shard without any", async () => {
+    const w = fakeWorker();
+    const r = await inspectShard({ url: "http://127.0.0.1:8787", adminToken: "adm", fetch: w.fetchImpl }, "org:acme");
+    expect([r.live!.blobs, formatShardReport(r)]).toEqual([null, expect.not.stringMatching(/bodies/)]);
+    const text = (blobs: object) => /^  bodies .*$/m.exec(formatShardReport({ ...r, live: { ...r.live!, blobs: { bodies: 0, bytes: 0, oldestAt: null, limit: 1024 ** 3, lastError: null, ...blobs } } }))![0];
+    expect(text({})).toBe("  bodies      no v.blob() body waits for its copy to R2");
+    expect(text({ bodies: 2, bytes: 2048, oldestAt: 1_790_000_000_000, lastError: "copy to R2: down" })).toMatch(/^  bodies      2 v\.blob\(\) bodies wait for the copy to R2 \(2\.0 KiB of 1\.0 GiB, past which they are refused\), the oldest since 20.*; copy to R2: down$/);
+  });
+
   it("inspect: size, versions, tables, jobs and subscriptions from the existing admin endpoints", async () => {
     const w = fakeWorker();
     const r = await inspectShard({ url: "http://127.0.0.1:8787", adminToken: "adm", fetch: w.fetchImpl }, "org:acme");

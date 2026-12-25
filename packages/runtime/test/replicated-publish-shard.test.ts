@@ -382,7 +382,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(45); // level 45: projections in the index buckets (#249)
+    expect(caps.level).toBe(47); // level 47: how many v.blob() bodies each table has (#244)
     expect(caps.features).toContain("replicas/publish");
   });
 });

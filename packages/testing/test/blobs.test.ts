@@ -4,7 +4,7 @@ import { actionGeneric, componentBuilders, defineApp, defineComponent, defineSch
 import { describe, expect, test } from "vitest";
 import { emberTest } from "../src/index.ts";
 
-const own = defineSchema({ unfinishedBlobs: true, tables: { docs: defineTable({ body: v.blob() }) } });
+const own = defineSchema({ tables: { docs: defineTable({ body: v.blob() }) } });
 const c = componentBuilders<typeof own>();
 const store = defineComponent({
   name: "store",
@@ -16,7 +16,7 @@ const store = defineComponent({
     },
   },
 });
-const schema = defineSchema({ unfinishedBlobs: true, tables: { pages: defineTable({ title: v.string(), html: v.blob() }) } });
+const schema = defineSchema({ tables: { pages: defineTable({ title: v.string(), html: v.blob() }) } });
 const pages = {
   save: mutationGeneric({ args: { title: v.string(), html: v.blob() }, handler: ((ctx: any, a: any) => ctx.db.insert("pages", a)) as never }),
   get: queryGeneric({ args: { id: v.string() }, handler: ((ctx: any, { id }: any) => ctx.db.get(id)) as never }),

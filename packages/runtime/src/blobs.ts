@@ -1,9 +1,14 @@
 // Where the bodies of `v.blob()` fields go after their write (docs/design/blob-fields.md §5): the copy to R2, and the collection
 // of those that no document holds any more. Two rules keep a body from being lost. Its bytes leave the shard only in the
 // transaction that says R2 has them, after R2 said so. Its object is deleted only while its row says that nothing refers to it,
-// and has said so for the whole grace; no write can take such a body back (§2). The statements are server `blob-bodies.ts`'s.
+// and has said so for the whole grace; no write can take back a body whose grace is over (§7, "When a body is gone"). The statements are server `blob-bodies.ts`'s.
+//
+// A restore brings rows back and no objects. So nothing is deleted, here or by the sweep of objects without a row, before the shard
+// has gone the whole grace without one: then no state that a restore can still bring back has a document with such a body (§7,
+// "Why a restore cannot land in between"). It counts from when this database first heard of each restore, not from when one was
+// asked for: it takes effect at the next start, whenever that is.
 
-import type { BlobBacklog, BlobBodies, WaitingBody } from "@freecorps/ember-server";
+import { EmberError, type BlobBacklog, type BlobBodies, type WaitingBody } from "@freecorps/ember-server";
 import { withTimeout } from "./directory-merge.ts";
 
 export const BLOB_MOVER = {
@@ -26,13 +31,28 @@ export const BLOB_MOVER = {
 };
 
 export type BlobBucket = {
-  put(key: string, bytes: Uint8Array, o: { sha256: ArrayBuffer }): Promise<unknown>;
+  put(key: string, bytes: Uint8Array, o?: { sha256: ArrayBuffer }): Promise<unknown>;
   delete(keys: string[]): Promise<unknown>;
+  list(o: { prefix: string; cursor?: string }): Promise<{ objects: Array<{ key: string }>; truncated: boolean; cursor?: string }>;
 };
+/** What the shard knows of its own restores. */
+export interface BlobRestores {
+  /** Where the mark of each one is in R2 (`restoresPrefix`). */
+  prefix(): string;
+  /** The shard has a body, or its schema has a `v.blob()` field. */
+  mayHaveBlobs(): boolean;
+  /** One is being prepared, or takes effect at the next start. */
+  pending(): boolean;
+  /** Those of `nonces` that this database has not heard of are written down, as of `now`. In the caller's transaction. */
+  heard(nonces: readonly string[], now: number): void;
+  /** When the last one was finished or first heard of; null: none. */
+  lastAt(): number | null;
+}
 export interface BlobHost {
   readonly bodies: BlobBodies;
   readonly backlog: BlobBacklog;
   bucket(): BlobBucket | null;
+  readonly restores: BlobRestores;
   /** Not in a shard whose migration was refused: nothing is copied or deleted there, and the alarm goes on for the next deploy. */
   mayWrite(): boolean;
   transaction<T>(fn: () => T): T;
@@ -41,7 +61,11 @@ export interface BlobHost {
   /** Keeps the object for it. It never rejects. */
   background(p: Promise<void>): void;
   readonly stats: { blobsCopied: number; blobsCollected: number };
+  /** `ember dev`: a commit, a copy or a collection may have changed what the shard has. */
+  news?(): void;
 }
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** A wait that doubles with each failure, less up to a fifth. */
 class Backoff {
@@ -74,11 +98,24 @@ export class BlobMover {
   /** Bodies with a put that has not ended, also after its `timeoutMs`: it may still write the object. */
   private readonly putting = new Set<string>();
 
+  /** Why the last put and the last collection failed, until one goes well. For whoever inspects the shard. */
+  private copyError: string | null = null;
+  private collectError: string | null = null;
+  get lastError(): string | null {
+    return this.copyError ?? this.collectError;
+  }
+
   /** `nextDueAt` as last read; undefined: read it again. */
   private due: number | null | undefined = undefined;
   private readonly again = new Backoff(() => BLOB_MOVER.collectRetryMs, () => BLOB_MOVER.collectMaxMs);
   /** Bodies whose objects are being deleted, until R2 has answered: nothing may write one of these objects or rows. */
   private readonly collecting = new Set<string>();
+
+  /** Until then nothing is deleted, for the restores this database knows of; undefined: read it again. */
+  private heldUntil: number | undefined = undefined;
+  /** R2 was asked for the restores since this start (only this shard writes there, and a start follows), or is being asked. */
+  private listed = false;
+  private listing: Promise<void> | null = null;
 
   constructor(private readonly host: BlobHost) {}
 
@@ -87,9 +124,78 @@ export class BlobMover {
     this.due = undefined;
   }
 
-  /** Whether the object of `id` is being deleted. */
-  isCollecting(id: string): boolean {
-    return this.collecting.has(id);
+  /** A restore was finished. Those before it are asked for now: the database may not know them, and each one's wait starts when it does. */
+  restored(): void {
+    this.heldUntil = undefined;
+    const bucket = this.host.bucket();
+    if (bucket && this.host.restores.mayHaveBlobs()) this.host.background(this.hear(bucket).catch(() => undefined));
+  }
+
+  /**
+   * R2 hears of restore `nonce` before it is scheduled, or it must not be: the restored database has no trace of it until `restoreFinish`,
+   * and what was deleted a month ago is due there at once. The mark is never removed. Without bodies there is nothing to lose, and a
+   * state with some that this one follows had a mark of its own (blob-fields.md §7).
+   */
+  async markRestore(nonce: string): Promise<void> {
+    const bucket = this.host.bucket();
+    const { restores } = this.host;
+    if (!bucket) {
+      if (!restores.mayHaveBlobs()) return;
+      throw new EmberError("StorageError", "this shard has, or had, bodies of v.blob() fields and this deployment has no files bucket (resources.files in ember.json) to leave the mark of this restore in, without which bodies could be deleted after it; nothing was scheduled");
+    }
+    try {
+      await withTimeout(bucket.put(restores.prefix() + nonce, new Uint8Array(0)), BLOB_MOVER.timeoutMs, "R2 (put of a restore's mark)");
+    } catch (e) {
+      const why = messageOf(e);
+      if (!restores.mayHaveBlobs()) return console.warn(`ember: R2 did not take the mark of a restore (this shard has no v.blob() bodies): ${why}`);
+      throw new EmberError("StorageError", `the files bucket did not take the mark of this restore, without which bodies of v.blob() fields could be deleted after it; nothing was scheduled, retry (${why})`);
+    }
+  }
+
+  private held(): number {
+    if (this.heldUntil === undefined) {
+      const last = this.host.restores.lastAt();
+      this.heldUntil = last === null ? 0 : last + this.host.bodies.graceMs;
+    }
+    return this.heldUntil;
+  }
+
+  /**
+   * Whether an object that no document holds may go now: until when not (`Infinity`: until the next start). Whoever is told 0 decides in
+   * the same turn; the delete itself may land at any time after that. Rejects when R2 does not say which restores there were.
+   */
+  async restoreHold(bucket: BlobBucket): Promise<number> {
+    await this.hear(bucket);
+    if (this.host.restores.pending()) return Number.POSITIVE_INFINITY;
+    const until = this.held();
+    return until > Date.now() ? until : 0;
+  }
+
+  /** The restores that R2 has a mark of are known here from now on. */
+  private hear(bucket: BlobBucket): Promise<void> {
+    if (this.listed) return Promise.resolve();
+    return (this.listing ??= (async () => {
+      const { restores } = this.host;
+      const prefix = restores.prefix();
+      const nonces: string[] = [];
+      for (let cursor: string | undefined; ; ) {
+        const page = await withTimeout(bucket.list({ prefix, ...(cursor === undefined ? {} : { cursor }) }), BLOB_MOVER.timeoutMs, "R2 (list of this shard's restores)");
+        nonces.push(...page.objects.map((o) => o.key.slice(prefix.length)));
+        if (!page.truncated || page.cursor === undefined) break;
+        cursor = page.cursor;
+      }
+      if (nonces.length) this.host.transaction(() => restores.heard(nonces, Date.now()));
+      this.heldUntil = undefined;
+      this.listed = true;
+    })().finally(() => (this.listing = null)));
+  }
+
+  /** An import wrote rows: what was known of them is not so any more. */
+  imported(): void {
+    const { backlog } = this.host;
+    backlog.used = true;
+    backlog.bytes = undefined;
+    this.changed();
   }
 
   /** What this shard has, asked once in the life of the object: from then on each write of a body says so. */
@@ -115,8 +221,9 @@ export class BlobMover {
     // Also when the copy is done: to move the alarm costs a row, as the turn that finds nothing does.
     if (this.copyAt !== null) at.push(this.copyAt);
     if (backlog.used) {
+      this.host.news?.();
       if (this.due === undefined) this.due = bodies.nextDueAt();
-      if (this.due !== null) at.push(Math.max(this.due, this.again.until));
+      if (this.due !== null) at.push(Math.max(this.due, this.again.until, this.held()));
     }
     return at;
   }
@@ -140,6 +247,7 @@ export class BlobMover {
         this.copy()
           .catch((e: unknown) => {
             console.error("ember: the copy of v.blob() bodies to R2 failed (tried again later)", e);
+            this.copyError = `copy to R2: ${messageOf(e)}`;
             this.retry.failed();
             this.pause(this.retry.until);
           })
@@ -166,14 +274,14 @@ export class BlobMover {
   }
 
   /** What is left can only wait: for a pause, or for a put that hangs, whose end asks again (`put`). */
-  private rest(): void {
+  private rest(tried = true): void {
     const now = Date.now();
     const next: number[] = [];
     for (const [id, b] of this.failing) {
       if (this.putting.has(id)) continue;
+      if (b.until > now) next.push(b.until);
       // Its pause is over and it was not among those to try: it is gone.
-      if (b.until <= now) this.failing.delete(id);
-      else next.push(b.until);
+      else if (tried) this.failing.delete(id);
     }
     this.pause(Math.max(this.retry.until, Math.min(now + BLOB_MOVER.retryMaxMs, ...next)));
   }
@@ -185,7 +293,7 @@ export class BlobMover {
       const bucket = this.host.bucket();
       if (!bucket || !this.host.mayWrite()) return;
       const room = BLOB_MOVER.puts - this.putting.size;
-      if (room <= 0) return this.rest();
+      if (room <= 0) return this.rest(false);
       const rows = bodies.waiting(room, this.notNow());
       if (!rows.length) {
         if (bodies.isWaiting()) return this.rest();
@@ -193,6 +301,8 @@ export class BlobMover {
         backlog.waits = false;
         backlog.bytes = 0;
         this.failing.clear();
+        this.copyError = null;
+        this.host.news?.();
         return;
       }
       const results = await Promise.allSettled(rows.map((r) => this.put(bucket, r)));
@@ -205,6 +315,7 @@ export class BlobMover {
         b.failed();
       });
       const bad = results.find((r) => r.status === "rejected");
+      if (bad) this.copyError = `copy to R2: ${messageOf(bad.reason)}`;
       if (bad) console.error(`ember: ${rows.length - done.length} v.blob() bodies could not be copied to R2 (they stay in the shard, and are tried again)`, bad.reason);
       if (done.length) this.retry.went();
       else {
@@ -248,7 +359,20 @@ export class BlobMover {
     this.look();
     if (!backlog.used) return;
     this.due ??= bodies.nextDueAt();
-    if (this.due === null || this.due > now) return;
+    if (this.due === null || this.due > now || this.held() > now) return;
+    try {
+      const until = await this.restoreHold(bucket);
+      // One that is pending: this object is about to end, and the next one asks again.
+      if (until === Number.POSITIVE_INFINITY) this.again.failed();
+      if (until > 0) return;
+    } catch (e) {
+      console.error("ember: v.blob() bodies that no document holds are kept: R2 did not say whether this shard was restored (tried again later)", e);
+      this.collectError = `delete of bodies that no document holds: ${messageOf(e)}`;
+      this.again.failed();
+      return;
+    }
+    if (!this.host.bucket()) return;
+    // From here to the delete nothing else runs: what `restoreHold` said still holds.
     const due = bodies.due(now, BLOB_MOVER.collect);
     // A put that has not ended could write the object after its delete.
     const mine = due.filter((b) => !this.putting.has(b.id) && !this.collecting.has(b.id));
@@ -261,6 +385,8 @@ export class BlobMover {
     let held = false;
     try {
       if (keys.length) {
+        // Before R2 is asked (the output gate holds the request until this is stored): nothing refers to them again, whatever the next deploy's grace.
+        this.host.transaction(() => bodies.deleting(mine));
         const deleted = Promise.resolve(bucket.delete(keys));
         const ended = deleted.then(() => true, () => true);
         try {
@@ -274,8 +400,11 @@ export class BlobMover {
       }
       this.host.stats.blobsCollected += this.host.transaction(() => bodies.collected(mine));
       this.again.went();
+      this.collectError = null;
+      this.host.news?.();
     } catch (e) {
       console.error("ember: v.blob() bodies that no document holds could not be deleted (tried again later)", e);
+      this.collectError = `delete of bodies that no document holds: ${messageOf(e)}`;
       this.again.failed();
     } finally {
       if (!held) release();

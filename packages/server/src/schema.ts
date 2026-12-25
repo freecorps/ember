@@ -28,7 +28,7 @@ import {
   hasDefaults,
 } from "@freecorps/ember-values";
 import { aggregateKind } from "./aggregate.ts";
-import { checkTableBlobs, shapeHasBlobs } from "./blobs.ts";
+import { checkTableBlobs } from "./blobs.ts";
 import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocument, type E2eeManifest, type E2eeTableConfig } from "./e2ee.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import { textReadAsFile } from "./files.ts";
@@ -541,9 +541,6 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       if (prefixes.has(idPrefix)) throw new Error(`Tables ${prefixes.get(idPrefix)} and ${name} share the id prefix ${idPrefix}`);
       prefixes.set(idPrefix, name);
 
-      if (shapeHasBlobs(document) && options.unfinishedBlobs !== true) {
-        throw new Error(`Table ${name}: v.blob() is not ready yet (issue #244): its bodies would never leave the shard, and an export would leave them out. Use a v.file() field and ctx.storage.store`);
-      }
       // `.e2ee()` (e2ee.ts): checked first, so the index rules below know the encrypted fields.
       let e2ee: E2eeManifest | undefined;
       if (def.e2eeConfig !== undefined) {
@@ -699,8 +696,6 @@ export type SchemaOptions = {
   indexKinds?: IndexKind[];
   schemaValidation?: boolean;
   privateSql?: PrivateSql;
-  /** @internal For Ember's own tests, until `v.blob()` is finished (#244). An app that sets it loses its bodies at the next export. */
-  unfinishedBlobs?: boolean;
 };
 
 /**

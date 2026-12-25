@@ -2,7 +2,7 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { recountFiles } from "../src/rebuild.ts";
-import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES } from "../src/blobs.ts";
+import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES, deletedUpTo } from "../src/blobs.ts";
 import {
   createEngine,
   defineComponent,
@@ -15,19 +15,24 @@ import {
   queryGeneric as query,
   runLocalMutation,
   v,
+  BLOB_GRACE_MS,
+  BlobBodies,
+  blobKey,
+  makeId,
+  newImportKey,
+  newStorageId,
+  parseBlobKey,
   type EmberError,
-  type SchemaOptions,
+  type ImportBody,
   type SqlDriver,
 } from "../src/index.ts";
 
-const FLAG = { unfinishedBlobs: true } satisfies SchemaOptions;
 const SHARD = "org:acme";
 const BIG = "x".repeat(BLOB_KEEP_BYTES + 1);
 const any = v.unsafeAny;
 
 const note = { title: v.string(), body: v.blob(), more: v.optional(v.blob()), maybe: v.optional(v.union(v.null(), v.blob())) };
 const schema = defineSchema({
-  ...FLAG,
   tables: {
     notes: defineTable(note).index("by_title", ["title"]),
     parts: defineTable({ list: v.optional(v.array(v.object({ name: v.string(), data: v.blob() }))), by: v.optional(v.record(v.blob())), deep: v.optional(v.object({ maybe: v.union(v.null(), v.blob()), data: v.optional(v.blob()) })), any: v.optional(any()) }),
@@ -60,7 +65,7 @@ const functions = {
 };
 
 type Row = Record<string, unknown>;
-function setup(o: { functions?: Record<string, Record<string, unknown>>; driver?: SqlDriver; schema?: typeof schema; blobBacklogBytes?: number; triggers?: unknown; limits?: object } = {}) {
+function setup(o: { functions?: Record<string, Record<string, unknown>>; driver?: SqlDriver; schema?: typeof schema; blobBacklogBytes?: number; triggers?: unknown; limits?: object; storage?: { blobGraceMs?: number } } = {}) {
   const driver = o.driver ?? createNodeSqliteDriver();
   const now = { t: 1_700_000_000_000 };
   const engine = createEngine({
@@ -68,7 +73,7 @@ function setup(o: { functions?: Record<string, Record<string, unknown>>; driver?
     functions: { ...functions, ...o.functions } as never,
     driver,
     now: () => now.t,
-    storage: { shard: () => SHARD, signer: null, gcGraceMs: 1000, ...(o.blobBacklogBytes !== undefined && { blobBacklogBytes: o.blobBacklogBytes }) },
+    storage: { shard: () => SHARD, signer: null, gcGraceMs: 1000, ...(o.blobBacklogBytes !== undefined && { blobBacklogBytes: o.blobBacklogBytes }), ...o.storage },
     ...(o.triggers ? { triggers: o.triggers as never } : {}),
     ...(o.limits ? { limits: o.limits } : {}),
   });
@@ -589,11 +594,7 @@ describe("where the kind can stand (§8)", () => {
     }
     return "allowed";
   };
-  const one = (table: any, extra: object = {}) => refusal(() => defineSchema({ ...FLAG, tables: { notes: table, other: defineTable({ x: v.number() }) }, ...extra }));
-
-  test("nowhere without the internal flag", () => {
-    expect(refusal(() => defineSchema({ tables: { notes: defineTable(note) } }))).toMatch(/Table notes: v\.blob\(\) is not ready yet/);
-  });
+  const one = (table: any, extra: object = {}) => refusal(() => defineSchema({ tables: { notes: table, other: defineTable({ x: v.number() }) }, ...extra }));
 
   test.each([
     ["an index", () => defineTable(note).index("by_body", ["body"])],
@@ -601,7 +602,7 @@ describe("where the kind can stand (§8)", () => {
     ["a search filter", () => defineTable(note).searchIndex("s", { searchField: "title", filterFields: ["body"] } as never)],
     ["an aggregate", () => defineTable(note).aggregate("a", { by: ["body"] } as never)],
   ])("%s that reads it is refused, and says the field", (_, table) => {
-    expect(refusal(() => defineSchema({ ...FLAG, tables: { notes: table() } } as never))).toMatch(/\bbody\b/);
+    expect(refusal(() => defineSchema({ tables: { notes: table() } } as never))).toMatch(/\bbody\b/);
   });
 
   test("a replicated table, two types in one place, an encrypted field", () => {
@@ -621,7 +622,7 @@ describe("where the kind can stand (§8)", () => {
   });
 
   test("a union table writes the body of the variant that has it", () => {
-    const u = defineSchema({ ...FLAG, tables: { ...schema.tables, notes: defineTable(v.union(v.object({ kind: v.literal("a"), body: v.blob() }), v.object({ kind: v.literal("b"), text: v.string() }))) } } as never) as unknown as typeof schema;
+    const u = defineSchema({ tables: { ...schema.tables, notes: defineTable(v.union(v.object({ kind: v.literal("a"), body: v.blob() }), v.object({ kind: v.literal("b"), text: v.string() }))) } } as never) as unknown as typeof schema;
     const t = setup({ schema: u });
     const id = t.insert({ kind: "a", body: "x" });
     expect(t.stored(t.get(id).body.id)?.in).toBe("kept");
@@ -633,7 +634,7 @@ describe("where the kind can stand (§8)", () => {
   test("a component's table", () => {
     const store = defineComponent({
       name: "store",
-      schema: defineSchema({ ...FLAG, tables: { docs: defineTable({ body: v.blob() }) } }),
+      schema: defineSchema({ tables: { docs: defineTable({ body: v.blob() }) } }),
       functions: { lib: { put: mutation({ args: { body: v.blob() }, handler: ((ctx: any, { body }: any) => ctx.db.get(ctx.db.insert("docs", { body })).body) as never }) } },
     } as never);
     expect(store).toBeDefined();
@@ -641,7 +642,7 @@ describe("where the kind can stand (§8)", () => {
 });
 
 describe("migrations (§8)", () => {
-  const at = (notes: any) => defineSchema({ ...FLAG, tables: { ...schema.tables, notes } } as never) as unknown as typeof schema;
+  const at = (notes: any) => defineSchema({ tables: { ...schema.tables, notes } } as never) as unknown as typeof schema;
   const step = (from: any, to: any, doc: object | null) => {
     const t = setup({ schema: at(from) });
     if (doc) t.insert(doc);
@@ -683,15 +684,336 @@ describe("migrations (§8)", () => {
   });
 });
 
-test("an import of a table with bodies is refused: it could not bring them", () => {
-  const t = setup();
-  const id = t.insert({ title: "a", body: "a" });
-  const { _id, ...doc } = t.get(id) as Row;
-  t.run("t:remove", { id });
-  t.engine.importer.begin({ tables: ["notes"] } as never);
-  const r = t.engine.importer.documents("notes", [{ _id, ...doc }] as never);
-  expect(r.written).toBe(0);
-  expect(JSON.stringify(r)).toMatch(/v\.blob\(\) field, whose bodies cannot be imported yet/);
+describe("an export and an import (docs/design/blob-fields.md §7)", () => {
+  const ago = (ms: number) => Date.now() - ms;
+  const HOUR = 3_600_000;
+  type Up = { size: number; uploaded: number };
+  const body = (id: string, content: string, o: Partial<ImportBody> = {}): ImportBody => {
+    const bytes = new TextEncoder().encode(content);
+    return { id, size: bytes.byteLength, text: true, table: "notes", createdAt: 5, ...(bytes.byteLength <= BLOB_KEEP_BYTES ? { bytes } : {}), ...o };
+  };
+  const newId = () => newStorageId(1_700_000_000_000);
+  const send = (t: ReturnType<typeof setup>, rows: ImportBody[], objects: Record<string, Up> = {}, maxAgeMs = 12 * HOUR) => t.engine.importer.bodies(rows, { objects: new Map(Object.entries(objects)), maxAgeMs });
+  /** A large body with an object of its own. */
+  const uploaded = (id: string, content: string, o: Partial<Up> = {}) => {
+    const key = newImportKey(SHARD, id);
+    const row = body(id, content, { key });
+    return { row, objects: { [key]: { size: row.size, uploaded: ago(1000), ...o } } };
+  };
+  const doc = (body: { id: string; size: number }, x: object = {}) => ({ _id: makeId("notes", 1_700_000_000_000, Math.random), _creationTime: 7, title: "a", body: { id: body.id, size: body.size }, ...x });
+  const importDocs = (t: ReturnType<typeof setup>, docs: object[]) => {
+    t.engine.importer.begin({ tables: ["notes"] } as never);
+    const r = t.engine.importer.documents("notes", docs as never);
+    expect(r.invalid).toEqual([]);
+    return t.engine.importer.finish();
+  };
+  const all = (t: ReturnType<typeof setup>): ImportBody[] => {
+    const out: ImportBody[] = [];
+    for (let after: number | null = 0; after !== null; ) {
+      const p = t.engine.importer.page("_blobs", after, 2);
+      out.push(...(p.docs as ImportBody[]));
+      after = p.next;
+    }
+    return out;
+  };
+
+  test("another shard gets the documents and the bodies, with their ids", () => {
+    const a = setup();
+    const id = a.insert({ title: "a", body: "small", more: BIG });
+    a.insert({ title: "b", body: new Uint8Array([0, 255]) });
+    a.run("t:remove", { id: a.insert({ title: "gone", body: "gone" }) });
+    const rows = all(a);
+    expect(rows.map((r) => [r.size, r.text, r.table, r.bytes?.byteLength])).toEqual([[5, true, "notes", 5], [BIG.length, true, "notes", undefined], [2, false, "notes", 2]]);
+    const meta = a.engine.importer.describe();
+    expect(meta).toMatchObject({ blobs: 3 });
+
+    const b = setup();
+    // What it does not have is asked for: only what is too large for the row.
+    const large = rows[1]!;
+    expect(send(b, rows)).toMatchObject({ written: 2, need: [large.id] });
+    const up = uploaded(large.id, BIG);
+    expect(send(b, [{ ...large, key: up.row.key! }], up.objects)).toEqual({ written: 1, need: [], inR2: [] });
+    expect(send(b, rows)).toEqual({ written: 0, need: [], inR2: [{ id: large.id, key: up.row.key }] });
+    expect(importDocs(b, a.engine.importer.page("notes", 0).docs as object[])).toMatchObject({ refcounts: 3 });
+    expect(b.get(id)).toEqual(a.get(id));
+    expect(b.files().map((f) => [f.id, f.refcount, f.state, f.zero_since])).toEqual(rows.map((r) => [r.id, 1, r === large ? "stored" : "local", null]).sort((x, y) => (x[0]! < y[0]! ? -1 : 1)));
+    expect(b.files().find((f) => f.id === large.id)!.key).toBe(up.row.key);
+    expect(text(b.stored(rows[0]!.id)?.bytes)).toBe("small");
+    const sorted = (x: ImportBody[]) => [...x].sort((y, z) => (y.id < z.id ? -1 : 1));
+    expect(sorted(all(b))).toEqual(sorted(rows));
+    // A mutation goes on with them as with its own.
+    b.run("t:copy", { id });
+    expect(b.count(b.get(id).body.id)).toBe(2);
+  });
+
+  test("a page of documents says what they name, and a body that was let go of since is read by its id", () => {
+    const t = setup();
+    const id = t.insert({ title: "a", body: "old" });
+    const { body: was } = t.get(id);
+    t.insert({ title: "b", body: "b" });
+    expect(t.engine.importer.page("notes", 0).refs).toEqual(expect.arrayContaining([was.id]));
+    expect(t.engine.importer.page("notes", 0).refs).toHaveLength(2);
+    t.run("t:patch", { id, doc: { body: "new" } });
+    expect(all(t).map((r) => r.id)).not.toContain(was.id);
+    const page = t.engine.importer.page("_blobs", 0, 1, [was.id, newId()]);
+    expect([page.docs.map((r) => (r as ImportBody).id), page.next]).toEqual([[was.id], null]);
+  });
+
+  test("a row that lives stays as it is; with another content under its id the import is refused", () => {
+    const t = setup();
+    const id = t.insert({ title: "a", body: "a", more: BIG });
+    const doc = t.get(id) as unknown as Record<"body" | "more", { id: string }>;
+    const before = t.files();
+    const up = uploaded(doc.more.id, BIG);
+    expect(send(t, [body(doc.body.id, "a"), up.row], up.objects)).toEqual({ written: 0, need: [], inR2: [] });
+    expect(t.files()).toEqual(before);
+    for (const other of [body(doc.body.id, "ab"), body(doc.body.id, "a", { text: false })]) expect(codeOf(() => send(t, [body(newId(), "new"), other]))).toBe("ImportConflict");
+    expect(t.files()).toEqual(before);
+  });
+
+  test("a body that waits for its collection gets the new bytes, and its old key a row of its own", () => {
+    for (const state of ["local", "stored"]) {
+      const t = setup();
+      const id = t.insert({ title: "a", body: BIG, more: "small" });
+      const old = t.get(id) as unknown as Record<"body" | "more", { id: string; size: number }>;
+      if (state === "stored") {
+        t.sql(`UPDATE "_files" SET "state" = 'stored' WHERE "id" = ?`, old.body.id);
+        t.sql(`DELETE FROM "_ember_blobs_new"`);
+      }
+      const key = t.files().find((f) => f.id === old.body.id)!.key;
+      t.run("t:remove", { id });
+      expect(send(t, [body(old.body.id, BIG), body(old.more.id, "small")])).toMatchObject({ written: 1, need: [old.body.id] });
+      const up = uploaded(old.body.id, BIG);
+      const from = Date.now();
+      expect(send(t, [up.row], up.objects)).toMatchObject({ written: 1, need: [] });
+      const files = t.files();
+      expect(files).toHaveLength(3);
+      expect(files.find((f) => f.id === old.body.id)).toMatchObject({ state: "stored", key: up.row.key, zero_since: null, refcount: 0 });
+      expect(files.find((f) => f.id === old.more.id)).toMatchObject({ state: "local", zero_since: null });
+      expect(t.stored(old.body.id)).toBeUndefined();
+      const row = files.find((f) => f.key === key)!;
+      expect(row).toMatchObject({ id: expect.stringMatching(/^_old_[0-9A-HJKMNP-TV-Z]{26}$/), state: "stored", refcount: 0, size: BIG.length });
+      expect(row.zero_since).toBeGreaterThanOrEqual(from);
+      // It is no second body: not in the export, not in the numbers, and nothing takes its id.
+      expect(all(t).map((r) => r.id).sort()).toEqual([old.body.id, old.more.id].sort());
+      expect(t.engine.importer.page("_blobs", 0, 9, [row.id as string]).docs).toEqual([]);
+      const bodies = BlobBodies.ofDriver(t.driver, { shard: () => SHARD, blobUrls: () => "signed" });
+      expect([bodies.read(row.id as string), bodies.url({ id: row.id as string }, {}, 5), bodies.url({ id: old.body.id }, {}, 5)]).toEqual([null, null, "signed"]);
+      expect(t.engine.importer.describe().blobs).toBe(2);
+      const named = { id: row.id as string, size: BIG.length };
+      t.engine.importer.begin({ tables: ["notes"] } as never);
+      expect(t.engine.importer.documents("notes", [doc(named)]).invalid[0]!.message).toMatch(/not the id of a v\.blob\(\) body/);
+      expect(codeOf(() => send(t, [body(named.id, "x")]))).toBe("ValidationError");
+      expect(codeOf(() => t.insert({ title: "b", body: named }))).toBe("BlobRefUnknown");
+      expect(importDocs(t, [doc(old.body, { more: old.more })])).toMatchObject({ refcounts: 2 });
+      expect(t.files().find((f) => f.key === key)).toEqual(row);
+    }
+  });
+
+  test("an object is taken once, and only when it is new, whole and this body's", () => {
+    const t = setup();
+    const id = newId();
+    const need = { written: 0, need: [id], inR2: [] };
+    for (const o of [{ uploaded: ago(12 * HOUR + 1000) }, { size: 5 }]) {
+      const up = uploaded(id, BIG, o);
+      expect(send(t, [up.row], up.objects)).toEqual(need);
+    }
+    const up = uploaded(id, BIG);
+    expect(send(t, [up.row])).toEqual(need);
+    expect(send(t, [up.row], up.objects, 500)).toEqual(need);
+    for (const key of [blobKey(SHARD, id), newImportKey("org:other", id), newImportKey(SHARD, newId()), "f/x/y"]) {
+      const r = () => send(t, [{ ...up.row, key }], { [key]: { size: up.row.size, uploaded: ago(0) } });
+      if (parseBlobKey(key)) expect(codeOf(r)).toBe("ValidationError");
+      else expect(r()).toEqual(need);
+    }
+    expect(t.files()).toEqual([]);
+    expect(send(t, [up.row], up.objects)).toMatchObject({ written: 1, need: [] });
+    // The call comes again after the document has gone: the key had its row.
+    t.sql(`UPDATE "_files" SET "zero_since" = 1`);
+    expect(send(t, [up.row], up.objects)).toEqual(need);
+  });
+
+  test("finish: a body that nobody names starts its grace, one that is gone does not come back", () => {
+    const t = setup();
+    const id = t.insert({ title: "a", body: "leaving" });
+    const { body: leaving } = t.get(id);
+    t.run("t:remove", { id });
+    t.sql(`UPDATE "_files" SET "zero_since" = ?`, ago(BLOB_GRACE_MS));
+    const [row] = t.files();
+    const kept = body(newId(), "kept");
+    const unnamed = body(newId(), "unnamed");
+    send(t, [kept, unnamed]);
+    const r = importDocs(t, [doc(kept), doc(leaving), doc({ id: newId(), size: 1 })]);
+    expect(r.missingFiles).toMatchObject({ count: 2, ids: expect.arrayContaining([leaving.id]) });
+    expect(t.files().find((f) => f.id === leaving.id)).toEqual(row);
+    expect(t.files().find((f) => f.id === kept.id)).toMatchObject({ refcount: 1, zero_since: null });
+    expect(t.files().find((f) => f.id === unnamed.id)).toMatchObject({ refcount: 0, zero_since: expect.any(Number) });
+    // Asked again when nothing came, it says it again.
+    for (let i = 0; i < 2; i++) expect(t.engine.importer.finish().missingFiles).toMatchObject({ count: 2 });
+    // With its bytes it does.
+    send(t, [body(leaving.id, "leaving")]);
+    expect(t.engine.importer.finish().missingFiles).toMatchObject({ count: 1 });
+    expect(t.files().find((f) => f.id === leaving.id)).toMatchObject({ refcount: 1, zero_since: null });
+  });
+
+  test("a document's reference is checked, and a file's id takes no body", () => {
+    const t = setup();
+    t.engine.importer.begin({ tables: ["notes"] } as never);
+    const bad = [doc({ id: "x", size: 1 }), doc({ id: newId(), size: -1 }), { ...doc({ id: newId(), size: 1 }), body: "text" }];
+    expect(t.engine.importer.documents("notes", bad).invalid).toHaveLength(3);
+    const id = newId();
+    t.engine.importer.files([{ id, sha256: "a".repeat(64), size: 1, contentType: null, createdAt: 1 }]);
+    expect(codeOf(() => send(t, [body(id, "x")]))).toBe("ValidationError");
+    for (const o of [{ size: BLOB_MAX_BYTES + 1, bytes: undefined }, { size: 2 }, { text: undefined }, { table: 1 }, { id: 5 }]) expect(codeOf(() => send(t, [{ ...body(newId(), "x"), ...o } as never]))).toBe("ValidationError");
+  });
+});
+
+describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
+  const DAY = 24 * 3_600_000;
+  /** A document whose body lost it `ago` ms before now, and is back without it. Nothing of the import is finished. */
+  const back = (ago: number, blobGraceMs?: number) => {
+    const t = setup(blobGraceMs === undefined ? {} : { storage: { blobGraceMs } });
+    const id = t.insert({ title: "a", body: BIG });
+    const { body } = t.get(id);
+    t.sql(`UPDATE "_files" SET "state" = 'stored'`);
+    t.sql(`DELETE FROM "_ember_blobs_new"`);
+    const [doc] = t.engine.importer.page("notes", 0).docs;
+    t.run("t:remove", { id });
+    t.now.t = Date.now();
+    t.sql(`UPDATE "_files" SET "zero_since" = ?`, t.now.t - ago);
+    t.engine.importer.begin({ tables: ["notes"] } as never);
+    expect(t.engine.importer.documents("notes", [doc]).invalid).toEqual([]);
+    const bodies = (graceMs?: number) => BlobBodies.ofDriver(t.driver, { shard: () => SHARD, ...(graceMs === undefined ? {} : { blobGraceMs: graceMs }) });
+    return { t, id, body, bodies, row: () => t.files()[0]! };
+  };
+
+  test("before its grace is over any write, recount or finish takes it back", () => {
+    for (const how of ["copy", "recount", "finish"]) {
+      const { t, id, row, bodies } = back(30 * DAY);
+      expect(bodies().due(t.now.t, 10)).toEqual([]);
+      if (how === "copy") t.run("t:copy", { id });
+      if (how === "recount") recountFiles(t.driver, t.engine.manifest);
+      const fin = t.engine.importer.finish();
+      expect([fin.missingFiles, row().refcount, row().zero_since], how).toEqual([undefined, how === "copy" ? 2 : 1, null]);
+    }
+  });
+
+  test("after it nothing does: not a copy, nor a delete of the document that names it, nor a recount, nor finish, which says so", () => {
+    const { t, id, body, row, bodies } = back(31 * DAY);
+    const due = bodies().due(t.now.t, 10);
+    expect(due.map((b) => b.id)).toEqual([body.id]);
+    const was = row();
+    bodies().deleting(due);
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+    expect(t.engine.importer.finish().missingFiles).toEqual({ count: 1, ids: [body.id] });
+    recountFiles(t.driver, t.engine.manifest);
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+    t.run("t:patch", { id, doc: { title: "b" } });
+    t.run("t:remove", { id });
+    expect(row()).toEqual(was);
+    expect(bodies().collected(due)).toBe(1);
+  });
+
+  test("the grace that counts is the one the delete was sent with, however long the next one is, and wherever the clock is", () => {
+    for (const next of [31 * DAY, 90 * DAY]) {
+      const { t, id, body, row, bodies } = back(2 * 3_600_000, next);
+      const due = bodies(3_600_000).due(t.now.t, 10);
+      bodies(3_600_000).deleting(due);
+      expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+      t.now.t -= 3 * 3_600_000;
+      expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+      expect(t.engine.importer.finish().missingFiles).toMatchObject({ count: 1 });
+      recountFiles(t.driver, t.engine.manifest);
+      expect(row().refcount).toBe(0);
+      // Its delete failed, say: it is due now, and not when the longer grace is over.
+      expect(bodies(next).nextDueAt()).toBeLessThan(t.now.t + DAY);
+      expect(bodies(next).due(t.now.t, 10).map((b) => b.id)).toEqual([body.id]);
+      // One that is let go of later has the new grace.
+      const other = t.insert({ title: "c", body: "c" });
+      t.now.t += 3 * 3_600_000;
+      t.run("t:remove", { id: other });
+      expect(bodies(next).due(t.now.t + next - 1, 10)).toHaveLength(1);
+      expect(bodies(next).due(t.now.t + next, 10)).toHaveLength(2);
+    }
+  });
+
+  test("a restore takes the note of the delete with it: 31 days say it then, also under a longer grace", () => {
+    const { t, id, bodies } = back(31 * DAY, 90 * DAY);
+    expect(bodies(90 * DAY).due(t.now.t, 10)).toEqual([]);
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+    expect(t.engine.importer.finish().missingFiles).toMatchObject({ count: 1 });
+  });
+
+  test("a delete sent the moment the grace is over, a restore that takes its note, and a next start whose clock is behind", () => {
+    const { t, id, bodies } = back(31 * DAY);
+    const due = bodies().due(t.now.t, 10);
+    expect(due).toHaveLength(1);
+    bodies().deleting(due);
+    t.sql(`DELETE FROM "_ember_meta" WHERE "key" = 'blobs_gone'`);
+    t.now.t -= 6 * 3_600_000;
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+  });
+
+  test("a gone body does not come back by deleting its document and writing another in one mutation", () => {
+    const { t, id, row } = back(31 * DAY);
+    const was = row();
+    expect(codeOf(() => t.run("t:move", { id }))).toBe("BlobRefUnknown");
+    expect([row(), t.get(id) !== null]).toEqual([was, true]);
+  });
+
+  test("the note only grows: a later turn with bodies that are older takes nothing back", () => {
+    const { t, id, bodies } = back(2 * 3_600_000);
+    const short = bodies(3_600_000);
+    const [body] = short.due(t.now.t, 10);
+    short.deleting([body!]);
+    short.deleting([{ ...body!, id: "older", zeroSince: body!.zeroSince - DAY }]);
+    expect(deletedUpTo((s, ...p) => t.driver.exec(s, ...p).rows)).toBe(body!.zeroSince);
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+  });
+
+  test("a move in one mutation is one, whatever the grace; undone, it lets nothing go", () => {
+    const t = setup({ storage: { blobGraceMs: 0 } });
+    const id = t.insert({ title: "a", body: "a" });
+    const moved = t.run("t:move", { id }) as string;
+    expect(t.files()).toMatchObject([{ refcount: 1, zero_since: null }]);
+    expect(t.get(moved).body).toEqual({ id: t.files()[0]!.id, size: 1 });
+  });
+
+  test("before finish, a copy that is made and deleted again: the body that this import brought stays", () => {
+    const t = setup();
+    const id = newStorageId(1);
+    t.engine.importer.bodies([{ id, size: 1, text: true, table: "notes", createdAt: 1, bytes: new Uint8Array([120]) }], { objects: new Map(), maxAgeMs: 1 });
+    t.engine.importer.begin({ tables: ["notes"] } as never);
+    const doc = { _id: makeId("notes", 1_700_000_000_000, Math.random), _creationTime: 7, title: "a", body: { id, size: 1 } };
+    t.engine.importer.documents("notes", [doc]);
+    t.now.t = Date.now();
+    t.run("t:remove", { id: t.run("t:copy", { id: doc._id }) });
+    expect(t.files()).toMatchObject([{ refcount: 0, zero_since: t.now.t }]);
+    expect(t.engine.importer.finish().missingFiles).toBeUndefined();
+    expect(t.files()).toMatchObject([{ refcount: 1, zero_since: null }]);
+  });
+
+  test("a transaction saved halfway, accepted after months: a body whose delete was never sent has its reference again", () => {
+    const { t, row } = back(90 * DAY);
+    recountFiles(t.driver, t.engine.manifest);
+    expect(row()).toMatchObject({ refcount: 1, zero_since: null });
+  });
+
+  test("a body whose object is gone while a document names it: the bytes are asked for, and get a new key", () => {
+    const { t, id, body, row } = back(DAY);
+    t.engine.importer.finish();
+    const { key } = row();
+    const ask = (lost: string[], o: Partial<ImportBody> = {}, objects = {}) =>
+      t.engine.importer.bodies([{ id: body.id, size: body.size, text: true, table: "notes", createdAt: 1, ...o }], { objects: new Map(Object.entries(objects)), maxAgeMs: 1000, lost: new Set(lost) });
+    const there = { written: 0, need: [], inR2: [{ id: body.id, key }] };
+    expect([ask([]), ask(["another"]), ask([key as string])]).toEqual([there, there, { written: 0, need: [body.id], inR2: [] }]);
+    const up = newImportKey(SHARD, body.id);
+    expect(ask([key as string], { key: up }, { [up]: { size: body.size, uploaded: Date.now() } })).toEqual({ written: 1, need: [], inR2: [] });
+    expect(t.files().find((f) => f.id === body.id)).toMatchObject({ key: up, refcount: 1, zero_since: null, state: "stored" });
+    expect(t.files().find((f) => f.key === key)).toMatchObject({ id: expect.stringMatching(/^_old_/), refcount: 0 });
+    t.run("t:copy", { id });
+    expect(t.count(body.id)).toBe(2);
+  });
 });
 
 test("the import's delete lets a body go, and its files never take a body's row", () => {

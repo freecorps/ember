@@ -293,8 +293,10 @@ export default defineImport({
 ember import convex snapshot.zip --dry-run
 EMBER_ADMIN_TOKEN=... ember import convex snapshot.zip --env staging
 ember import verify convex snapshot.zip --env staging
-CONVEX_DEPLOY_KEY=... EMBER_ADMIN_TOKEN=... ember import convex --from-deployment https://x.convex.cloud --env staging --watch
+CONVEX_DEPLOY_KEY=... EMBER_ADMIN_TOKEN=... ember import convex --from-deployment https://x.convex.cloud --env staging --watch --allow-missing
 ```
+
+Um import cujos documentos citam arquivos que o shard não tem faz todo o resto, avisa e sai com 1; `--allow-missing` aceita isso (um snapshot sem os arquivos, ou `--from-deployment`, que só traz documentos). Um import posterior com os arquivos os envia.
 
 Detalhes sobre formatos, delta streaming e `ember export` / `ember import ember`: [docs/design/contracts.md](docs/design/contracts.md) ("Importing from Convex").
 

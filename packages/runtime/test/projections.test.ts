@@ -124,6 +124,8 @@ afterEach(() => {
 
 describe("from a commit to the list", () => {
   it("a row is there one window later; a burst is one run, one request and one alarm; an idle shard has no alarm for it, and no singleton is called", async () => {
+    // Long against the pace of the calls: the burst has to fit in one window.
+    deploy(projection(own(), { debounceMs: 3_000 }));
     await ready();
     const [a, b] = [fresh(), fresh()];
     await run(a);

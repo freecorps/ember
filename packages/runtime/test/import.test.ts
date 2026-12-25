@@ -188,7 +188,8 @@ describe("import endpoints", () => {
     expect(described.value).toMatchObject({ foreignIds, classicTables: ["photos"], files: 2 });
     expect(described.value.tables).toEqual(expect.arrayContaining([{ name: "photos", rows: 1 }]));
     const exp = decodeJson(await (await admin(`export?shard=${shard}&table=photos`)).text()) as any;
-    expect(exp.value).toEqual({ docs: [photo], next: null });
+    // `refs`: the files that the documents name, once each.
+    expect(exp.value).toEqual({ docs: [photo], refs: [storageId], next: null });
     const files = (await (await admin(`export?shard=${shard}&table=_storage`)).json()) as any;
     expect(files.value.docs.map((r: any) => r.id).sort()).toEqual([storageId, unreferenced].sort());
   });

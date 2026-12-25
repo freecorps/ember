@@ -204,7 +204,10 @@ export class AuthMigrationError extends Error {
 }
 
 export type MigrateOptions = DDLOptions & {
-  /** Drop and recreate incompatible tables (tests / adapter conformance only). */
+  /**
+   * Drop and recreate incompatible tables (tests / adapter conformance only). With integer ids, those of the rows dropped
+   * can be given again: a `DROP` fires no delete trigger (`id-floor.ts`).
+   */
   destructive?: boolean;
 };
 
