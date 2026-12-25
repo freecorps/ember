@@ -280,7 +280,7 @@ export function remoteAuth(sso: SsoSettings) {
       const use = q.renewal?.used ?? true;
       const [jwt, atOnce] = await Promise.all([exchange(q.token, use, end), sensitive ? sessionOf(q.token, use, end) : undefined]);
       if (atOnce === null) return refused?.(), null;
-      if (jwt === "none" && !(await withoutToken(end))) return null;
+      if (jwt === "none" && !(await withoutToken(end))) return refused?.(), null;
       // Better Auth's `/token` says 401 too when it cannot read its sessions: `get-session` tells the two apart.
       const live = atOnce ?? (jwt === null || jwt === "none" ? await sessionOf(q.token, use, end) : undefined);
       if (live === null) return refused?.(), null;

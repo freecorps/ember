@@ -640,6 +640,19 @@ What differs from Convex:
     minute, no more of that address are asked about until the minute is over: HTTP 429 with `Retry-After`, and nobody is
     signed out. Tokens that were good within the last 10 minutes are not held back. Each isolate counts for itself, so it is
     a brake and not a guarantee. `auth.refusedChecksPerMinute` in `ember.json` is another number, or `false` for no limit.
+    - **Change it if a server of yours calls Ember for its visitors** (SSR on Node or Vercel, a backend for the page, a
+      reverse proxy outside Cloudflare) with their session tokens. All of them then come from that server's address: one
+      visitor's 120 bad tokens within a minute answer 429 to every visitor whose token is new to that isolate. Set `false`,
+      or a number that all of them together do not reach, and limit by visitor in that server. A Worker that calls over a
+      service binding and sends on the visitor's `cf-connecting-ip` needs no change.
+    - **A proxy Worker of the same zone** must drop the `x-real-ip` that a visitor sends (`x-forwarded-*` too): Cloudflare
+      makes `cf-connecting-ip` out of it there, so a visitor could escape the count or use up another's.
+    - **The same token counts each time.** A tab that keeps asking with a session that ended can hold back others behind its
+      address, while their tokens are new to that isolate.
+    - **Not counted:** the bearers of your own HTTP routes (`ember/http.ts`), about each of which the origin is asked, and
+      what the origin or a firewall answers with 400, 403 or 431, which is no refusal of a session.
+    - A burst can pass the limit, and with shards a client that can name them has a count in each isolate. An older
+      `@freecorps/ember-runtime` or `@freecorps/ember-auth` ignores the setting and says nothing.
   - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
     but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).

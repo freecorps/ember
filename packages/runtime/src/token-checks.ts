@@ -54,11 +54,14 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
   }
 }
 
-/** For how many seconds an auth hook that threw `e` checks no more tokens of that client (`EmberAuthVerifyOptions.client`); null: it could not check this one. */
+/**
+ * For how many seconds an auth hook that threw `e` checks no more tokens of that client (`EmberAuthVerifyOptions.client`); null: it could not
+ * check this one. A 429 alone is not that: it may be what the hook's own HTTP client throws.
+ */
 export function heldBack(e: unknown): number | null {
   const x = e as { status?: unknown; retryAfter?: unknown } | null | undefined;
-  if (typeof x !== "object" || x === null || x.status !== 429) return null;
-  return typeof x.retryAfter === "number" && x.retryAfter >= 1 && x.retryAfter < 86_400 ? Math.ceil(x.retryAfter) : 1;
+  if (typeof x !== "object" || x === null || x.status !== 429 || typeof x.retryAfter !== "number" || Number.isNaN(x.retryAfter)) return null;
+  return Math.ceil(Math.min(86_400, Math.max(1, x.retryAfter)));
 }
 
 export class TokenChecks {
@@ -134,7 +137,9 @@ export class TokenChecks {
       for (const [k, c] of this.checks) {
         if (!c.running && !c.insisting && !this.known(c) && now - (c.failedAt ?? 0) > this.limits.quietMs) this.checks.delete(k);
       }
-      for (const [k, g] of this.groups) if (!g.busy && !g.line.length && this.silent(g, 0)) this.groups.delete(k);
+      // (One between two tries reads what others of its group were answered: not from a group that nobody else is put in any more.)
+      const held = new Set([...this.checks.values()].map((c) => c.group));
+      for (const [k, g] of this.groups) if (!held.has(g) && !g.busy && !g.line.length && this.silent(g, 0)) this.groups.delete(k);
     }
     let c = this.checks.get(token);
     if (!c) this.checks.set(token, (c = { askers: new Set(), began: 0 }));

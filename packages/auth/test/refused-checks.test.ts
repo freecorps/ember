@@ -99,6 +99,28 @@ it("what asks the origin nothing, or what the shard asks on its own, is neither 
   expect(await w.auth.verify("good", { client: A, renewal: { subject: "u1", used: false } })).toMatchObject({ subject: "u1" });
 });
 
+it("a refusal counts on every way to it: of a `sensitive` call, and of an origin that has JWTs and no `/token`", async () => {
+  const w = world({ refusedChecksPerMinute: 3 });
+  for (let i = 0; i < 3; i++) expect(await w.auth.verify(`bad${i}`, { client: A, sensitive: true })).toBeNull();
+  await expect(w.auth.verify("bad", { client: A, sensitive: true })).rejects.toMatchObject(HELD);
+  const pair = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  const jwts = world({ refusedChecksPerMinute: 3, jwks: { keys: [{ ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "EdDSA" }] } });
+  await jwts.refused(3, A);
+  await expect(jwts.auth.verify("bad", { client: A })).rejects.toMatchObject(HELD);
+  expect(jwts.asked).toBe(0);
+});
+
+it("a renewal that finds the token good keeps it known", async () => {
+  const w = world({ refusedChecksPerMinute: 3 });
+  expect(await w.auth.verify("good", { client: A })).not.toBeNull();
+  vi.advanceTimersByTime(9 * 60_000);
+  expect(await w.auth.verify("good", { client: A, renewal: { subject: "u1", used: false } })).not.toBeNull();
+  vi.advanceTimersByTime(9 * 60_000);
+  await w.refused(3, A);
+  expect(await w.auth.verify("good", { client: A })).not.toBeNull();
+  await expect(w.auth.verify("good2", { client: A })).rejects.toMatchObject(HELD);
+});
+
 it("no address known, or the one that all Workers share: no limit, not one count for everybody", async () => {
   const w = world({ refusedChecksPerMinute: 3 });
   for (const client of [undefined, "", "unknown", "2a06:98c0:3600::103", "x".repeat(500)]) await w.refused(10, client);

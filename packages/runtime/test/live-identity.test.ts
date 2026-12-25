@@ -18,7 +18,7 @@ const sessions = new Map<string, Session>();
 let down = false;
 let gate: Promise<unknown> | null = null;
 let looking = 0;
-/** The hook checks no more tokens of this client for so many seconds (#674). */
+/** The hook checks no more tokens of this client for so many seconds (#674); -1: it throws a 429 of somebody else, which does not say how long. */
 let held = 0;
 /** The addresses that it was told. */
 let clients: unknown[] = [];
@@ -26,7 +26,7 @@ let clients: unknown[] = [];
 let after: (() => void) | null = null;
 const verify = async (token: string, o?: { sensitive?: boolean; client?: string }): Promise<Identity | null> => {
   clients.push(o?.client);
-  if (held) throw Object.assign(new Error("injected: too many"), { status: 429, retryAfter: held });
+  if (held) throw Object.assign(new Error("injected: too many"), { status: 429, ...(held > 0 ? { retryAfter: held } : {}) });
   if (down) throw new Error("injected: ember.claims failed");
   const s = sessions.get(token);
   if (!o?.sensitive) return s?.token ?? null;
@@ -189,6 +189,11 @@ it("a hook that holds a client's tokens back: 429 with `Retry-After` over HTTP a
     await SELF.fetch("http://ember/tally/hit", { method: "POST", headers: { authorization: `Bearer ${token}`, "cf-connecting-ip": "203.0.113.7" } });
     expect(clients).toEqual([undefined]);
     expect([reports, logged.mock.calls]).toEqual([[], []]);
+    // A 429 that the hook's own HTTP client threw: the token could not be checked, which is logged and told as any other failure.
+    held = -1;
+    const r = await post("/api/query", call);
+    expect([r.status, r.headers.get("retry-after")]).toEqual([503, "1"]);
+    expect([reports.length, logged.mock.calls.length]).toEqual([1, 1]);
   } finally {
     if (app) config.app = app;
     else delete config.app;

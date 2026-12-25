@@ -786,6 +786,42 @@ describe("a line of checks (`TokenChecks`), on a clock of the test's own", () =>
     expect(r.others.some((x) => x.ms > SECOND)).toBe(true);
   });
 
+  it("a token between two tries: what others of its shard are answered meanwhile counts for it", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    let calls = 0;
+    const checks = new TokenChecks(
+      async (token) => {
+        if (token === "other") return { subject: token };
+        if (token.startsWith("stuck")) await sleep(60 * SECOND);
+        if (++calls === 1) {
+          await sleep(9_900);
+          throw new Error("injected");
+        }
+        return { subject: token, exp: Date.now() / 1000 + HOUR };
+      },
+      () => [],
+      () => 1,
+    );
+    // Two rounds that hang, one try each: `t` has its place after 20 s, and its first try fails at 29.9 s.
+    for (let i = 0; i < 32; i++) void checks.early(`stuck${i}`, 0, asker());
+    const t = checks.insist("t", asker());
+    await vi.advanceTimersByTimeAsync(29_950);
+    expect(calls).toBe(1);
+    await checks.early("other", 0, asker());
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect([(await t)?.identity?.subject, calls]).toEqual(["t", 2]);
+  });
+
+  it("a place that is free goes to who is longest in line, of whichever shard", async () => {
+    const began: string[] = [];
+    const checks = new TokenChecks(async (token) => (began.push(token), await sleep(100), { subject: token }), () => [], (token) => Number(token[0]));
+    Object.assign(checks.limits, { concurrent: 1, total: 1 });
+    const all = ["1a", "3a", "2a", "1b", "3b"].map((token) => checks.early(token, 0, asker()));
+    await vi.advanceTimersByTimeAsync(SECOND);
+    await Promise.all(all);
+    expect(began).toEqual(["1a", "3a", "2a", "1b", "3b"]);
+  });
+
   it("the shards that nobody asks any more are forgotten", async () => {
     const checks = new TokenChecks(async (token) => ({ subject: token }), () => [], (token) => Number(token));
     for (let i = 0; i < 500; i++) {
