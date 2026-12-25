@@ -49,6 +49,9 @@ export interface Cursor<C = DefaultCursor> {
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
+/** The instances open per client, by shard and room. */
+const ROOMS = new WeakMap<ChannelSource, Map<string, Set<Presence<never, never>>>>();
+
 function randomKey(): string {
   const b = new Uint8Array(6);
   globalThis.crypto.getRandomValues(b);
@@ -86,10 +89,21 @@ export class Presence<S = unknown, C = DefaultCursor> {
   private cursorSentAt = 0;
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** The other instances over the same channel of the same client. */
+  private readonly peers: Set<Presence<never, never>>;
+  /** Instances closed while the channel was not joined: the others in the room are told that their cursors are gone. */
+  private readonly gone: string[] = [];
+
   constructor(client: ChannelSource, room: string, opts: PresenceOptions<S> = {}) {
     this.room = room;
     this.opts = { cursorThrottleMs: opts.cursorThrottleMs ?? 50, typingTimeoutMs: opts.typingTimeoutMs ?? 5_000, cursorTimeoutMs: opts.cursorTimeoutMs ?? 0 };
     this.ch = client.channel<PresenceMessage<C>, S>(room, { ...(opts.shard !== undefined ? { shard: opts.shard } : {}), ...(opts.state !== undefined ? { state: opts.state } : {}) });
+    let rooms = ROOMS.get(client);
+    if (!rooms) ROOMS.set(client, (rooms = new Map()));
+    const at = JSON.stringify([this.ch.shard, room]);
+    this.peers = rooms.get(at) ?? new Set();
+    rooms.set(at, this.peers.add(this as unknown as Presence<never, never>));
+    this.offs.push(() => this.peers.delete(this as unknown as Presence<never, never>) && !this.peers.size && rooms.delete(at));
     this.offs.push(this.ch.subscribe((m) => this.onMessage(m)));
     this.offs.push(this.ch.onChange(() => this.onChannel()));
     this.onChannel();
@@ -178,10 +192,15 @@ export class Presence<S = unknown, C = DefaultCursor> {
     if (this.closed) return;
     this.closed = true;
     if (this.typingOn) this.ch.publish({ k: "typing", key: this.key, on: false });
-    if (this.cursorAt !== null) this.ch.publish({ k: "cursor", key: this.key, at: null });
+    const gone = this.cursorAt !== null && !this.ch.publish({ k: "cursor", key: this.key, at: null }) ? [...this.gone, this.key] : this.gone;
     for (const t of [this.typingTimer, this.cursorTimer, this.sweepTimer]) if (t) clearTimeout(t);
     this.typingTimer = this.cursorTimer = this.sweepTimer = null;
     for (const off of this.offs.splice(0)) off();
+    // (Without another one, its member leaves, and the cursors with it.)
+    for (const p of this.peers) {
+      p.gone.push(...gone);
+      break;
+    }
     this.ch.leave();
     this.typingBy.clear();
     this.cursorBy.clear();
@@ -205,10 +224,13 @@ export class Presence<S = unknown, C = DefaultCursor> {
     let t = false;
     for (const [k, e] of this.typingBy) if (!ids.has(e.t.member)) t = this.typingBy.delete(k) || t;
     let c = false;
-    for (const [k, e] of this.cursorBy) if (!ids.has(e.c.member)) c = this.cursorBy.delete(k) || c;
+    // Back in, whoever moved or left the surface meanwhile was not heard: every cursor goes, and is shown again once it is
+    // published (at once on another socket, as this member is new to the others; else when it moves).
+    for (const [k, e] of this.cursorBy) if (joinedNow || !ids.has(e.c.member)) c = this.cursorBy.delete(k) || c;
     if (t) this.rebuildTyping();
     if (c) this.rebuildCursors();
     this.emit(this.memberListeners);
+    if (joinedNow) for (const key of this.gone.splice(0)) this.ch.publish({ k: "cursor", key, at: null });
     // Someone new (or this client, back in): what it would not know yet.
     const known = new Set(before.map((m) => m.id));
     if (joinedNow || members.some((m) => !known.has(m.id) && !m.self)) {

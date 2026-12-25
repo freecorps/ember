@@ -147,6 +147,39 @@ describe("channels against the real runtime", () => {
     x.c.close();
   });
 
+  it("a token source that has not answered yet: nothing goes out or comes in as the user before (#690)", async () => {
+    const shard = `room:${crypto.randomUUID()}`;
+    const [a, other] = [client(shard, "good:alice"), client(shard, "good:alice")];
+    const [room, vip] = ["room:1", "vip"].map((n) => a.c.channel<string>(n));
+    const others = ["room:1", "vip"].map((n) => other.c.channel<string, string>(n));
+    const heard = others.map((ch) => inbox(ch));
+    await expect.poll(() => others.map((ch) => [ch.status(), ch.members().length])).toEqual([["joined", 2], ["joined", 2]]);
+
+    let answer!: (token: string) => void;
+    a.c.setAuth(() => new Promise<string>((r) => (answer = r)));
+    const [room2, vip2, late] = ["room:1", "vip", "room:2"].map((n) => a.c.channel<string, string>(n));
+    const got = [room!, vip!, room2!, vip2!, late!].map((ch) => inbox(ch));
+    room2!.setState("set meanwhile");
+    expect([room!, vip!, room2!, vip2!, late!].map((ch) => [ch.publish("whose?"), ch.status()])).toEqual(Array(5).fill([false, "connecting"]));
+    expect([vip!.members().length, vip2!.members().length]).toEqual([2, 0]);
+    expect(others.map((ch) => ch.publish("for alice"))).toEqual([true, true]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(heard.map((x) => x.length)).toEqual([0, 0]);
+    expect(others[0]!.members().map((m) => m.state)).toEqual([undefined, undefined]);
+
+    answer("good:bob");
+    await expect.poll(() => [room!, vip!, room2!, vip2!, late!].map((ch) => ch.status())).toEqual(["joined", "refused", "joined", "refused", "joined"]);
+    expect([vip!.members(), vip2!.members(), late!.members().map((m) => m.user)]).toEqual([[], [], ["bob"]]);
+    expect(room2!.members().find((m) => m.self)).toMatchObject({ user: "bob", state: "set meanwhile" });
+    await expect.poll(() => others.map((ch) => ch.members().map((m) => m.user).sort())).toEqual([["alice", "bob"], ["alice"]]);
+    expect(room!.publish("from bob")).toBe(true);
+    await expect.poll(() => heard[0]!.map((m) => [m.user, m.data])).toEqual([["bob", "from bob"]]);
+    others[0]!.publish("for the room");
+    await expect.poll(() => got.map((x) => x.map((m) => m.data))).toEqual([["for the room"], [], ["for the room"], [], []]);
+    a.c.close();
+    other.c.close();
+  });
+
   it("multiTab: tabs of one identity share the socket and its member; the last tab out leaves", async () => {
     const shard = `room:${crypto.randomUUID()}`;
     SelfWebSocket.log = [];
