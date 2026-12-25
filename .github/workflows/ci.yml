@@ -20,10 +20,11 @@ on:
   pull_request:
   workflow_call:
 
-# A new push to a pull request cancels the run of the previous one. Every commit on main (and a release) gets its own
-# run, which always finishes.
+# A new push to a pull request cancels the run of the previous one. On main one run goes at a time and always finishes, and
+# the next one is of the latest commit: what several merges in a row put there is tested together (each was tested in its
+# pull request), and does not hold the runners of the pull requests. A release gets its own run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -242,7 +243,7 @@ jobs:
           retention-days: 14
 
   test_cli:
-    name: test (cli ${{ matrix.shard }}/10)
+    name: test (cli ${{ matrix.shard }}/6)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_cli != 'false' }}
     runs-on: ubuntu-latest
@@ -250,11 +251,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/10
+      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/6
 
   test_auth:
     name: test (${{ matrix.name }})

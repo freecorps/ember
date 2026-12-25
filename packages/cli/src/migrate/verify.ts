@@ -5,6 +5,7 @@ import { dirname, join, relative, sep } from "node:path";
 import ts from "typescript";
 import { codegen } from "../codegen/index.ts";
 import { projectFrom, type EmberConfigFile } from "../config.ts";
+import { shareDeclarations } from "../shared-sources.ts";
 
 export interface VerifyResult {
   /** `ember codegen` failed (module evaluation, schema...): its message. */
@@ -56,7 +57,7 @@ export async function verifyMigration(dir: string, opts: { root?: string; compil
     if (!read.error) options = { ...options, ...ts.parseJsonConfigFileContent(read.config, ts.sys, dir).options };
   }
   options = { ...options, ...opts.compilerOptions, noEmit: true };
-  const program = ts.createProgram(sources(dir), options);
+  const program = ts.createProgram(sources(dir), options, shareDeclarations(ts.createCompilerHost(options), options));
   for (const d of ts.getPreEmitDiagnostics(program)) {
     const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n").split("\n")[0];
     if (d.file && relative(dir, d.file.fileName).startsWith("..")) continue; // only the converted code

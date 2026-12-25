@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 import { createDns } from "./test/dns.ts";
 
 /** The DNS-over-HTTPS resolver `mail.verifyDomain` asks (a fake in Node: every outbound fetch lands here). */
@@ -19,5 +19,5 @@ export default defineConfig({
       },
     }),
   ],
-  test: { include: ["test/*.test.ts"], testTimeout: 60_000, hookTimeout: 60_000, fileParallelism: false },
+  test: { ...workerdTest, include: ["test/*.test.ts"], testTimeout: 60_000, hookTimeout: 60_000, fileParallelism: false },
 });
