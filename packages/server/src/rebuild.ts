@@ -152,15 +152,21 @@ const COUNTS = `"_ember_recount"`;
 /** What one page of documents may bring into memory: rows, and the length of their columns (UTF-16 units). */
 const PAGE_ROWS = 1000;
 const PAGE_UNITS = 4_000_000;
+/** How many ids of files that the shard does not have are named. */
+const MISSING_IDS = 5;
+/** Files that documents name and that have no row in `_files`: how many, and the first few ids. */
+export type MissingFiles = { count: number; ids: string[] };
+
 /** Distinct ids counted in memory before they go to `COUNTS`, and `_files` rows updated by one statement. */
 const COUNTED = 10_000;
 
 /**
  * Every `_files` refcount (files, and bodies of `v.blob()` fields) from the documents: those of the schema's tables with such fields, and those of the tables it
  * no longer has (`cur`), whose data is kept. Of those the shape is unknown, so every string equal to a file's id counts: a
- * count too high keeps a file, one too low deletes it. In the caller's transaction.
+ * count too high keeps a file, one too low deletes it. In the caller's transaction. `missing` hears of the files that the
+ * schema's tables name and the shard does not have, if there are any.
  */
-export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspection = introspect(driver)): number {
+export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspection = introspect(driver), missing?: (f: MissingFiles) => void): number {
   const rows = (sql: string, ...p: Array<string | number>): SqlRow[] => driver.exec(sql, ...p).rows;
   driver.exec(`DROP TABLE IF EXISTS ${COUNTS}`);
   driver.exec(`CREATE TABLE ${COUNTS} ("id" TEXT PRIMARY KEY, "n" INTEGER NOT NULL) STRICT, WITHOUT ROWID`);
@@ -203,6 +209,11 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspe
     after = upTo;
   }
   const n = Number(rows(`SELECT count(*) AS n FROM ${COUNTS}`)[0]!.n);
+  if (missing) {
+    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id")`;
+    const count = Number(rows(`SELECT count(*) AS n ${gone}`)[0]!.n);
+    if (count) missing({ count, ids: rows(`SELECT c."id" AS "id" ${gone} ORDER BY c."id" LIMIT ${MISSING_IDS}`).map((r) => String(r.id)) });
+  }
   driver.exec(`DROP TABLE ${COUNTS}`);
   return n;
 }

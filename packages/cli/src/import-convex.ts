@@ -24,6 +24,7 @@ import {
   storedDocument,
   writeShapeOf,
   type ForeignIds,
+  type ImportFinishResult,
   type ImportConfig,
   type ImportDoc,
   type SchemaManifest,
@@ -495,6 +496,17 @@ export class AdminClient {
   }
 }
 
+/**
+ * `import/finish`, and what it says of files that documents name and the shard does not have: the collector took them, or
+ * they never came. The documents are written all the same, so nothing else would tell. An older runtime does not say it.
+ */
+export async function finishImport(admin: AdminClient, shard: string): Promise<string | null> {
+  const { missingFiles: f } = await admin.call<Partial<ImportFinishResult>>("POST", "/api/_ember/import/finish", { shard });
+  if (!f?.count) return null;
+  const ids = f.ids.map((x) => JSON.stringify(x.slice(0, 100))).join(", ");
+  return `${shard}: its documents name ${f.count} file(s) that this shard does not have (${ids}${f.count > f.ids.length ? ", ..." : ""}): import again from a snapshot or an export that has the bytes of these files`;
+}
+
 // ------------------------------------------------------------------------------------------------ state
 
 type ImportState = {
@@ -704,7 +716,11 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     if (!o.dryRun && admin && state) {
       for (const shard of [...begun].sort()) {
         if (state.finished.includes(shard)) continue;
-        await admin.call("POST", "/api/_ember/import/finish", { shard });
+        const missing = await finishImport(admin, shard);
+        if (missing) {
+          report.warnings.push(missing);
+          log(`warning: ${missing}`);
+        }
         state.finished.push(shard);
         save();
       }
