@@ -36,12 +36,12 @@ function shard(o: { limits?: Partial<Limits>; onPrice?: (ctx: Ctx, sku: string) 
     driver,
     now: () => 1000,
     shardName: () => "org:acme",
-    limits: o.limits,
+    ...(o.limits ? { limits: o.limits } : {}),
     functions: {
       "_ember:replicaApply": replicaApplyFunction(() => schema.manifest),
       "t:fill": mutationGeneric({ args: { n: v.number() }, handler: (ctx, a: { n: number }) => { for (let i = 0; i < a.n; i++) (ctx.db as unknown as Db).insert("seen", { sku: `s${i}` }); } }),
     },
-    triggers: o.onPrice || o.onSeen ? loose(defineTriggers(loose({ ...(o.onPrice ? { prices: trigger(o.onPrice) } : {}), ...(o.onSeen ? { seen: trigger(o.onSeen) } : {}) }))) : undefined,
+    ...(o.onPrice || o.onSeen ? { triggers: loose(defineTriggers(loose({ ...(o.onPrice ? { prices: trigger(o.onPrice) } : {}), ...(o.onSeen ? { seen: trigger(o.onSeen) } : {}) }))) } : {}),
   });
   engine.migrate();
   const count = (table: string) => Number(driver.exec(`SELECT COUNT(*) AS n FROM "${table}"`).rows[0]!.n);
@@ -64,7 +64,7 @@ describe("the replication applier's limits (#809)", () => {
     expect(s.count("prices")).toBe(20_000);
     // What it wrote is still counted (metrics), against no limit.
     expect(first.usage).toMatchObject({ documentsWritten: 20_000, limits: { rowsWritten: Infinity, documentSize: 2 * 1024 * 1024 } });
-    expect(first.usage.rowsWritten).toBeGreaterThanOrEqual(20_000);
+    expect(first.usage!.rowsWritten).toBeGreaterThanOrEqual(20_000);
     // Deltas of every row over that copy.
     const rows = ids.map((_, i) => ({ ...row(i, 2), seq: 6 + i, op: "upsert" as const }));
     expect(s.apply({ source: REPLICATED_SOURCE, pull: { tl: [1, "a"], g: "g", prev: 5, rows } }).value).toMatchObject({ applied: 20_000 });
@@ -109,7 +109,7 @@ describe("the replication applier's limits (#809)", () => {
     expect(new Set(left.slice(1)).size).toBe(1);
     expect(left[1]!).toBeGreaterThan(0);
     expect(left[1]!).toBeLessThan(50);
-    expect(r.usage.documentsWritten).toBe(6_000);
+    expect(r.usage!.documentsWritten).toBe(6_000);
   });
 
   test("a trigger that writes past the app's limits, or keeps firing itself, is refused and nothing of the switch stays", () => {
