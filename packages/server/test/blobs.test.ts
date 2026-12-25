@@ -612,6 +612,14 @@ describe("where the kind can stand (§8)", () => {
     expect(one(defineTable({ title: v.string(), body: v.blob() }).e2ee({ fields: ["title"], scope: "org", mode: "optional" } as never))).toBe("allowed");
   });
 
+  test("a union of a body and another type in one field, also through another union or in a list: null alone goes with it", () => {
+    for (const other of [v.string(), v.bytes(), v.any(), v.object({ id: v.string(), size: v.number() }), v.union(v.null(), v.number())]) {
+      expect(one(defineTable({ body: v.union(other as never, v.blob()) }))).toMatch(/^Table notes: body is a v\.blob\(\) in one place and another type in another/);
+      expect(one(defineTable({ list: v.array(v.object({ body: v.union(v.blob(), other as never) })) }))).toMatch(/^Table notes: list\[\]\.body is a v\.blob\(\) in one place/);
+    }
+    for (const body of [v.union(v.blob(), v.null()), v.nullable(v.blob()), v.optional(v.union(v.null(), v.blob()))]) expect(one(defineTable({ body }))).toBe("allowed");
+  });
+
   test("a union table writes the body of the variant that has it", () => {
     const u = defineSchema({ ...FLAG, tables: { ...schema.tables, notes: defineTable(v.union(v.object({ kind: v.literal("a"), body: v.blob() }), v.object({ kind: v.literal("b"), text: v.string() }))) } } as never) as unknown as typeof schema;
     const t = setup({ schema: u });

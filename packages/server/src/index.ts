@@ -241,6 +241,7 @@ export type { GenericValidator, ObjectValidator, PaginationOptions as Pagination
 export type { BlobContent, BlobRef, Infer, GenericId, FileId } from "@freecorps/ember-values";
 export { BLOBS_DDL, BLOBS_NEW } from "./blobs.ts";
 export * from "./files.ts";
+export { isStorageId } from "./storage-ids.ts";
 export type * from "./actionFiles.ts";
 export type * from "./actionBrowser.ts";
 export {

@@ -1,5 +1,4 @@
 import { literalValue, type Checks, type Shape } from "./shape.ts";
-import type { BlobRef } from "./validators.ts";
 import { fromJSONValue } from "./json.ts";
 
 export type ValidationResult = { ok: true } | { ok: false; path: string; message: string };
@@ -18,10 +17,6 @@ export interface ValidateOptions {
    */
   blobs?: "reference";
 }
-
-/** `{ id, size }` and nothing else, as a document holds it. Says nothing about whether the body exists. */
-export const isBlobRef = (x: unknown): x is BlobRef => isPlainObject(x) && typeof x.id === "string" && typeof x.size === "number" && Number.isSafeInteger(x.size) && x.size >= 0 && Object.keys(x).length === 2;
-const blobOk = (x: unknown, options: ValidateOptions): boolean => (options.blobs === "reference" ? isBlobRef(x) : typeof x === "string" || x instanceof Uint8Array);
 
 export const isPlainObject = (x: unknown): x is Record<string, unknown> => {
   if (typeof x !== "object" || x === null || Array.isArray(x) || x instanceof Uint8Array) return false;
@@ -133,7 +128,9 @@ function compile(shape: Shape): Pred {
     case "file":
       return (v) => typeof v === "string";
     case "blob":
-      return blobOk;
+      // A reference is `{ id, size }` and nothing else. (Every client bundle has this file: test/node/bundle.test.ts of ember-e2ee.)
+      return (v, options) =>
+        options.blobs ? isPlainObject(v) && typeof v.id === "string" && Number.isInteger(v.size) && (v.size as number) >= 0 && Object.keys(v).length === 2 : typeof v === "string" || v instanceof Uint8Array;
     case "number": {
       const c = shape.checks;
       if (!c) return (v) => typeof v === "number";
@@ -287,7 +284,7 @@ function check(shape: Shape, value: unknown, path: string, options: ValidateOpti
     case "file":
       return typeof value === "string" ? undefined : at(path, `Expected file id, got ${describe(value)}`);
     case "blob":
-      return blobOk(value, options) ? undefined : at(path, `Expected ${options.blobs === "reference" ? "a blob reference { id, size }" : "the content of a blob (a string or bytes)"}, got ${describe(value)}`);
+      return compiled(shape)(value, options) ? undefined : at(path, `Expected ${options.blobs ?? "blob"}, got ${describe(value)}`);
     case "number":
       return typeof value === "number" ? (shape.checks ? checkNumber(shape.checks, value, path) : undefined) : at(path, `Expected number, got ${describe(value)}`);
     case "int64":

@@ -1,6 +1,6 @@
 // `v.blob()` (docs/design/blob-fields.md §2): the content where something is sent, the reference where something is stored or answered.
 import { describe, expect, expectTypeOf, test } from "vitest";
-import { isBlobRef, toJsonSchema, v, validate, validatorFromShape, type BlobContent, type BlobRef, type HasBlob, type Infer, type MapBlobRefs, type WithBlobContent } from "../src/index.ts";
+import { toJsonSchema, v, validate, validatorFromShape, type BlobContent, type BlobRef, type HasBlob, type Infer, type MapBlobRefs, type WithBlobContent } from "../src/index.ts";
 
 const REF = { id: "b_1", size: 3 };
 
@@ -11,12 +11,14 @@ describe("v.blob()", () => {
       expect(validate(s, ok).ok).toBe(true);
       expect(validate(s, ok, { blobs: "reference" }).ok).toBe(false);
     }
-    expect(validate(s, REF)).toMatchObject({ ok: false, message: expect.stringContaining("the content of a blob (a string or bytes)") });
+    expect(validate(s, REF)).toMatchObject({ ok: false, message: "Expected blob, got object" });
+    expect(validate(s, "text", { blobs: "reference" })).toMatchObject({ ok: false, message: "Expected reference, got string" });
     expect(validate(s, REF, { blobs: "reference" }).ok).toBe(true);
     for (const bad of [null, 1, ["a"], {}]) expect([validate(s, bad).ok, validate(s, bad, { blobs: "reference" }).ok]).toEqual([false, false]);
   });
 
   test("a reference is an id and a size, and nothing else", () => {
+    const isBlobRef = (x: unknown) => validate(v.blob().shape, x, { blobs: "reference" }).ok;
     for (const bad of [{ id: "b" }, { size: 1 }, { id: 1, size: 1 }, { ...REF, size: -1 }, { ...REF, size: 1.5 }, { ...REF, size: NaN }, { ...REF, url: "x" }, [REF], "b_1", null]) expect(isBlobRef(bad)).toBe(false);
     expect([isBlobRef(REF), isBlobRef({ id: "b", size: 0 })]).toEqual([true, true]);
   });
@@ -30,12 +32,6 @@ describe("v.blob()", () => {
     expect(validate(s, { ...of(REF), by: { a: "a" } }, { blobs: "reference" })).toMatchObject({ ok: false, path: expect.stringMatching(/by.*a/) });
     // The rule for a value that a union refuses says which one it is, too.
     expect([validate(s, { ...of("a"), maybe: REF }).ok, validate(s, { ...of(REF), maybe: "a" }, { blobs: "reference" }).ok]).toEqual([false, false]);
-  });
-
-  test("stands in a union beside null alone, also through another union", () => {
-    expect(() => v.union(v.blob(), v.null())).not.toThrow();
-    expect(() => v.nullable(v.blob())).not.toThrow();
-    for (const other of [v.string(), v.bytes(), v.any(), v.object({ id: v.string(), size: v.number() }), v.union(v.null(), v.number())]) expect(() => v.union(other as never, v.blob())).toThrow("goes with v.null() only");
   });
 
   test("its JSON Schema is the content, or the reference", () => {
