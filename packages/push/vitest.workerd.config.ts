@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 import { createFakeServices } from "./test/workerd/fake-services.ts";
 
 /** The push component in workerd (real runtime: Worker + Shard DO), sending to fake APNs/FCM through outboundService. */
@@ -18,5 +18,5 @@ export default defineConfig({
       },
     }),
   ],
-  test: { include: ["test/workerd/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 20_000 },
+  test: { ...workerdTest, include: ["test/workerd/**/*.test.ts"], testTimeout: 30_000, hookTimeout: 20_000 },
 });

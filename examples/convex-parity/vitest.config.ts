@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 export default defineConfig({
   ...workerdSourceResolve,
@@ -20,5 +20,5 @@ export default defineConfig({
       },
     }),
   ],
-  test: { include: ["test/**/*.test.ts"], testTimeout: 20_000, hookTimeout: 20_000, fileParallelism: false },
+  test: { ...workerdTest, include: ["test/**/*.test.ts"], testTimeout: 20_000, hookTimeout: 20_000, fileParallelism: false },
 });

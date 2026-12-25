@@ -19,6 +19,14 @@ export const workerdSourceResolve = {
 };
 
 /**
+ * Test options of every config using @cloudflare/vitest-plugin. A Durable Object's timers and alarms go on after the last
+ * test, and Vitest sends each console line over the channel that it closes at the end: a line written at that moment
+ * fails a run whose tests all passed (`Closing rpc while "onUserConsoleLog" was pending`). Written directly, a line is
+ * still in the output, without the heading that names its test.
+ */
+export const workerdTest = { disableConsoleIntercept: true };
+
+/**
  * Longest-processing-time-first shard sequencer for Vitest `--shard=i/n`.
  * Balances heavy outlier test files across CI runners instead of splitting alphabetically;
  * every shard computes the exact same deterministic partition so each file runs once.
