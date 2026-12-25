@@ -389,13 +389,18 @@ describe("usePaginatedQuery", () => {
     const { server, client, wrap } = setup();
     for (let i = 1; i <= 5; i++) server.mutateDirect(SHARD, "messages:send", { channel: "p", body: `m${i}` });
     let more!: (n: number) => void;
+    let list!: string[];
     function Paged() {
       const { results, status, loadMore } = usePaginatedQuery(api.messages.paged, { channel: "p" }, { initialNumItems: 2 });
       more = loadMore;
+      list = results;
       return <div data-testid="p">{`${status}:${results.join(",")}`}</div>;
     }
     wrap(<Paged />);
     await waitFor(() => expect(screen.getByTestId("p").textContent).toBe("CanLoadMore:m1,m2"));
+    // Read-only in development (#698): it is the same list at the next render.
+    expect(() => list.reverse()).toThrow(/read only property/);
+    expect([...list].reverse()).toEqual(["m2", "m1"]);
     act(() => more(2));
     await waitFor(() => expect(screen.getByTestId("p").textContent).toBe("CanLoadMore:m1,m2,m3,m4"));
     act(() => more(5));

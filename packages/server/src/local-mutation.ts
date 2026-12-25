@@ -164,7 +164,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   assertLocalMutation("(local)", fn);
   if (o.maxIdAgeMs !== undefined && !isMaxIdAge(o.maxIdAgeMs)) throw new Error("runLocalMutation: maxIdAgeMs is a finite number of ms >= 0");
   const m = o.schema.manifest;
-  const { tableOfId, acceptId } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
+  const { tableOfId, acceptId, mayBeOf } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
   // `mutation({ e2ee })`: the same args check as the engine (e2ee.ts).
   const argsShape = fn.e2ee ? localE2eeArgs(fn, o.schema.manifest, args) : fn.args;
   // (A copy: a pending mutation runs again over each new state, with the arguments that are also to be sent.)
@@ -296,7 +296,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   };
   let lastCreationTime = o.lastCreationTime ?? 0;
   const named = (args: IArguments, most: 2 | 3) => isTableFirst(args, most, (t) => Object.hasOwn(m.tables, t));
-  const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, table, (x, t) => (tableOfId(x) ?? (acceptId(x) ? t : undefined)) === t);
+  const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, table, mayBeOf);
   const patch = (id: string, value: unknown): void => {
     const cur = current(id);
     const { _id, _creationTime, ...old } = cur.doc;
@@ -329,7 +329,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
     },
     query: (name: string) => QueryImpl.of(env, table(name)),
-    normalizeId: (name: string, id: string) => (tableOfId(id) === name ? id : null),
+    normalizeId: (name: string, id: string) => (Object.hasOwn(m.tables, name) && typeof id === "string" && mayBeOf(id, name) ? id : null),
     aggregate: () => {
       throw unsupported("ctx.db.aggregate");
     },

@@ -23,6 +23,7 @@ import {
   type ProjectionDefinition,
   type ProjectionListed,
   type ProjectionReply,
+  makeConvexId,
 } from "../src/index.ts";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "../src/testing.ts";
 
@@ -130,6 +131,11 @@ describe("`map` in the engine", () => {
 
   it("gives the value as JSON and the keys of its order", () => {
     expect(engine.runProjection(define())).toEqual({ value: { n: 5, plan: null }, order: { n: gidxKeyOf([5]), plan: gidxKeyOf([null]) } });
+  });
+  it("may read an id of a table number that the shard does not know (#803): nothing, whatever `.replicated()` tables there are, and give it back", () => {
+    const foreign = makeConvexId(10_001);
+    expect(n((db) => (db.get(foreign) === null && (db as unknown as { normalizeId(t: string, id: string): unknown }).normalizeId("accounts", foreign) === foreign ? 1 : 0)).value).toEqual({ n: 1 });
+    expect(run({ value: v.object({ id: v.id("accounts") }), map: () => ({ id: foreign }) }).value).toEqual({ id: foreign });
   });
   it("reads the tables of `from` by every way there is, and no other", () => {
     expect(n((db) => db.aggregate("orders", "total").get([])!.sum.amount).value).toEqual({ n: 5 });

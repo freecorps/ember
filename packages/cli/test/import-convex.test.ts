@@ -314,7 +314,13 @@ describe("ember import convex", () => {
     expect(r.warnings.join("\n")).not.toMatch(/auditLog/);
     expect(r.foreignIds.convex).toEqual({ "10001": "orgs", "10002": "projects", "10003": "tasks" });
     // Nothing reached the shard: it does not even know the table numbers yet.
-    await expect(call("query", "tasks:get", { id: tasks[0]!._id }, `org:${orgs[0]!._id}`)).rejects.toThrow(/id of no table/);
+    const shard = `org:${orgs[0]!._id}`;
+    expect(await call("query", "tasks:get", { id: tasks[0]!._id }, shard)).toBeNull();
+    const meta = await target.fetch!(new URL(`/api/_ember/import/meta?shard=${encodeURIComponent(shard)}`, target.url), { headers: { authorization: `Bearer ${target.adminToken}` } });
+    const { value } = (await meta.json()) as { value: { foreignIds: unknown; tables: Array<{ rows: number }>; files: number } };
+    expect(value).toMatchObject({ foreignIds: null, files: 0 });
+    expect(value.tables.length).toBeGreaterThan(0);
+    expect(value.tables.filter((t) => t.rows > 0)).toEqual([]);
   });
 
   it("an interrupted run resumes from its checkpoint; ids, _creationTime and files are kept", async () => {
