@@ -11,7 +11,7 @@ import { refuseAuthTodos } from "../auth-todo.ts";
 import { deployOrigins, originsOf } from "../origins.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
-import { codegen } from "../codegen/index.ts";
+import { codegen, storesBlobs } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
@@ -440,6 +440,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const authCfg = authSettings(project, env.name);
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
   const filesOn = !!c.resources?.files;
+  if (!filesOn && storesBlobs(prepared.schema as { tables?: Record<string, unknown> } | undefined)) {
+    throw new Error('the schema has v.blob() fields, whose bodies go to the files bucket, and this project has none: every body above 16 KB would stay in its shard until the shard refuses more. Set "resources": { "files": true } in ember.json, or make the fields v.string() / v.bytes()');
+  }
   const metricsOn = c.metrics?.enabled !== false;
   const metrics = metricsOn
     ? { dataset: c.metrics?.dataset ?? process.env.EMBER_METRICS_DATASET ?? DEFAULT_METRICS_DATASET, ...(c.metrics?.sample !== undefined ? { sample: c.metrics.sample } : {}) }

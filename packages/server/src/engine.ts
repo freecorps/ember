@@ -9,6 +9,7 @@ import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
+import { BlobBodies, type BlobReader } from "./blob-bodies.ts";
 import { blobIds, blobPlan, BlobStore, newBlobTx, type BlobBacklog, type BlobPlan } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
@@ -804,7 +805,7 @@ class EngineImpl implements Engine {
   >();
   private readonly storageOpts: FileStoreOptions;
   /** What waits for its copy to R2 (blobs.ts), put back by `transaction` when a mutation is undone. */
-  private readonly blobBacklog: BlobBacklog = { bytes: undefined };
+  private readonly blobBacklog: BlobBacklog;
   private readonly prefixes = new Map<string, string>();
   /** `${table}\0${index}` -> backfill window: rows `(cursor, until]` are not indexed / aggregated yet. */
   private staged = new Map<string, { cursor: number; until: number }>();
@@ -849,6 +850,7 @@ class EngineImpl implements Engine {
     this.random = o.random ?? Math.random;
     this.limits = Object.freeze({ ...DEFAULT_LIMITS, ...checkLimits(o.limits, "createEngine") });
     this.storageOpts = { shard: () => null, ...o.storage };
+    this.blobBacklog = this.storageOpts.blobBacklog ?? { bytes: undefined };
     this.shardName = o.shardName ?? (() => this.storageOpts.shard());
     this.authShards = o.authShards ?? 1;
     this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
@@ -1994,6 +1996,15 @@ class EngineImpl implements Engine {
     return write;
   }
 
+  private blobReader(st: { tx: TxState; now: number }): BlobReader {
+    return {
+      url: (ref, o) => {
+        alive(st.tx);
+        return new BlobBodies(st.tx.exec, this.storageOpts).url(ref, o, st.now);
+      },
+    };
+  }
+
   /** `files`: the store, built on first use (most calls never touch `ctx.storage`). */
   private storageReader(files: () => FileStore, now: number): StorageReader {
     return {
@@ -2219,7 +2230,7 @@ class EngineImpl implements Engine {
       });
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
-    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
+    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, blobs: this.blobReader(st), scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
@@ -2617,6 +2628,7 @@ class EngineImpl implements Engine {
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
       storage: this.mutationStorage(st, filesExec),
+      blobs: this.blobReader(st),
       tokens: { mint: (options: TokenMintOptions) => this.mintToken(scope, st, options) },
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);

@@ -43,6 +43,7 @@ import { WATCHED } from "./hand-over.ts";
 import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type QueryMeta } from "./limits.ts";
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
+import type { ActionBlobs, BlobReader } from "./blob-bodies.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
 import type { ActionTokens, TokenMinter } from "./tokens.ts";
 import type { DirectoryReader } from "./global-index.ts";
@@ -222,6 +223,8 @@ export interface QueryCtx<DM extends GenericDataModel = AnyDataModel, Claims = A
   now: number;
   /** File metadata and short-lived download URLs (PLAN §7). */
   storage: StorageReader;
+  /** URLs of the bodies that `v.blob()` fields refer to. */
+  blobs: BlobReader;
   /** Scheduled jobs of this shard (`get(id)`, `list()`): reactive, a job's state change re-runs the query. */
   scheduler: SchedulerReader;
   /**
@@ -248,6 +251,8 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
   scheduler: Scheduler;
   /** Upload tickets, download URLs, metadata, delete (PLAN §7). Refcounts follow `v.file()` fields automatically. */
   storage: StorageWriter;
+  /** URLs of the bodies that `v.blob()` fields refer to. */
+  blobs: BlobReader;
   /**
    * Routable tokens (contracts.md "Routable tokens"): `ctx.tokens.mint({ purpose, ttlMs })` makes a string that leads back
    * to this shard with no directory. Store its `hash` in a row, which decides access. Not in a local run (offline, optimistic).
@@ -395,6 +400,8 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
   now: number;
   /** Files of this action's shard: read bytes, store new ones, URLs (PLAN §7). */
   storage: ActionStorage;
+  /** The bodies that `v.blob()` fields of this action's shard refer to: their content, and URLs. */
+  blobs: ActionBlobs;
   /**
    * Routable tokens (contracts.md "Routable tokens"): `await ctx.tokens.verify(raw, { purpose, kind })` checks one and reads
    * its shard with no request. `mint` as in a mutation, for this action's shard (not in an HTTP action).

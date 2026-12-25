@@ -35,6 +35,7 @@ export const tables = {
   shared: defineTable({ v: v.number() }).replicated(),
   attached: defineTable({ note: v.string(), file: v.optional(v.file()), more: v.optional(v.array(v.file())) }),
   vecs: defineTable({ vec: v.array(v.number()) }).vectorIndex("by_vec", { vectorField: "vec", dimensions: 32 }),
+  pages: defineTable({ html: v.blob() }),
 };
 /** A word of every document's `body` (terms are joined by OR). */
 const WORDS = "text busy second never job x";
@@ -60,6 +61,8 @@ export const functions = {
       },
     }),
     plan: mutation({ args: {}, handler: (ctx) => ([2, 3].forEach((n) => app(ctx).scheduler.runAfter(later, ref("t:job"), { n })), null) }),
+    pages: mutation({ args: {}, handler: (ctx) => (["x".repeat(20_000), "small"].forEach((html) => app(ctx).db.insert("pages", { html })), null) }),
+    remove: mutation({ args: { id: v.string() }, handler: (ctx, a) => (app(ctx).db.delete(a.id), null) }),
     nothing: mutation({ args: {}, handler: () => null }),
     fail: mutation({
       args: {},
@@ -138,9 +141,9 @@ const { crons: _c, triggers: _t, ...base } = config;
 export const withTables = (t: Record<string, unknown>): EmberConfig => ({
   ...base,
   app: defineApp({}),
-  schema: defineSchema({ tables: t as never, privateSql: { ddl: ["CREATE TABLE IF NOT EXISTS notes (v INTEGER NOT NULL)"], tables: ["notes"] } }),
+  schema: defineSchema({ unfinishedBlobs: true, tables: t as never, privateSql: { ddl: ["CREATE TABLE IF NOT EXISTS notes (v INTEGER NOT NULL)"], tables: ["notes"] } }),
   functions,
-  files: { gcGraceMs: 0 },
+  files: { gcGraceMs: 0, blobGraceMs: later },
   auth: { ...config.auth!, appSync: { shards: 2, row: async () => null as never, targets: async () => [] as never, audit: async () => ({}) as never }, sessionEvents: { shards: 1, resync: async () => {}, audit: async () => ({}) as never, targets: async () => [] }, commands: { apply: async (_e, _t, _s, batch) => batch.map((c) => ({ id: c.id, ok: true as const })) } },
 });
 export const v1 = withTables(tables);
@@ -179,6 +182,20 @@ const twoFiles = async (i: Inst, s: DurableObjectState, shard: string): Promise<
   // Nothing names them yet, and unnamed files go at once here (`gcGraceMs`).
   s.storage.sql.exec("UPDATE _files SET state = 'ready', zero_since = ?", realNow() + later);
   return ids;
+};
+/** Bodies of `v.blob()` fields, one to copy to R2 and one that stays, each in a page. R2 has none yet, and answers nothing here. */
+const twoBodies = async (i: Inst, shard: string): Promise<string[]> => {
+  i.env = { ...i.env, EMBER_FILES: { put: () => new Promise(() => undefined), delete: async () => undefined } };
+  const ids: string[] = [];
+  for (const html of ["x".repeat(20_000), "small"]) ids.push(((await mutate(i, shard, "t:put", { table: "pages", doc: { html } })) as { value: string }).value);
+  return ids;
+};
+const blobsOf = (i: Inst) => (i as unknown as { blobs: { copy(): Promise<void>; collect(): Promise<void>; putting: Set<string>; running: boolean } }).blobs;
+/** Every body has its bytes in the shard or is said to be in R2, and there are no other bytes. */
+const bodiesWhole = (d: string): boolean => {
+  const here = [...rowsOf(d, "_ember_blobs_new"), ...rowsOf(d, "_ember_blobs_kept")].map((r) => r[0]);
+  const local = rowsOf(d, "_files").filter((r) => r.includes("local")).map((r) => r[0]);
+  return JSON.stringify(here.sort()) === JSON.stringify(local.sort());
 };
 const attachedTo = async (i: Inst, shard: string, files: string[]): Promise<void> => {
   for (const file of files) expect(await mutate(i, shard, "t:put", { table: "attached", doc: { note: "old", file } })).toMatchObject({ ok: true });
@@ -438,6 +455,31 @@ export const turns: Record<string, Turn> = {
     },
     run: (i) => i.alarm(),
     ahead: 48 * later,
+  },
+  "a mutation that writes the first bodies of a shard": {
+    setup: (i) => void (i.env = { ...i.env, EMBER_FILES: undefined }),
+    run: async (i, _s, shard) => expect(await mutate(i, shard, "t:pages")).toMatchObject({ ok: true }),
+    pair: (d) => bodiesWhole(d) && rowsOf(d, "pages").length === rowsOf(d, "_files").length,
+  },
+  "the end of a copy of bodies to R2": {
+    setup: async (i, _s, shard) => void (await twoBodies(i, shard)),
+    run: async (i) => {
+      i.env = { ...i.env, EMBER_FILES: { put: async () => undefined } };
+      blobsOf(i).putting.clear();
+      await blobsOf(i).copy();
+    },
+    pair: bodiesWhole,
+    keeps: true,
+  },
+  "the collection of bodies": {
+    setup: async (i, _s, shard) => {
+      for (const id of await twoBodies(i, shard)) await mutate(i, shard, "t:remove", { id });
+      blobsOf(i).putting.clear();
+    },
+    run: (i) => blobsOf(i).collect(),
+    ahead: 2 * later,
+    pair: bodiesWhole,
+    keeps: true,
   },
   "the hourly maintenance": {
     setup: async (i, s, shard) => {

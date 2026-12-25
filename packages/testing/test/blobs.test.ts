@@ -1,6 +1,6 @@
 // `v.blob()` in the Node harness (#244, docs/design/blob-fields.md, slice 1): through functions, HTTP and a component's scope. What a write
 // takes and stores is the engine's test (packages/server/test/blobs.test.ts).
-import { componentBuilders, defineApp, defineComponent, defineSchema, defineTable, httpRouter, mutationGeneric, queryGeneric, unsafeRef, v, type BlobRef } from "@freecorps/ember-server";
+import { actionGeneric, componentBuilders, defineApp, defineComponent, defineSchema, defineTable, httpRouter, mutationGeneric, queryGeneric, unsafeRef, v, type BlobRef } from "@freecorps/ember-server";
 import { describe, expect, test } from "vitest";
 import { emberTest } from "../src/index.ts";
 
@@ -75,6 +75,38 @@ describe("v.blob() in emberTest", () => {
     const [status, { html }] = await post("<p>á</p>");
     expect([status, html]).toEqual([200, { id: expect.stringMatching(/^_storage_/), size: 9 }]);
     expect((await post(html))[0]).toBe(400);
+  });
+
+  test("ctx.blobs: an action reads the content, and the URL serves it to whoever has it, until it expires or the body is gone", async () => {
+    const more = {
+      url: queryGeneric({ args: { id: v.string() }, handler: ((ctx: any, { id }: any) => ctx.blobs.url(ctx.db.get(id).html, { download: "a.txt" })) as never }),
+      drop: mutationGeneric({ args: { id: v.string() }, handler: ((ctx: any, { id }: any) => ctx.db.delete(id)) as never }),
+      get: actionGeneric({ args: { ref: v.any() }, handler: ((ctx: any, { ref }: any) => ctx.blobs.get(ref)) as never }),
+      read: actionGeneric({ args: { id: v.string() }, handler: (async (ctx: any, a: any) => ctx.blobs.get((await ctx.runQuery(Q("pages:get"), a)).html)) as never }),
+    };
+    using t = emberTest({ schema, modules: { pages, more } });
+    const o = { shard: "org:a" };
+    const text = (await t.mutation(M("pages:save"), { title: "a", html: "<p>á</p>" }, o)) as string;
+    const bytes = (await t.mutation(M("pages:save"), { title: "b", html: new Uint8Array([1, 2, 3]) }, o)) as string;
+    const read = (id: string) => t.action(unsafeRef<"action">("more:read"), { id }, o);
+    expect([await read(text), await read(bytes)]).toEqual(["<p>á</p>", new Uint8Array([1, 2, 3])]);
+    const url = (await t.query(Q("more:url"), { id: text }, o)) as string;
+    const res = await t.fetch(url);
+    expect([res.status, await res.text(), res.headers.get("content-type"), res.headers.get("content-security-policy")]).toEqual([200, "<p>á</p>", "text/plain;charset=utf-8", "default-src 'none'; sandbox"]);
+    expect((await t.fetch(url.replace("a.txt", "b.txt"))).status).toBe(403);
+    // A file's URL is no blob's, nor the other way round.
+    expect((await t.fetch(url.replace("/blob?", "/get?"))).status).toBe(403);
+    await t.advance(3 * 3_600_000);
+    expect((await t.fetch(url)).status).toBe(403);
+    // Without its document a body is there for 31 days more.
+    const ref = ((await t.query(Q("pages:get"), { id: bytes }, o)) as Page).html;
+    await t.mutation(M("more:drop"), { id: bytes }, o);
+    const get = () => t.action(unsafeRef<"action">("more:get"), { ref }, o);
+    await t.advance(30 * 24 * 3_600_000);
+    expect(await get()).toEqual(new Uint8Array([1, 2, 3]));
+    await t.advance(2 * 24 * 3_600_000);
+    expect(await get()).toBeNull();
+    expect(await read(text)).toBe("<p>á</p>");
   });
 
   test("a component keeps bodies in its own tables", async () => {

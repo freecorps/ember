@@ -26,6 +26,17 @@ const prebuilt: NonNullable<DeployOptions["prebuilt"]> = {
   schemaVersion: "a".repeat(64),
 };
 
+it("a schema that stores v.blob() bodies needs the files bucket, components' tables included", async () => {
+  const schema = (shape: object, table = "pages") => ({ tables: { [table]: { indexes: [], shape: { kind: "object", fields: { html: shape } } } } });
+  const run = (s: object, resources: NonNullable<EmberConfigFile["resources"]>) => deploy(projectFrom(root, { ...config, resources }), { env: "prod", dryRun: true, prebuilt: { ...prebuilt, schema: s as never }, registry: false, log: () => undefined });
+  const body = { kind: "optional", inner: { kind: "blob" } };
+  for (const s of [schema(body), schema(body, "store/docs")]) {
+    await expect(run(s, {})).rejects.toThrow(/v\.blob\(\).*"resources": \{ "files": true \}/);
+    await run(s, { files: true });
+  }
+  await run(schema({ kind: "string" }), {});
+});
+
 type Call = { method: string; path: string; json?: any; metadata?: any };
 
 function fakeCloudflare(state: {
