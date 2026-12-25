@@ -357,7 +357,7 @@ export async function cmdSendPair(sql: Sql & Pick<SqlDriver, "transaction">, tar
   } catch (e) {
     failure = e instanceof Error ? e.message : String(e);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
   if (failure !== null) {
     const why = failure;
