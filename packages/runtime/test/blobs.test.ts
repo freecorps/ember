@@ -3,10 +3,11 @@
 // of all this are test/blob-model.test.ts, and the cuts inside the two transactions test/turn-guard.test.ts.
 import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { actionGeneric as action, BlobBodies, BLOBS_DDL, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, restoresPrefix, unsafeRef, v, type ImportBody } from "@freecorps/ember-server";
+import { withEnv } from "cloudflare:workers";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { BLOB_MOVER } from "../src/blobs.ts";
-import { setEmberConfig } from "../src/config.ts";
+import { blobGraceOf, filesGraceOf, setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -655,6 +656,104 @@ describe("an import and an export", () => {
   });
 });
 
+describe("what an operator sees", () => {
+  const get = (path: string) => fetch(`/api/_ember/${path}`, { headers: { authorization: "Bearer admin-secret" } });
+  const usage = async (shard: string) => (await (await get(`blobs?shard=${shard}`)).json()) as object;
+  const pages = { table: "pages", bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0 };
+
+  it("the bodies of each table: in R2, in the shard, and deleted ones apart", async () => {
+    const shard = fresh();
+    await call("mutation", shard, "drop", { id: "none" }).catch(() => undefined);
+    expect(await usage(shard), "before the first body").toEqual({ ok: true, tables: [], atLeast: false });
+    await save(shard, "small");
+    const big = await save(shard);
+    await until(() => usage(shard)).toEqual({ ok: true, tables: [{ ...pages, bodies: 2, bytes: 40_005, hereBodies: 1, hereBytes: 5 }], atLeast: false });
+    await call("mutation", shard, "drop", { id: big.id });
+    // A file is none of them.
+    await call("action", shard, "store", {});
+    expect(await usage(shard)).toEqual({ ok: true, tables: [{ ...pages, bodies: 1, bytes: 5, hereBodies: 1, hereBytes: 5, goneBodies: 1, goneBytes: 40_000 }], atLeast: false });
+    await inside(shard, (_i, s) => {
+      const of = (rows: number) => new BlobBodies((q, ...p) => s.storage.sql.exec(q, ...p).toArray() as never, {}).usage(rows).atLeast;
+      expect([of(2), of(3), of(4)]).toEqual([true, true, false]);
+    });
+  });
+
+  it("one body, as it was written, as a download that nothing renders", async () => {
+    const shard = fresh();
+    for (const [html, type, bytes] of [["<b>small</b>", "text/plain", "<b>small</b>"], [BIG, "text/plain", BIG], [{ $bytes: btoa("A".repeat(20_000)) }, "application/octet-stream", "A".repeat(20_000)]] as const) {
+      const { blob } = await save(shard, html);
+      for (const _ of [0, 1]) {
+        const r = await get(`blobs/body?shard=${shard}&id=${blob.id}`);
+        expect([r.status, r.headers.get("content-type"), r.headers.get("x-ember-content-type"), r.headers.get("content-disposition"), r.headers.get("cache-control")]).toEqual([200, "application/octet-stream", type, "attachment", "no-store"]);
+        expect(r.headers.get("content-security-policy")).toMatch(/sandbox/);
+        expect(await r.text()).toBe(bytes);
+        await until(() => rows(shard)).toMatchObject({ waiting: 0 });
+      }
+    }
+    const file = (await call("action", shard, "store", {})) as string;
+    for (const id of [file, "none", ""]) expect((await get(`blobs/body?shard=${shard}&id=${id}`)).status).toBe(404);
+    expect((await fetch(`/api/_ember/blobs/body?shard=${shard}&id=${file}`)).status).toBe(401);
+  });
+
+  it("an edit in the Data Browser keeps a body that is left as its reference, and writes a new one from content", async () => {
+    const shard = fresh();
+    const { id, blob } = await save(shard);
+    const replace = async (html: unknown) => (await (await fetch("/api/_ember/data/replace", { method: "POST", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, body: JSON.stringify({ shard, table: "pages", id, doc: { html } }) })).json()) as any;
+    expect((await replace(blob)).value.html).toEqual(blob);
+    const next = (await replace("new")).value.html;
+    expect([next.size, next.id === blob.id]).toEqual([3, false]);
+    expect((await replace({ $bytes: btoa("ABCD") })).value.html.size).toBe(4);
+    expect(await usage(shard)).toMatchObject({ tables: [{ bodies: 1, bytes: 4, goneBodies: 2 }] });
+    // The body that the document had before is another document's from now on, or nobody's.
+    expect((await replace(blob)).error.code).toBe("BlobRefUnknown");
+  });
+
+  it("what waits for its copy, since when and why; the shard's status says so over half of the limit", async () => {
+    const shard = await withBucket({ put: () => Promise.reject(new Error("R2 failed (test)")) });
+    expect((await inside(shard, (i) => i.inspect())).blobs).toBeNull();
+    const before = Date.now();
+    await save(shard);
+    await save(shard);
+    await until(async () => (await inside(shard, (i) => i.inspect())).blobs).toMatchObject({ bodies: 2, bytes: 80_000, oldestAt: expect.any(Number), limit: 1024 ** 3, lastError: "copy to R2: R2 failed (test)" });
+    const { oldestAt } = (await inside(shard, (i) => i.inspect())).blobs!;
+    expect([oldestAt! >= before, oldestAt! <= Date.now()]).toEqual([true, true]);
+    const status = async (limit: number) => {
+      await inside(shard, (i) => void ((i as unknown as { storageOpts: { blobBacklogBytes?: number } }).storageOpts.blobBacklogBytes = limit));
+      return (((await (await get(`status?shard=${shard}`)).json()) as any).shards[0].blobBacklog ?? null) as object | null;
+    };
+    expect(await status(160_000)).toBeNull();
+    expect(await status(159_999)).toMatchObject({ bodies: 2, bytes: 80_000, limit: 159_999, lastError: "copy to R2: R2 failed (test)" });
+    // R2 is back: nothing waits, and nothing is wrong.
+    await bucket(shard, {});
+    await inside(shard, (i) => ((i.blobs as unknown as { retry: { went(): void }; failing: Map<string, unknown> }).retry.went(), (i.blobs as unknown as { failing: Map<string, unknown> }).failing.clear(), i.armAlarm()));
+    await until(async () => (await inside(shard, (i) => i.inspect())).blobs).toMatchObject({ bodies: 0, bytes: 0, oldestAt: null, lastError: null });
+    expect(await status(1)).toBeNull();
+  });
+
+  it("`ember dev` prints a line for each table when its bodies change, and nothing outside it", async () => {
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((l: string) => void lines.push(String(l)));
+    const quiet = fresh();
+    await save(quiet);
+    const shard = await withBucket({});
+    const said = () => lines.filter((l) => l.startsWith("ember blobs: ")).map((l) => l.replace(/; the shard has .*/, "").replace(shard, "S"));
+    await inside(shard, (i) => void (i.env = { ...i.env, EMBER_DEV_PERF: "1" }));
+    const { id } = await save(shard);
+    await until(said).toEqual(["ember blobs: S pages: 1 body, 39.1 KB (all in R2)"]);
+    await save(shard, "small");
+    await until(said).toHaveLength(2);
+    expect(said()[1]).toBe("ember blobs: S pages: 2 bodies, 39.1 KB (1 in the shard, 5 B)");
+    await call("mutation", shard, "drop", { id });
+    await until(said).toHaveLength(3);
+    expect(said()[2]).toBe("ember blobs: S pages: 1 body, 5 B (1 in the shard, 5 B); 1 deleted, 39.1 KB, kept for a restore");
+    // A commit that changes none of it.
+    await call("mutation", shard, "drop", { id: "none" }).catch(() => undefined);
+    await sleep(1200);
+    expect(said()).toHaveLength(3);
+    log.mockRestore();
+  });
+});
+
 describe("the statements", () => {
   type Sql = { bodies: BlobBodies; exec: (sql: string, ...p: unknown[]) => Array<Record<string, unknown>>; read: () => number };
   const sql = (f: (s: Sql) => void) =>
@@ -828,7 +927,96 @@ describe("ctx.blobs and the URLs", () => {
   });
 });
 
-it("files.blobGraceMs is checked when the Worker starts", () => {
-  for (const blobGraceMs of [-1, Number.NaN, Infinity, "1d" as never]) expect(() => createEmberWorker({ ...app, files: { blobGraceMs } })).toThrow(/blobGraceMs/);
-  createEmberWorker(app);
+describe("how long a body stays", () => {
+  const { files: _f, ...plain } = app;
+  const HOUR = 3_600_000;
+  afterEach(() => void createEmberWorker(app));
+
+  it("the config's value is checked when the Worker starts", () => {
+    for (const blobGraceMs of [-1, Number.NaN, Infinity, "1d" as never]) expect(() => createEmberWorker({ ...app, files: { blobGraceMs } })).toThrow(/EmberConfig\.files\.blobGraceMs/);
+    createEmberWorker(app);
+  });
+
+  it("the variable's too, and an empty one is no number", () => {
+    const start = (cfg: EmberConfig, ms: unknown) => withEnv({ ...env, EMBER_BLOB_GRACE_MS: ms }, () => void createEmberWorker(cfg));
+    for (const ms of ["", " ", "1d", "-1", "NaN", "Infinity", null, true]) expect(() => start(plain, ms), String(ms)).toThrow(/^EMBER_BLOB_GRACE_MS: expected milliseconds/);
+    for (const ms of ["0", "86400000", 5, undefined]) start(plain, ms);
+    // Not the one that counts.
+    start(app, "1d");
+  });
+
+  it("the config, else the variable, else 31 days", () => {
+    const [day, set] = [{ EMBER_BLOB_GRACE_MS: "86400000" }, { files: { blobGraceMs: 7 } }];
+    expect([blobGraceOf(set, day), blobGraceOf({ files: { blobGraceMs: 0 } }, day), blobGraceOf({}, day), blobGraceOf({ files: {} }, { EMBER_BLOB_GRACE_MS: "0" }), blobGraceOf({}, {})]).toEqual([7, 0, 86_400_000, 0, undefined]);
+  });
+
+  it("an empty variable for the files' grace is as one that is not set", () => {
+    const of = (x: unknown) => filesGraceOf({}, { EMBER_FILES_GC_GRACE_MS: x });
+    expect(["", " ", "x", "-1", undefined].map(of)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    expect([of("0"), of("20000"), of(5), filesGraceOf({ files: { gcGraceMs: 7 } }, { EMBER_FILES_GC_GRACE_MS: "1" })]).toEqual([0, 20_000, 5, 7]);
+  });
+
+  it.each([["", undefined], ["20000", 20_000]])("a shard started with %j for the files' grace has %j", async (ms, grace) => {
+    createEmberWorker(plain);
+    const vars = env as unknown as Record<string, unknown>;
+    vars.EMBER_FILES_GC_GRACE_MS = ms;
+    try {
+      expect(await inside(fresh(), (i) => (i as unknown as { storageOpts: { gcGraceMs?: number } }).storageOpts.gcGraceMs)).toBe(grace);
+    } finally {
+      delete vars.EMBER_FILES_GC_GRACE_MS;
+    }
+  });
+
+  for (const [name, ms, grace] of [["the variable's", String(3 * HOUR), 3 * HOUR], ["31 days without one", undefined, 31 * 24 * HOUR]] as const) {
+    it(`a body is collected after ${name}`, async () => {
+      createEmberWorker(plain);
+      const vars = env as unknown as Record<string, unknown>;
+      if (ms !== undefined) vars.EMBER_BLOB_GRACE_MS = ms;
+      try {
+        const shard = fresh();
+        const { id, blob } = await save(shard);
+        await copied(shard);
+        await call("mutation", shard, "drop", { id });
+        const turn = (at: number) => ahead(at, () => inside(shard, (i) => i.alarm()));
+        await turn(grace - HOUR);
+        expect(await inR2(shard, blob.id)).toBe(BIG);
+        await turn(grace + HOUR);
+        expect([await rows(shard), await inR2(shard, blob.id)]).toEqual([{ files: [], waiting: 0, kept: 0 }, null]);
+      } finally {
+        delete vars.EMBER_BLOB_GRACE_MS;
+      }
+    });
+
+    it(`a write and an import take a body for gone after ${name}`, async () => {
+      createEmberWorker(plain);
+      const vars = env as unknown as Record<string, unknown>;
+      if (ms !== undefined) vars.EMBER_BLOB_GRACE_MS = ms;
+      try {
+        // The document is back without its body, which lost it `ago` ms before: a copy of it, then the import's end.
+        const back = async (ago: number) => {
+          const shard = fresh();
+          const { id, blob } = await save(shard);
+          await copied(shard);
+          return inside(shard, async (i, s) => {
+            const { importer } = (i as unknown as { engine: { importer: any } }).engine;
+            const [doc] = importer.page("pages", 0).docs;
+            importer.begin({ tables: ["pages"] });
+            importer.delete("pages", [id]);
+            s.storage.sql.exec("UPDATE _files SET refcount = 0, zero_since = ?", Date.now() - ago);
+            importer.documents("pages", [doc]);
+            return { shard, id, blob };
+          });
+        };
+        const end = (shard: string) => inside(shard, (i) => (i as unknown as { engine: { importer: any } }).engine.importer.finish().missingFiles);
+        const gone = await back(Math.min(grace, 30.5 * 24 * HOUR) + HOUR);
+        await expect(call("mutation", gone.shard, "copy", { id: gone.id })).rejects.toMatchObject({ code: "BlobRefUnknown" });
+        expect(await end(gone.shard)).toEqual({ count: 1, ids: [gone.blob.id] });
+        const there = await back(Math.min(grace, 30.5 * 24 * HOUR) - HOUR);
+        await call("mutation", there.shard, "copy", { id: there.id });
+        expect(await end(there.shard)).toBeUndefined();
+      } finally {
+        delete vars.EMBER_BLOB_GRACE_MS;
+      }
+    });
+  }
 });

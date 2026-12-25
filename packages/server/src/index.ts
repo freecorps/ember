@@ -239,7 +239,7 @@ export { createEngine as default } from "./engine.ts";
 export { v, paginationOptsValidator, paginationResultValidator, unsafeRef } from "@freecorps/ember-values";
 export type { GenericValidator, ObjectValidator, PaginationOptions as PaginationOpts, PropertyValidators, Validator } from "@freecorps/ember-values";
 export type { BlobContent, BlobRef, Infer, GenericId, FileId } from "@freecorps/ember-values";
-export { BLOB_GRACE_MS, refsOf, shapeHasBlobs, BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobFields, blobPlan, mapBlobs, BLOBS_DDL, BLOBS_NEW, type BlobBacklog, type BlobPlan } from "./blobs.ts";
+export { BLOB_GRACE_MS, refsOf, shapeHasBlobs, BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobFields, blobPlan, mapBlobs, BLOBS_DDL, BLOBS_NEW, type BlobBacklog, type BlobPlan, BLOB_BACKLOG_BYTES } from "./blobs.ts";
 export * from "./blob-bodies.ts";
 export * from "./files.ts";
 export { isStorageId } from "./storage-ids.ts";

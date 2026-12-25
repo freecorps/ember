@@ -221,6 +221,8 @@ export interface ShardReport {
     bookmarks: number;
     files: Record<string, number>;
     outbox: Record<string, number>;
+    /** Bodies of `v.blob()` fields that wait for their copy to R2; null: it never had one, or an older runtime. */
+    blobs: ShardBodies | null;
     /** Its global indexes (docs/design/routing.md §3.9): the build it is done with, the version's, and what waits. */
     globalIndexes: ShardIndex[];
     projections: ShardProjection[];
@@ -235,6 +237,9 @@ type ShardProjection = { projection: string; version: number; rows: boolean; bui
 /** `retried` and `lastFailure`: absent from an older runtime. */
 type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null; retried?: number; lastFailure?: { at: number; reason: string; bucket: number; error: string } | null };
 
+/** Past `limit` bytes that wait, writes of bodies are refused. */
+type ShardBodies = { bodies: number; bytes: number; oldestAt: number | null; limit: number; lastError: string | null };
+
 type RawInspection = {
   epoch: string;
   subs: number;
@@ -247,6 +252,7 @@ type RawInspection = {
   bookmarks: number;
   files: Record<string, number>;
   outbox: Record<string, number>;
+  blobs?: ShardBodies | null;
   globalIndexes?: ShardIndex[];
   projections?: ShardProjection[];
 };
@@ -286,6 +292,7 @@ export async function inspectShard(t: AdminTarget, shard: string): Promise<Shard
           bookmarks: i.bookmarks,
           files: i.files,
           outbox: i.outbox,
+          blobs: i.blobs ?? null,
           globalIndexes: i.globalIndexes ?? [],
           projections: i.projections ?? [],
         }
@@ -313,6 +320,8 @@ export function formatShardReport(r: ShardReport): string {
     out.push(`  jobs        ${open || "none open"}; ${l.finishedJobs} finished${l.alarm ? `; next alarm ${new Date(l.alarm).toISOString()}` : ""}`);
     const f = l.files;
     if (f.total) out.push(`  files       ${f.total} (${f.ready ?? 0} ready, ${f.pending ?? 0} pending, ${f.unreferenced ?? 0} unreferenced)`);
+    const b = l.blobs;
+    if (b) out.push(`  bodies      ${b.bodies ? `${b.bodies} v.blob() ${b.bodies === 1 ? "body waits" : "bodies wait"} for the copy to R2 (${bytes(b.bytes)} of ${bytes(b.limit)}, past which they are refused), the oldest since ${when(b.oldestAt)}` : "no v.blob() body waits for its copy to R2"}${b.lastError ? `; ${b.lastError}` : ""}`);
     const o = l.outbox;
     if ((o.pending ?? 0) + (o.inFlight ?? 0) + (o.parked ?? 0)) out.push(`  outbox      ${o.pending ?? 0} pending, ${o.inFlight ?? 0} in flight, ${o.parked ?? 0} parked`);
     for (const g of l.globalIndexes)

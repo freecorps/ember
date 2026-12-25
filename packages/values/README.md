@@ -31,7 +31,7 @@ decodeJson(encodeJson({ seq: 1n }));            // bigint and bytes survive: {"s
 
 ## What is in it
 
-- **Validators** (`v`): `string`, `number` / `float64`, `int64` (a `bigint`), `boolean`, `null`, `bytes`, `file`,
+- **Validators** (`v`): `string`, `number` / `float64`, `int64` (a `bigint`), `boolean`, `null`, `bytes`, `file`, `blob`,
   `id(table)`, `literal`, `array`, `record`, `object`, `union`, `optional`, `nullable`, `any` (typed `unknown`) and
   `unsafeAny` (typed `any`). Refinements: strings `min`, `max`, `nonempty`, `email`, `url`, `uuid`, `regex`; numbers
   `int`, `min`, `max`, `positive`, `nonnegative`; arrays `min`, `max`, `nonempty`; objects `pick`, `omit`, `partial`,

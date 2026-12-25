@@ -74,17 +74,18 @@ export interface ImagesBindingLike {
 }
 
 export interface FilesConfig {
-  /** Unreferenced files are deleted after this (default 24 h). */
+  /** Unreferenced files are deleted after this (default: the variable `EMBER_FILES_GC_GRACE_MS`, else 24 h). */
   gcGraceMs?: number;
   /** Lifetime of upload and download URLs in seconds (default 3600). */
   urlTtlSeconds?: number;
   /**
-   * A body of a `v.blob()` field goes this long after no document holds it any more (default 31 days, one more than a restore
-   * can reach back), and nothing goes for that long after a restore of the shard. With less, a restore can find a document without its body:
+   * A body of a `v.blob()` field goes this long after no document holds it any more (default: the variable `EMBER_BLOB_GRACE_MS`, else 31 days,
+   * one more than a restore can reach back), and nothing goes for that long after a restore of the shard. With less, a restore can find a document without its body:
    * - one that was deleted, replaced or imported again since the time it goes back to;
    * - one that was written after that time, when the restore is undone later than this (and a day after the body was written).
    *
    * A longer one helps only 31 days after it was set: until then a restore can reach what the short one let go. An import has to end within this time, too.
+   * A shorter one does not shorten point-in-time recovery: it keeps the bytes of a body up to 16 KB for 30 days after they went.
    */
   blobGraceMs?: number;
   /** Images binding override (default `env.EMBER_IMAGES`); tests pass a mock. */

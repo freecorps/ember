@@ -525,10 +525,27 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
   return own ?? fromApp;
 }
 
-/** `files.blobGraceMs`, checked: a value that is no number would let bodies go at once, or never. */
-export function checkBlobGrace(cfg: Pick<EmberConfig, "files">): void {
-  const ms: unknown = cfg.files?.blobGraceMs;
-  if (ms !== undefined && !(typeof ms === "number" && Number.isFinite(ms) && ms >= 0)) throw new Error(`EmberConfig.files.blobGraceMs: expected milliseconds, 0 or more, got ${String(ms)}`);
+/** A Worker variable as a number. An empty one is none: `Number("")` is 0. */
+const numberOf = (raw: unknown): unknown => (typeof raw === "string" ? (raw.trim() ? Number(raw) : Number.NaN) : raw);
+
+/** How long an unreferenced file stays: `files.gcGraceMs`, else `EMBER_FILES_GC_GRACE_MS` where it is a number of 0 or more, else undefined (24 h). */
+export function filesGraceOf(cfg: Pick<EmberConfig, "files">, env: Record<string, unknown>): number | undefined {
+  if (cfg.files?.gcGraceMs !== undefined) return cfg.files.gcGraceMs;
+  const ms = numberOf(env.EMBER_FILES_GC_GRACE_MS);
+  return typeof ms === "number" && ms >= 0 ? ms : undefined;
+}
+
+/**
+ * How long a body of a `v.blob()` field stays once no document holds it: `files.blobGraceMs`, else `EMBER_BLOB_GRACE_MS`, else undefined
+ * (31 days). Throws on one that is no number of 0 or more, the empty variable too: bodies would go at once, or never.
+ */
+export function blobGraceOf(cfg: Pick<EmberConfig, "files">, env: Record<string, unknown>): number | undefined {
+  const own: unknown = cfg.files?.blobGraceMs;
+  const raw = own === undefined ? env.EMBER_BLOB_GRACE_MS : own;
+  if (raw === undefined) return undefined;
+  const ms = own === undefined ? numberOf(raw) : own;
+  if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) return ms;
+  throw new Error(`${own === undefined ? "EMBER_BLOB_GRACE_MS" : "EmberConfig.files.blobGraceMs"}: expected milliseconds, 0 or more, got ${typeof raw === "string" ? JSON.stringify(raw) : String(raw)}`);
 }
 
 /**

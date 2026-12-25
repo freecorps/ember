@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsage } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -28,7 +28,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 46;
+export const ADMIN_API_LEVEL = 47;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -242,6 +242,11 @@ export const ADMIN_FEATURES = [
   // `import/begin` refuse a shard with such a field (409 `BlobsNotUnderstood`) unless the request says `blobs` (blob-fields.md §7)
   "import/body",
   "import/bodies",
+  // level 47 (#244 slice 4): `GET blobs?shard=`, the bodies of `v.blob()` fields by table (number, bytes, of these in the shard, deleted ones
+  // that wait), from the first 100,000 rows of `_files`; `GET blobs/body?shard=&id=`, one body, never rendered. `GET inspect` has `blobs`, what waits
+  // for its copy, and `GET status` `blobBacklog` once that is over half of what may wait (blob-fields.md §9)
+  "blobs",
+  "blobs/body",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -339,6 +344,7 @@ export interface AdminShardRpc {
   importFiles(shard: string, rows: ImportFileRow[]): Promise<ImportOutcome<{ written: number }>>;
   importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<ImportOutcome<ImportBodiesTurn>>;
   blobRead: FileRpc["blobRead"];
+  blobUsage(shard: string): Promise<ImportOutcome<BlobUsage>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
   importHash(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportHashPage>>;
   importMeta(shard: string, o?: { blobs?: boolean }): Promise<ImportOutcome<ImportMeta>>;
@@ -1551,6 +1557,26 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     if (!cron) return deps.error(404, "not_found", `no cron ${JSON.stringify(b.name)}`);
     // The same job the System DO would dispatch at its time, scheduled now on its shard.
     return reply(await deps.stub(cron.shard).mutation(cron.shard, `${ADMIN_MODULE}:jobRun`, { fn: cron.fn, args: cron.args ?? {} }, null, true));
+  }
+  if (p === "/api/_ember/blobs" || p === "/api/_ember/blobs/body") {
+    if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+    const shard = url.searchParams.get("shard") ?? "";
+    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const stub = deps.stub(shard);
+    if (p.endsWith("/blobs")) {
+      const r = await stub.blobUsage(shard);
+      return r.ok ? deps.json({ ok: true, ...r.value }) : deps.error(statusOf(r.code), r.code, r.message);
+    }
+    const bucket = deps.bucket?.() ?? null;
+    if (!bucket) return deps.error(501, "files_unavailable", "this deployment has no files bucket (resources.files in ember.json)");
+    const id = url.searchParams.get("id") ?? "";
+    const row = await stub.blobRead(shard, id);
+    // (An object that is not there: a copy, or an import, moved the body since.)
+    const bytes = row && (row.bytes ?? (await readBody(bucket, stub, shard, id, row.key)));
+    if (!bytes) return deps.error(404, "not_found", `${shard} has no body ${JSON.stringify(id)}`);
+    return new Response(bytes as Uint8Array<ArrayBuffer>, {
+      headers: { ...blobHeaders({ id, text: false, name: "" }), "cache-control": "no-store", "x-ember-content-type": row.text ? "text/plain" : "application/octet-stream" },
+    });
   }
   if (p === "/api/_ember/files/orphans") {
     // `{ cursor?, limit?, graceMs?, delete? }` → one page of the bucket (contracts.md "Files", orphan sweep).

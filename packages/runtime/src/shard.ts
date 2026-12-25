@@ -102,7 +102,9 @@ import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
   DEFAULT_CREATE_ENGINE,
+  blobGraceOf,
   compactFormatOf,
+  filesGraceOf,
   indexBuildBudgetOf,
   SYSTEM,
   getEmberConfig,
@@ -147,7 +149,7 @@ import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BlobBodies, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsage, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -769,6 +771,8 @@ export interface ShardStatus {
   };
   /** #235 (docs/design/auth-commands.md §9): session events, once this shard got one (`ember auth events skip --kind session`). */
   authSessions?: SessionStatus;
+  /** Bodies of `v.blob()` fields wait for their copy to R2, and take over half of what may wait: past `limit`, writes of bodies are refused. */
+  blobBacklog?: BlobWaiting & { lastError: string | null };
 }
 
 export interface ShardInspection {
@@ -835,6 +839,8 @@ export interface ShardInspection {
   /** External-index outbox (Vectorize / AI Search). */
   outbox: OutboxStats;
   files: { total: number; ready: number; pending: number; deleting: number; unreferenced: number };
+  /** Bodies of `v.blob()` fields that wait for their copy to R2, and why the last copy or collection failed. Null: this shard never had one. */
+  blobs: (BlobWaiting & { lastError: string | null }) | null;
   /** Staged indexes are still being backfilled by the alarm. */
   backfilling: boolean;
   subs: number;
@@ -1134,6 +1140,8 @@ class DirFenceRefused extends Error {
 const FENCE_ATTEMPT_MS = 2_000;
 /** `_ember_rt_meta` key prefix + a restore's nonce: when this database first heard of it from R2 (`BlobRestores`). */
 const BLOB_RESTORED = "blob_restored:";
+/** For the terminal of `ember dev`. */
+const bytesText = (n: number): string => (n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`);
 /** `Shard.restoring` between a `restorePrepare`'s reservation and its schedule (catalog §4.6, F6): never a nonce. */
 const RESTORE_RESERVED = "\u0000reserved";
 
@@ -1392,15 +1400,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.hasExternal = this.externalTables.size > 0;
     this.replicated = replicatedSet(this.cfg.schema.manifest);
     const blobBacklog: BlobBacklog = { bytes: undefined };
+    const [filesGrace, blobGrace] = [filesGraceOf(this.cfg, env), blobGraceOf(this.cfg, env)];
     this.storageOpts = {
       shard: () => this.shardName,
       signer: fileSignerFromEnv(env, this.cfg.basePath),
-      // EMBER_FILES_GC_GRACE_MS (a Worker var) overrides the 24 h grace, e.g. for short-lived test environments.
-      ...(this.cfg.files?.gcGraceMs !== undefined
-        ? { gcGraceMs: this.cfg.files.gcGraceMs }
-        : Number(env.EMBER_FILES_GC_GRACE_MS) >= 0 && env.EMBER_FILES_GC_GRACE_MS !== undefined
-          ? { gcGraceMs: Number(env.EMBER_FILES_GC_GRACE_MS) }
-          : {}),
+      ...(filesGrace !== undefined ? { gcGraceMs: filesGrace } : {}),
       ...(this.cfg.files?.urlTtlSeconds !== undefined ? { urlTtlSeconds: this.cfg.files.urlTtlSeconds } : {}),
       onWrite: () => {
         this.nextFilesAt = undefined;
@@ -1408,7 +1412,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       },
       blobBacklog,
       blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
-      ...(this.cfg.files?.blobGraceMs !== undefined ? { blobGraceMs: this.cfg.files.blobGraceMs } : {}),
+      ...(blobGrace !== undefined ? { blobGraceMs: blobGrace } : {}),
     };
     this.files = FileStore.ofDriver(this.driver, this.storageOpts);
     this.bodies = BlobBodies.ofDriver(this.driver, this.storageOpts);
@@ -1422,6 +1426,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       arm: () => this.armAlarm(),
       background: (p) => this.ctx.waitUntil(p),
       stats: this.stats,
+      news: () => this.blobNews(),
     });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     void ctx.blockConcurrencyWhile(() => this.boot());
@@ -4703,6 +4708,46 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private limitAdvice(fn: string, usage: Usage | undefined): void {
     if (!usage || !this.devPerf) return;
     for (const a of limitWarnings(usageFractions(usage))) this.advise(fn, `limits:${a.counter}`, a.message);
+  }
+
+  /** Per table with `v.blob()` bodies, what `ember dev` printed last. */
+  private readonly blobLines = new Map<string, string>();
+  private blobTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** `ember dev`: a line for each table whose bodies are not as they were, once the writes and the copy have settled a little. */
+  private blobNews(): void {
+    if (!this.devPerf || this.blobTimer) return;
+    this.blobTimer = setTimeout(() => {
+      this.blobTimer = null;
+      if (this.readOnlyStop) return;
+      const seen = new Set<string>();
+      const { tables, atLeast } = this.bodies.usage();
+      for (const t of tables) {
+        seen.add(t.table);
+        const line = `${atLeast ? "at least " : ""}${t.bodies} ${t.bodies === 1 ? "body" : "bodies"}, ${bytesText(t.bytes)}${t.hereBodies ? ` (${t.hereBodies} in the shard, ${bytesText(t.hereBytes)})` : t.bodies ? " (all in R2)" : ""}${t.goneBodies ? `; ${t.goneBodies} deleted, ${bytesText(t.goneBytes)}, kept for a restore` : ""}`;
+        if (this.blobLines.get(t.table) === line) continue;
+        this.blobLines.set(t.table, line);
+        console.log(`ember blobs: ${this.shardName} ${t.table}: ${line}; the shard has ${bytesText(this.ctx.storage.sql.databaseSize)}`);
+      }
+      for (const [table] of this.blobLines) {
+        if (seen.has(table)) continue;
+        this.blobLines.delete(table);
+        console.log(`ember blobs: ${this.shardName} ${table}: no body left`);
+      }
+    }, 1000);
+  }
+
+  /** What waits for its copy to R2; null in a shard that never had a body. */
+  private blobWaiting(): (BlobWaiting & { lastError: string | null }) | null {
+    const w = this.bodies.backlogNow();
+    return w && { ...w, lastError: this.blobs.lastError };
+  }
+  /** Only over half of what may wait. The rows are read only when what is known does not say that it is less. */
+  private blobBacklogHigh(): { blobBacklog?: BlobWaiting & { lastError: string | null } } {
+    const { blobBacklog, blobBacklogBytes = BLOB_BACKLOG_BYTES } = this.storageOpts;
+    if ((blobBacklog?.bytes ?? Infinity) * 2 <= blobBacklogBytes || !this.bodies.isWaiting()) return {};
+    const w = this.blobWaiting();
+    return w && w.bytes * 2 > w.limit ? { blobBacklog: w } : {};
   }
 
   /** One console line per commit that re-ran queries: which entries, their cost, and the change that hit each. */
@@ -9254,6 +9299,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
       ...(this.hasSessions() ? { authSessions: sessionStatus(this.driver) } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
+      ...(ahead ? {} : this.blobBacklogHigh()),
     };
   }
 
@@ -9297,6 +9343,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       alarm: await this.ctx.storage.getAlarm(),
       backfilling: !ahead && this.getMeta("backfill") !== null,
       files: ahead ? { total: 0, ready: 0, pending: 0, deleting: 0, unreferenced: 0 } : this.files.stats(),
+      blobs: ahead ? null : this.blobWaiting(),
       outbox: ahead ? { pending: 0, inFlight: 0, parked: 0 } : outboxStats(this.driver),
       rows: { read: this.driver.rowsRead + this.driver.guardRows.rowsRead, written: this.driver.rowsWritten + this.driver.guardRows.rowsWritten },
       sql,
@@ -10143,6 +10190,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r.value;
   }
 
+  /** How many bodies each table has, and how large they are. It reads up to `BLOB_USAGE_ROWS` rows: for whoever asks, not for each look at the shard. */
+  async blobUsage(shard: string): Promise<FileResult<BlobUsage>> {
+    return this.fileOp(shard, () => this.bodies.usage(), true, true);
+  }
+
   async blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null> {
     const r = this.fileOp(shard, () => this.bodies.url(ref, opts, Date.now()), true, true);
     if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -10338,6 +10390,7 @@ export const SHARD_ENTRY_POINTS = [
   "fileMeta",
   "fileUrl",
   "blobRead",
+  "blobUsage",
   "blobUrl",
   "blobOrphans",
   "fileRegister",

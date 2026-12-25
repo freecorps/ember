@@ -502,17 +502,19 @@ its bytes back: the restored shard copies them to the old key again, and the swe
 import gave the row a new one; a delete after an import of the same id, by the same shard and by the next one; a restore to before such an import, of a `stored` and of a `local` row; a
 restore between the shard's answer and the sweep's delete, and between the collector's list and its delete; a restart long after a restore was scheduled; a sweep between an import's upload and its row; and all of them in the random histories of slice 2's model.
 
-**31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the config lowers it, for the time after a delete and after a restore alike, and its text
+**31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the runtime's config, else the variable `EMBER_BLOB_GRACE_MS` (`environments.<env>.vars` in `ember.json`), lowers it, for the time after a delete and after a restore alike, and its text
 says what is given up ("When a body is gone" has the rest): a restore to before the delete finds the document without its body. `ctx.blobs.get` then gives
 `null` and the URL 404. The same happens when an object is deleted by hand. It holds for the row of an old key as well: with a grace of a day, a restore to before an import that was
 two days ago finds the document as it was, and the object of its old key gone. If the restored body was still `local`, the shard copies its bytes again, but a delete that lands late may take that copy. So with less than 31
 days, no restore over the grace back is sure of any body that was deleted or imported again.
 
-Two more things go with it:
+Three more things go with it:
 
 - **A restore that is undone.** With a grace of an hour, a body is written, and the shard is restored to a time before that. No row has the body's key any more. The sweep takes objects that are a day old, so 25 h after the write it
   deletes this one. Undoing the restore then finds the document without its body, although nobody ever deleted, replaced or imported it. With 31 days the sweep waits until no undo can reach that far.
 - **A longer grace helps only 31 days after it was set.** Until then a restore can go back to a time when the short one held, and what that one let go is not in R2.
+- **Point-in-time recovery keeps some bytes 30 days longer.** A body up to 16 KB is in the shard's database until it is collected, so a restore can bring its bytes back for 30 days after that: about 61 days
+  after the delete in all. A larger body is in the database only until its copy to R2, soon after it was written. `EMBER_BLOB_GRACE_MS` shortens the first part and not the 30 days. Whoever erases a tenant has to count with that.
 
 **Files keep their 24 h.** A restore over a day back can miss a file. That is so today and is not changed here.
 
@@ -556,11 +558,11 @@ that names this document. It counts as information, not as `manual`.
 ## 9. Dashboard and `ember dev`
 
 - **Per table:** the number of blobs and their bytes, in R2 and in the shard, beside the SQLite size of the shard. From
-  `_files` grouped by `tbl`. That reads every row of `_files`, so it runs only when the page asks, stops after 100,000 rows and
-  then says "at least".
+  `_files` grouped by `tbl`. That reads every row of `_files`, so it runs only when the page asks (a button), stops after 100,000
+  rows and then says "at least". Deleted and replaced bodies that wait for their collection are a number of their own.
 - **For the shard:** the bytes waiting for the copy, the age of the oldest one and the last error, in `inspect` and the
-  shard's page. Above half of the backlog the shard's health says so.
-- **`ember dev`** prints the same line for each table when it changes, and one when a copy fails. It has a local R2, so the
+  shard's page. Above half of the backlog the shard's `status` says so, and the Health page with it.
+- **`ember dev`** prints the same line for each table when it changes, up to a second later, and one when a copy fails. It has a local R2, so the
   copy runs there as in production.
 - **The Data Browser** shows a blob as its kind and size, with a button that loads the body as text in a box. It is never
   rendered. Editing the field writes new content.
@@ -588,9 +590,32 @@ of 250 KB, in mutations of 10. It reports `databaseSize` before, at its highest 
 - **Passes when** all bodies are in R2, `_ember_blobs_new` is empty, and the database holds less than 1 KB for each row.
 - **Bounded:** 3 minutes, after which it stops and reports what it has. It writes 2.5 GB to a temporary folder and
   deletes it.
-- The writer goes faster than the copy, so it will meet `BlobBacklogFull` and has to wait. That is part of the test.
+- If the writer is faster than the copy, it meets `BlobBacklogFull`, waits 200 ms and sends the same mutation again.
 
-**So far** (one run each): 400 bodies of 250 KB took 1.7 ms each to store for good, and the database went from 95.5 MB back
+**Measured** (`docs/spikes/local-bench/blob-copy.ts`, macOS, load average 12, one run): it passes.
+
+| 10,000 bodies of 250 KB, one writer | |
+|---|---|
+| Written and copied | 147 s, 68 bodies a second |
+| A mutation of 10 bodies | 125 ms (p50), 434 ms (p99) |
+| In R2 | 10,000 objects, 2,500 MB, none waiting |
+| `databaseSize` | 0.1 MB before, 5.8 MB after: 576 bytes a row |
+| SQLite rows written | 8.8 for each document |
+
+The copy kept up: nothing waited at any look, one after every fifth mutation, and no write was refused. So this run measures the copy and says
+nothing about the refusal.
+
+**A writer faster than the copy** (the same script, one run): 1,000 bodies, every put 200 ms slower, and a limit of 100 MB in place of the
+1 GiB, so that the run ends in a minute. It passes when writes were refused, writes went on after that, and no object is missing.
+
+- The first refusal came after 2.2 s, with 430 rows written and 99.5 MB waiting.
+- The writer sent the refused mutation again until it was taken, 142 refusals in all, and wrote the other 570 rows by 37 s.
+- All were copied after 61 s: 1,000 rows, 1,000 objects, none missing.
+- The database was 101.2 MB at its highest and 1.0 MB at the end.
+
+Not shown: the refusal at the real limit of 1 GiB.
+
+**Before that, for the design** (one run each): 400 bodies of 250 KB took 1.7 ms each to store for good, and the database went from 95.5 MB back
 to 0 after the deletes. 40 bodies with the tables of §4: 2.8 ms each, 10.1 MB, then 33 KB.
 
 **Not shown, for one remote run later:** whether `databaseSize` shrinks on Cloudflare after the deletes, how long a put takes
