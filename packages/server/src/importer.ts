@@ -5,7 +5,7 @@
 // fills them), `_files` refcounts are recounted from the documents. Search (FTS5) follows each write through its
 // SQLite triggers. Also: an order-independent hash of a table's documents (`ember import verify`).
 
-import { encodeJsonStable, validate, valueSize, type ObjectShape } from "@freecorps/ember-values";
+import { encodeJsonStable, validate, valueSize, type ObjectShape, type ValidateOptions } from "@freecorps/ember-values";
 import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
 import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobIds, blobPlan, BLOBS_KEPT, BLOBS_NEW, BYTES_TYPE, goneUpTo, makeBlobTables, refsOf, shapeHasBlobs, shapeHasRefs, TABLE_COLUMN, TEXT_TYPE, type BlobPlan } from "./blobs.ts";
 import { writeShapeOf } from "./variants.ts";
@@ -22,6 +22,7 @@ import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
 import { classicTables, toClassic } from "./migrate.ts";
 import { jsonChunks, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
+import { REPLICATED_SOURCE } from "./replica.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import { OLD_BODY, STORAGE_ID_RE } from "./storage-ids.ts";
@@ -51,7 +52,7 @@ export type ImportFinishResult = { staged: Array<{ table: string; index: string 
 export type ImportHashPage = { count: number; sum: string; next: number | null };
 /** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
 export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[] };
-export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[] };
+export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[]; /** Copies that have rows here (replica tables, and `.replicated()` tables outside `global:main`): left out too. */ copies?: string[] };
 /**
  * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
  * stored; a document written again unchanged is left out), when there is one. A throw rolls the whole batch back. The
@@ -66,8 +67,12 @@ export interface ImporterDeps {
   documentSize: number;
   blobGraceMs?: number;
   shard: () => string | null | undefined;
+  /** The engine's `shardName`: what decides whether a `.replicated()` table is written here. */
+  shardName: () => string | null | undefined;
   /** The engine's `tableOfId` (Ember prefixes, then the foreign map). */
   tableOfId: (id: string) => string | undefined;
+  /** Of an id inside a document that `tableOfId` does not know: whether it may name a table that this shard has not heard of. */
+  acceptId: (id: string) => boolean;
   ensureMigrated: () => void;
   /** Re-reads storage, staged windows and the foreign map after a call changed them. */
   refresh: () => void;
@@ -124,12 +129,15 @@ export const storageDigestDoc = (r: { id: string; sha256: string | null; size: n
  * imported, with the engine's checks) and a union table's `variants` (the document must match one,
  * docs/design/union-tables.md). Taking the entry rather than its parts keeps a caller from checking a document
  * against part of the table (Gitar, #472).
+ *
+ * `acceptId`: the shard's, for the ids inside a document: its map may lack the number of a table it never had a row of (foreignIds.ts). The
+ * check of a whole snapshot has every number, and gives none. The document's own `_id` always needs its table.
  */
 export function checkImportDoc(
   table: string,
   t: Pick<TableManifest, "document" | "variants" | "e2ee">,
   raw: unknown,
-  o: { tableOfId: (id: string) => string | undefined; documentSize: number },
+  o: { tableOfId: (id: string) => string | undefined; acceptId?: (id: string) => boolean; documentSize: number },
 ): Doc | string {
   const { document: shape, e2ee } = t;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected a document object";
@@ -142,10 +150,11 @@ export function checkImportDoc(
       : `_id ${id} is not an Ember id nor a foreign id of an imported table (missing from the table-number map?)`;
   }
   if (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0) return "_creationTime must be a finite number of ms";
+  const ids: ValidateOptions = { tableOfId: o.tableOfId, ...(o.acceptId ? { acceptId: o.acceptId } : {}), blobs: "reference" };
   let fields = shape.fields;
   if (e2ee) {
     // The engine's own checks (e2ee.ts): an imported document mixes no field in clear with `_e2ee` either.
-    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, { tableOfId: o.tableOfId, blobs: "reference" });
+    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, ids);
     if (bad) return `${bad.path}: ${bad.message}`;
     // Of the checks of sealed bodies, the one that a document alone can have (docs/design/blob-fields.md §10).
     const odd = namedBodies(importPlan(table, shape, e2ee), rest);
@@ -153,7 +162,7 @@ export function checkImportDoc(
     fields = storedDocument(shape, e2ee).fields;
   } else {
     for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
-    const r = validate(writeShapeOf(t), rest, { tableOfId: o.tableOfId, blobs: "reference" });
+    const r = validate(writeShapeOf(t), rest, ids);
     if (!r.ok) return `${r.path}: ${r.message}`;
   }
   const blobs = blobPlanOf(shape);
@@ -210,6 +219,31 @@ export class Importer {
     return t;
   }
 
+  /** Whether the rows that `table` has here are copies, which only the applier writes: the engine's rule for mutations (`writable`). */
+  private isCopy(t: TableManifest): boolean {
+    return t.replica !== undefined || (t.replicated !== undefined && this.d.shardName() !== REPLICATED_SOURCE);
+  }
+
+  /** Whether `documents` and `delete` refuse `table` here for that reason, whatever they are given. */
+  copyHere(table: string): boolean {
+    const t = this.d.manifest.tables[table];
+    return t !== undefined && this.isCopy(t);
+  }
+
+  /** `appTable`, for a write. A row written in a copy would stay there and in no other shard: its source does not know of it. */
+  private writtenHere(table: string) {
+    const t = this.appTable(table);
+    if (!this.isCopy(t)) return t;
+    const shard = this.d.shardName() ?? null;
+    throw new EmberError(
+      "ReadOnlyTable",
+      t.replica
+        ? `${table} is a replica table: its rows come from its source, and are not imported`
+        : `${table} is a replicated table: import it in ${REPLICATED_SOURCE}, which sends its rows to the other shards; in ${shard ?? "this shard"} it is a copy`,
+      { table, source: t.replica?.source ?? REPLICATED_SOURCE, shard },
+    );
+  }
+
   /** The foreign-id map of this shard. */
   foreignIds(): ForeignIds | undefined {
     this.d.ensureMigrated();
@@ -222,7 +256,7 @@ export class Importer {
    */
   begin(o: { foreignIds?: ForeignIds; tables: string[] }): { converted: string[] } {
     this.d.ensureMigrated();
-    for (const t of o.tables) this.appTable(t);
+    for (const t of o.tables) this.writtenHere(t);
     const converted = this.d.driver.transaction(() => {
       if (o.foreignIds) {
         const { merged, conflicts } = mergeForeignIds(parseForeignIds(this.meta(FOREIGN_IDS_META)), o.foreignIds);
@@ -244,7 +278,7 @@ export class Importer {
    */
   documents(table: string, docs: unknown[], o: { strict?: boolean; onChanges?: ImportChanges } = {}): ImportBatchResult {
     this.d.ensureMigrated();
-    const t = this.appTable(table);
+    const t = this.writtenHere(table);
     if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
     const layout = tableLayout(table, t);
     const keys = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
@@ -306,7 +340,7 @@ export class Importer {
   /** Deletes documents by id (delta mode). Derived state follows at `finish()`. */
   delete(table: string, ids: string[], o: { onChanges?: ImportChanges } = {}): { deleted: number } {
     this.d.ensureMigrated();
-    const t = this.appTable(table);
+    const t = this.writtenHere(table);
     if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
     const list = ids.filter((x) => typeof x === "string");
     if (!list.length) return { deleted: 0 };
@@ -512,14 +546,19 @@ export class Importer {
     this.d.ensureMigrated();
     for (const s of FILES_DDL) this.d.driver.exec(s);
     const have = new Set(this.rows(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r) => String(r.name)));
-    const tables = Object.keys(this.d.manifest.tables)
-      .filter((t) => !t.includes("$") && !this.d.manifest.tables[t]!.projection && have.has(t))
+    const all = Object.entries(this.d.manifest.tables);
+    const tables = all
+      .filter(([name, t]) => !name.includes("$") && !t.projection && !this.isCopy(t) && have.has(name))
+      .map(([name]) => name)
       .sort()
       .map((name) => ({ name, rows: Number(this.rows(`SELECT count(*) AS n FROM ${q(name)}`)[0]!.n) }));
     const files = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE "state" = 'ready'`)[0]!.n);
-    const projections = Object.keys(this.d.manifest.tables).filter((t) => this.d.manifest.tables[t]!.projection && have.has(t) && this.rows(`SELECT 1 AS x FROM ${q(t)} LIMIT 1`).length);
+    /** Those of `of` that have rows, by name. */
+    const left = (of: (t: TableManifest) => boolean) => all.filter(([name, t]) => of(t) && !name.includes("$") && have.has(name) && this.rows(`SELECT 1 AS x FROM ${q(name)} LIMIT 1`).length).map(([name]) => name);
+    const projections = left((t) => t.projection !== undefined);
+    const copies = left((t) => this.isCopy(t));
     const blobs = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE ${IS_BLOB} AND "zero_since" IS NULL`)[0]!.n);
-    return { foreignIds: parseForeignIds(this.meta(FOREIGN_IDS_META)) ?? null, classicTables: [...classicTables(this.d.driver)].sort(), tables, files, ...(blobs ? { blobs } : {}), ...(projections.length ? { projections } : {}) };
+    return { foreignIds: parseForeignIds(this.meta(FOREIGN_IDS_META)) ?? null, classicTables: [...classicTables(this.d.driver)].sort(), tables, files, ...(blobs ? { blobs } : {}), ...(projections.length ? { projections } : {}), ...(copies.length ? { copies: copies.sort() } : {}) };
   }
 
   /**

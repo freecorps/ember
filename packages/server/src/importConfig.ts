@@ -8,7 +8,8 @@ export interface ImportConfig<Table extends string = string> {
   /**
    * The shard of a document (`"org:<id>"`, `"global:main"`, ...), or null to skip it (counted in the report). Tables
    * listed in `via` are not routed here. `_storage` entries no document references are routed with table
-   * `"_storage"` (null: not imported).
+   * `"_storage"` (null: not imported). A `.replicated()` table's documents go to `"global:main"`, which sends them to
+   * the other shards: any other shard stops the import.
    */
   route: (table: Table | "_storage", doc: ImportDoc) => string | null | undefined;
   /**

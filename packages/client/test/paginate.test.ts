@@ -158,6 +158,36 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
     client.close();
   });
 
+  it("`results` is read-only in development: turned around in place it throws, a copy does not, and later lists are right", async () => {
+    const { client, ref, add, remove, ordered } = setup();
+    const made = Array.from({ length: 12 }, (_, i) => add(i));
+    const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+    const w = watch(h);
+    const check = (n: number) => {
+      const { results } = w.snap();
+      expect(() => results.reverse()).toThrow(/read only property/);
+      expect(() => results.push(results[0]!)).toThrow(/not extensible/);
+      expect([...results].reverse().map((d) => d.n)).toEqual(ordered().slice(0, n).reverse());
+      expectPrefix(w.ns(), ordered());
+      expect(w.ns()).toHaveLength(n);
+    };
+    await loadPages(h, w, 1, 5);
+    check(5);
+    // The next page.
+    h.loadMore(5);
+    await until(() => w.ns().length === 10);
+    check(10);
+    // A change to the first page, then to the second.
+    add(100);
+    await until(() => w.ns()[0] === 100);
+    check(11);
+    remove(made[4]!);
+    await until(() => !w.ns().includes(4));
+    check(10);
+    w.off();
+    client.close();
+  });
+
   it("splits a page past twice its size, keeping it shown until both halves arrive", async () => {
     const { server, client, ref, add, ordered } = setup();
     for (let i = 0; i < 20; i++) add(i);

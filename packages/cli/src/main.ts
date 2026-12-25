@@ -38,8 +38,9 @@ import { cancelMigration, exitCode, migrationStatus, runMigration } from "./migr
 import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection } from "./e2ee.ts";
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, importLacks, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
-import { importConvexDeltas } from "./import-convex-delta.ts";
+import { deltaKept, importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, exportLacks, importEmber } from "./export.ts";
+import { copiesLack } from "./import-copies.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { emberCommand } from "./ember-command.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
@@ -300,16 +301,24 @@ Commands:
                                           without its files); --allow-missing accepts that. The same command, or one
                                           with a ZIP that has the bytes, sends them later
   import convex --from-deployment <convex URL> --deploy-key-env VAR [--since cursor] [--watch [--interval 5]]
-               [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
+               [--env name | --url URL] [--strict] [--fresh [--delete-emptied-tables]] [--allow-missing]
                                           Same import from a live deployment (streaming export API: snapshot, then
                                           deltas with deletes; cursor kept in .ember/import/). --watch keeps tailing
-                                          until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP
+                                          until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP.
+                                          --fresh reads a new snapshot, and deletes what earlier runs sent and it
+                                          does not have, or has in another shard; first it says how many of each
+                                          table. A table that would lose every document they sent, or that the
+                                          deployment does not list, keeps them and the run exits 1;
+                                          --delete-emptied-tables, then or in a later run, deletes them
   import ember <export.zip> [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
-                                          Load an \`ember export\` (refresh staging without Convex)
+                                          Load an \`ember export\` (refresh staging without Convex). Exits 1 as above,
+                                          and when a shard's copy of a .replicated() table has rows that the export's
+                                          global:main does not have: they are not imported
   export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]
                                           Every document, file and v.blob() body of the shards, in Ember's export
                                           format. Exits 1, with the ZIP written, when a shard does not have the bytes
-                                          of a file or body that its documents name; --allow-missing accepts that
+                                          of a file or body that its documents name, or has rows of a .replicated()
+                                          table that global:main does not have; --allow-missing accepts that
   import verify convex <snapshot.zip> [--env name | --url URL] [--only t1,t2]
                                           Count and hash (order-independent) the documents per table and shard, and
                                           compare with what the shards hold; exits 1 on a difference
@@ -1446,6 +1455,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           only: { type: "string" },
           fresh: { type: "boolean" },
           "allow-missing": { type: "boolean" },
+          "delete-emptied-tables": { type: "boolean" },
           json: { type: "boolean" },
           "from-deployment": { type: "string" },
           "deploy-key-env": { type: "string" },
@@ -1467,7 +1477,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
         const r = await importEmber({ project, zip, target: target(), ...(values.fresh ? { fresh: true } : {}), ...(values.strict ? { strict: true } : {}), log });
         console.log(JSON.stringify(r, null, 2));
-        return exitWhole(importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), values["allow-missing"]);
+        const lacks = [importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), copiesLack(r.shards)].filter((x) => x !== null);
+        return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
       }
       if (!verify && source === "convex" && values["from-deployment"]) {
         const keyVar = values["deploy-key-env"] ?? "CONVEX_DEPLOY_KEY";
@@ -1479,10 +1490,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           project, target: target(), deployment: values["from-deployment"], deployKey, log, signal: ac.signal,
           ...(values.since ? { since: values.since } : {}), ...(values.watch ? { watch: true } : {}), ...(values.interval ? { intervalMs: Math.max(1, Number(values.interval) || 5) * 1000 } : {}),
           ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}),
+          ...(values["delete-emptied-tables"] ? { deleteEmptied: true } : {}),
         });
         console.log(JSON.stringify(r, null, 2));
         console.error(`next: --since ${r.cursor} (or run the same command again: the cursor is kept in ${r.stateFile})`);
-        return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);
+        const lacks = [importLacks(r.missing ?? []), deltaKept(r)].filter((x) => x !== null);
+        return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
       }
       if (source !== "convex" || !zip) throw new Error(`usage: ember import ${verify ? "verify " : ""}convex <snapshot.zip> [options] (see ember help)`);
       if (verify) {

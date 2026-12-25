@@ -235,8 +235,10 @@ describe("a bucket that does not answer", () => {
 
   it("buckets that hang hold two slots, not every one: a bucket that answers is reached at once", async () => {
     const [org, { some, other }] = [fresh(), spread(16)];
-    const { timeoutMs } = INDEX_SENDER;
-    INDEX_SENDER.timeoutMs = 700;
+    const { timeoutMs, openMs } = INDEX_SENDER;
+    // The calls here never settle. One that was given up must not count as open for 30 s: on a slow computer the lanes are tried again
+    // before the lines below do it, and then no more of them would leave in that time.
+    INDEX_SENDER.timeoutMs = INDEX_SENDER.openMs = 700;
     try {
       const down = new Set(some.map(bucketOf));
       network(org, (a, pass) => (down.has(a.b) ? new Promise(() => {}) : pass()));
@@ -267,7 +269,7 @@ describe("a bucket that does not answer", () => {
       expect(performance.now() - t).toBeLessThan(INDEX_SENDER.timeoutMs);
       expect(most).toBe(2);
     } finally {
-      INDEX_SENDER.timeoutMs = timeoutMs;
+      Object.assign(INDEX_SENDER, { timeoutMs, openMs });
     }
   });
 

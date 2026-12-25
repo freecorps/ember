@@ -109,6 +109,27 @@ describe("a result that the app changes in place", () => {
     expect(ns(result.current)).toEqual([6, 5, 4, 3, 2, 1]);
   });
 
+  test("`results.reverse()` of a paginated list in a `useMemo`, and a row changed in place: the next lists are right", async () => {
+    const x = s();
+    const { wrapper } = makeClient(x);
+    const { result } = renderHook(
+      () => {
+        const { results, loadMore } = usePaginatedQuery(api.page, { list: "a" }, { initialNumItems: 2 });
+        return { rows: useMemo(() => results.reverse(), [results]), loadMore };
+      },
+      { wrapper },
+    );
+    await until(() => result.current.rows.length === 2);
+    expect(ns(result.current.rows)).toEqual([3, 4]);
+    act(() => result.current.loadMore(2));
+    await until(() => result.current.rows.length === 4);
+    expect(ns(result.current.rows)).toEqual([1, 2, 3, 4]);
+    result.current.rows[3]!.n = 100;
+    await grow(x);
+    await until(() => result.current.rows.length === 5);
+    expect(ns(result.current.rows)).toEqual([1, 2, 3, 4, 5]);
+  });
+
   test("two components of one query share the result; the same one until it changes", async () => {
     const x = s();
     const { wrapper } = makeClient(x);

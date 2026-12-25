@@ -111,7 +111,9 @@ export function usePaginatedQuery<Query extends PaginatedQueryReference>(
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [more, status, results[results.length - 1], uses.current]);
-  return useMemo(() => ({ ...list, loadMore }), [list, loadMore]);
+  // The app's own list, as its rows are (Ember's is read-only in development).
+  const own = useMemo(() => [...results], [results]);
+  return useMemo(() => ({ ...list, results: own, loadMore }), [list, own, loadMore]);
 }
 
 /** Who a preloaded value is of: the first user the client had while it was shown. */

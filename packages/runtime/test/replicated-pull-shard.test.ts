@@ -6,7 +6,7 @@
 // threshold. The protocol's restores and losses over a fake R2: replicated-pull.test.ts.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { action, defineSchema, defineShard, defineTable, dueArgs, internalMutation, mutation, query, unsafeRef, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
+import { action, defineSchema, defineShard, defineTable, dueArgs, internalMutation, makeConvexId, mutation, query, unsafeRef, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
 import { HEAD_TTL_MS, resetPullHeads, STALENESS_MS, type Puller } from "../src/replicated-pull.ts";
@@ -34,12 +34,12 @@ const cfg: EmberConfig = {
   auth: { ...base.auth!, commands: { apply: async (_env, _target, _source, batch) => (sent.push(batch.length), batch.map((c) => ({ id: c.id, ok: true as const }))) } },
   schema: defineSchema({
     shards: { team: defineShard({ key: v.string() }) },
-    tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated(), notes: defineTable({ body: v.string() }), tasks: defineTable({ at: v.number() }).index("by_at", ["at"]).due("at", unsafeRef<"mutation">("t:sweep")) },
+    tables: { rates: defineTable({ base: v.string(), rate: v.number(), note: v.optional(v.id("notes")) }).replicated(), notes: defineTable({ body: v.string() }), tasks: defineTable({ at: v.number() }).index("by_at", ["at"]).due("at", unsafeRef<"mutation">("t:sweep")) },
   }),
   functions: {
     t: {
       setRate: mutation({
-        args: { base: v.string(), rate: v.number() },
+        args: { base: v.string(), rate: v.number(), note: v.optional(v.id("notes")) },
         handler: (ctx: MutationCtx, a: { base: string; rate: number }) => {
           const cur = byBase(ctx, a.base);
           if (cur) db(ctx).patch(cur._id, { rate: a.rate });
@@ -179,6 +179,62 @@ afterAll(async () => {
 });
 
 describe("targets pull under the test flag", () => {
+  it("`import/hash?pull=1` (#456): an idle shard, which no request makes check, asks its source first; false when it cannot", async () => {
+    const t = target();
+    const hash = async (shard: string, pull: boolean) => {
+      const res = await worker.fetch!(
+        new Request(`https://x/api/_ember/import/hash?${new URLSearchParams({ shard, table: "rates", ...(pull ? { pull: "1" } : {}) })}`, { headers: { authorization: `Bearer ${String((env as unknown as { EMBER_ADMIN_TOKEN: string }).EMBER_ADMIN_TOKEN)}` } }) as never,
+        env as never,
+        createExecutionContext(),
+      );
+      return ((await res.json()) as { value: { count: number; sum: string; checked?: boolean } }).value;
+    };
+    await write("t:setRate", { base: "GONE", rate: 9 });
+    await published();
+    expect(await q(t, "t:rates")).toContain("GONE=9");
+    await write("t:delRate", { base: "GONE" });
+    await published();
+    advance(HEAD_TTL_MS); // within the shard's staleness: a request would not check either
+    const source = await hash("global:main", true);
+    // The source has no copy to check.
+    expect(source).not.toHaveProperty("checked");
+    const before = await hash(t, false);
+    expect(before.count).toBe(source.count + 1);
+    expect(before).not.toHaveProperty("checked");
+    r2.failGets = true;
+    resetPullHeads();
+    expect(await hash(t, true)).toEqual({ ...before, checked: false });
+    r2.failGets = false;
+    resetPullHeads();
+    expect(await hash(t, true)).toEqual({ ...source, checked: true });
+  });
+
+  it("a row whose id a shard knows as another table's (#803): its copy, and the rows after it, arrive by a snapshot and by a catch-up", async () => {
+    const begin = async (shard: string) => {
+      const post = (path: string, body: unknown) =>
+        worker.fetch!(
+          new Request(`https://x/api/_ember/import/${path}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json", authorization: `Bearer ${String((env as unknown as { EMBER_ADMIN_TOKEN: string }).EMBER_ADMIN_TOKEN)}` } }) as never,
+          env as never,
+          createExecutionContext(),
+        );
+      expect((await post("begin", { shard, foreignIds: { convex: { 10002: "notes", 10003: "tasks" } }, tables: ["notes"] })).status).toBe(200);
+      expect((await post("finish", { shard })).status).toBe(200);
+    };
+    const t = target();
+    await begin(t);
+    expect(await q(t, "t:rates")).toContain("EUR=1");
+    await write("t:setRate", { base: "WRONG", rate: 1, note: makeConvexId(10_003) });
+    await write("t:setRate", { base: "AFTER", rate: 2 });
+    await published();
+    advance(STALENESS_MS);
+    expect(await q(t, "t:rates")).toEqual(expect.arrayContaining(["AFTER=2", "WRONG=1"]));
+    const later = target();
+    await begin(later);
+    expect(await q(later, "t:rates")).toEqual(expect.arrayContaining(["AFTER=2", "WRONG=1"]));
+    for (const base of ["WRONG", "AFTER"]) await write("t:delRate", { base });
+    await published();
+  });
+
   it("has the flag on", () => {
     expect(REPLICAS_TEST_FLAG).toBe(true);
   });

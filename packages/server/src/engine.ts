@@ -10,7 +10,7 @@ import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIn
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
-import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan } from "./blobs.ts";
+import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -33,7 +33,7 @@ import {
   type RegisteredHttpAction,
   type Visibility,
 } from "./functions.ts";
-import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { anyForeign, convexTableNumber, FOREIGN_IDS_META, FOREIGN_NUMBERS, foreignTableOf, isForeignId, parseForeignIds, unionIdNote, type ForeignIds } from "./foreignIds.ts";
 import { argsKey, notEncodable } from "./answer.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
@@ -68,7 +68,7 @@ import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from 
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
 import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from "./types.ts";
-import { checkAccess, resolveReference, scopesOf, type ComponentScopes, type Scope } from "./components.ts";
+import { checkAccess, resolveReference, scopesOf, TABLE_SEP, type ComponentScopes, type Scope } from "./components.ts";
 import { deterministicSection } from "./env.ts";
 import { keepScope } from "./sync-value.ts";
 import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
@@ -83,10 +83,10 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
-import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
+import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 import { mintToken, tokenKeys, type MintedToken, type TokenKeys, type TokenMintOptions } from "./tokens.ts";
 import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
 
@@ -449,6 +449,11 @@ type TriggerHooks = {
 /** State shared by a mutation and the mutations / queries it calls (one transaction). */
 type MutationState = {
   tx: ReturnType<EngineImpl["tx"]>;
+  /**
+   * In the replication applier only: the same transaction with the app's limits, for the triggers its writes run (`tx`
+   * has no counters there). Its usage starts again at each row the applier writes and adds up in `tx`'s.
+   */
+  appTx: ReturnType<EngineImpl["tx"]> | undefined;
   now: number;
   random: () => number;
   changes: Map<string, RowChange>;
@@ -832,7 +837,10 @@ class EngineImpl implements Engine {
   /** `ctx.txn` states used so far, by name: a second one of the same name is refused. */
   private readonly txnNames = new Map<string, TxnStateSlot>();
   private readonly jobs: ScheduledReader | undefined;
-  /** Table numbers of imported foreign ids (`_ember_meta.foreign_ids`), read at migrate and after an import call. */
+  /**
+   * Table numbers of imported foreign ids (`_ember_meta.foreign_ids`), read at migrate, after an import call and by the
+   * replica applier (`REPLICA_FOREIGN`), which learns the numbers of the rows it writes.
+   */
   private foreign: ForeignIds | undefined;
   /** `CreateEngineOptions.maxIdAgeMs`. */
   private readonly maxIdAgeMs: number;
@@ -903,7 +911,9 @@ class EngineImpl implements Engine {
       documentSize: this.limits.documentSize,
       ...(this.storageOpts.blobGraceMs === undefined ? {} : { blobGraceMs: this.storageOpts.blobGraceMs }),
       shard: () => this.storageOpts.shard(),
+      shardName: () => this.shardName(),
       tableOfId: (id) => this.tableOfId(id),
+      acceptId: isForeignId,
       ensureMigrated: () => this.ensureMigrated(),
       refresh: () => {
         this.refreshStaged();
@@ -1154,16 +1164,30 @@ class EngineImpl implements Engine {
   private scoped(scope: Scope): { validate: ValidateOptions; returns: ValidateOptions; sql: SqlCache } {
     let x = this.perScope.get(scope);
     if (!x) {
-      const args: ValidateOptions = { tableOfId: (id) => this.scopes.tableOfIdIn(scope, id, this.foreignOf) };
-      x = { validate: args, returns: { ...args, blobs: "reference" }, sql: new SqlCache(scope.tables.keys()) };
+      // `isForeignId`: an id whose table number this shard does not know (foreignIds.ts "Unknown numbers").
+      const args: ValidateOptions = { tableOfId: (id) => this.scopes.tableOfIdIn(scope, id, this.foreignOf), ...(scope.path.length ? {} : { acceptId: isForeignId }) };
+      // (Results and rows of `ctx.db.sql` in the app's scope: a stored id that turned out to be another table's must not stop the read.)
+      x = { validate: args, returns: { ...args, ...(args.acceptId ? { tableOfId: anyForeign(args.tableOfId!) } : {}), blobs: "reference" }, sql: new SqlCache(scope.tables.keys()) };
       this.perScope.set(scope, x);
     }
     return x;
   }
-  /** Document validation (`checkDoc`): ids by physical table. */
-  private readonly docValidation: ValidateOptions = { tableOfId: (id) => this.tableOfId(id), blobs: "reference" };
-  /** For the rows of a named target: an imported id was checked in its shard, and `global:main` may not have been part of the import. */
-  private readonly copyValidation: ValidateOptions = { ...this.docValidation, acceptId: isForeignId };
+  /** Document validation (`checkDoc`) of a component's tables: ids by physical table. No import writes there, so a foreign id is never one of theirs. */
+  private readonly componentValidation: ValidateOptions = { tableOfId: (id) => this.tableOfId(id), blobs: "reference" };
+  /** Of the app's tables (and the rows of a named target): an id whose table number this shard does not know is accepted (foreignIds.ts "Unknown numbers"). */
+  private readonly appValidation: ValidateOptions = { ...this.componentValidation, acceptId: isForeignId };
+  /** Of the app's rows that the replication applier writes: only their source can put a wrong id inside them right. */
+  private readonly copyValidation: ValidateOptions = { ...this.appValidation, tableOfId: anyForeign((id) => this.tableOfId(id)) };
+  private docValidation(table: string, copy: boolean): ValidateOptions {
+    return table.includes(TABLE_SEP) ? this.componentValidation : copy ? this.copyValidation : this.appValidation;
+  }
+  /** Whether `id` can be one of `table` (physical) as `scope` sees it: the table it names, or none that this shard knows. */
+  private mayBeOf(scope: Scope, id: string, table: string | undefined): boolean {
+    const t = this.tableOfId(id);
+    return t === undefined ? table !== undefined && !scope.path.length && isForeignId(id) : t === table;
+  }
+  /** The tables whose rows another shard sends with their own ids: where a document of an unknown table number would arrive. */
+  private replicatedNames: string[] | undefined;
 
   private checkArgs(name: string, shape: ObjectShape, args: unknown) {
     const scope = this.scopeOf(name);
@@ -1199,6 +1223,8 @@ class EngineImpl implements Engine {
 
   /** The limits a top-level call of `fn` runs with: the project's, then the function's own (`query({ limits })`). */
   private limitsOf(fn: AnyRegisteredFunction): Limits {
+    // A replicated group arrives whole, in one transaction: what bounds it is the cap its source refuses commits above.
+    if (isGroupApplier(fn)) return (this.applierLimits ??= uncounted(this.limits));
     if (!fn.limits) return this.limits;
     let l = this.fnLimits.get(fn);
     if (!l) this.fnLimits.set(fn, (l = Object.freeze({ ...this.limits, ...fn.limits })));
@@ -1207,6 +1233,7 @@ class EngineImpl implements Engine {
   /** `ctx.sql` statements already checked (`privateSqlRefusal`), oldest first. */
   private readonly refusals = new Map<string, { name: string | undefined }>();
   private tableNames: string[] | undefined;
+  private applierLimits: Limits | undefined;
   /** `limitsOf` per function (merged once, not per call). */
   private readonly fnLimits = new WeakMap<AnyRegisteredFunction, Limits>();
 
@@ -1219,8 +1246,11 @@ class EngineImpl implements Engine {
     return pushed;
   }
 
-  /** One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). */
-  private tx(readSet: ReadSet | null, limits: Limits = this.limits) {
+  /**
+   * One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). `of`: a
+   * second budget of the same transaction (`MutationState.appTx`), which shares its documents and bodies.
+   */
+  private tx(readSet: ReadSet | null, limits: Limits = this.limits, of?: { rows: Map<string, SqlRow> | undefined; blobs: BlobTx }) {
     const { driver } = this;
     const usage = newUsage(limits);
     const exec = (sql: string, ...params: SqlValue[]): SqlRow[] => {
@@ -1253,12 +1283,12 @@ class EngineImpl implements Engine {
     };
     // A mutation's documents as last read (by id or a small scan), until it writes them: a read-modify-write reads
     // its document once. Queries keep none (they never write).
-    const rows: Map<string, SqlRow> | undefined = readSet ? undefined : new Map();
+    const rows: Map<string, SqlRow> | undefined = of ? of.rows : readSet ? undefined : new Map();
     // `ctx.meta`: one per transaction, shared by the nested calls and triggers that spend its budget.
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, blobs: newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1300,11 +1330,38 @@ class EngineImpl implements Engine {
       if (me && me !== REPLICATED_SOURCE && this.tables.get(table)?.manifest.projection) throw new EmberError("WrongShard", `${table} has rows in ${REPLICATED_SOURCE} only, not in ${me}: read it in a query that runs there`, { table, source: REPLICATED_SOURCE, shard: me });
       return table;
     };
+    /**
+     * The table number of an id was asked about: another row can tell the shard its table (`FOREIGN_NUMBERS`). Also when the shard knows it by
+     * now: a client that comes back with the answer from before learns by this read that it is another one. Once for each number and run.
+     */
+    const watchNumber = (id: string): void => {
+      const number = tx.unwatched || (!tx.readSet && !touched) || !(this.replicatedNames ??= replicatedTablesOf(this.manifest)).length ? undefined : convexTableNumber(id);
+      if (number === undefined || tx.numbers?.has(number)) return;
+      (tx.numbers ??= new Set()).add(number);
+      touched?.add(FOREIGN_NUMBERS);
+      tx.readSet?.push({ table: FOREIGN_NUMBERS, index: "by_id", ...pointRange([String(number)]), kind: "db" });
+    };
+    /**
+     * An id whose table number this shard does not know: no document here has it (foreignIds.ts), and the only ones that
+     * may arrive without a new epoch are copies. A point read in each replicated table, so the copy's arrival runs the
+     * query again, and one of the number.
+     */
+    const watchUnknown = (id: string): void => {
+      if (tx.unwatched || (!tx.readSet && !touched) || convexTableNumber(id) === undefined) return;
+      for (const table of (this.replicatedNames ??= replicatedTablesOf(this.manifest))) {
+        touched?.add(table);
+        tx.readSet?.push({ table, index: "by_id", ...pointRange([id]), kind: "db" });
+      }
+      watchNumber(id);
+    };
     const getById = (id: string): Doc | null => {
       alive(tx); // a mutation's row cache answers without SQL, also for a `by_id` query built before the end
       if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
       const table = this.tableOfId(id);
-      if (!table) return null;
+      if (!table) {
+        watchUnknown(id);
+        return null;
+      }
       here(table);
       this.ownTable(scope, table, id);
       touched?.add(table);
@@ -1361,13 +1418,16 @@ class EngineImpl implements Engine {
     const scoped = this.scoped(scope);
     const { usage } = tx;
     const named = (args: IArguments, most: 2 | 3) => this.isTableFirst(scope, args, most);
-    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
+    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.mayBeOf(scope, id, this.phys(scope, t)));
     const db = {
       // `databaseQueries`: each `get`, each `query(...)` and each `sql` statement the function asks for.
       // `get(id)` or `get(table, id)`, as Convex tells them apart (table-first.ts).
       get(id: string): Doc | null {
         usage.databaseQueries++;
-        return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
+        if (!named(arguments, 2)) return getById(id);
+        // It throws for an id of another table, which the function may catch.
+        if (typeof arguments[1] === "string") watchNumber(arguments[1]);
+        return getById(idIn("get", arguments, 2));
       },
       query: (logical: string) => {
         alive(tx);
@@ -1376,7 +1436,14 @@ class EngineImpl implements Engine {
         touched?.add(table);
         return QueryImpl.of(env, readable(table));
       },
-      normalizeId: (table: string, id: string) => (typeof table === "string" && scope.tables.has(table) && this.tableOfId(id) === scope.tables.get(table) ? id : null),
+      // An id of an unknown table number is given back, as Convex gives back the id of a document that is not there.
+      normalizeId: (table: string, id: string) => {
+        if (typeof table !== "string" || typeof id !== "string") return null;
+        watchNumber(id);
+        if (!scope.tables.has(table) || !this.mayBeOf(scope, id, scope.tables.get(table))) return null;
+        if (this.tableOfId(id) === undefined) watchUnknown(id);
+        return id;
+      },
       aggregate: (logical: string, name: string) => {
         alive(tx);
         const table = this.phys(scope, logical);
@@ -1428,7 +1495,7 @@ class EngineImpl implements Engine {
           return rows;
         },
         scoped.sql,
-        scoped.validate.tableOfId,
+        scoped.returns,
       ),
     };
     return { db, getRaw };
@@ -1583,11 +1650,15 @@ class EngineImpl implements Engine {
       if (t.e2ee) {
         // `.e2ee()` (e2ee.ts): no covered field beside `_e2ee`, the envelope's structure, then the schema. Always run,
         // whatever `schemaValidation` says (invariant §2.2.1).
-        const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation : null);
+        const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation(t.name, replica) : null);
         if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       } else if (this.manifest.schemaValidation) {
-        const r = validate(writeShapeOf(t.manifest), fields, t.manifest.projection ? this.copyValidation : this.docValidation);
-        if (!r.ok) throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
+        const shape = writeShapeOf(t.manifest);
+        const r = validate(shape, fields, this.docValidation(t.name, replica));
+        if (!r.ok) {
+          const note = r.message.includes("no member of the union") ? unionIdNote(shape, fields, r.path, (id) => this.tableOfId(id)) : "";
+          throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}${note}`, { path: r.path });
+        }
       }
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {
@@ -1840,7 +1911,7 @@ class EngineImpl implements Engine {
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
     const named = (args: IArguments, most: 2 | 3) => this.isTableFirst(scope, args, most);
-    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
+    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.mayBeOf(scope, id, this.phys(scope, t)));
     const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
@@ -2165,6 +2236,8 @@ class EngineImpl implements Engine {
     this.ensureMigrated();
     const name = `projection ${p.name}`;
     const tx = this.tx([]);
+    // (`map` must read only what `from` names; an id of an unknown number is read nowhere, and is no reason to refuse it.)
+    tx.unwatched = true;
     const touched = new Set<string>();
     let value: unknown;
     try {
@@ -2180,7 +2253,7 @@ class EngineImpl implements Engine {
     // An aggregate is read from tables of its own, which change with its table's commits.
     const named = new Set(p.manifest.from.flatMap((t) => [t, ...(this.table(t).aggregates ?? []).map((a) => aggregateTable(t, a.name))]));
     for (const t of touched) if (!named.has(t)) throw new EmberError("InvalidFunction", `${name}: map read ${t}, which from does not name: its changes would not make the row due`);
-    const r = validate(p.value, value, this.scoped(this.scopes.root).validate);
+    const r = validate(p.value, value, this.scoped(this.scopes.root).returns);
     if (!r.ok) throw new EmberError("ValidationError", `${name}: map returned another value than declared: ${r.path}: ${r.message}`, { path: r.path });
     const json = toJSONValue(value);
     const bytes = new TextEncoder().encode(JSON.stringify(json)).length;
@@ -2450,8 +2523,11 @@ class EngineImpl implements Engine {
 
   /** What a mutation starts with. */
   private mutationState(fn: AnyRegisteredFunction, ctx: AuthCtx | undefined): MutationState {
+    const tx = this.tx(null, this.limitsOf(fn));
     return {
-      tx: this.tx(null, this.limitsOf(fn)),
+      tx,
+      // The applier's own writes have no counters; the app's code they run (triggers) has the app's, per write.
+      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.limits, tx) : undefined,
       now: this.now(),
       random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
       changes: new ChangeMap(),
@@ -2490,10 +2566,14 @@ class EngineImpl implements Engine {
     } finally {
       this.mutating = false;
       const u = st.tx.usage;
+      if (st.appTx) addUsage(u, st.appTx.usage);
       // (Bodies twice: each is also held as the string or bytes it came as, see BLOB_MUTATION_BYTES.)
       this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes + st.tx.blobs.bytes;
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
-      if (!late) st.tx.ended = fnName;
+      if (!late) {
+        st.tx.ended = fnName;
+        if (st.appTx) st.appTx.ended = fnName;
+      }
     }
     const result = this.mutationResult(st, value);
     if (!late) return result;
@@ -2536,19 +2616,28 @@ class EngineImpl implements Engine {
 
   /** Flushes the call's transaction states (txn.ts), each with the ctx a trigger gets, counted as a trigger run. */
   private flushTxn(st: MutationState): void {
+    this.renewApp(st);
     st.txn.flush(
       () => this.triggerCtx(st, "flushCtx"),
       (slot) => {
-        if (++st.runs.n > st.tx.limits.triggerRuns) {
-          throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${st.tx.limits.triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
+        const { triggerRuns } = (st.appTx ?? st.tx).limits;
+        if (++st.runs.n > triggerRuns) {
+          throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
         }
       },
     );
   }
 
+  /** In the replication applier: the app's budget starts again. What it copies may be of any size, and that is not a trigger's doing. */
+  private renewApp(st: MutationState): void {
+    if (!st.appTx) return;
+    addUsage(st.tx.usage, st.appTx.usage);
+    st.runs.n = 0;
+  }
+
   /** App scope, the mutation's transaction, identity, clock and random; one level deeper for nested calls. */
   private triggerCtx(st: MutationState, of: "flushCtx" | "trigger"): Record<string, unknown> {
-    return (st.txn[of] ??= this.mutationCtx(this.scopes.root, { ...st, depth: st.depth + 1 }, false, of === "trigger"));
+    return (st.txn[of] ??= this.mutationCtx(this.scopes.root, { ...st, tx: st.appTx ?? st.tx, appTx: undefined, depth: st.depth + 1 }, false, of === "trigger"));
   }
 
   /**
@@ -2573,8 +2662,11 @@ class EngineImpl implements Engine {
       st.cmds.n = cmds;
       st.cmds.ready = false;
       changes.rollback(mark);
-      st.scheduled.splice(0, st.scheduled.length, ...scheduled);
-      st.cancelled.splice(0, st.cancelled.length, ...cancelled);
+      // (Not `splice(..., ...scheduled)`: as many arguments as a large group's triggers scheduled jobs overflow the stack.)
+      st.scheduled.length = 0;
+      for (const j of scheduled) st.scheduled.push(j);
+      st.cancelled.length = 0;
+      for (const id of cancelled) st.cancelled.push(id);
       if (st.trig && st.trig.queue.length > queued) st.trig.queue.length = queued;
       st.txn.rollback(gets);
       throw e;
@@ -2604,8 +2696,9 @@ class EngineImpl implements Engine {
       // Every write with triggers gets its savepoint, also inside a trigger (a trigger catching its own write's error
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this
       // write enqueues (FIFO, no interleaving); the outermost write drains before it returns.
-      write: (op) =>
-        this.savepoint(st, () =>
+      write: (op) => {
+        this.renewApp(st);
+        return this.savepoint(st, () =>
           st.txn.alone(
             () => {
               const r = op();
@@ -2614,7 +2707,8 @@ class EngineImpl implements Engine {
             },
             () => this.flushTxn(st),
           ),
-        ),
+        );
+      },
     };
   }
 
@@ -2624,8 +2718,9 @@ class EngineImpl implements Engine {
     try {
       // The queue grows while it drains: writes made by a trigger fire theirs after the ones already queued.
       for (let i = 0; i < trig.queue.length; i++) {
-        if (++st.runs.n > st.tx.limits.triggerRuns) {
-          throw new EmberError("TriggerLoop", `Too many trigger runs in one mutation (limit ${st.tx.limits.triggerRuns}): a trigger's writes keep firing triggers`);
+        const { triggerRuns } = (st.appTx ?? st.tx).limits;
+        if (++st.runs.n > triggerRuns) {
+          throw new EmberError("TriggerLoop", `Too many trigger runs in one mutation (limit ${triggerRuns}): a trigger's writes keep firing triggers`);
         }
         const { fn, change } = trig.queue[i]!;
         const r = fn(this.triggerCtx(st, "trigger"), change);
@@ -2685,6 +2780,21 @@ class EngineImpl implements Engine {
       const x = c as Record<symbol, unknown>;
       x[REPLICA_SQL] = (statement: string, ...params: SqlValue[]) => st.tx.exec(statement, ...params);
       x[REPLICA_PART] = <T>(fn: () => T): T => this.savepoint(st, fn);
+      // The map as this transaction sees it, or `next` in its place. Read again by each call of the applier before it
+      // relies on it: a call that failed took its numbers out of storage, not out of the memory of this engine.
+      x[REPLICA_FOREIGN] = (next?: ForeignIds): ForeignIds | undefined => {
+        if (next) {
+          st.tx.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, FOREIGN_IDS_META, JSON.stringify(next));
+          for (const n of Object.keys(next.convex ?? {})) {
+            if (this.foreign?.convex?.[n] !== undefined) continue;
+            const doc = { _id: n, _creationTime: st.now } as unknown as Doc;
+            st.changes.set(`${FOREIGN_NUMBERS}:${n}`, { table: FOREIGN_NUMBERS, id: n, before: null, after: doc });
+          }
+          this.foreign = next;
+        } else this.refreshForeign();
+        return this.foreign;
+      };
+      x[REPLICA_FLUSH] = (): void => this.flushTxn(st);
     }
     return c;
   }
