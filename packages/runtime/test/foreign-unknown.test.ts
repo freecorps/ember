@@ -131,6 +131,31 @@ describe("ids of a table number the shard does not know", () => {
     c.close();
   });
 
+  for (const evict of [false, true]) {
+    it(`a client that was away while the shard learned the number gets the new answer when it resumes${evict ? ", also from a shard that started again" : ""}`, async () => {
+      const shard = `team:resumes-${evict}`;
+      // (A shard's first use: before the client's versions are of any.)
+      const id = makeConvexId(PLANS, rnd);
+      const clientId = `c-${evict}`;
+      const ask = async (resume?: { version: number; epoch: string; ik?: string }) => {
+        const c = await connect(shard);
+        const { epoch } = (await hello(c, clientId)) as any;
+        c.send({ t: "sub", qid: "a", fn: "t:asks", args: { id }, ...(resume && { resume }) });
+        const snap = (await c.waitFor(is("snap", (m) => m.qid === "a"))) as any;
+        c.close();
+        return { snap, resume: { version: snap.version, epoch, ...(snap.ik ? { ik: snap.ik } : {}) } };
+      };
+      const first = await ask();
+      expect(first.snap).toMatchObject({ value: id });
+      await pushUntil(async () => (await foreignIds(shard))?.convex?.[PLANS] === "plans");
+      if (evict) await evictDurableObject(byName(shard));
+      const second = await ask(first.resume);
+      expect(second.snap).toMatchObject({ value: null });
+      expect(second.snap.unchanged).toBeUndefined();
+      expect((await ask(second.resume)).snap).toMatchObject({ unchanged: true });
+    });
+  }
+
   it("an import brings the document: the socket that read null is closed, and no answer from before it is given again", async () => {
     const id = makeConvexId(NOTES, rnd);
     const shard = "team:imported-into";

@@ -208,8 +208,8 @@ function tryParkedOnce(db: Db, now: number): void {
     db.exec(`INSERT INTO ${BROADCAST_META} (k, v) VALUES ('parked_once', '1')`);
   });
 }
-/** Whether the target answered (`<code>: <message>`, shard.ts `drainReplicated`), and not that it could not be reached. */
-const answered = (err: string): boolean => /^\w+: /.test(err);
+/** Whether the target answered (`<code>: <message>`, shard.ts `drainReplicated`), and not that it could not be reached, or not take it now. */
+const answered = (err: string): boolean => /^(?!Unavailable:)\w+: /.test(err);
 
 const DUE = `((dead = 0 AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${BROADCAST_LOG} l WHERE l.seq > t.scan_seq))) OR (dead = 1 AND ${PARKED_FOREIGN}))`;
 

@@ -341,6 +341,33 @@ describe("an unknown number in the app's functions", () => {
     for (const x of asked) expect(w.engine.matches(x.readSet, again)).toBe(false);
   });
 
+  test("the answer from before the shard learned the number is known to be another one, by the read of the query as it runs now", () => {
+    const w = open("org:new");
+    const [id, own] = [planId(), planId()];
+    const { changes } = w.apply({ prev: 0, rows: [upsert(1, "plans", plan(own))] });
+    const caught = (db: Db) => {
+      try {
+        return db.get("customers", id);
+      } catch {
+        return "another table's";
+      }
+    };
+    // Its number is known: null, the id, a throw that the function catches.
+    for (const ask of [(db: Db) => db.normalizeId("customers", id), (db: Db) => db.normalizeId("plans", id), caught]) expect(w.engine.matches(w.read(ask).readSet, changes)).toBe(true);
+    // An Ember id has no number.
+    expect(w.engine.matches(w.read((db) => db.normalizeId("customers", "customers_x")).readSet, changes)).toBe(false);
+  });
+
+  test("the number is read once for each run, however many ids have it", () => {
+    const w = open("org:new");
+    const numbers = (readSet: readonly { table: string }[]) => readSet.filter((r) => r.table === "_foreign_ids").length;
+    const many = Array.from({ length: 50 }, planId);
+    const ask = (db: Db) => [...many, customerId()].forEach((id) => (db.get(id), db.normalizeId("customers", id)));
+    expect(numbers(w.read(ask).readSet)).toBe(2);
+    w.apply({ prev: 0, rows: [upsert(1, "plans", plan(planId()))] });
+    expect(numbers(w.read((db) => many.forEach((id) => db.normalizeId("customers", id))).readSet)).toBe(1);
+  });
+
   test("ctx.db.sql takes it as a value of its column, known as another table's or not", () => {
     const w = open("org:new");
     const id = planId();

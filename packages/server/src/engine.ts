@@ -1287,7 +1287,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, blobs: of ? of.blobs : newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1330,19 +1330,28 @@ class EngineImpl implements Engine {
       return table;
     };
     /**
+     * The table number of an id was asked about: another row can tell the shard its table (`FOREIGN_NUMBERS`). Also when the shard knows it by
+     * now: a client that comes back with the answer from before learns by this read that it is another one. Once for each number and run.
+     */
+    const watchNumber = (id: string): void => {
+      const number = tx.unwatched || (!tx.readSet && !touched) || !(this.replicatedNames ??= replicatedTablesOf(this.manifest)).length ? undefined : convexTableNumber(id);
+      if (number === undefined || tx.numbers?.has(number)) return;
+      (tx.numbers ??= new Set()).add(number);
+      touched?.add(FOREIGN_NUMBERS);
+      tx.readSet?.push({ table: FOREIGN_NUMBERS, index: "by_id", ...pointRange([String(number)]), kind: "db" });
+    };
+    /**
      * An id whose table number this shard does not know: no document here has it (foreignIds.ts), and the only ones that
      * may arrive without a new epoch are copies. A point read in each replicated table, so the copy's arrival runs the
-     * query again, and one of the number (`FOREIGN_NUMBERS`), so another row that tells its table does too.
+     * query again, and one of the number.
      */
     const watchUnknown = (id: string): void => {
-      const number = tx.unwatched || (!tx.readSet && !touched) ? undefined : convexTableNumber(id);
-      if (number === undefined) return;
-      const watch = (table: string, key: string) => {
+      if (tx.unwatched || (!tx.readSet && !touched) || convexTableNumber(id) === undefined) return;
+      for (const table of (this.replicatedNames ??= replicatedTablesOf(this.manifest))) {
         touched?.add(table);
-        tx.readSet?.push({ table, index: "by_id", ...pointRange([key]), kind: "db" });
-      };
-      for (const table of (this.replicatedNames ??= replicatedTablesOf(this.manifest))) watch(table, id);
-      if (this.replicatedNames.length) watch(FOREIGN_NUMBERS, String(number));
+        tx.readSet?.push({ table, index: "by_id", ...pointRange([id]), kind: "db" });
+      }
+      watchNumber(id);
     };
     const getById = (id: string): Doc | null => {
       alive(tx); // a mutation's row cache answers without SQL, also for a `by_id` query built before the end
@@ -1414,7 +1423,10 @@ class EngineImpl implements Engine {
       // `get(id)` or `get(table, id)`, as Convex tells them apart (table-first.ts).
       get(id: string): Doc | null {
         usage.databaseQueries++;
-        return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
+        if (!named(arguments, 2)) return getById(id);
+        // It throws for an id of another table, which the function may catch.
+        if (typeof arguments[1] === "string") watchNumber(arguments[1]);
+        return getById(idIn("get", arguments, 2));
       },
       query: (logical: string) => {
         alive(tx);
@@ -1425,7 +1437,9 @@ class EngineImpl implements Engine {
       },
       // An id of an unknown table number is given back, as Convex gives back the id of a document that is not there.
       normalizeId: (table: string, id: string) => {
-        if (typeof table !== "string" || typeof id !== "string" || !scope.tables.has(table) || !this.mayBeOf(scope, id, scope.tables.get(table))) return null;
+        if (typeof table !== "string" || typeof id !== "string") return null;
+        watchNumber(id);
+        if (!scope.tables.has(table) || !this.mayBeOf(scope, id, scope.tables.get(table))) return null;
         if (this.tableOfId(id) === undefined) watchUnknown(id);
         return id;
       },

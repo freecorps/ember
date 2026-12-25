@@ -381,13 +381,18 @@ describe(".replicated() source (global:main)", () => {
         await w.drain();
         await w.drain();
         expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([1, true]);
+        // Nor does it count that the shard could not take anything (its catalog gate).
+        error = "Unavailable: ember: org:b is not registered in the shard catalog yet";
+        w.due();
+        await w.drain();
+        expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([2, true]);
         // It answers with another refusal: that was the try, and no later start gives one more.
         error = "ValidationError: Document for fxRates is invalid: rate: Expected number";
         w.due();
         await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([2, null, `Network connection lost.; last try: ${error}`]);
+        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([3, null, `Network connection lost.; last try: ${error}`]);
         boot();
-        expect([w.tries(), nextBroadcastAt(w.driver)]).toEqual([2, null]);
+        expect([w.tries(), nextBroadcastAt(w.driver)]).toEqual([3, null]);
       });
     });
 
