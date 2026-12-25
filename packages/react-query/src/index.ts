@@ -349,8 +349,8 @@ export class EmberQueryClient {
   /** What `readKey` said of each key array. */
   private readonly foreign = new WeakMap<QueryKey, { key: EmberQueryKey | undefined }>();
 
-  /** Paginated queries read again for a refused cursor, and how many times they had been read by then. */
-  private readonly readAgain = new WeakMap<Query, number>();
+  /** Paginated queries read again for a refused cursor, and how many reads and errors they had had by then. */
+  private readonly readAgain = new WeakMap<Query, { reads: number; errors: number }>();
 
   constructor(client: EmberClient, options: EmberQueryClientOptions = {}) {
     this.client = client;
@@ -460,14 +460,20 @@ export class EmberQueryClient {
   /**
    * The server takes the list's cursor no more (a deploy changed the query's index, or its data moved it to another range).
    * Asked for the next page again it would refuse it for ever, so the pages held are read again, each from the cursor of the one
-   * before it. Once, until a read of them all succeeds: a query that refuses every cursor is an error, not a loop.
+   * before it. Once, until they are all answered and one of them has a cursor: the first page alone says nothing of them. A query
+   * that refuses every cursor is an error, not a loop; asked again after the error, it is read again once more.
    */
   private cursorRefused(key: QueryKey): void {
     const qc = this.queryClient;
     const q = qc?.getQueryCache().find({ queryKey: key, exact: true });
-    if (!q || this.readAgain.get(q) === q.state.dataUpdateCount) return;
-    this.readAgain.set(q, q.state.dataUpdateCount);
-    qc!.invalidateQueries({ predicate: (x) => x === q }).catch(() => {});
+    if (!q) return;
+    const held = (q.state.data as { pageParams?: unknown[] } | undefined)?.pageParams ?? [];
+    const was = this.readAgain.get(q);
+    if (was && was.errors === q.state.errorUpdateCount && (was.reads === q.state.dataUpdateCount || held.every((c) => c === null))) return;
+    // With `maxPages` the first page held may have a cursor, one of those refused: the list starts from its first page then.
+    const one = { predicate: (x: Query) => x === q };
+    (held.length && held[0] !== null ? qc!.resetQueries(one) : qc!.invalidateQueries(one)).catch(() => {});
+    this.readAgain.set(q, { reads: q.state.dataUpdateCount, errors: q.state.errorUpdateCount });
   }
 
   /** The token changed: paginated `fromAuth` queries whose claim now points to another shard start over. */

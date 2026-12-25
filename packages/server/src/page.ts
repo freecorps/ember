@@ -1,6 +1,6 @@
 // What a page is, for one query (query.ts) and for several read as one (merge.ts): cursors, options, read budget.
 
-import { base64ToBytes, bytesToBase64 } from "@freecorps/ember-values";
+import { base64ToBytes, bytesToBase64, inKeyRange, type KeyRange } from "@freecorps/ember-values";
 import { EmberError } from "./errors.ts";
 import { stableHash } from "./hash.ts";
 import type { Usage } from "./limits.ts";
@@ -21,8 +21,8 @@ export class Places {
   constructor(
     private readonly tag: "K" | "M",
     private readonly by: readonly unknown[],
-    /** What every key of the read begins with (its `eq` values). A place outside of it is another range's. */
-    private readonly prefix?: () => Uint8Array,
+    /** Where every key of the read is (its `eq` values). A place outside of it is another range's. */
+    private readonly within?: () => KeyRange,
   ) {}
   private mine(): string {
     if (this.digest !== undefined) return this.digest;
@@ -43,8 +43,8 @@ export class Places {
       throw invalidCursor();
     }
     // (No place is empty: one that were would mean the start in one direction, and the end in the other.)
-    const prefix = this.prefix?.();
-    if (!key.length || prefix?.some((b, i) => key[i] !== b)) throw invalidCursor();
+    const r = this.within?.();
+    if (!key.length || (r && !inKeyRange(key, r.lo, r.hi))) throw invalidCursor();
     return key;
   }
 }

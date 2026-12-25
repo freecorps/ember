@@ -2,6 +2,7 @@
 // shard routing of the reference (fromArg / fromAuth) preserved.
 import { QueryClient, QueryClientProvider, useInfiniteQuery, useMutation, type InfiniteData, type UseInfiniteQueryResult } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, type EmberErrorOf, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
@@ -164,6 +165,77 @@ describe("emberPaginatedQuery", () => {
     await act(async () => void (await q.refetch()));
     await shows("success:9,8,7,6,5,4");
     ember.close();
+  });
+
+  it.each([{ loads: "when asked" }, { loads: "whenever there is more" }])("a server that refuses every cursor is an error with one page loaded, and more is loaded $loads", async ({ loads }) => {
+    const { server, ember, wrap } = setup({ defaultShard: "org:acme" });
+    for (let n = 1; n <= 9; n++) server.mutateDirect("org:acme", "notes:add", { tag: "t", n });
+    let q!: UseInfiniteQueryResult<InfiniteData<Page<Note>, string | null>, unknown>;
+    function Feed() {
+      q = useInfiniteQuery({ ...emberPaginatedQuery(api.notes.feed, { tag: "t" }, { numItems: 2 }), notifyOnChangeProps: "all" });
+      const next = loads !== "when asked" && q.hasNextPage && !q.isFetching && !q.isError;
+      useEffect(() => {
+        if (next) void q.fetchNextPage();
+      });
+      return null;
+    }
+    index.refusesAll = true;
+    try {
+      const before = index.reads;
+      wrap(<Feed />);
+      await waitFor(() => expect(q.data?.pages.length).toBe(1));
+      const more = () => act(async () => void (await q.fetchNextPage()));
+      const refused = () => waitFor(() => expect([q.status, (q.error as { code?: string } | null)?.code, q.fetchStatus]).toEqual(["error", "InvalidCursor", "idle"]));
+      if (loads === "when asked") for (let i = 0; i < 2; i++) await more();
+      await refused();
+      // Page 1, refused, page 1 again, refused.
+      expect(index.reads - before).toBe(4);
+      await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
+      expect(index.reads - before).toBe(4);
+      // The server is well again, with cursors of its own: asked for more, the list goes on, though the cursor held is refused.
+      index.refusesAll = false;
+      index.is = "C";
+      await more();
+      await waitFor(() => expect(q.status).toBe("success"));
+      if (loads === "when asked") await more();
+      await waitFor(() => expect(q.data!.pageParams.slice(0, 2)).toEqual([null, "C8"]));
+    } finally {
+      index.refusesAll = false;
+      index.is = "";
+      ember.close();
+    }
+  });
+
+  it("with maxPages, a list whose first page is gone starts over when its cursors are refused", async () => {
+    const { server, ember, wrap } = setup({ defaultShard: "org:acme" });
+    for (let n = 1; n <= 9; n++) server.mutateDirect("org:acme", "notes:add", { tag: "t", n });
+    let q!: UseInfiniteQueryResult<InfiniteData<Page<Note>, string | null>, unknown>;
+    function Feed() {
+      q = useInfiniteQuery({ ...emberPaginatedQuery(api.notes.feed, { tag: "t" }, { numItems: 2 }), maxPages: 2, notifyOnChangeProps: "all" });
+      return null;
+    }
+    wrap(<Feed />);
+    const params = (...want: Array<string | null>) => waitFor(() => expect([q.status, q.fetchStatus, q.data?.pageParams]).toEqual(["success", "idle", want]));
+    try {
+      await params(null);
+      const more = () => act(async () => void (await q.fetchNextPage()));
+      await more();
+      await more();
+      await params("8", "6");
+      index.is = "D";
+      await more();
+      await params(null);
+      await more();
+      await more();
+      await params("D8", "D6");
+      // The same when it is only read again.
+      index.is = "E";
+      await act(async () => void (await q.refetch()));
+      await params(null);
+    } finally {
+      index.is = "";
+      ember.close();
+    }
   });
 
   it("keeps the reference's routing: fromArg and fromAuth pages come from the shard they name", async () => {

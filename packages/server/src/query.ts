@@ -416,7 +416,7 @@ export class QueryImpl {
       const { docs } = this.run(opts.numItems);
       return { page: docs, isDone: true, continueCursor: END_CURSOR };
     }
-    const places = new Places("K", [this.t.name, indexFields(this.t.manifest, this.index), this.direction], () => rangeFor(this.eqs).lo);
+    const places = new Places("K", [this.t.name, indexFields(this.t.manifest, this.index), this.direction], () => rangeFor(this.eqs));
     const after = opts.cursor ? places.key(opts.cursor) : undefined;
     const end = until ? places.key(until) : undefined;
     // What the page may read: `maximumBytesRead`/`maximumRowsRead` and what the transaction's `bytesRead` has left. A

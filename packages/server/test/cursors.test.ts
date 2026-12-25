@@ -66,6 +66,17 @@ describe("a cursor of one query", () => {
     }
   });
 
+  test("is refused by one whose value it only begins with", () => {
+    const s = shard();
+    s.e.runMutation(internalMutationGeneric({ handler: ((ctx: any) => ["z", "z\0", "z\0b"].forEach((room) => [1, 2, 3].forEach((n) => ctx.db.insert("msgs", { room, who: "x", n, text: "" })))) as never }) as never);
+    for (const room of ["z\0", "z\0b"])
+      for (const form of [(c: string) => c, old]) {
+        const cursor = form(s.first(byRoom(room)));
+        expect(s.rows(byRoom(room), { numItems: 9, cursor })).toEqual([3]);
+        expect(s.rows(byRoom("z"), { numItems: 9, cursor })).toBe("InvalidCursor");
+      }
+  });
+
   test("is read by one that only moves its bounds or its filter, or names no value: the place is the same", () => {
     const s = shard();
     const cursor = s.first(byRoom());
