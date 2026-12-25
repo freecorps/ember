@@ -461,14 +461,22 @@ describe("client.channel()", () => {
     });
 
     it("on the next socket an answer without a `ref` counts again", async () => {
-      const { s, a, ch, ws } = await joined("user:ana", "room:1");
+      const hello = (t: string) => {
+        if (s.history.length === 2 && !s.history[1]!.held) s.history[1]!.hold(); // (nothing gets out before the test looks)
+        return { subject: t.slice(5) };
+      };
+      const { s, a, ch, ws } = await joined("user:ana", "room:1", { verify: (t) => (t === "user:bia" ? hello(t) : { subject: t.slice(5) }) });
       a.signIn("user:bia");
       await until(() => ch.members()[0]?.user === "bia");
       ws.drop();
-      await until(() => s.history.length === 2 && s.history[1]!.readyState === 1);
+      await until(() => s.history[1]?.held?.some((x) => x.includes('"ready"')) === true);
       const next = s.history[1]!;
+      // Its `ready` first: the channel asks to be in, and the answer to that is what is replaced.
+      const ready = next.held!.splice(0, next.held!.length);
+      next.release();
+      for (const x of ready) next.deliver(x);
       next.hold();
-      await tick(5);
+      await until(() => next.held!.some((x) => x.includes('"joined"')));
       next.held!.splice(0, next.held!.length, ...next.held!.filter((x) => !x.includes('"joined"')), JSON.stringify({ t: "left", ch: "room:1", code: "channel_denied", message: "no" }));
       next.release();
       await until(() => ch.status() !== "connecting");
