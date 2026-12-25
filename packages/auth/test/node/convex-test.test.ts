@@ -13,7 +13,7 @@ import { openTestAuth, runtimeEntry } from "../../src/test-auth.ts";
 
 const authConfig = defineAuth({
   emailAndPassword: { enabled: true },
-  user: { additionalFields: { level: { type: "number", required: false }, tags: { type: "string[]", required: false }, vip: { type: "boolean", required: false } } },
+  user: { additionalFields: { level: { type: "number", required: false }, tags: { type: "string[]", required: false }, vip: { type: "boolean", required: false }, pin: { type: "string", required: false, returned: false } } },
   plugins: [organization({ teams: { enabled: true } }), twoFactor()],
   ember: { replicate: { organization: { shard: "gym" } }, claims: ({ user }: { user: { level?: unknown } }) => ({ level: user.level }) },
 } as never);
@@ -24,6 +24,7 @@ const schema = defineSchema({
 });
 const gym = {
   log: query({ handler: (ctx) => ctx.db.query("log").collect().map((r) => r.what) }),
+  users: query({ handler: (ctx) => ctx.db.query("auth:user").collect() }),
   members: query({ handler: (ctx) => ctx.db.query("auth:member").collect().map((m) => m.userId) }),
   mine: query({ shard: { gym: fromAuth("org") }, handler: (ctx) => ctx.auth.getUserIdentity()?.claims }),
   seed: mutation({ handler: (ctx) => ctx.runMutation(unsafeRef<"mutation">("@betterAuth/adapter:create"), {}) }),
@@ -39,10 +40,12 @@ const triggers = defineTriggers({
     ctx.db.insert("log", { what: `${change.operation} ${String(change.newDoc!.role)}` });
     ctx.scheduler.runAfter(0, unsafeRef<"mutation">("gym:note"), { what: "welcomed" });
   },
-  "auth:user": (ctx: MutationCtx, change: AuthChange) => void ctx.db.insert("log", { what: `user ${change.operation} ${String((change.newDoc ?? change.oldDoc)!.name)}` }),
+  "auth:user": (ctx: MutationCtx, change: AuthChange) => given.push(change) && void ctx.db.insert("log", { what: `user ${change.operation} ${String((change.newDoc ?? change.oldDoc)!.name)}` }),
 } as never);
 
 const modules: ConvexTestModules = { "../ember/_generated/api.ts": {}, "../ember/gym.ts": gym, "../ember/auth.config.ts": async () => ({ default: authConfig }), "../ember/triggers.ts": { default: triggers } };
+/** What the trigger on users was given. */
+const given: AuthChange[] = [];
 const NOW = 1_800_000_000_000;
 const user = (name: string, more: object = {}) => ({ model: "user", data: { name, email: `${name.toLowerCase()}@gym.test`, emailVerified: true, createdAt: NOW, updatedAt: NOW, ...more } });
 const org = (slug: string) => ({ model: "organization", data: { name: slug, slug, createdAt: NOW } });
@@ -107,12 +110,42 @@ describe("the calls of the test", () => {
     expect(await pages({ field: "level", direction: "asc" })).toEqual([["Caio", "Ana", "Bia"], ["Davi"]]);
     // `createdAt` is the time a document was written, as in Convex's adapter, whatever the field says.
     expect(await pages({ field: "createdAt", direction: "desc" })).toEqual([["Davi", "Caio", "Ana"], ["Bia"]]);
-    expect(await t.query(adapter.findMany, { model: "user", paginationOpts: { numItems: 4, cursor: null } })).toMatchObject({ isDone: true });
+    // A page that is exactly full is not the last one: Convex's comes empty after it.
+    const page = (cursor: string | null, numItems = 4) => t.query(adapter.findMany, { model: "user", paginationOpts: { numItems, cursor } });
+    const full = await page(null);
+    expect([full.page.length, full.isDone]).toEqual([4, false]);
+    const last = await page(full.continueCursor);
+    expect(last).toEqual({ page: [], isDone: true, continueCursor: "[]" });
+    expect(await page(last.continueCursor)).toEqual(last);
+    expect(await page(full.continueCursor, 0)).toEqual({ page: [], isDone: false, continueCursor: full.continueCursor });
     const many = { input: { model: "user", where: [{ field: "level", value: 2 }] }, paginationOpts: { numItems: 1, cursor: null } };
     expect(await t.mutation(adapter.updateMany, { ...many, input: { ...many.input, update: { level: 7 } } })).toEqual({ count: 1, ids: [expect.any(String)], isDone: false, continueCursor: expect.any(String) });
     expect((await all("user")).map((u) => u.level)).toEqual([7, 1, undefined, 2]);
     expect(await t.mutation(adapter.deleteMany, { ...many, paginationOpts: { numItems: 10, cursor: null } })).toMatchObject({ count: 1, isDone: true });
     expect(names(await all("user"))).toEqual(["Bia", "Ana", "Caio"]);
+  });
+
+  it("ids of a list: all of them, in its order, whatever the page; one row by its id or a unique field", async () => {
+    const { t, adapter, create, find } = start();
+    const [a, b, c] = [await create(user("Ana", { level: 2 })), await create(user("Bia", { level: 1 })), await create(user("Caio", { level: 3 }))];
+    const by = (...ids: string[]) => ({ field: "_id", operator: "in" as const, value: ids });
+    const page = (where: AuthWhere[], more: object = {}) => t.query(adapter.findMany, { model: "user", where, paginationOpts: { numItems: 1, cursor: "whatever" }, ...more });
+    const whole = { isDone: true, continueCursor: "" };
+    expect(await page([by(c._id, "nobody", a._id, c._id)])).toEqual({ page: [c, a, c], ...whole });
+    expect(await page([{ field: "level", operator: "gt", value: 1 }, by(b._id, c._id, a._id)])).toEqual({ page: [c, a], ...whole });
+    expect(names((await page([by(c._id, a._id, b._id)], { sortBy: { field: "level", direction: "asc" } })).page)).toEqual(["Bia", "Ana", "Caio"]);
+    expect(names((await page([by(a._id, c._id, b._id)], { sortBy: { field: "createdAt", direction: "desc" } })).page)).toEqual(["Caio", "Bia", "Ana"]);
+    expect(await page([{ field: "_id", value: a._id }])).toEqual({ page: [a], ...whole });
+    expect(await page([{ field: "email", value: "bia@gym.test" }, { field: "level", value: 1 }])).toEqual({ page: [b], ...whole });
+    expect(await page([{ field: "email", value: "bia@gym.test" }, { field: "level", value: 2 }])).toEqual({ page: [], ...whole });
+    expect(await page([{ field: "name", operator: "in", value: [] }])).toEqual({ page: [], ...whole });
+    expect(await find("user", [by(c._id, a._id)])).toEqual(c);
+    const many = (...ids: string[]) => ({ input: { model: "user", where: [by(...ids)] }, paginationOpts: { numItems: 1, cursor: null } });
+    expect(await t.mutation(adapter.updateMany, { ...many(c._id, a._id), input: { ...many(c._id, a._id).input, update: { level: 9 } } })).toEqual({ count: 2, ids: [c._id, a._id], ...whole });
+    expect(await t.mutation(adapter.deleteOne, { input: { model: "user", where: [by(c._id, a._id)] } })).toMatchObject({ _id: c._id });
+    await expect(t.mutation(adapter.deleteMany, many(a._id, a._id))).rejects.toThrow("Delete on non-existent doc");
+    expect(await t.mutation(adapter.deleteMany, many(b._id, a._id))).toEqual({ count: 2, ids: [b._id, a._id], ...whole });
+    expect(await find("user")).toBeNull();
   });
 
   it("where: a field that is not set, as in Convex and not as in SQL", async () => {
@@ -176,6 +209,23 @@ describe("the calls of the test", () => {
       [find("user", [{ field: "name", operator: "in", value: "a" }]), "in clause value must be an array"],
       [find("user", [{ field: "createdAt", value: new Date() as never }]), "a date's too: ms"],
       [t.query(adapter.findMany, { model: "user", offset: 2, ...page } as never), "offset not supported: 2"],
+      [find("user", [{ field: "level", operator: "gte", value: null }]), /level gte null.*For the fields that are set: .*"ne"/],
+      [find("user", [{ field: "level", operator: "lte", value: null }]), /level lte null.*For those that are not: \{ field: "level", value: null \}/],
+      [find("user", [{ field: "level", operator: "lt", value: 3 }, { field: "createdAt", operator: "gt", value: 1 }]), "lower bound and upper bound must have the same field"],
+      [find("user", [{ field: "level", operator: "lt", value: 3 }, { field: "level", operator: "lte", value: 1 }]), "more than one lower bound"],
+      [find("user", [{ field: "level", operator: "gt", value: 3 }, { field: "level", operator: "gte", value: 1 }]), "more than one upper bound"],
+      [find("user", [{ field: "level", operator: "gt", value: 3 }, { field: "level", value: 5 }]), "too many where clauses on the bound field"],
+      [t.mutation(adapter.deleteOne, { input: { model: "user", where: [{ field: "_creationTime", operator: "gt", value: 1 }] } }), "_creationTime is only for findOne and findMany"],
+      [t.mutation(adapter.updateOne, { input: { model: "user", update: { name: 5 } } }), "user.name is a string, not 5"],
+      [t.mutation(adapter.updateOne, { input: { model: "user", update: { nope: 5 } } }), 'user has no field "nope"'],
+      [t.mutation(adapter.incrementOne, { input: { model: "user", increment: { level: "1" as never } } }), "input.increment.level has to be a number"],
+      [create(user("Ana", { createdAt: NOW + 0.5 })), /has a fraction of a millisecond, which Convex keeps/],
+      [t.query(adapter.findMany, { model: "user", limit: "2", ...page } as never), 'limit is a number, not "2"'],
+      [t.query(adapter.findMany, { model: "user", paginationOpts: { numItems: 0, cursor: null } }), "numItems is 0: a page has one row or more"],
+      [t.query(adapter.findMany, { model: "user", paginationOpts: { numItems: 1, cursor: "[1]" } }), "cursor is not the continueCursor of a page"],
+      [t.query(adapter.findMany, { model: "user", paginationOpts: { numItems: 1, cursor: "" } }), "cursor is not the continueCursor of a page"],
+      [t.query(adapter.findMany, { model: "user", paginationOpts: { numItems: 1, cursor: null, endCursor: "[]" } } as never), "endCursor is not supported"],
+      [find("user", [{ field: "name", operator: "in", value: ["a"] }, { field: "email", operator: "in", value: ["b"] }]), 'two "in" clauses'],
       [t.query(adapter.findMany, { model: "user" } as never), "paginationOpts has to be { numItems, cursor }"],
       [t.query(adapter.findOne, { modelo: "user" } as never), 'unknown field "modelo"'],
       [t.mutation(adapter.create, { input: user("Ana"), onCreateHandle: "function://x" } as never), /onCreateHandle is not supported.*ember\/triggers\.ts/],
@@ -217,6 +267,52 @@ describe("the gyms' shards", () => {
     await t.mutation(adapter.deleteOne, { input: { model: "member", where: [{ field: "_id", value: m._id }] } });
     expect((await logOf(t, iron._id)).slice(-2).sort()).toEqual(["left coach", "user delete Anna"]);
     expect(await logOf(t, steel._id)).not.toContain("user delete Anna");
+  });
+
+  it("a secret field: the adapter of the test answers it; the shard's table and the triggers do not have it", async () => {
+    const { t, adapter, create, find } = start();
+    given.length = 0;
+    const ana = await create(user("Ana", { pin: "4711" }));
+    const iron = await create(org("iron"));
+    await create(member(iron._id, ana._id));
+    await t.mutation(adapter.updateOne, { input: { model: "user", update: { pin: "0815", name: "Anna" } } });
+    expect([ana.pin, (await find("user"))!.pin]).toEqual(["4711", "0815"]);
+    const rows = (await t.query(api.gym.users, {}, { shard: `gym:${iron._id}` } as never)) as object[];
+    expect(rows).toMatchObject([{ name: "Anna", email: "ana@gym.test" }]);
+    expect(given.map((c) => c.operation)).toEqual(["insert", "update"]);
+    for (const doc of [...rows, ...given.flatMap((c) => [c.newDoc, c.oldDoc]).filter((d) => d !== null)]) expect(doc).not.toHaveProperty("pin");
+    expect(JSON.stringify([rows, given])).not.toMatch(/4711|0815/);
+  });
+
+  it("a trigger sees the .replicated() tables as they are when its row is delivered", async () => {
+    const seen: unknown[] = [];
+    const t = convexTest(defineSchema({ shards: { gym: defineShard({ key: v.string() }) }, tables: { log: defineTable({ what: v.string() }), plans: defineTable({ name: v.string() }).replicated() } }), {
+      ...modules,
+      "../ember/triggers.ts": { default: defineTriggers({ "auth:member": (ctx: MutationCtx) => void seen.push(ctx.db.query("plans").collect().map((p) => p.name)) } as never) },
+    });
+    open.push(t);
+    const { adapter } = register(t);
+    const [ana, iron] = await t.run(async (ctx) => [await ctx.runMutation(adapter.create, { input: user("Ana") }), await ctx.runMutation(adapter.create, { input: org("iron") })] as const);
+    await t.run((ctx) => void ctx.db.insert("plans", { name: "gold" }));
+    await t.mutation(adapter.create, { input: member(iron._id, ana._id) });
+    await t.run((ctx) => void ctx.db.insert("plans", { name: "silver" }));
+    await t.mutation(adapter.deleteOne, { input: { model: "member" } });
+    expect(seen).toEqual([["gold"], ["gold", "silver"]]);
+  });
+
+  it("closed: twice is once; a call after it, or in the run that was open, says so", async () => {
+    const { t, adapter, create } = start();
+    await create(user("Ana"));
+    const closed = "this harness is closed (t.close())";
+    await expect(
+      t.run((ctx) => {
+        t.close();
+        return ctx.runMutation(adapter.create, { input: user("Bia") });
+      }),
+    ).rejects.toThrow(closed);
+    t.close();
+    await expect(create(user("Bia"))).rejects.toThrow(closed);
+    await expect(t.withIdentity({ subject: "u", sessionId: "s" }).query(api.gym.log, {})).rejects.toThrow(closed);
   });
 
   it("t.run: undone with it, delivered when it ends; a call that fails undoes itself alone", async () => {

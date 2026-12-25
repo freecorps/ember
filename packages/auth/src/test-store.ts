@@ -15,6 +15,10 @@ type Row = Record<string, unknown>;
 type Value = string | number | boolean | null | string[] | number[];
 type Where = { field: string; operator?: string; value: Value; connector?: string; mode?: string };
 type Page = { page: AuthDoc[]; isDone: boolean; continueCursor: string };
+/** A `where`, checked: its clauses, and what each asks of a document. */
+type Filter = Array<{ field: string; operator: string; value: Value; test: (doc: AuthDoc) => boolean }>;
+/** The cursor after the last page (`stream.paginate` of convex-helpers): nothing comes after it. */
+const END = "[]";
 
 /** When each row was written, and in what order: Convex's `_creationTime`. */
 const CREATED = "_ember_test_created";
@@ -42,6 +46,8 @@ const compare = (a: unknown, b: unknown): number => {
   return (x as number) < (y as number) ? -1 : 1;
 };
 
+const equal = (field: string, value: unknown): Filter[number] => ({ field, operator: "eq", value: value as Value, test: (doc) => doc[field] === value });
+
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 const list = (of: string, x: unknown) => Array.isArray(x) && x.every((e) => typeof e === of);
 
@@ -61,6 +67,8 @@ const ARGS: Record<string, { type: "query" | "mutation"; args: string[]; input?:
 export class AuthTestStore {
   private readonly tables: Map<string, TableSpec>;
   private users: string[] = [];
+  /** In what order the documents read were written. */
+  private readonly seqs = new WeakMap<AuthDoc, number>();
 
   constructor(
     private readonly sql: SqlLike,
@@ -84,25 +92,27 @@ export class AuthTestStore {
     }
     const input = spec.input ? this.known(`${at}: input`, args.input, spec.input) : args;
     const t = this.table(at, input.model);
-    const where = this.where(at, t, input.where);
+    const where = this.where(at, t, input.where, spec.type === "mutation");
     switch (fn) {
       case "create":
         return this.create(at, t, input.data, args);
       case "findOne":
-        return this.first(t, where, this.select(at, t, args.select));
+        return this.first(at, t, where, this.select(at, t, args.select));
       case "findMany": {
+        for (const k of ["limit", "offset"]) if (args[k] !== undefined && typeof args[k] !== "number") throw new Error(`${at}: ${k} is a number, not ${JSON.stringify(args[k])}`);
         if (args.offset) throw new Error(`${at}: offset not supported: ${JSON.stringify(args.offset)}`);
         const select = this.select(at, t, args.select);
         const { page, ...rest } = this.page(at, t, where, args.paginationOpts, args.sortBy);
         return { ...rest, page: page.map(select) };
       }
       case "updateOne": {
-        const doc = this.first(t, where);
-        return doc && this.update(at, t, doc, this.fields(at, t, input.update));
+        const update = this.fields(at, t, input.update);
+        const doc = this.first(at, t, where);
+        return doc && this.update(at, t, doc, update);
       }
       case "updateMany": {
-        const { page, ...rest } = this.page(at, t, where, args.paginationOpts);
         const update = this.fields(at, t, input.update);
+        const { page, ...rest } = this.page(at, t, where, args.paginationOpts);
         const unique = t.columns.filter((c) => this.isUnique(t, c) && (update[c.name] ?? null) !== null).map((c) => c.name);
         if (unique.length && page.length > 1) throw new Error(`Attempted to set unique fields in multiple documents in ${t.name} with the same value. Fields: ${Object.keys(update).join(", ")}`);
         for (const doc of page) this.update(at, t, doc, update);
@@ -114,20 +124,20 @@ export class AuthTestStore {
         return { ...rest, count: page.length, ids: page.map((d) => d._id) };
       }
       case "incrementOne": {
-        const doc = this.first(t, where);
         if (!isObject(input.increment)) throw new Error(`${at}: input.increment has to be an object of numbers`);
+        for (const [field, delta] of Object.entries(input.increment)) if (typeof delta !== "number") throw new Error(`${at}: input.increment.${field} has to be a number`);
         const set = this.fields(at, t, input.set ?? {});
+        const doc = this.first(at, t, where);
         if (!doc) return null;
         for (const [field, delta] of Object.entries(input.increment)) {
           const now = doc[this.column(at, t, field).name];
           if (now !== undefined && typeof now !== "number") throw new Error(`Cannot increment non-numeric field ${t.name}.${field}`);
-          if (typeof delta !== "number") throw new Error(`${at}: input.increment.${field} has to be a number`);
-          set[field] = (now ?? 0) + delta;
+          set[field] = (now ?? 0) + (delta as number);
         }
         return this.update(at, t, doc, this.fields(at, t, set));
       }
       default: {
-        const doc = this.first(t, where);
+        const doc = this.first(at, t, where);
         if (doc) this.remove(t, doc);
         return doc;
       }
@@ -161,13 +171,13 @@ export class AuthTestStore {
 
   has(key: string, id: string): boolean {
     const t = this.byKey(key);
-    return !!t && this.docs(t).some((d) => String(d._id) === id);
+    return !!t && this.docs(t, [{ field: "_id", value: id }]).length > 0;
   }
 
   isMember(userId: string): boolean {
     const t = this.byKey("member");
     const user = t?.columns.find((c) => c.field === "userId")?.name;
-    return !!t && !!user && this.docs(t).some((d) => String(d[user]) === userId);
+    return !!t && !!user && this.docs(t, [{ field: user, value: userId }]).length > 0;
   }
 
   private byKey(key: string): TableSpec | undefined {
@@ -200,6 +210,7 @@ export class AuthTestStore {
     for (const [name, value] of Object.entries(x)) {
       if (value === undefined) continue;
       const c = this.column(at, t, name);
+      if (c.kind === "date" && typeof value === "number" && !Number.isInteger(value)) throw new Error(`${at}: ${t.name}.${name}: ${value} has a fraction of a millisecond, which Convex keeps and Ember's auth tables do not: Math.floor(...)`);
       if (value === null ? c.notNull : !this.holds(c, value)) throw new Error(`${at}: ${t.name}.${name} is a ${c.kind === "date" ? "number (ms)" : c.kind}, not ${JSON.stringify(value) ?? typeof value}`);
       out[name] = value;
     }
@@ -242,10 +253,14 @@ export class AuthTestStore {
     return x;
   }
 
-  /** The rows of a model as Convex's documents, in the order they were written. */
-  private docs(t: TableSpec): AuthDoc[] {
+  /**
+   * The rows of a model as Convex's documents, in the order they were written. `equal`: at least those with these texts or
+   * numbers, by the table's own indexes (SQLite converts one into the other: the caller compares).
+   */
+  private docs(t: TableSpec, equal: ReadonlyArray<{ field: string; value: unknown }> = []): AuthDoc[] {
+    const by = equal.map((e) => `AND t.${q(e.field === "_id" ? "id" : e.field)} = ?`).join(" ");
     return this.sql
-      .exec(`SELECT t.*, c.at AS "_ember_at" FROM ${q(t.name)} t JOIN ${CREATED} c ON c.tbl = ? AND c.id = t."id" ORDER BY c.seq`, t.name)
+      .exec(`SELECT t.*, c.at AS "_ember_at", c.seq AS "_ember_seq" FROM ${q(t.name)} t JOIN ${CREATED} c ON c.tbl = ? AND c.id = t."id" WHERE 1 ${by} ORDER BY c.seq`, t.name, ...equal.map((e) => e.value))
       .toArray()
       .map((row) => {
         const doc: AuthDoc = { _id: row.id as string, _creationTime: row._ember_at as number };
@@ -253,19 +268,32 @@ export class AuthTestStore {
           const x = c.name === "id" ? undefined : this.decode(c, row[c.name]);
           if (x !== undefined) doc[c.name] = x;
         }
+        this.seqs.set(doc, row._ember_seq as number);
         return doc;
       });
   }
 
-  private where(at: string, t: TableSpec, x: unknown): (doc: AuthDoc) => boolean {
-    if (x === undefined) return () => true;
+  private byId(t: TableSpec, id: unknown): AuthDoc | undefined {
+    return this.docs(t, [{ field: "_id", value: id }]).find((d) => d._id === id);
+  }
+
+  /** The documents of a `where`, in the order they were written. */
+  private matching(t: TableSpec, where: Filter): AuthDoc[] {
+    const texts = where.filter((w) => w.operator === "eq" && typeof w.value === "string" && (w.field === "_id" || ["string", undefined].includes(t.columns.find((c) => c.name === w.field)?.kind)));
+    return this.docs(t, texts).filter((doc) => where.every((w) => w.test(doc)));
+  }
+
+  /** `write`: of a mutation, whose validator in Convex has the fields of the table and `_id`. */
+  private where(at: string, t: TableSpec, x: unknown, write: boolean): Filter {
+    if (x === undefined) return [];
     if (!Array.isArray(x)) throw new Error(`${at}: where has to be a list`);
     const where = x.map((w) => this.known(`${at}: where`, w, ["field", "operator", "value", "connector", "mode"]) as Where);
     if (where.length > 1 && where.some((w) => w.connector === "OR")) {
       throw new Error(`${at}: OR connector not supported with multiple where statements, split up the where statements: ${JSON.stringify(where)}`);
     }
     if (where.some((w) => w.mode === "insensitive")) throw new Error(`${at}: Case-insensitive queries (mode: "insensitive") are not supported by the Convex adapter`);
-    const tests = where.map(({ field, operator = "eq", value }) => {
+    return where.map(({ field, operator = "eq", value }) => {
+      if (field === "_creationTime" && write) throw new Error(`${at}: where: _creationTime is only for findOne and findMany`);
       if (field !== "_id" && field !== "_creationTime") this.column(at, t, field);
       if (!Object.hasOwn(OPERATORS, operator)) throw new Error(`${at}: where: unknown operator ${JSON.stringify(operator)}`);
       if (field === "_id" && !["eq", "ne", "in", "not_in"].includes(operator)) throw new Error(`${at}: _id can only be used with eq, ne, in, or not_in operator: ${JSON.stringify(where)}`);
@@ -273,9 +301,23 @@ export class AuthTestStore {
       if (value !== null && !["string", "number", "boolean"].includes(typeof value) && !list("string", value) && !list("number", value)) {
         throw new Error(`${at}: where ${field}: a value is a string, a number (a date's too: ms), a boolean, null, or a list of strings or numbers`);
       }
-      return (doc: AuthDoc) => OPERATORS[operator]!(doc[field], value);
+      if (value === null && (operator === "gte" || operator === "lte")) {
+        throw new Error(`${at}: where ${field} ${operator} null: Convex tells a field that is null from one that is absent here, and Ember's tables hold both as NULL. ${operator === "gte" ? "For the fields that are set" : "For those that are not"}: { field: ${JSON.stringify(field)}, ${operator === "gte" ? 'operator: "ne", ' : ""}value: null }`);
+      }
+      return { field, operator, value, test: (doc: AuthDoc) => OPERATORS[operator]!(doc[field], value) };
     });
-    return (doc) => tests.every((test) => test(doc));
+  }
+
+  /** What Convex's adapter refuses in the ranges of a `where` (`findIndex` of adapter-utils.ts). */
+  private ranges(at: string, where: Filter): void {
+    const [lower, upper] = [["lt", "lte"], ["gt", "gte"]].map((ops) => where.filter((w) => ops.includes(w.operator))) as [Filter, Filter];
+    const no = (why: string) => new Error(`${at}: ${why}: ${JSON.stringify(where)}`);
+    if (lower.length > 1) throw no("cannot have more than one lower bound where clause");
+    if (upper.length > 1) throw no("cannot have more than one upper bound where clause");
+    if (lower[0] && upper[0] && lower[0].field !== upper[0].field) throw no("lower bound and upper bound must have the same field");
+    const field = (lower[0] ?? upper[0])?.field;
+    const beside = (w: Filter[number]) => w.field === field && ((w.operator === "eq" && w.value !== null) || w.operator === "in" || w.operator === "not_in");
+    if (where.some(beside)) throw no("too many where clauses on the bound field");
   }
 
   private select(at: string, t: TableSpec, x: unknown): (doc: AuthDoc) => AuthDoc {
@@ -286,14 +328,16 @@ export class AuthTestStore {
     return (doc) => Object.fromEntries(names.map((f) => (f === "id" ? "_id" : f)).flatMap((f) => (doc[f] === undefined ? [] : [[f, doc[f]]]))) as AuthDoc;
   }
 
-  private first(t: TableSpec, where: (doc: AuthDoc) => boolean, select = (doc: AuthDoc) => doc): AuthDoc | null {
-    const doc = this.docs(t).find(where);
+  private first(at: string, t: TableSpec, where: Filter, select = (doc: AuthDoc) => doc): AuthDoc | null {
+    const doc = this.page(at, t, where, { numItems: 1, cursor: null }).page[0];
     return doc ? select(doc) : null;
   }
 
-  private page(at: string, t: TableSpec, where: (doc: AuthDoc) => boolean, given: unknown, sortBy?: unknown): Page {
-    const opts = (given ?? {}) as { numItems?: unknown; cursor?: unknown };
-    if (typeof opts.numItems !== "number" || !(opts.cursor === null || typeof opts.cursor === "string")) throw new Error(`${at}: paginationOpts has to be { numItems, cursor } (a string, or null for the first page)`);
+  /** `paginate` of adapter-utils.ts. */
+  private page(at: string, t: TableSpec, where: Filter, given: unknown, sortBy?: unknown): Page {
+    const { numItems, cursor, endCursor } = (given ?? {}) as { numItems?: unknown; cursor?: unknown; endCursor?: unknown };
+    if (typeof numItems !== "number" || !(cursor === null || typeof cursor === "string")) throw new Error(`${at}: paginationOpts has to be { numItems, cursor } (a string, or null for the first page)`);
+    if (endCursor !== undefined && endCursor !== null) throw new Error(`${at}: paginationOpts.endCursor is not supported in a test`);
     let field = "_creationTime";
     let sign = 1;
     if (sortBy !== undefined) {
@@ -303,18 +347,43 @@ export class AuthTestStore {
       if (by.field !== "createdAt" && by.field !== "_creationTime") field = by.field === "_id" ? "_id" : this.column(at, t, String(by.field)).name;
       if (by.direction === "desc") sign = -1;
     }
+    // One document at most, or those of a list of ids: whole, whatever the page asked for.
+    const whole = (page: AuthDoc[]): Page => ({ page, isDone: true, continueCursor: "" });
+    const one = where.some((w) => w.operator === "eq" && w.value !== null && (w.field === "_id" || t.columns.some((c) => c.name === w.field && this.isUnique(t, c))));
+    if (one) return whole(this.matching(t, where));
+    const listed = where.find((w) => w.operator === "in");
+    if (listed?.field === "_id") {
+      const docs = (listed.value as unknown[]).flatMap((id) => this.byId(t, id) ?? []).filter((doc) => where.every((w) => w.test(doc)));
+      return whole(sortBy === undefined ? docs : docs.sort((a, b) => sign * compare(a[field] ?? null, b[field] ?? null)));
+    }
+    // 0.13.1 reads by the first, and leaves the second out where an index serves the first.
+    if (where.filter((w) => w.operator === "in").length > 1) throw new Error(`${at}: where: two "in" clauses, of which Convex's adapter may apply only the first. Keep one, and filter by the other what comes back`);
+    if (listed && !(listed.value as unknown[]).length) return whole([]);
+    this.ranges(at, where);
+    if (numItems < 0 || (numItems === 0 && cursor === null)) throw new Error(`${at}: paginationOpts.numItems is ${numItems}: a page has one row or more`);
+    if (numItems === 0) return { page: [], isDone: false, continueCursor: cursor! };
+    if (cursor === END) return { page: [], isDone: true, continueCursor: END };
     type Key = [unknown, number];
     const order = (a: Key, b: Key) => sign * (compare(a[0], b[0]) || a[1] - b[1]);
-    const seqs = new Map(this.sql.exec(`SELECT id, seq FROM ${CREATED} WHERE tbl = ?`, t.name).toArray().map((r) => [r.id, r.seq as number]));
-    const key = (doc: AuthDoc): Key => [doc[field] ?? null, seqs.get(doc._id)!];
-    const after = opts.cursor ? (JSON.parse(opts.cursor) as Key) : null;
-    const rows = this.docs(t)
-      .filter(where)
-      .map((doc) => ({ doc, key: key(doc) }))
+    const after = cursor === null ? null : this.cursor(at, cursor);
+    const rows = this.matching(t, where)
+      .map((doc) => ({ doc, key: [doc[field] ?? null, this.seqs.get(doc)!] as Key }))
       .filter((r) => !after || order(r.key, after) > 0)
-      .sort((a, b) => order(a.key, b.key));
-    const page = rows.slice(0, opts.numItems);
-    return { page: page.map((r) => r.doc), isDone: page.length === rows.length, continueCursor: page.length ? JSON.stringify(page[page.length - 1]!.key) : (opts.cursor ?? "") };
+      .sort((a, b) => order(a.key, b.key))
+      .slice(0, numItems);
+    // A full page is not the last one, whatever comes after it.
+    const isDone = rows.length < numItems;
+    return { page: rows.map((r) => r.doc), isDone, continueCursor: isDone ? END : JSON.stringify(rows.at(-1)!.key) };
+  }
+
+  private cursor(at: string, cursor: string): [unknown, number] {
+    try {
+      const key: unknown = JSON.parse(cursor);
+      if (Array.isArray(key) && key.length === 2 && typeof key[1] === "number") return key as [unknown, number];
+    } catch {
+      // Not JSON.
+    }
+    throw new Error(`${at}: paginationOpts.cursor is not the continueCursor of a page: ${JSON.stringify(cursor)}`);
   }
 
   private create(at: string, t: TableSpec, data: unknown, args: Record<string, unknown>): AuthDoc {
@@ -324,8 +393,7 @@ export class AuthTestStore {
     if (missing.length) throw new Error(`${at}: ${t.name} needs ${missing.map((c) => c.name).join(", ")} (ember/auth.config.ts)`);
     this.available(t, row);
     if (args.unique !== undefined && !list("string", args.unique)) throw new Error(`${at}: unique has to be a list of fields`);
-    const docs = this.docs(t);
-    const taken = (fields: readonly string[]) => fields.every((f) => (row[f] ?? null) !== null) && docs.some((d) => fields.every((f) => d[f] === row[f]));
+    const taken = (fields: readonly string[]) => fields.every((f) => (row[f] ?? null) !== null) && this.matching(t, fields.map((f) => equal(f, row[f]))).length > 0;
     for (const f of (args.unique ?? []) as string[]) if (taken([this.column(at, t, f).name])) throw new Error(`${t.name} ${f} already exists`);
     if (t.key === "account") {
       const [provider, account] = ["providerId", "accountId"].map((f) => t.columns.find((c) => c.field === f)!.name) as [string, string];
@@ -338,7 +406,7 @@ export class AuthTestStore {
     const values = [...(id === undefined ? [] : [id]), ...names.map((n) => this.encode(t.columns.find((c) => c.name === n)!, row[n]))];
     const made = this.write(at, t, row, `INSERT INTO ${q(t.name)} (${cols.map(q).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...values)[0]!;
     this.sql.exec(`INSERT OR REPLACE INTO ${CREATED} (tbl, id, at) VALUES (?, ?, ?)`, t.name, made.id, this.now());
-    return select(this.docs(t).at(-1)!);
+    return select(this.byId(t, made.id)!);
   }
 
   private update(at: string, t: TableSpec, doc: AuthDoc, update: Row): AuthDoc {
@@ -352,10 +420,12 @@ export class AuthTestStore {
       const values = names.map((n) => this.encode(t.columns.find((c) => c.name === n)!, update[n]));
       this.write(at, t, update, `UPDATE ${q(t.name)} SET ${names.map((n) => `${q(n)} = ?`).join(", ")} WHERE "id" = ?`, ...values, doc._id);
     }
-    return this.docs(t).find((d) => d._id === doc._id)!;
+    return this.byId(t, doc._id)!;
   }
 
   private remove(t: TableSpec, doc: AuthDoc): void {
+    // Named twice in a list of ids.
+    if (!this.byId(t, doc._id)) throw new Error(`Delete on non-existent doc: ${t.name} ${JSON.stringify(doc._id)}`);
     this.sql.exec(`DELETE FROM ${q(t.name)} WHERE "id" = ?`, doc._id);
   }
 
@@ -367,7 +437,7 @@ export class AuthTestStore {
   private available(t: TableSpec, row: Row, self?: AuthDoc): void {
     for (const c of t.columns) {
       if ((row[c.name] ?? null) === null || !this.isUnique(t, c)) continue;
-      if (this.docs(t).some((d) => d[c.name] === row[c.name] && d._id !== self?._id)) throw new Error(`${t.name} ${c.name} already exists (unique constraint)`);
+      if (this.matching(t, [equal(c.name, row[c.name])]).some((d) => d._id !== self?._id)) throw new Error(`${t.name} ${c.name} already exists (unique constraint)`);
     }
   }
 

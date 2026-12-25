@@ -562,16 +562,22 @@ Node, and needs `@freecorps/ember-runtime` installed (`bun add @freecorps/ember-
 What differs from Convex:
 
 - **A trigger that throws does not undo the write.** The call rejects with the trigger's error, and says that the auth row
-  was kept: on Ember the trigger runs after the write, in another object. The row holds back the organization's later ones
-  until the test changes or deletes it.
+  was kept: on Ember the trigger runs after the write, in another object. The row then holds back the organization's
+  later ones, whose calls reject too, until the test does one of two things: change the row (`updateOne`) to one that the
+  trigger takes, or delete it (`deleteOne`). The shard gets the row as it is then, not the versions that it refused.
 - **A user who is in no organization reaches no shard**, so a trigger on `auth:user` does not run for them until they
   become a member. The console says so, once per test.
 - **The tables have references.** A `member` of a user that does not exist is refused, and deleting a user deletes their
   sessions, accounts and memberships. A second `member` row of one person in one organization is refused too, as in
   production.
 - **`onCreateHandle`, `onUpdateHandle` and `onDeleteHandle` are refused**: triggers are in `ember/triggers.ts`.
-- **Without `sortBy`, rows come in the order they were written**; Convex's may come in the order of an index.
-- **A field set to `null` is absent** in the document that comes back.
+- **The order of rows.** Without `sortBy` they come in the order they were written; Convex's may come in the order of an
+  index. With a `sortBy` that no index of the component serves they come sorted; Convex's come unsorted, with
+  `unservedSort` in the answer.
+- **A page has `numItems` rows while there are as many.** Convex's may have fewer, or none, when a filter that no index
+  serves reads more than 200 rows for it: go on until `isDone`, as there.
+- **A field set to `null` is absent** in the document that comes back, and `gte null` and `lte null`, which on Convex tell
+  the two apart, are refused. So is a date with a fraction of a millisecond, which Ember's tables do not hold.
 - `updateOne` that finds no row answers `null`, as 0.13.1 does; versions up to 0.12.7 threw.
 
 ## Worth knowing
