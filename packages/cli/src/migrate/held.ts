@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isForOver, isNone, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable, dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 import { isOwn, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
@@ -53,6 +53,8 @@ export interface SlotPlan {
   present: ts.NonNullExpression[];
   /** The entry of a cache, whose tests ask the cache itself: `cache.has(key)`, exact whatever the results are. */
   has?: { get: ts.CallExpression; or: ts.BinaryExpression[]; tests: Array<{ node: ts.Expression; missing: boolean }>; full: ts.Expression[] };
+  /** `(p ??= load())`, all that is done with it: `(p ??= { value: load() }).value`. `types`: each `Promise` in its type. */
+  box?: { at: ts.BinaryExpression; types: ts.TypeReferenceNode[] };
 }
 /** What a load may answer: always truthy, perhaps `undefined`, perhaps `null`. */
 export interface Answer {
@@ -705,14 +707,17 @@ export class Held {
     let hit = false;
     const visit = (x: ts.Node): void => {
       if (hit) return;
-      if ((ts.isCallExpression(x) || ts.isNewExpression(x)) && this.isUnseen(x)) hit = true;
-      if (ts.isCallExpression(x))
-        for (const g of [...(this.callees(x.expression) ?? []), ...x.arguments.flatMap((y) => this.a.eachFns(y))]) {
+      if ((ts.isCallExpression(x) || ts.isNewExpression(x)) && this.isUnseen(x)) return void (hit = true);
+      if (ts.isCallExpression(x)) {
+        const runs = this.a.mayRun(x.expression);
+        if (!runs) return void (hit = true); // (not seen: it may)
+        for (const g of [...runs, ...(this.callees(x.expression) ?? []), ...x.arguments.flatMap((y) => this.a.eachFns(y))]) {
           if (!g || seen.has(g)) continue;
           if (g === f) hit = true;
           seen.add(g);
           if (g.body) visit(g.body);
         }
+      }
       ts.forEachChild(x, visit);
     };
     visit(n);
@@ -980,7 +985,7 @@ export class Held {
     const hit = this.slots.get(d);
     if (hit !== undefined) return hit;
     const why = this.planSlot(d);
-    const plan = typeof why === "string" ? (this.planHas(d) ?? why) : why;
+    const plan = typeof why === "string" ? (this.planHas(d) ?? this.planBox(d) ?? why) : why;
     this.slots.set(d, plan);
     return plan;
   }
@@ -1009,6 +1014,72 @@ export class Held {
       else plan.tests.push({ node: t!.node, missing: t!.to === "empty" });
     }
     return { nulls: [], tests: [], reads: [], present: [], has: plan };
+  }
+  /**
+   * `let p; return () => (p ??= load())`: whatever a load answers, `(p ??= { value: load() }).value` tells one that was made from
+   * none, as long as that is all that is done with `p`. Undefined when it is not of that form; why, when a load comes back to it.
+   */
+  private planBox(d: ts.VariableDeclaration): SlotPlan | string | undefined {
+    const [r, ...others] = this.a.refsOf(d);
+    const at = r && this.orOf(r);
+    const f = at && fnOf(at);
+    if (!f || others.length || f === fnOf(d) || (d.initializer && !isNull(d.initializer) && !isUndefined(d.initializer))) return undefined;
+    const op = at.operatorToken.kind;
+    if ((op !== ts.SyntaxKind.QuestionQuestionEqualsToken && op !== ts.SyntaxKind.BarBarEqualsToken) || ts.isExpressionStatement(outer(at).parent)) return undefined;
+    const of = d.type ? (ts.isUnionTypeNode(d.type) ? [...d.type.types] : [d.type]).filter((t) => !isNone(t)) : [];
+    const types = of.filter((t): t is ts.TypeReferenceNode => ts.isTypeReferenceNode(t) && /^Promise(Like)?$/.test(t.typeName.getText()) && t.typeArguments?.length === 1);
+    if (types.length !== of.length || (d.type && !of.length)) return undefined;
+    if (this.comesBack(at.right, f, fnOf(d)!)) return "its load may ask for it again, which in Convex waits for itself";
+    return { nulls: [], tests: [], reads: [], present: [], box: { at, types } };
+  }
+  /**
+   * Whether the load `e`, which `f` keeps in a variable of `home`, may call the same `f`. Each call of `home` makes an `f` of its
+   * own: `const book = once(() => load(ctx, id)); const shelf = once(async () => (await book()).shelf);` is two of them.
+   */
+  private comesBack(e: ts.Expression, f: FnNode, home: FnNode): boolean {
+    const load = skipOuter(e);
+    const callee = ts.isCallExpression(load) ? skipOuter(load.expression) : undefined;
+    const param = callee && ts.isIdentifier(callee) ? this.a.declOf(callee) : undefined;
+    const i = param && ts.isParameter(param) && param.parent === home ? paramsOf(home).indexOf(param) : -1;
+    /** The call of `home` that made what a call of `f` names. */
+    const maker = (x: ts.Expression, depth = 0): ts.CallExpression | undefined => {
+      const y = skipOuter(x);
+      if (ts.isCallExpression(y)) return this.a.functionOf(y.expression) === home ? y : undefined;
+      let to = ts.isIdentifier(y) ? this.a.declOf(y) : ts.isPropertyAccessExpression(y) ? this.a.declOf(y.name) : undefined;
+      if (to && ts.isShorthandPropertyAssignment(to)) to = this.a.checker.getShorthandAssignmentValueSymbol(to)?.valueDeclaration;
+      const isOnce = to && (ts.isPropertyAssignment(to) || (ts.isVariableDeclaration(to) && ts.isVariableDeclarationList(to.parent) && !!(to.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(to.name)));
+      return isOnce && depth < 6 ? maker((to as ts.PropertyAssignment | ts.VariableDeclaration).initializer!, depth + 1) : undefined;
+    };
+    /** `made`: the calls of `home` whose load is running. */
+    const back = (from: ts.Node, made: ReadonlySet<ts.CallExpression>, seen: Set<ts.Node>): boolean => {
+      if (seen.has(from)) return false;
+      seen.add(from);
+      const runs = new Set(this.own(from).runs);
+      const calls: ts.CallExpression[] = [];
+      let isSeen = true;
+      const visit = (n: ts.Node): void => {
+        const fns = ts.isCallExpression(n) ? this.a.mayRun(n.expression) : [];
+        if (fns?.includes(f)) calls.push(n as ts.CallExpression);
+        fns?.forEach((g) => runs.add(g));
+        isSeen &&= !!fns;
+        ts.forEachChild(n, visit);
+      };
+      visit(from);
+      if (!isSeen) return true;
+      if (runs.has(f) && (i < 0 || !calls.length)) return true;
+      for (const c of calls) {
+        const by = maker(c.expression);
+        const fn = by && !by.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? by.arguments[i] && this.a.callbackOf(by.arguments[i]) : undefined;
+        if (!by || made.has(by) || !fn || back(fn, new Set([...made, by]), new Set())) return true;
+      }
+      return [...runs].some((g) => g !== f && back(g, made, seen));
+    };
+    if (i < 0) return back(load, new Set(), new Set());
+    const uses = this.a.usesOf(home)?.map((u) => outer(u).parent);
+    return !uses?.every((c) => {
+      const fn = ts.isCallExpression(c) && !c.arguments.slice(0, i + 1).some(ts.isSpreadElement) && c.arguments[i] ? this.a.callbackOf(c.arguments[i]) : undefined;
+      return !!fn && !back(fn, new Set([c as ts.CallExpression]), new Set());
+    });
   }
   /** Whether something that runs between `d` and `r` may write a variable or call a function (a loop may come round again). */
   private changedBetween(d: ts.VariableDeclaration, r: ts.Node, f: FnNode): boolean {
