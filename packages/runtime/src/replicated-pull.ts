@@ -466,6 +466,15 @@ export class Puller {
     return (this.running ?? this.start()).p;
   }
 
+  /** A whole check begun now, whatever is due (`import/hash?pull=1`). False: it failed, so the copy may be behind. */
+  async checkNow(): Promise<boolean> {
+    // (One that runs may have read the head before this call.)
+    while (this.running) await this.running.p;
+    const { failures } = this.stats;
+    await this.start().p;
+    return this.stats.failures === failures && this.checkedAt !== null;
+  }
+
   private start(): { p: Promise<void>; startedReal: number } {
     const run = {
       p: this.runCheck().finally(() => {
