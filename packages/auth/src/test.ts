@@ -13,10 +13,9 @@
  */
 import { defineSchema, type FunctionReference } from "@freecorps/ember-server";
 import { openTestAuth } from "./test-auth.ts";
-import type { AuthDoc } from "./test-store.ts";
 
-export type { AuthDoc } from "./test-store.ts";
-
+/** A row, as Convex's adapter answers it. (Here, since the types of this entry name none of Better Auth's, which need Node's and Bun's.) */
+export type AuthDoc = { _id: string; _creationTime: number } & Record<string, unknown>;
 type Handles = { onCreateHandle?: never; onUpdateHandle?: never; onDeleteHandle?: never };
 type Input<T> = { input: { model: string } & T } & Handles;
 type Fields = Record<string, unknown>;

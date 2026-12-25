@@ -9,8 +9,8 @@ import type { BetterAuthOptions } from "better-auth";
 import { APIError } from "better-auth/api";
 import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds, type ColumnSpec, type SqlLike, type TableSpec } from "./ddl.ts";
 import { organizationRefusal } from "./one-member.ts";
+import type { AuthDoc } from "./test.ts";
 
-export type AuthDoc = { _id: string; _creationTime: number } & Record<string, unknown>;
 type Row = Record<string, unknown>;
 type Value = string | number | boolean | null | string[] | number[];
 type Where = { field: string; operator?: string; value: Value; connector?: string; mode?: string };
