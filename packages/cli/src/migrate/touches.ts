@@ -825,9 +825,9 @@ export class Database {
   /** The same for the caches in it: each name that holds the same ones asks once. */
   private readonly inOne = new Map<string, boolean>();
   private askOfMemos(d: ts.Declaration): boolean {
-    const { caches, held } = this.a;
+    const { caches } = this.a;
     const mine = caches.all.filter((c) => c.holders.has(d as ts.ParameterDeclaration));
-    if (!mine.length || this.a.reassigned(d) || mine.some((c) => c.puts.length > 0 || !held.isMemo(c))) return false;
+    if (!mine.length || this.a.reassigned(d)) return false;
     /** How far the cache is below `d`: the objects that are of interest are no further from it. */
     const most = Math.max(...mine.flatMap((c) => c.holders.get(d as ts.ParameterDeclaration)!.map((p) => p.length)));
     const key = `${mine.map((c) => caches.all.indexOf(c)).join()} ${most}`;
@@ -841,14 +841,25 @@ export class Database {
       if (!paths.length) return isValue(t);
       if (paths.some((p) => !p.length)) return !isOpen(checker.getNonNullableType(t));
       return partsOf(checker.getNonNullableType(t)).every((p) => {
-        if (depth > 3 || isOpen(p) || !(p.flags & ts.TypeFlags.Object) || p.getCallSignatures().length || checker.getIndexInfosOfType(p).length) return false;
+        // (`Base & { notes: … }`, of objects that each say what they have.)
+        const of = p.isIntersection() ? p.types : [p];
+        if (depth > 3 || !of.every((q) => q.flags & ts.TypeFlags.Object && !isOpen(q)) || p.getCallSignatures().length || checker.getIndexInfosOfType(p).length) return false;
         return p.getProperties().every((s) => !this.written.accessors.has(s.name) && isOf(checker.getTypeOfSymbolAtLocation(s, at), paths.flatMap((x) => (x[0] === s.name ? [x.slice(1)] : [])), at, depth + 1));
       });
     };
     /** By which paths each name has one of them. */
     const names = new Map<ts.Node, string[][]>();
-    for (const c of mine) for (const [h, ps] of c.holders) names.set(h, [...(names.get(h) ?? []), ...ps.map((p) => p.map(String))]);
     const isNear = (paths: ReadonlyArray<readonly string[]>): boolean => paths.some((p) => p.length > 0 && p.length <= most);
+    const { caches, held } = this.a;
+    // (Two objects that are given to one function go by one name there, each with more of its own: `{ ...base(), notes }`.)
+    const all = new Set(mine);
+    for (const c of all) {
+      if (c.puts.length > 0 || !held.isMemo(c)) return false;
+      for (const [h, ps] of c.holders) {
+        names.set(h, [...(names.get(h) ?? []), ...ps.map((p) => p.map(String))]);
+        if (isNear(ps)) for (const o of caches.all) if (o.holders.has(h)) all.add(o);
+      }
+    }
     /** Of `e`, and of `e.kit`: that it goes by no type that has more, and that no member of it is written but by a load. */
     const isKept = (e: ts.Expression, paths: ReadonlyArray<readonly string[]>): boolean => {
       const x = outerOf(e);
@@ -858,7 +869,7 @@ export class Database {
       if (ts.isAwaitExpression(p)) return isKept(p, paths);
       if (!isWrittenTo(p) || p.expression !== x) return true;
       const k = memberOf(p);
-      if (writeOf(p) !== undefined) return !isNear(paths) || mine.some((c) => c.starts.some((s) => ts.isBinaryExpression(s.set) && skipOuter(s.set.left) === p));
+      if (writeOf(p) !== undefined) return !isNear(paths) || [...all].some((c) => c.starts.some((s) => ts.isBinaryExpression(s.set) && skipOuter(s.set.left) === p));
       return k !== undefined && isKept(p, paths.flatMap((y) => (y[0] === k ? [y.slice(1)] : [])));
     };
     for (const [h, paths] of names) {

@@ -95,6 +95,8 @@ const GIVES = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestion
 /** `caches.a`, by its name `a`. */
 /** The name of what `const { a: x } = o` or `const [x] = o` takes; undefined for the rest, or a name that is computed. */
 const keyIn = (el: ts.BindingElement): string | undefined => (el.dotDotDotToken ? undefined : ts.isArrayBindingPattern(el.parent) ? String(el.parent.elements.indexOf(el)) : keyOf(el.propertyName ?? el.name));
+/** Whether what a copy has under `key` is written over in the same object: `{ ...base(), notes: new Map() }`. */
+const isOver = (p: ts.SpreadAssignment, key: string | undefined): boolean => isField(key) && key !== ANY && p.parent.properties.some((q) => q.pos > p.pos && !ts.isSpreadAssignment(q) && keyOf(q.name) === key);
 /** What `x[key]` names: a member, or any. */
 const memberOf = (x: ts.ElementAccessExpression): string => {
   const key = skipOuter(x.argumentExpression);
@@ -557,6 +559,7 @@ export class Caches {
         return out(p.parent, [key, ...path]);
       }
       if (ts.isSpreadAssignment(p)) {
+        if (isOver(p, path[0])) return;
         // (`{ ...ctx, ...runs }`: found by its names from there on, which the type says.)
         const names = path[0] === ANY && this.isForCtx(p.parent, path) ? this.namesIn(a.checker.getTypeAtLocation(x), x) : undefined;
         for (const m of names ?? []) (named ??= new Set()).add(m);
@@ -641,7 +644,7 @@ export class Caches {
       for (const p of x.properties) {
         const of = this.asksItself(p, key);
         if (of) lost(of);
-        if (ts.isSpreadAssignment(p)) from(p.expression, path);
+        if (ts.isSpreadAssignment(p)) isOver(p, key) || from(p.expression, path);
         else if (keyOf(p.name) === undefined) lost(p);
         else if (key !== ANY && keyOf(p.name) !== key) continue;
         else if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) lost(p);
@@ -677,6 +680,9 @@ export class Caches {
         if (this.isCollection(v.name, path)) return first(v, path) ? parts(v, path) : undefined;
       }
       if (!first(v, path)) return;
+      // (It asks none of them for it: what other calls give that parameter is not this one.)
+      const past = ts.isParameter(v) ? this.passes(v, path) : undefined;
+      if (past) return past.forEach((d) => (d === v || first(d, path)) && holds(d, path));
       holds(v, path);
       if (v.type) note(v.type, path);
       if (ts.isParameter(v)) {
@@ -782,7 +788,7 @@ export class Caches {
       }
     };
     const declared = (d: ts.TypeAliasDeclaration | ts.InterfaceDeclaration, path: Path): void => {
-      if (!first(d, path)) return;
+      if (!first(d, path) || this.isWithout(a.checker.getTypeAtLocation(d.name), path, d)) return;
       if (d.typeParameters || (ts.isInterfaceDeclaration(d) && d.heritageClauses)) return lost(d.name);
       if (ts.isInterfaceDeclaration(d)) members(d.members, path);
       else note(d.type, path);
@@ -1036,6 +1042,42 @@ export class Caches {
       return !to || this.isLeft(to, [name, ...rest], seen);
     };
     return a.refsOf(v as ts.VariableDeclaration).every((r) => isKept(r, path));
+  }
+  /** Whether a type says what it has, and nothing where `path` leads: `Base`, of `Base & { notes: Map<…> }`. */
+  private isWithout(t: ts.Type, path: Path, at: ts.Node): boolean {
+    return isField(path[0]) && path[0] !== ANY && !this.isOpen(t) && this.leads(t, path, at) === "no";
+  }
+  /**
+   * The names that an object goes by from the parameter `v` on, when none may ask it for what `path` leads to: `kit` of
+   * `shelfOf(ctx, id, kit: Base)`, where `path` is `notes`. Another object of another call goes by them too, with a `notes` of
+   * its own, and these two are not one. Undefined where one may. What is accepted, of each name: that its type says what it has,
+   * and no such member; to read or write another member by its name, when that runs nothing that has the object as `this`; to
+   * take others out of it; to ask whether it is there; to give it another name in a `const`; to give it to a function of the
+   * app, for a parameter of which the same is true. A cast, a copy, a computed name, `in`, a list of its keys, a function of a
+   * package or of the language, to put it in another object or to return it: none of these is.
+   */
+  private passes(v: ts.ParameterDeclaration | ts.VariableDeclaration, path: Path, all = new Set<ts.ParameterDeclaration | ts.VariableDeclaration>()): typeof all | undefined {
+    const { a } = this;
+    if (all.has(v)) return all;
+    all.add(v);
+    if (ts.isParameter(v) && (!isFnNode(v.parent) || v.dotDotDotToken || usesArguments(v.parent) || a.runOf(v.parent)?.built)) return undefined;
+    if (ts.isVariableDeclaration(v) && (!(v.parent.flags & ts.NodeFlags.Const) || exported(v))) return undefined;
+    if (!this.isWithout(a.checker.getTypeAtLocation(v), path, v)) return undefined;
+    if (!ts.isIdentifier(v.name)) return ts.isObjectBindingPattern(v.name) && v.name.elements.every((el) => ![undefined, path[0]].includes(keyIn(el))) ? all : undefined;
+    const isPassed = (r: ts.Expression): boolean => {
+      const x = outer(r);
+      const p = x.parent;
+      if (inType(x)) return true;
+      // (`(kit as Wide).shelves` too, but for what it is given to by such a type.)
+      if (ts.isPropertyAccessExpression(p) && p.expression === x) return p.name.text !== path[0] && !this.asksOther(p, path[0]);
+      if (ts.isExpressionStatement(p) || testOf(x)) return true;
+      if (!this.isWithout(a.checker.getTypeAtLocation(x), path, x)) return false;
+      if (ts.isVariableDeclaration(p) && p.initializer === x) return !!this.passes(p, path, all);
+      if (!ts.isCallExpression(p) || p.expression === x || p.arguments.some(ts.isSpreadElement)) return false;
+      const i = p.arguments.indexOf(x);
+      return !!a.runsAt(skipOuter(p.expression))?.every((f) => !usesArguments(f) && !paramsOf(f).some((q) => q.dotDotDotToken) && (!paramsOf(f)[i] || !!this.passes(paramsOf(f)[i]!, path, all)));
+    };
+    return a.refsOf(v as ts.VariableDeclaration).every(isPassed) ? all : undefined;
   }
   /** Whether an object that is written out is a ctx, or is put on one: a copy, what an `input` gives, what is given where a type has `path` on it. */
   private isForCtx(o: ts.ObjectLiteralExpression, path: Path): boolean {
