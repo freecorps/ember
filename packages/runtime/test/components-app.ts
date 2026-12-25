@@ -282,12 +282,14 @@ const installs = (base: AppDefinition) =>
     .use(workflows)
     .use(hooksComponent, { config: { domain: "hooks.test", shard: "hooks:main" } });
 // Ephemeral channels (ephemeral.test.ts): signed-in rooms, a "vip" room only ana may join, rooms of the active
-// organization (the `org` claim), typed payloads and member state, and a channel tied to its shard.
+// organization (the `org` claim), typed payloads and member state, a channel tied to its shard, and one for the tokens
+// issued before a time (`iat`, a field that a renewal changes).
 const channels = {
   "room:*": { authorize: (identity, { param }) => identity !== null && (param !== "vip" || identity.subject === "ana") },
   "org:*": { authorize: (identity, { param }) => identity?.claims?.org === param },
   "typed:*": { authorize: () => true, payload: v.object({ x: v.number(), y: v.number() }), state: v.optional(v.object({ name: v.string() })) },
   "here:*": { authorize: (_identity, { param, shard }) => shard === `eph:${param}` },
+  "before:*": { authorize: (identity, { param }) => (identity?.iat ?? Infinity) < Number(param) },
   open: { authorize: () => true },
 } satisfies ChannelsConfig;
 export const app = installs(defineApp({ limits: { documentsRead: 20_000 }, dashboard: appScreens, channels }));
