@@ -38,10 +38,10 @@ export interface Client {
   close(): void;
 }
 
-export async function connect(shard: string, opts: { token?: string } = {}): Promise<Client> {
+export async function connect(shard: string, opts: { token?: string; headers?: Record<string, string> } = {}): Promise<Client> {
   const qs = new URLSearchParams({ shard });
   if (opts.token) qs.set("token", opts.token);
-  const res = await SELF.fetch(`http://ember/ws?${qs}`, { headers: { Upgrade: "websocket" } });
+  const res = await SELF.fetch(`http://ember/ws?${qs}`, { headers: { ...opts.headers, Upgrade: "websocket" } });
   if (!res.webSocket) throw new Error(`upgrade failed: ${res.status} ${await res.text()}`);
   const ws = res.webSocket;
   ws.accept();

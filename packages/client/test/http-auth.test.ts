@@ -100,15 +100,15 @@ describe("HTTP calls and the JWT", () => {
       c2.close();
     });
 
-    it(`${name}: a 503 the platform caused (#424) fails the call with its code, and is never taken as a sign-out`, async () => {
-      for (const code of ["auth_unavailable", "unavailable"]) {
+    it(`${name}: a 503 the platform caused (#424), or a 429 of too many refused tokens (#674), fails the call with its code, and is never taken as a sign-out`, async () => {
+      for (const [code, status] of [["auth_unavailable", 503], ["unavailable", 503], ["auth_unavailable", 429]] as const) {
         const ana = jwt("ana", 3600);
         const w = worker();
         let down = true;
         const flaky = (async (input: RequestInfo | URL, init?: RequestInit) => {
           if (!down) return w.fetch(input, init);
           w.calls.push({ path: new URL(String(input)).pathname, authorization: new Headers(init?.headers).get("authorization") });
-          return new Response(JSON.stringify({ ok: false, error: { code, message: "retry" } }), { status: 503, headers: { "retry-after": "1" } });
+          return new Response(JSON.stringify({ ok: false, error: { code, message: "retry" } }), { status, headers: { "retry-after": "1" } });
         }) as typeof fetch;
         const { c, fetched } = client(flaky, [ana, jwt("ana", 7200)]);
         let changes = 0;
@@ -133,6 +133,7 @@ describe("HTTP calls and the JWT", () => {
       [503, "unavailable", "unknown"],
       [500, "internal", "unknown"],
       [503, "auth_unavailable", "rejected"],
+      [429, "auth_unavailable", "rejected"],
       // The registration gate's 503 (`buckets` layout): nothing was written. Its code is `Unavailable`, capital U: a
       // case-insensitive match would take it for the platform's `unavailable`.
       [503, "Unavailable", "rejected"],

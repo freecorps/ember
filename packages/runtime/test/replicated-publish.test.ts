@@ -517,6 +517,28 @@ describe("merging, compaction and retention (§4.3)", () => {
   });
 });
 
+describe("what goes with the hourly check (#812)", () => {
+  it("runs at the boot and every hour, after the publish; its failure is none of the turn's", async () => {
+    await inBox(async (w) => {
+      const heads: number[] = [];
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const p = w.publisher({ hourly: async () => (heads.push(w.bucket.head_().seq), Promise.reject(new Error("r2: 503"))) });
+      w.put("plans", { name: "a" });
+      await turn(p);
+      expect(heads).toEqual([w.bucket.head_().seq]);
+      w.put("plans", { name: "b" });
+      await turn(p);
+      expect(heads).toHaveLength(1);
+      w.tick(REPAIR_EVERY_MS);
+      await turn(p);
+      expect(heads).toHaveLength(2);
+      expect(p.lastError).toBeNull();
+      expect(error.mock.calls.map((c) => String(c[0]))).toEqual(Array(2).fill("ember: replicated tables: the hourly sweep of the failing shards' objects failed"));
+      error.mockRestore();
+    });
+  });
+});
+
 describe("repair of lost objects (§5.3, seeded bug 13)", () => {
   it("a named object R2 lost → its group's snapshot at the next hourly check, same lineage; a lost head → new lineage", async () => {
     await inBox(async (w) => {

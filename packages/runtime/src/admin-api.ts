@@ -18,6 +18,8 @@ import type { SessionSkipAnswer } from "./auth-session-inbox.ts";
 import { handleIndexAdmin, INDEX_ADMIN_FEATURES } from "./index-admin.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { layoutOf } from "./replicated-publish.ts";
+import { failingTargets } from "./pull-failures.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
 import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN_FLIGHT, type DerivedTargets, type RevokeCatalog } from "./revoke-targets.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
@@ -28,7 +30,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 47;
+export const ADMIN_API_LEVEL = 48;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -247,6 +249,9 @@ export const ADMIN_FEATURES = [
   // for its copy, and `GET status` `blobBacklog` once that is over half of what may wait (blob-fields.md §9)
   "blobs",
   "blobs/body",
+  // level 48 (#812): in the pull layout, `global:main`'s source in `GET replicas` has `failing`: the shards that cannot apply what it publishes,
+  // from the objects they write to the replicas bucket (`pull-failures.ts`)
+  "replicas/failing",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -2058,7 +2063,12 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
         const f = family(n);
         if (f && shard === undefined) for (const [k, v] of Object.entries(await f.statusAll(deps.env))) put(out, k, v);
         else if (f && shard !== undefined) put(out, n, await f.at(deps.env, shard).replicaStatus(shard));
-        else put(out, n, await sources[n]!(deps.env).replicaStatus(shard));
+        else {
+          const s = (await sources[n]!(deps.env).replicaStatus(shard)) as object;
+          // Level 48 (#812): in the pull layout `global:main` does not know who applied what. The shards that cannot say so in the bucket.
+          const bucket = n === REPLICATED_SOURCE && layoutOf(deps.env) !== null ? (deps.env as EmberEnv).EMBER_REPLICAS : undefined;
+          put(out, n, bucket ? { ...s, failing: await failingTargets(bucket, deps.config.schema.manifest, shard) } : s);
+        }
       }
       const replicated = replicatedTablesOf(deps.config.schema.manifest).map((name) => ({ name, source: REPLICATED_SOURCE }));
       return deps.json({ ok: true, tables: [...(deps.config.replicas?.tables ?? []).map((t) => ({ name: t.name, source: t.source })), ...replicated], sources: out });
