@@ -455,7 +455,7 @@ describe("ember import convex", () => {
     const about = (r: { warnings: string[] }) => r.warnings.filter((x) => x.includes("does not have"));
     logs.length = 0;
     const bare = await importConvex({ project, zip: p, target, only: ["orgs", "projects", "tasks"], log });
-    expect(about(bare)).toEqual([expect.stringMatching(new RegExp(`^org:${org._id}: its documents name 1 file\\(s\\) that this shard does not have \\("${file}"\\): import again`))]);
+    expect(about(bare)).toEqual([expect.stringMatching(new RegExp(`^org:${org._id}: its documents name 1 file\\(s\\) or v\\.blob\\(\\) bodies that this shard does not have \\("${file}"\\): import again`))]);
     expect(logs).toContain(`warning: ${about(bare)[0]}`);
     expect(await call("query", "tasks:get", { id: task._id }, `org:${org._id}`)).toMatchObject({ file });
     const whole = await importConvex({ project, zip: p, target, log });

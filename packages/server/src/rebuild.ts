@@ -6,7 +6,7 @@ import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { refsOf, shapeHasRefs } from "./blobs.ts";
-import { FILES_TABLE } from "./files.ts";
+import { FILES_TABLE, IS_BLOB } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
@@ -154,8 +154,11 @@ const PAGE_ROWS = 1000;
 const PAGE_UNITS = 4_000_000;
 /** How many ids of files that the shard does not have are named. */
 const MISSING_IDS = 5;
-/** Files that documents name and that have no row in `_files`: how many, and the first few ids. */
+/** Files and bodies that documents name and the shard does not have: how many, and the first few ids. */
 export type MissingFiles = { count: number; ids: string[] };
+
+/** A body that waits for its collection. */
+const LEAVING = `${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NOT NULL`;
 
 /** Distinct ids counted in memory before they go to `COUNTS`, and `_files` rows updated by one statement. */
 const COUNTED = 10_000;
@@ -163,8 +166,12 @@ const COUNTED = 10_000;
 /**
  * Every `_files` refcount (files, and bodies of `v.blob()` fields) from the documents: those of the schema's tables with such fields, and those of the tables it
  * no longer has (`cur`), whose data is kept. Of those the shape is unknown, so every string equal to a file's id counts: a
- * count too high keeps a file, one too low deletes it. In the caller's transaction. `missing` hears of the files that the
- * schema's tables name and the shard does not have, if there are any.
+ * count too high keeps a file, one too low deletes it. In the caller's transaction. A body that no document names starts its grace:
+ * unlike a file, nobody could delete it.
+ *
+ * `missing` (the end of an import) hears of the files that the schema's tables name and the shard does not have, if there are any.
+ * One of them is then a body that waits for its collection: a delete of its object may be under way, so its count stays 0, and only
+ * an import that brings the body gives it back (`Importer.bodies`).
  */
 export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspection = introspect(driver), missing?: (f: MissingFiles) => void): number {
   const rows = (sql: string, ...p: Array<string | number>): SqlRow[] => driver.exec(sql, ...p).rows;
@@ -200,17 +207,18 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspe
   for (let after = ""; ; ) {
     const upTo = rows(`SELECT max("id") AS "id" FROM (SELECT "id" FROM ${q(FILES_TABLE)} WHERE "id" > ? ORDER BY "id" LIMIT ${COUNTED})`, after)[0]!.id;
     if (typeof upTo !== "string") break;
-    // Rows that lose every reference here start the GC grace period; rows never referenced stay kept.
+    // Rows that lose every reference here start the GC grace period; files never referenced stay kept.
     driver.exec(
-      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
-        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL))`,
+      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 OR ${IS_BLOB} AND "zero_since" IS NULL THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
+        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL) OR (${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NULL))` +
+        (missing ? ` AND NOT (${LEAVING})` : ""),
       now, after, upTo,
     );
     after = upTo;
   }
   const n = Number(rows(`SELECT count(*) AS n FROM ${COUNTS}`)[0]!.n);
   if (missing) {
-    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id")`;
+    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id" AND NOT (${LEAVING}))`;
     const count = Number(rows(`SELECT count(*) AS n ${gone}`)[0]!.n);
     if (count) missing({ count, ids: rows(`SELECT c."id" AS "id" ${gone} ORDER BY c."id" LIMIT ${MISSING_IDS}`).map((r) => String(r.id)) });
   }

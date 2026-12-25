@@ -311,17 +311,21 @@ function unb64url(s: string): string {
 export const fileKey = (shard: string, sha256: string): string => `f/${b64url(shard)}/${sha256}`;
 /** A blob's object (blobs.ts): its own, whatever its content, so no other write ever shares it. */
 export const blobKey = (shard: string, id: string): string => `b/${b64url(shard)}/${id}`;
-/** The body behind an object key, only when it is exactly what `blobKey` gives. */
-export function parseBlobKey(key: string): { shard: string; id: string } | null {
-  const m = /^b\/([A-Za-z0-9_-]+)\/([^/]+)$/.exec(key);
+/** The object of an imported body: another one for each upload, as its id may have had a row before (docs/design/blob-fields.md §7). */
+export const newImportKey = (shard: string, id: string): string => `${blobKey(shard, id)}/${hex(crypto.getRandomValues(new Uint8Array(16)))}`;
+/** The body behind an object key, only when it is exactly what `blobKey` or `newImportKey` gives. */
+export function parseBlobKey(key: string): { shard: string; id: string; imported: boolean } | null {
+  const m = /^b\/([A-Za-z0-9_-]+)\/([^/]+)(\/[0-9a-f]{32})?$/.exec(key);
   if (!m || !STORAGE_ID_RE.test(m[2]!)) return null;
   try {
-    const at = { shard: unb64url(m[1]!), id: m[2]! };
-    return blobKey(at.shard, at.id) === key ? at : null;
+    const at = { shard: unb64url(m[1]!), id: m[2]!, imported: m[3] !== undefined };
+    return blobKey(at.shard, at.id) + (m[3] ?? "") === key ? at : null;
   } catch {
     return null;
   }
 }
+/** Under it, an empty object for each restore of the shard (runtime blobs.ts): `<nonce>`, never the form of an id. */
+export const restoresPrefix = (shard: string): string => `b/${b64url(shard)}/_restored/`;
 export const tmpKey = (shard: string, storageId: string): string => `t/${b64url(shard)}/${storageId}`;
 
 /** `{ shard, kind, rest }` of an Ember object key, or null for foreign keys. */

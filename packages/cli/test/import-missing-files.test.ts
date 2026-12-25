@@ -67,7 +67,7 @@ const doc = { _id: makeConvexId(NOTES, rnd), _creationTime: 1, org: "acme", file
 const zips = { bare: join(root, "bare.zip"), whole: join(root, "whole.zip") };
 const lines: string[] = [];
 const warnings = () => lines.filter((l) => l.startsWith("warning:"));
-const says = `warning: ${SHARD}: its documents name 1 file(s) that this shard does not have ("${file}"): import again from a snapshot or an export that has the bytes of these files`;
+const says = `warning: ${SHARD}: its documents name 1 file(s) or v.blob() bodies that this shard does not have ("${file}"): import again from a snapshot or an export that has their bytes`;
 const run = (target: ImportTarget, zip = zips.bare) => importEmber({ project, target, zip, fresh: true, log: (l) => void lines.push(l) });
 
 beforeAll(async () => {

@@ -31,10 +31,13 @@ import {
 } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
+import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { ZipReader, type ZipEntry } from "./zip.ts";
 
 export const SHARD_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/;
+/** Bytes of bodies held in memory for one shard's batch. */
+const BODY_BUFFER = 16 * 1024 * 1024;
 const TABLE_RE = /^([A-Za-z][A-Za-z0-9_]*)\/documents\.jsonl$/;
 
 export interface ImportTarget {
@@ -497,14 +500,14 @@ export class AdminClient {
 }
 
 /**
- * `import/finish`, and what it says of files that documents name and the shard does not have: the collector took them, or
+ * `import/finish`, and what it says of files and bodies that documents name and the shard does not have: the collector took them, or
  * they never came. The documents are written all the same, so nothing else would tell. An older runtime does not say it.
  */
 export async function finishImport(admin: AdminClient, shard: string): Promise<string | null> {
   const { missingFiles: f } = await admin.call<Partial<ImportFinishResult>>("POST", "/api/_ember/import/finish", { shard });
   if (!f?.count) return null;
   const ids = f.ids.map((x) => JSON.stringify(x.slice(0, 100))).join(", ");
-  return `${shard}: its documents name ${f.count} file(s) that this shard does not have (${ids}${f.count > f.ids.length ? ", ..." : ""}): import again from a snapshot or an export that has the bytes of these files`;
+  return `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${ids}${f.count > f.ids.length ? ", ..." : ""}): import again from a snapshot or an export that has their bytes`;
 }
 
 // ------------------------------------------------------------------------------------------------ state
@@ -596,7 +599,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       }
       const k = table === undefined ? null : `${shard} ${table}`;
       if (begun.has(shard) && (k === null || prepared.has(k))) return;
-      await admin!.call("POST", "/api/_ember/import/begin", { shard, foreignIds: p.foreignIds, tables: table === undefined ? [] : [table] });
+      await admin!.call("POST", "/api/_ember/import/begin", { shard, foreignIds: p.foreignIds, tables: table === undefined ? [] : [table], blobs: true });
       begun.add(shard);
       if (k !== null) prepared.add(k);
       if (state) {
@@ -623,12 +626,14 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         log(`${table}: already imported (${ts.imported} documents)`);
         continue;
       }
-      const buffers = new Map<string, { docs: string[]; bytes: number }>();
+      const buffers = new Map<string, { docs: string[]; bytes: number; bodies: OutBody[]; bodyBytes: number }>();
       const flush = async (shard: string) => {
         const b = buffers.get(shard);
         if (!b || !b.docs.length) return;
         buffers.delete(shard);
         await begin(shard, table);
+        // Before the documents that name them.
+        await sendBodies(admin!, shard, b.bodies);
         // The documents are wire JSON already: spliced into the body, not re-encoded.
         const body = `{"shard":${JSON.stringify(shard)},"table":${JSON.stringify(table)},${o.strict ? '"strict":true,' : ""}"docs":[${b.docs.join(",")}]}`;
         const res = await admin!.call<{ written: number; invalid: Array<{ index: number; id: string | null; message: string }> }>("POST", "/api/_ember/import/batch", new TextEncoder().encode(body), { "content-type": "application/json" });
@@ -663,22 +668,30 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
           if (!s) refs.set(id, (s = new Set()));
           s.add(r.shard);
         }
+        if (!o.dryRun && (!sending || line <= resumeAt)) continue;
+        const taken = takeBodies(manifest, table, r.doc);
+        if (typeof taken === "string") {
+          if (o.strict && !o.dryRun) throw new Error(`invalid document ${String(r.doc._id)} for ${table}: ${taken}`);
+          tr.invalid++;
+          recordInvalid(table, r.shard, typeof r.doc._id === "string" ? r.doc._id : null, taken);
+          continue;
+        }
         if (o.dryRun) {
           // The shard's own check (`checkImportDoc`): what it would refuse is reported as invalid here.
-          const c = checkImportDoc(table, tm, r.doc, { tableOfId, documentSize });
+          const c = checkImportDoc(table, tm, taken.doc, { tableOfId, documentSize });
           if (typeof c === "string") {
             tr.invalid++;
             recordInvalid(table, r.shard, typeof r.doc._id === "string" ? r.doc._id : null, c);
           } else tr.imported++;
           continue;
         }
-        if (!sending || line <= resumeAt) continue;
         let b = buffers.get(r.shard);
-        if (!b) buffers.set(r.shard, (b = { docs: [], bytes: 0 }));
-        const enc = encodeJson(r.doc);
+        if (!b) buffers.set(r.shard, (b = { docs: [], bytes: 0, bodies: [], bodyBytes: 0 }));
+        const enc = encodeJson(taken.doc);
+        for (const x of taken.bodies) b.bodies.push(x), (b.bodyBytes += x.size);
         b.docs.push(enc);
         b.bytes += enc.length;
-        if (b.docs.length >= (o.batchDocs ?? 500) || b.bytes >= (o.batchBytes ?? 1_500_000)) await flush(r.shard);
+        if (b.docs.length >= (o.batchDocs ?? 500) || b.bytes >= (o.batchBytes ?? 1_500_000) || b.bodyBytes >= BODY_BUFFER) await flush(r.shard);
         if (stop()) {
           interrupted = true;
           break;
@@ -894,7 +907,8 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
         const r = pipe.route(table, JSON.parse(text) as Record<string, unknown>);
         if (!r.shard) continue;
         // What the shard refused is not expected there (the import reported it as invalid).
-        const doc = checkImportDoc(table, tm, r.doc, { tableOfId, documentSize });
+        const taken = takeBodies(manifest, table, r.doc);
+        const doc = typeof taken === "string" ? taken : checkImportDoc(table, tm, taken.doc, { tableOfId, documentSize });
         if (typeof doc === "string") continue;
         shards.add(r.shard);
         for (const id of collectFiles(filesShape, r.doc)) {

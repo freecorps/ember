@@ -30,6 +30,7 @@ import {
   fileMetadata,
   fileKey,
   tmpKey,
+  parseBlobKey,
   parseFileKey,
   partPlan,
   proxyGetSignature,
@@ -104,6 +105,8 @@ export interface FileRpc {
   fileDelete(shard: string, id: string): Promise<FileResult<null>>;
   /** Which of `keys` no row references; `claim`: with a tombstone each (`FileStore.orphans`). */
   fileOrphans(shard: string, keys: string[], claim: boolean): Promise<FileResult<Array<{ key: string; id: string | null }>>>;
+  /** Which of these keys of `v.blob()` bodies no row names; refused for a while after a restore (`restored`). */
+  blobOrphans(shard: string, keys: string[]): Promise<FileResult<string[]>>;
   /** Drops the tombstones once their objects are deleted. */
   fileOrphansDone(shard: string, ids: string[]): Promise<FileResult<null>>;
   /** Rows stuck short of `ready` older than the grace period (`FileStore.stuck`). Admin API level 18. */
@@ -612,7 +615,7 @@ export async function handleR2Event(msg: R2EventMessage, deps: StorageDeps): Pro
  * The bytes of a body, from R2 or from its shard; null when neither has it. `first`: its key, to look in R2 before asking the
  * shard. What the shard says is asked again of R2: the copy may have finished in between.
  */
-async function readBody(bucket: R2Bucket, rpc: Pick<FileRpc, "blobRead">, shard: string, id: string, first: string | null): Promise<Uint8Array | null> {
+export async function readBody(bucket: R2Bucket, rpc: Pick<FileRpc, "blobRead">, shard: string, id: string, first: string | null): Promise<Uint8Array | null> {
   const inR2 = async (key: string) => {
     const o = await bucket.get(key);
     return o && new Uint8Array(await o.arrayBuffer());
@@ -684,6 +687,42 @@ export async function deleteOrphans(bucket: R2Bucket, rpc: Pick<FileRpc, "fileOr
   );
   if (left !== null) console.error(`ember: files: ${mine.length} orphan tombstone(s) of ${shard} left for the GC: ${left}`);
   return mine.map((o) => o.key);
+}
+
+/** Whose object `key` is: a file's (`f/`, `t/`) or a `v.blob()` body's (`b/`). Null: neither, so nobody touches it. */
+function ownerOf(key: string): { shard: string; blob: boolean } | null {
+  const file = emberObjectKey(key);
+  if (file) return { shard: file.shard, blob: false };
+  const blob = parseBlobKey(key);
+  return blob && { shard: blob.shard, blob: true };
+}
+
+/** Under this age an object is no orphan. A body's never under a day, whatever is asked: a copy or an import may be about to write its row. */
+const youngest = (blob: boolean, graceMs: number): number => (blob ? Math.max(graceMs, ORPHAN_GRACE_MS) : graceMs);
+
+/**
+ * The orphans among `keys`, all of `shard` and of one kind; with `del` they are deleted. A body's need no tombstone: its key is never used
+ * twice, so no row can name the object between the shard's answer and the delete, nor after a restore in between (blob-fields.md §7).
+ */
+async function orphansOf(bucket: R2Bucket, rpc: FileRpc, shard: string, blob: boolean, keys: string[], del: boolean): Promise<string[]> {
+  if (!blob) return del ? deleteOrphans(bucket, rpc, shard, keys) : unwrap(await rpc.fileOrphans(shard, keys, false)).map((x) => x.key);
+  const gone = unwrap(await rpc.blobOrphans(shard, keys));
+  if (del && gone.length) await bucket.delete(gone);
+  return gone;
+}
+
+/** The objects of a page by shard and kind. */
+function grouped<T extends { key: string }>() {
+  const groups = new Map<string, { shard: string; blob: boolean; objs: T[] }>();
+  return {
+    groups,
+    add(owner: { shard: string; blob: boolean }, obj: T): void {
+      const k = `${owner.blob ? "b" : "f"}/${owner.shard}`;
+      let g = groups.get(k);
+      if (!g) groups.set(k, (g = { ...owner, objs: [] }));
+      g.objs.push(obj);
+    },
+  };
 }
 
 function unwrap<T>(r: FileResult<T>): T {
@@ -813,6 +852,8 @@ export function actionImages(binding: ImagesBindingLike | undefined, storage: Ac
 
 /** Default age below which an object is never an orphan (an upload in flight, an import between blob and row). */
 export const ORPHAN_GRACE_MS = 24 * 3_600_000;
+/** An import takes no object older than this for a body: long before the sweep could, or anybody else. */
+export const IMPORT_OBJECT_MS = ORPHAN_GRACE_MS / 2;
 /** Objects listed per page (R2 lists at most 1000). */
 export const ORPHAN_PAGE_DEFAULT = 500;
 export const ORPHAN_PAGE_MAX = 1000;
@@ -830,7 +871,7 @@ export interface OrphanSweepOptions {
 export interface OrphanSweepPage {
   /** Objects listed in this page. */
   scanned: number;
-  /** Not an Ember key (`f/<shard>/<sha256>`, `t/<shard>/<storageId>`): never touched. */
+  /** Not the key of a file (`f/<shard>/<sha256>`, `t/<shard>/<storageId>`) or of a body (`b/<shard>/<id>`): never touched. */
   foreign: number;
   /** Ember keys newer than the grace period: not considered. */
   young: number;
@@ -848,7 +889,7 @@ export interface OrphanSweepPage {
  * One page of the orphan sweep (admin `POST /api/_ember/files/orphans`, `ember files orphans`). Lists `limit` objects
  * of the bucket (never the whole bucket), keeps the Ember keys older than the grace period, and asks each key's shard
  * (the key names it: an object belongs to exactly one shard) which of them no `_files` row references. With `delete`
- * they are removed through `deleteOrphans` (tombstone, delete, drop the tombstone).
+ * they are removed, a file's through `deleteOrphans` (tombstone, delete, drop the tombstone).
  */
 export async function sweepOrphans(bucket: R2Bucket, rpcOf: (shard: string) => FileRpc, validShard: (shard: string) => boolean, o: OrphanSweepOptions = {}): Promise<OrphanSweepPage> {
   const now = o.now ?? Date.now();
@@ -856,34 +897,24 @@ export async function sweepOrphans(bucket: R2Bucket, rpcOf: (shard: string) => F
   const limit = Math.max(1, Math.min(ORPHAN_PAGE_MAX, Math.floor(o.limit ?? ORPHAN_PAGE_DEFAULT)));
   const page = await bucket.list({ limit, ...(o.cursor ? { cursor: o.cursor } : {}) });
   const out: OrphanSweepPage = { scanned: page.objects.length, foreign: 0, young: 0, orphans: [], deleted: 0, skipped: [], graceMs, cursor: page.truncated ? page.cursor : null, done: !page.truncated };
-  const byShard = new Map<string, R2Object[]>();
+  const { groups, add } = grouped<R2Object>();
   for (const obj of page.objects) {
-    const owner = emberObjectKey(obj.key);
+    const owner = ownerOf(obj.key);
     if (!owner || !validShard(owner.shard)) {
       out.foreign++;
       continue;
     }
-    if (obj.uploaded.getTime() > now - graceMs) {
+    if (obj.uploaded.getTime() > now - youngest(owner.blob, graceMs)) {
       out.young++;
       continue;
     }
-    let list = byShard.get(owner.shard);
-    if (!list) byShard.set(owner.shard, (list = []));
-    list.push(obj);
+    add(owner, obj);
   }
-  for (const [shard, objs] of byShard) {
-    const rpc = rpcOf(shard);
+  for (const { shard, blob, objs } of groups.values()) {
     const keys = objs.map((x) => x.key);
     try {
-      let orphanKeys: string[];
-      if (o.delete) {
-        orphanKeys = await deleteOrphans(bucket, rpc, shard, keys);
-        out.deleted += orphanKeys.length;
-      } else {
-        const r = await rpc.fileOrphans(shard, keys, false);
-        if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
-        orphanKeys = r.value.map((x) => x.key);
-      }
+      const orphanKeys = await orphansOf(bucket, rpcOf(shard), shard, blob, keys, o.delete === true);
+      if (o.delete) out.deleted += orphanKeys.length;
       const set = new Set(orphanKeys);
       for (const x of objs) if (set.has(x.key)) out.orphans.push({ key: x.key, shard, size: x.size, uploaded: x.uploaded.getTime() });
     } catch (e) {
@@ -919,24 +950,20 @@ export async function deleteOrphanKeys(bucket: R2Bucket, rpcOf: (shard: string) 
   const now = o.now ?? Date.now();
   const graceMs = o.graceMs ?? ORPHAN_GRACE_MS;
   const out: OrphanDeleteResult = { deleted: [], refused: [], skipped: [], graceMs };
-  const byShard = new Map<string, Array<{ key: string; size: number }>>();
+  const { groups, add } = grouped<{ key: string; size: number }>();
   const unique = [...new Set(keys)];
-  const heads = await Promise.all(unique.map((key) => (emberObjectKey(key) ? bucket.head(key) : Promise.resolve(null))));
+  const heads = await Promise.all(unique.map((key) => (ownerOf(key) ? bucket.head(key) : Promise.resolve(null))));
   unique.forEach((key, i) => {
-    const owner = emberObjectKey(key);
+    const owner = ownerOf(key);
     const head = heads[i];
     if (!owner || !validShard(owner.shard)) out.refused.push({ key, reason: "foreign" });
     else if (!head) out.refused.push({ key, reason: "gone" });
-    else if (head.uploaded.getTime() > now - graceMs) out.refused.push({ key, reason: "young" });
-    else {
-      let list = byShard.get(owner.shard);
-      if (!list) byShard.set(owner.shard, (list = []));
-      list.push({ key, size: head.size });
-    }
+    else if (head.uploaded.getTime() > now - youngest(owner.blob, graceMs)) out.refused.push({ key, reason: "young" });
+    else add(owner, { key, size: head.size });
   });
-  for (const [shard, objs] of byShard) {
+  for (const { shard, blob, objs } of groups.values()) {
     try {
-      const gone = new Set(await deleteOrphans(bucket, rpcOf(shard), shard, objs.map((x) => x.key)));
+      const gone = new Set(await orphansOf(bucket, rpcOf(shard), shard, blob, objs.map((x) => x.key), true));
       for (const x of objs) {
         if (gone.has(x.key)) out.deleted.push({ key: x.key, shard, size: x.size });
         else out.refused.push({ key: x.key, reason: "referenced" });

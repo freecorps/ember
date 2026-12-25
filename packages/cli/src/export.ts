@@ -1,10 +1,13 @@
 // `ember export` and `ember import ember <zip>` (PLAN §22 L4, contracts.md "Importing from Convex", Ember format):
 // a ZIP with JSON Lines per shard and table plus the files, so a staging deployment can be refreshed from another
 // deployment without Convex. Layout:
-//   ember-export.json                                  { format: "ember-export", version: 1, project, createdAt, shards: [...] }
+//   ember-export.json                                  { format: "ember-export", version, project, createdAt, shards: [...] }
 //   shards/<base64url(shard)>/<table>/documents.jsonl   one document per line (tagged JSON: bigint, bytes)
 //   shards/<base64url(shard)>/_storage/documents.jsonl  `_files` rows { id, sha256, size, contentType, createdAt }
 //   files/<sha256>                                     bytes, once per content
+//   shards/<base64url(shard)>/_blobs/documents.jsonl    bodies of `v.blob()` fields { id, size, text, table, createdAt }, a small one's `bytes` too
+//   blobs/<base64url(shard)>/<id>                       the bytes of the others
+// `version` is 2 when a shard has bodies, so that a CLI that does not know them refuses the file instead of importing it without them.
 // Read through the admin endpoints `import/meta`, `import/export` and `files/content`; written back through the same
 // `import/*` endpoints the Convex import uses (ids, `_creationTime` and storage ids kept).
 
@@ -12,9 +15,10 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { isProjectionTable, type ForeignIds, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
+import { isProjectionTable, type ForeignIds, type ImportBody, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
+import { sendBodies, type OutBody } from "./import-bodies.ts";
 import { AdminClient, finishImport, type ImportTarget } from "./import-convex.ts";
 import { ZipReader, ZipWriter } from "./zip.ts";
 
@@ -23,10 +27,10 @@ const b64url = (s: string) => Buffer.from(s, "utf8").toString("base64url");
 
 export interface ExportManifest {
   format: typeof EXPORT_FORMAT;
-  version: 1;
+  version: 1 | 2;
   project: string;
   createdAt: number;
-  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number }>;
+  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Those of them whose bytes the shard did not have. */ missingBlobs?: string[] }>;
 }
 
 export async function exportEmber(o: { project: Project; target: ImportTarget; shards: string[]; out: string; log?: (l: string) => void }): Promise<ExportManifest> {
@@ -39,10 +43,11 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
   try {
     const manifest: ExportManifest = { format: EXPORT_FORMAT, version: 1, project: o.project.config.project, createdAt: Date.now(), shards: [] };
     const blobs = new Map<string, { shard: string; id: string }>();
-    const pages = async function* (shard: string, table: string, count: (n: number) => void) {
+    const bodies: Array<{ entry: ExportManifest["shards"][number]; id: string; size: number }> = [];
+    const pages = async function* (shard: string, table: string, count: (n: number) => void, since?: number) {
       let after = 0;
       for (;;) {
-        const p = await admin.call<ImportExportPage>("GET", `/api/_ember/import/export?${new URLSearchParams({ shard, table, after: String(after), limit: "1000" })}`);
+        const p = await admin.call<ImportExportPage>("GET", `/api/_ember/import/export?${new URLSearchParams({ shard, table, after: String(after), limit: "1000", blobs: "1", ...(since === undefined ? {} : { since: String(since) }) })}`);
         count(p.docs.length);
         for (const d of p.docs) yield `${encodeJson(d)}\n`;
         if (p.next === null) return;
@@ -50,7 +55,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
       }
     };
     for (const shard of [...new Set(o.shards)].sort()) {
-      const meta = await admin.call<ImportMeta>("GET", `/api/_ember/import/meta?shard=${encodeURIComponent(shard)}`);
+      const meta = await admin.call<ImportMeta>("GET", `/api/_ember/import/meta?blobs=1&shard=${encodeURIComponent(shard)}`);
       const entry: ExportManifest["shards"][number] = { name: shard, foreignIds: meta.foreignIds, classicTables: meta.classicTables, tables: {}, files: 0 };
       for (const t of meta.tables) {
         if (!t.rows) continue;
@@ -75,8 +80,37 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         }
         entry.files = n;
       }
+      // After the documents: also the bodies that one of them named and that were replaced since. (An older runtime has no clock here, and no bodies.)
+      if (meta.now !== undefined) {
+        let n = 0;
+        const rows = pages(shard, "_blobs", (k) => (n += k), meta.now);
+        const first = await rows.next();
+        if (!first.done) {
+          await zip.add(`shards/${b64url(shard)}/_blobs/documents.jsonl`, (async function* () {
+            for (let r: IteratorResult<string, void> = first; !r.done; r = await rows.next()) {
+              const { id, size, bytes } = decodeJson(r.value) as ImportBody;
+              if (!bytes) bodies.push({ entry, id, size });
+              yield r.value;
+            }
+          })());
+          entry.blobs = n;
+          manifest.version = 2;
+        }
+      }
       manifest.shards.push(entry);
-      log(`${shard}: ${Object.values(entry.tables).reduce((a, b) => a + b, 0)} documents, ${entry.files} files`);
+      log(`${shard}: ${Object.values(entry.tables).reduce((a, b) => a + b, 0)} documents, ${entry.files} files${entry.blobs ? `, ${entry.blobs} v.blob() bodies` : ""}`);
+    }
+    for (let i = 0; i < bodies.length; i += BODIES_AT_ONCE) {
+      const some = bodies.slice(i, i + BODIES_AT_ONCE);
+      const got = await Promise.all(some.map(({ entry, id, size }) => bodyOf(admin, entry.name, id, size)));
+      for (const [k, { entry, id }] of some.entries()) {
+        const bytes = got[k];
+        if (bytes) await zip.add(`blobs/${b64url(entry.name)}/${id}`, bytes);
+        else {
+          (entry.missingBlobs ??= []).push(id);
+          log(`warning: ${entry.name}: the body ${id} of a v.blob() field has no bytes any more: the export is without it`);
+        }
+      }
     }
     for (const [sha, { shard, id }] of blobs) {
       const bytes = await admin.bytes(`/api/_ember/files/content?${new URLSearchParams({ shard, id })}`);
@@ -93,10 +127,25 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
   }
 }
 
+const BODIES_AT_ONCE = 8;
+
+/** The bytes of a body; null when the shard does not have them (its object was deleted). */
+async function bodyOf(admin: AdminClient, shard: string, id: string, size: number): Promise<Uint8Array | null> {
+  let bytes: Uint8Array;
+  try {
+    bytes = await admin.bytes(`/api/_ember/import/body?${new URLSearchParams({ shard, id })}`);
+  } catch (e) {
+    if ((e as { status?: number }).status === 404) return null;
+    throw e;
+  }
+  if (bytes.byteLength !== size) throw new Error(`${shard}: the body ${id} has ${bytes.byteLength} bytes and its row says ${size}`);
+  return bytes;
+}
+
 type ImportEmberState = { version: 1; zip: { path: string; size: number; mtimeMs: number }; url: string; done: Record<string, number>; finished: string[] };
 
 export interface EmberImportReport {
-  shards: Array<{ name: string; documents: number; invalid: number; files: number; skippedTables: string[] }>;
+  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[] }>;
 }
 
 /** `ember import ember <zip>`: every shard of an `ember export`, resumable per (shard, table). */
@@ -110,7 +159,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
     const m = zip.entry("ember-export.json");
     if (!m) throw new Error(`${o.zip}: not an ember export (no ember-export.json)`);
     const manifest = JSON.parse((await zip.bytes(m)).toString("utf8")) as ExportManifest;
-    if (manifest.format !== EXPORT_FORMAT || manifest.version !== 1) throw new Error(`${o.zip}: unknown export format ${manifest.format} v${manifest.version}`);
+    if (manifest.format !== EXPORT_FORMAT || (manifest.version !== 1 && manifest.version !== 2)) throw new Error(`${o.zip}: unknown export format ${manifest.format} v${manifest.version}`);
     const st = statSync(o.zip);
     const dir = join(o.project.stateDir, "import");
     mkdirSync(dir, { recursive: true });
@@ -121,7 +170,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
     const admin = new AdminClient(o.target);
     const report: EmberImportReport = { shards: [] };
     for (const s of manifest.shards) {
-      const r = { name: s.name, documents: 0, invalid: 0, files: 0, skippedTables: [] as string[] };
+      const r = { name: s.name, documents: 0, invalid: 0, files: 0, blobs: 0, skippedTables: [] as string[] };
       report.shards.push(r);
       if (state.finished.includes(s.name)) continue;
       const tables = Object.keys(s.tables).filter((t) => {
@@ -132,7 +181,30 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
       const own = r.skippedTables.filter((t) => !isProjectionTable(t));
       if (own.length < r.skippedTables.length) log(`${s.name}: ${r.skippedTables.filter(isProjectionTable).join(", ")} not imported: a projection's rows come back by themselves, from the index buckets`);
       if (own.length) log(`warning: ${s.name}: tables not in ember/schema.ts, not imported: ${own.join(", ")}`);
-      await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
+      await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, blobs: true, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
+      const bodiesEntry = zip.entry(`shards/${b64url(s.name)}/_blobs/documents.jsonl`);
+      if (bodiesEntry) {
+        const key = `${s.name}\u0000_blobs`;
+        const from = state.done[key] ?? 0;
+        let line = 0;
+        let some: OutBody[] = [];
+        const send = async () => {
+          r.blobs += await sendBodies(admin, s.name, some);
+          some = [];
+          state.done[key] = line;
+          save();
+        };
+        for await (const text of zip.lines(bodiesEntry)) {
+          line++;
+          if (line <= from) continue;
+          const { bytes, ...row } = decodeJson(text) as ImportBody;
+          const entry = bytes ? undefined : zip.entry(`blobs/${b64url(s.name)}/${row.id}`);
+          if (bytes || entry) some.push({ ...row, content: async () => bytes ?? new Uint8Array(await zip.bytes(entry!)) });
+          else log(`warning: ${s.name}: the body ${row.id} of a v.blob() field has no bytes in the export: not imported`);
+          if (some.length >= 250) await send();
+        }
+        await send();
+      }
       for (const t of tables) {
         const key = `${s.name}\u0000${t}`;
         const entry = zip.entry(`shards/${b64url(s.name)}/${t}/documents.jsonl`);
@@ -191,7 +263,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
       if (missing) log(`warning: ${missing}`);
       state.finished.push(s.name);
       save();
-      log(`${s.name}: ${r.documents} documents, ${r.files} files`);
+      log(`${s.name}: ${r.documents} documents, ${r.files} files${r.blobs ? `, ${r.blobs} v.blob() bodies` : ""}`);
     }
     return report;
   } finally {

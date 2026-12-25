@@ -1,16 +1,23 @@
 // The copy of `v.blob()` bodies to R2 and their collection (#244, src/blobs.ts, docs/design/blob-fields.md §5) in random orders: the
 // real mover, engine and SQLite, with a clock, a bucket and kills that the test decides. Every put and delete ends when the
 // test says, in every way: done, refused, done but answered with an error, or long after its timeout, also after the shard died.
-// After each step every body that a document holds, or held within the grace, is there with its content.
+// After each step every body that a document holds, or held within the grace, is there with its content. The shard is restored too, to any
+// state of the last 30 days, undone ones included, and the sweep of objects without a row (src/files.ts) goes over the bucket: after
+// each step every such state has the object of each body that a document holds in it (§7). Bodies are imported again under their ids, too,
+// alive, on their way out or long gone.
 import { runInDurableObject } from "cloudflare:test";
-import { BlobBodies, createEngine, defineSchema, defineTable, mutationGeneric as mutation, seededRandom, v, type BlobBacklog, type Engine } from "@freecorps/ember-server";
+import { BLOB_GRACE_MS, BlobBodies, createEngine, defineSchema, defineTable, makeId, mutationGeneric as mutation, newImportKey, restoresPrefix, seededRandom, v, type BlobBacklog, type Engine, type ImportBody } from "@freecorps/ember-server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BlobMover } from "../src/blobs.ts";
+import { BlobMover, type BlobBucket } from "../src/blobs.ts";
+import { IMPORT_OBJECT_MS, sweepOrphans, type FileRpc, type OrphanSweepPage } from "../src/files.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { shardStub } from "./helpers.ts";
 
-const GRACE = 10 * 60_000;
-const schema = defineSchema({ unfinishedBlobs: true, tables: { notes: defineTable({ body: v.optional(v.blob()), more: v.optional(v.blob()) }) } });
+const DAY = 24 * 3_600_000;
+const GRACE = BLOB_GRACE_MS;
+/** How far back a restore goes. */
+const REACH = 30 * DAY;
+const schema = defineSchema({ tables: { notes: defineTable({ body: v.optional(v.blob()), more: v.optional(v.blob()) }) } });
 const m = (handler: (ctx: any, a: any) => unknown) => mutation({ args: { id: v.optional(v.string()), doc: v.optional(v.unsafeAny()) }, handler: handler as never });
 const functions = {
   t: {
@@ -25,21 +32,38 @@ const functions = {
   },
 };
 
-type Op = { kind: "put" | "delete"; keys: string[]; /** Of a shard that has died since. */ orphan: () => boolean; bytes?: Uint8Array; end: (apply: boolean, ok: boolean) => void };
+type Op = { kind: "put" | "delete" | "list"; keys: string[]; /** Of a shard that has died since. */ orphan: () => boolean; bytes?: Uint8Array; end: (apply: boolean, ok: boolean) => void };
 type How = "done" | "refused" | "done, answered with an error";
+
+/** The row that an import makes for the key a body had. */
+const isOld = (r: Row) => r.id.startsWith("_old_");
+type Row = { id: string; key: string; state: string; size: number; refcount: number; zero_since: number | null };
+/** The database as it was from one moment to another. */
+type Past = {
+  until: number;
+  tables: Array<{ sql: string; name: string; rows: Array<Record<string, SqlStorageValue>> }>;
+  indexes: string[];
+  /** The objects of the bodies that a document holds in it. */
+  needs: string[];
+};
+
+const OURS = "name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
 
 class World {
   readonly objects = new Map<string, Uint8Array>();
+  readonly uploaded = new Map<string, number>();
+  /** What was ever put under each key. */
+  private readonly bodyOf = new Map<string, string>();
   readonly ops: Op[] = [];
   /** What each body holds, by its id. */
   readonly written = new Map<string, string>();
   readonly docs: string[] = [];
   /** Objects that a put of a shard that died wrote when their body was already gone: nobody could wait for it. */
   readonly late = new Set<string>();
-  readonly driver: DoSqlDriver;
+  driver!: DoSqlDriver;
   engine!: Engine;
   mover!: BlobMover;
-  stats = { blobsCopied: 0, blobsCollected: 0 };
+  stats = { blobsCopied: 0, blobsCollected: 0, imported: 0, replaced: 0 };
   alarmAt: number | null = null;
   private turn: symbol | null = null;
   /** R2 owes an answer, an alarm is set, or its turn goes on. */
@@ -51,20 +75,186 @@ class World {
   refused = false;
   private n = 0;
 
-  constructor(state: DurableObjectState, readonly random: () => number) {
-    this.driver = new DoSqlDriver(state.storage);
+  private made: { n: number; all: Array<{ type: string; name: string; sql: string }> } | null = null;
+  /** The states of the last 30 days, the one of now last. */
+  readonly past: Past[] = [];
+  /** The restore that is reserved or scheduled, and where it goes. */
+  restoring: string | null = null;
+  scheduled: Past | null = null;
+  /** Restores that were applied, and that nobody has finished. */
+  readonly unfinished: string[] = [];
+  restores = 0;
+  restored = 0;
+  /** R2's lists are operations too (else they are answered at once). */
+  slowLists = false;
+  readonly sweeps: Array<OrphanSweepPage | "failed"> = [];
+
+  constructor(private readonly state: DurableObjectState, readonly random: () => number) {
+    const { sql } = state.storage;
+    // The object is a real shard of the test's app: its tables are not wanted (a virtual one takes its own with it).
+    const theirs = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND ${OURS} ORDER BY sql LIKE 'CREATE VIRTUAL%' DESC`).toArray();
+    for (const t of theirs) sql.exec(`DROP TABLE IF EXISTS "${String(t.name)}"`);
+    sql.exec("CREATE TABLE test_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
     this.boot();
+    // Imports find the table ready, in every state.
+    this.engine.importer.begin({ tables: ["notes"] });
+    this.keep();
+  }
+
+  // ---------------------------------------------------------------------------------- imports
+
+  /** As `PUT import/body`: the Worker writes, whatever the shard does. */
+  upload(id: string): string {
+    const key = newImportKey("org:a", id);
+    const text = this.written.get(id)!;
+    this.bodyOf.set(key, text);
+    this.objects.set(key, new TextEncoder().encode(text));
+    this.uploaded.set(key, Date.now());
+    return key;
+  }
+  /** As `POST import/bodies`, with the key of the upload of a large one. The ids that the shard asks for. */
+  importRows(bodies: ReadonlyMap<string, string>): string[] {
+    const rows = [...bodies].map(([id, key]): ImportBody => {
+      const bytes = new TextEncoder().encode(this.written.get(id)!);
+      return { id, size: bytes.byteLength, text: true, table: "notes", createdAt: 1, ...(bytes.byteLength > 16_384 ? { key } : { bytes }) };
+    });
+    const objects = new Map(rows.flatMap((r) => (r.key !== undefined && this.objects.has(r.key) ? [[r.key, { size: this.objects.get(r.key)!.byteLength, uploaded: this.uploaded.get(r.key)! }] as const] : [])));
+    const old = this.rows().filter(isOld).length;
+    const { need } = this.engine.importer.bodies(rows, { objects, maxAgeMs: Math.min(IMPORT_OBJECT_MS, GRACE) });
+    this.stats.replaced += this.rows().filter(isOld).length - old;
+    this.stats.imported += bodies.size - need.length;
+    this.mover.imported();
+    this.arm();
+    this.keep();
+    return need;
+  }
+  /** A document for each body, and the end of the import. */
+  importDocs(ids: Iterable<string>): void {
+    const docs = [...ids].map((id) => ({ _id: makeId("notes", Date.now(), this.random), _creationTime: Date.now(), body: { id, size: new TextEncoder().encode(this.written.get(id)!).byteLength } }));
+    expect(this.engine.importer.documents("notes", docs)).toEqual({ written: docs.length, invalid: [] });
+    this.docs.push(...docs.map((d) => d._id));
+    expect(this.engine.importer.finish().missingFiles).toBeUndefined();
+    this.mover.changed();
+    this.arm();
+    this.keep();
+  }
+
+  // ---------------------------------------------------------------------------------- restores
+
+  /** The state of now can be restored from now on. */
+  keep(): void {
+    const { sql } = this.state.storage;
+    const last = this.past.at(-1);
+    if (last) last.until = Date.now();
+    const n = Number(sql.exec("SELECT count(*) AS n FROM sqlite_master").one().n);
+    if (n !== this.made?.n) this.made = { n, all: sql.exec(`SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND ${OURS}`).toArray() as never };
+    const tables = this.made.all.filter((t) => t.type === "table").map((t) => ({ sql: t.sql, name: t.name, rows: sql.exec(`SELECT * FROM "${t.name}"`).toArray() }));
+    const files = (tables.find((t) => t.name === "_files")?.rows ?? []) as unknown as Row[];
+    this.past.push({ until: Number.POSITIVE_INFINITY, tables, indexes: this.made.all.filter((t) => t.type === "index").map((t) => t.sql), needs: files.filter((f) => f.refcount > 0 && f.state === "stored").map((f) => f.key) });
+  }
+  reachable(): Past[] {
+    while (this.past[0]!.until < Date.now() - REACH) this.past.shift();
+    return this.past;
+  }
+  private load(p: Past): void {
+    const { sql } = this.state.storage;
+    this.state.storage.transactionSync(() => {
+      for (const t of this.past.at(-1)!.tables) sql.exec(`DROP TABLE "${t.name}"`);
+      for (const t of p.tables) {
+        sql.exec(t.sql);
+        for (const row of t.rows) {
+          const cols = Object.keys(row);
+          sql.exec(`INSERT INTO "${t.name}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...Object.values(row));
+        }
+      }
+      for (const i of p.indexes) sql.exec(i);
+    });
+  }
+  /** As `restorePrepare`: the mark first, and with it in R2 the restore is scheduled. The object restarts when it is killed. */
+  async askRestore(to: () => Past, mark = true): Promise<void> {
+    if (this.restoring) return;
+    const nonce = (this.restoring = `n${++this.restores}`);
+    const { life } = this;
+    void (mark ? this.mover.markRestore(nonce) : Promise.resolve()).then(
+      () => void (life === this.life && (this.scheduled = to())),
+      () => {
+        if (life !== this.life) return;
+        this.restoring = null;
+        this.outcome(nonce, "failed");
+      },
+    );
+    await this.settle();
+  }
+  private outcome(nonce: string, stage: string): void {
+    this.driver.exec("INSERT OR REPLACE INTO test_meta VALUES (?, ?)", `restore:${nonce}`, JSON.stringify({ stage, at: Date.now() }));
+    this.mover.restored();
+  }
+  /** As `restoreFinish`: whenever the caller, or the System object after it, comes to it. */
+  finish(): void {
+    this.outcome(this.unfinished.shift()!, "done");
+    this.mover.changed();
+    this.arm();
+  }
+
+  /** `ember files orphans --delete`, over the whole bucket. */
+  async sweep(): Promise<void> {
+    const worker = {
+      list: async () => ({ objects: [...this.objects].map(([key, b]) => ({ key, size: b.byteLength, uploaded: new Date(this.uploaded.get(key)!) })), truncated: false }),
+      delete: (keys: string[]) => this.op("delete", [...keys], undefined, () => true),
+    } as unknown as R2Bucket;
+    const rpc = {
+      // As `Shard.blobOrphans`.
+      blobOrphans: async (_shard: string, keys: string[]) => {
+        const { mover } = this;
+        try {
+          if ((await mover.restoreHold(this.bucket(() => true))) > 0) return { ok: false, code: "restored", message: "" };
+        } catch {
+          return { ok: false, code: "StorageError", message: "" };
+        }
+        return mover === this.mover ? { ok: true, value: this.bodies().withoutRow(keys) } : { ok: false, code: "gone", message: "" };
+      },
+    } as unknown as FileRpc;
+    void sweepOrphans(worker, () => rpc, () => true, { delete: true, graceMs: 0, now: Date.now() }).then((p) => this.sweeps.push(p), () => this.sweeps.push("failed"));
+    await this.settle();
+  }
+
+  private bucket(alive: () => boolean): BlobBucket {
+    return {
+      put: (key, bytes) => this.op("put", [key], bytes.slice()),
+      delete: (keys) => this.op("delete", [...keys]),
+      list: async ({ prefix }) => {
+        if (this.slowLists) await this.op("list", [prefix]);
+        if (!alive()) throw new Error("dead");
+        return { objects: [...this.objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
+      },
+    };
   }
 
   boot(): void {
     const life = ++this.life;
+    this.driver = new DoSqlDriver(this.state.storage);
+    const { driver } = this;
     const alive = () => this.life === life;
     const blobBacklog: BlobBacklog = { bytes: undefined };
     const options = { shard: () => "org:a", signer: null, blobGraceMs: GRACE, blobBacklog, onWrite: () => mover.changed() };
     const mover = new BlobMover({
       bodies: BlobBodies.ofDriver(this.driver, options),
       backlog: blobBacklog,
-      bucket: () => (alive() ? { put: (key, bytes) => this.op("put", [key], bytes.slice()), delete: (keys) => this.op("delete", [...keys]) } : null),
+      bucket: () => (alive() ? this.bucket(alive) : null),
+      // As shard.ts has them.
+      restores: {
+        prefix: () => restoresPrefix("org:a"),
+        mayHaveBlobs: () => true,
+        pending: () => this.restoring !== null,
+        heard: (nonces, now) => {
+          const has = (k: string) => driver.exec("SELECT 1 AS x FROM test_meta WHERE k = ?", k).rows.length > 0;
+          for (const n of nonces) if (!has(`restore:${n}`) && !has(`blob_restored:${n}`)) driver.exec("INSERT INTO test_meta VALUES (?, ?)", `blob_restored:${n}`, JSON.stringify({ at: now }));
+        },
+        lastAt: () => {
+          const at = driver.exec("SELECT v FROM test_meta").rows.map((x) => JSON.parse(String(x.v)) as { at: number; stage?: string }).filter((x) => x.stage !== "failed").map((x) => x.at);
+          return at.length ? Math.max(...at) : null;
+        },
+      },
       mayWrite: () => !this.refused,
       transaction: (fn) => {
         if (!alive()) throw new Error("dead");
@@ -87,7 +277,19 @@ class World {
     this.refused = refused;
     if (this.turn) this.alarmAt = Date.now() + 2000;
     this.turn = null;
+    this.restoring = null;
+    if (this.scheduled) {
+      // What the platform makes of the alarm is not known: none, until the restore is finished.
+      this.keep();
+      this.load(this.scheduled);
+      this.scheduled = null;
+      this.unfinished.push(`n${this.restores}`);
+      this.restored++;
+      this.alarmAt = null;
+    }
     this.boot();
+    this.keep();
+    this.docs.splice(0, this.docs.length, ...this.inside((ctx) => ctx.db.query("notes").collect().map((d: any) => d._id as string)));
   }
 
   arm(): void {
@@ -115,17 +317,21 @@ class World {
     await this.settle();
   }
 
-  private op(kind: Op["kind"], keys: string[], bytes?: Uint8Array): Promise<void> {
+  private op(kind: Op["kind"], keys: string[], bytes?: Uint8Array, orphan?: () => boolean): Promise<void> {
     const { life } = this;
     return new Promise((resolve, reject) => {
       this.ops.push({
-        kind, keys, orphan: () => life !== this.life,
+        kind, keys, orphan: orphan ?? (() => life !== this.life),
         ...(bytes ? { bytes } : {}),
         end: (apply, ok) => {
-          for (const key of apply ? keys : []) {
+          for (const key of apply && kind !== "list" ? keys : []) {
             if (kind === "delete") this.objects.delete(key);
             else {
+              const text = new TextDecoder().decode(bytes);
+              if ((this.bodyOf.get(key) ?? text) !== text) expect.fail(`another body under ${key}`);
+              this.bodyOf.set(key, text);
               this.objects.set(key, bytes!);
+              this.uploaded.set(key, Date.now());
               if (life !== this.life && !this.rows().some((r) => r.key === key)) this.late.add(key);
             }
           }
@@ -154,6 +360,7 @@ class World {
   run(fn: string, args: object): string {
     const { value } = this.engine.runMutation(`t:${fn}`, args);
     this.arm();
+    this.keep();
     return value as string;
   }
   content(large: boolean): string {
@@ -164,7 +371,7 @@ class World {
     const row = JSON.parse(JSON.stringify(this.read(id))) as Record<string, { id: string }>;
     for (const [f, text] of Object.entries(doc)) this.written.set(row[f]!.id, text);
   }
-  private inside<T>(f: (ctx: any) => T): T {
+  inside<T>(f: (ctx: any) => T): T {
     let out: T;
     this.engine.runMutation(mutation({ handler: ((ctx: any) => void (out = f(ctx))) as never }) as never, {});
     return out!;
@@ -180,7 +387,7 @@ class World {
     return BlobBodies.ofDriver(this.driver, { shard: () => "org:a" });
   }
 
-  rows(): Array<{ id: string; key: string; state: string; size: number; refcount: number; zero_since: number | null }> {
+  rows(): Row[] {
     return this.driver.exec(`SELECT "id", "key", "state", "size", "refcount", "zero_since" FROM "_files"`).rows as never;
   }
 
@@ -192,11 +399,15 @@ class World {
     for (const r of rows) {
       const old = r.refcount === 0 && r.zero_since !== null && r.zero_since + GRACE <= Date.now();
       left ||= old || (r.state === "local" && r.size > 16_384);
-      if (old) continue;
+      // (The object of an old key may never have been written.)
+      if (old || isOld(r)) continue;
       const bytes = this.bodies().read(r.id)?.bytes ?? this.objects.get(r.key);
       if (!bytes || new TextDecoder().decode(bytes) !== this.written.get(r.id)) expect.fail(`${where}: the body ${r.id} is ${bytes ? "another one" : "gone"} (${r.state}, ${r.refcount} references)`);
     }
-    if (left) expect(this.alarmAt !== null || this.turn !== null, `${where}: work is left, so an alarm is set`).toBe(true);
+    for (const p of [...this.reachable(), ...(this.scheduled ? [this.scheduled] : [])])
+      for (const key of p.needs) if (!this.objects.has(key)) expect.fail(`${where}: a state that can be restored has the body of ${key} in a document, and its object is gone`);
+    // Whoever restored it finishes that, and arms.
+    if (left && !this.unfinished.length) expect(this.alarmAt !== null || this.turn !== null, `${where}: work is left, so an alarm is set`).toBe(true);
   }
 }
 
@@ -206,12 +417,41 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
   const random = seededRandom(seed);
   const pick = (n: number) => Math.floor(random() * n);
   const w = new World(state, random);
+  w.slowLists = true;
   let kills = 0;
   for (let i = 0; i < steps; i++) {
     const x = random();
     const doc = () => w.docs[pick(w.docs.length)]!;
     let did: string;
-    if (w.refused && x < 0.44) {
+    const y = random();
+    if (y < 0.07) {
+      await w.askRestore(() => w.reachable()[pick(w.past.length)]!);
+      const mark = w.ops.findIndex((o) => o.keys[0]!.includes("/_restored/"));
+      if (mark >= 0 && random() < 0.7) await w.end(mark, "done");
+      did = "a restore is asked for";
+    } else if (y < 0.15) {
+      await w.sweep();
+      // The shard may ask R2 for its restores first.
+      const list = w.ops.findIndex((o) => o.kind === "list" && !o.orphan());
+      if (list >= 0 && random() < 0.7) await w.end(list, "done");
+      did = "sweep";
+    } else if (y < 0.21 && !w.refused && w.written.size) {
+      const known = [...w.written.keys()];
+      const bodies = new Map([known.at(-1 - pick(Math.min(known.length, 6)))!, known[pick(known.length)]!].map((id) => [id, w.upload(id)]));
+      did = "uploads that come to nothing";
+      if (random() < 0.8) {
+        expect(w.importRows(bodies)).toEqual([]);
+        if (random() < 0.3) await w.end(pick(w.ops.length + 1), "done");
+        w.importDocs(bodies.keys());
+        did = "import";
+      }
+    } else if (y < 0.42 && w.unfinished.length) {
+      w.finish();
+      did = "a restore is finished";
+    } else if (y < 0.6 && w.scheduled) {
+      w.kill();
+      did = "restored";
+    } else if (w.refused && x < 0.44) {
       w.kill(false);
       did = "a good deploy";
     } else if (x < 0.02) {
@@ -253,19 +493,27 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
       kills++;
       did = "kill";
     } else {
-      const ms = [100, 1500, 31_000, 70_000, GRACE / 2, GRACE][pick(6)]!;
+      const ms = [100, 1500, 31_000, 70_000, DAY, 10 * DAY, GRACE / 2, GRACE][pick(8)]!;
       await w.pass(ms);
       await w.alarm();
       did = `${ms} ms`;
     }
     await w.settle();
+    w.keep();
     w.check(`seed ${seed}, step ${i} (${did})`);
   }
   // R2 works from now on, and nobody writes: everything ends.
+  w.slowLists = false;
   w.kill(false);
+  const answer = async () => {
+    while (w.ops.length) await w.end(0, "done");
+    if (w.scheduled) w.kill();
+    while (w.unfinished.length) w.finish();
+  };
+  await answer();
   let turns = 0;
   for (; turns < 60 && w.busy; turns++) {
-    while (w.ops.length) await w.end(0, "done");
+    await answer();
     await w.pass(Math.max(1000, (w.alarmAt ?? 0) - Date.now()));
     await w.alarm();
     w.check(`seed ${seed}, the end ${turns}`);
@@ -274,9 +522,14 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
   const rows = w.rows();
   expect(rows.filter((r) => r.refcount === 0 || (r.state === "local" && r.size > 16_384)), `seed ${seed}: nothing is left`).toEqual([]);
   expect(w.driver.exec(`SELECT count(*) AS n FROM "_ember_blobs_new"`).rows[0]!.n).toBe(0);
-  const inR2 = new Set(rows.filter((r) => r.state === "stored").map((r) => r.key));
-  expect([...w.objects.keys()].filter((k) => !inR2.has(k) && !w.late.has(k)), `seed ${seed}: an object is left only by a put that landed after its body was gone`).toEqual([]);
-  return { ...w.stats, kills, late: w.late.size };
+  // What no row names any more is the sweep's.
+  await w.pass(GRACE + DAY);
+  await w.sweep();
+  await answer();
+  expect([...w.objects.keys()].filter((k) => !k.startsWith(restoresPrefix("org:a"))).sort(), `seed ${seed}: the objects are those of the rows`).toEqual(w.rows().filter((r) => r.state === "stored").map((r) => r.key).sort());
+  w.check(`seed ${seed}, after the last sweep`);
+  const pages = w.sweeps.flatMap((p) => (p === "failed" ? [] : [p]));
+  return { ...w.stats, kills, late: w.late.size, restored: w.restored, swept: pages.reduce((n, p) => n + p.deleted, 0), held: pages.filter((p) => p.skipped.some((x) => x.code === "restored")).length };
 }
 
 describe("a body is never lost", () => {
@@ -475,18 +728,339 @@ describe("a body is never lost", () => {
     expect([w.rows().length, w.objects.size, w.alarmAt]).toEqual([0, 0, null]);
   }));
 
-  it("in random histories of writes, answers of R2, kills and waits", async () => {
-    const sum = { blobsCopied: 0, blobsCollected: 0, kills: 0, late: 0 };
-    for (let seed = 1; seed <= 60; seed++) {
-      await runInDurableObject(shardStub(`blob-model-${seed}-${crypto.randomUUID()}`), async (_i, state) => {
-        const r = await play(state, seed, 80);
-        for (const k of Object.keys(sum) as Array<keyof typeof sum>) sum[k] += r[k];
-      });
+  describe("after a restore", () => {
+    /** Time goes by, and R2 answers. */
+    const days = async (w: World, n: number, how: (o: Op) => How = () => "done") => {
+      const end = Date.now() + n * DAY;
+      const answer = async () => {
+        while (w.ops.length) await w.end(0, how(w.ops[0]!));
+      };
+      for (await answer(); Date.now() < end; await answer()) {
+        await w.pass(Math.min(end - Date.now(), DAY / 2));
+        await w.alarm();
+        w.keep();
+      }
+      w.check(`day ${Math.round((Date.now() - 1_800_000_000_000) / DAY)}`);
+    };
+    /** Asked for, applied and finished at once. */
+    const restore = async (w: World, to: Past, o: { mark?: boolean; finish?: boolean } = {}) => {
+      await w.askRestore(() => to, o.mark ?? true);
+      while (w.ops.length) await w.end(0, "done");
+      w.kill();
+      if (o.finish ?? true) w.finish();
+      await w.settle();
+    };
+    const now = (w: World) => (w.keep(), w.past.at(-1)!);
+    const objects = (w: World) => [...w.objects.keys()].filter((k) => !k.includes("/_restored/"));
+    const last = (w: World) => w.sweeps.at(-1) as OrphanSweepPage;
+
+    it("the sweep: restored to before the write, and that undone on day 33", () => world(async (w) => {
+      const before = now(w);
+      const id = large(w);
+      await days(w, 29);
+      await restore(w, before);
+      const undo = w.past.at(-2)!;
+      expect([w.rows(), objects(w).length]).toEqual([[], 1]);
+      await days(w, 3);
+      await w.sweep();
+      expect([last(w).deleted, last(w).skipped.map((x) => x.code)]).toEqual([0, ["restored"]]);
+      await days(w, 1);
+      await restore(w, undo);
+      expect(w.all()).toEqual([w.read(id).body!.id]);
+      await days(w, 1);
+      // Restored to before the write for good: 31 days later it goes.
+      await restore(w, before);
+      await days(w, 30.9);
+      await w.sweep();
+      expect(last(w).skipped).toHaveLength(1);
+      await days(w, 0.2);
+      await w.sweep();
+      await days(w, 1);
+      expect([last(w).deleted, objects(w)]).toEqual([1, []]);
+    }));
+
+    it("the collector: a delete undone, that undone, and on day 40 a restore to when the document was alive", () => world(async (w) => {
+      const id = large(w);
+      await days(w, 1);
+      const alive = now(w);
+      w.run("remove", { id });
+      await days(w, 20);
+      const deleted = now(w);
+      await restore(w, alive);
+      await days(w, 4);
+      const alive2 = now(w);
+      await days(w, 1);
+      await restore(w, deleted);
+      await days(w, 15);
+      expect([w.rows().length, objects(w).length], "due since day 32").toEqual([1, 1]);
+      await restore(w, alive2);
+      expect(w.all()).toHaveLength(1);
+      await days(w, 1);
+      w.run("remove", { id });
+      await days(w, 33);
+      expect([w.rows(), objects(w)]).toEqual([[], []]);
+    }));
+
+    it("the restart comes 40 days after the restore was asked for, and its end days after that: the wait begins when the database hears of it", () => world(async (w) => {
+      const id = large(w);
+      await days(w, 1);
+      w.run("remove", { id });
+      await days(w, 1);
+      const deleted = now(w);
+      const other = large(w);
+      await days(w, 1);
+      await w.askRestore(() => deleted);
+      while (w.ops.length) await w.end(0, "done");
+      await days(w, 40);
+      expect([w.rows().length, objects(w).length], "nothing goes while one is pending").toEqual([2, 2]);
+      await w.sweep();
+      expect(last(w).skipped).toMatchObject([{ code: "restored" }]);
+      w.kill();
+      const undo = w.past.at(-2)!;
+      w.arm();
+      await days(w, 5);
+      expect([w.rows().length, objects(w).length], "nobody has finished it, and it has heard of it").toEqual([1, 2]);
+      await restore(w, undo, { finish: false });
+      expect(w.all()).toEqual([w.read(other).body!.id]);
+      w.finish();
+      w.finish();
+      await days(w, 33);
+      await w.sweep();
+      await days(w, 1);
+      expect(objects(w)).toHaveLength(1);
+    }));
+
+    it("without its mark in R2 it is not scheduled", () => world(async (w) => {
+      const state = now(w);
+      for (const how of ["refused", "done, answered with an error"] as const) {
+        await w.askRestore(() => state);
+        expect([w.ops[0]!.kind, w.scheduled]).toEqual(["put", null]);
+        await w.end(0, how);
+        expect([w.scheduled, w.restoring]).toEqual([null, null]);
+      }
+      // One that hangs, and lands when the restore was given up.
+      await w.askRestore(() => state);
+      await w.pass(31_000);
+      expect([w.scheduled, w.restoring]).toEqual([null, null]);
+      await w.end(0, "done");
+      expect(w.scheduled).toBeNull();
+      // None of them holds anything back.
+      const id = large(w);
+      await days(w, 1);
+      w.run("remove", { id });
+      await days(w, 32);
+      expect(objects(w)).toEqual([]);
+    }));
+
+    it("R2 does not say which restores there were: nothing is deleted, and it is asked again", () => world(async (w) => {
+      w.slowLists = true;
+      const id = large(w);
+      await days(w, 1);
+      w.run("remove", { id });
+      let lists = 0;
+      const deaf = (o: Op): How => (o.kind === "list" ? (lists++, "refused") : "done");
+      await days(w, 34, deaf);
+      expect(lists).toBeGreaterThan(2);
+      const sweep = async () => {
+        await w.sweep();
+        while (w.ops.length) await w.end(0, deaf(w.ops[0]!));
+      };
+      await sweep();
+      expect([w.rows().length, objects(w).length, last(w).skipped]).toMatchObject([1, 1, [{ code: "StorageError" }]]);
+      await days(w, 1);
+      expect([w.rows(), objects(w)]).toEqual([[], []]);
+    }));
+
+    for (const kind of ["the sweep's answer", "the collector's list"] as const) {
+      it(`one between ${kind} and the delete: no state it can bring back has the body in a document`, () => world(async (w) => {
+        const before = now(w);
+        const id = large(w);
+        await days(w, 1);
+        const sweeps = kind === "the sweep's answer";
+        if (sweeps) await restore(w, before);
+        else w.run("remove", { id });
+        w.arm();
+        await days(w, 30.9);
+        await w.pass(0.2 * DAY);
+        if (sweeps) await w.sweep();
+        else await w.alarm();
+        expect(w.ops.map((o) => o.kind)).toEqual(["delete"]);
+        // Every state of the last 30 days, with the delete still under way, and then landed (`check` looks at all of them).
+        w.check("under way");
+        const states = [...w.reachable()];
+        expect(states.length).toBeGreaterThan(1);
+        for (const to of states) {
+          await w.askRestore(() => to);
+          await w.end(w.ops.findIndex((o) => o.kind === "put"), "done");
+          w.kill();
+          w.finish();
+          expect(w.all()).toEqual([]);
+        }
+        await w.end(0, "done");
+        expect(objects(w)).toEqual([]);
+        w.check("landed");
+        await days(w, 33);
+      }));
     }
-    // It went everywhere.
-    expect(sum.blobsCopied).toBeGreaterThan(400);
-    expect(sum.blobsCollected).toBeGreaterThan(100);
-    expect(sum.kills).toBeGreaterThan(100);
-    expect(sum.late, JSON.stringify(sum)).toBeGreaterThan(0);
-  }, 60_000);
+
+    it("one by a runtime that writes no mark: its outcome alone starts the wait", () => world(async (w) => {
+      const id = large(w);
+      await days(w, 1);
+      w.run("remove", { id });
+      await days(w, 25);
+      const deleted = now(w);
+      await days(w, 5);
+      await restore(w, deleted, { mark: false });
+      await days(w, 30);
+      expect([w.rows().length, objects(w).length]).toEqual([1, 1]);
+      await days(w, 2);
+      expect([w.rows(), objects(w)]).toEqual([[], []]);
+    }));
+
+    it("the sweep leaves the object of a deleted document until the collector takes its row", () => world(async (w) => {
+      const id = large(w);
+      await days(w, 3);
+      const before = now(w);
+      w.run("remove", { id });
+      await days(w, 5);
+      await w.sweep();
+      await days(w, 0.1);
+      expect([last(w).deleted, last(w).skipped, objects(w).length]).toEqual([0, [], 1]);
+      await restore(w, before);
+      expect(w.all()).toHaveLength(1);
+    }));
+
+    describe("an import of a body that was deleted", () => {
+      const bodyOf = (w: World, doc: string) => w.read(doc).body!.id;
+      const again = (w: World, id: string) => {
+        expect(w.importRows(new Map([[id, w.upload(id)]]))).toEqual([]);
+        w.importDocs([id]);
+      };
+      const copied = async (w: World) => {
+        await w.settle();
+        await w.end(0, "done");
+      };
+
+      it("a put to its old key lands after it", () => world(async (w) => {
+        const doc = large(w);
+        const id = bodyOf(w, doc);
+        await w.settle();
+        w.kill();
+        w.run("remove", { id: doc });
+        await w.settle();
+        const late = w.ops.find((o) => o.orphan())!;
+        again(w, id);
+        w.check("imported");
+        await w.end(w.ops.indexOf(late), "done");
+        // Its own shard's put has the old key, too, and does not count for the new one.
+        await days(w, 2);
+        expect(w.rows().map((r) => [r.state, r.refcount, isOld(r)]).sort()).toEqual([["stored", 0, true], ["stored", 1, false]]);
+        expect(objects(w)).toHaveLength(2);
+        await days(w, 32);
+        expect(objects(w)).toEqual(w.rows().map((r) => r.key));
+        w.check("the end");
+      }));
+
+      for (const dead of [false, true])
+        it(`a delete of its object lands after it, ${dead ? "asked for by a shard that died" : "with its answer to the same shard"}`, () => world(async (w) => {
+          const doc = large(w);
+          const id = bodyOf(w, doc);
+          await copied(w);
+          await days(w, 1);
+          w.run("remove", { id: doc });
+          for (let i = 0; i < 80 && !w.ops.length; i++) {
+            await w.pass(DAY / 2);
+            await w.alarm();
+          }
+          expect(w.ops.map((o) => o.kind)).toEqual(["delete"]);
+          if (dead) w.kill();
+          again(w, id);
+          await w.end(0, "done");
+          w.check("landed");
+          expect(objects(w)).toEqual(w.rows().filter((r) => !isOld(r)).map((r) => r.key));
+          await days(w, 33);
+          expect(w.rows()).toMatchObject([{ id, state: "stored", refcount: 1 }]);
+          w.check("the end");
+        }));
+
+      for (const state of ["stored", "local"])
+        it(`a restore to when the document was alive, its row ${state}`, () => world(async (w) => {
+          const doc = large(w);
+          const id = bodyOf(w, doc);
+          if (state === "stored") await copied(w);
+          const alive = now(w);
+          expect(alive.needs).toHaveLength(state === "stored" ? 1 : 0);
+          w.run("remove", { id: doc });
+          again(w, id);
+          await days(w, 5);
+          await w.sweep();
+          await days(w, 1);
+          expect(last(w).skipped).toEqual([]);
+          await restore(w, alive);
+          expect(w.all()).toEqual([id]);
+          await days(w, 40);
+          await w.sweep();
+          await days(w, 1);
+          w.check("the end");
+          expect(objects(w)).toEqual(w.rows().map((r) => r.key));
+        }));
+
+      it("a sweep between the upload and the row; an upload that is half a day old", () => world(async (w) => {
+        const doc = large(w);
+        const id = bodyOf(w, doc);
+        await copied(w);
+        w.run("remove", { id: doc });
+        await days(w, 33);
+        const key = w.upload(id);
+        await w.pass(DAY / 2 - 1000);
+        await w.sweep();
+        expect([last(w).young, last(w).deleted]).toEqual([1, 0]);
+        await w.pass(2000);
+        expect(w.importRows(new Map([[id, key]]))).toEqual([id]);
+        again(w, id);
+        await days(w, 2);
+        await w.sweep();
+        await days(w, 0.1);
+        expect(objects(w)).toEqual(w.rows().map((r) => r.key));
+        w.check("the end");
+      }));
+    });
+
+    it("a put that lands after its row was collected: the sweep takes the object, a day later", () => world(async (w) => {
+      const id = large(w);
+      await w.settle();
+      w.kill();
+      w.run("remove", { id });
+      await w.settle();
+      const orphan = w.ops.find((o) => o.orphan())!;
+      for (let i = 0; i < 70; i++) {
+        for (let j; (j = w.ops.findIndex((o) => o !== orphan)) >= 0; ) await w.end(j, "done");
+        await w.pass(DAY / 2);
+        await w.alarm();
+      }
+      expect([w.rows(), objects(w), w.ops]).toEqual([[], [], [orphan]]);
+      await w.end(0, "done");
+      await w.sweep();
+      expect([last(w).young, objects(w).length]).toEqual([1, 1]);
+      await days(w, 1.1);
+      await w.sweep();
+      await days(w, 0.1);
+      expect(objects(w)).toEqual([]);
+    }));
+  });
+
+  // (In three parts: each is some seconds here, and CI is slower.)
+  for (const part of [0, 1, 2])
+    it(`in random histories of writes, answers of R2, kills, restores, imports, sweeps and waits (${part + 1}/3)`, async () => {
+      const sum = { blobsCopied: 0, blobsCollected: 0, imported: 0, replaced: 0, kills: 0, late: 0, restored: 0, swept: 0, held: 0 };
+      for (let seed = 20 * part + 1; seed <= 20 * part + 20; seed++) {
+        await runInDurableObject(shardStub(`blob-model-${seed}-${crypto.randomUUID()}`), async (_i, state) => {
+          const r = await play(state, seed, 100);
+          for (const k of Object.keys(sum) as Array<keyof typeof sum>) sum[k] += r[k];
+        });
+      }
+      // It went everywhere.
+      const least = { blobsCopied: 250, blobsCollected: 100, imported: 100, replaced: 10, kills: 80, late: 20, restored: 15, swept: 5, held: 10 };
+      expect(Object.entries(least).filter(([k, n]) => sum[k as keyof typeof sum] < n), JSON.stringify(sum)).toEqual([]);
+    }, 60_000);
 });

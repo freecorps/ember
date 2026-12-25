@@ -2,7 +2,8 @@
 // kill at each step of it leaves, the collection likewise, and what `ctx.blobs` and the URLs answer before and after. The orders
 // of all this are test/blob-model.test.ts, and the cuts inside the two transactions test/turn-guard.test.ts.
 import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { actionGeneric as action, BlobBodies, BLOBS_DDL, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, unsafeRef, v } from "@freecorps/ember-server";
+import { actionGeneric as action, BlobBodies, BLOBS_DDL, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, restoresPrefix, unsafeRef, v, type ImportBody } from "@freecorps/ember-server";
+import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { BLOB_MOVER } from "../src/blobs.ts";
 import { setEmberConfig } from "../src/config.ts";
@@ -16,7 +17,7 @@ const { crons: _c, triggers: _t, ...base } = config;
 const app: EmberConfig = {
   ...base,
   app: defineApp({}),
-  schema: defineSchema({ unfinishedBlobs: true, tables: { pages: defineTable({ html: v.blob() }), files: defineTable({ file: v.file() }) } }),
+  schema: defineSchema({ tables: { pages: defineTable({ html: v.blob() }), files: defineTable({ file: v.file() }) } }),
   functions: {
     t: {
       save: mutation({ args: { html: v.blob() }, handler: ((ctx: any, a: any) => ctx.db.insert("pages", a)) as never }),
@@ -51,12 +52,12 @@ const call = async (kind: "query" | "mutation" | "action", shard: string, fn: st
   return r.value;
 };
 
-type Bucket = { put(key: string, bytes: Uint8Array, o?: object): Promise<unknown>; delete(keys: string[]): Promise<unknown>; get(key: string): Promise<unknown> };
+type Bucket = { put(key: string, bytes: Uint8Array, o?: object): Promise<unknown>; delete(keys: string[]): Promise<unknown>; get(key: string): Promise<unknown>; list(o: { prefix: string }): Promise<unknown> };
 type Inst = Pick<Shard, "alarm" | "inspect"> & { env: Record<string, unknown>; refused: unknown; blobs: { copyAt: number | null; due: unknown }; armAlarm(): void };
 const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 const real = env.EMBER_FILES as unknown as Bucket;
 /** From now until it dies, the shard's R2 is this one. */
-const bucket = (shard: string, b: Partial<Bucket>) => inside(shard, (i) => void (i.env = { ...i.env, EMBER_FILES: { put: (...a: Parameters<Bucket["put"]>) => real.put(...a), delete: (k: string[]) => real.delete(k), get: (k: string) => real.get(k), ...b } }));
+const bucket = (shard: string, b: Partial<Bucket>) => inside(shard, (i) => void (i.env = { ...i.env, EMBER_FILES: { put: (...a: Parameters<Bucket["put"]>) => real.put(...a), delete: (k: string[]) => real.delete(k), get: (k: string) => real.get(k), list: (o: { prefix: string }) => real.list(o), ...b } }));
 /** The shard's object dies, with what it had in memory. */
 const kill = (shard: string) => shardStub(shard).restoreAbort().catch(() => undefined);
 const never = () => new Promise<never>(() => undefined);
@@ -66,6 +67,16 @@ const rows = (shard: string) =>
     waiting: Number(s.storage.sql.exec("SELECT count(*) AS n FROM _ember_blobs_new").one().n),
     kept: Number(s.storage.sql.exec("SELECT count(*) AS n FROM _ember_blobs_kept").one().n),
   }));
+/** `f` with the clock `ms` ahead, for the Worker and the shard. The clock is set back here: a turn whose object dies never gets to it. */
+const ahead = async <T>(ms: number, f: () => Promise<T>): Promise<T> => {
+  const now = Date.now;
+  const spy = vi.spyOn(Date, "now").mockImplementation(() => now.call(Date) + ms);
+  try {
+    return await f();
+  } finally {
+    spy.mockRestore();
+  }
+};
 const until = <T>(f: () => T | Promise<T>) => expect.poll(f, { timeout: 10_000 });
 const copied = (shard: string) => until(() => rows(shard)).toMatchObject({ files: [{ state: "stored" }], waiting: 0 });
 const inR2 = async (shard: string, id: string) => (await env.EMBER_FILES.get(blobKey(shard, id)))?.text() ?? null;
@@ -168,17 +179,7 @@ describe("the copy", () => {
 
 describe("the collection", () => {
   /** An alarm turn, `ms` from now. */
-  const alarmIn = (shard: string, ms: number) =>
-    inside(shard, async (i) => {
-      const now = Date.now;
-      const at = now() + ms;
-      Date.now = () => at;
-      try {
-        await i.alarm();
-      } finally {
-        Date.now = now;
-      }
-    });
+  const alarmIn = (shard: string, ms: number) => ahead(ms, () => inside(shard, (i) => i.alarm()));
   const gone = async (b: Partial<Bucket> = {}, html: unknown = BIG) => {
     const shard = await withBucket({});
     const { id, blob } = await save(shard, html);
@@ -268,15 +269,252 @@ describe("the collection", () => {
     await alarmIn(shard, GRACE + HOUR);
     expect([(await rows(shard)).files, await inR2(shard, blob.id)]).toEqual([[], null]);
   });
+});
 
-  it("the sweep of files without a row leaves bodies alone", async () => {
+describe("the sweep, and a restore", () => {
+  const DAY = 24 * 3_600_000;
+  type Sweep = { deleted: number; orphans: Array<{ key: string }>; skipped: Array<{ shard: string; code: string; message: string }> };
+  const post = async (path: string, body: object) =>
+    (await (await fetch(`/api/_ember/${path}`, { method: "POST", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, body: JSON.stringify(body) })).json()) as { ok: boolean; value: any };
+  /** What a sweep of the bucket says of `shard`. */
+  const sweep = async (shard: string, ms: number, o: object = { delete: true, graceMs: 0 }): Promise<{ deleted: string[]; skipped: Sweep["skipped"] }> => {
+    const deleted: string[] = [];
+    const skipped: Sweep["skipped"] = [];
+    await ahead(ms, async () => {
+      for (let cursor: string | null = null; ; ) {
+        const page = (await post("files/orphans", { ...o, cursor })).value as Sweep & { cursor: string | null; done: boolean };
+        deleted.push(...page.orphans.map((x) => x.key).filter((k) => k.startsWith(blobKey(shard, ""))));
+        skipped.push(...page.skipped.filter((x) => x.shard === shard));
+        if (page.done) break;
+        cursor = page.cursor;
+      }
+    });
+    return { deleted, skipped };
+  };
+  const marks = async (shard: string) => (await env.EMBER_FILES.list({ prefix: restoresPrefix(shard) })).objects.length;
+  const UNDO = "00000001-ffffffff-00005119-0123456789abcdef0123456789abcdef";
+  /** Local workerd has no point-in-time recovery: the restore is scheduled here, and `restart` leaves what one does. */
+  const prepare = async (shard: string, at: (marks: number) => void = () => undefined) => {
+    await inside(shard, (_i, state) => void Object.assign(state.storage, { onNextSessionRestoreBookmark: async () => (at(await marks(shard)), UNDO) }));
+    const rows = await shardStub(shard).bookmarks(shard);
+    const p = await shardStub(shard).restorePrepare(shard, rows[0]!.bookmark, "t");
+    return { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: rows[0]!.bookmark, label: "t" };
+  };
+  const restart = async (shard: string) => {
+    await inside(shard, (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'"));
+    await kill(shard);
+  };
+
+  it("an object that no row names goes after a day, and one with a row stays, whatever its age", async () => {
     const shard = fresh();
     const { blob } = await save(shard);
+    const small = await save(shard, "small");
+    await until(() => rows(shard)).toMatchObject({ waiting: 0 });
+    const lost = blobKey(shard, "_storage_01J00000000000000000000000");
+    await env.EMBER_FILES.put(lost, "x");
+    expect(await sweep(shard, DAY / 2), "under a day, also when less is asked for").toEqual({ deleted: [], skipped: [] });
+    expect(await sweep(shard, DAY * 1.1, { graceMs: 0 })).toEqual({ deleted: [lost], skipped: [] });
+    expect(await env.EMBER_FILES.head(lost), "a dry run").not.toBeNull();
+    // By name, as the dashboard does.
+    const named = (await ahead(DAY * 1.1, () => post("files/orphans/delete", { graceMs: 0, keys: [lost, blobKey(shard, blob.id), blobKey(shard, small.blob.id)] }))).value;
+    expect([named.deleted.map((x: { key: string }) => x.key), named.refused]).toEqual([[lost], [{ key: blobKey(shard, small.blob.id), reason: "gone" }, { key: blobKey(shard, blob.id), reason: "referenced" }]]);
+    expect(await sweep(shard, 400 * DAY)).toEqual({ deleted: [], skipped: [] });
+    expect([await inR2(shard, blob.id), await env.EMBER_FILES.head(lost)]).toEqual([BIG, null]);
+  });
+
+  it("a restore leaves its mark in R2 before it is scheduled, and nothing goes before the grace is over since it was finished", async () => {
+    const shard = fresh();
+    await save(shard);
     await copied(shard);
-    const admin = { method: "POST", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" } };
-    const r = (await (await fetch("/api/_ember/files/orphans", { ...admin, body: JSON.stringify({ delete: true, graceMs: 0 }) })).json()) as { ok: boolean };
-    expect(r.ok).toBe(true);
-    expect(await inR2(shard, blob.id)).toBe(BIG);
+    const lost = blobKey(shard, "_storage_01J00000000000000000000000");
+    await env.EMBER_FILES.put(lost, "x");
+    let then = -1;
+    const info = await prepare(shard, (n) => (then = n));
+    expect(then, "marks when it was scheduled").toBe(1);
+    expect((await sweep(shard, 2 * DAY)).skipped).toMatchObject([{ code: "restored", message: expect.stringMatching(/pending/) }]);
+    await restart(shard);
+    // Nobody has finished it: the shard hears of it from R2.
+    expect((await sweep(shard, 2 * DAY)).skipped).toMatchObject([{ code: "restored", message: expect.stringMatching(/asked again from \d{4}-/) }]);
+    await ahead(3 * DAY, () => shardStub(shard).restoreFinish(shard, info));
+    expect((await sweep(shard, 3 * DAY + GRACE - 1000)).skipped).toHaveLength(1);
+    expect(await sweep(shard, 3 * DAY + GRACE + 60_000)).toEqual({ deleted: [lost], skipped: [] });
+    // And the next start asks again, and finds nothing new.
+    await kill(shard);
+    expect(await sweep(shard, 3 * DAY + GRACE + 60_000)).toEqual({ deleted: [], skipped: [] });
+    expect(await marks(shard)).toBe(1);
+  });
+
+  it("a restored shard whose collection is due deletes nothing until then", async () => {
+    const shard = fresh();
+    const { id, blob } = await save(shard);
+    await copied(shard);
+    await call("mutation", shard, "drop", { id });
+    const turn = (ms: number) => ahead(ms, () => inside(shard, (i) => i.alarm()));
+    const info = await prepare(shard);
+    await turn(GRACE + DAY);
+    await restart(shard);
+    await turn(GRACE + DAY);
+    expect([(await rows(shard)).files.length, await inR2(shard, blob.id)]).toEqual([1, BIG]);
+    await ahead(GRACE + 2 * DAY, () => shardStub(shard).restoreFinish(shard, info));
+    await turn(2 * GRACE + DAY);
+    expect([(await rows(shard)).files.length, await inR2(shard, blob.id)]).toEqual([1, BIG]);
+    await turn(2 * GRACE + 3 * DAY);
+    expect([(await rows(shard)).files.length, await inR2(shard, blob.id)]).toEqual([0, null]);
+  });
+
+  it("R2 does not take the mark: nothing is scheduled, unless neither the shard nor a state it can go to had a body", async () => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const shard = await withBucket({ put: () => Promise.reject(new Error("R2 failed (test)")) });
+    let scheduled = 0;
+    await expect(prepare(shard, () => scheduled++)).rejects.toThrow(/did not take the mark of this restore.*nothing was scheduled/);
+    expect(scheduled).toBe(0);
+    // It is over: the shard writes, and a later one is no second.
+    await call("mutation", shard, "save", { html: "x" });
+    await bucket(shard, {});
+    await prepare(shard, () => scheduled++);
+    expect([scheduled, await marks(shard)]).toEqual([1, 1]);
+    // In a schema without the field: only a shard that never had a body, in this history or in one that a restore left.
+    const without = async (f: (shard: string) => Promise<void>) => {
+      const other = await withBucket({});
+      await f(other);
+      await bucket(other, { put: () => Promise.reject(new Error("R2 failed (test)")) });
+      await inside(other, (i) => void ((i as unknown as { cfg: EmberConfig }).cfg = { ...app, schema: defineSchema({ tables: { files: defineTable({ file: v.file() }) } }) }));
+      const before = scheduled;
+      const error = await prepare(other, () => scheduled++).then(() => null, (e: Error) => e.message);
+      expect([scheduled - before, await marks(other)]).toEqual([error ? 0 : 1, 0]);
+      return error;
+    };
+    expect(await without(async () => undefined)).toBeNull();
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(await without(async (x) => {
+      const { id } = await save(x, "small");
+      await call("mutation", x, "drop", { id });
+      await inside(x, (_i, s) => void s.storage.sql.exec("DELETE FROM _files"));
+    }), "a body, gone since").toMatch(/nothing was scheduled/);
+    expect(await without((x) => inside(x, (_i, s) => void s.storage.sql.exec("INSERT INTO _ember_rt_meta VALUES ('restore:earlier', '{\"stage\":\"done\",\"at\":1}')"))), "restored before").toMatch(/nothing was scheduled/);
+    log.mockRestore();
+  });
+
+  it("R2 does not list the marks: the sweep of that shard is refused, and the others go on", async () => {
+    const shard = await withBucket({ list: () => Promise.reject(new Error("R2 failed (test)")) });
+    const lost = blobKey(shard, "_storage_01J00000000000000000000000");
+    await env.EMBER_FILES.put(lost, "x");
+    expect((await sweep(shard, 2 * DAY)).skipped).toMatchObject([{ code: expect.any(String), message: expect.stringMatching(/R2 failed/) }]);
+    expect(await env.EMBER_FILES.head(lost)).not.toBeNull();
+    await bucket(shard, {});
+    expect((await sweep(shard, 2 * DAY)).deleted).toEqual([lost]);
+  });
+});
+
+describe("an import and an export", () => {
+  const admin = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> => {
+    const r = await fetch(`/api/_ember/import/${path}`, {
+      method,
+      headers: { authorization: "Bearer admin-secret" },
+      ...(body === undefined ? {} : { body: body instanceof Uint8Array ? (body as Uint8Array<ArrayBuffer>) : encodeJson(body) }),
+    });
+    const text = await r.text();
+    return { status: r.status, body: r.headers.get("content-type")?.includes("json") ? decodeJson(text) : text };
+  };
+  const at = (shard: string, more: Record<string, string | number> = {}) => new URLSearchParams({ shard, blobs: "1", ...more } as Record<string, string>);
+  const upload = async (shard: string, id: string, content: string | Uint8Array) => {
+    const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+    const sha256 = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    return admin("PUT", `body?${at(shard, { id, sha256 })}`, bytes);
+  };
+
+  it("all that `ember export` reads of a shard, `ember import` writes to another: documents, bodies and their URLs", async () => {
+    const [from, to] = [fresh(), fresh()];
+    const big = await save(from);
+    await copied(from);
+    const small = await save(from, "small");
+    // One that waits for its copy is read from the shard.
+    await bucket(from, { put: never });
+    const waits = await save(from, `${BIG}!`);
+    const meta = (await admin("GET", `meta?${at(from)}`)).body.value;
+    expect(meta).toMatchObject({ blobs: 3, files: 0, now: expect.any(Number) });
+    const page = async (table: string) => (await admin("GET", `export?${at(from, { table, after: 0, limit: 100, since: meta.now })}`)).body.value;
+    const docs = (await page("pages")).docs;
+    const rows = (await page("_blobs")).docs as ImportBody[];
+    expect(rows.map((r) => [r.id, r.table, r.text, r.size, r.bytes && new TextDecoder().decode(r.bytes)]).sort()).toEqual(
+      [[big.blob.id, "pages", true, 40_000, undefined], [small.blob.id, "pages", true, 5, "small"], [waits.blob.id, "pages", true, 40_001, undefined]].sort(),
+    );
+
+    expect((await admin("POST", "begin", { shard: to, tables: ["pages"], blobs: true })).status).toBe(200);
+    const first = (await admin("POST", "bodies", { shard: to, rows })).body.value;
+    expect([first.written, [...first.need].sort()]).toEqual([1, [big.blob.id, waits.blob.id].sort()]);
+    const sent = await Promise.all(
+      rows.filter((r) => first.need.includes(r.id)).map(async (r) => {
+        const content = await admin("GET", `body?${at(from, { id: r.id })}`);
+        expect(content).toEqual({ status: 200, body: r.id === big.blob.id ? BIG : `${BIG}!` });
+        return { ...r, key: (await upload(to, r.id, content.body)).body.value.key };
+      }),
+    );
+    expect((await admin("POST", "bodies", { shard: to, rows: sent })).body.value).toEqual({ written: 2, need: [] });
+    expect((await admin("POST", "batch", { shard: to, table: "pages", docs })).body.value).toMatchObject({ written: 3, invalid: [] });
+    const done = (await admin("POST", "finish", { shard: to })).body.value;
+    expect([done.refcounts, done.missingFiles]).toEqual([3, undefined]);
+    for (const [x, html] of [[big, BIG], [small, "small"], [waits, `${BIG}!`]] as const) {
+      const [read, url] = await call("action", to, "read", { id: x.id });
+      expect(read === html).toBe(true);
+      expect(await (await fetch(url)).text()).toBe(html);
+    }
+    expect((await rows_(to)).map((f) => [f.state, f.refcount]).sort()).toEqual([["local", 1], ["stored", 1], ["stored", 1]]);
+  });
+  const rows_ = async (shard: string) => (await rows(shard)).files;
+
+  it("a CLI that does not know bodies is told so, before it exports or imports anything", async () => {
+    const shard = fresh();
+    await save(shard, "x");
+    const asks = [
+      () => admin("GET", `meta?shard=${shard}`),
+      () => admin("GET", `export?shard=${shard}&table=pages`),
+      () => admin("POST", "begin", { shard, tables: ["pages"] }),
+    ];
+    for (const ask of asks) expect(await ask()).toMatchObject({ status: 409, body: { ok: false, error: { code: "BlobsNotUnderstood", message: expect.stringMatching(/update the CLI/) } } });
+    // A shard without a body yet: its schema says that there will be some.
+    expect((await admin("GET", `meta?shard=${fresh()}`)).status).toBe(409);
+  });
+
+  it("a deleted document's body, its delete under way: the import's stays when that lands", async () => {
+    const shard = fresh();
+    const { id, blob } = await save(shard);
+    await copied(shard);
+    const doc = await call("query", shard, "get", { id });
+    await call("mutation", shard, "drop", { id });
+    let land!: () => void;
+    const held = new Promise<void>((ok) => (land = ok));
+    let deleted = 0;
+    await bucket(shard, { delete: async (keys) => (deleted++, await held, real.delete(keys)) });
+    // (Not awaited: it waits for the delete.)
+    const turn = ahead(GRACE + 1000, () => inside(shard, (i) => (void i.alarm(), until(() => deleted).toBe(1))));
+    await turn;
+    const row = { id: blob.id, size: blob.size, text: true, table: "pages", createdAt: 1 };
+    const { key } = (await upload(shard, blob.id, BIG)).body.value;
+    expect((await admin("POST", "bodies", { shard, rows: [{ ...row, key }] })).body.value).toEqual({ written: 1, need: [] });
+    await admin("POST", "begin", { shard, tables: ["pages"], blobs: true });
+    expect((await admin("POST", "batch", { shard, table: "pages", docs: [doc] })).body.value.written).toBe(1);
+    expect((await admin("POST", "finish", { shard })).body.value.missingFiles).toBeUndefined();
+    land();
+    await until(() => env.EMBER_FILES.head(blobKey(shard, blob.id))).toBeNull();
+    expect((await call("action", shard, "read", { id }))[0]).toBe(BIG);
+    expect((await rows_(shard)).map((f) => [f.id.slice(0, 5), f.state, f.refcount]).sort()).toEqual([["_old_", "stored", 0], ["_stor", "stored", 1]]);
+  });
+
+  it("an upload is checked, and is new each time", async () => {
+    const shard = fresh();
+    const { blob } = await save(shard, "x");
+    const id = blob.id;
+    const keys = [await upload(shard, id, "x"), await upload(shard, id, "x")].map((r) => r.body.value.key as string);
+    expect(new Set(keys).size).toBe(2);
+    for (const key of keys) expect(key.startsWith(`${blobKey(shard, id)}/`)).toBe(true);
+    const bad = (query: Record<string, string>, bytes = new Uint8Array(1)) => admin("PUT", `body?${at(shard, { id, sha256: "a".repeat(64), ...query })}`, bytes);
+    expect(await bad({})).toMatchObject({ status: 400, body: { error: { code: "ChecksumMismatch" } } });
+    expect((await bad({ id: "_old_01J00000000000000000000000" })).status).toBe(400);
+    expect((await bad({ sha256: "x" })).status).toBe(400);
+    expect((await bad({}, new Uint8Array(2 * 1024 * 1024 + 1))).status).toBe(413);
+    expect((await admin("GET", `body?${at(shard, { id: "_storage_01J00000000000000000000000" })}`)).status).toBe(404);
+    expect((await admin("POST", "bodies", { shard, rows: ["x"] })).status).toBe(400);
   });
 });
 

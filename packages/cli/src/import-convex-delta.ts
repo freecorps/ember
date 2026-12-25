@@ -15,8 +15,9 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
-import { convexTableNumber, type ForeignIds, type ImportDoc } from "@freecorps/ember-server";
+import { convexTableNumber, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
+import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { AdminClient, finishImport, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
 
@@ -183,7 +184,7 @@ const strip = (v: Record<string, unknown>): Record<string, unknown> => {
 
 /** Upserts and deletes per (shard, table), the last operation per id winning; sent page by page. */
 class Uploader {
-  private readonly ops = new Map<string, Map<string, string | null>>();
+  private readonly ops = new Map<string, Map<string, { doc: string; bodies: OutBody[] } | null>>();
   private readonly begun = new Map<string, number>();
   readonly touched = new Set<string>();
   readonly shards = new Set<string>();
@@ -196,7 +197,10 @@ class Uploader {
   /** What each shard's last `finish` said of files it does not have. */
   private readonly missing = new Map<string, string | null>();
 
-  constructor(admin: AdminClient, foreign: ForeignIds, strict: boolean, log: (l: string) => void) {
+  private readonly manifest: SchemaManifest;
+
+  constructor(admin: AdminClient, manifest: SchemaManifest, foreign: ForeignIds, strict: boolean, log: (l: string) => void) {
+    this.manifest = manifest;
     this.admin = admin;
     this.foreign = foreign;
     this.strict = strict;
@@ -214,7 +218,15 @@ class Uploader {
     let m = this.ops.get(this.key(shard, table));
     if (!m) this.ops.set(this.key(shard, table), (m = new Map()));
     m.delete(doc._id);
-    m.set(doc._id, encodeJson(doc));
+    const taken = takeBodies(this.manifest, table, doc);
+    if (typeof taken !== "string") return void m.set(doc._id, { doc: encodeJson(taken.doc), bodies: taken.bodies });
+    if (this.strict) throw new Error(`invalid document ${doc._id} for ${table}: ${taken}`);
+    this.refused(table, doc._id, shard, taken);
+  }
+
+  private refused(table: string, id: string | null, shard: string, message: string, quiet = false) {
+    this.invalid++;
+    if (!quiet) this.log(`invalid ${table} ${id ?? "?"} (${shard}): ${message}`);
   }
 
   delete(shard: string, table: string, id: string) {
@@ -228,7 +240,7 @@ class Uploader {
   private async begin(shard: string, table: string) {
     const k = this.key(shard, table);
     if (this.begun.get(k) === this.version) return;
-    await this.admin.call("POST", "/api/_ember/import/begin", { shard, foreignIds: this.foreign, tables: [table] });
+    await this.admin.call("POST", "/api/_ember/import/begin", { shard, foreignIds: this.foreign, tables: [table], blobs: true });
     this.begun.set(k, this.version);
   }
 
@@ -241,13 +253,16 @@ class Uploader {
       this.touched.add(shard);
       let docs: string[] = [];
       let deletes: string[] = [];
+      let bodies: OutBody[] = [];
       let bytes = 0;
       const send = async () => {
         if (!docs.length && !deletes.length) return;
+        // Before the documents that name them.
+        await sendBodies(this.admin, shard, bodies);
+        bodies = [];
         const body = `{"shard":${JSON.stringify(shard)},"table":${JSON.stringify(table)},${this.strict ? '"strict":true,' : ""}"docs":[${docs.join(",")}],"deletes":${JSON.stringify(deletes)}}`;
         const r = await this.admin.call<{ written: number; invalid: Array<{ id: string | null; message: string }> }>("POST", "/api/_ember/import/batch", new TextEncoder().encode(body), { "content-type": "application/json" });
-        this.invalid += r.invalid.length;
-        for (const x of r.invalid.slice(0, 5)) this.log(`invalid ${table} ${x.id ?? "?"} (${shard}): ${x.message}`);
+        r.invalid.forEach((x, i) => this.refused(table, x.id, shard, x.message, i >= 5));
         docs = [];
         deletes = [];
         bytes = 0;
@@ -255,8 +270,9 @@ class Uploader {
       for (const [id, enc] of m) {
         if (enc === null) deletes.push(id);
         else {
-          docs.push(enc);
-          bytes += enc.length;
+          docs.push(enc.doc);
+          bodies.push(...enc.bodies);
+          bytes += enc.doc.length;
         }
         if (docs.length + deletes.length >= 500 || bytes >= 1_500_000) await send();
       }
@@ -315,7 +331,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       setMeta("numbers", JSON.stringify(numbers));
       return true;
     };
-    const up = new Uploader(new AdminClient(o.target), foreign(), !!o.strict, log);
+    const up = new Uploader(new AdminClient(o.target), manifest, foreign(), !!o.strict, log);
     const report: ConvexDeltaReport = {
       snapshot: { done: false, documents: 0, skipped: 0, orphans: 0 },
       deltas: { upserts: 0, deletes: 0, moved: 0, ignored: 0, orphans: 0, rounds: 0 },

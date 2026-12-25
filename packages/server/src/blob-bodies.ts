@@ -121,6 +121,9 @@ export type DueBody = { id: string; key: string; zeroSince: number; /** Its obje
 /** A body as it is kept: with its bytes when this shard has them, else R2 does. */
 export type StoredBody = { key: string; text: boolean; size: number; bytes: Uint8Array | null };
 
+/** A statement takes 100 values at most. */
+const KEYS_PER_READ = 90;
+
 const asBytes = (x: unknown): Uint8Array => (x instanceof Uint8Array ? x : new Uint8Array(x as ArrayBuffer));
 
 /** The bodies of a shard. Each of `copied` and `collected` belongs in one transaction, the caller's. */
@@ -214,6 +217,20 @@ export class BlobBodies {
       if (this.rows(`DELETE FROM ${q(BLOBS_NEW)} WHERE "id" = ? RETURNING 1 AS x`, b.id).length) this.freed(Number(r.size));
     }
     return n;
+  }
+
+  /**
+   * Which of these objects no row names, whatever its state (the sweep). No row gets such a key later: a body has a new one,
+   * and only the collector takes away a row that had one (docs/design/blob-fields.md §7).
+   */
+  withoutRow(keys: readonly string[]): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < keys.length; i += KEYS_PER_READ) {
+      const some = keys.slice(i, i + KEYS_PER_READ);
+      const has = new Set(this.rows(`SELECT "key" FROM ${q(FILES_TABLE)} WHERE "key" IN (${some.map(() => "?").join(", ")})`, ...some).map((r) => r.key));
+      out.push(...some.filter((k) => !has.has(k)));
+    }
+    return out;
   }
 
   /** The body `id`; null for one that is not here any more, and for a file's id. */

@@ -1,9 +1,6 @@
 // Blob fields (`v.blob()`, docs/design/blob-fields.md): bodies too large for their row. A document holds `{ id, size }`; the
 // bytes go into this shard's SQLite in the transaction of the mutation that wrote them. A blob has a row in `_files` (its
 // size, its count of references) in a state of its own, so it is never a file: nothing that works on files names that state.
-//
-// Unfinished (#244): no body leaves the shard yet and none is collected, so `defineSchema` refuses the kind unless it is
-// told `unfinishedBlobs`.
 
 import { shapeAtPath, type BlobRef, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { wellFormed } from "./directory.ts";
@@ -35,10 +32,10 @@ export const BLOBS_KEPT = "_ember_blobs_kept";
 /** The two tables, as each is made. One without the other is what a cut left. */
 export const BLOBS_DDL: readonly string[] = [BLOBS_NEW, BLOBS_KEPT].map((t) => `CREATE TABLE IF NOT EXISTS ${q(t)} ("id" TEXT PRIMARY KEY, "bytes" BLOB NOT NULL) STRICT, WITHOUT ROWID`);
 /** The table a blob was first written in, for the numbers per table of the dashboard. */
-const TABLE_COLUMN = "tbl";
+export const TABLE_COLUMN = "tbl";
 
 export const TEXT_TYPE = "text/plain;charset=utf-8";
-const BYTES_TYPE = "application/octet-stream";
+export const BYTES_TYPE = "application/octet-stream";
 
 // ------------------------------------------------------------------------------------------------ positions
 
@@ -254,6 +251,16 @@ function contentOf(x: string | Uint8Array | ArrayBuffer, path: string): NewBlob 
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
 
+/** Makes what a shard without bodies does not have: the two tables, and the column of `_files`. Whether something was not there. */
+export function makeBlobTables(exec: Exec): boolean {
+  const column = exec(`SELECT 1 AS x FROM pragma_table_info('${FILES_TABLE}') WHERE "name" = '${TABLE_COLUMN}'`).length > 0;
+  const tables = exec(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN ('${BLOBS_NEW}', '${BLOBS_KEPT}')`).length === 2;
+  if (column && tables) return false;
+  if (!column) exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
+  for (const s of BLOBS_DDL) exec(s);
+  return true;
+}
+
 /** The blobs of a shard, over the exec of a transaction. Synchronous; the caller owns the transaction. */
 export class BlobStore {
   /** The content of the write that is running, by the id each got: `prepare` makes it, `count` writes it. */
@@ -377,11 +384,7 @@ export class BlobStore {
     try {
       return run();
     } catch (e) {
-      const column = this.exec(`SELECT 1 AS x FROM pragma_table_info('${FILES_TABLE}') WHERE "name" = '${TABLE_COLUMN}'`).length > 0;
-      const tables = this.exec(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN ('${BLOBS_NEW}', '${BLOBS_KEPT}')`).length === 2;
-      if (column && tables) throw e;
-      if (!column) this.exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
-      for (const s of BLOBS_DDL) this.exec(s);
+      if (!makeBlobTables(this.exec)) throw e;
       return run();
     }
   }

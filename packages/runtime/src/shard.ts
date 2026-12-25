@@ -41,6 +41,8 @@ import {
   type StuckPage,
   type ForeignIds,
   type ImportBatchResult,
+  type ImportBodiesResult,
+  type ImportBody,
   type ImportFileRow,
   type ImportFinishResult,
   type ImportHashPage,
@@ -129,8 +131,8 @@ import {
   type ServerMessage,
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
-import { BlobMover, type BlobBucket } from "./blobs.ts";
-import { blobUrlsFromEnv, fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
+import { BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
+import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, singletonScope, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
@@ -145,7 +147,7 @@ import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BlobBodies, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BlobBodies, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -1130,6 +1132,8 @@ class DirFenceRefused extends Error {
 }
 /** Each pre-restore fence attempt's deadline (review A m5): "unreachable" is decided in bounded time (EE13). */
 const FENCE_ATTEMPT_MS = 2_000;
+/** `_ember_rt_meta` key prefix + a restore's nonce: when this database first heard of it from R2 (`BlobRestores`). */
+const BLOB_RESTORED = "blob_restored:";
 /** `Shard.restoring` between a `restorePrepare`'s reservation and its schedule (catalog §4.6, F6): never a nonce. */
 const RESTORE_RESERVED = "\u0000reserved";
 
@@ -1411,6 +1415,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.blobs = new BlobMover({
       bodies: this.bodies,
       backlog: blobBacklog,
+      restores: this.blobRestores,
       bucket: () => (r2BucketOf(this.env) as BlobBucket | undefined) ?? null,
       mayWrite: () => !this.refused && !this.readOnlyStop,
       transaction: (fn) => this.driver.transaction(fn),
@@ -9433,8 +9438,40 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     throw new EmberError("Unavailable", `directory_unavailable: the shard catalog's directory root did not record this restore of ${REPLICATED_SOURCE} after 3 attempts (${errInfo(last, "Error").message}); nothing was scheduled, retry`, { reason: "directory" } satisfies UnavailableData);
   }
 
+  private readonly blobRestores: BlobRestores = {
+    prefix: () => restoresPrefix(this.shardName!),
+    mayHaveBlobs: () => this.mayHaveBlobs(),
+    pending: () => this.restoring !== null,
+    heard: (nonces, now) => {
+      for (const n of nonces) if (this.getMeta(`restore:${n}`) === null && this.getMeta(BLOB_RESTORED + n) === null) this.setMeta(BLOB_RESTORED + n, stringify({ at: now }));
+    },
+    lastAt: () => {
+      const known = this.driver
+        .exec("SELECT v FROM _ember_rt_meta WHERE (k >= 'restore:' AND k < 'restore;') OR (k >= 'blob_restored:' AND k < 'blob_restored;')")
+        .rows.map((r) => parse(String(r.v)) as { at: number; stage?: RestoreOutcome["stage"] });
+      // One that `failed` brought nothing back.
+      const at = known.filter((r) => r.stage !== "failed").map((r) => r.at);
+      return at.length ? Math.max(...at) : null;
+    },
+  };
+
+  /**
+   * Whether this shard, or a state that it can be restored to, may have a body. The tables of bodies are made with the first one and never
+   * dropped, so without them no earlier state of this history had one. A shard that was restored has another history too: it does not know that one.
+   */
+  private mayHaveBlobs(): boolean {
+    if (Object.values(this.cfg.schema.manifest.tables).some((t) => blobFields(t.document).length > 0)) return true;
+    try {
+      return this.bodies.isWaiting() !== null || this.blobRestores.lastAt() !== null;
+    } catch {
+      // Tables of a newer runtime.
+      return true;
+    }
+  }
+
   /** The next instance starts at `bookmark`. In this isolate, it starts with empty tables of projections (`bootCurrent`). */
   private async scheduleRestore(bookmark: string, nonce: string): Promise<string> {
+    await this.blobs.markRestore(nonce);
     const undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
     if (this.isReplicatedSource) restoredInIsolate.set(this.ctx.id.toString(), nonce);
     return undo;
@@ -9608,6 +9645,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private setRestoreOutcome(nonce: string, o: RestoreOutcome): void {
     this.setMeta(`restore:${nonce}`, stringify(o));
+    this.blobs.restored();
   }
 
   /**
@@ -9856,10 +9894,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return { ok: false, code: "Unavailable", message: `ember: ${this.shardName} is not in ${REPLICATED_SOURCE}'s shard catalog yet (its registration failed); nothing was imported, retry` };
   }
 
-  async importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<FileResult<{ converted: string[] }>> {
+  /**
+   * A caller that does not say `blobs` knows nothing of `v.blob()` bodies (a CLI from before them): what it exported would look whole
+   * without them, and what it imported would name bodies that are not there.
+   */
+  private blobsUnknown(o: { blobs?: boolean } | undefined): void {
+    if (o?.blobs !== true && this.engine.importer.hasBlobs()) throw new EmberError("BlobsNotUnderstood", `${this.shardName} has v.blob() fields, whose bodies this version of the ember CLI would leave out: update the CLI (@freecorps/ember-cli) and repeat`);
+  }
+
+  async importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[]; blobs?: boolean }): Promise<FileResult<{ converted: string[] }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    const r = this.importOp(shard, true, () => this.engine.importer.begin(o));
+    const r = this.importOp(shard, true, () => (this.blobsUnknown(o), this.engine.importer.begin(o)));
     if (r.ok) this.holdForImport();
     if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are in classic storage from here on.
@@ -9930,11 +9976,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
+  /** The bodies of `v.blob()` fields. `objects`: what the bucket has under their keys. */
+  async importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>): Promise<FileResult<ImportBodiesResult>> {
+    const gated = await this.importGate(shard);
+    if (gated) return gated;
+    this.holdForImport();
+    const maxAgeMs = Math.min(IMPORT_OBJECT_MS, this.bodies.graceMs);
+    const r = this.importOp(shard, true, () => {
+      const out = this.engine.importer.bodies(rows, { objects, maxAgeMs });
+      this.blobs.imported();
+      return out;
+    }, () => true);
+    if (!r.ok) {
+      this.blobs.imported();
+      if (this.due.needsArm) this.armAlarm();
+    }
+    return r;
+  }
+
   /** Derived state after the batches; staged indexes are filled by the alarm's backfill. */
   async importFinish(shard: string): Promise<FileResult<ImportFinishResult>> {
     const r = this.importOp(shard, true, () => {
       const written = this.engine.importer.touched();
       const out = this.engine.importer.finish();
+      this.blobs.changed();
       // With the staged indexes: nothing else would fill them.
       if (out.staged.length) this.setMeta("backfill", "1");
       // The aggregates are other ones now, also where a row was sent since the last batch: after a pause longer than the hold.
@@ -9948,6 +10013,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return out;
     }, () => true);
     if (!r.ok) {
+      this.blobs.changed();
       this.due.resetStore();
       this.lastArmed = undefined;
       this.resetAlarmCache();
@@ -9961,12 +10027,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.importOp(shard, false, () => this.engine.importer.hash(table, after, limit));
   }
 
-  async importMeta(shard: string): Promise<FileResult<ImportMeta>> {
-    return this.importOp(shard, false, () => this.engine.importer.describe());
+  async importMeta(shard: string, o?: { blobs?: boolean }): Promise<FileResult<ImportMeta>> {
+    return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.describe()));
   }
 
-  async importExport(shard: string, table: string, after: number, limit: number): Promise<FileResult<ImportExportPage>> {
-    return this.importOp(shard, false, () => this.engine.importer.page(table, after, limit));
+  async importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; since?: number }): Promise<FileResult<ImportExportPage>> {
+    return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.page(table, after, limit, o?.since)));
   }
 
   /**
@@ -10104,6 +10170,32 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.fileOp(shard, () => this.files.orphans(keys, claim, Date.now()), true, false, (out) => out.some((o) => o.id !== null));
   }
 
+  /**
+   * The same for the objects of bodies (`b/` keys): which no row names. Without a claim, since no row gets one of these keys later. Refused
+   * with `restored` until the shard has gone the whole grace without a restore: undoing one may bring such a row back.
+   */
+  async blobOrphans(shard: string, keys: string[]): Promise<FileResult<string[]>> {
+    if (!Array.isArray(keys) || keys.length > 1000) return { ok: false, code: "ValidationError", message: "blobOrphans: keys must be an array of at most 1000 keys" };
+    this.setShardName(shard);
+    const bucket = r2BucketOf(this.env) as BlobBucket | undefined;
+    const stop = () => (this.readOnlyStop ? { ok: false as const, code: this.readOnlyStop.code, message: this.readOnlyStop.message } : null);
+    const refused = stop();
+    if (refused) return refused;
+    if (!bucket) return { ok: false, code: "StorageError", message: "storage is not configured (no EMBER_FILES bucket binding)" };
+    let until: number;
+    try {
+      until = await this.blobs.restoreHold(bucket);
+    } catch (e) {
+      const { code, message } = errorInfo(e);
+      return { ok: false, code, message };
+    }
+    if (until > 0) {
+      const when = until === Number.POSITIVE_INFINITY ? "a restore of it is pending" : `it was restored, and that may be undone: asked again from ${new Date(until).toISOString()}, it answers`;
+      return { ok: false, code: "restored", message: `the objects of v.blob() bodies of ${shard} stay for now: ${when}` };
+    }
+    return stop() ?? this.fileOp(shard, () => this.bodies.withoutRow(keys.filter((k) => parseBlobKey(k)?.shard === shard)), true, true);
+  }
+
   /** Rows stuck short of `ready` (admin `files/stuck`): `_files` bookkeeping only, like the orphan sweep. */
   async fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>> {
     const now = Date.now();
@@ -10233,6 +10325,7 @@ export const SHARD_ENTRY_POINTS = [
   "importBegin",
   "importBatch",
   "importFiles",
+  "importBodies",
   "importFinish",
   "importHash",
   "importMeta",
@@ -10247,6 +10340,7 @@ export const SHARD_ENTRY_POINTS = [
   "fileUrl",
   "blobRead",
   "blobUrl",
+  "blobOrphans",
   "fileRegister",
   "fileGenerateUpload",
   "fileOrphans",
