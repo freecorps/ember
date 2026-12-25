@@ -26,7 +26,16 @@ describe("KeyValuePendingStorage", () => {
     await p.load();
     await Promise.all([p.put(rec("a")), p.put(rec("b")), p.put(rec("c")), p.remove("a"), p.put(rec("b"))]);
     expect(writes).toHaveLength(1);
-    expect((await p.load()).map((r) => r.mid)).toEqual(["c", "b"]);
+    expect((await p.load()).map((r) => r.mid)).toEqual(["b", "c"]);
+  });
+
+  it("a record that is stored again keeps its place, as in the other storages: a restart sends the calls in the order they were made", async () => {
+    const { kv } = store();
+    const p = new KeyValuePendingStorage(kv);
+    for (const mid of ["a", "b", "c"]) await p.put(rec(mid));
+    await p.put({ ...rec("a"), identity: { subject: "ana" } } as PendingMutationRecord);
+    const again = await new KeyValuePendingStorage(kv).load();
+    expect(again.map((r) => [r.mid, r.identity?.subject])).toEqual([["a", "ana"], ["b", undefined], ["c", undefined]]);
   });
 
   it("with an async store, changes made while a write runs go out together in the next one", async () => {

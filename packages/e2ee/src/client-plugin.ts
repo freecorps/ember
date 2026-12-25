@@ -546,6 +546,9 @@ export class E2eeClient {
     return () => this.listeners.delete(cb);
   };
 
+  /** @internal The envelopes of this session's calls that the server refused: they were not written (`/offline`). */
+  readonly refused = new WeakSet<object>();
+
   /** Called on every lock, with why (`multiTab` broadcasts it). */
   onLock(cb: (reason: E2eeLockReason) => void): () => void {
     this.lockListeners.add(cb);
@@ -1333,10 +1336,11 @@ export class E2eeClient {
    */
   private retry(m: { fn: string; shard: string; args: Record<string, unknown> }, e: Error): Promise<Record<string, unknown>> | undefined {
     const n = TRIES.get(m.args);
+    const env = m.args._e2ee;
+    if (isE2eeEnvelope(env)) this.refused.add(env);
     const id = this.o.manifest.functions[m.fn]?.id;
     const other = (e as { data?: { id?: unknown } }).data?.id;
     if (n === undefined || n >= MAX_ID_RETRIES || id === undefined || (e as { code?: unknown }).code !== "DocumentExists" || (typeof other === "string" && other !== m.args[id])) return undefined;
-    const env = m.args._e2ee;
     const docId = m.args[id];
     // The refused envelope's opened fields (cached when it was sealed) are of a document that never existed: out.
     if (isE2eeEnvelope(env) && typeof docId === "string") this.cache.delete(cacheKey({ shard: m.shard, table: this.o.manifest.functions[m.fn]!.table, docId }, env));
