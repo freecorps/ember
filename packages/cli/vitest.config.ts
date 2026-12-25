@@ -47,6 +47,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-catch-names.test.ts": 50,
   "test/migrate-own-cache.test.ts": 40,
   "test/migrate-after-catch.test.ts": 25,
+  "test/migrate-kept-then.test.ts": 15,
   "test/migrate-one-load.test.ts": 20,
   "test/migrate-list-members.test.ts": 17,
   "test/migrate-states-beside.test.ts": 95,
