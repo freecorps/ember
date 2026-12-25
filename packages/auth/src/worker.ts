@@ -1411,10 +1411,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async #idFloors(): Promise<void> {
       const { sql, transaction } = this.#db;
       let field: string | null = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        field = /^([0-9a-f]+)-/i.exec(await this.ctx.storage.getCurrentBookmark())?.[1] ?? null;
+        // (Nothing is served until this ends: 2 s for it, as in the runtime's `generationOf`.)
+        const bookmark = await Promise.race([this.ctx.storage.getCurrentBookmark(), new Promise<null>((r) => (timer = setTimeout(() => r(null), 2_000)))]);
+        field = /^([0-9a-f]+)-/i.exec(bookmark ?? "")?.[1] ?? null;
       } catch {
         // `null`: it cannot be read (`stepsOf`).
+      } finally {
+        clearTimeout(timer);
       }
       const skipped = transaction(() => bootIdFloors(sql, this.options, triggersCurrent(sql, idFloorDDL(this.options)), field));
       if (skipped) console.warn("ember: auth: this object may have been restored to an earlier time, so its integer ids go on after a gap: none that was given since is given again");

@@ -118,6 +118,6 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   out.push("1. `ember.json` at the project root (`ember init` creates one) with `\"functionsDir\"` pointing at the converted folder.");
   out.push("2. `ember codegen`, then `tsc --noEmit` (or `ember migrate convex --verify`): each remaining error is a place listed above or an API difference.");
   out.push("3. Leftover `await`s on values that are no longer Promises: typescript-eslint `@typescript-eslint/await-thenable` lists them.");
-  out.push("4. Data: `ember import convex` (PLAN §22 L4); tests: `@freecorps/ember-testing/convex-test` (L8).", "");
+  out.push("4. Data: `ember import convex` (PLAN §22 L4); tests: those in this folder are converted, and `ember migrate convex-client` converts those beside it (`@freecorps/ember-testing/convex-test`, L8).", "");
   return out.join("\n");
 }
