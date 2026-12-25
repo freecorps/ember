@@ -5,6 +5,7 @@
  * references and cascades, one member row per person and organization.
  */
 import { generateId } from "@better-auth/core/utils/id";
+import { canonicalInteger } from "@freecorps/ember-server";
 import type { BetterAuthOptions } from "better-auth";
 import { APIError } from "better-auth/api";
 import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds, type ColumnSpec, type SqlLike, type TableSpec } from "./ddl.ts";
@@ -49,6 +50,12 @@ const compare = (a: unknown, b: unknown): number => {
 };
 
 const equal = (field: string, value: unknown): Filter[number] => ({ field, operator: "eq", value: value as Value, test: (doc) => doc[field] === value });
+
+/** With integer ids: a row's id or another's, a number in the table and text for everybody else, as in the `auth:*` tables. */
+const isIntegerId = (c: ColumnSpec) => c.sqlType === "INTEGER" && (c.kind === undefined || c.kind === "string");
+
+/** With integer ids: the highest that a row of the table ever had, above which the next one is numbered, as the Auth object's (`id-floor.ts`). */
+export const highestId = (sql: SqlLike, table: string): number => Number(sql.exec(`SELECT MAX("id") AS id FROM ${CREATED} WHERE "tbl" = ?`, table).toArray()[0]?.id ?? 0);
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 const list = (of: string, x: unknown) => Array.isArray(x) && x.every((e) => typeof e === of);
@@ -158,7 +165,7 @@ export class AuthTestStore {
       const t = this.byKey(key)!;
       const row = this.sql.exec(`SELECT * FROM ${q(t.name)} WHERE "id" = ?`, id).toArray()[0];
       if (!row) return null;
-      const out: Row = { id: row.id };
+      const out: Row = { id: String(row.id) };
       for (const c of t.columns) {
         if (c.name === "id") continue;
         const x = this.decode(c, row[c.name]);
@@ -177,7 +184,7 @@ export class AuthTestStore {
     const notes = this.sql.exec(`SELECT kind, id FROM ${NOTES}`).toArray();
     if (notes.length) this.sql.exec(`DELETE FROM ${NOTES}`);
     const users = notes.filter((n) => n.kind === "user");
-    return { user: users.length > 0, alone: users.some((n) => this.byId(this.byKey("user")!, n.id) && !this.isMember(n.id)), session: notes.length > users.length };
+    return { user: users.length > 0, alone: users.some((n) => this.byId(this.byKey("user")!, String(n.id)) && !this.isMember(n.id)), session: notes.length > users.length };
   }
 
   private isMember(userId: unknown): boolean {
@@ -217,6 +224,7 @@ export class AuthTestStore {
       if (value === undefined) continue;
       const c = this.column(at, t, name);
       if (c.kind === "date" && typeof value === "number" && !Number.isInteger(value)) throw new Error(`${at}: ${t.name}.${name}: ${value} has a fraction of a millisecond, which Convex keeps and Ember's auth tables do not: Math.floor(...)`);
+      if (value !== null && isIntegerId(c) && !this.holds(c, value)) throw new Error(`${at}: ${t.name}.${name} is an id, an integer as text ("5"), not ${JSON.stringify(value) ?? typeof value}`);
       if (value === null ? c.notNull : !this.holds(c, value)) throw new Error(`${at}: ${t.name}.${name} is a ${c.kind === "date" ? "number (ms)" : c.kind}, not ${JSON.stringify(value) ?? typeof value}`);
       out[name] = value;
     }
@@ -237,8 +245,7 @@ export class AuthTestStore {
       case "string":
       case "json":
       case undefined:
-        // Text, or another table's id, a number with `generateId: "serial"`.
-        return typeof x === "string" || (c.sqlType === "INTEGER" && typeof x === "number");
+        return typeof x === "string" && (!isIntegerId(c) || canonicalInteger(x));
       default:
         return typeof x === "string" && c.kind.split(",").includes(x);
     }
@@ -256,7 +263,7 @@ export class AuthTestStore {
     if (c.kind === "date") return Date.parse(x as string);
     if (c.kind === "boolean") return x !== 0;
     if (c.kind === "string[]" || c.kind === "number[]") return JSON.parse(x as string);
-    return x;
+    return isIntegerId(c) ? String(x) : x;
   }
 
   /**
@@ -269,7 +276,7 @@ export class AuthTestStore {
       .exec(`SELECT t.*, c.at AS "_ember_at", c.seq AS "_ember_seq" FROM ${q(t.name)} t JOIN ${CREATED} c ON c.tbl = ? AND c.id = t."id" WHERE 1 ${by} ORDER BY c.seq`, t.name, ...equal.map((e) => e.value))
       .toArray()
       .map((row) => {
-        const doc: AuthDoc = { _id: row.id as string, _creationTime: row._ember_at as number };
+        const doc: AuthDoc = { _id: String(row.id), _creationTime: row._ember_at as number };
         for (const c of t.columns) {
           const x = c.name === "id" ? undefined : this.decode(c, row[c.name]);
           if (x !== undefined) doc[c.name] = x;
@@ -303,6 +310,9 @@ export class AuthTestStore {
       if (field !== "_id" && field !== "_creationTime") this.column(at, t, field);
       if (!Object.hasOwn(OPERATORS, operator)) throw new Error(`${at}: where: unknown operator ${JSON.stringify(operator)}`);
       if (field === "_id" && !["eq", "ne", "in", "not_in"].includes(operator)) throw new Error(`${at}: _id can only be used with eq, ne, in, or not_in operator: ${JSON.stringify(where)}`);
+      if ((field === "_id" ? usesNumericIds(this.options) : t.columns.some((c) => c.name === field && isIntegerId(c))) && (Array.isArray(value) ? value : [value]).some((x) => typeof x === "number")) {
+        throw new Error(`${at}: where ${field}: an id is text ("5"), also with integer ids, not ${JSON.stringify(value)}`);
+      }
       if (operator === "in" && !Array.isArray(value)) throw new Error(`${at}: in clause value must be an array`);
       if (value !== null && !["string", "number", "boolean"].includes(typeof value) && !list("string", value) && !list("number", value)) {
         throw new Error(`${at}: where ${field}: a value is a string, a number (a date's too: ms), a boolean, null, or a list of strings or numbers`);
@@ -411,7 +421,7 @@ export class AuthTestStore {
     const cols = ["id", ...names];
     const values = [id, ...names.map((n) => this.encode(t.columns.find((c) => c.name === n)!, row[n]))];
     const made = this.write(at, t, row, `INSERT INTO ${q(t.name)} (${cols.map(q).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...values)[0]!;
-    return select(this.byId(t, made.id)!);
+    return select(this.byId(t, String(made.id))!);
   }
 
   private update(at: string, t: TableSpec, doc: AuthDoc, update: Row): AuthDoc {
@@ -448,8 +458,7 @@ export class AuthTestStore {
 
   private newId(t: TableSpec, row: Row): string | number {
     if (this.tagged) return this.tagged(t.key, Object.fromEntries(t.columns.map((c) => [c.field, row[c.name]])));
-    // One never given before, as the Auth object's (`id-floor.ts`), not the one after the highest that is left.
-    if (usesNumericIds(this.options)) return Number(this.sql.exec(`SELECT MAX("id") AS id FROM ${CREATED} WHERE "tbl" = ?`, t.name).toArray()[0]?.id ?? 0) + 1;
+    if (usesNumericIds(this.options)) return highestId(this.sql, t.name) + 1;
     const own = this.options.advanced?.database?.generateId as unknown;
     const id: unknown = typeof own === "function" ? own({ model: t.key }) : own === "uuid" ? crypto.randomUUID() : generateId();
     return typeof id === "string" ? id : generateId();

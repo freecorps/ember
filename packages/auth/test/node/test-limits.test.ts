@@ -159,6 +159,34 @@ it("a call that a test leaves open is no matter to the next test's", async () =>
   expect(pick()).toEqual(native);
 });
 
+it("one that ends while the next test's runs: said, and the next one's timers still count", async () => {
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.useFakeTimers();
+  let end!: () => void;
+  const left = run(() => new Promise<void>((go) => (end = go)));
+  vi.useRealTimers();
+  vi.useFakeTimers();
+  const next = run(async () => (await real(50), await wait(1_001)));
+  end();
+  expect(await left).toBe("done");
+  expect(warned.mock.calls).toEqual([[expect.stringContaining("faked or restored while this ran")]]);
+  expect(await until(next)).toBe("late");
+  expect(warned).toHaveBeenCalledTimes(1);
+});
+
+it("what goes on after its call has ended is nobody's", async () => {
+  vi.useFakeTimers();
+  let end!: () => void;
+  const other = run(() => new Promise<void>((go) => (end = go)));
+  let going!: Promise<unknown>;
+  expect(await run(async () => void (going = real(20).then(() => void wait(5_000))))).toBe("done");
+  await going;
+  // Its own timer, and none of a limit.
+  expect(vi.getTimerCount()).toBe(1);
+  end();
+  expect(await other).toBe("done");
+});
+
 it("a call within a call: its waits are of both", async () => {
   vi.useFakeTimers();
   const inner = testLimit(3_000, "it fails")();
