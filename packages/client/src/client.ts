@@ -427,6 +427,14 @@ interface Pending {
   reject(e: EmberError, server?: boolean): void;
 }
 
+/**
+ * What the shard answers a `mut` before it looks at its `mid`, so whatever an earlier send of it did: an identity that is
+ * over or cannot be checked, a function that is not there (any more), a shard that runs nothing.
+ */
+const BEFORE_MID = /^(auth_expired|unauthenticated|auth_unavailable|reauth_required|FunctionNotFound|InvalidFunction|MigrationRefused|MigrationFailed|StorageFormatTooNew|RuntimeSchemaTooNew|PartialWrite|TransactionGuardOff)$/;
+/** A send of it had no answer, or it is an earlier session's (whose sends nobody knows). */
+const mayHaveRun = (p: Pending): boolean => !!p.open || !p.by;
+
 interface Conn {
   /** RUM: when the current socket was created (until its `ready`), and when the last heartbeat ping went (until its pong). */
   rumOpenAt?: number | undefined;
@@ -1517,8 +1525,9 @@ export class EmberClient {
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
-          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff).
-          if (this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || this.chans.has(c.shard))) this.retrySource();
+          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff). So does a
+          // subscription that is live as the user before, and one that has no shard until the token names it.
+          if (this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
           this.refreshMisses++;
@@ -4261,11 +4270,11 @@ export class EmberClient {
 
   /**
    * Takes a pending mutation out for good (never sent again): out of storage, its optimistic effect rolled back. By
-   * default because who called it is not signed in any more. (Of a restored one nobody knows whether it went out.)
+   * default because who called it is not signed in any more.
    */
   private drop(p: Pending, error?: EmberError): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
-    const ran = p.open || !p.by;
+    const ran = mayHaveRun(p);
     error ??= new EmberError("identity_changed", ran ? "called as another identity; it was not sent again, and may have run before" : "called as another identity: it was not sent", undefined, { outcome: ran ? "unknown" : "rejected" });
     this.pendingByMid.delete(p.record.mid);
     this.rumMutAt.delete(p.record.mid);
@@ -4635,13 +4644,13 @@ export class EmberClient {
           this.rumMutAt.delete(String(m.mid));
           this.rumRecord("ack", conn.shard, conn.colo, sentAt);
         };
+        p.open!--;
         if (!m.ok && m.error.code === "auth_expired" && (!p.authRetried || conn.revokedRetry)) {
           this.refusedSince(conn, p.sentAuthSeq);
           // Refused before running (not deduped): re-auth, then resend once with the same mid. Refused while a revocation
           // is being retried (§5.1): it waits for that fresh `auth` (`reauth` joins it) and the refusal does not count,
           // so the backoff, not the one resend, bounds it.
           const revoked = !!conn.revokedRetry;
-          p.open!--;
           if (!revoked) p.authRetried = true;
           if (!revoked && conn.authSeq > p.sentAuthSeq) {
             this.sendMut(conn, p);
@@ -4918,7 +4927,9 @@ export class EmberClient {
       if (isThen(v)) v.then(p.resolve, (e: unknown) => p.reject(plugErr(e)));
       else p.resolve(v);
     }
-    else p.reject(errorFromWire(m.error, "Error", "rejected"), true);
+    // (Of a send before, whose answer never came, such a refusal says nothing: that one may have run. And the shard that
+    // finds a `PartialWrite` may have saved this very call, as over HTTP.)
+    else p.reject(errorFromWire(m.error, "Error", m.error.kind !== "app" && (m.error.code === "PartialWrite" || (mayHaveRun(p) && BEFORE_MID.test(m.error.code))) ? "unknown" : "rejected"), true);
     this.emitState();
     this.release(conn.shard);
   }

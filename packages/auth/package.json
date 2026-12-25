@@ -109,6 +109,7 @@
     "@better-auth/core": "~1.7.28",
     "@better-auth/utils": "0.5.1",
     "@freecorps/ember-server": "workspace:*",
+    "@freecorps/ember-values": "workspace:*",
     "@noble/hashes": "2.4.0",
     "better-auth": "~1.7.28",
     "jose": "^6.2.3",
