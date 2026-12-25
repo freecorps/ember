@@ -369,7 +369,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         const h = ts.isPropertyAssignment(m) ? skipOuter(m.initializer) : undefined;
         if (!h || !ts.isObjectLiteralExpression(h)) continue;
         for (const p of h.properties) {
-          const fn = ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.a.functionOf(p.initializer) : undefined;
+          const fn = ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.a.writtenFn(p.initializer) : undefined;
           if (!fn) continue;
           this.triggers.add(fn);
           this.triggerCalls.set(fn, c.call);
@@ -444,7 +444,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       return true;
     }
     if (ts.isCallExpression(x)) {
-      const fn = this.a.functionOf(x.expression);
+      const fn = this.a.writtenFn(x.expression);
       const results = fn && returned(fn);
       if (!fn || !results?.length || !results.every((r) => this.isOptions(r, depth + 1))) return false;
       this.own.add(fn);
@@ -472,7 +472,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     }
     if (!ts.isCallExpression(x)) return false;
     if (this.created.includes(x)) return true;
-    const fn = this.a.functionOf(x.expression);
+    const fn = this.a.writtenFn(x.expression);
     const results = fn && this.own.has(fn) ? returned(fn) : [];
     return results.length > 0 && results.every((r) => this.isInstance(r, depth + 1));
   }
@@ -591,14 +591,14 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     for (;;) {
       if (ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
       else if (ts.isCallExpression(x)) {
-        const f = this.a.functionOf(x.expression);
+        const f = this.a.writtenFn(x.expression);
         if ((f && this.own.has(f)) || this.created.includes(x)) return true;
         x = skipOuter(x.expression);
       } else if (ts.isIdentifier(x)) {
         const init = this.a.constInit(x);
         const call = init && skipOuter(init);
         if (!call || !ts.isCallExpression(call)) return false;
-        const f = this.a.functionOf(call.expression);
+        const f = this.a.writtenFn(call.expression);
         return this.created.includes(call) || (!!f && this.own.has(f));
       } else return false;
     }
@@ -1035,7 +1035,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         return find(n.catchClause) ?? (n.finallyBlock && find(n.finallyBlock));
       }
       if (ts.isCallExpression(n)) {
-        const callee = this.a.functionOf(n.expression);
+        const callee = this.a.writtenFn(n.expression);
         const through = callee ?? this.calledBy(n);
         if (through && !seen.has(through)) {
           seen.add(through);
@@ -1047,7 +1047,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     };
     if (ts.isPropertyAssignment(p) && ts.isObjectLiteralExpression(skipOuter(p.initializer))) {
       for (const h of (skipOuter(p.initializer) as ts.ObjectLiteralExpression).properties) {
-        const fn = ts.isPropertyAssignment(h) ? this.a.functionOf(h.initializer) : undefined;
+        const fn = ts.isPropertyAssignment(h) ? this.a.writtenFn(h.initializer) : undefined;
         const t = find(fn ?? h);
         if (t) return t;
       }
@@ -1677,7 +1677,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       if (ts.isCallExpression(up) && up.expression !== p && (isFnNode(p) || p === n || ts.isArrayLiteralExpression(p) || ts.isCallExpression(p))) {
         const callee = skipOuter(up.expression);
         const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
-        const passes = this.topFunction(up) ? method !== undefined && PASSES_ERRORS.test(method) && !this.a.functionOf(callee) : this.a.builderKind(callee) !== undefined;
+        const passes = this.topFunction(up) ? method !== undefined && PASSES_ERRORS.test(method) && !this.a.writtenFn(callee) : this.a.builderKind(callee) !== undefined;
         if (!passes) return true;
       }
     }
@@ -1754,7 +1754,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const fn = this.registered(run.ref);
       return fn ? inside(fn, run.later ? "now" : when) : run.later || when === "now";
     }
-    const fn = this.a.functionOf(n.expression);
+    const fn = this.a.writtenFn(n.expression);
     return !!fn && inside(fn, when);
   }
   /** Where the app runs a function: its calls, its references (`ids.map(drop)`), and those by `internal.x.y` (`later`: scheduled, or handed on). */
@@ -1767,7 +1767,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         if (ts.isCallExpression(n)) {
           const run = this.runs(n);
           if (run) add(this.registered(run.ref), n, run.later);
-          else add(this.a.functionOf(n.expression), n, false);
+          else add(this.a.writtenFn(n.expression), n, false);
         } else if ((ts.isIdentifier(n) && this.isUse(n)) || ts.isPropertyAccessExpression(n)) {
           const p = n.parent;
           const part = (ts.isPropertyAccessExpression(p) && (p.expression === n || p.name === n)) || (ts.isCallExpression(p) && (p.expression === n || this.runs(p)?.ref === n));
@@ -1775,7 +1775,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           if (!part && !(ts.isPropertyAssignment(p) && nameOf(p) === "handler") && !ts.isVariableDeclaration(p)) {
             const path = this.functionPath(n);
             if (path && path.length > 1) add(this.registered(n), n, true);
-            else add(this.a.functionOf(n), n, false);
+            else add(this.a.writtenFn(n), n, false);
           }
         }
         ts.forEachChild(n, visit);

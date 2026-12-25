@@ -83,7 +83,7 @@ function isAuthKept(a: Analysis): boolean {
 function changesAuth(a: Analysis, n: ts.Node): boolean {
   if (ts.isPropertyAccessExpression(n)) {
     // (`_.assign(ctx, …)` is as good as `Object.assign`.)
-    if (/^(assign|defineProperty|defineProperties)$/.test(n.name.text) && !isGlobal(a, n.expression) && !a.functionOf(n)) return isWriter(a, n, n.name.text);
+    if (/^(assign|defineProperty|defineProperties)$/.test(n.name.text) && !isGlobal(a, n.expression) && !a.writtenFn(n)) return isWriter(a, n, n.name.text);
     return /^__define[GS]etter__$/.test(n.name.text) || (WHO.has(n.name.text) && isWritten(outerOf(n)));
   }
   if (ts.isElementAccessExpression(n)) return isWritten(outerOf(n)) && mayName(a, n.argumentExpression) && mayBeCtx(a, n.expression, new Set());
@@ -156,7 +156,7 @@ function mayBeCtx(a: Analysis, e: ts.Expression, seen: Seen): boolean {
   if (seen.has(x)) return false;
   seen.add(x);
   // (`const held = (): Record<string, string> => ctx.auth as any`)
-  const fn = ts.isCallExpression(x) ? a.functionOf(x.expression) : undefined;
+  const fn = ts.isCallExpression(x) ? a.writtenFn(x.expression) : undefined;
   if (fn) return a.returnsOf(fn).some((y) => !y || mayBeCtx(a, y, seen));
   // (One of the app that is not told may answer a `ctx`.)
   if (ts.isCallExpression(x) && a.mayBeOwn(x.expression)) return true;
@@ -245,7 +245,7 @@ function registrations(a: Analysis): Map<FnNode, Set<ts.Node>> {
       } else {
         const callee = skipOuter(n.expression);
         const d = ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && n.arguments[1] ? a.registryOf(callee.expression) : undefined;
-        if (d && isWrappedWithReal(a, d)) add(a.functionOf(n.arguments[1]!), n);
+        if (d && isWrappedWithReal(a, d)) add(a.writtenFn(n.arguments[1]!), n);
       }
     }
     ts.forEachChild(n, visit);
@@ -267,7 +267,7 @@ function isBuilderOf(a: Analysis, e: ts.Expression, depth = 0): boolean {
     if (ts.isCallExpression(x)) {
       if (isCustomBuilder(a, x.expression) && x.arguments[0]) x = skipOuter(x.arguments[0]);
       else {
-        const f = depth < 4 ? a.functionOf(x.expression) : undefined;
+        const f = depth < 4 ? a.writtenFn(x.expression) : undefined;
         const all = f ? a.returnsOf(f) : [];
         return !!all.length && all.every((y) => !!y && isBuilderOf(a, y, depth + 1));
       }

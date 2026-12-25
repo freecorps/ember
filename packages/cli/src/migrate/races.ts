@@ -323,7 +323,7 @@ export class Races {
       const home = homeOf(c);
       if (!home?.body) return [];
       // (Also of a table: `const run = RUNS[name]; await run(ctx, org)`.)
-      const isCallee = this.a.functionOf(skipOuter(c.expression)) === f || this.isRunBy(c, f);
+      const isCallee = this.a.writtenFn(skipOuter(c.expression)) === f || this.isRunBy(c, f);
       const beside = [...this.beside(c, home), ...this.startedBefore(c, home)];
       return [{ c, home, isCallee, again: isCallee ? this.inLoop(c, home) : c, twins: isCallee ? beside.filter((x) => this.mayCall(x, f)) : [], others: isCallee ? beside.filter((x) => this.calledIn(x) !== f) : beside, isLate: this.firstWait(c, home) !== undefined }];
     }),
@@ -331,7 +331,7 @@ export class Races {
   /** The function that `x` is a call of: `moves()`, `const q = moves();`. */
   private calledIn(x: ts.Node): FnNode | undefined {
     const y = this.callIn(x);
-    return y && this.a.functionOf(skipOuter(y.expression));
+    return y && this.a.writtenFn(skipOuter(y.expression));
   }
   private mayCall(x: ts.Node, f: FnNode): boolean {
     const y = this.callIn(x);
@@ -408,7 +408,7 @@ export class Races {
   private givenFor(d: ts.Node, f: FnNode, { c, isCallee }: Around): readonly ts.Expression[] {
     const i = this.names(f).get(d);
     const callee = skipOuter(c.expression);
-    return i === undefined ? [] : isCallee ? this.givenAt(c, f, i) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.functionOf(x) !== f)];
+    return i === undefined ? [] : isCallee ? this.givenAt(c, f, i) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.writtenFn(x) !== f)];
   }
   /** The arguments that the call `c` of `f` has for its parameter at `i`. (After a spread, any may be it.) */
   private givenAt(c: ts.CallExpression, f: FnNode, i: number): readonly ts.Expression[] {
@@ -560,7 +560,7 @@ export class Races {
   private readonly callsIn = kept((n: ts.Node): readonly ts.Node[] => {
     const out = new Set<ts.Node>();
     const look = (y: ts.Node): void => {
-      const f = ts.isCallExpression(y) ? this.a.functionOf(skipOuter(y.expression)) : undefined;
+      const f = ts.isCallExpression(y) ? this.a.writtenFn(skipOuter(y.expression)) : undefined;
       if (f?.body) out.add(f.body);
       ts.forEachChild(y, look);
     };
@@ -622,7 +622,7 @@ export class Races {
       const i = f && this.names(f).get(d);
       if (!f || i === undefined) continue;
       for (const c of this.callsOf(f)) {
-        const isCallee = this.a.functionOf(skipOuter(c.expression)) === f || this.isRunBy(c, f);
+        const isCallee = this.a.writtenFn(skipOuter(c.expression)) === f || this.isRunBy(c, f);
         for (const e of isCallee ? this.givenAt(c, f, i) : []) {
           out.add(e);
           for (const y of this.db.changedBy(e).calls) seen.add(y);

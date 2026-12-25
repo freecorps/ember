@@ -58,7 +58,7 @@ export class LeftUnderWay {
    */
   private within(n: ts.CallExpression | ts.NewExpression): ts.Node | undefined {
     const { a } = this;
-    const f = ts.isCallExpression(n) && this.depth < 6 ? a.functionOf(skipOuter(n.expression)) : undefined;
+    const f = ts.isCallExpression(n) && this.depth < 6 ? a.writtenFn(skipOuter(n.expression)) : undefined;
     if (!f?.body || a.candidates.has(f)) return undefined;
     const inner = new LeftUnderWay(a, this.db, new Set(paramsOf(f).filter((_, i) => n.arguments?.[i] && this.isGiven(n.arguments[i]!))), this.depth + 1);
     let hit: ts.Node | undefined;
@@ -75,7 +75,7 @@ export class LeftUnderWay {
    * who calls them. One that is not seen may run it at once. (In one that converts, what waits for it is a `syncValue(...)`.)
    */
   private isPutOff(n: ts.CallExpression | ts.NewExpression, i: number): boolean {
-    const f = ts.isCallExpression(n) ? this.a.functionOf(skipOuter(n.expression)) : undefined;
+    const f = ts.isCallExpression(n) ? this.a.writtenFn(skipOuter(n.expression)) : undefined;
     if (f && this.a.sync.has(f)) return true;
     const p = f && !n.arguments!.slice(0, i + 1).some(ts.isSpreadElement) ? paramsOf(f)[i] : undefined;
     if (!f || !p || p.dotDotDotToken || !ts.isIdentifier(p.name)) return false;

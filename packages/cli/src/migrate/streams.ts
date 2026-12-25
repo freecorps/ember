@@ -87,7 +87,7 @@ class Streams {
     if (!ts.isCallExpression(x)) return false;
     if (is(x)) return true;
     const by = skipOuter(x.expression);
-    const f = this.a.functionOf(by);
+    const f = this.a.writtenFn(by);
     if (f) return this.a.returnsOf(f).some((r) => to(r ?? undefined));
     if (!ts.isPropertyAccessExpression(by) || QUERY_TERMINALS.has(by.name.text)) return false;
     // (`STATES.map((s) => db.query(…))`, `db.query(…).withIndex(…)`, `list.concat(more)`.)
@@ -191,7 +191,7 @@ class Streams {
     a.eachFile(calls);
     if (!some) return;
     const gives = (n: ts.Node): void => {
-      const f = ts.isCallExpression(n) ? a.functionOf(skipOuter(n.expression)) : undefined;
+      const f = ts.isCallExpression(n) ? a.writtenFn(skipOuter(n.expression)) : undefined;
       if (f) (n as ts.CallExpression).arguments.forEach((x, i) => f.parameters[i] && this.gives(x, (y) => this.isMade(y)) && this.given.add(f.parameters[i]!));
       ts.forEachChild(n, gives);
     };

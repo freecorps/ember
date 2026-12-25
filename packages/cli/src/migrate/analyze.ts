@@ -614,9 +614,19 @@ export class Analysis {
    * not reach. Never "not the app's", nor "there is nothing to look at": what is decided by it must refuse, or have an item.
    */
   functionOf(e: ts.Expression): FnNode | undefined {
+    return this.found(e, false);
+  }
+  /**
+   * The function that is written for it, also where a member may be given another later (member-writes.ts): for who asks for that
+   * itself (module-state.ts, `isReplaced`), or looks at what is written there and has no item where nothing is found.
+   */
+  writtenFn(e: ts.Expression): FnNode | undefined {
+    return this.found(e, true);
+  }
+  private found(e: ts.Expression, asWritten: boolean): FnNode | undefined {
     e = skipOuter(e);
     if (isFnNode(e)) return e;
-    const f = this.made(e);
+    const f = this.made(e, 0, asWritten);
     return f && this.candidates.get(f)?.mixed && !this.reachesCopy(e) ? undefined : f;
   }
   /**
@@ -718,7 +728,7 @@ export class Analysis {
     return (all ?? []).filter((x): x is FnNode => x !== fn && x.parent === fn.parent && isFnNode(x));
   }
   /** The function `e` gives: one by name, or one that another returns (`loader(ctx)`, a `const` of it, one of the object it returns). */
-  private made(e: ts.Expression, depth = 0): FnNode | undefined {
+  private made(e: ts.Expression, depth = 0, asWritten = false): FnNode | undefined {
     const x = skipOuter(e);
     if (depth > 6) return undefined;
     if (isFnNode(x)) return x;
@@ -731,59 +741,60 @@ export class Analysis {
         // `const { user } = loaders(ctx)`.
         const v = d.parent.parent;
         const key = keyOf(d.propertyName ?? d.name);
-        return key && ts.isVariableDeclaration(v) && v.initializer ? this.member(v.initializer, key, depth + 1) : undefined;
+        return key && ts.isVariableDeclaration(v) && v.initializer ? this.member(v.initializer, key, depth + 1, asWritten) : undefined;
       }
-      return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isCallExpression(skipOuter(d.initializer)) ? this.made(d.initializer, depth + 1) : undefined;
+      return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isCallExpression(skipOuter(d.initializer)) ? this.made(d.initializer, depth + 1, asWritten) : undefined;
     }
     if (ts.isPropertyAccessExpression(x)) {
       const d = this.declOf(x.name);
       const f = this.fnOfDecl(d);
-      return f ? (this.memberWrites.of(d!) ? undefined : f) : this.member(x.expression, x.name.text, depth + 1);
+      return f ? (!asWritten && this.memberWrites.of(d!) ? undefined : f) : this.member(x.expression, x.name.text, depth + 1, asWritten);
     }
-    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth) : undefined;
-    return r && this.made(r, depth + 1);
+    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth, asWritten) : undefined;
+    return r && this.made(r, depth + 1, asWritten);
   }
   /** The one expression a call of a plain project function returns. */
-  private returnedBy(call: ts.CallExpression, depth: number): ts.Expression | undefined {
-    const f = this.made(call.expression, depth + 1);
+  private returnedBy(call: ts.CallExpression, depth: number, asWritten = false): ts.Expression | undefined {
+    const f = this.made(call.expression, depth + 1, asWritten);
     const rs = f && !isAsync(f) && !this.builderKind(call.expression) ? this.returnsOf(f) : [];
     return rs.length === 1 ? (rs[0] ?? undefined) : undefined;
   }
   /** The function under `key` in the object literal `e` gives. */
-  private member(e: ts.Expression, key: string, depth: number): FnNode | undefined {
+  private member(e: ts.Expression, key: string, depth: number, asWritten = false): FnNode | undefined {
     const x = skipOuter(e);
     if (depth > 6) return undefined;
     if (ts.isObjectLiteralExpression(x)) {
       // (A spread, or a name that is computed, may give it another.)
       const p = x.properties.some((q) => ts.isSpreadAssignment(q) || keyOf(q.name) === undefined) ? undefined : x.properties.filter((q) => keyOf(q.name) === key).pop();
       if (!p) return undefined;
-      return ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.made(p.initializer, depth + 1) : ts.isShorthandPropertyAssignment(p) ? this.made(p.name, depth + 1) : undefined;
+      return ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.made(p.initializer, depth + 1, asWritten) : ts.isShorthandPropertyAssignment(p) ? this.made(p.name, depth + 1, asWritten) : undefined;
     }
     if (ts.isIdentifier(x)) {
       const d = this.constDecl(x);
-      return d && this.isOnlyRead(d) ? this.member(d.initializer!, key, depth + 1) : undefined;
+      return d && this.isOnlyRead(d, asWritten) ? this.member(d.initializer!, key, depth + 1, asWritten) : undefined;
     }
-    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth) : undefined;
-    return r && this.member(r, key, depth + 1);
+    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth, asWritten) : undefined;
+    return r && this.member(r, key, depth + 1, asWritten);
   }
-  private readonly onlyRead = new Map<ts.Node, boolean>();
+  private readonly onlyRead = { found: new Map<ts.Node, boolean>(), written: new Map<ts.Node, boolean>() };
   /**
    * Whether an object keeps the members it was written with: every use of the name that holds it reads one of them, or gives
    * the object to a name, or to a function of the project, that does no more. Anything else may put another function there.
    */
-  private isOnlyRead(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean {
-    const hit = this.onlyRead.get(d);
+  private isOnlyRead(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, asWritten: boolean): boolean {
+    const known = asWritten ? this.onlyRead.written : this.onlyRead.found;
+    const hit = known.get(d);
     if (hit !== undefined) return hit;
-    this.onlyRead.set(d, true); // (given to itself: what its other uses are)
+    known.set(d, true); // (given to itself: what its other uses are)
     const named = (name: ts.BindingName | undefined, to: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean =>
-      !!name && (ts.isIdentifier(name) ? this.isOnlyRead(to) : ts.isObjectBindingPattern(name) && name.elements.every((b) => !b.dotDotDotToken && ts.isIdentifier(b.name)));
+      !!name && (ts.isIdentifier(name) ? this.isOnlyRead(to, asWritten) : ts.isObjectBindingPattern(name) && name.elements.every((b) => !b.dotDotDotToken && ts.isIdentifier(b.name)));
     /** Handed to a function of the project as one of its arguments, or as a field of one. */
     const handed = (arg: ts.Expression, key?: string): boolean => {
       const call = arg.parent;
       if (!ts.isCallExpression(call) || call.expression === arg) return false;
       const callee = skipOuter(call.expression);
       if (key === undefined && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && !this.inProjectDecl(callee.expression)) return ["keys", "values", "entries", "freeze"].includes(callee.name.text);
-      const f = this.made(callee);
+      const f = this.made(callee, 0, asWritten);
       const p = f && paramsOf(f)[call.arguments.indexOf(arg)];
       if (!p || p.dotDotDotToken || p.initializer || call.arguments.some(ts.isSpreadElement)) return false;
       if (key === undefined) return named(p.name, p);
@@ -812,7 +823,7 @@ export class Analysis {
     const st = ts.isVariableDeclaration(d) ? d.parent.parent : undefined;
     const local = this.refsOf(d);
     const ok = !local.some((n) => ts.isExportAssignment(n.parent)) && (st && ts.isVariableStatement(st) && ts.isSourceFile(st.parent) ? this.everywhere(d) : local).every((n) => read(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : n));
-    this.onlyRead.set(d, ok);
+    known.set(d, ok);
     return ok;
   }
   private readonly useCache = new Map<FnNode, ts.Expression[] | null>();

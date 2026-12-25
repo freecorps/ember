@@ -458,11 +458,11 @@ export class ModuleState {
     const isLoad = this.isAtLoad(call, h);
     const to = (own: string): void => this.go(call, own, h, q);
     if (this.isStateless(x, m, call)) return;
-    if (this.isOf(x, "package") || (h.isPackages && !own && !this.isOf(x, "language") && !this.a.functionOf(p))) return this.refuse(q, this.keptBy(x, h, q));
+    if (this.isOf(x, "package") || (h.isPackages && !own && !this.isOf(x, "language") && !this.a.writtenFn(p))) return this.refuse(q, this.keptBy(x, h, q));
     // (`checks[0](ctx)`: one of a list, whose `this` is the list.)
     const isItem = ts.isElementAccessExpression(p) && !!(this.a.checker.getTypeAtLocation(p.argumentExpression).flags & ts.TypeFlags.NumberLike);
     if (isItem || !this.isOf(x, "language")) {
-      const f = ts.isPropertyAccessExpression(p) && !this.isReplaced(x, p) ? this.a.functionOf(p) : undefined;
+      const f = ts.isPropertyAccessExpression(p) && !this.isReplaced(x, p) ? this.a.writtenFn(p) : undefined;
       if (f && !OF_FUNCTION.has(m)) return this.withOverrides(f).forEach((g) => this.follow(this.self(g, isLoad), call, h, q));
       if (isLoad || this.isWithoutThis(x, p) || q.own.has(m || "*")) return;
       return own ? this.refuse(q, call) : void q.own.set(m || "*", { at: call, caught: this.isCaught(call) });
@@ -473,8 +473,8 @@ export class ModuleState {
     if (isChange && !own) this.wrote(q, call, isLoad);
     if (!isKnown && !((own || isLoad) && isChange)) return this.refuse(q, call);
     for (const [i, y] of call.arguments.entries()) {
-      const isCallback = !this.isPlain(y, "") || isFnNode(skipOuter(y)) || !!this.a.functionOf(y);
-      const f = isCallback ? this.a.functionOf(y) : undefined;
+      const isCallback = !this.isPlain(y, "") || isFnNode(skipOuter(y)) || !!this.a.writtenFn(y);
+      const f = isCallback ? this.a.writtenFn(y) : undefined;
       if (f)
         for (const [j, z] of paramsOf(f).entries()) {
           // (`reduce((all, x) => …, {})`: the first is what it starts with, and what the callback gives.)
@@ -523,14 +523,14 @@ export class ModuleState {
       if (GIVES.test(name)) return to(own);
       if (name === "Object.assign") return i === 0 ? (own || isLoad ? to(own) : this.refuse(q, p)) : this.spread(x, own, []).forEach((y) => (this.isFresh(p.arguments![0]!) || this.put(p.arguments![0]!, y, h, q, true), to(y)));
       if (HOLDS.has(name)) {
-        const f = i === 0 && name === "Array.from" && p.arguments![1] ? a.functionOf(p.arguments![1]) : undefined;
+        const f = i === 0 && name === "Array.from" && p.arguments![1] ? a.writtenFn(p.arguments![1]) : undefined;
         if (isAsyncMap && !f) return this.refuse(q, p);
         const [z] = f ? paramsOf(f) : [];
         return f ? z && (isFnNode(skipOuter(p.arguments![1]!)) ? this.names(z.name, step(own)!, h, q) : this.follow(this.param(z, step(own)!, isLoad, h), p, h, q)) : name === "Map" || name === "Object.fromEntries" ? flat(own).forEach(to) : /^Object\./.test(name) ? to(inside("*", step(own)!)) : to(/^Array(\.of)?$/.test(name) ? inside("*", own) : own || "*");
       }
       return isLoad && !/^Reflect\./.test(name) ? undefined : this.refuse(q, p);
     }
-    const f = ts.isNewExpression(p) || callee.kind === ts.SyntaxKind.SuperKeyword ? this.constructorOf(callee) : a.functionOf(callee);
+    const f = ts.isNewExpression(p) || callee.kind === ts.SyntaxKind.SuperKeyword ? this.constructorOf(callee) : a.writtenFn(callee);
     if (f === null) return; // (a class that takes nothing)
     // (`ops.go(kept)`, after `ops.go = …`.)
     if (f && isMember(callee) && !ts.isClassLike(f.parent) && this.isReplaced(callee.expression, callee)) return this.refuse(q, p);
@@ -840,7 +840,7 @@ export class ModuleState {
         if (this.isOf(n, "package") && (key === "*" || this.a.checker.getTypeAtLocation(n).getProperty(key))) return false;
         const p = outer(n).parent;
         if (isFn(n) && !this.isGlobal(n) && !(ts.isCallExpression(p) && p.expression === outer(n))) {
-          const f = this.a.functionOf(n);
+          const f = this.a.writtenFn(n);
           if (!f || !isOne(f)) return false;
         }
       }
@@ -918,7 +918,7 @@ export class ModuleState {
     const each = (f: FnNode): boolean => this.givesData(f, new Map(paramsOf(f).map((z) => [z, true])), given, depth);
     if (this.isGlobal(callee)) {
       const name = callee.getText().replace(/^globalThis\./, "");
-      const f = name === "Array.from" && all[1] ? a.functionOf(all[1]) : undefined;
+      const f = name === "Array.from" && all[1] ? a.writtenFn(all[1]) : undefined;
       if (f) return this.isData(all[0]!, given, depth) && each(f);
       return MAKES.test(name) && all.every((y) => this.isData(ts.isSpreadElement(y) ? y.expression : y, given, depth));
     }
@@ -926,11 +926,11 @@ export class ModuleState {
       const m = callee.name.text;
       if (!(ONE.has(m) || LIST.has(m) || /^(map|flatMap|reduce|reduceRight|sort|split|match|matchAll|exec)$/.test(m)) || !this.isData(callee.expression, given, depth)) return false;
       return all.every((y) => {
-        const f = this.isCallable(y) ? a.functionOf(y) : undefined;
+        const f = this.isCallable(y) ? a.writtenFn(y) : undefined;
         return f ? !/map|reduce/i.test(m) || each(f) : of(y);
       });
     }
-    const f = a.functionOf(callee);
+    const f = a.writtenFn(callee);
     if (!f || all.some(ts.isSpreadElement)) return false;
     return this.givesData(f, new Map(paramsOf(f).map((z, i) => [z, z.dotDotDotToken ? all.slice(i).every(of) : all[i] ? of(all[i]) : !z.initializer || of(z.initializer)])), given, depth);
   }
@@ -946,7 +946,7 @@ export class ModuleState {
     if (isMember(p) && p.expression === x && loads.has(outer(p).parent)) return true; // (filled as its module loads)
     // (Given to a function of the app that only reads it.)
     if (ts.isCallExpression(p) && p.arguments.includes(x) && depth < 4) {
-      const f = this.a.functionOf(p.expression);
+      const f = this.a.writtenFn(p.expression);
       const z = f && !p.arguments.some(ts.isSpreadElement) && this.withOverrides(f).length === 1 ? paramsOf(f)[p.arguments.indexOf(x)] : undefined;
       const isOwn = !!z && !z.dotDotDotToken && ts.isIdentifier(z.name) && !(isMember(skipOuter(p.expression)) && this.isReplaced((skipOuter(p.expression) as Member).expression, skipOuter(p.expression) as Member));
       return isOwn && !mentions(f!, (n) => ts.isIdentifier(n) && n.text === "arguments") && this.a.refsOf(z!).every((y) => !isTarget(y) && this.isReadThere(y, loads, depth + 1));
@@ -1070,7 +1070,7 @@ export class ModuleState {
     const put = from && this.putIn(this.a.declOf(name) as Declared, nameOf(p));
     if (!put) return false;
     const isSafe = (e: ts.Expression): boolean => {
-      const f = this.a.functionOf(e);
+      const f = this.a.writtenFn(e);
       return !!f && !hasThis(f);
     };
     const own = ts.isArrayLiteralExpression(from) ? from.elements.map((y) => isSafe(y)) : ts.isObjectLiteralExpression(from) && !hasThis(from) ? from.properties.map((y) => ts.isMethodDeclaration(y) || (ts.isPropertyAssignment(y) ? isSafe(y.initializer) : ts.isShorthandPropertyAssignment(y) && isSafe(y.name))) : [false];
@@ -1116,7 +1116,7 @@ export class ModuleState {
   }
   /** `x` of `same(x)`, where the app has `const same = (x) => x`. */
   private givenBack(e: ts.Expression): ts.Expression {
-    const f = ts.isCallExpression(e) && e.arguments.length === 1 ? this.a.functionOf(e.expression) : undefined;
+    const f = ts.isCallExpression(e) && e.arguments.length === 1 ? this.a.writtenFn(e.expression) : undefined;
     const [z, more] = f ? paramsOf(f) : [];
     const back = f && ts.isArrowFunction(f) && !isAsync(f) && !ts.isBlock(f.body) ? skipOuter(f.body) : undefined;
     const isSame = !!back && ts.isIdentifier(back) && !!z && !more && ts.isIdentifier(z.name) && !z.initializer && !z.dotDotDotToken && back.text === z.name.text;

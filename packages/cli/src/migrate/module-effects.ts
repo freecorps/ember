@@ -145,7 +145,7 @@ function kindOf(a: Analysis, e: ts.Expression | undefined, depth = 0): "query" |
   const imp = a.importOf(x.expression) ?? a.importOf(root);
   if (imp && /^(convex\/(server|values)|zod|better-auth|@convex-dev\/better-auth|@better-auth\/[^/]+)(\/|$)/.test(imp.module)) return undefined;
   if (!imp && ts.isIdentifier(root) && (a.declOf(root)?.getSourceFile().isDeclarationFile ?? true)) return undefined; // `Object.keys(…)`
-  const fn = a.functionOf(x.expression);
+  const fn = a.writtenFn(x.expression);
   // (What it was given is no action unless it was given the handler of one.)
   const results = fn && returned(fn).filter((r) => { const d = a.declOf(skipOuter(r)); return !(d && ts.isParameter(d) && !x.arguments.some((y) => mayHaveFunction(a, y))); });
   const made = fn && results ? new Set(results.map((r) => kindOf(a, r, depth + 1))) : undefined;

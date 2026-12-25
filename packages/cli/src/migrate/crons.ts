@@ -399,7 +399,7 @@ class HandlerReader {
     const again = f.again || inWhile(n, fn);
     if (m && m.name === "now" && ts.isIdentifier(m.on) && m.on.text === "Date") this.clock = true;
     const callee = skipOuter(n.expression);
-    if (ts.isIdentifier(callee) && callee.text === "fetch" && !f.scheduled && !this.a.functionOf(callee)) this.io = true;
+    if (ts.isIdentifier(callee) && callee.text === "fetch" && !f.scheduled && !this.a.writtenFn(callee)) this.io = true;
     if (m && m.name === "query" && (isDb(m.on) || (ts.isPropertyAccessExpression(m.on) && m.on.name.text === "system")) && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0])) {
       this.queries.push(...this.queriesOf(n, f, loop, again));
       return;
@@ -433,7 +433,7 @@ class HandlerReader {
 
   /** The project function an expression names: a name, or a member of an imported namespace. */
   private projectFn(e: ts.Expression): FnNode | undefined {
-    return ts.isIdentifier(e) || (ts.isPropertyAccessExpression(e) && this.a.importOf(e)) ? this.a.functionOf(e) : undefined;
+    return ts.isIdentifier(e) || (ts.isPropertyAccessExpression(e) && this.a.importOf(e)) ? this.a.writtenFn(e) : undefined;
   }
 
   private queriesOf(call: ts.CallExpression, f: Frame, loop: boolean, again: boolean): Query[] {
@@ -502,7 +502,7 @@ class HandlerReader {
 
   /** `(q) => q.eq("a", x).lt("b", y)`: its operations in order, or null when it is anything else. */
   private rangeOf(cb: ts.Expression, f: Frame): Op[] | null {
-    const fn = this.a.functionOf(cb);
+    const fn = this.a.writtenFn(cb);
     const body = fn && returnsOf(fn);
     if (body?.length !== 1) return null;
     const ops: Op[] = [];
@@ -518,7 +518,7 @@ class HandlerReader {
 
   /** The comparisons of a `.filter((q) => ...)` that must all hold: `q.lt(q.field("f"), x)`, through `q.and(...)`. */
   private filterOf(cb: ts.Expression, f: Frame): { read: Op[]; unread: boolean } {
-    const fn = this.a.functionOf(cb);
+    const fn = this.a.writtenFn(cb);
     const body = fn && returnsOf(fn);
     if (body?.length !== 1) return { read: [], unread: true };
     const ops: Op[] = [];
@@ -736,7 +736,7 @@ class HandlerReader {
     // `q.collect()` of a `const q = ctx.db.query("t")`, and the lists made of the rows.
     if (m && (SAME_ROWS.has(m.name) || QUERY_METHODS.has(m.name))) return to(m.on);
     if (m && (m.name === "map" || m.name === "flatMap") && e.arguments[0]) {
-      const cb = this.a.functionOf(e.arguments[0]);
+      const cb = this.a.writtenFn(e.arguments[0]);
       const body = cb && returnsOf(cb);
       const s = body?.length === 1 && isFnNode(skipOuter(e.arguments[0])) ? to(body[0]!, this.frameAt(e, v.f)) : undefined;
       if (s) return s;
@@ -993,7 +993,7 @@ class References {
       const m = methodOf(n);
       const on = m?.name === "withIndex" && ts.isCallExpression(m.on) ? m.on : undefined;
       const q = on && methodOf(on)?.name === "query" ? on.arguments[0] : undefined;
-      const cb = n.arguments[1] && this.a.functionOf(n.arguments[1]);
+      const cb = n.arguments[1] && this.a.writtenFn(n.arguments[1]);
       const range = cb && returnsOf(cb);
       if (!q || !ts.isStringLiteralLike(q) || range?.length !== 1) return;
       const fields: string[] = [];
