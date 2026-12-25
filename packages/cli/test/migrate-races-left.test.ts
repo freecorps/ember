@@ -413,6 +413,15 @@ const LOOSE: readonly Row[] = [
   ...KICK("one that is called there", `const kick = () => { const n = (() => { void mark(shelf); return 1; })(); return n; };`),
   ...KICK("a text that is put beside another", "const kick = () => { const own = { toString() { void mark(shelf); return \"t\"; } }; return `${own}`; };"),
   ...KICK("one of a list", `const kick = () => { const all: Array<() => void> = []; all.push(${LATE}); all.forEach((f) => f()); return 1; };`),
+  ...KICK("one that a wrapped call gives", STOPS("c.signal.onabort = lateOf()();", `const wrap = (f: () => void) => () => f; const lateOf = () => wrap(${LATE});`)),
+  ...KICK("one that a helper gives back the second time", STOPS(`const f = ${LATE}; pick({ f }); c.signal.onabort = pick({ f });`, "const pick = ({ f }: { f: any }): any => f;")),
+  ...KICK("one that a helper is given again, in a function", STOPS(`const f = ${LATE}; same(f); c.signal.onabort = same(() => f)();`, "const same = (f: any): any => f;")),
+  ...KICK("one that is put under a text after that is read", STOPS(`const own = { n_I: "a", f_I: ${LATE} }; const put = () => { (c.signal as any).onabort = own.n_I; }; own.n_I = own.f_I as any; put();`)),
+  ...KICK("one in a spread after another of its name", STOPS(`const more = { by_I: ${LATE} }; say({ f_I: more.by_I, by_I: "a", ...more });`, "const say = (x: { f_I: any; by_I: any }) => { c.signal.onabort = x.by_I; };")),
+  ...KICK("one by a key that is worked out, after another of its name", STOPS(`const f = ${LATE}; const by = ["by_I"][0]!; say({ f_I: f, by_I: "a", [by]: f });`, "const say = (x: { f_I: any; by_I: any }) => { c.signal.onabort = x.by_I; };")),
+  ...KICK("one that is put under another member later", STOPS(`const f = ${LATE}; const own: { f_I: any; by_I: any } = { f_I: f, by_I: "a" }; own.by_I = f; c.signal.onabort = own.by_I;`)),
+  ...KICK("one of two under one member", STOPS(`const f = ${LATE}; say({ f_I: f, by_I: c.signal.aborted ? "a" : f });`, "const say = (x: { f_I: any; by_I: any }) => { c.signal.onabort = x.by_I; };")),
+  ...KICK("one under the member of one call, not of another", STOPS(`const f = ${LATE}; say({ f_I: f, by_I: null }); say({ f_I: null, by_I: f });`, "const say = (x: { f_I: any; by_I: any }) => { c.signal.onabort = x.by_I; };")),
 ];
 const LOOSE_NONE: readonly Row[] = [
   ...KICK("it is given back", `const kick = () => ({ ${OVER} }).later;`),
@@ -429,6 +438,9 @@ const LOOSE_NONE: readonly Row[] = [
   ...KICK("a `Proxy` has it", `const kick = () => { const own = { n_I: 1, ${OVER} }; return { p: new Proxy(own, { get: (t, k, r) => Reflect.get(t, k, r) }).n_I, own }; };`),
   ...KICK("it is put in an object of its own", `const kick = () => { const hooks: { on_I?: () => Promise<void> } = {}; hooks.on_I = async () => { await null; shelf.at = "never"; }; return hooks; };`),
   ...KICK("what a call made is kept by its name", `const deskOf = (x: { at: string }) => ({ name_I: "a", async close_I() { await null; x.at = "never"; } }); const kick = () => { const desk = deskOf(shelf); const { name_I } = desk; return { name_I, close: desk.close_I }; };`),
+  ...KICK("a helper that only reads it has it twice", `const has = (x: { n_I: number }, n: number) => x.n_I > n; const kick = () => { const own = { n_I: 1, ${OVER} }; const a = has(own, 1); const on = async () => { await null; return has(own, 2); }; return { a, on }; };`),
+  ...KICK("in an object beside another member", `const say = (x: { own: { n_I: number }; by: any }) => [x.by].length + x.own.n_I; const kick = () => { const own = { n_I: 1, ${OVER} }; return say({ own, by: "a" }); };`),
+  ...KICK("in an object beside another member, by a pattern", `const say = ({ own, by }: { own: { n_I: number }; by: any }) => [by].length + own.n_I; const kick = () => { const own = { n_I: 1, ${OVER} }; const x = { own, by: "a" }; return say(x); };`),
 ];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
