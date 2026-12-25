@@ -95,21 +95,24 @@ function put(out: object, k: string, value: unknown): void {
 }
 
 /**
- * What `x` is when JSON does not carry it: "function", "symbol", or the name of a built-in of the language that is no Ember
- * value ("Date", "Map", "ArrayBuffer", "Promise", ...), whose data is not in its fields: JSON would make `{}` of it. ""
- * for anything else: an object of a class of the app's, or of the platform's (R2's `R2Object`), is its own fields as JSON,
- * its own `Symbol.toStringTag` or not. (Bytes are told apart before.)
+ * What `x` is when JSON does not carry it: "function", "symbol", or the name (its tag) of an object that is no Ember value
+ * and whose data is not in its fields, so that JSON would make `{}` of it: one of the language's ("Date", "Map",
+ * "ArrayBuffer", "Promise", "Number" for a `new Number(1)`), or any other that names itself and has no field of its own
+ * ("File", "Blob", "URL", "Headers"). "" for anything else: an object of a class of the app's, or of the platform's (R2's
+ * `R2Object`), is its own fields as JSON. (`null`, arrays and bytes are told apart before.)
  */
 function lost(x: unknown): string {
   if (typeof x === "function" || typeof x === "symbol") return typeof x;
-  return (typeof x === "object" && !isPlainObject(x) && LANGUAGE.exec(Object.prototype.toString.call(x))?.[1]) || "";
+  if (typeof x !== "object" || isPlainObject(x)) return "";
+  const tag = Object.prototype.toString.call(x).slice(8, -1);
+  return tag !== "Object" && (LANGUAGE.test(tag) || !Object.keys(x as object).length) ? tag : "";
 }
-/** (With a space: "Map Iterator", "Iterator Helper". A `new Number(1)` is left as it was.) */
-const LANGUAGE = /^\[object (Date|Map|Set|Weak\w+|RegExp|Error|Promise|(Async)?Generator|\w+\d\w*Array|\w*ArrayBuffer|DataView|Temporal\..+|.+ .+)]$/;
+/** The language's that can have fields too: a subclass's, an error's `code`, the items of a view, what React keeps on a promise. */
+const LANGUAGE = /^(Date|Map|Set|RegExp|Error|Promise|String|\w+\d\w*Array)$/;
 
 /**
  * Ember value -> JSON-safe value (tags for bigint, bytes and non-finite / negative-zero numbers). Throws for what JSON
- * does not carry (`unencodable` says where it is): a function, a symbol, a `Date`, a `Map`, a `Set`, an `ArrayBuffer` or another built-in.
+ * does not carry (`unencodable` says where it is): a function, a symbol, a `Date`, a `Map`, an `ArrayBuffer`, a `File` and so on (`lost`).
  */
 export function toJSONValue(x: unknown): JSONValue {
   if (typeof x === "number") return Number.isFinite(x) && !Object.is(x, -0) ? x : { $float: Object.is(x, -0) ? "-0" : String(x) };
@@ -310,11 +313,17 @@ const INSTEAD: Record<string, string> = {
   ArrayBuffer: "new Uint8Array(buffer)",
   // (Only one of another realm gets here, a frame's or jsdom's: it is no `instanceof Uint8Array`.)
   Uint8Array: "one of this realm, new Uint8Array(bytes)",
+  File: "its id, once uploaded",
+  Blob: "its id, once uploaded",
+  URL: "its href",
+  Number: "its valueOf()",
+  String: "its valueOf()",
+  Boolean: "its valueOf()",
 };
 
 /**
- * Why `x` cannot be encoded, or undefined when it can: the first function, symbol or built-in object in it that is no
- * Ember value, as `Cannot convert Date to JSON (at when.from): give its getTime() or toISOString()`. `root` is what `x`
+ * Why `x` cannot be encoded, or undefined when it can: the first function, symbol or object in it that JSON does
+ * not carry, as `Cannot convert Date to JSON (at when.from): give its getTime() or toISOString()`. `root` is what `x`
  * itself is called in the path. Throws on a cycle, as the encoders do.
  */
 export function unencodable(x: unknown, root = ""): string | undefined {
@@ -337,10 +346,7 @@ export function encodeOrSay<T>(encode: (x: unknown) => T, x: unknown): T {
 
 /** The path is made on the way out: nothing is allocated for a value that has nothing to refuse. */
 function refused(x: unknown): { what: string; path: string } | undefined {
-  if (x instanceof Uint8Array) return undefined;
-  const what = lost(x);
-  if (what) return { what, path: "" };
-  if (typeof x !== "object" || x === null) return undefined;
+  if (x === null || x instanceof Uint8Array) return undefined;
   if (Array.isArray(x)) {
     for (let i = 0; i < x.length; i++) {
       const found = refused(x[i]);
@@ -348,6 +354,9 @@ function refused(x: unknown): { what: string; path: string } | undefined {
     }
     return undefined;
   }
+  const what = lost(x);
+  if (what) return { what, path: "" };
+  if (typeof x !== "object") return undefined;
   for (const k of Object.keys(x)) {
     const found = refused((x as Record<string, unknown>)[k]);
     if (found) return { what: found.what, path: `.${k}${found.path}` };

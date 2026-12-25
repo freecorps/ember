@@ -18,6 +18,7 @@ const BAD: Array<[string, unknown, string]> = [
   ["Map", new Map([["a", 1]]), "Object.fromEntries(map) or [...map]"],
   ["Set", new Set([1]), "[...set]"],
   ["ArrayBuffer", new ArrayBuffer(2), "new Uint8Array(buffer)"],
+  ["File", new File(["a"], "a.txt"), "its id, once uploaded"],
 ];
 
 function setup(update?: OptimisticUpdate) {

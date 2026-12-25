@@ -83,7 +83,7 @@ describe("stringifyValue (one pass when nothing needs a tag)", () => {
     for (const x of [undefined, null, 1, "s", 1n, NaN, new Uint8Array(2), Buffer.from("a"), [], {}, Object.create(null), new Point(1, 2), { a: [{ b: undefined }] }]) expect(unencodable(x)).toBeUndefined();
   });
 
-  it("only the language's built-ins are refused by name: a class with its own `Symbol.toStringTag` is its own fields, as before", () => {
+  it("an object with fields is them, whatever its `Symbol.toStringTag` says, unless that is a built-in of the language", () => {
     class Money {
       constructor(readonly cents: number) {}
       get [Symbol.toStringTag]() {
@@ -104,10 +104,36 @@ describe("stringifyValue (one pass when nothing needs a tag)", () => {
     expect(encodeJson(new HeadResult(7))).toBe('{"uploaded":7,"key":"k"}');
     expect(unencodable({ file: new HeadResult(new Date(7)) })).toBe("Cannot convert Date to JSON (at file.uploaded): give its getTime() or toISOString()");
     const lost: Array<[string, unknown]> = [["Map Iterator", new Map().keys()], ["Generator", (function* () {})()], ["AsyncGenerator", (async function* () {})()], ["WeakRef", new WeakRef({})], ["BigInt64Array", new BigInt64Array(1)], ["Uint8ClampedArray", new Uint8ClampedArray(1)], ["Error", new (class extends Error {})("no")]];
+    // Its data is not in its fields, whatever it has there (a subclass's, what React writes on a promise it reads).
+    lost.push(["Promise", Object.assign(Promise.resolve(1), { status: "fulfilled" })], ["Error", Object.assign(new Error("no"), { code: 1 })]);
+    for (const value of [new Map(), new Set(), new Date(0), /a/]) expect(unencodable(Object.assign(value, { owner: "a" }))).toMatch(/^Cannot convert (Map|Set|Date|RegExp) to JSON/);
     for (const [name, value] of lost) {
       expect(unencodable({ value })).toBe(`Cannot convert ${name} to JSON (at value)`);
       for (const encode of [encodeJson, encodeJsonStable]) expect(() => encode({ value })).toThrow(`Cannot convert ${name} to JSON`);
     }
+  });
+
+  it("an object with a name and no field of its own is refused by that name: it would be sent as `{}`", () => {
+    const upload = ": give its id, once uploaded";
+    const primitive = ": give its valueOf()";
+    const cases: Array<[string, unknown, string]> = [
+      ["File", new File(["a"], "a.txt"), upload],
+      ["Blob", new Blob(["a"]), upload],
+      ["URL", new URL("https://a.test/"), ": give its href"],
+      ["URLSearchParams", new URLSearchParams("a=1"), ""],
+      ["Headers", new Headers({ a: "1" }), ""],
+      ["FormData", new FormData(), ""],
+      ["Number", new Number(1), primitive],
+      ["Boolean", new Boolean(true), primitive],
+      ["String", new String("ab"), primitive],
+    ];
+    for (const [name, value, hint] of cases) {
+      expect(unencodable({ a: [value] })).toBe(`Cannot convert ${name} to JSON (at a[0])${hint}`);
+      for (const encode of [encodeJson, encodeJsonStable, toJSONValue]) expect(() => encode({ a: [value] })).toThrow(new Error(`Cannot convert ${name} to JSON`));
+    }
+    // One that has no name either is as before: nothing tells it from an object with nothing in it.
+    for (const encode of [encodeJson, encodeJsonStable]) expect(encode([new (class Marker {})(), Object.create({}), {}, []])).toBe("[{},{},{},[]]");
+    expect(unencodable([new (class Marker {})(), Object.create({}), {}, [], null])).toBeUndefined();
   });
 
   it("a Uint8Array of another realm is refused, and says so", () => {

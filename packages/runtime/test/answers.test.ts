@@ -21,7 +21,7 @@ const asker = defineComponent({
   schema: defineSchema({}),
   functions: { lib: { ask: action({ args: {}, handler: async (ctx) => ({ given: String(await runQueryAsGiven(ctx, ref("&app:query"), {})), none: String(await runQueryAsGiven(ctx, ref("&app:none"), {})), usual: String(await ctx.runQuery(ref<"query">("&app:query"))) }) }) } },
 });
-const LOSSY: Record<string, unknown> = { Date: new Date(7), Map: new Map([[1, 2]]), Set: new Set([1]), ArrayBuffer: new ArrayBuffer(1) };
+const LOSSY: Record<string, unknown> = { Date: new Date(7), Map: new Map([[1, 2]]), Set: new Set([1]), ArrayBuffer: new ArrayBuffer(1), File: new File(["a"], "a.txt"), URL: new URL("https://a.test/") };
 const refuse = (): never => {
   throw new AppError("Closed", "closed", { code: "holiday", at: new Date(7) });
 };
