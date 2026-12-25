@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useInfiniteQuery, useMutation, type I
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, type EmberErrorOf, type FunctionReference } from "@freecorps/ember-client";
-import { FakeEmberServer } from "@freecorps/ember-client/testing";
+import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { EmberQueryClient, emberAction, emberPaginatedQuery, emberQueryKeyHashFn } from "../src/index.ts";
 
 type Note = { _id: string; n: number };
@@ -24,13 +24,18 @@ const feedByClaim = routed<FunctionReference<"query", "public", { paginationOpts
 const shoutByOrg = routed<FunctionReference<"action", "public", { orgId: string; text: string }, string>>("ai:shoutByOrg", { kind: "org", fromArg: "orgId" });
 const jwt = (payload: object) => `x.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.y`;
 
+/** What the server's cursors begin with: a deploy that changes the query's index changes it, and refuses the others. */
+const index = { is: "", refusesAll: false, reads: 0 };
+
 function setup(opts: { defaultShard?: string; auth?: () => string } = {}) {
   // Newest first, `cursor` = the last `n` of the previous page.
   const feed = (db: { where<T>(t: string, f: string, v: unknown): T[] }, tag: string, o: { numItems: number; cursor: string | null }) => {
     const all = db.where<Note>("notes", "tag", tag).sort((a, b) => b.n - a.n);
-    const rest = o.cursor ? all.filter((d) => d.n < Number(o.cursor)) : all;
+    index.reads++;
+    if (o.cursor && (index.refusesAll || !o.cursor.startsWith(index.is))) throw new FakeFunctionError("InvalidCursor", "Invalid pagination cursor");
+    const rest = o.cursor ? all.filter((d) => d.n < Number(o.cursor!.slice(index.is.length))) : all;
     const page = rest.slice(0, o.numItems);
-    return { page, isDone: rest.length <= o.numItems, continueCursor: page.length ? String(page.at(-1)!.n) : (o.cursor ?? "") };
+    return { page, isDone: rest.length <= o.numItems, continueCursor: page.length ? index.is + String(page.at(-1)!.n) : (o.cursor ?? "") };
   };
   const server = new FakeEmberServer({
     verify: (token) => {
@@ -68,7 +73,7 @@ function setup(opts: { defaultShard?: string; auth?: () => string } = {}) {
   return { server, ember, queryClient, wrap, actions };
 }
 
-afterEach(() => cleanup());
+afterEach(() => (cleanup(), Object.assign(index, { is: "", refusesAll: false })));
 
 describe("emberAction", () => {
   it("useMutation over an action: typed data and errors; the shard of { shard }, else the reference's routing", async () => {
@@ -123,6 +128,41 @@ describe("emberPaginatedQuery", () => {
     expect(key).toEqual(["ember:paginated", null, "notes:feed", { tag: "t" }, 2]);
     expect(queryClient.getQueryData(key)).toBeDefined();
     expect(emberQueryKeyHashFn(["ember:paginated", null, "f", { b: 1n, a: 1 }, 2])).toBe(emberQueryKeyHashFn(["ember:paginated", null, "f", { a: 1, b: 1n }, 2]));
+    ember.close();
+  });
+
+  it("a deploy that changes the index: the next page's cursor is refused, and the list is read again from its first page", async () => {
+    const { server, ember, wrap } = setup({ defaultShard: "org:acme" });
+    for (let n = 1; n <= 9; n++) server.mutateDirect("org:acme", "notes:add", { tag: "t", n });
+    let q!: UseInfiniteQueryResult<InfiniteData<Page<Note>, string | null>, unknown>;
+    function Feed() {
+      q = useInfiniteQuery(emberPaginatedQuery(api.notes.feed, { tag: "t" }, { numItems: 2 }));
+      return <div data-testid="f">{`${q.status}:${q.data?.pages.flatMap((p) => p.page.map((d) => d.n)).join(",") ?? ""}`}</div>;
+    }
+    wrap(<Feed />);
+    const shows = (text: string) => waitFor(() => expect(screen.getByTestId("f").textContent).toBe(text));
+    const more = () => act(async () => void (await q.fetchNextPage()));
+    await shows("success:9,8");
+    await more();
+    await shows("success:9,8,7,6");
+    for (const is of ["A", "B"]) {
+      index.is = is;
+      await more();
+      await waitFor(() => expect(q.data!.pageParams).toEqual([null, `${is}8`]));
+      await shows("success:9,8,7,6");
+    }
+    await more();
+    await shows("success:9,8,7,6,5,4");
+    // A server that refuses every cursor: an error after one more read, and the app can ask again.
+    index.refusesAll = true;
+    await more();
+    await waitFor(() => expect([q.status, (q.error as { code?: string } | null)?.code, q.fetchStatus]).toEqual(["error", "InvalidCursor", "idle"]));
+    const before = index.reads;
+    await act(async () => void (await new Promise((r) => setTimeout(r, 30))));
+    expect([index.reads, q.fetchStatus]).toEqual([before, "idle"]);
+    index.refusesAll = false;
+    await act(async () => void (await q.refetch()));
+    await shows("success:9,8,7,6,5,4");
     ember.close();
   });
 

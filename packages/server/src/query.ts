@@ -21,7 +21,7 @@ import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeValues, keyColumn, type Layout } from "./layout.ts";
-import { checkPage, decodeCursor, encodeCursor, pageBudget, type PageBudget } from "./page.ts";
+import { checkPage, invalidCursor, pageBudget, Places, type PageBudget } from "./page.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import type { TableInfo, TableManifest } from "./schema.ts";
 import type { Doc, FilterExpr, IndexSpec, ReadSet } from "./types.ts";
@@ -405,24 +405,27 @@ export class QueryImpl {
 
   paginate(opts: PaginationOptions): PaginationResult<Doc> {
     checkPage(opts);
-    if (this.plugin) {
-      // Plugin results are bounded (e.g. 1024 for search): one page, done.
-      const { docs } = this.run(opts.numItems);
-      return { page: docs, isDone: true, continueCursor: END_CURSOR };
-    }
     if (opts.cursor === END_CURSOR) {
       this.consume();
       return { page: [], isDone: true, continueCursor: END_CURSOR };
     }
-    const after = opts.cursor ? decodeCursor(opts.cursor) : undefined;
-    const end = opts.endCursor && opts.endCursor !== END_CURSOR ? decodeCursor(opts.endCursor) : undefined;
+    const until = opts.endCursor === END_CURSOR ? undefined : opts.endCursor;
+    if (this.plugin) {
+      // Plugin results are bounded (e.g. 1024 for search): one page, done. No cursor but the end's is theirs.
+      if (opts.cursor || until) throw invalidCursor();
+      const { docs } = this.run(opts.numItems);
+      return { page: docs, isDone: true, continueCursor: END_CURSOR };
+    }
+    const places = new Places("K", [this.t.name, indexFields(this.t.manifest, this.index), this.direction], () => rangeFor(this.eqs).lo);
+    const after = opts.cursor ? places.key(opts.cursor) : undefined;
+    const end = until ? places.key(until) : undefined;
     // What the page may read: `maximumBytesRead`/`maximumRowsRead` and what the transaction's `bytesRead` has left. A
     // page that reaches it ends early, `continueCursor` where it stopped: a page with an `endCursor` (a pinned reactive
     // page) then returns a cursor that is not its end, and the client goes on from there (paginate.ts).
     const budget = pageBudget(this.env.usage, opts);
     if (opts.endCursor) {
       const { docs, cut } = this.run(Infinity, after, end, budget);
-      if (cut) return { page: docs, isDone: false, continueCursor: encodeCursor(cut) };
+      if (cut) return { page: docs, isDone: false, continueCursor: places.cursor(cut) };
       return { page: docs, isDone: opts.endCursor === END_CURSOR, continueCursor: opts.endCursor };
     }
     // Scan one past the page (peek) to know whether there is more.
@@ -430,9 +433,9 @@ export class QueryImpl {
     if (docs.length > opts.numItems) {
       // (An empty page has no last row to go on after: it starts over from its cursor.)
       if (!opts.numItems) return { page: [], isDone: false, continueCursor: opts.cursor ?? "" };
-      return { page: docs.slice(0, opts.numItems), isDone: false, continueCursor: encodeCursor(keyAt(opts.numItems - 1)!) };
+      return { page: docs.slice(0, opts.numItems), isDone: false, continueCursor: places.cursor(keyAt(opts.numItems - 1)!) };
     }
-    if (cut) return { page: docs, isDone: false, continueCursor: encodeCursor(cut) };
+    if (cut) return { page: docs, isDone: false, continueCursor: places.cursor(cut) };
     return { page: docs, isDone: true, continueCursor: END_CURSOR };
   }
 

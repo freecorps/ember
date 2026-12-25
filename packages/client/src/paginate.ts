@@ -238,8 +238,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   }
 
   /**
-   * The server refused a page's cursor (`InvalidCursor`: a deploy moved the query between `paginate` and `mergeStreams`,
-   * or its own code does not know the cursor any more; another index is not noticed): no page after the first can be
+   * The server refused a page's cursor (`InvalidCursor`: a deploy or the query's own data gave it another index, order or
+   * range, or its own code does not know the cursor any more): no page after the first can be
    * read again, so the list starts from its first page, with `initialNumItems`, as `convex/react` does. A
    * page on its way in (a split, a merge, a pin) counts as well. The first page held here has a cursor of the old kind
    * and rows that may not have changed, so the server would call it current: it is asked for as if never seen.

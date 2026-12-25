@@ -457,6 +457,12 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
     }),
   );
   const page = rows.data?.value;
+  // A deploy that changed the index since the page before: its cursor is refused from now on, so back to the first page.
+  useEffect(() => {
+    if (cursor === null || rows.error?.code !== "InvalidCursor") return;
+    setCursors([null]);
+    setSelected(new Set());
+  }, [cursor, rows.error]);
   const cols = useMemo(() => {
     const declared = Object.keys(table.document.fields);
     const seen = page ? columnsOf(page.page) : [];

@@ -237,7 +237,8 @@ export type EmberPaginatedKey = readonly ["ember:paginated", string | null, stri
  * page 1 is `paginationOpts: { numItems, cursor: null }`, the next one starts at the page's `continueCursor`
  * (`hasNextPage` is `!isDone`). Each page is one read (`client.query`: the socket when it is open, else HTTP), routed
  * by the reference (`fromArg` / `fromAuth`) unless `{ shard }` names one. Pages are not live: refetch or invalidate
- * the key to see new rows (TanStack refetches every loaded page from its cursor); for live pages use
+ * the key to see new rows (TanStack refetches every loaded page from its cursor; a cursor that the server refuses after a
+ * deploy, `InvalidCursor`, does it too); for live pages use
  * `usePaginatedQuery` of `@freecorps/ember-react`. `"skip"` disables it.
  */
 export function emberPaginatedQuery<Q extends PaginatedQueryReference>(ref: Q, args: Omit<ArgsOf<Q>, "paginationOpts"> | "skip", opts: OptionsFor<Q, ShardOptions> & { numItems: number }) {
@@ -348,6 +349,9 @@ export class EmberQueryClient {
   /** What `readKey` said of each key array. */
   private readonly foreign = new WeakMap<QueryKey, { key: EmberQueryKey | undefined }>();
 
+  /** Paginated queries read again for a refused cursor, and how many times they had been read by then. */
+  private readonly readAgain = new WeakMap<Query, number>();
+
   constructor(client: EmberClient, options: EmberQueryClientOptions = {}) {
     this.client = client;
     this.ssr = options.ssr ?? typeof (globalThis as { window?: unknown }).window === "undefined";
@@ -432,11 +436,15 @@ export class EmberQueryClient {
    */
   fetchPage(key: QueryKey, ref: QueryReference, args: Record<string, unknown>, shard: string | undefined): Promise<unknown> {
     const opts = shard === undefined ? undefined : { shard };
-    const read = (r: QueryReference, a: unknown, o: unknown) => (this.client.query as (r: QueryReference, a: unknown, o: unknown) => Promise<unknown>)(r, a, o);
+    const first = (args.paginationOpts as { cursor?: unknown } | undefined)?.cursor === null;
+    const read = (r: QueryReference, a: unknown, o: unknown) =>
+      (this.client.query as (r: QueryReference, a: unknown, o: unknown) => Promise<unknown>)(r, a, o).catch((e: unknown) => {
+        if (!first && (e as { code?: unknown } | null)?.code === "InvalidCursor") this.cursorRefused(key);
+        throw e;
+      });
     const route = this.client.claimRoute(ref, opts);
     if (!route) return read(ref, args, opts);
     this.stopClaims ??= route.onChange(() => this.claimsChanged());
-    const first = (args.paginationOpts as { cursor?: unknown } | undefined)?.cursor === null;
     // Where the pages are: the claim's shard when page 1 is asked for (or, with the token not known yet, once read).
     const keep = () => {
       const now = route.current();
@@ -447,6 +455,19 @@ export class EmberQueryClient {
       if (!this.pageRoutes.has(key)) keep();
       return page;
     });
+  }
+
+  /**
+   * The server takes the list's cursor no more (a deploy changed the query's index, or its data moved it to another range).
+   * Asked for the next page again it would refuse it for ever, so the pages held are read again, each from the cursor of the one
+   * before it. Once, until a read of them all succeeds: a query that refuses every cursor is an error, not a loop.
+   */
+  private cursorRefused(key: QueryKey): void {
+    const qc = this.queryClient;
+    const q = qc?.getQueryCache().find({ queryKey: key, exact: true });
+    if (!q || this.readAgain.get(q) === q.state.dataUpdateCount) return;
+    this.readAgain.set(q, q.state.dataUpdateCount);
+    qc!.invalidateQueries({ predicate: (x) => x === q }).catch(() => {});
   }
 
   /** The token changed: paginated `fromAuth` queries whose claim now points to another shard start over. */

@@ -50,9 +50,8 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   `connectionState` / `onConnectionStateChange`, `discardPending`, `fetchForHydration` / `hydrate` / `dehydrate` (SSR; `WebSocket: null` on the server),
   `files.upload` / `files.url`, `close`.
 - `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on). When the server refuses a page's
-  cursor (`InvalidCursor`: a deploy moved the query between `paginate` and `mergeStreams`, for example) the list starts
-  over from its first page. A deploy that changes the index of the query is not refused: the server checks what kind of
-  cursor it is, not of which index.
+  cursor (`InvalidCursor`: a deploy or the query's own data gave the query another index, order or `eq` value) the list
+  starts over from its first page, with no error shown.
 - `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
   `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
   `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
