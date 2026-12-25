@@ -99,6 +99,7 @@ export interface FileRpc {
   fileUploadTarget(shard: string, id: string, token: string | null): Promise<FileResult<FileRow>>;
   fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }): Promise<FileResult<FileRow>>;
   fileFail(shard: string, id: string): Promise<void>;
+  /** The pending ones. */
   filesByKey(shard: string, key: string): Promise<FileRow[]>;
   fileMeta(shard: string, id: string): Promise<FileRow | null>;
   fileUrl(shard: string, id: string, opts: GetUrlOptions): Promise<string | null>;
@@ -623,7 +624,7 @@ export async function handleR2Event(msg: R2EventMessage, deps: StorageDeps): Pro
   const shard = deps.checkShard(parsed.shard);
   if (!shard) return { confirmed };
   const rpc = deps.rpc(shard);
-  const rows = (await rpc.filesByKey(shard, msg.object.key)).filter((r) => r.state === "pending");
+  const rows = await rpc.filesByKey(shard, msg.object.key);
   for (const row of rows) {
     const r = await confirmUpload(bucket, rpc, shard, row.id, null, row);
     if (r.ok) confirmed.push(row.id);

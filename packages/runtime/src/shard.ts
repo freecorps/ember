@@ -10345,8 +10345,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.fileOp(shard, () => this.files.markFailed(id, Date.now()), false, false, () => true);
   }
 
+  /** The uploads that wait for the object at `key`. */
   async filesByKey(shard: string, key: string): Promise<FileRow[]> {
-    const r = this.fileOp(shard, () => this.files.byKey(key), false, true);
+    const r = this.fileOp(shard, () => this.files.pendingAt(key), false, true);
     return r.ok ? r.value : [];
   }
 

@@ -255,12 +255,34 @@ describe("content that the shard has already (`fileIds`)", () => {
     expect(three.store.gcBegin(one.now.t).filter((x) => x.deleteObject).length).toBe(2);
   });
 
-  test("a store without a type does not take that of the object that was there", () => {
-    const { stored } = setup("s3", undefined, "unique");
+  test("shared: more deleted copies than it looks at, before one that is alive: a new file, never a deleted one", () => {
+    const { driver, now, stored } = setup("s3", undefined, "unique");
+    const ids = Array.from({ length: 70 }, () => stored("image/png").id);
+    const shared = setup("s3", now, "shared", driver);
+    for (const id of ids.slice(0, 40)) shared.engine.runMutation("files:del", { id });
+    expect(shared.stored().id).toBe(ids[40]);
+    for (const id of ids.slice(40, 69)) shared.engine.runMutation("files:del", { id });
+    expect(ids).not.toContain(shared.stored().id);
+  });
+
+  test("a clock that starts at 0 (a test's): a new file is not a deleted one", () => {
+    const { store, stored, upload, ready, engine } = setup("s3", { t: 0 });
+    const id = stored().id;
+    expect(stored().id).toBe(id);
+    const uploads = [upload({}).storageId, ready(upload({}).storageId).id];
+    engine.runMutation("posts:remove", { id: engine.runMutation("posts:insert", { doc: { title: "x", cover: id } }).value });
+    expect([id, ...uploads].map((x) => store.get(x)!.zeroSince)).toEqual([1, 1, 1]);
+    expect(store.gcBegin(999)).toEqual([]);
+  });
+
+  test("a store or a ticket without a type does not take that of the object that was there", () => {
+    const { store, stored, upload } = setup("s3", undefined, "unique");
     expect(stored("image/png").contentType).toBe("image/png");
     expect(stored(null, "image/png").contentType).toBe("application/octet-stream");
     expect(stored(null, "application/octet-stream").contentType).toBeNull();
     expect(stored().contentType).toBeNull();
+    expect(store.get(upload({ sha256: SHA }).storageId)!.contentType).toBe("application/octet-stream");
+    expect(store.get(upload({ sha256: SHA, contentType: "text/plain" }).storageId)!.contentType).toBe("text/plain");
   });
 });
 
@@ -526,7 +548,7 @@ describe("FileStoreOptions.onWrite (the runtime drops its cached next GC time)",
     expect(writes).toBeGreaterThan(0);
     // Reads, whatever their SQL looks like (subqueries, aggregates): no call.
     expect(wrote(() => store.get(t.storageId))).toBe(false);
-    expect(wrote(() => store.byKey(fileKey("org:acme", SHA)))).toBe(false);
+    expect(wrote(() => store.pendingAt(fileKey("org:acme", SHA)))).toBe(false);
     expect(wrote(() => store.getMetadata(t.storageId))).toBe(false);
     expect(wrote(() => store.nextGcAt())).toBe(false);
     expect(wrote(() => store.stats())).toBe(false);

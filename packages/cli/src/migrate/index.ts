@@ -17,7 +17,7 @@ import { claimsItem, replacedClaims, unconvertedItems } from "./identity.ts";
 import { componentCalls, emberInstalls, entryFindings, entryItems } from "./component-calls.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
-import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig, type EmberInstall } from "./env.ts";
+import { emberConfigFile, envFindings, envReads, hasStorageRule, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig, type EmberInstall } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
 import { dbUsesItem } from "./db-uses.ts";
@@ -489,23 +489,32 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const reads = envReads(a, [...abs.keys()].flatMap((file) => program.getSourceFile(file) ?? []));
   a.findings.push(...platformEnvFindings(reads));
   a.findings.push(...installItems);
-  // Any word of storage: a call that is not recognized (`const { storage } = ctx`, a package that is given the ctx) would share ids without a sign.
-  const stores = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && /storage/i.test(start(f)));
-  const ownConfig = all.find((x) => EMBER_CONFIG.test(x));
-  if (stores.length && ownConfig === undefined) {
+  // Any word of storage: a call that is not recognized (`const { storage } = ctx`, a package that is given the ctx) would share ids
+  // without a sign. Also in the modules outside the folder that the functions import.
+  const stores = [...all, ...outside.copies.keys(), ...outside.plain].filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && /storage/i.test(start(f))).map((f) => outside.copies.get(f) ?? f);
+  const configs = appConfig && { own: appConfig, publicEnv: [...new Set(reads.filter((r) => r.kind && appConfig!.config.names.includes(r.name)).map((r) => r.name))].sort() };
+  /** The app's own `ember.config.ts`: in the folder, or in the output of an earlier run, where a person wrote on. */
+  let present = all.filter((x) => EMBER_CONFIG.test(x)).map((file) => ({ file, text: read(file) }))[0];
+  if (present === undefined && (configs || stores.length)) {
+    const text = emberConfigFile({ ...configs, files: stores.length > 0 });
+    const changes = { ...(stores.length ? { fileIds: 1 } : {}), ...(configs && configs.own.config.env !== null ? { "env vars": configs.own.config.names.length } : {}), ...(configs?.publicEnv.length ? { publicEnv: configs.publicEnv.length } : {}), ...(configs?.own.installs.length ? { components: configs.own.installs.length } : {}) };
+    const there = outDir === src || !existsSync(outDir) ? undefined : readdirSync(outDir).find((x) => EMBER_CONFIG.test(x));
+    if (there !== undefined && readFileSync(join(outDir, there), "utf8") !== text) {
+      present = { file: there, text: readFileSync(join(outDir, there), "utf8") };
+      files.push({ file: there, status: "skipped", changes: {}, note: "it is in the output folder already, with another text than this command writes: left as it is" });
+      a.findings.push({ file: there, line: 1, severity: "review", code: "ember-config", message: `the output folder has an ${there} that is not what this command writes (somebody edited it, or an earlier version wrote it): it is left as it is. This command would write ${Object.keys(changes).join(", ")}: compare, or delete the file to have it written again` });
+    } else generated("ember.config.ts", text, changes);
+  }
+  if (stores.length && present === undefined) {
     a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "file-ids", message: 'files: `storage: { fileIds: "unique" }` gives each stored file an id of its own, as in Convex. Ember\'s default is one id for the same bytes in a shard' });
-  } else if (ownConfig !== undefined && stores.length && !/\bfileIds\b/.test(read(ownConfig))) {
-    a.findings.push({ file: ownConfig, line: 1, severity: "manual", code: "file-ids", message: `the app stores files (${stores[0]}), and each has an id of its own in Convex. Ember gives the same bytes in a shard one id, so two rows, or two tenants, may share a file: add \`storage: { fileIds: "unique" }\` to defineApp here (or "shared", if that is what the app wants)` });
+  } else if (present !== undefined && stores.length && !hasStorageRule(present.text, "fileIds")) {
+    a.findings.push({ file: present.file, line: 1, severity: "manual", code: "file-ids", message: `the app stores files (${stores[0]}), and each has an id of its own in Convex. Ember gives the same bytes in a shard one id, so two rows, or two tenants, may share a file: add \`storage: { fileIds: "unique" }\` to defineApp here (or "shared", if that is what the app wants)` });
   }
   if (appConfig) {
     const { config, file, installs } = appConfig;
-    const declared = new Set(config.names);
-    const publicEnv = [...new Set(reads.filter((r) => r.kind && declared.has(r.name)).map((r) => r.name))].sort();
-    outputs.set("ember.config.ts", emberConfigFile({ own: appConfig, publicEnv, files: stores.length > 0 }));
-    files.push({ file: "ember.config.ts", status: "generated", changes: { ...(stores.length ? { fileIds: 1 } : {}), ...(config.env !== null ? { "env vars": config.names.length } : {}), ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}), ...(installs.length ? { components: installs.length } : {}) } });
     if (config.env !== null) a.findings.push(...envFindings(config, file, reads));
     componentCalls(a, installs);
-  } else if (stores.length && ownConfig === undefined) generated("ember.config.ts", emberConfigFile({ files: true }), { fileIds: 1 });
+  }
   for (const { from, ...at } of installed) if (!st.entries.has(from)) st.entries.set(from, at);
   a.findings.push(...entryFindings(st.entries));
   for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });

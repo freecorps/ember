@@ -75,6 +75,11 @@ export function checkFilePart(id: string, size: number, offset: number, length: 
 /** @internal */
 export const fileChanged = (id: string) => err("FileChanged", `File ${id} was deleted or replaced after ctx.storage.open: open it again (null: it is gone)`);
 
+/** How many files of one content `FileStore.readyOf` looks at for one that was not deleted. */
+const COPIES_SEEN = 64;
+/** The start of a grace period. (0 says that the file was deleted, and a test's clock may start there.) */
+const since = (now: number) => Math.max(1, now);
+
 /** `DELETE … WHERE id IN (…)` in chunks under the 100 bind parameters of DO SQLite. */
 const ID_CHUNK = 90;
 
@@ -667,8 +672,9 @@ export class FileStore {
     return r && !BLOB_STATES.includes(r.state as string) ? toRow(r) : null;
   }
 
-  byKey(key: string): FileRow[] {
-    return this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "key" = ? ORDER BY "created_at"`, key).map(toRow);
+  /** The uploads that wait for the object at `key`. (Its ready files may be thousands.) */
+  pendingAt(key: string): FileRow[] {
+    return this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'pending' ORDER BY "created_at"`, key).map(toRow);
   }
 
   generateUploadUrl(opts: UploadOptions = {}, now: number): UploadTicket {
@@ -681,18 +687,19 @@ export class FileStore {
       // Only a ready copy is reused (a pending one is not, and is not worth reading).
       const same = this.readyOf(o.sha256);
       if (same) {
-        const r = this.again(same, o.contentType ?? same.contentType, now);
+        // (A new file without a type: as one that `store` gets, whose object has the type of another.)
+        const r = this.again(same, o.contentType ?? UNTYPED, now);
         return { storageId: r.id, shard, token: r.token, exists: true, expiresAt: now + ttl * 1000 };
       }
     }
     const id = newStorageId(now);
     const token = randomToken();
     // A sha-keyed object being garbage collected must not be overwritten by a new upload: go through t/ instead.
-    const direct = !!o.sha256 && !multipart && !this.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'deleting' LIMIT 1`, fileKey(shard, o.sha256)).length;
+    const direct = !!o.sha256 && !multipart && !this.isDeleting(fileKey(shard, o.sha256));
     const key = direct ? fileKey(shard, o.sha256!) : tmpKey(shard, id);
     this.write(
       `INSERT INTO ${q(FILES_TABLE)} ("id", "sha256", "size", "content_type", "refcount", "state", "key", "token", "multipart", "created_at", "updated_at", "zero_since") VALUES (?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?)`,
-      id, o.sha256 ?? null, o.size ?? null, o.contentType ?? null, key, token, multipart ? 1 : 0, now, now, now,
+      id, o.sha256 ?? null, o.size ?? null, o.contentType ?? null, key, token, multipart ? 1 : 0, now, now, since(now),
     );
     const ticket: UploadTicket = { storageId: id, shard, token, expiresAt: now + ttl * 1000 };
     if (multipart) ticket.multipart = { partSize: DEFAULT_PART_SIZE };
@@ -747,7 +754,7 @@ export class FileStore {
       } else {
         this.write(
           `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ?`,
-          d, d, now, now, id,
+          d, d, since(now), now, id,
         );
       }
     }
@@ -764,7 +771,7 @@ export class FileStore {
 
   /** Throws StorageError (retry later) while a GC turn is deleting the object behind `key`. */
   private notBeingDeleted(key: string): void {
-    if (this.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'deleting' LIMIT 1`, key).length)
+    if (this.isDeleting(key))
       throw err("StorageError", "the object is being garbage collected; retry shortly");
   }
 
@@ -780,7 +787,7 @@ export class FileStore {
     const updated = this.write(
       `UPDATE ${q(FILES_TABLE)} SET "state" = 'ready', "size" = ?, "etag" = ?, "sha256" = coalesce(?, "sha256"), "key" = coalesce(?, "key"), "content_type" = coalesce("content_type", ?), "updated_at" = ?, "zero_since" = CASE WHEN "refcount" = 0 AND "zero_since" > 0 THEN ? ELSE "zero_since" END WHERE "id" = ? AND "state" = 'pending' RETURNING *`,
       // The grace period of an unreferenced upload starts when it is confirmed, so the client has time to reference it.
-      info.size, info.etag, info.sha256 ?? null, info.key ?? null, isType(info.contentType) ? info.contentType : null, now, now, id,
+      info.size, info.etag, info.sha256 ?? null, info.key ?? null, isType(info.contentType) ? info.contentType : null, now, since(now), id,
     )[0];
     return updated ? toRow(updated) : this.get(id)!;
   }
@@ -789,17 +796,29 @@ export class FileStore {
     this.write(`UPDATE ${q(FILES_TABLE)} SET "state" = 'failed', "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'pending'`, now, id);
   }
 
-  /** The oldest ready file with this content; one that was deleted, and waits for its GC turn, only if there is no other. */
+  /**
+   * The first ready file with this content (as the shard got them); for "shared", one that was deleted, and waits for its GC turn, only
+   * if none of the first `COPIES_SEEN` is alive. There may be thousands of copies (one for each `store`, with "unique"), and this
+   * runs inside a transaction with a limit of rows read: it reads one, as a rule, and never all.
+   */
   private readyOf(sha256: string): FileRow | null {
-    const r = this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "sha256" = ? AND "state" = 'ready' ORDER BY "zero_since" IS 0, "created_at" LIMIT 1`, sha256)[0];
-    return r ? toRow(r) : null;
+    const some = `SELECT * FROM ${q(FILES_TABLE)} WHERE "sha256" = ? AND "state" = 'ready' ORDER BY "rowid" LIMIT`;
+    const first = this.exec(`${some} 1`, sha256)[0];
+    if (!first) return null;
+    const alive = this.options.fileIds === "unique" || first.zero_since !== 0 ? first : this.exec(`SELECT * FROM (${some} ${COPIES_SEEN}) WHERE "zero_since" IS NOT 0 LIMIT 1`, sha256)[0];
+    return toRow(alive ?? first);
+  }
+
+  /** Whether a GC turn, or an orphan sweep, is deleting the object behind `key`. By the few rows that are being deleted (`+`: not by the key, which thousands may share). */
+  private isDeleting(key: string): boolean {
+    return this.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE +"key" = ? AND "state" = 'deleting' LIMIT 1`, key).length > 0;
   }
 
   /** The file for content that `same` has: `same` itself, or a new one (`fileIds: "unique"`, or `same` was deleted). */
   private again(same: FileRow, contentType: string | null, now: number): FileRow {
     if (this.options.fileIds === "unique" || same.zeroSince === 0) return this.insertReady({ ...same, contentType }, now);
     // Whoever gets the id now has the whole grace period to name it in a document.
-    if (same.zeroSince !== null) this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ?, "updated_at" = ? WHERE "id" = ? AND "zero_since" IS NOT NULL`, now, now, same.id);
+    if (same.zeroSince !== null) this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ?, "updated_at" = ? WHERE "id" = ? AND "zero_since" IS NOT NULL`, since(now), now, same.id);
     return same;
   }
 
@@ -832,11 +851,11 @@ export class FileStore {
       token: randomToken(),
       multipart: false,
       createdAt: now,
-      zeroSince: now,
+      zeroSince: since(now),
     };
     this.write(
       `INSERT INTO ${q(FILES_TABLE)} ("id", "sha256", "size", "content_type", "refcount", "state", "key", "etag", "token", "multipart", "created_at", "updated_at", "zero_since") VALUES (?, ?, ?, ?, 0, 'ready', ?, ?, ?, 0, ?, ?, ?)`,
-      row.id, row.sha256, row.size, row.contentType, row.key, row.etag, row.token, now, now, now,
+      row.id, row.sha256, row.size, row.contentType, row.key, row.etag, row.token, now, now, row.zeroSince,
     );
     return row;
   }
@@ -861,7 +880,7 @@ export class FileStore {
       const parsed = parseFileKey(key);
       if (parsed?.kind === "t") tmpIds.set(key, parsed.rest);
     }
-    // Which keys and t/ storage ids have a row: one statement per ID_CHUNK values (not one or two per key).
+    // Which keys and t/ storage ids have a row: one statement for each list.
     const usedKeys = this.existing("key", mine);
     const usedIds = this.existing("id", [...tmpIds.values()]);
     for (const key of mine) {
@@ -884,11 +903,9 @@ export class FileStore {
 
   /** Which of `values` some `_files` row has in `column` ("key" or "id", both indexed). */
   private existing(column: "key" | "id", values: readonly string[]): Set<string> {
-    const out = new Set<string>();
-    for (const chunk of chunks(values)) {
-      for (const r of this.exec(`SELECT DISTINCT ${q(column)} AS v FROM ${q(FILES_TABLE)} WHERE ${q(column)} IN (${chunk.map(() => "?").join(", ")})`, ...chunk)) out.add(String(r.v));
-    }
-    return out;
+    // (One row read for each: a key may have thousands.)
+    const rows = this.exec(`SELECT "value" AS v FROM json_each(?) WHERE EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f.${q(column)} = "value")`, JSON.stringify(values));
+    return new Set(rows.map((r) => String(r.v)));
   }
 
   /** When the next GC turn is due (ms), or null when nothing is collectable. */

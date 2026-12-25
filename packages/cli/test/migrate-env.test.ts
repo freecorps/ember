@@ -96,11 +96,70 @@ describe("an app that stores files: `storage.fileIds` in ember.config.ts", () =>
     expect(unread.r.findings.map((f) => f.code)).toContain("convex-config");
   });
 
+  const config = (storage: string) => `import { defineApp } from "@freecorps/ember-server";\nexport default defineApp({${storage}});\n`;
   it("an ember.config.ts that is there is the app's: an item, unless it says how ids are given", () => {
-    const config = (storage: string) => `import { defineApp } from "@freecorps/ember-server";\nexport default defineApp({${storage}});\n`;
     expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config("") })).toMatchObject({ config: undefined, items: ["ember.config.ts manual"] });
     expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { fileIds: "shared" } ') })).toMatchObject({ config: undefined, items: [] });
     expect(ids({ "ember.config.ts": config("") }).items).toEqual([]);
+    const own = (text: string) => ids({ "receipts.ts": DIRECT, "ember.config.ts": `import { defineApp } from "@freecorps/ember-server";\n${text}\n` }).items;
+    // The word elsewhere says nothing, and what cannot be read is not taken as said.
+    for (const text of [
+      "// TODO: storage: { fileIds } ?\nexport default defineApp({});",
+      'const fileIds = "unique";\nexport default defineApp({ limits: { rowsRead: 5 } });',
+      'export default defineApp({ compat: { storage: { fileIds: "unique" } } } as never);',
+      "const options = {};\nexport default defineApp(options);",
+      "export default defineApp({ storage: {} });",
+    ]) expect(own(text), text).toEqual(["ember.config.ts manual"]);
+    for (const text of [
+      'const fileIds = "unique";\nexport default defineApp({ storage: { fileIds } });',
+      'const app = defineApp({ "storage": { "fileIds": "shared" } }).use(pool);\nexport default app;',
+    ]) expect(own(text), text).toEqual([]);
+  });
+
+  it("only a module outside of the folder stores them", () => {
+    const root = join(TMP, `migrate-env-${process.pid}-${seq++}`);
+    const lib = 'import type { ActionCtx } from "../convex/_generated/server";\nexport const keep = (ctx: ActionCtx, text: string) => ctx.storage.store(new Blob([text]));\n';
+    const PLAIN = "export const keep = (ctx: { storage: { store(b: Blob): Promise<string> } }) => ctx.storage.store(new Blob([]));\n";
+    const uses = 'import { action } from "./_generated/server";\nimport { keep } from "../lib/receipts";\nexport const run = action({ args: {}, handler: async (ctx) => void (await keep(ctx, "x")) });\n';
+    try {
+      for (const text of [lib, PLAIN]) {
+        write(root, { "convex/schema.ts": SCHEMA, "convex/run.ts": uses, "lib/receipts.ts": text });
+        const r = migrateConvex({ src: join(root, "convex"), dryRun: true });
+        expect(r.outputs["ember.config.ts"], text).toContain(LINE);
+        // One of the app's own names the file.
+        write(root, { "convex/schema.ts": SCHEMA, "convex/run.ts": uses, "convex/ember.config.ts": config(""), "lib/receipts.ts": text });
+        const own = migrateConvex({ src: join(root, "convex"), dryRun: true });
+        expect(own.findings.find((f) => f.code === "file-ids")!.message, text).toContain("(../lib/receipts.ts)");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("a second run leaves an ember.config.ts of the output folder that was edited", () => {
+    const root = join(TMP, `migrate-env-${process.pid}-${seq++}`);
+    const [src, out] = [join(root, "convex"), join(root, "ember")];
+    const file = join(out, "ember.config.ts");
+    const again = () => {
+      const r = migrateConvex({ src, out, force: true });
+      return { items: r.findings.filter((f) => f.file === "ember.config.ts").map((f) => `${f.severity} ${f.code}`), status: r.files.find((f) => f.file === "ember.config.ts")!.status, text: readFileSync(file, "utf8") };
+    };
+    try {
+      write(root, { "convex/schema.ts": SCHEMA, "convex/receipts.ts": DIRECT, "convex/convex.config.ts": CONFIG });
+      const first = again();
+      expect(first).toMatchObject({ status: "generated", items: ["info file-ids"] });
+      expect(again()).toEqual(first);
+      const edited = first.text.replace(LINE, `${LINE}\n  limits: { rowsWritten: 100 },`);
+      writeFileSync(file, edited);
+      expect(again()).toEqual({ status: "skipped", items: ["review ember-config"], text: edited });
+      const without = edited.replace(LINE, "");
+      writeFileSync(file, without);
+      expect(again()).toEqual({ status: "skipped", items: ["review ember-config", "manual file-ids"], text: without });
+      rmSync(file);
+      expect(again()).toEqual(first);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -215,7 +274,8 @@ export const cloud = action({ args: {}, handler: async () => env.CONVEX_CLOUD_UR
     const p = sampleProject("migrate-env-e2e");
     const src = join(p.root, "convex");
     try {
-      write(src, { "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "billing.ts": BILLING, "settings.ts": SETTINGS, "http.ts": HTTP });
+      const receipts = 'import { action } from "./_generated/server";\nexport const keep = action({ args: {}, handler: async (ctx) => ctx.storage.store(new Blob(["x"])) });\n';
+      write(src, { "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "billing.ts": BILLING, "settings.ts": SETTINGS, "http.ts": HTTP, "receipts.ts": receipts });
       rmSync(p.dir, { recursive: true, force: true });
       const r = migrateConvex({ src, out: p.dir });
       expect(existsSync(join(p.dir, "ember.config.ts"))).toBe(true);

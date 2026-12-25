@@ -3,7 +3,7 @@
 // refcounts and alarm GC, action helpers (store/get/thumbnail with a mock Images binding).
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_PART_SIZE, defineApp, fileKey, proxySigner, s3Signer, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
+import { DEFAULT_PART_SIZE, defineApp, type FileIds, fileKey, FileStore, proxySigner, s3Signer, type SqlRow, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
@@ -189,6 +189,60 @@ describe("files: several files of one object", () => {
     expect((await confirm(shard, t)).status).toBe(400);
     await runDurableObjectAlarm(shardStub(shard));
     await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
+  });
+
+  it("what storing the same bytes once more reads does not grow with their copies", async () => {
+    const shard = "org:many-copies";
+    const id = await storage(shard).store(enc.encode("a default avatar"), { contentType: PNG });
+    const sha256 = await sha(enc.encode("a default avatar"));
+    const key = fileKey(shard, sha256);
+    await runInDurableObject(shardStub(shard), (_i: Shard, state) => {
+      const { sql } = state.storage;
+      let rows = 0;
+      /** The rows read by each thing that asks about one content, or one key. Nothing of it stays. */
+      const reads = (fileIds: FileIds) => {
+        const store = new FileStore((q, ...p) => {
+          const cursor = sql.exec(q, ...p);
+          const out = cursor.toArray();
+          rows += cursor.rowsRead;
+          return out as SqlRow[];
+        }, { shard: () => shard, fileIds, signer: proxySigner({ secret: "s", baseUrl: "https://app.test" }) });
+        const now = Date.now();
+        const count = (fn: () => unknown) => {
+          let n = 0;
+          try {
+            state.storage.transactionSync(() => {
+              rows = 0;
+              fn();
+              n = rows;
+              throw new Error("undo");
+            });
+          } catch (e) {
+            if ((e as Error).message !== "undo") throw e;
+          }
+          return n;
+        };
+        const upload = count(() => store.generateUploadUrl({}, now));
+        return {
+          store: count(() => store.register({ sha256, size: 3, contentType: null, etag: null }, now)),
+          ticket: count(() => store.generateUploadUrl({ sha256 }, now)),
+          confirm: count(() => store.markReady(store.generateUploadUrl({}, now).storageId, { size: 3, etag: null, sha256, key }, now)) - upload,
+          sweep: count(() => store.orphans([key], false, now)),
+          event: count(() => store.pendingAt("t/none")),
+        };
+      };
+      const few = [reads("unique"), reads("shared")];
+      const max = (r: Record<string, number>) => Math.max(...Object.values(r));
+      expect(Math.max(...few.map(max))).toBeLessThan(20);
+      const columns = `"sha256", "size", "content_type", "refcount", "state", "key", "token", "created_at", "updated_at"`;
+      sql.exec(`INSERT INTO "_files" ("id", ${columns}) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) SELECT 'copy' || i, ${columns} FROM n, "_files" WHERE "id" = ?`, id).toArray();
+      expect([reads("unique"), reads("shared")]).toEqual(few);
+      // Deleted all at once, and not collected yet: "shared" looks for one that is alive, but not at all of them.
+      sql.exec(`UPDATE "_files" SET "zero_since" = 0`).toArray();
+      expect(max(reads("unique"))).toBeLessThan(20);
+      expect(max(reads("shared"))).toBeLessThan(400);
+      sql.exec(`DELETE FROM "_files" WHERE "id" LIKE 'copy%'`).toArray();
+    });
   });
 
   it("a refused checksum leaves the object too, and the next store of the content writes the right bytes", async () => {

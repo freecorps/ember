@@ -207,6 +207,22 @@ export interface EmberInstall {
   name: string;
 }
 
+/** Whether an `ember.config.ts` has `storage: { [rule]: … }` in its `defineApp({ … })`, written there. */
+export function hasStorageRule(text: string, rule: string): boolean {
+  const property = (o: ts.Expression | undefined, name: string) =>
+    o && ts.isObjectLiteralExpression(o) ? o.properties.find((p) => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) && p.name.text === name) : undefined;
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "defineApp") {
+      const storage = property(n.arguments[0], "storage");
+      if (storage && ts.isPropertyAssignment(storage) && property(storage.initializer, rule)) found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(ts.createSourceFile("ember.config.ts", text, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS));
+  return found;
+}
+
 /** What `ember.config.ts` has of the app. */
 export interface EmberConfigParts {
   /** Convex's `convex.config.ts`, with its `defineApp`: its `env`, and its components that Ember has. */
