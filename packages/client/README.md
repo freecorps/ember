@@ -87,6 +87,24 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   protocol, for testing client SDKs (it is not a database; app tests belong in `@freecorps/ember-testing`); and
   `FakeBrowser`, fake tabs (BroadcastChannel + Web Locks, with crash and freeze) for testing `multiTab`.
 
+## Redirects
+
+No request of the client over HTTP follows a redirect: the token and the arguments (or a file) go to the `url` that the
+client was given, and what another address answers is never a result. A call gets `bad_response`, with
+`outcome: "unknown"` for a mutation or an action, and a first value (`httpFirst`) comes over the socket. So `url` has to
+be the final address: `https:` where `http:` redirects to it, and the host that a redirect would end at. On a server the
+error names the origin that the redirect goes to; a browser does not tell it.
+
+- A `fetch` of your own has to pass `init.redirect` on.
+- React Native's own `fetch` knows no `redirect`: it follows one before the client can tell. The answer of another
+  origin is still refused, but a 307 or a 308 has taken the arguments there by then. Expo's `fetch`, which Expo
+  installs as the global one, stops at the redirect.
+- That refusal compares the address that answered with `url`, and only for the global `fetch`. Behind a `fetch` of your
+  own (`fetch: (input, init) => fetch(input, init)`), which may send to an address of its own, an answer is refused only
+  when it says `redirected`, and React Native's never does. So in React Native without Expo's `fetch`, give the client
+  none of your own.
+- Better Auth's client is not this one, and it does follow: see "Redirects" in `@freecorps/ember-auth`'s README.
+
 ## Mutations over HTTP
 
 `client.mutation` goes over the socket: it is queued, kept while offline, and sent again after a lost answer, because

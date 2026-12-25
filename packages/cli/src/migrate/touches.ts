@@ -2013,17 +2013,28 @@ export class Database {
     let out = this.steps.get(f);
     if (out) return out;
     this.steps.set(f, (out = []));
-    const all = out;
+    if (f.body) out.push(...this.stepsAt(f.body));
+    return out;
+  }
+  private stepsAt(from: ts.Node): Step[] {
+    const all: Step[] = [];
     const visit = (n: ts.Node): void => {
       ts.forEachChild(n, visit); // (its arguments come first)
       if (!ts.isCallExpression(n)) return;
       const own = this.a.components.touches(n);
       if (own) return void all.push({ at: n, what: own.what });
-      if (this.a.ctxPath(n.expression)) return;
+      const segs = this.a.ctxPath(n.expression);
+      if (segs?.[1] === "db" && segs.length === 3 && !READS.has(segs[2]!)) {
+        const t = this.tableOf(n);
+        if (segs[2] === "insert") all.push({ at: n, what: rowsOf(t) });
+        const by = this.a.triggersOf(t).filter((f) => !!f);
+        if (by.length) all.push({ at: n, by });
+      }
+      if (segs) return;
       for (const to of this.targets(n.expression) ?? []) all.push({ at: n, to, isGiven: false });
       for (const e of n.arguments) if (!isFnNode(skipOuter(e)) && this.callbacks(e)) for (const to of this.targets(e) ?? []) all.push({ at: n, to, isGiven: true });
     };
-    if (f.body) visit(f.body);
+    visit(from);
     return all;
   }
   private readonly steps = new Map<FnNode, Step[]>();
@@ -2041,8 +2052,9 @@ export class Database {
     const reach = (g: FnNode): void => {
       if (known.has(g)) return;
       known.set(g, []);
-      if (!g.body || !isShared(new Set([what]), this.of(g.body).reads)) return;
+      if (!g.body || !(isRows(what) ? this.of(g.body).writes.size : isShared(new Set([what]), this.of(g.body).reads))) return;
       for (const s of this.stepsOf(g)) if (s.to) reach(s.to);
+      else if (isRows(what)) s.by?.forEach(reach);
       all.push(g);
     };
     reach(f);
@@ -2054,7 +2066,8 @@ export class Database {
         const now: ts.CallExpression[] = [];
         for (const s of this.stepsOf(g)) {
           if (s.to) now.push(...known.get(s.to)!);
-          else if (s.what === what || s.what === ALL) now.push(s.at);
+          // (convex-helpers runs the triggers of one write after those of another: whatever they insert is of that write.)
+          else if (s.by ? isRows(what) && s.by.some((t) => known.get(t)!.length) : isStep(s.what, what)) now.push(s.at);
           if (now.length > 1) break;
         }
         if (now.length <= was.length) continue;
@@ -2065,17 +2078,63 @@ export class Database {
     return known.get(f)!;
   }
   private readonly turns = new Map<string, Map<FnNode, readonly ts.CallExpression[]>>();
+  /**
+   * The rows that the elements of a list insert into one table, where these may come in another order: an element inserts twice, or
+   * waits longer than another before it does. In Convex they go on by turns. (#653)
+   */
+  rowsApart(each: FnNode): Array<{ at: ts.Node; table: string }> {
+    if (this.isOneTurn(each)) return [];
+    return [...this.of(each.body!).writes].flatMap((table) => {
+      const [first, second] = this.turnsOf(each, rowsOf(table));
+      return first && (second || !this.isEvenTo(each, rowsOf(table))) ? [{ at: second ?? first, table }] : [];
+    });
+  }
+  /** The table that both `n` and `x`, which comes after it in a list, insert into, unless `n` does it at once. */
+  rowsOfBoth(n: ts.Node, x: ts.Node): string | undefined {
+    return [...this.of(n).writes].find((table) => {
+      const what = rowsOf(table);
+      const [mine, others] = [this.insertsIn(n, what), this.insertsIn(x, what)];
+      const [one, ...more] = mine;
+      if (!one || !others.length) return false;
+      if (more.length) return true;
+      // (The same function, which comes to it after as many waits each time.)
+      const f = one.to;
+      return f ? !this.isFirstIn(f, what) && !(others.length === 1 && others[0]!.to === f && this.turnsOf(f, what).length === 1 && this.isEvenTo(f, what)) : !!one.by;
+    });
+  }
+  private insertsIn(n: ts.Node, what: string): readonly Step[] {
+    return this.stepsAt(n).filter((s) => (s.to ? this.turnsOf(s.to, what).length > 0 : s.by ? s.by.some((t) => this.turnsOf(t, what).length > 0) : isStep(s.what, what)));
+  }
+  /** Whether `f` does nothing before its one insert that it waits for. */
+  private isFirstIn(f: FnNode, what: string): boolean {
+    if (this.turnsOf(f, what).length !== 1) return false;
+    const step = this.insertsIn(f.body!, what)[0]!;
+    let isFirst = !step.by && !step.isGiven && !(step.at.pos < f.body!.pos);
+    const visit = (x: ts.Node): void => {
+      if (!isFirst || x.pos >= step.at.end) return;
+      if (ts.isAwaitExpression(x) && !isIn_(step.at, x)) isFirst = false;
+      if (ts.isIterationStatement(x, false) && isIn_(step.at, x)) isFirst = false;
+      ts.forEachChild(x, visit);
+    };
+    visit(f.body!);
+    return isFirst && (!step.to || this.isFirstIn(step.to, what));
+  }
   /** Whether all elements come as late to the one call that `turnsOf` has of `f`: along the one way there. */
   private isEvenTo(f: FnNode, what: string): boolean {
-    const step = this.stepsOf(f).find((s) => (s.to ? this.turnsOf(s.to, what).length : s.what === what || s.what === ALL));
+    if (isRows(what)) {
+      const [step] = this.insertsIn(f.body!, what);
+      return !!step && !step.isGiven && this.isEven(step.at, f, true) && (!step.to || this.isEvenTo(step.to, what));
+    }
+    const step = this.stepsOf(f).find((s) => (s.to ? this.turnsOf(s.to, what).length : !s.by && isStep(s.what, what)));
     if (!step || step.isGiven || this.a.ctxPath(step.at.expression) || !this.isEven(step.at, f)) return false;
     return step.to ? this.isEvenTo(step.to, what) : this.a.components.isSame(step.at, step.at);
   }
   /**
    * Whether all that come to the call `n` in `f` have waited as often when it is made: each wait before it, its arguments' too, is one
-   * that all of them do, for what is done at once.
+   * that all of them do, for what is done at once. `isRow`: `n` inserts, and a function of the app that
+   * waits as often each time (`isSteady`) may be waited for.
    */
-  private isEven(n: ts.Node, f: FnNode): boolean {
+  private isEven(n: ts.Node, f: FnNode, isRow = false): boolean {
     for (let x = n; x !== f.body; x = x.parent) if (isFnNode(x) || ts.isIterationStatement(x, false)) return false;
     const isAlways = (x: ts.Node): boolean => {
       for (let c = x; c !== f.body; c = c.parent) {
@@ -2091,15 +2150,48 @@ export class Database {
       if (ts.isForOfStatement(x) && x.awaitModifier) return void (ok = false);
       // (`break find;`: over what is between.)
       if (ts.isBreakOrContinueStatement(x) && x.label) return void (ok = false);
-      if (ts.isAwaitExpression(x) && !(n.pos >= x.pos && n.end <= x.end)) ok = isAlways(x) && (this.isAtOnce(x.expression) || this.a.components.isSame(x.expression, x.expression));
+      if (ts.isAwaitExpression(x) && !(n.pos >= x.pos && n.end <= x.end)) ok = isAlways(x) && (this.isAtOnce(x.expression) || this.a.components.isSame(x.expression, x.expression) || (isRow && this.isSteady(x.expression)));
       if (!isFnNode(x) || (n.pos >= x.pos && n.end <= x.end)) ts.forEachChild(x, visit);
     };
     visit(f.body!);
     return ok;
   }
+  /** Whether `e` calls an async function of the app that waits as often whatever it is given: every wait in it is done, for what is done at once, and it ends after them all. */
+  private isSteady(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    const [f, ...more] = (ts.isCallExpression(x) && !this.a.ctxPath(x.expression) && this.targets(x.expression)) || [];
+    if (!f?.body || more.length || depth > 4 || f.asteriskToken || !ts.canHaveModifiers(f) || !ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+    const waits: ts.Expression[] = [];
+    const ends: ts.Node[] = [];
+    let ok = true;
+    const visit = (y: ts.Node): void => {
+      if (isFnNode(y) || ts.isClassLike(y)) return;
+      if (ts.isAwaitExpression(y)) waits.push(y);
+      else if (ts.isReturnStatement(y)) ends.push(y);
+      else if (ts.isForOfStatement(y) && y.awaitModifier) ok = false;
+      ts.forEachChild(y, visit);
+    };
+    visit(f.body);
+    const given = ts.isBlock(f.body) ? ends.flatMap((y) => (y as ts.ReturnStatement).expression ?? []) : [f.body];
+    // (`return load(ctx, id)`: it waits for that too.)
+    if (given.some((y) => !ts.isAwaitExpression(skipOuter(y)) && !!this.a.checker.getPropertyOfType(this.a.checker.getTypeAtLocation(y), "then"))) return false;
+    return ok && waits.every((y) => {
+      for (let c: ts.Node = y; c !== f.body; c = c.parent) if (c.parent !== f.body && !runs(c.parent, c)) return false;
+      const to = (y as ts.AwaitExpression).expression;
+      return !ends.some((z) => z.end <= y.pos) && (this.isAtOnce(to) || this.isSteady(to, depth + 1));
+    });
+  }
 }
-/** A call in a function: of a component's (`what` it touches), or of one of the app's (`to`). */
-type Step = { at: ts.CallExpression; what: string; to?: undefined; isGiven?: undefined } | { at: ts.CallExpression; to: FnNode; isGiven: boolean; what?: undefined };
+/** A call in a function: of a component's (`what` it touches), an insert (`rowsOf`), one of the app's (`to`), or a write with triggers (`by`). */
+type Step =
+  | { at: ts.CallExpression; what: string; to?: undefined; isGiven?: undefined; by?: undefined }
+  | { at: ts.CallExpression; to: FnNode; isGiven: boolean; what?: undefined; by?: undefined }
+  | { at: ts.CallExpression; by: readonly FnNode[]; what?: undefined; to?: undefined; isGiven?: undefined };
+/** What an insert into a table is among the steps: its rows, beside what a component touches. */
+const rowsOf = (table: string): string => `+${table}`;
+const isRows = (what: string): boolean => what.startsWith("+");
+const isStep = (step: string, what: string): boolean => step === what || step === (isRows(what) ? rowsOf(ALL) : ALL);
+const isIn_ = (n: ts.Node, of: ts.Node): boolean => n.pos >= of.pos && n.end <= of.end;
 /** Whether `p` always does its part `c`, where it is done: these forms alone. */
 function runs(p: ts.Node, c: ts.Node): boolean {
   if (ts.isBlock(p) || ts.isVariableStatement(p) || ts.isVariableDeclarationList(p) || ts.isExpressionStatement(p) || ts.isReturnStatement(p) || ts.isThrowStatement(p)) return true;

@@ -119,6 +119,7 @@ export const GIDX_MODEL_PATHS = [
   /^packages\/runtime\/test\/(gidx|projection)-model\//,
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/runtime\/package\.json$/,
+  /^packages\/runtime\/src\/index-sender\.ts$/,
   /^packages\/server\/src\/(gidx|projection-rules|projection-hop)\.ts$/,
 ];
 

@@ -6,10 +6,10 @@ type Answer = { data: { token: string }; error: null } | { data: null; error: { 
 /** A plugin for `createAuthClient`: `authClient.convex.token()` gives the session's token for Ember. */
 export const convexClient = () => ({
   id: "convex" as const,
-  getActions: ($fetch: (path: string, options: { method: "GET"; query?: Record<string, unknown> }) => Promise<unknown>) => ({
+  getActions: ($fetch: (path: string, options: { method: "GET"; query?: Record<string, unknown>; redirect?: RequestRedirect }) => Promise<unknown>) => ({
     convex: {
       token: ({ query, fetchOptions }: { query?: Record<string, unknown>; fetchOptions?: FetchOptions } = {}, options?: FetchOptions) =>
-        $fetch("/token", { ...fetchOptions, ...options, method: "GET", ...(query && { query }) }) as Promise<Answer>,
+        $fetch("/token", { redirect: "manual", ...fetchOptions, ...options, method: "GET", ...(query && { query }) }) as Promise<Answer>,
     },
   }),
 });

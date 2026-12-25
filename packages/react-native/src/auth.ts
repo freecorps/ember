@@ -34,7 +34,7 @@
  * start a session (sign-in, sign-up, impersonation) are never re-issues.
  */
 import type { EmberClient } from "@freecorps/ember-client";
-import { base64ToBytes } from "@freecorps/ember-values";
+import { base64ToBytes, redirected } from "@freecorps/ember-values";
 import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
 import { defaultTokenStore, type TokenStore } from "./storage.ts";
 
@@ -60,6 +60,7 @@ export interface EmberAuthClientOptions {
   basePath?: string;
   /** Default: SecureStore on iOS/Android, localStorage on web. */
   tokenStore?: TokenStore;
+  /** Default `globalThis.fetch`. One of your own has to pass `init.redirect` on (no redirect is followed). */
   fetch?: typeof fetch;
   /**
    * `Origin` header for state-changing calls. Better Auth rejects untrusted origins; native apps have none, so the
@@ -139,6 +140,7 @@ const MAX_RESET_REMINTS = 3;
 
 export class AuthError extends Error {
   constructor(
+    /** Of Better Auth's answer; 0 for `REDIRECTED`, which is none. */
     readonly status: number,
     readonly code: string,
     message: string,
@@ -147,6 +149,9 @@ export class AuthError extends Error {
     this.name = "AuthError";
   }
 }
+
+/** Better Auth itself says that the session is over: never what another address answered (a hotel's sign-in page). */
+const isRevoked = (e: unknown): boolean => e instanceof AuthError && e.status === 401 && e.code !== "REDIRECTED";
 
 /**
  * The `exp` of a JWT, in ms. Its payload is base64url (`base64ToBytes` reads either alphabet, padding optional): no
@@ -321,7 +326,8 @@ export class EmberAuthClient {
     // The grant goes on `/token` and `/get-session` (G9); `fresh` sends `none` (the DO path), once this server sent a grant.
     const grantValue = (path !== "/token" && path !== "/get-session") || this.grantHeaderOff ? null : init.fresh ? (this.grantSeen ? "none" : null) : this.grant;
     if (grantValue) headers["x-ember-grant"] = grantValue;
-    const send = () => this.fetchImpl(this.base + path + qs, { method, headers, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
+    const url = this.base + path + qs;
+    const send = () => this.fetchImpl(url, { method, headers, redirect: "manual", ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
     let res: Response;
     try {
       res = await send();
@@ -332,6 +338,9 @@ export class EmberAuthClient {
       delete headers["x-ember-grant"];
       res = await send();
     }
+    // Before anything of it is read: another address may have answered, with a session of its own.
+    const redirect = redirected(res, url, !this.opts.fetch);
+    if (redirect) throw new AuthError(0, "REDIRECTED", `auth: ${path} answered ${redirect}`);
     const text = await res.text();
     let data: any = null;
     try {
@@ -489,7 +498,7 @@ export class EmberAuthClient {
     try {
       r = await this.request("/get-session");
     } catch (e) {
-      if (e instanceof AuthError && e.status === 401 && token === this.sessionToken) await this.setSession(null, null);
+      if (isRevoked(e) && token === this.sessionToken) await this.setSession(null, null);
       throw e;
     }
     // Another session meanwhile, unless it is the one this very answer re-issued (its user is the state's).
@@ -558,7 +567,7 @@ export class EmberAuthClient {
         return t;
       }
     } catch (e) {
-      if (e instanceof AuthError && e.status === 401 && session === this.sessionToken) {
+      if (isRevoked(e) && session === this.sessionToken) {
         await this.setSession(null, null);
         return null;
       }

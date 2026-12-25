@@ -346,14 +346,49 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
    that writes the pairs, when none is due within 30 s, and a boot that finds pairs waiting sets it. Up to 500 pairs and
    1 MiB of keys per batch, **one batch in flight per lane**, at least 200 ms between two batches of a lane, up to 8
    lanes at once. A lane that fails backs off alone, from 1 to 60 s. If its call got no answer, then until one does it is
-   one of the *hung* lanes, which share 2 slots of their own: a bucket that hangs holds a slot for the 10 s of its time-out,
+   one of the *hung* lanes, which share 2 slots of their own: a bucket that hangs holds a slot for the time of its time-out,
    and must not keep it from a bucket that answers. A bucket that refused a call has answered, so its lane is not one of
    them, and goes before all others once its wait is over (§3.5 says why); but such lanes hold at most 6 of the 8 slots, so that many
    of them, each answered slowly, do not keep out a lane that is well. So hung buckets delay the others once, by up to 10 s for every 8 of them, until each
-   has failed for the first time. A run takes nothing new at its end and waits for the calls under way, so it starts no
+   has failed for the first time (80 at once: 100 s, simulated). A run takes nothing new at its end and waits for the calls under way, so it starts no
    hung lane in its last 10 s: the next run begins with them. Only a run that ends by its number of requests can still
    wait for one, up to 10 s: that takes 400 requests in less than 20 s, which is a long resend, not commits. Nothing is
    ever parked: a batch cannot fail because of its data. A batch also ends once the rows it reads are 1 MiB: a short key may be of a row that has a long one now.
+
+   **The time for an answer** is 2 s at a lane's first attempt and 10 s from the second one on (#706). Before, a call that did not come back
+   held its lane for 10 s, where one takes 0.1 s when all is well (R29: p99 under 0.4 s in the quiet seconds). Now its rows are sent again 2 s and
+   one backoff later, 3 s at most. The price is an outage of 3 to 10 s: the second attempt is lost in it, too, and holds the lane for its 10 s. Such a
+   lane goes on after some 15 s, where it took 11 s before. Sending again is safe, as always: the call that was given up may still arrive, and is a late copy (§4). A bucket
+   may also be slow and well, and an object has only 6 connections, so five rules are for that:
+   - **A lane that was cut off after 2 s is not hung yet.** Its second attempt, with 10 s, takes one of the 8 slots, after the refused lanes and in the same 6 as they,
+     or one of the 2 for hung lanes when there is none, so it does not queue behind buckets that hang or that refuse slowly. Only if that one fails is it a hung lane. In the last 10 s of a run it starts as little as a hung one. A run that goes on for
+     others tries it, and a refused one, when its wait ends, and not only when one of the calls under way is over.
+   - **A bucket whose last answer took over 2 s gets 10 s at once,** until it answers within 1 s. So a slow bucket gets one call twice, not every one, which matters most when it is slow because it has too much to do.
+   - **The shard listens to a call that it gave up, for 30 s at most.** If the bucket refused it, the lane is a refused one after all, and goes first (§3.5).
+   - **A call that was given up counts as an open one until it settles.** Calls between objects share the 6 connections, and one more waits for its turn while its time
+     runs (R18); in R29 calls that were given up ended after 12 to 21 s; and nobody has shown that Cloudflare frees a connection sooner. So the 2 s are for a call that
+     finds a connection free. When calls to buckets that hang hold 5 of them, a lane that was cut off is tried again no sooner than if it had had its 10 s, and only 2
+     lanes without an answer are tried at once; when all 6 are taken, a call that was given up after 2 s still counts among the 8 for the rest of its 10 s. All this is the pace from before #706.
+     In a simulation of the sender in which such a call holds its connection for 12 to 20 s (`test:model:gidx-sender`), the median, the p90, the slowest and the mean of commits
+     to buckets that are well were no worse than before it, with 3 to 12 buckets that hang, except in the cases of this table (seconds, one commit a second; all of them are in the simulation, with these numbers as limits):
+
+     | Buckets that hang, and for how long each call to them | p50 before → now | p90 before → now |
+     |---|---|---|
+     | 8 for 5 s | 0.1 → 0.1 | 0.1 → 0.7 |
+     | 10 for 5 s | 0.1 → 0.1 | 0.1 → 0.8 |
+     | 12 for 5 s | 0.1 → 0.1 | 0.7 → 5.6 |
+     | 24 for 5 s | 0.1 → 0.1 | 16 → 21 |
+     | 16 for 16 s | 39 → 42 | 80 → 88 |
+     | 24 for 16 s | 67 → 83 | 109 → 125 |
+     | 10 for 20 s | 11 → 24 | 34 → 49 |
+     | 12 for 20 s | 31 → 31 | 55 → 65 |
+     | 16 for 20 s | 43 → 64 | 76 → 100 |
+     | 24 for 20 s | 81 → 95 | 119 → 132 |
+
+     At 12 s, 16 and 24 are mostly faster than before (p50 17 → 8 and 42 → 21, p90 61 → 54 and 105 → 97). With 5 s, a bucket's second attempt is one call more that takes a connection: 24 calls reached the 12 buckets
+     in the first 30 s, where 20 did. **This is accepted:** most of these cases were slow before, too, in the two that were not the p90 stays under 1 s, and what the shorter time is for, a few buckets that hang, is as it should be.
+   - Which lanes were cut off, and which buckets are slow, is **in memory**. After a restart a lane that was cut off is a hung one, as for an older runtime.
+
    The alarm starts such a run and does not wait for it, since the platform runs no other alarm meanwhile and jobs would
    wait for a long resend. The other way round, an alarm turn can be long, because actions may run in it, and no alarm fires
    before it ends. So a turn starts the run **as it begins**, and while it goes on a timer in memory starts another whenever a lane
@@ -444,7 +479,8 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   within seconds, so a bucket that forgot it would say `complete: true` while the refused pair still waits in its shard. That is the
   ordinary case, not a rare restart. It is written up to 30 s later than needed, and again only once that margin is used up, so a
   bucket that sheds all the time writes it once in 30 s; an index is therefore not complete for 120 to 150 s. What is left is
-  exception (a) of §4: the second call gets no answer, though the bucket answers lookups; other lanes that were refused go before
+  exception (a) of §4: the second call gets no answer, though the bucket answers lookups; the bucket refused a first call only after the shard had given it up (2 s),
+  and the shard restarted in between, so that nobody heard of it and the lane is a hung one (22 buckets that hang before it: 90 s until the next call, 30: 130 s, both checked in `test:model:gidx-sender`); other lanes that were refused go before
   it and then hang, 10 s for every 6 of them; or the shard cannot run.
 - **The cursor** names the bucket's `inc`, the last source of the page, and 6 bytes of the key's digest. With another key, or made up,
   it is `InvalidCursor`: the page would pass over the claimants below that source and still say `complete: true`. A bucket that lost its data numbers its sources
@@ -819,7 +855,9 @@ buckets as for shards.
   and it does not know the lag of all shards, since each knows its own. It also says when `global:main` runs without the layout secret and
   when a deploy holds the lock. A shard's `inspect` has
   `globalIndexes`: per index the build it is done with and the env's, the pairs that wait and since when, and how many
-  lanes fail, with an error of one.
+  lanes fail, with an error of one. That is gone once a lane goes on, so two more fields say what was (#706): `retried`, the deliveries that needed
+  more than one attempt, and `lastFailure`, the last call that failed: when, the bucket, the reason (`time-out`, `refused` or `threw`) and the
+  error. Both are in memory, so they write no row, and begin anew when the shard starts again. Each call that fails is also a point in the metrics (contracts.md, "Failed deliveries").
 - **`EMBER_DIRECTORY_SECRET`** is generated by the deploy and is not rotated by `ember keys rotate`: a new secret means
   new digests. Each build has one secret: the bucket keeps its check value from `announce`, and every delivery brings its own. If
   the secret changes, lookups say `complete: false` until a rebuild, and **deliveries under the other one are answered

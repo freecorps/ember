@@ -8,7 +8,7 @@ import { createElement, Fragment, useCallback, useEffect, useRef, useState, type
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
 export interface BetterAuthReactClient {
   useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; isRefetching?: boolean; error?: unknown };
-  $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false }): Promise<{ data?: unknown; error?: unknown }>;
+  $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false; redirect?: "manual" }): Promise<{ data?: unknown; error?: unknown }>;
   /** Better Auth's own: `$sessionSignal` changes when a call of this client (a sign-out, a sign-in) touched the session. */
   $store?: { notify(signal: string): void; atoms: Record<string, unknown> };
 }
@@ -99,7 +99,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
       if (asked.current?.turn === mine && (asked.current.fresh || !fresh)) return asked.current.token;
       const call = ++calls.current;
       // (`disableCookieCache`: made now, from the session as it is; Ember's Worker answers no such call by itself.)
-      const token = authClient.$fetch("/token", { method: "GET", throw: false, ...(fresh && { query: { disableCookieCache: true } }) }).then(({ data, error }) => {
+      const token = authClient.$fetch("/token", { method: "GET", throw: false, redirect: "manual", ...(fresh && { query: { disableCookieCache: true } }) }).then(({ data, error }) => {
         const got = (data as { token?: unknown } | null | undefined)?.token;
         if (typeof got === "string") {
           if (!ours(got)) {

@@ -51,7 +51,7 @@ describe("ci-changes", () => {
   });
 
   test("the global indexes' model check runs on its own paths (#248)", () => {
-    for (const f of ["packages/runtime/test/gidx-model/job.ts", "packages/runtime/test/projection-model/model.ts", "packages/server/src/projection-rules.ts", "packages/server/src/projection-hop.ts", "packages/runtime/test/directory-model/checker.ts", "packages/runtime/package.json", "packages/server/src/gidx.ts", ".github/workflows/ci.yml"]) {
+    for (const f of ["packages/runtime/test/gidx-model/job.ts", "packages/runtime/src/index-sender.ts", "packages/runtime/test/projection-model/model.ts", "packages/server/src/projection-rules.ts", "packages/server/src/projection-hop.ts", "packages/runtime/test/directory-model/checker.ts", "packages/runtime/package.json", "packages/server/src/gidx.ts", ".github/workflows/ci.yml"]) {
       expect(detectChanges([f], workspaces).test_gidx_model, f).toBe(true);
     }
     for (const f of ["packages/server/src/global-index.ts", "packages/server/src/projection.ts", "packages/runtime/test/directory-model/g.ts", "docs/design/routing.md"]) expect(detectChanges([f], workspaces).test_gidx_model, f).toBe(false);
