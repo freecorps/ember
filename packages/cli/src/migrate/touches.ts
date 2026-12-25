@@ -2027,6 +2027,7 @@ export class Database {
       if (isFnNode(n) && n.asteriskToken) all.generates = true;
       if (ts.isObjectLiteralExpression(n) ? n.properties.some(ts.isSpreadAssignment) : ts.isCallExpression(n) && memberName(n.expression) === "assign") all.mixed.push(n as ts.CallExpression | ts.ObjectLiteralExpression);
       if (ts.isClassLike(n) && baseOf(n)) all.derived.push(n);
+      if (ts.isCallExpression(n)) this.puts(n, all);
       if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set(), true, this.handlerOf(n));
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set(), true);
       if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined, true);
@@ -2734,6 +2735,23 @@ export class Database {
       put(key === ANY_NAME ? undefined : key, ts.isPropertyAssignment(p) ? p.initializer : undefined);
     }
     return true;
+  }
+  /** `Object.assign(o, v)`, `Object.setPrototypeOf(o, v)`, `Reflect.set(o, key, v)`, of a `v` that may be anything: `o` has it as a member then, under any name. */
+  private puts(n: ts.CallExpression, all: Written): void {
+    const f = skipOuter(n.expression);
+    const on = ts.isPropertyAccessExpression(f) ? skipOuter(f.expression) : undefined;
+    if (!on || !ts.isIdentifier(on) || !["Object", "Reflect"].includes(on.text) || !this.isLibrary(this.a.declOf(on))) return;
+    const [o, ...given] = n.arguments;
+    const name = memberName(f);
+    const key = name === "set" && given[0] ? skipOuter(given[0]) : undefined;
+    const vs = name === "assign" ? given : name === "setPrototypeOf" ? given.slice(0, 1) : key ? given.slice(1, 2) : [];
+    for (const v of vs) {
+      const { checker } = this.a;
+      if (!o || !isOpen(checker.getTypeAtLocation(v))) continue;
+      const by = ts.isSpreadElement(v) ? n : v; // (`...parts`)
+      push(all.members, key && ts.isStringLiteralLike(key) ? key.text : ANY_NAME, by);
+      all.defined.set(by, [checker.getTypeAtLocation(o)]);
+    }
   }
   /** `new.target.prototype`, or the `prototype` of the class it is written in: what the object has already. */
   private isOwnPrototype(e: ts.Expression): boolean {
