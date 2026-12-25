@@ -2009,6 +2009,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       driver: this.driver,
       projections: this.isReplicatedSource ? (this.cfg.app?.projections ?? []) : [],
       epoch: () => this.epoch,
+      deploy: deployVersionId(this.env) ?? "",
       free: () => this.sendsAs() !== null,
       layout: () => this.openLayout(),
       ask: (b, a) => (gidxStub(this.env, b) as unknown as Shard).projPull(a),

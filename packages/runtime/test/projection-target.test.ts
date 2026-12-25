@@ -202,11 +202,21 @@ describe("what goes wrong", () => {
     await run(a);
     await shows([[a, 1]]);
     expect(lost).toBeGreaterThan(1);
-    // Nobody hears of the next one: the row is owed, and the round of the next start is what asks.
+    // Nobody hears of the next one: the row is owed, and the check of the next late start is what asks, since it is this bucket's turn (#711).
     spy.mockImplementation(async () => { throw new Error("the network"); });
     await run(a);
     await until(async () => expect(await sql(bucket(partitionOf(a, N)), "SELECT shard FROM _ember_proj_news WHERE proj = ?", current.manifest.id)).toEqual([{ shard: a }]));
-    await sql(shardStub(HUB), "UPDATE _ember_proj_targets SET round_at = 0");
+    const target = async () => (await sql(shardStub(HUB), "SELECT round_at > 0 AS asked, turn, full_by FROM _ember_proj_targets WHERE proj = ?", current.manifest.id))[0]!;
+    // The first start asked them all, for this deploy. Now it is another bucket's turn: nobody asks this one.
+    await until(async () => expect((await target()).full_by).not.toBeNull());
+    const b = partitionOf(a, N);
+    await sql(shardStub(HUB), "UPDATE _ember_proj_targets SET round_at = 0, turn = ? WHERE proj = ?", (b + 1) % N, current.manifest.id);
+    await restart();
+    await top();
+    await until(async () => expect(await target()).toMatchObject({ asked: 1, turn: (b + 3) % N }));
+    expect(await top()).toEqual([[a, 1]]);
+    // And its own.
+    await sql(shardStub(HUB), "UPDATE _ember_proj_targets SET round_at = 0, turn = ? WHERE proj = ?", b, current.manifest.id);
     await restart();
     await shows([[a, 2]]);
   });

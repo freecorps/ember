@@ -17,6 +17,7 @@ import {
   HOP_NOTICE_MAX_MS,
   HOP_NOTICE_MS,
   HOP_REFILL_MS,
+  HOP_ROUND_MS,
   makeConvexId,
   makeIdMicros,
   mutationGeneric,
@@ -119,9 +120,9 @@ class World {
   /** What the shards know: each one's stretch, version, and what the bucket holds of it. */
   readonly known = new Map<string, { nonce: string; held: string | null; v: number }>();
   questions = 0;
-  constructor(code = P) {
+  constructor(code = P, public n = N) {
     this.code = code;
-    this.buckets = Array.from({ length: N }, () => new Bucket(this));
+    this.buckets = Array.from({ length: n }, () => new Bucket(this));
     this.boot();
   }
   /** `global:main` starts with this code. */
@@ -130,11 +131,11 @@ class World {
     const list = code.manifest.to ? [code] : [];
     this.engine = createEngine({ schema: withProjectionTables(base, list), functions: functions(() => list), driver: this.driver, now: () => this.now, shardName: () => "global:main", limits });
     this.engine.migrate();
-    this.target = new ProjectionTarget(this.driver, list, { n: N, incarnation: "inc" });
+    this.target = new ProjectionTarget(this.driver, list, { n: this.n, incarnation: "inc" });
     this.driver.transaction(() => this.target.open(this.epoch));
   }
-  of = (shard: string) => this.buckets[partitionOf(shard, N)]!;
-  names = (b: number, n: number, from = 0): string[] => Array.from({ length: 10 * n + 20 }, (_, i) => `org:${String(i + from).padStart(6, "0")}`).filter((s) => partitionOf(s, N) === b).slice(0, n);
+  of = (shard: string) => this.buckets[partitionOf(shard, this.n)]!;
+  names = (b: number, n: number, from = 0): string[] => Array.from({ length: 10 * n + 20 }, (_, i) => `org:${String(i + from).padStart(6, "0")}`).filter((s) => partitionOf(s, this.n) === b).slice(0, n);
   /** A shard's call, sent again as `held` says. */
   say(shard: string, says: Record<string, unknown> | "none" | "failing", o: { version?: number; to?: boolean } = {}): void {
     const s = this.known.get(shard) ?? { nonce: `n${this.nonces++}`, held: null, v: 0 };
@@ -171,9 +172,27 @@ class World {
     throw new Error("never ends");
   }
   all = () => this.buckets.forEach((_, b) => this.pull(b));
+  /**
+   * `global:main` starts, by the deploy `by`, and asks what it asks by itself. Those buckets, in order. `how` a bucket answers: "never" before
+   * the shard stops, or with an error.
+   */
+  start(by = "v1", how: (b: number) => "well" | "never" | "error" = () => "well"): number[] {
+    this.boot();
+    const [{ lanes, check }] = this.target.unfinished(this.now, by) as [ReturnType<ProjectionTarget["unfinished"]>[number]];
+    for (const b of lanes) {
+      if (how(b) === "well") this.pull(b);
+      if (how(b) === "error") this.target.failed(ID, b, "the network");
+    }
+    if (check && !check.lanes.some((b) => how(b) === "never")) this.target.checked(ID, this.now, by, check);
+    return lanes;
+  }
+  late(...a: Parameters<World["start"]>): number[] {
+    this.now += HOP_ROUND_MS + 1;
+    return this.start(...a);
+  }
   /** What an operator's `forget` does: the bucket first, then the question about that shard. */
   forget(shard: string): void {
-    const b = partitionOf(shard, N);
+    const b = partitionOf(shard, this.n);
     this.buckets[b]!.tx(() => this.buckets[b]!.rows.forget(shard, this.now));
     for (let i = 0; i < 3; i++) {
       const x = this.answer(b, this.target.ask(ID, b, shard));
@@ -398,7 +417,7 @@ describe("which version a row is of", () => {
     tx(() => rows.feed.notice(w.now).forEach((x) => rows.feed.drop(x)));
     expect(driver.exec("SELECT 1 FROM _ember_proj_feed").rows).toEqual([]);
     w.boot();
-    expect(w.target.unfinished(w.now)[0]!.lanes).toEqual([0, 1]);
+    expect(w.target.unfinished(w.now, "v1")[0]!.lanes).toEqual([0, 1]);
     w.all();
     expect(w.table()).toEqual([`${a}=1`]);
     w.close();
@@ -821,6 +840,139 @@ it("an import's step keeps the table and its tokens; a restore keeps neither", (
   expect(w.table()).toEqual([]);
   expect(w.lanes()).toEqual([]);
   w.close();
+});
+
+describe("what a start asks without a notice (#711)", () => {
+  const range = (n: number, from = 0) => Array.from({ length: n }, (_, i) => i + from);
+  const row = (w: World) => w.driver.exec("SELECT round_at, turn, full_by FROM _ember_proj_targets").rows[0];
+  /** A table that has read its buckets to the end. */
+  const ready = (n: number) => {
+    const w = new World(P, n);
+    w.start();
+    return w;
+  };
+
+  for (const n of [1, 2, 3, 8, 64]) {
+    it(`${n} buckets: all at first and after a deploy, none within 5 minutes, then ${Math.min(n, 2)}, in turn`, () => {
+      const w = new World(P, n);
+      expect(w.start()).toEqual(range(n));
+      const kept = row(w);
+      expect(w.start()).toEqual([]);
+      w.now += HOP_ROUND_MS;
+      expect(w.start()).toEqual([]);
+      expect(row(w)).toEqual(kept);
+      const asked: number[] = [];
+      for (let i = 0; i < Math.ceil(n / 2); i++) {
+        const now = w.late();
+        expect(now).toHaveLength(Math.min(n, 2));
+        asked.push(...now);
+      }
+      // Every bucket, after half as many starts.
+      expect([...new Set(asked)].sort((a, b) => a - b)).toEqual(range(n));
+      expect(w.start("v2")).toEqual([]);
+      expect(w.late("v2")).toEqual(expect.arrayContaining(range(n)));
+      expect(w.late("v2")).toHaveLength(Math.min(n, 2));
+      w.close();
+    });
+  }
+
+  it("a bucket that lost its data is found when its turn comes, at the latest after half as many starts as there are buckets", () => {
+    for (const b of [0, 3, 7]) {
+      const w = ready(8);
+      const [a] = w.names(b, 1) as [string];
+      w.say(a, { n: 1 });
+      w.pull(b);
+      w.buckets[b]!.wipe();
+      let starts = 0;
+      while (w.table().length) starts++, w.late();
+      expect(starts).toBe(Math.floor(b / 2) + 1);
+      w.close();
+    }
+  });
+
+  it("or at the first late start after a deploy, whosever turn it is", () => {
+    const w = ready(8);
+    const [a] = w.names(7, 1) as [string];
+    w.say(a, { n: 1 });
+    w.pull(7);
+    w.buckets[7]!.wipe();
+    w.late("v2");
+    expect(w.table()).toEqual([]);
+    w.close();
+  });
+
+  it("the turn goes on over a check that was cut short: the same buckets again, not the first ones", () => {
+    const w = ready(8);
+    expect([w.late(), w.late()]).toEqual([[0, 1], [2, 3]]);
+    const before = row(w);
+    expect(w.late("v1", (b) => (b === 5 ? "never" : "well"))).toEqual([4, 5]);
+    expect(row(w)).toEqual(before);
+    // It is still due, however soon the next start is.
+    expect([w.start(), w.late()]).toEqual([[4, 5], [6, 7]]);
+    w.close();
+  });
+
+  it("a check of all buckets that was cut short is made by the next start, and only that counts as one", () => {
+    const w = ready(8);
+    w.late();
+    expect(w.late("v2", (b) => (b === 6 ? "never" : "well"))).toHaveLength(8);
+    expect(row(w)).toMatchObject({ full_by: "v1", turn: 2 });
+    expect(w.start("v2")).toHaveLength(8);
+    expect(row(w)).toMatchObject({ full_by: "v2", turn: 2 });
+    expect(w.late("v2")).toEqual([2, 3]);
+    w.close();
+  });
+
+  it("another number of buckets, or a new history: all are asked for everything, and then the turn goes on where it was", () => {
+    const w = ready(8);
+    for (let i = 0; i < 3; i++) w.late();
+    expect(row(w)).toMatchObject({ turn: 6 });
+    for (const [n, turn, next] of [[16, 6, [6, 7]], [5, 3, [3, 4]]] as const) {
+      w.n = n;
+      w.buckets.push(...Array.from({ length: Math.max(0, n - w.buckets.length) }, () => new Bucket(w)));
+      expect(w.start("v1", () => "never")).toHaveLength(n);
+      expect(w.start()).toHaveLength(n);
+      expect(row(w)).toMatchObject({ turn });
+      expect(w.late()).toEqual(next);
+    }
+    w.epoch = "e-next";
+    expect(w.start()).toHaveLength(5);
+    expect(w.late()).toEqual([0, 1]);
+    w.close();
+  });
+
+  it("a bucket that cannot be reached holds back no turn: every start asks it, until it answers", () => {
+    const w = ready(8);
+    const down = (b: number) => (b === 1 ? "error" : "well") as "error" | "well";
+    expect([w.late("v1", down), w.late("v1", down)]).toEqual([[0, 1], [1, 2, 3]]);
+    // Also one that is not late, and a check of all.
+    expect(w.start("v1", down)).toEqual([1]);
+    expect(w.target.status()[0]).toMatchObject({ failing: [{ b: 1, error: "the network" }], complete: false });
+    expect(w.late("v2", down)).toHaveLength(8);
+    expect(row(w)).toMatchObject({ full_by: "v2" });
+    expect([w.start("v2"), w.start("v2"), w.late("v2")]).toEqual([[1], [], [4, 5]]);
+    w.close();
+  });
+
+  it("a table from before has the new columns at its next start, which asks all; the version before can go on with it", () => {
+    const w = ready(4);
+    const [a] = w.names(2, 1) as [string];
+    w.say(a, { n: 1 });
+    w.pull(2);
+    w.driver.exec("CREATE TABLE old AS SELECT proj, layout, epoch, round_at, refill_at FROM _ember_proj_targets");
+    w.driver.exec("DROP TABLE _ember_proj_targets");
+    w.driver.exec("CREATE TABLE _ember_proj_targets (proj TEXT PRIMARY KEY, layout TEXT NOT NULL, epoch TEXT NOT NULL, round_at REAL NOT NULL, refill_at REAL NOT NULL) WITHOUT ROWID");
+    w.driver.exec("INSERT INTO _ember_proj_targets SELECT * FROM old");
+    expect(w.start()).toEqual([]);
+    expect(w.table()).toEqual([`${a}=1`]);
+    expect(row(w)).toMatchObject({ turn: 0, full_by: null });
+    expect(w.late()).toHaveLength(4);
+    // What that version writes, after a rollback.
+    w.driver.exec("DELETE FROM _ember_proj_targets");
+    w.driver.exec("INSERT INTO _ember_proj_targets (proj, layout, epoch, round_at, refill_at) VALUES (?, ?, ?, 0, 0)", ID, JSON.stringify([4, "inc"]), w.epoch);
+    expect(w.start()).toHaveLength(4);
+    w.close();
+  });
 });
 
 describe("random histories", () => {
