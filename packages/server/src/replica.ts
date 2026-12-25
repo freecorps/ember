@@ -441,6 +441,13 @@ export function registerApplier<F extends object>(fn: F): F {
   APPLIERS.add(fn);
   return fn;
 }
+/**
+ * Of them, the ones whose call holds a whole group of rows (#809): no counters for their own writes. The applier of named projections is
+ * none: a page over the app's limits is refused, and its bucket's status says so (docs/design/projections.md).
+ */
+const GROUP_APPLIERS = new WeakSet<object>();
+/** @internal */
+export const isGroupApplier = (fn: object): boolean => GROUP_APPLIERS.has(fn);
 /** @internal */
 export const REPLICA_SQL = Symbol("ember.replicaSql");
 /** @internal With it: `(fn) => T`, a part of the applier's transaction that is undone alone when it throws. */
@@ -709,10 +716,12 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
  * the Worker's own code (the source's drain, the admin endpoints, `@freecorps/ember-testing`) calls it.
  */
 export function replicaApplyFunction(manifest: () => SchemaManifest) {
-  return registerApplier(internalMutationGeneric({
+  const fn = registerApplier(internalMutationGeneric({
     args: { source: v.string(), prev: v.optional(v.number()), rows: v.optional(v.array(v.any())), snapshot: v.optional(v.any()), pull: v.optional(v.any()) },
     handler: (ctx, args) => applyArgs(ctx as unknown as Record<string | symbol, unknown>, args as unknown as ReplicaApplyArgs, manifest()),
   }));
+  GROUP_APPLIERS.add(fn);
+  return fn;
 }
 
 // ------------------------------------------------------------------------------------------------ cost (L5)

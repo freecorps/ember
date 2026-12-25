@@ -82,7 +82,7 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -1204,7 +1204,7 @@ class EngineImpl implements Engine {
   /** The limits a top-level call of `fn` runs with: the project's, then the function's own (`query({ limits })`). */
   private limitsOf(fn: AnyRegisteredFunction): Limits {
     // A replicated group arrives whole, in one transaction: what bounds it is the cap its source refuses commits above.
-    if (isReplicaApplier(fn)) return (this.applierLimits ??= uncounted(this.limits));
+    if (isGroupApplier(fn)) return (this.applierLimits ??= uncounted(this.limits));
     if (!fn.limits) return this.limits;
     let l = this.fnLimits.get(fn);
     if (!l) this.fnLimits.set(fn, (l = Object.freeze({ ...this.limits, ...fn.limits })));
@@ -2464,7 +2464,7 @@ class EngineImpl implements Engine {
     return {
       tx,
       // The applier's own writes have no counters; the app's code they run (triggers) has the app's, per write.
-      appTx: isReplicaApplier(fn) && this.triggers.size ? this.tx(null, this.limits, tx) : undefined,
+      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.limits, tx) : undefined,
       now: this.now(),
       random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
       changes: new ChangeMap(),
