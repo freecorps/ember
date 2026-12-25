@@ -35,12 +35,20 @@ const COMPONENT_TEST = /^@convex-dev\/[^/]+\/test$/;
 
 /**
  * The files of the functions folder that only tests use. One that a deployed module imports is the app's, whatever its name.
- * (A component's `/test` runs in Convex too, so it makes no test of a module that Convex deploys, by its name.)
+ * Convex deploys a file with one dot in its name, so one that may register a function is the app's too, whatever it
+ * imports: nothing need import it, and as a test its functions would stay as they are without a word. (A component's
+ * `/test` runs in Convex as well, and makes no test of such a file.)
  * `resolve`: the file of the folder that an import means.
  */
 export function testFiles(files: readonly string[], textOf: (f: string) => string, resolve: (from: string, specifier: string) => string | undefined): Set<string> {
   const importsOf = new Map(files.map((f) => [f, ts.preProcessFile(textOf(f), true, true).importedFiles.map((i) => i.fileName)]));
-  const isTest = (f: string) => NAMED.test(f) || importsOf.get(f)!.some((m) => RUNNER.test(m) || (hasDots(f) && COMPONENT_TEST.test(m))) || /\bimport\.meta\.glob\b/.test(textOf(f));
+  const isTest = (f: string): boolean => {
+    if (NAMED.test(f) || (hasDots(f) && importsOf.get(f)!.some((m) => RUNNER.test(m) || COMPONENT_TEST.test(m)))) return true;
+    const runs = importsOf.get(f)!.some((m) => RUNNER.test(m));
+    if (!runs && !/\bimport\.meta\b/.test(textOf(f))) return false;
+    const sf = ts.createSourceFile(f, textOf(f), ts.ScriptTarget.Latest, true);
+    return (runs || hasGlob(sf)) && (hasDots(f) || !mayRegister(sf));
+  };
   const own = new Set(files.filter(isTest));
   if (!own.size) return own;
   const candidates = new Set(files.filter((f) => own.has(f) || hasDots(f)));
@@ -55,6 +63,77 @@ export function testFiles(files: readonly string[], textOf: (f: string) => strin
   const deployed = reach(files.filter((f) => !candidates.has(f)), new Set(files));
   const left = new Set([...candidates].filter((f) => !deployed.has(f)));
   return new Set([...reach([...own].filter((f) => left.has(f)), left)].sort());
+}
+
+const hasGlob = (n: ts.Node): boolean => !!globAt(n) || !!ts.forEachChild(n, hasGlob);
+const BUILDER = /^(internal)?(query|mutation|action)$|^httpAction$/i;
+
+/**
+ * Whether a module may export a function of Convex's: it imports a builder of `_generated/server`, or exports what a call
+ * gives, or what a package has. Not so: `import.meta.glob(...)`, and calls of a test runner, of `convex-test`, of a
+ * component's `/test` and of globals. (`authedQuery({ ... })`, `crud(schema, "books")` and `newUser("Ana")` look the same.)
+ */
+function mayRegister(sf: ts.SourceFile): boolean {
+  const ofTests = (m: string) => RUNNER.test(m) || COMPONENT_TEST.test(m);
+  /** Name → the module that it is of, or what it is declared as here. */
+  const names = new Map<string, string | ts.Node>();
+  const bind = (n: ts.BindingName, to: ts.Node): void => {
+    if (ts.isIdentifier(n)) names.set(n.text, to);
+    else for (const e of n.elements) if (ts.isBindingElement(e)) bind(e.name, to);
+  };
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st)) {
+      const from = (st.moduleSpecifier as ts.StringLiteral).text;
+      const c = st.importClause;
+      const b = c?.namedBindings;
+      if (c?.name) names.set(c.name.text, from);
+      if (b && ts.isNamespaceImport(b)) names.set(b.name.text, from);
+      else if (b) for (const s of b.elements) {
+        names.set(s.name.text, from);
+        if (!c.isTypeOnly && !s.isTypeOnly && /(^|\/)_generated\/server(\.js)?$/.test(from) && BUILDER.test((s.propertyName ?? s.name).text)) return true;
+      }
+    } else if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) bind(d.name, d.initializer ?? d);
+    else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) && st.name) names.set(st.name.text, st);
+  }
+  /** Whose what is called is, or the object that it is a member of: the test runner's, a global or a literal (`own`), or not known. Followed through the constants of the file. */
+  const calledOf = (n: ts.Expression, steps = 0): "tests" | "own" | undefined => {
+    let root = unwrap(n);
+    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root) || ts.isNewExpression(root) || ts.isAwaitExpression(root)) root = unwrap(root.expression);
+    if (ts.isMetaProperty(root) || ts.isLiteralExpression(root) || ts.isArrayLiteralExpression(root)) return "own";
+    if (!ts.isIdentifier(root)) return undefined;
+    const to = names.get(root.text);
+    if (to === undefined) return "own";
+    if (typeof to === "string") return ofTests(to) ? "tests" : undefined;
+    return steps < 20 && ts.isExpression(to) ? calledOf(to, steps + 1) : undefined;
+  };
+  const seen = [new Set<ts.Node>(), new Set<ts.Node>()];
+  /** Whether a function may be in what an expression gives. `given`: to a call, which may call what it is given (`names.map(authedQuery)`). */
+  const may = (n: ts.Node, given = false): boolean => {
+    if (seen[+given]!.has(n) || ts.isTypeNode(n)) return false;
+    seen[+given]!.add(n);
+    // (What a function does when it is called makes no export of the module.)
+    if ((ts.isFunctionLike(n) && !given) || ts.isClassLike(n)) return false;
+    if (globAt(n)) return false;
+    if (ts.isIdentifier(n)) return isUse(n) && ofName(n.text, given);
+    if (!ts.isCallExpression(n)) return !!ts.forEachChild(n, (c) => may(c, given));
+    const whose = calledOf(n.expression);
+    return !whose || may(n.expression, given) || n.arguments.some((a) => may(a, whose === "own"));
+  };
+  const ofName = (name: string, given = false): boolean => {
+    const to = names.get(name);
+    // (A name of the app's own modules, handed on: the module that has it is converted.)
+    return typeof to === "string" ? (given || !/^\.\.?(\/|$)/.test(to)) && !ofTests(to) : !!to && may(to, given);
+  };
+  return sf.statements.some((st) => {
+    if (ts.isExportAssignment(st)) return may(st.expression);
+    if (ts.isExportDeclaration(st)) {
+      if (st.isTypeOnly) return false;
+      const from = textOf(st.moduleSpecifier);
+      if (from !== undefined) return !/^\.\.?(\/|$)/.test(from) && !ofTests(from);
+      return !!st.exportClause && ts.isNamedExports(st.exportClause) && st.exportClause.elements.some((e) => !e.isTypeOnly && ofName((e.propertyName ?? e.name).text));
+    }
+    return ts.isVariableStatement(st) && !!st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) && st.declarationList.declarations.some((d) => !!d.initializer && may(d.initializer));
+  });
 }
 
 export interface TestEdit {

@@ -320,6 +320,44 @@ describe("which files are tests", () => {
       }),
     ).toEqual(["a.test.ts", "helpers.ts", "setup.more.ts", "test.setup.ts"]);
   });
+  it("a module that may register a function is the app's, though it loads files as a test does or imports a runner", () => {
+    const glob = 'const modules = import.meta.glob("./**/*.ts");\n';
+    const runner = 'import { convexTest } from "convex-test";\n';
+    const builder = 'import { query } from "./_generated/server";\n';
+    const custom = 'import { authedQuery } from "./lib/builders";\n';
+    const own: Record<string, string> = {
+      comment: `// (the tests load this by import.meta.glob)\n${builder}export const list = query({ handler: () => 1 });\n`,
+      text: 'export const how = "import.meta.glob(x)";\n',
+      builder: `${glob}${builder}export const list = query({ handler: () => 1 });\n`,
+      runner: `${runner}${builder}export const list = query({ handler: () => 1 });\n`,
+      vitest: `import { expect } from "vitest";\n${custom}export const list = authedQuery({ handler: () => 1 });\n`,
+      custom: `${glob}${custom}export const list = authedQuery({ handler: () => 1 });\n`,
+      default: `${glob}${custom}export default authedQuery({ handler: () => 1 });\n`,
+      later: `${glob}${custom}const list = authedQuery({ handler: () => 1 });\nexport { list };\n`,
+      members: `${glob}import * as b from "./lib/builders";\nexport const { read } = { read: b.authed.query({}) } as const;\n`,
+      chosen: `${glob}${custom}const a = authedQuery({});\nexport const list = modules ? a : null;\n`,
+      made: `${glob}import { crud } from "convex-helpers/server/crud";\nimport schema from "./schema";\nexport const { create, read } = crud(schema, "books");\n`,
+      local: `${glob}import { queryGeneric } from "convex/server";\nconst build = (handler) => queryGeneric({ handler });\nexport const list = build(() => 1);\n`,
+      http: `${glob}import { httpRouter } from "convex/server";\nconst http = httpRouter();\nexport default http;\n`,
+      instance: `${glob}import { Pool } from "./lib/pool";\nconst pool = new Pool({});\nexport const list = pool.define({});\n`,
+      taken: `${glob}import * as b from "./lib/builders";\nconst { authed } = b;\nexport const list = authed({}) as unknown;\n`,
+      record: `${glob}${custom}const by = { user: authedQuery };\nexport const list = by.user({});\n`,
+      mapped: `${glob}${custom}export const { a, b } = Object.fromEntries(["a", "b"].map((n) => [n, authedQuery({ handler: () => n })]));\n`,
+      handed: `${glob}${custom}export const [a, b] = [{}, {}].map(authedQuery);\n`,
+      packaged: `${glob}export { listBooks } from "ready";\n`,
+    };
+    expect(which(Object.fromEntries(Object.entries(own).map(([name, text]) => [`${name}.ts`, text])))).toEqual([]);
+  });
+  it("a helper of the tests with one dot in its name is one, which exports no function of Convex's", () => {
+    const helpers: Record<string, string> = {
+      glob: 'export const modules = import.meta.glob("./**/*.ts");\n',
+      filtered: 'const all = import.meta.glob("./**/*.ts");\nexport const modules = Object.fromEntries(Object.entries(all).filter(([f]) => !f.includes("x")));\n',
+      setup: 'import { convexTest } from "convex-test";\nimport { api } from "./_generated/api";\nimport type { MutationCtx } from "./_generated/server";\nimport schema from "./schema";\nconst t = convexTest(schema, import.meta.glob("./**/*.ts"));\nexport const ana = t.withIdentity({ subject: "ana" });\nexport const list = () => t.query(api.books.list);\nexport async function seed(ctx: MutationCtx) { await ctx.db.insert("books", {}); }\nexport { schema };\n',
+      vitest: 'import { vi } from "vitest";\nimport { register } from "@convex-dev/workpool/test";\nexport const now = vi.fn();\nexport const at = new Date(Date.now());\nexport { register };\nexport { expect } from "vitest";\n',
+    };
+    const files = Object.fromEntries(Object.entries(helpers).map(([name, text]) => [`${name}.ts`, text]));
+    expect(which(files)).toEqual(Object.keys(files).sort());
+  });
   it("a component's `/test` makes one only of a name that Convex does not deploy", () => {
     const text = 'import { register } from "@convex-dev/workpool/test";\nexport const x = register;\n';
     expect(which({ "limits.ts": text, "test.pool.ts": text })).toEqual(["test.pool.ts"]);
