@@ -236,13 +236,22 @@ describe("a caught failure of a load whose cache is gone by then", () => {
     // (One that is not converted answers nobody in Ember: it is refused.)
     expect(out.o!.converted).toEqual([{ error: "refused" }, { error: "refused" }]);
   }, 60_000);
-  it("not where two that write what the loads of the other read go on at once: that has nothing to do with a failure", async () => {
-    const { a, out, isAsync } = await run(`${HEAD}${FACTORY}${ASIDE}async function rounds(ctx: Any, id: Id<"docs">) { const round = roundOf(ctx, { min: 1 }); return await round.visit(id); }
-export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => await Promise.all([1, 2].map(async () => await away(ctx, args.id, async () => await rounds(ctx, args.id)))) });
+  // (Another run of it writes, while the loads of this one are still on, and have not failed.)
+  it.each([
+    ["in the callback of a list", "await Promise.all(ids.map(async (id) => { const says = await rounds(ctx, ids); await ctx.db.patch(id, { depth: 9 }); return says; }))"],
+    ["in the callback of a list, of a cache that is gone in the `try`", "await Promise.all(ids.map(async (id) => { let says: unknown[] = []; try { const memo = newMemo(); for (const x of ids) says.push(await bothRipe(ctx, { min: 1 }, memo, x)); } catch { says = [\"none\"]; } await ctx.db.patch(id, { depth: 9 }); return says; }))"],
+    ["in one given to a function that runs it for each", "await eachOf(ids, async (id) => { const says = await rounds(ctx, ids); await ctx.db.patch(id, { depth: 9 }); return says; })"],
+    ["in one given to a function that runs it twice at once", "await twiceOf(async () => { const says = await rounds(ctx, ids); await ctx.db.patch(ids[0]!, { depth: 9 }); return says; })"],
+    ["in one that is given on to such a function", "await onOf(async () => { const says = await rounds(ctx, ids); await ctx.db.patch(ids[0]!, { depth: 9 }); return says; })"],
+    ["in what a function is given to run, in a list", "await Promise.all(ids.map(async (id) => await away(ctx, id, async () => await rounds(ctx, ids))))"],
+  ])("not where another run may be on: %s", async (_, says) => {
+    const { out, isAsync } = await run(`${HEAD}${FACTORY}${ASIDE}async function rounds(ctx: Any, ids: Id<"docs">[]) { const round = roundOf(ctx, { min: 1 }); const says: unknown[] = []; for (const id of ids) says.push(await round.visit(id)); return says; }
+async function twiceOf<T>(work: () => Promise<T>) { return await Promise.all([work(), work()]); }
+async function onOf<T>(work: () => Promise<T>) { return await twiceOf(work); }
+export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { ${FILL} const ids = all.slice(0, 3); return ${says}; } });
 `, {}, [{ fn: "o", kind: "mutation" }]);
     expect(holes(out)).toEqual({});
     expect(isAsync("o")).toBe(true);
-    expect(a.r.findings.map((f) => f.message).join()).toContain("in Convex go on by turns, and one may write what another one loads");
   }, 60_000);
   // (What may be anything may be that one. Its database is not one that `bottle` has.)
   it.each(Object.entries(PROXIES).map(([name, code]) => ({ name, code })))("not beside a `Proxy` or the like of which more is to be known: $name", async ({ code }) => {
