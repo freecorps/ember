@@ -27,7 +27,7 @@ export interface PendingStorage {
   /** The stable clientId, or null on first run. */
   getClientId(): string | null | Promise<string | null>;
   setClientId(clientId: string): void | Promise<void>;
-  /** Unconfirmed mutations in send order. */
+  /** Unconfirmed mutations in send order: that of their first `put`. One that is stored again keeps its place. */
   load(): PendingMutationRecord[] | Promise<PendingMutationRecord[]>;
   put(record: PendingMutationRecord): void | Promise<void>;
   remove(mid: string): void | Promise<void>;
@@ -105,7 +105,8 @@ export class KeyValuePendingStorage implements PendingStorage {
     return this.cache;
   }
   put(r: PendingMutationRecord) {
-    return this.write((list) => [...list.filter((x) => x.mid !== r.mid), r]);
+    // Stored again (a call queued before the user was known, for one), it keeps its place: the order is the one the calls are sent in after a restart.
+    return this.write((list) => (list.some((x) => x.mid === r.mid) ? list.map((x) => (x.mid === r.mid ? r : x)) : [...list, r]));
   }
   remove(mid: string) {
     return this.write((list) => list.filter((x) => x.mid !== mid));

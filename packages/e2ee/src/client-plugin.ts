@@ -516,6 +516,7 @@ export class E2eeClient {
       mutationArgs: (args, call) => self.seal(args, call),
       ownsArgs: (args) => RESEALED.has(args),
       restoredArgs: (wire, call) => self.restored(wire, call),
+      refused: (m) => void self.refused.add(Object(m.args._e2ee)),
       retry: (m, e) => self.retry(m, e),
       result: (value, call) => self.decode(value, call),
       session: (e: ClientSessionEvent, host?: ClientPluginHost) => {
@@ -545,6 +546,11 @@ export class E2eeClient {
     this.listeners.add(cb);
     return () => this.listeners.delete(cb);
   };
+
+  /** @internal The envelopes of this session's calls that the server refused: they were not written (`/offline`). */
+  readonly refused = new WeakSet<object>();
+  /** @internal By the envelope of args given back by `reseal` (another plugin may have copied the args): throws when they are not to be sent after all, in the turn in which they would be. */
+  readonly gates = new WeakMap<object, () => undefined>();
 
   /** Called on every lock, with why (`multiTab` broadcasts it). */
   onLock(cb: (reason: E2eeLockReason) => void): () => void {
@@ -1092,7 +1098,7 @@ export class E2eeClient {
     if (Object.hasOwn(args, "_e2ee")) {
       // Sealed by the app itself: only a valid envelope with nothing of it in clear beside it (never plaintext out).
       if (!isE2eeEnvelope(args._e2ee) || !this.sealedOnly(args, f.fields, t)) throw invalidInput("envelope", "format");
-      return { wireArgs: inClear(args) };
+      return { wireArgs: inClear(args), confirm: this.gates.get(args._e2ee)! };
     }
     const s = this.session;
     if (!s) throw locked("locked");
@@ -1333,10 +1339,10 @@ export class E2eeClient {
    */
   private retry(m: { fn: string; shard: string; args: Record<string, unknown> }, e: Error): Promise<Record<string, unknown>> | undefined {
     const n = TRIES.get(m.args);
+    const env = m.args._e2ee;
     const id = this.o.manifest.functions[m.fn]?.id;
     const other = (e as { data?: { id?: unknown } }).data?.id;
     if (n === undefined || n >= MAX_ID_RETRIES || id === undefined || (e as { code?: unknown }).code !== "DocumentExists" || (typeof other === "string" && other !== m.args[id])) return undefined;
-    const env = m.args._e2ee;
     const docId = m.args[id];
     // The refused envelope's opened fields (cached when it was sealed) are of a document that never existed: out.
     if (isE2eeEnvelope(env) && typeof docId === "string") this.cache.delete(cacheKey({ shard: m.shard, table: this.o.manifest.functions[m.fn]!.table, docId }, env));
