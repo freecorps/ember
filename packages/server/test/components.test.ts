@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
+  actionGeneric,
   anyApi,
   anyComponents,
   compileSchema,
@@ -680,7 +681,7 @@ describe("a function reference in a component's config is a function of whoever 
     name: "bell",
     schema: bellSchema,
     functions: { lib: bellFns },
-    config: v.object({ on: v.object({ ring: v.optional(configFunction<"mutation">()), all: v.optional(v.array(configFunction<"mutation">())) }), note: v.optional(v.string()) }),
+    config: v.object({ on: v.object({ ring: v.optional(configFunction("mutation")), all: v.optional(v.array(configFunction("mutation"))) }), note: v.optional(v.string()) }),
   });
   /** A component with functions of its own, one of them under a name that the app has too. */
   const desk = (config: BellConfig, more = {}) =>
@@ -740,6 +741,48 @@ describe("a function reference in a component's config is a function of whoever 
     expect(run(app, "@desk/lib:ring", { text: "a" })).toEqual(["desk: a"]);
     for (const name of ["support:secret", "support:onRing", "@desk/support:secret", "desk/support:secret"]) expect(() => run(app, "@desk/lib:reach", { name })).toThrow(/not found/);
     expect(said).toEqual([]);
+  });
+
+  test("one of another type than the component asks for is an error of the composition, by a reference or a handle", () => {
+    const all = { support: { ...functions.support, find: queryGeneric({ handler: () => 1 }), act: actionGeneric({ handler: async () => 1 }) }, pages: functions.pages };
+    const compose = (app: AppDefinition<any>) => () => composeApp({ schema: appSchema, functions: all, app });
+    const ring = (f: unknown) => compose(defineApp().use(bell, { config: { on: { ring: f } } as never }));
+    expect(ring(internal.support.find)).toThrow("Component bell: config.on.ring: support:find is a query, and a mutation goes there");
+    expect(ring(createFunctionHandle(internal.support.act))).toThrow("Component bell: config.on.ring: support:act is an action, and a mutation goes there");
+    expect(ring("&pages:show")).toThrow("Component bell: config.on.ring: pages:show is an HTTP action, and a mutation goes there");
+    expect(compose(defineApp().use(desk({ on: { all: [internal.support.onRing, createFunctionHandle(internal.support.find)] } })))).toThrow("Component desk/bell: config.on.all[1]: support:find is a query");
+    expect(ring(internal.support.onRing)).not.toThrow();
+    // A choice of two, in a record; beside a plain text nothing is known; without a type any function is good.
+    const any = defineComponent({ name: "any", functions: {}, config: v.object({ by: v.record(v.union(configFunction("query"), configFunction("mutation"))), text: v.optional(v.union(v.string(), configFunction("mutation"))), free: v.optional(configFunction()) }) });
+    const give = (config: unknown) => compose(defineApp().use(any, { config: config as never }));
+    expect(give({ by: { a: internal.support.find, b: internal.support.onRing }, text: "&support:find", free: internal.support.act })).not.toThrow();
+    expect(give({ by: { a: internal.support.find, c: internal.support.act } })).toThrow("Component any: config.by.c: support:act is an action, and a query or a mutation goes there");
+  });
+
+  test("a reference that is a handle is looked for too; a text is not", () => {
+    expect(composed(defineApp().use(desk({ on: { ring: unsafeRef("&gone:x") } })))).toThrow("Component desk/bell: config.on.ring: &gone:x is not a function of the app");
+    expect(run(defineApp().use(desk({ on: { ring: unsafeRef("&support:onRing") } })), "@desk/lib:ring", { text: "a" })).toEqual(["app: a"]);
+    expect(composed(defineApp().use(desk({ on: { ring: "&gone:x" } })))).not.toThrow();
+  });
+
+  test("two versions of this package: one from before references composes with this one, and this one's config names nothing there", () => {
+    const app = defineApp().use(bell, { config: { on: { ring: internal.support.onRing } } });
+    // Installed by the older one: no `references`.
+    const plain = defineApp().use(bell, { config: { on: { ring: "&support:onRing" } } });
+    const { references: _, ...older } = plain.components[0]!;
+    expect(run({ ...plain, components: [older] } as unknown as AppDefinition<any>, "@bell/lib:ring", { text: "a" })).toEqual(["app: a"]);
+    // Composed by the older one: it takes the config as it is.
+    const unresolved = defineApp().use(bell, { config: app.components[0]!.config as never });
+    expect(() => run(unresolved, "@bell/lib:ring", { text: "a" })).toThrow(/unresolved reference: another version of ember-server.*support:onRing/);
+    expect(said).toEqual([]);
+  });
+
+  test("what else a config has stays, a symbol too", () => {
+    const mark = Symbol("mark");
+    const loose = defineComponent({ name: "loose", functions: {}, config: v.any() });
+    const config = { [mark]: 1, f: internal.support.onRing, deep: { [mark]: 2, g: internal.support.onRing } };
+    expect(composed(defineApp().use(loose, { config }))().configs.get("loose")).toEqual({ [mark]: 1, f: "&support:onRing", deep: { [mark]: 2, g: "&support:onRing" } });
+    expect(typeof config.f).not.toBe("string");
   });
 
   test("an HTTP action is none", () => {

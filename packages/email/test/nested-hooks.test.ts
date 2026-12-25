@@ -34,3 +34,8 @@ test("a handle is the app's, as before", () => {
 test("one that the installing component does not have is refused when the app is composed", () => {
   expect(() => engineOf({ zeroAccess: { key: internal.support.keys } })).toThrow("Component helpdesk/email: config.zeroAccess.key: support:keys is not a function of component helpdesk");
 });
+test("a query where a mutation goes, or the other way round, is refused when the app is composed", () => {
+  // (By a cast: the types refuse it too.)
+  expect(() => engineOf({ hooks: { onInbound: internal.support.key as never } })).toThrow("Component helpdesk/email: config.hooks.onInbound: @helpdesk/support:key is a query, and a mutation goes there");
+  expect(() => engineOf({ zeroAccess: { key: createFunctionHandle(internal.support.onInbound) } })).toThrow("Component helpdesk/email: config.zeroAccess.key: support:onInbound is a mutation, and a query goes there");
+});

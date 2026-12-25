@@ -62,7 +62,7 @@ export interface InstallOptions<Config> {
 export interface Installed {
   readonly name: string;
   readonly component: AnyComponentDefinition;
-  /** (A function reference in it is a handle here, `&<name>`, until `composeApp` knows whose function it names: `references`.) */
+  /** (In place of a function reference it has a text that names no function, `UNRESOLVED`, until `composeApp` knows whose it is: `references`.) */
   readonly config: unknown;
   readonly references: readonly ConfigReference[];
   readonly httpPrefix: string;
@@ -84,9 +84,39 @@ export interface ConfigReference {
  *
  * The component always gets a string: the handle.
  */
-export type ConfigFunction<Type extends FunctionType = FunctionType> = string | FunctionReference<Type, Visibility, any, any>;
-/** The validator of a `ConfigFunction`, for a component's `config`. */
-export const configFunction = <Type extends FunctionType = FunctionType>(): Validator<ConfigFunction<Type>, "required"> => v.string() as unknown as Validator<ConfigFunction<Type>, "required">;
+export type ConfigFunction<Type extends FunctionType = FunctionType> = string | FunctionReference<Type>;
+/** On the shape of a `configFunction(type)`, not enumerable: the type. (Registered: the component may have another copy of this package.) */
+const ASKED = Symbol.for("ember.configFunction");
+/**
+ * The validator of a `ConfigFunction`, for a component's `config`. With a type, composing the app fails when the function
+ * named there is of another: `configFunction("mutation")`.
+ */
+export function configFunction<Type extends FunctionType = FunctionType>(type?: Type): Validator<ConfigFunction<Type>, "required"> {
+  const f = v.string();
+  if (type !== undefined) Object.defineProperty(f.shape, ASKED, { value: type });
+  return f as unknown as Validator<ConfigFunction<Type>, "required">;
+}
+/** The types that a config's validator asks for the functions in it, each with where that function is named. */
+function functionsAsked(shape: Shape, x: unknown, at: ReadonlyArray<string | number> = []): Array<{ at: ReadonlyArray<string | number>; value: string; types: FunctionType[] }> {
+  if (shape.kind === "union") {
+    const members = shape.members.filter((m) => validate(m, x, {}).ok);
+    if (typeof x !== "string") return members[0] ? functionsAsked(members[0], x, at) : [];
+    // (A text that another member takes as it is may be no function.)
+    const each = members.map((m) => functionsAsked(m, x, at));
+    return each.length && each.every((e) => e.length) ? [{ at, value: x, types: each.flatMap((e) => e[0]!.types) }] : [];
+  }
+  if (typeof x === "string") {
+    const type = (shape as { [ASKED]?: FunctionType })[ASKED];
+    return type ? [{ at, value: x, types: [type] }] : [];
+  }
+  if (x === null || typeof x !== "object") return [];
+  if (shape.kind === "array") return (x as unknown[]).flatMap((y, i) => functionsAsked(shape.item, y, [...at, i]));
+  if (shape.kind !== "object" && shape.kind !== "record") return [];
+  return Object.entries(x).flatMap(([k, y]) => {
+    const inner = shape.kind === "record" ? shape.value : shape.fields[k]?.shape;
+    return inner ? functionsAsked(inner, y, [...at, k]) : [];
+  });
+}
 
 /** A Cloudflare binding a component needs (provisioned by `ember deploy`); see contracts.md. */
 export type ComponentBinding =
@@ -319,7 +349,9 @@ function install(c: AnyComponentDefinition, opts: InstallOptions<unknown>, sibli
   return Object.freeze({ name, component: c, config, references: Object.freeze(references), httpPrefix });
 }
 
-/** The value with a handle in place of each function reference in it, and these in `found`. Itself, when it has none. */
+/** A handle that finds nothing (no component has such a name): what an `ember-server` that does not know `references` runs into. */
+const UNRESOLVED = "&@(unresolved reference: another version of ember-server composes this app)/";
+/** The value with a text in place of each function reference in it, and these in `found`. Itself, when it has none. */
 function withoutReferences(x: unknown, at: ReadonlyArray<string | number>, found: ConfigReference[], install: string): unknown {
   if (x === null || (typeof x !== "object" && typeof x !== "function")) return x;
   let name: unknown;
@@ -331,7 +363,7 @@ function withoutReferences(x: unknown, at: ReadonlyArray<string | number>, found
   }
   if (typeof name === "string") {
     found.push({ at, name });
-    return name.startsWith("&") ? name : `&${name}`;
+    return name.startsWith("&") ? name : `${UNRESOLVED}${name}`;
   }
   if (Array.isArray(x)) {
     const out = x.map((y, i) => withoutReferences(y, [...at, i], found, install));
@@ -339,10 +371,15 @@ function withoutReferences(x: unknown, at: ReadonlyArray<string | number>, found
   }
   const proto: unknown = Object.getPrototypeOf(x);
   if (proto !== Object.prototype && proto !== null) return x;
-  const out = Object.entries(x).map(([k, y]) => [k, withoutReferences(y, [...at, k], found, install)] as const);
-  return out.some(([k, y]) => y !== (x as Record<string, unknown>)[k]) ? Object.fromEntries(out) : x;
+  const changed = Object.entries(x).flatMap(([k, y]) => {
+    const z = withoutReferences(y, [...at, k], found, install);
+    return z === y ? [] : [[k, z] as const];
+  });
+  return changed.length ? { ...x, ...Object.fromEntries(changed) } : x;
 }
 const fieldOf = (at: ReadonlyArray<string | number>): string => at.reduce<string>((s, k) => (typeof k === "number" ? `${s}[${k}]` : `${s}.${k}`), "config");
+
+const a = (type: string): string => `${/^[ah]/.test(type) ? "an" : "a"} ${type === "httpAction" ? "HTTP action" : type}`;
 
 /** `x` with `value` at `at`; what is on the way there is copied, not changed. */
 function withAt(x: unknown, [k, ...rest]: ReadonlyArray<string | number>, value: unknown): unknown {
@@ -876,15 +913,17 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
 
   /** The references of the installs' configs: whether there is such a function is known once all of them are there. */
   const named: Array<{ ref: ResolvedRef; written: string; where: string; by: string }> = [];
+  /** The functions of those configs whose type the component's validator says (`configFunction(type)`). */
+  const typed: Array<{ name: string; where: string; types: FunctionType[] }> = [];
   /** An install's config, with the handles of the functions of `path`, which wrote it (`ConfigFunction`). */
   const configOf = (inst: Installed, path: string[], key: string): unknown =>
-    inst.references.reduce<unknown>((config, { at, name }) => {
+    // (None: installed by an `ember-server` from before them.)
+    ((inst.references ?? []) as Installed["references"]).reduce<unknown>((config, { at, name }) => {
       const where = `Component ${key}: ${fieldOf(at)}`;
-      if (name.startsWith("&")) return config;
       if (name.startsWith("@") && splitFunctionName(name).path.length !== 1) throw new Error(`${where}: ${name} is not reachable (only a direct child's functions are)`);
       const ref = resolveReference(path, name);
-      named.push({ ref, written: name, where, by: path.length ? `component ${path.join("/")}` : "the app" });
-      return withAt(config, at, `&${ref.name}`);
+      named.push({ ref, written: name, where, by: path.length && ref.via !== "handle" ? `component ${path.join("/")}` : "the app" });
+      return ref.via === "handle" ? config : withAt(config, at, `&${ref.name}`);
     }, inst.config);
 
   const walk = (list: readonly Installed[], path: string[], mount: string) => {
@@ -892,6 +931,8 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
       const p = [...path, inst.name];
       const key = p.join("/");
       const config = configOf(inst, path, key);
+      // (A handle, that is: a bare name means what the component says.)
+      if (inst.component.config) for (const { at, value, types } of functionsAsked(inst.component.config.shape, config)) if (value.startsWith("&")) typed.push({ name: value.slice(1), where: `Component ${key}: ${fieldOf(at)}`, types });
       const ns = p.join(TABLE_SEP) + TABLE_SEP;
       const c = inst.component;
       const own: Record<string, string> = {};
@@ -988,6 +1029,11 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
     const f = Object.hasOwn(functions, ref.name) ? functions[ref.name] : undefined;
     if (!f || f.type === "httpAction") throw new Error(`${where}: ${written} is ${f ? "an HTTP action" : "not a function"} of ${by}. A reference in a component's config names a function of whoever writes the config`);
     if (ref.via === "child" && f.visibility !== "public") throw new Error(`${where}: ${written} is internal to the component that ${by} installs`);
+  }
+  for (const { name, where, types } of typed) {
+    // (A handle in a text that names nothing fails when it is called, as it did.)
+    const f = Object.hasOwn(functions, name) ? functions[name] : undefined;
+    if (f && !types.some((t) => t === f.type)) throw new Error(`${where}: ${name} is ${a(f.type)}, and ${types.map(a).join(" or ")} goes there`);
   }
   checkGlobalIndexes(tables);
 

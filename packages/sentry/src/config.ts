@@ -22,7 +22,7 @@ const alertsFields = {
    * string (`createFunctionHandle(...)`, `"alerts:notify"`) names the app's, also when a component installs this one.
    * In it, send the alert with the email or push component (`alertEmail`, `alertPush`).
    */
-  handler: v.optional(configFunction<"mutation">()),
+  handler: v.optional(configFunction("mutation")),
 };
 
 export const alertsValidator = v.object(alertsFields);

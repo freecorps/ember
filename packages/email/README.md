@@ -19,7 +19,7 @@ export default defineApp().use(email, {
 ```
 
 `hooks` and `zeroAccess.key` take a function reference: it is a function of whoever writes the config, the app or a
-component that installs this one for itself, and one that does not exist is an error of `ember codegen` and
+component that installs this one for itself, and one that does not exist, or is of another type, is an error of `ember codegen` and
 `ember deploy`. A handle (`createFunctionHandle(...)`) names the **app's** function, also inside a component.
 
 ```ts

@@ -145,7 +145,7 @@ export const notify = internalMutation({
 ```
 
 A reference is a mutation of whoever writes the config, the app or a component that installs this one for itself; one that
-does not exist is an error of `ember codegen` and `ember deploy`. A string (`createFunctionHandle(...)`, `"alerts:notify"`)
+does not exist, or is no mutation, is an error of `ember codegen` and `ember deploy`. A string (`createFunctionHandle(...)`, `"alerts:notify"`)
 names the **app's** mutation, also inside a component.
 
 ## Time series (Analytics Engine)

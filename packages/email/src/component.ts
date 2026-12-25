@@ -138,11 +138,11 @@ const configV = v.optional(
     rateLimit: v.optional(v.object({ rate: v.number(), period: v.number(), capacity: v.optional(v.number()) })),
     maxAttempts: v.optional(v.number()),
     spamPerHour: v.optional(v.number()),
-    hooks: v.optional(v.object({ onInbound: v.optional(configFunction<"mutation">()), onEvent: v.optional(configFunction<"mutation">()), onScreen: v.optional(configFunction<"action">()) })),
+    hooks: v.optional(v.object({ onInbound: v.optional(configFunction("mutation")), onEvent: v.optional(configFunction("mutation")), onScreen: v.optional(configFunction("action")) })),
     screenTimeoutMs: v.optional(v.number()),
     layout: v.optional(v.any()),
     replyToken: v.optional(v.boolean()),
-    zeroAccess: v.optional(v.object({ key: configFunction<"query">(), requireSealed: v.optional(v.boolean()) })),
+    zeroAccess: v.optional(v.object({ key: configFunction("query"), requireSealed: v.optional(v.boolean()) })),
   }),
 );
 
