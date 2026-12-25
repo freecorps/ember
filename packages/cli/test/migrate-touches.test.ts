@@ -815,6 +815,56 @@ ${more}`,
       expect(runEmber(signedIn(load(out, "f"), fails), {}, rows)).toEqual(answer);
     }
   });
+  /** A row by its own name, in functions that give it on in an object: whoever has it there may put anything in it. (`p.ts` gives an id to anything, and anything as a database.) */
+  const OF_ANY = APIS.replace('get(id: Id<"docs">): Promise<Doc<"docs"> | null>', "get(id: string): Promise<{ [x: string]: any; _id: string } | null>");
+  const one = ({ read = "return card.shelf;", seen = "", get = "return row;", more = "", other = "" } = {}): Files => ({
+    ...app(DB, { more: `export function mark(x: any, k: string, use: (db: ${DB}) => void) { x[k] = 1; use(x); }\n${other}` }),
+    "_generated/server.d.ts": OF_ANY,
+    "a.ts": `${HEAD}type Card = { [x: string]: any; _id: string };
+type Marks = { shelf?: string; body?: string };
+const count = (...all: unknown[]) => all.length;
+${more}
+async function cardOf(ctx: QueryCtx, id: string): Promise<Card> {
+  const row = await ctx.db.get(id);
+  if (!row) throw new Error("none");
+  ${get}
+}
+const shelfOf = (card: Marks) => { ${read} };
+async function seen(ctx: QueryCtx, id: string) {
+  const card = await cardOf(ctx, id);
+  ${seen}
+  const shelf = shelfOf(card as unknown as Marks);
+  return { card, shelf };
+}
+export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} const { card, shelf } = await seen(ctx, "docs:a"); return [count(shelf, card), shelf]; })) });
+`,
+  });
+  it.each<[string, Files]>([
+    ["the row", one()],
+    ["the row, of which a member is replaced", one({ seen: "card.at = { of: 1 };" })],
+    ["the row, or another one", one({ get: 'return row.body ? row : (await ctx.db.get("docs:b"))!;' })],
+  ])("a member of %s is read: no `Proxy` is one", async (_, files) => {
+    expect(isSync(files)).toBe(true);
+    const rows = { docs: ["a", "b"].map((name, i) => ({ _id: `docs:${name}`, _creationTime: i, body: name, shelf: `shelf ${name}` })) };
+    const answer = await runConvex(load(files["a.ts"]!, "f"), {}, rows);
+    expect(answer).toHaveProperty("value");
+    expect(runEmber(load(migrateFiles(files).outputs["a.ts"]!, "f"), {}, rows)).toEqual(answer);
+  });
+  const GET = "{ get: (t: any, k: string) => String(t[k]) + k }";
+  it.each<[string, Files]>([
+    ["the row is given an accessor", one({ seen: 'Object.defineProperty(card, "shelf", { get: () => "x" });' })],
+    ["it is given one by who has it", one({ more: 'const mark = (x: Marks) => { Object.defineProperty(x, "shelf", { get: () => "x" }); };', seen: "mark(card);" })],
+    ["the app's own database gives another object", one({ seen: "", more: `export const store = { get: async (row: Card): Promise<Card> => new Proxy(row as Marks, ${GET}) as unknown as Card };` })],
+    ["it is anything's accessor", one({ other: 'export const under = (x: any) => { Object.defineProperty(x, "shelf", { get: () => "x" }); };\n' })],
+    ["another prototype is given to anything", one({ other: "export const under = (x: any, y: object) => { Object.setPrototypeOf(x, y); };\n" })],
+    ["it is another object for some", one({ get: `return row.body ? row : new Proxy(row, ${GET});` })],
+    ["a member of it is a `Proxy`", one({ seen: `card.at = new Proxy({ of: 1 }, ${GET});`, read: "return (card as any).at.of;" })],
+    ["one of a list is a `Proxy`", one({ get: `const rows = [row]; rows[0] = new Proxy(row, ${GET}); return rows[0]!;` })],
+    ["a `Proxy` goes by what the row is read as", one({ more: `export const watch = (x: Marks): Marks => new Proxy<Marks>(x, ${GET});` })],
+    ["every object has an accessor", one({ other: 'Object.defineProperty(Object.prototype, "shelf", { get: () => "" });\n' })],
+  ])("where %s: stays not known", (_, files) => {
+    expect(isSync(files)).toBe(false);
+  });
   const given = (body: string, x = "any") => app(DB, { more: `function mark(x: ${x}, k: string) { ${body} }\nmark(mine.of, "a");\n` });
   it.each<[string, Files]>([
     ["what is not in the list", app("Mailer")],

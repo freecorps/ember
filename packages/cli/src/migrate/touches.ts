@@ -106,6 +106,8 @@ interface Trap {
   name: string | undefined;
   /** The object literals that may be that object, when it is of no other (`Object.defineProperty(plain, ...)`; none: a `Proxy`). */
   made: ReadonlySet<ts.Node> | undefined;
+  /** `new Proxy(...)`, `Object.create(...)`: an object of its own, and not one that was there and is changed. */
+  isNew: boolean;
 }
 /** The handler of a `Proxy` that is written with it and does nothing but answer a read (`handlerOf`). */
 interface Handler {
@@ -120,6 +122,8 @@ interface Handler {
 interface Source {
   t: ts.Type;
   made?: ts.ObjectLiteralExpression;
+  /** It is the very object that the database gave (`isRowItself`). */
+  isRow?: boolean;
 }
 /** What the app writes that may run where no call names it. */
 interface Written {
@@ -176,6 +180,8 @@ interface Origin {
   made: boolean;
   /** Some of it is what `ctx.db` gave. */
   read: boolean;
+  /** Some of it is a member or an element that is taken out of what it names. */
+  part: boolean;
 }
 /** What puts something in a collection of the language, and what of one only reads it, or takes out of it. */
 const PUTS = new Set(["set", "add", "push", "unshift"]);
@@ -1060,9 +1066,9 @@ export class Database {
         if (!isIn) all.iterated.push(this.a.checker.getTypeAtLocation(skipOuter((n as ts.ElementAccessExpression).expression)));
       }
       if (isFnNode(n) && n.asteriskToken) all.generates = true;
-      if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set(), this.handlerOf(n));
-      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set());
-      if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined);
+      if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set(), true, this.handlerOf(n));
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set(), true);
+      if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined, true);
       if ((ts.isPropertyAccessExpression(n) && TRAPS.has(n.name.text) && !this.defines(n, all)) || name === "__proto__") all.traps = all.everywhere = true;
       // (`Object.defineProperty(Object.prototype, "x", ...)`, `Object.assign(Array.prototype, ...)`: not `Array.prototype.slice.call(xs)`.)
       if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype") {
@@ -1090,13 +1096,13 @@ export class Database {
   private isByNumber(x: ts.Expression): boolean {
     return ts.isElementAccessExpression(x) && !!(this.a.checker.getTypeAtLocation(x.argumentExpression).flags & ts.TypeFlags.NumberLike);
   }
-  private trap(all: Written, types: readonly ts.Type[], name: string | undefined, made: Trap["made"], by?: Handler): void {
-    if (!types.some((t) => this.isAnything(t))) return void all.trapped.push({ types, name, made });
+  private trap(all: Written, types: readonly ts.Type[], name: string | undefined, made: Trap["made"], isNew: boolean, by?: Handler): void {
+    if (!types.some((t) => this.isAnything(t))) return void all.trapped.push({ types, name, made, isNew });
     if (by) all.handlers.push(by);
     else all.traps = true;
     // (A list or a row is read as one also where anything may be a `Proxy`: not one that goes by that type itself.)
     const known = types.filter((t) => !this.isAnything(t) && this.isKnown(t));
-    if (known.length) all.trapped.push({ types: known, name, made });
+    if (known.length) all.trapped.push({ types: known, name, made, isNew });
   }
   /**
    * What the `Proxy` that `n` makes does, when nothing but a read of a member runs code there: its handler is written in it, and
@@ -1300,7 +1306,7 @@ export class Database {
     const isAny = this.parts(t).some((p) => this.isAnything(p));
     // (Its type may also be one that has any member: a row of a table that is a type parameter.)
     if (this.isOfRow(x)) return [];
-    const itself = [{ t }];
+    const itself: readonly Source[] = [{ t, isRow: this.isRowItself(x) }];
     const all = (...xs: Array<ts.Expression | null | undefined>): readonly Source[] => {
       const out = xs.flatMap((y) => (y ? this.sourcesOf(y, names, seen) : []));
       return !isAny && out.some((y) => !y.made && this.parts(y.t).some((p) => this.isAnything(p))) ? itself : out;
@@ -1353,10 +1359,20 @@ export class Database {
     this.here.set(e, is);
     return is;
   }
+  /**
+   * Whether `e` is the very object that the database gave, by whatever name, and not a member or an element that has been taken out
+   * of something. Whoever has it may have put anything under its members, but a read of one of them runs code only where the object
+   * itself was changed for that (`Object.defineProperty(row, …)`): a `Proxy` is another object.
+   */
+  private isRowItself(e: ts.Expression): boolean {
+    if (!this.written.trapped.length || this.written.everywhere) return false;
+    const from = this.originOf(e);
+    return !!from && from.read && !from.made && !from.told && !from.part;
+  }
   private originOf(e: ts.Expression): Origin | undefined {
     let from = this.rowOrigins.get(e);
     if (from === undefined) {
-      from = { names: new Set(), told: false, made: false, read: false };
+      from = { names: new Set(), told: false, made: false, read: false, part: false };
       this.rowOrigins.set(e, (from = this.isMade(e, from) ? from : null));
     }
     return from ?? undefined;
@@ -1372,7 +1388,10 @@ export class Database {
     const { a } = this;
     const part = (y: ts.Expression | undefined): boolean => !!y && (isValue(a.checker.getTypeAtLocation(y)) || this.isMade(y, to, seen));
     let x = skipOuter(e);
-    while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
+    while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) {
+      to.part = true;
+      x = skipOuter(x.expression);
+    }
     if (ts.isAwaitExpression(x) && this.isDbRead(x.expression)) return (to.read = true);
     if (ts.isAwaitExpression(x) || ts.isCallExpression(x)) return this.isGivenMade(x, to, seen, part);
     if (ts.isArrayLiteralExpression(x)) return (to.made = true) && x.elements.every(part);
@@ -1383,6 +1402,7 @@ export class Database {
       return x.properties.every((p) => (ts.isPropertyAssignment(p) ? !ts.isComputedPropertyName(p.name) && nameOf(p.name) !== "__proto__" && part(p.initializer) : ts.isShorthandPropertyAssignment(p) ? part(p.name) : ts.isSpreadAssignment(p) && part(p.expression)));
     }
     let d: ts.Node | undefined = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+    if (d && ts.isBindingElement(d)) to.part = true;
     while (d && ts.isBindingElement(d)) d = d.dotDotDotToken || d.initializer || a.reassigned(d) ? undefined : d.parent.parent;
     if (!d || a.reassigned(d as ts.Declaration)) return false;
     // (What is asked for already is among what is given there.)
@@ -1392,10 +1412,12 @@ export class Database {
     if (ts.isVariableDeclaration(d)) {
       if (!(ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const)) return false;
       const by = d.parent.parent;
+      if (!ts.isVariableStatement(by)) to.part = true;
       return ts.isVariableStatement(by) ? part(d.initializer) : ts.isForOfStatement(by) && (by.awaitModifier ? this.isDbQuery(by.expression) && (to.read = true) : this.isListMade(by.expression, to, part));
     }
     if (!ts.isParameter(d) || d.initializer || d.dotDotDotToken || !isFnNode(d.parent)) return false;
     const list = this.listOver(d.parent);
+    if (list) to.part = true;
     if (list) return paramsOf(d.parent)[0] === d && !usesArguments(d.parent) && !!to.names.add(list) && part(list);
     const isTold = a.callers.triggers.some((c) => c.arguments[1] && a.functionOf(c.arguments[1]) === d!.parent) && paramsOf(d.parent)[1] === d;
     if (isTold) to.told = true;
@@ -1571,7 +1593,7 @@ export class Database {
     if (hit !== undefined) return hit;
     const { a } = this;
     const all = new Set<ts.Node>([first]);
-    const from: Origin = { names: all, told: false, made: false, read: false };
+    const from: Origin = { names: all, told: false, made: false, read: false, part: false };
     const isText = (t: ts.Type | undefined): boolean => !!t && partsOf(t).every(isValue);
     const isPut = (y: ts.Expression): boolean => (this.isPlain(y) && !this.isTrappedIn(a.checker.getTypeAtLocation(y))) || this.isMade(y, from);
     /** `return change.newDoc;`: whoever calls it has it. */
@@ -1633,7 +1655,7 @@ export class Database {
   }
   /** Whether a read of `e` (of one of the members `names`; undefined: of any) runs code that is not seen. */
   private isTrap(e: ts.Expression, names?: readonly (string | undefined)[]): boolean {
-    return this.written.trapped.length > 0 && this.sources(e).some((x) => this.isTrapped(x.t, names, x.made));
+    return this.written.trapped.length > 0 && this.sources(e).some((x) => this.isTrapped(x.t, names, x.made, x.isRow));
   }
   /** The same of `e` and of all that is in it, for what reads all of that: `JSON.stringify({ client })`. */
   private isTrapIn(e: ts.Expression, seen = new Set<ts.Node>()): boolean {
@@ -1723,12 +1745,12 @@ export class Database {
     const isOfClass = o.kind === ts.SyntaxKind.ThisKeyword ? ts.isClassLike(thisOf(o)) || ts.isClassLike(thisOf(o).parent) : ts.isPropertyAccessExpression(o) && o.name.text === "prototype" && ts.isIdentifier(o.expression) && !!this.a.declOf(o.expression) && ts.isClassLike(this.a.declOf(o.expression)!);
     const made = isOfClass ? new Set<ts.Node>() : to.every((y) => y.made) ? new Set<ts.Node>(to.map((y) => y.made!)) : undefined;
     if (n.name.text === "setPrototypeOf") {
-      if (by.kind !== ts.SyntaxKind.NullKeyword && !(skipOuter(o).kind === ts.SyntaxKind.ThisKeyword && this.isOwnPrototype(by))) this.trap(all, types, undefined, made);
+      if (by.kind !== ts.SyntaxKind.NullKeyword && !(skipOuter(o).kind === ts.SyntaxKind.ThisKeyword && this.isOwnPrototype(by))) this.trap(all, types, undefined, made, false);
       return true;
     }
     const put = (key: string | undefined, e: ts.Expression | undefined): void => {
       const d = e && skipOuter(e);
-      if (!d || !ts.isObjectLiteralExpression(d) || !d.properties.every((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isMethodDeclaration(p)) && DATA.has(nameOf(p.name)!))) return this.trap(all, types, key, made);
+      if (!d || !ts.isObjectLiteralExpression(d) || !d.properties.every((p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isMethodDeclaration(p)) && DATA.has(nameOf(p.name)!))) return this.trap(all, types, key, made, false);
       // (It runs nothing: it is a member that is set there.)
       const value = d.properties.find((p) => nameOf(p.name) === "value");
       if (!value) return;
@@ -1740,7 +1762,7 @@ export class Database {
     };
     if (n.name.text === "defineProperty") put(ts.isStringLiteralLike(by) ? by.text : symbolIn(by), third);
     else if (n.name.text !== "defineProperties") return false;
-    else if (!ts.isObjectLiteralExpression(by)) this.trap(all, types, undefined, made);
+    else if (!ts.isObjectLiteralExpression(by)) this.trap(all, types, undefined, made, false);
     else for (const p of by.properties) {
       const key = ts.isSpreadAssignment(p) ? undefined : nameOf(p.name);
       put(key === ANY_NAME ? undefined : key, ts.isPropertyAssignment(p) ? p.initializer : undefined);
@@ -1771,7 +1793,7 @@ export class Database {
   }
   private readonly traps = new Map<ts.Type, readonly Trap[]>();
   /** Whether a value of the type may be an object of which a read (of one of the members `names`; undefined: of any) runs code. */
-  private isTrapped(t: ts.Type, names?: readonly (string | undefined)[], made?: ts.Node): boolean {
+  private isTrapped(t: ts.Type, names?: readonly (string | undefined)[], made?: ts.Node, isRow = false): boolean {
     const { trapped } = this.written;
     if (!trapped.length) return false;
     let mine = this.traps.get(t);
@@ -1780,7 +1802,11 @@ export class Database {
       mine = trapped.filter((x) => ps.some((p) => this.isAnything(p) || x.types.some((y) => this.isOneOf(p, y))));
       this.traps.set(t, mine);
     }
-    return mine.some((x) => (!made || !x.made || x.made.has(made)) && (x.name === undefined || !names || names.some((k) => k === undefined || k === ANY_NAME || k === x.name)));
+    return mine.some((x) => (!isRow || !x.isNew || this.mayGiveRow(x, t)) && (!made || !x.made || x.made.has(made)) && (x.name === undefined || !names || names.some((k) => k === undefined || k === ANY_NAME || k === x.name)));
+  }
+  /** Whether such a new object may be what the app's own `db.get` gives for a row that goes by `t`: by a type that a row has too. */
+  private mayGiveRow({ types }: Trap, t: ts.Type): boolean {
+    return types.some((y) => this.isAnything(y) || ["_id", "_creationTime"].some((k) => !!y.getProperty(k)) || this.a.checker.getIndexInfosOfType(y).length > 0 || this.a.checker.isTypeAssignableTo(t, y));
   }
   /** Whether one value may be of both: one type is the wider of the two, or has every member that the other asks for. */
   private isOneOf(a: ts.Type, b: ts.Type): boolean {

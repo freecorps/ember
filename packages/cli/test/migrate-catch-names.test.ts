@@ -211,6 +211,39 @@ describe("the same, of an object that a builder has put on the ctx", () => {
   });
 });
 
+// Which one sets it last goes by how long each waits.
+const TWICE = (all: string) => `import { query, type QueryCtx } from "./_generated/server";
+export const f = query({
+  handler: async (ctx: QueryCtx, { id }: { id: string }) => {
+    let last = "";
+    const set = async (arm: string, turns: number) => {
+      last = arm;
+      for (let i = 0; i < turns; i++) await ctx.db.get(id as never);
+      last = arm + "!";
+    };
+    const other = async () => {
+      last = "b";
+      await ctx.db.get(id as never);
+      last = "c";
+    };
+    ${all}
+    return last;
+  },
+});
+`;
+describe("a `let` that two of them set, each in two ways", () => {
+  it.each([
+    ["of two functions", TWICE('await Promise.all([set("a", 5), other()]);')],
+    ["of the items of a list", TWICE('await Promise.all([5, 1].map((n) => set("a" + n, n)));')],
+  ])("stays async: %s", async (_, source) => {
+    const was = await runConvex(load(source, "f"), { id: "cranes:a" }, ROWS);
+    expect(was).toHaveProperty("value", expect.stringMatching(/^a5?!$/)); // (the one that waits longest, which is the first)
+    const { out, said } = migrate(source);
+    expect(out, said.join("\n")).toMatch(/handler: async \(ctx/);
+    expect(said).not.toEqual([]);
+  });
+});
+
 // What a load reads of it, and what is changed when the handler is done: neither has a name that the other has.
 const READS = (read: string, hook: string, more = "", tone = "") =>
   change(BUILT("", more, hook), [
@@ -233,6 +266,7 @@ describe("the member that is read, and the one that is changed", () => {
   });
   it.each([
     ["the same one is changed", READS("tone.end", "tone.end = 1;")],
+    ["the same one is changed, by a name that is then given another", READS("tone.end", "tone.end = 1; tone = toneOf();").replace("const tone = toneOf();", "let tone = toneOf();")],
     ["neither type is all of the other", READS("tone.end", "(tone as { end: number; last: number }).end = 1;", "", "{ end: number; ends: number[] }")],
     ["the load says that it is another type", READS("(tone as unknown as Tone).end", "tone.end = 1;", "", "{ name: string }")],
     ["the load says that it is anything", READS("(tone as any).end", "tone.end = 1;", "", "{ name: string }")],
