@@ -144,6 +144,19 @@ export function wroteBytes(u: Usage, size: number): void {
   if (u.bytesWritten > u.limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${u.limits.bytesWritten})`);
 }
 
+/** `limits` without its counters (the replication applier's own writes): only the size of one document stays bounded. */
+export const uncounted = (limits: Limits): Limits =>
+  Object.freeze({ ...limits, rowsRead: Infinity, documentsRead: Infinity, rowsWritten: Infinity, bytesRead: Infinity, bytesWritten: Infinity, triggerRuns: Infinity });
+
+/** Moves what `from` counted into `to`; `from` starts again at 0. */
+export function addUsage(to: Usage, from: Usage): void {
+  for (const k of COUNTED) {
+    to[k] += from[k];
+    from[k] = 0;
+  }
+}
+const COUNTED = ["rowsRead", "documentsRead", "rowsWritten", "bytesRead", "bytesWritten", "databaseQueries", "documentsWritten", "functionsScheduled", "scheduledFunctionArgsBytes"] as const;
+
 /** The byte counters, which a usage recorded before they existed lacks (with their limits). */
 type ByteCounter = "bytesRead" | "bytesWritten";
 

@@ -19,6 +19,7 @@
 //   `i - 1`'s `continueCursor` (the old page stays shown until the new one arrives; rows are deduplicated by `_id`).
 
 import { EmberError } from "./errors.ts";
+import { readOnlyList } from "./frozen.ts";
 import type { PaginationResult } from "./functions.ts";
 import type { EmberClient, QueryReference, QuerySnapshot, ShardOptions } from "./client.ts";
 import { stringify } from "./wire.ts";
@@ -388,6 +389,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
       }
       if (i === snaps.length - 1 && v.isDone) status = "Exhausted";
     }
+    // Kept until a page changes: turned around in place, it would turn again at each render.
+    readOnlyList(results);
     const value: PaginatedSnapshot<T> = Object.freeze({ results, status, isLoading: status === "LoadingFirstPage" || status === "LoadingMore", ...(error ? { error } : {}) });
     this.cache = { snaps, shape: this.shape, value };
     return value;

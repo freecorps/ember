@@ -441,10 +441,21 @@ export function registerApplier<F extends object>(fn: F): F {
   APPLIERS.add(fn);
   return fn;
 }
+/**
+ * Of them, the ones whose call holds a whole group of rows (#809): no counters for their own writes. The applier of named projections is
+ * none: a page over the app's limits is refused, and its bucket's status says so (docs/design/projections.md).
+ */
+const GROUP_APPLIERS = new WeakSet<object>();
+/** @internal */
+export const isGroupApplier = (fn: object): boolean => GROUP_APPLIERS.has(fn);
 /** @internal */
 export const REPLICA_SQL = Symbol("ember.replicaSql");
 /** @internal With it: `(fn) => T`, a part of the applier's transaction that is undone alone when it throws. */
 export const REPLICA_PART = Symbol("ember.replicaPart");
+/** @internal Flushes what the triggers of the rows written so far put in their transaction states (txn.ts), as the end of the call does. */
+export const REPLICA_FLUSH = Symbol("ember.replicaFlush");
+/** Rows after which the applier does: the size of the resync page that push sends in a call of its own (`pageSize`, runtime replicated.ts). */
+const FLUSH_ROWS = 200;
 /** @internal The applier's insert that keeps the source's `_id` and `_creationTime` (`.replicated()` tables). */
 export const REPLICA_INSERT = Symbol("ember.replicaInsert");
 
@@ -497,7 +508,18 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
     if (db.normalizeId(table, sid) === null) throw new EmberError("ValidationError", `replicaApply: ${sid} is not an id of ${table}`);
     return sid;
   };
+  // A transaction state filled over all the rows of a large group would be written out on one budget of the app's limits.
+  let unflushed = 0;
+  const wrote = () => {
+    if (++unflushed < FLUSH_ROWS) return;
+    unflushed = 0;
+    (ctx[REPLICA_FLUSH] as () => void)();
+  };
   const upsert = (table: string, id: string | number, doc: Record<string, unknown> | undefined) => {
+    write(table, id, doc);
+    wrote();
+  };
+  const write = (table: string, id: string | number, doc: Record<string, unknown> | undefined) => {
     const t = tableOf(table);
     if (t.replicated) {
       // Same `_id` and `_creationTime` as in the source: tenant rows may hold the id (`v.id(table)`).
@@ -515,11 +537,14 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
   const remove = (table: string, id: string | number) => {
     if (tableOf(table).replicated) {
       const sid = ownId(table, id);
-      if (db.get(sid)) db.delete(sid);
-      return;
+      if (!db.get(sid)) return;
+      db.delete(sid);
+    } else {
+      const cur = find(table, id);
+      if (!cur) return;
+      db.delete(cur._id);
     }
-    const cur = find(table, id);
-    if (cur) db.delete(cur._id);
+    wrote();
   };
   const setState = (seq: number, snapshot: string | null) => {
     if (!stateTable) {
@@ -594,6 +619,7 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
       for (const row of stale) {
         db.delete(String(row._id));
         removed++;
+        wrote();
       }
     }
     if (!single) exec(`DELETE FROM "${REPLICA_SEEN_TABLE}" WHERE "source" = ?`, source);
@@ -690,10 +716,12 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
  * the Worker's own code (the source's drain, the admin endpoints, `@freecorps/ember-testing`) calls it.
  */
 export function replicaApplyFunction(manifest: () => SchemaManifest) {
-  return registerApplier(internalMutationGeneric({
+  const fn = registerApplier(internalMutationGeneric({
     args: { source: v.string(), prev: v.optional(v.number()), rows: v.optional(v.array(v.any())), snapshot: v.optional(v.any()), pull: v.optional(v.any()) },
     handler: (ctx, args) => applyArgs(ctx as unknown as Record<string | symbol, unknown>, args as unknown as ReplicaApplyArgs, manifest()),
   }));
+  GROUP_APPLIERS.add(fn);
+  return fn;
 }
 
 // ------------------------------------------------------------------------------------------------ cost (L5)

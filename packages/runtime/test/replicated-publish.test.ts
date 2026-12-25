@@ -7,7 +7,7 @@
 // replicated-publish-shard.test.ts; the flag off, replicated-publish-inert.test.ts.
 import { runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineShard, defineTable, replicatedSnapshot, v, type RowChange } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BROADCAST_LOG, currentSeq, logReplicated, replicatedSet } from "../src/replicated.ts";
 import { parse, stringify } from "../src/wire.ts";
 import {
@@ -727,6 +727,29 @@ describe("a group above the cap after a deploy (review m4)", () => {
       expect(await turn(p)).toMatchObject({ snapshots: 1 });
       expect(p.status().oversize).toEqual([]);
       expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+    });
+  });
+});
+
+describe("a group over half the cap (#809)", () => {
+  it("is published, with one warning per instance that names its tables and size", async () => {
+    await inBox(async (w) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const p = w.publisher({ maxRows: 4 });
+        w.put("plans", { name: "a" });
+        w.put("plans", { name: "b" });
+        await turn(p);
+        expect(warn).not.toHaveBeenCalled();
+        w.put("plans", { name: "c" });
+        for (let i = 0; i < 2; i++) {
+          p.resyncAll();
+          expect(await turn(p)).toMatchObject({ snapshots: 3 });
+        }
+        expect(warn.mock.calls.map(([m]) => m)).toEqual([expect.stringMatching(/the group of rates, plans holds 3 rows and \d+ bytes, over half the cap of 4 rows/)]);
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 });
