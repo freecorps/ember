@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
-import { load, runConvex, runEmber } from "./convex-sim.ts";
+import { load, loadModule, runConvex, runEmber } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
 
 const HEAD = `import { query, mutation, action, type QueryCtx, type MutationCtx } from "./_generated/server";
@@ -54,7 +54,7 @@ function run(source: string) {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
   const said = (is: (x: MigrateResult["findings"][number]) => boolean) => r.findings.filter(is).map((x) => x.message).join("\n");
-  return { out: r.outputs["a.ts"] ?? HEAD + source, why: said((x) => x.severity === "manual"), kept: said((x) => x.code === "kept-load") };
+  return { out: r.outputs["a.ts"] ?? HEAD + source, errors: r.outputs["errors.ts"], why: said((x) => x.severity === "manual"), kept: said((x) => x.code === "kept-load") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
 const HELPERS = { "./_generated/server": { query: builder, mutation: builder, action: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder }, "convex-helpers/server/triggers": { Triggers: class {} }, "convex/values": { ConvexError: class extends Error {} }, "some-errors": { told: (e: unknown, seen: unknown[]) => (seen.includes(e) ? seen.indexOf(e) : seen.push(e) + 100) } };
@@ -246,19 +246,18 @@ export function hidden<Ctx, Args extends unknown[], R>(handler: (ctx: Ctx, ...ar
   return async (ctx: Ctx, ...args: Args) => { ${first}const got = await handler(${hands}, ...args); await labelsOf(${cast} as Parameters<typeof labelsOf>[0], []); return got; };
 }\n`;
   const plain = f("return await labelsOf(ctx, ids);", "query");
-  /** `f` answers as the original where the query gives its rows (`gives` of their names), where it fails, and where nothing is asked for (but for `known`: what is known to differ there). */
-  const compared = async (source: string, out: string, gives: (names: string[]) => unknown, known?: string): Promise<void> => {
+  /** `f` answers as the original where the query gives its rows (`gives` of their names), where it fails, and where nothing is asked for (`none`, where that is an error). `errors`: the `errors.ts` that is written with it. */
+  const compared = async (source: string, out: string, gives: (names: string[]) => unknown, none?: string, errors?: string): Promise<void> => {
     const refs = "const refs = { byIds: (db, { ids = [] }) => ids.map((id) => { const d = db.get(id); if (!d) throw new Error('no item ' + id); return d; }) }";
-    const ready = (code: string) => {
+    const ready = (code: string, modules: Record<string, unknown> = {}) => {
       expect(code.split("const refs = { byIds: {} as unknown }")).toHaveLength(2);
-      return load(code.replace("const refs = { byIds: {} as unknown }", refs), "f", HELPERS);
+      return load(code.replace("const refs = { byIds: {} as unknown }", refs), "f", { ...HELPERS, ...modules });
     };
     const rows = { items: ["a", "b"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })) };
-    for (const [ids, answers] of [[["items:b", "items:a"], { value: gives(["b", "a"]) }], [["items:a", "items:x"], { error: "no item items:x" }], [[], { value: gives([]) }]] as const) {
-      if (!ids.length && known) continue;
+    for (const [ids, answers] of [[["items:b", "items:a"], { value: gives(["b", "a"]) }], [["items:a", "items:x"], { error: "no item items:x" }], [[], none ? { error: none } : { value: gives([]) }]] as const) {
       const answer = await runConvex(ready(HEAD + source), { ids }, rows);
       expect(answer).toMatchObject(answers);
-      expect(runEmber(ready(out), { ids }, rows)).toEqual(answer);
+      expect(runEmber(ready(out, errors ? { "./errors": loadModule(errors) } : {}), { ids }, rows)).toEqual(answer);
     }
   };
   it.each<[string, string, ((names: string[]) => unknown)?, string?]>([
@@ -267,8 +266,7 @@ export function hidden<Ctx, Args extends unknown[], R>(handler: (ctx: Ctx, ...ar
     ["the ctx of a helper", `${RUNS}async function named(ctx: Pick<QueryCtx, "runQuery">, ids: ItemId[]) { return await labelsOf(ctx, ids); }\n${f("return await named(ctx, ids);", "query")}`],
     ["the ctx that an object has", `${RUNS}async function named(i: { ctx: QueryCtx; ids: ItemId[] }) { return await labelsOf(i.ctx, i.ids); }\n${f("return await named({ ctx, ids });", "query")}`],
     ["a list of ctxs, that is made there", `${RUNS}${f("const all: QueryCtx[] = [ctx]; const out: unknown[] = []; for (const c of all) out.push(await labelsOf(c, ids)); return out;", "query")}`, (names) => [names]],
-    // (Not compared where the app's own error is thrown: a class that extends `ConvexError` loses its message and its data, on main too. That is a finding of its own, #238.)
-    ["an error of the app's that has a name of its own", `import { ConvexError } from "convex/values";\n${RUNS}class Missing extends ConvexError<string> { constructor(what: string) { super(what); this.name = "Missing"; } }\n${f('if (!ids.length) throw new Missing("ids"); return await labelsOf(ctx, ids);', "query")}`, (names) => names, "the error without ids has no message and no data: `AppError` takes `(code, message, data)`, where `ConvexError` takes `(data)`"],
+    ["an error of the app's that has a name of its own", `import { ConvexError } from "convex/values";\n${RUNS}class Missing extends ConvexError<string> { constructor(what: string) { super(what); this.name = "Missing"; } }\n${f('if (!ids.length) throw new Missing("ids"); return await labelsOf(ctx, ids);', "query")}`, (names) => names, "ids"],
     ["a copy of the ctx with members of the app's, none of that name", `${RUNS}const more = () => ({ seen: [] as string[], at: 1 });\n${f("return await labelsOf({ ...ctx, ...more() }, ids);", "query")}`],
     ["a ctx that has no member that the parameter may have", `${RUNS}async function told(ctx: { runMutation: MutationCtx["runMutation"] }) { await ctx.runMutation(refs.byIds, {}); }
 async function mid(c: { runQuery: QueryCtx["runQuery"]; runMutation?: MutationCtx["runMutation"] }, ids: ItemId[]) { return await labelsOf(c, ids); }
@@ -278,11 +276,11 @@ export const g = mutation({ args: {}, handler: async (ctx) => { await told(ctx);
     ["a list of any, and an object of any that is made there", `${RUNS}${f("const out: any = {}; for (const k of ids) out[k] = 1; const rows: any[] = await labelsOf(ctx, ids); return rows.map((r) => [r, out]);", "query")}`, (names) => names.map((name) => [name, Object.fromEntries(names.map((x) => [`items:${x}`, 1]))])],
     ["a ctx in an object of its own kind, and in what that has", `${RUNS}type Near = { ctx: QueryCtx; more?: Near };\ntype Far = { ctx: QueryCtx; more?: Far; at?: number };\nasync function mid(i: Near, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("const far: Far = { ctx, more: { ctx } }; return await mid(far, ids);", "query")}`],
     ["a class and a cast that have no such member", `${RUNS}class Names { all: string[] = []; add(n: any) { this.all.push(n as string); } }\n${f("const n = new Names(); n.add((ctx as { by?: string }).by); return [n.all, await labelsOf(ctx, ids)];", "query")}`, (names) => [[undefined], names]],
-  ])("only %s: converts", async (_, source, gives = (names) => names, known) => {
-    const { out, why } = run(source);
+  ])("only %s: converts", async (_, source, gives = (names) => names, none) => {
+    const { out, why, errors } = run(source);
     expect(why).toBe("");
     expect(out).toContain("export function labelsOf(");
-    await compared(source, out, gives, known);
+    await compared(source, out, gives, none, errors);
   });
   it("the ctx of a builder of the app that wraps each handler: converts, and the builder has its own item", async () => {
     const source = `${RUNS}${WRAP()}type Def = { args?: object; handler: (ctx: unknown, args: unknown) => Promise<unknown> };

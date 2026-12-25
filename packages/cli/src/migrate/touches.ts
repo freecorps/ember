@@ -2148,7 +2148,7 @@ export class Database {
    * What `R.isOpen(...)` may run: the function that its name says, and those of the same name that may be behind it, since
    * another class or object has one too, or it is set later. Undefined: one of them is not seen.
    */
-  private targets(callee: ts.Expression): FnNode[] | undefined {
+  targets(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
     // (`desk.seats()`, `RULES[kind](row)`, `const run = RUNS[name]; run(row)`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
     return this.byName(x) ?? ((ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);

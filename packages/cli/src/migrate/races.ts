@@ -464,7 +464,7 @@ export class Races {
     seen.add(uses);
     if ("d" in uses) {
       const at = this.useIn(uses.n, uses.d, isRead);
-      return at === null ? undefined : (at ?? uses.n);
+      return at === null ? undefined : (at ?? this.callTo(uses.n, uses.d, isRead) ?? uses.n);
     }
     for (const x of uses) {
       const at = this.place(x, isRead, seen);
@@ -549,6 +549,12 @@ export class Races {
     const out = new Set<ts.Node>([n]);
     for (const x of out) for (const b of this.callsIn(x)) out.add(b);
     return [...out];
+  }
+  /** The first call in `n` that comes to `d` by a function that is not found by its name: `count()`, where `count` is taken out of an object. */
+  private callTo(n: ts.Node, d: ts.Node, isRead: boolean): ts.Node | undefined {
+    const does = (b: ts.Node): boolean => (isRead ? this.db.outline(b).sees.has(d) : this.db.outline(b).changes.has(d));
+    if (ts.isCallExpression(n) && this.db.targets(n.expression)?.some((f) => f.body && does(f.body))) return n;
+    return ts.forEachChild(n, (x) => this.callTo(x, d, isRead));
   }
   /** The bodies of the functions that `n` calls itself. */
   private readonly callsIn = kept((n: ts.Node): readonly ts.Node[] => {
