@@ -252,6 +252,10 @@ const READS = (read: string, hook: string, more = "", tone = "") =>
     ["({ end: 1, seen: new Set<string>() })", "({ end: 1, last: 2, seen: new Set<string>(), ends: [2, 1] })"],
     ...(tone ? [["arm: string, tone: Tone): Promise<string> {\n  if", `arm: string, tone: ${tone}): Promise<string> {\n  if`] as const, ["measure(ctx, id, arm, tone)", `measure(ctx, id, arm, tone as unknown as ${tone})`] as const] : []),
   ]);
+/** The same, of a tone that has one more: `own`. */
+const OWN = (type: string, made: string, read: string, hook: string, more = "") =>
+  READS(read, hook, more).replace("ends: number[]; at?:", `ends: number[]; own: ${type}; at?:`).replace("ends: [2, 1] })", `ends: [2, 1], own: ${made} })`);
+const SAID = "function said(of: string): string { return of + `.`; }";
 /** What is changed is another one, which a function gives. */
 const MADE = (type: string, hook: string) =>
   READS("tone.seen.has(id)", hook, `const madeOf = (): { of: ${type} } => ({ of: ${type.startsWith("Set") ? "new Set()" : "[]"} });`).replace("const tone = toneOf();", "const { of } = madeOf(); const tone = toneOf();");
@@ -270,6 +274,11 @@ describe("the member that is read, and the one that is changed", () => {
     ["a list in it is longer, and it is put in another, of which only the length is read", READS("[tone.ends].length", "tone.ends.push(3);")],
     ["a list in it is longer, and a number is said to be another type of number", READS("((tone.end as unknown as 1 | 2) + (id as string).length)", "tone.ends.push(3);")],
     ["a list in it is longer, and a number is made a text", READS("`${tone.end}` + [tone.end].join()", "tone.ends.push(3);")],
+    ["a list in a list is longer, and it is only asked how many lists there are", OWN("number[][]", "[[1], [2]]", "tone.own.length", "tone.own[0]!.push(3);")],
+    ["a list in a list is longer, and another list is made a text", OWN("number[][]", "[[1], [2]]", "(`${tone.seen.size}` + [tone.last])", "tone.own[0]!.push(3);")],
+    ["a list in it is longer, and a number is given to another as if it were a text", READS("said(tone.end as any)", "tone.ends.push(3);", SAID)],
+    ["a list in it is longer, and bytes are read", OWN("Uint8Array", "new Uint8Array(2)", "tone.own[0]", "tone.ends.push(3);")],
+    ["a `Set` in it has one more, and an address is read", OWN("URL", 'new URL("https://dock.example/a")', "tone.own.href", 'tone.seen.add("b");')],
     ["one of another table is changed", READS("tone.end", "hook.end = 5;", MARK, 'Mark<"cranes">').replace("const tone = toneOf();", 'const tone = toneOf(); const hook: Mark<"hooks"> = { of: "hooks:a" as Mark<"hooks">["of"], end: 1 };')],
     ["one of another kind is changed", READS("tone.end", "jib.end = 5;", "", '{ end: number; kind: "boom" }').replace("const tone = toneOf();", 'const tone = toneOf(); const jib: { end: number; kind: "jib" } = { end: 1, kind: "jib" };')],
     ["the same one is changed, of what has another type for it", READS("tone.end", "row.end = id;", "", "").replace("const tone = toneOf();", 'const id = "a"; const row: { end: string } = { end: "" }; const tone = toneOf();')],
@@ -316,6 +325,20 @@ describe("the member that is read, and the one that is changed", () => {
     ["a list in it is longer, and one that has it is made a text", READS("[tone.ends].join()", "tone.ends.push(3);")],
     ["a list in it is longer, and one that has it is made flat", READS("[tone.ends].flat().length", "tone.ends.push(3);")],
     ["a list in it is longer, and one that has it is made texts", READS("[tone.ends].map(String)[0]", "tone.ends.push(3);")],
+    // (A list has each of its own made a text too, however deep.)
+    ["a list in a list is longer, and all is put in a text", OWN("number[][]", "[[1], [2]]", "`${tone.own}`", "tone.own[0]!.push(3);")],
+    ["a list in a list is longer, and all is added to a text", OWN("number[][]", "[[1], [2]]", "tone.own", "tone.own[0]!.push(3);")],
+    ["a list in a list is longer, and all is compared with a text", OWN("number[][]", "[[1], [2]]", '((tone.own as unknown) == "1,2")', "tone.own[0]!.push(3);")],
+    ["a list in a list is longer, and a new list with it is put in a text", OWN("number[][]", "[[1], [2]]", "`${[...tone.own]}`", "tone.own[0]!.push(3);")],
+    ["a day of a list is another, and the list is put in a text", OWN("Date[]", "[new Date(0)]", "`${tone.own}`", "tone.own[0]!.setTime(1e12);")],
+    ["a day of a list is another, and the list is a name of a member", OWN("Date[]", "[new Date(0)]", "Object.keys({ [tone.own as any]: 1 })[0]", "tone.own[0]!.setTime(1e12);")],
+    ["a list in it is longer, and it is given to another as if it were anything, which asks for a text", READS("said(tone.ends as any)", "tone.ends.push(3);", SAID)],
+    ["a list in it is longer, and it is read as if it were anything", READS("(tone.ends as any).length", "tone.ends.push(3);")],
+    ["a list in it is longer, and the language reads it as if it were anything", READS("Number.parseInt(tone.ends as any)", "tone.ends.unshift(3);")],
+    // (Two objects of the language may be one thing.)
+    ["bytes are changed by another view of them", OWN("Uint8Array", "new Uint8Array(2)", "tone.own[0]", "new DataView(tone.own.buffer).setUint8(0, 9);")],
+    ["bytes are changed by a list of wider numbers", OWN("Uint8Array", "new Uint8Array(2)", "tone.own.join()", "new Uint16Array(tone.own.buffer)[0] = 9;")],
+    ["what is asked of an address is changed, and the address is read", OWN("URL", 'new URL("https://dock.example/a")', "tone.own.href", 'tone.own.searchParams.set("arm", "b");')],
     ["the change is of a type that may be of any table", READS("tone.end", 'turnOf(tone as unknown as Mark<"cranes">);', `${MARK}function turnOf<T extends string>(of: Mark<T>) { of.end = 5; }`, 'Mark<"cranes">')],
     ["the change is of a type whose text may be the same one", READS("tone.end", "(tone as unknown as { end: number; kind: `${string}m` }).end = 5;", "", "{ end: number; kind: `b${string}` }")],
   ])("stays async where %s", (_, source) => {

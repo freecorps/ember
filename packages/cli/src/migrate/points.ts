@@ -7,8 +7,9 @@
 // Two names may be of one object where it is not seen what each was given (`Database.meet` in touches.ts). A read goes by what the
 // name says there, and so does a change: where they are not of one member, or of types that no object is both of, they do not meet.
 // Each member that is read is asked of the expression that it is read of, so a cast counts as what it says, but for one that calls
-// an object a text or a number (`tone.ends as unknown as string`). What may read more than is written there (`{ ...tone }`,
-// `JSON.stringify(tone)`, `tone[k]`, `${tone}`, an `any`) says nothing, and is undefined.
+// an object a text or a number (`tone.ends as unknown as string`), or anything where one of these is asked for (`said(tone.ends as
+// any)`). What may read more than is written there (`{ ...tone }`, `JSON.stringify(tone)`, `tone[k]`, `${tone}`, an `any`) says
+// nothing, and is undefined.
 import ts from "typescript";
 
 /** A member that is read or changed, and the type that it is of. `name` undefined: of what the language has (a list, a `Set`), all. */
@@ -58,7 +59,9 @@ function mayBeOne(t: ts.Type, u: ts.Type, by: Types, depth = 4): boolean {
       if (LIKE.test(of) || LIKE.test(to)) return true;
       const [xs, ys] = [argsOf(p, checker), argsOf(q, checker)];
       const isEach = xs.length === ys.length;
-      return of === to && (isEach ? xs.every((x, i) => mayBeOne(x, ys[i]!, by, depth - 1)) : xs.some((x) => ys.some((y) => mayBeOne(x, y, by, depth - 1))));
+      // (Another view of the same bytes, the `searchParams` of a `URL`: only what is listed is known to have nothing of another kind.)
+      if (of !== to) return !APART.has(of) && !APART.has(to);
+      return (isEach ? xs.every((x, i) => mayBeOne(x, ys[i]!, by, depth - 1)) : xs.some((x) => ys.some((y) => mayBeOne(x, y, by, depth - 1))));
     }
     return p.getProperties().every((x) => {
       const y = q.getProperty(x.name);
@@ -79,5 +82,7 @@ function isOneValue(p: ts.Type, q: ts.Type, by: Types, depth: number): boolean {
 }
 const KINDS = [ts.TypeFlags.StringLike, ts.TypeFlags.NumberLike, ts.TypeFlags.BooleanLike, ts.TypeFlags.BigIntLike, ts.TypeFlags.ESSymbolLike];
 const valuesOf = (t: ts.Type): readonly ts.TypeFlags[] => (t.isUnionOrIntersection() ? t.types.flatMap(valuesOf) : KINDS.filter((k) => t.flags & k));
+/** What the language has for itself: no object of another kind is changed with one of these. */
+const APART = new Set("Array Map Set WeakMap WeakSet Date RegExp Promise Error".split(" "));
 const kindOf = (t: ts.Type, checker: ts.TypeChecker): string => (checker.isTupleType(t) ? "Array" : t.symbol.name.replace(/^Readonly/, ""));
 const argsOf = (t: ts.Type, checker: ts.TypeChecker): readonly ts.Type[] => ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : []);

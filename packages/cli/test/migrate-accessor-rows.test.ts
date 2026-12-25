@@ -42,11 +42,15 @@ export const f = query({
 `;
 const COUNTED = "const counted = (of: { name: string }, get: () => string) => { Object.defineProperty(of, \"name\", { get }); };";
 const TURN = '"n" + ++turns';
+/** The same, by a type that says nothing of the row, or no more than that it is an object. */
+const BY = (type: string, set = 'Object.defineProperty(of as object, "name", { get });') => `const marked = (of: ${type}, get: () => string) => { ${set} };`;
+const MARKED = `marked(mill, () => ${TURN});`;
 
 it.each([
   ["nothing puts one there", APP("")],
   ["nothing puts one there, and the app makes a `Proxy` of something else", APP("void bell.at;", undefined, 'const bell = new Proxy({ at: "x" }, { get: (on, key) => Reflect.get(on, key) });')],
   ["the list is put in another order", APP("mills.reverse();", "mills[0]!.name")],
+  ["a helper that takes anything puts one on an object that is made for it", APP(`const bell = {}; marked(bell, () => ${TURN});`, undefined, BY("any", 'Object.defineProperty(of, "at", { get });'))],
 ])("converts, and answers the same, where %s", async (_, source) => {
   const { out, said } = migrate(source);
   expect(said).toEqual([]);
@@ -58,6 +62,11 @@ it.each([
 it.each([
   ["a helper puts it on the row, by a type that says less", APP(`counted(mill, () => ${TURN});`, undefined, COUNTED)],
   ["a helper puts it on one that is taken out of the list", APP(`counted(mills[0]!, () => ${TURN});`, "mills[0]!.name", COUNTED)],
+  ...["any", "unknown", "object", "{}", "Record<string, unknown>", "{ [k: string]: any }"].map((type): [string, string] => [`a helper puts it on the row, by the type \`${type}\``, APP(MARKED, "(mill as any).name", BY(type))]),
+  ["a helper puts it on the row, by a type that is given", APP(MARKED, undefined, BY("T", 'Object.defineProperty(of, "name", { get });').replace("(of", "<T,>(of"))],
+  ["a helper puts several on the row", APP(MARKED, "(mill as any).name", BY("any", "Object.defineProperties(of, { name: { get } });"))],
+  ["what the row comes from is given one, by a type that says nothing", APP(`Object.setPrototypeOf(mill as any, { get turn() { return ${TURN}; } });`, "(mill as any).turn")],
+  ["what every object comes from has one, by way of the row", APP(`Object.defineProperty(Object.getPrototypeOf(mill), "turn", { configurable: true, get: () => ${TURN} });`, "(mill as any).turn")],
   ["it is put in the place of a row, on the list", APP(`Object.defineProperty(mills, 0, { get: () => ({ name: ${TURN} }) });`, "mills[0]!.name")],
   ["what the list comes from has one", APP(`Object.setPrototypeOf(mills, { get turn() { return ${TURN}; } });`, "(mills as any).turn")],
   ["what the row comes from has one", APP(`(mill as any).__proto__ = { get turn() { return ${TURN}; } };`, "(mill as any).turn")],
