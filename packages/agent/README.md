@@ -138,8 +138,31 @@ fixed at install. Use your own `vectorIndex` in a tool if you need it.
 
 ```ts
 import { zeroAccessHistory } from "@freecorps/ember-agent/e2ee";
-const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId }) => ctx.runQuery(internal.keys.threadKey, { threadId }) }) });
+const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId }) => ctx.runQuery(internal.keys.threadKey, { threadId }), requireSealed: true }) });
 ```
+
+What `key` answers decides:
+
+| `key` | the thread |
+| --- | --- |
+| `{ scope, epoch, wkm, publicKey }` | sealed to that key |
+| `{ sealed: false }`, with no field of a key beside it | in clear: the app says so |
+| `null` ("no key") | an error with `requireSealed: true`; without it in clear, with one warning in the log per isolate and agent |
+| a throw | an error with `requireSealed: true`; without it the reply is generated, and in clear until a later run seals it |
+| nothing (a forgotten `return`), a key that nothing can be sealed to, or anything else | an error |
+
+**Set `requireSealed`**, above all when `key` asks a query of your app, as above: a query with a forgotten `return`
+answers `null` to `ctx.runQuery`.
+
+It is asked before the model is called. After one of these errors the model is not called and no answer is saved: the
+message fails with `NO_SEAL_KEY`, the action fails, and `onSealError` gets the reason (`"hook"`). The runtime runs an
+action that failed again (after about a second, 5 attempts by default): each attempt asks `key` anew, and one that gets a
+key generates the reply, so the message goes from `failed` to `streaming`. Not when another message was saved in the
+thread since: that reply stays failed, and `retry` runs it once `key` is right. `abort` stops it between two attempts too. A run that ends with `NO_SEAL_KEY` seals
+nothing: the refused **prompt**, which is in the thread since `sendMessage`, before any `key` is asked, and the other
+finished messages of the thread that are not sealed yet wait in clear for the next run that has the key, or `sealTurn`
+(either may seal the prompt before the `retry`, which is then refused as below). The first token waits for `key`: keep its lookup fast. It is asked again when the turn is sealed, and
+`null` then, after a key at the start, is reported and fails the action too.
 
 When a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope **public** key
 (`hpke-*`) into `sealed`: text, parts and `error`; `text` becomes empty, `error` leaves the row and `parts` keeps only
@@ -160,7 +183,7 @@ grow is one read per running message of the thread (pending or streaming: one pe
 index probes of the last turn. A thread's sealed history is never read again, and a thread with more in clear (one that
 ran for long before `zeroAccessHistory` was turned on) is sealed over the next runs, or by calling `assistant.sealTurn`
 again. It returns how many messages it took out of clear (sealed, or dropped as unsealable). A `0` means nothing was
-sealed by this call, not that the thread is clean: nothing sealable is left, or the `key` hook returned null, or every
+sealed by this call, not that the thread is clean: nothing sealable is left, or the `key` hook answered `null` or `{ sealed: false }`, or every
 row changed meanwhile, or `by_thread_seal` is still backfilling (`IndexNotReady`, the deploy that added it). Call it
 again later (a cron) in the last three cases. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
 
@@ -229,7 +252,7 @@ Limits:
 - while the turn runs, the prompt, the deltas and the answer are in clear in the shard; point-in-time recovery (30 days)
   and FTS segments not yet merged may keep them for a while;
 - a turn whose run never got to seal (the isolate died or hit the CPU limit, a deploy landed mid-stream, the `key`
-  lookup threw or returned null, an abort through `components.agent.lib.abort` directly instead of `assistant.abort`)
+  lookup threw or answered `null`, an abort through `components.agent.lib.abort` directly instead of `assistant.abort`)
   stays in clear **until the next run of that thread**. For threads that may get no next turn, call
   `assistant.sealTurn(ctx, messageId)` from your own action (a cron);
 - **a run whose action died mid-stream** (evicted, crashed, a deploy) leaves its step `streaming`: a redelivery of its
@@ -382,6 +405,9 @@ export const answer = internalAction({
   },
 });
 ```
+
+In a test, `import agent from "@freecorps/ember-agent/test"` is `@convex-dev/agent/test`: `agent.register(t, name?)`,
+for the `convexTest` of [`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme).
 
 **The data**: `createThread`, `getThreadMetadata`, `updateThreadMetadata`, `saveMessage`, `saveMessages`, `listMessages`,
 `listUIMessages`, `toUIMessages`, `toModelMessage`, `docsToModelMessages`, `serializeDataOrUrl`, `extractText`, `isTool`, `sorted`, the validators

@@ -6,7 +6,7 @@ import { jsonSchema } from "ai";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as convex from "../src/convex.ts";
 import { zeroAccessHistory } from "../src/e2ee.ts";
-import { Agent, agent, mockModel, type AgentComponentApi } from "../src/index.ts";
+import { NO_SEAL_KEY, Agent, agent, mockModel, type AgentComponentApi } from "../src/index.ts";
 import { harness } from "./harness.ts";
 
 const c = componentsOf(defineApp().use(convex.agent)).agent;
@@ -243,6 +243,19 @@ test("a turn that was to be sealed, generated after the switch to /convex, fails
   await back.tick();
   expect(stream).toHaveBeenCalledTimes(1);
   expect(texts(back)).toEqual(["", ""]);
+});
+
+test("a turn that failed for want of a key, and whose job runs again after the switch to /convex, is not generated", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const { h, threadId, responseId, job } = inFlight();
+  h.run((ctx) => {
+    const { runId } = ctx.runMutation(c.lib.start, { messageId: responseId, recentMessages: 1, zeroAccess: true } as never) as unknown as { runId: string };
+    ctx.runMutation(c.lib.fail, { messageId: responseId, runId, error: NO_SEAL_KEY, zeroAccess: true });
+  });
+  const now = open(convex.agent, h.driver);
+  await now.runAction(job.fn, job.args);
+  expect(stream).not.toHaveBeenCalled();
+  expect(now.list(threadId)[0]).toMatchObject({ status: "failed", error: expect.stringMatching(/zeroAccessHistory is not available/), message: { content: [] } });
 });
 
 test("a turn of another agent's, run by one that seals: no answer stored either", async () => {

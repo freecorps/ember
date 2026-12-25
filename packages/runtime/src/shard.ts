@@ -2654,7 +2654,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               console.error("ember: replicated tables: a pull failed (keeping the copy, retrying with backoff)", e);
               if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) });
             },
-            now: t.pullNow ? () => t.pullNow!() : undefined,
+            now: t.pullNow, // (the test clock of when it was made: its alarms still run after a test took the clock away)
             staleness: t.staleness,
             headTtl: t.headTtl,
             waitMs: t.waitMs,
@@ -8354,7 +8354,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (prevAtt.acks && identityKey(prevAtt.identity) !== identityKey(identity)) delete prevAtt.acks;
     // A renewal (same identity and claims, a later `exp`) while every patch reached the socket: its values are
     // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
-    // A subscription that did read a field of the token is the exception (`renewedInPlace`).
+    // A subscription that did read a field of the token is the exception (`renewedInPlace`), and so is a channel whose
+    // `authorize` refuses the new one (`reauth`).
     const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
     const att: Attachment = { ...prevAtt, identity, ...(token !== undefined ? { token } : {}), ...renew };
     if (!this.saveAttachment(ws, att)) {
@@ -8368,6 +8369,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (renewal) {
       // Dormant subscriptions stay dormant: their values are as current as the live ones'.
       this.stats.authRenewals++;
+      this.eph.reauth(ws, sid, true);
       this.renewedInPlace(ws, prevAtt);
       return;
     }

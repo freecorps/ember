@@ -112,12 +112,12 @@ export function aggregateOfTable(m: SchemaManifest, pseudo: string): { table: st
 /**
  * What building it costs (`IndexKind.buildWeight`): a document writes its group's row, with every sum in it, and one for each
  * min/max field. All of them have the group's key, and a min/max row its value: either may be most of the document, so the
- * bytes count more than the rows. Measured: docs/spikes/local-bench/index-build.ts.
+ * bytes count more than the rows, and those of the group's row twice. Measured: docs/spikes/local-bench/index-build.ts.
  */
 export function aggregateBuildWeight(spec: AggregateSpec): { rows: number; bytes: number } {
   const mm = mmFields(spec).length;
   const written = 1 + mm;
-  return { rows: Math.max(1, (written + spec.config.sum.length / 8) / 2), bytes: spec.fields.length || mm ? 1.5 * written : 1 };
+  return { rows: Math.max(1, (written + spec.config.sum.length / 8) / 2), bytes: spec.fields.length || mm ? 1.5 * (written + 1) : 1 };
 }
 
 /** Fields of the `by_group` index of an aggregate pseudo-table (the docs reported in RowChanges carry them). */

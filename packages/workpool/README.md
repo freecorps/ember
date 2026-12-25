@@ -131,6 +131,9 @@ in Convex: that is `retryActionsByDefault`, or `retry` in the call. A thrown `Co
 (`defineErrors`, `AppError`), and its payload is the result's `errorData`. So give an `onComplete` of a `/convex` pool the
 validators of `/convex`: the main entry's `vOnCompleteArgs` has no such field and refuses it.
 
+In a test, `import workpool from "@freecorps/ember-workpool/test"` is `@convex-dev/workpool/test`: `workpool.register(t, name?)`,
+for the `convexTest` of [`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme).
+
 What is not as in Convex:
 
 | | Convex 0.5.1 | Here |

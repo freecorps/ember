@@ -674,7 +674,8 @@ const functions = {
     /** Asked for a seal, the step fails before the model is called, as for a search on an install without one. */
     start: over(lib.start, (ctx, a: { messageId: string; zeroAccess?: boolean }) => {
       const m = message(ctx, a.messageId);
-      if (!a.zeroAccess || m?.status !== "pending") return call(lib.start, ctx, a);
+      // (One that failed for want of a key starts again: `lib.start`.)
+      if (!a.zeroAccess || !(m?.status === "pending" || (m?.status === "failed" && m.error === main.NO_SEAL_KEY))) return call(lib.start, ctx, a);
       ctx.db.patch(m._id, { status: "failed", error: NO_SEAL, job: undefined });
       return { failed: true };
     }),

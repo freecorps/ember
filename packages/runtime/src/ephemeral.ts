@@ -295,8 +295,11 @@ export class EphemeralChannels {
    * The socket's identity changed (an `auth` that is not an in-place renewal, or one after its access expired): every
    * channel it is in is authorized again under the new identity. Allowed: a fresh `joined` (what it missed while
    * expired) and the others see the member again (its user may differ). Refused: it leaves (`left channel_denied`).
+   *
+   * `renewal`: the token was renewed in place. Only `exp`, `iat`, `nbf` or `jti` can differ, and an `authorize` may read
+   * them, so it is asked too; allowed means that nothing changed, and nobody is told anything.
    */
-  reauth(ws: WebSocket, sid: string): void {
+  reauth(ws: WebSocket, sid: string, renewal = false): void {
     const names = [...(this.bySocket.get(sid) ?? [])];
     if (!names.length) return;
     const att = this.host.attachment(sid);
@@ -310,6 +313,7 @@ export class EphemeralChannels {
         this.left(ws, name, "channel_denied", `not allowed to join ${name}`);
         continue;
       }
+      if (renewal) continue;
       this.host.send(ws, this.joinedFrame(name, m.id));
       this.broadcast(name, `{"t":"members","ch":${q(name)},"join":[${this.memberJson(m)}]}`, sid);
     }
