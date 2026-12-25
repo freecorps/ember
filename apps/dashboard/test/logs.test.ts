@@ -67,12 +67,12 @@ class FakeSocket implements TailSocket {
 }
 
 function setup(env: Partial<DashboardEnv> = {}, drop: string[] = []) {
-  const calls: Array<{ method: string; url: string; auth: string | null }> = [];
+  const calls: Array<{ method: string; url: string; auth: string | null; redirect: unknown }> = [];
   // A function, not an arrow: like Workers' global fetch, it refuses to be called as a method of another object.
   const fetchImpl = async function (this: unknown, input: RequestInfo | URL, init?: RequestInit) {
     if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
     const url = String(input);
-    calls.push({ method: init?.method ?? "GET", url, auth: new Headers(init?.headers).get("authorization") });
+    calls.push({ method: init?.method ?? "GET", url, auth: new Headers(init?.headers).get("authorization"), redirect: init?.redirect });
     if (url.endsWith("/tails") && init?.method === "POST") return Response.json({ success: true, result: { id: "tail-1", url: "wss://tail.example/secret-capability" } });
     return Response.json({ success: true, result: null });
   } as typeof fetch;
@@ -116,7 +116,7 @@ describe("GET /api/logs", () => {
     const res = await t.get("/api/logs?project=chat&env=prod&fn=messages:send");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("application/x-ndjson");
-    expect(t.calls[0]).toMatchObject({ method: "POST", url: "https://api.cloudflare.com/client/v4/accounts/acc/workers/scripts/ember-chat-prod/tails", auth: "Bearer tail-token" });
+    expect(t.calls[0]).toMatchObject({ method: "POST", url: "https://api.cloudflare.com/client/v4/accounts/acc/workers/scripts/ember-chat-prod/tails", auth: "Bearer tail-token", redirect: "manual" });
     expect(t.connected).toEqual(["wss://tail.example/secret-capability"]);
     t.socket.emit("message", JSON.stringify(event([exec({ fn: "messages:send", shard: "org:acme" })])));
     t.socket.emit("message", JSON.stringify(event([exec({ fn: "rooms:list", shard: "org:acme" })])));
@@ -126,7 +126,7 @@ describe("GET /api/logs", () => {
     expect(lines.map((l) => l.type)).toEqual(["open", "event", "end"]);
     expect((lines[1]!.record as { lines: Array<{ fn: string }> }).lines[0]!.fn).toBe("messages:send");
     expect(JSON.stringify(lines)).not.toMatch(/secret-capability|tail-token|SECRET/);
-    expect(t.calls.at(-1)).toMatchObject({ method: "DELETE", url: expect.stringMatching(/\/tails\/tail-1$/) });
+    expect(t.calls.at(-1)).toMatchObject({ method: "DELETE", url: expect.stringMatching(/\/tails\/tail-1$/), redirect: "manual" });
     expect(t.socket.closed).toBe(true);
   });
 

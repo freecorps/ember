@@ -115,6 +115,7 @@ describe("dashboard API", () => {
     const fetchImpl = (async (u: string, init: RequestInit) => {
       expect(String(u)).toBe("https://api.cloudflare.com/client/v4/accounts/acc/analytics_engine/sql");
       expect((init.headers as Record<string, string>).authorization).toBe("Bearer cf");
+      expect(init.redirect).toBe("manual");
       body = String(init.body);
       return new Response(JSON.stringify({ data: [{ project: "chat", env: "prod", fn: "m:send", kind: "mutation", timing: "rpc", calls: 10, errors: 1, p50: 2, p95: 9, rows_read: 50, rows_written: 20, bytes_out: 400 }], rows: 1 }));
     }) as typeof fetch;

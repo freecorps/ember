@@ -2,6 +2,7 @@
 
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
+import { redirected } from "@freecorps/ember-values";
 
 export const CF_API = "https://api.cloudflare.com/client/v4";
 
@@ -62,6 +63,7 @@ export class CfClient {
   readonly accountId: string;
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly ownFetch: boolean;
   private readonly retries: number;
   private readonly sleep: (ms: number) => Promise<void>;
 
@@ -69,6 +71,7 @@ export class CfClient {
     this.accountId = o.accountId;
     this.token = o.token;
     this.fetchImpl = o.fetch ?? fetch;
+    this.ownFetch = !o.fetch;
     this.retries = o.retries ?? 3;
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
@@ -90,7 +93,7 @@ export class CfClient {
       }
       let res: Response;
       try {
-        res = await this.fetchImpl(url, { method, headers, ...(payload === undefined ? {} : { body: payload }), ...(until === Infinity ? {} : { signal: AbortSignal.timeout(Math.max(1, until - Date.now())) }) });
+        res = await this.fetchImpl(url, { method, headers, redirect: "manual", ...(payload === undefined ? {} : { body: payload }), ...(until === Infinity ? {} : { signal: AbortSignal.timeout(Math.max(1, until - Date.now())) }) });
       } catch (e) {
         const ms = backoff(attempt);
         if (retry(attempt, ms)) {
@@ -100,6 +103,9 @@ export class CfClient {
         }
         throw new Error(`${label}: ${(e as Error).message}`);
       }
+      // The token goes to the API's address and nowhere else. Not tried again: the same request, the same answer.
+      const why = redirected(res, url, this.ownFetch, "the Cloudflare API");
+      if (why) return { status: res.redirected ? 0 : res.status, success: false, result: undefined as T, errors: [{ code: 0, message: why }], ...(earlierUnknown ? { earlierUnknown } : {}) };
       if (res.status === 429 || res.status >= 500) {
         const retryAfter = Number(res.headers.get("retry-after"));
         const ms = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt);

@@ -466,6 +466,7 @@ export function parseJobHistory(body: { data?: Array<Record<string, unknown>> })
 export async function analyticsSql(o: { accountId: string; token: string; sql: string; fetch?: typeof fetch }): Promise<{ data: Array<Record<string, unknown>>; rows: number }> {
   const res = await (o.fetch ?? fetch)(`https://api.cloudflare.com/client/v4/accounts/${o.accountId}/analytics_engine/sql`, {
     method: "POST",
+    redirect: "manual", // the token goes to that address and nowhere else: a redirect is an error, as any other status
     headers: { authorization: `Bearer ${o.token}` },
     body: o.sql,
   });

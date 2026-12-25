@@ -11,7 +11,7 @@
 // Confirmation also arrives from R2 event notifications (object-create → Queue → `queue()`): both paths run
 // `confirmUpload`, which is idempotent.
 
-import type { FileId } from "@freecorps/ember-values";
+import { redirected, type FileId } from "@freecorps/ember-values";
 import { isLocalDev } from "./local-dev.ts";
 import { readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
@@ -340,7 +340,9 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
 async function s3Fetch(c: S3Config, method: string, key: string, query: string, body?: string, headers: Record<string, string> = {}): Promise<{ status: number; text: string }> {
   const url = `${s3ObjectUrl(c, key)}${query}`;
   const signed = signRequest({ method, url, headers, credentials: c.credentials, date: Date.now(), payloadHash: body ? sha256HexOf(body) : EMPTY_SHA256 });
-  const res = await fetch(url, { method, headers: signed, ...(body ? { body } : {}) });
+  const res = await fetch(url, { method, redirect: "manual", headers: signed, ...(body ? { body } : {}) });
+  const why = redirected(res, url, true, "the bucket's");
+  if (why) return { status: res.status, text: why };
   return { status: res.status, text: await res.text() };
 }
 
