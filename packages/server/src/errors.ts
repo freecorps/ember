@@ -39,6 +39,8 @@ export type EmberErrorCode =
   | "BlobRefUnknown"
   /** The shard holds as many bytes of `v.blob()` bodies as may wait for their copy to R2. Nothing was written: retry later. */
   | "BlobBacklogFull"
+  /** Export or import of a shard with `v.blob()` fields by a caller that does not say it knows them (an older CLI). */
+  | "BlobsNotUnderstood"
   /** `ctx.tokens` without `EMBER_TOKEN_SECRET`, or with one shorter than 32 bytes (#248). */
   | "TokenSecretMissing"
   /** `ctx.directory` in a public action, also when a cron or the scheduler runs it (#248). */

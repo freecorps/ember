@@ -7,13 +7,13 @@
 
 import { encodeJsonStable, validate, valueSize, type ObjectShape } from "@freecorps/ember-values";
 import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
-import { shapeHasBlobs, shapeHasRefs } from "./blobs.ts";
+import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobIds, blobPlan, BLOBS_KEPT, BLOBS_NEW, BYTES_TYPE, goneUpTo, makeBlobTables, refsOf, shapeHasBlobs, shapeHasRefs, TABLE_COLUMN, TEXT_TYPE, type BlobPlan } from "./blobs.ts";
 import { writeShapeOf } from "./variants.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
-import { collectFiles, FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, shapeHasFiles } from "./files.ts";
+import { blobKey, collectFiles, FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, newStorageId, parseBlobKey, randomToken, shapeHasFiles, STORAGE_ID_PREFIX } from "./files.ts";
 import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWritePlan } from "./e2ee.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
@@ -23,19 +23,34 @@ import { classicTables, toClassic } from "./migrate.ts";
 import { jsonChunks, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
+import { OLD_BODY, STORAGE_ID_RE } from "./storage-ids.ts";
 import type { Doc, RowChange } from "./types.ts";
 
 /** `_ember_meta` key: tables written by import batches since the last `finish()` (JSON array). */
 const TOUCHED_META = "import_touched";
+/** Bodies in one page of an export: each may bring `BLOB_KEEP_BYTES`, 4 MB together. */
+const BLOB_PAGE_ROWS = 256;
 
 export type ImportInvalid = { index: number; id: string | null; message: string };
 export type ImportBatchResult = { written: number; invalid: ImportInvalid[] };
 export type ImportFileRow = { id: string; sha256: string; size: number; contentType: string | null; createdAt: number };
+/** A body of a `v.blob()` field, with its id. `text`: written as a string. `table`: where it was first written. */
+export type ImportBlobRow = { id: string; size: number; text: boolean; table: string | null; createdAt: number };
+/**
+ * A body to import: with its bytes (up to `BLOB_KEEP_BYTES`) or the key of an object that holds them, put there for this call
+ * (`newImportKey`). Without either it only asks whether the shard needs it.
+ */
+export type ImportBody = ImportBlobRow & { bytes?: Uint8Array; key?: string };
+/** `need`: the ids whose content has to be sent. */
+export type ImportBodiesResult = { written: number; need: string[] };
+/** `inR2`: the bodies that are there already, by their row. Whoever has the bucket looks whether their objects are, too (`lost`). */
+export type ImportBodiesTurn = ImportBodiesResult & { inR2: Array<{ id: string; key: string }> };
 /** `missingFiles`: files that documents of the shard name and that it does not have. Absent when there is none, when nothing was counted, and from an older runtime. */
 export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
-export type ImportExportPage = { docs: unknown[]; next: number | null };
-export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[] };
+/** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
+export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[] };
+export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[] };
 /**
  * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
  * stored; a document written again unchanged is left out), when there is one. A throw rolls the whole batch back. The
@@ -48,6 +63,7 @@ export interface ImporterDeps {
   manifest: SchemaManifest;
   kinds: ReadonlyMap<string, IndexKind>;
   documentSize: number;
+  blobGraceMs?: number;
   shard: () => string | null | undefined;
   /** The engine's `tableOfId` (Ember prefixes, then the foreign map). */
   tableOfId: (id: string) => string | undefined;
@@ -124,26 +140,34 @@ export function checkImportDoc(
       ? `_id ${id} is an id of ${owner ?? "another table"}, not ${table}`
       : `_id ${id} is not an Ember id nor a foreign id of an imported table (missing from the table-number map?)`;
   }
-  // Until the import brings the bodies too (docs/design/blob-fields.md §7): a document alone would name a body that is not there.
-  if (shapeHasBlobs(shape)) return `the table has a v.blob() field, whose bodies cannot be imported yet`;
   if (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0) return "_creationTime must be a finite number of ms";
   let fields = shape.fields;
   if (e2ee) {
     // The engine's own checks (e2ee.ts): an imported document mixes no field in clear with `_e2ee` either.
-    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, { tableOfId: o.tableOfId });
+    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, { tableOfId: o.tableOfId, blobs: "reference" });
     if (bad) return `${bad.path}: ${bad.message}`;
     fields = storedDocument(shape, e2ee).fields;
   } else {
     for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
-    const r = validate(writeShapeOf(t), rest, { tableOfId: o.tableOfId });
+    const r = validate(writeShapeOf(t), rest, { tableOfId: o.tableOfId, blobs: "reference" });
     if (!r.ok) return `${r.path}: ${r.message}`;
   }
+  const blobs = blobPlanOf(shape);
+  const odd = blobs && blobIds(blobs, rest).find((x) => !STORAGE_ID_RE.test(x));
+  if (odd !== undefined) return `${JSON.stringify(odd)} is not the id of a v.blob() body`;
   const size = valueSize(rest);
   if (size > o.documentSize) return `document is ${size} bytes (limit ${o.documentSize})`;
   const doc: Record<string, unknown> = { _id: id, _creationTime: ct };
   for (const f of Object.keys(fields)) if (rest[f] !== undefined) doc[f] = rest[f];
   return doc as Doc;
 }
+
+const blobPlans = new WeakMap<ObjectShape, { plan: BlobPlan | undefined }>();
+const blobPlanOf = (shape: ObjectShape): BlobPlan | undefined => {
+  let p = blobPlans.get(shape);
+  if (!p) blobPlans.set(shape, (p = { plan: blobPlan([shape]) }));
+  return p.plan;
+};
 
 /** One plan per (manifest, shape, table): a plan captures all three (its messages name the table). */
 const importPlans = new WeakMap<E2eeManifest, WeakMap<ObjectShape, Map<string, E2eeWritePlan>>>();
@@ -340,6 +364,94 @@ export class Importer {
   }
 
   /**
+   * Bodies of `v.blob()` fields with the ids that the documents name (docs/design/blob-fields.md §7, "What an import does to the
+   * rows"), before those documents. One whose row is alive stays as it is, which makes a repeated call harmless. One that waits for its
+   * collection may have a delete under way, for its key: it gets the new bytes or the new key, and the old key a row of its own, for the
+   * collector. So does one whose object is not in R2 any more. `objects`: what the bucket has under the keys; `maxAgeMs`: for how long it
+   * may have had it; `lost`: the keys of `inR2` that it does not have.
+   */
+  bodies(rows: readonly ImportBody[], o: { objects: ReadonlyMap<string, { size: number; uploaded: number }>; maxAgeMs: number; lost?: ReadonlySet<string> }): ImportBodiesTurn {
+    this.d.ensureMigrated();
+    const shard = this.d.shard();
+    if (!shard) throw new EmberError("StorageError", "import bodies: the shard name is unknown");
+    const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
+    return this.d.driver.transaction(() => {
+      for (const s of FILES_DDL) exec(s);
+      makeBlobTables(exec);
+      const now = Date.now();
+      const out: ImportBodiesTurn = { written: 0, need: [], inR2: [] };
+      for (const r of rows) {
+        const bytes = r.bytes;
+        const kept = r.size <= BLOB_KEEP_BYTES;
+        if (!STORAGE_ID_RE.test(r.id) || !Number.isSafeInteger(r.size) || r.size < 0 || r.size > BLOB_MAX_BYTES || typeof r.text !== "boolean" || (r.table !== null && typeof r.table !== "string") || (bytes && (!kept || bytes.byteLength !== r.size))) {
+          throw new EmberError("ValidationError", `Invalid v.blob() body ${JSON.stringify(r.id)} (needs a storage id, its size up to ${BLOB_MAX_BYTES}, text, table, and bytes of that size only up to ${BLOB_KEEP_BYTES})`);
+        }
+        const type = r.text ? TEXT_TYPE : BYTES_TYPE;
+        const [was] = exec(`SELECT "size", "key", "content_type", "state", "zero_since", ${IS_BLOB} AS blob FROM ${q(FILES_TABLE)} WHERE "id" = ?`, r.id);
+        if (was && !was.blob) throw new EmberError("ValidationError", `${JSON.stringify(r.id)} is the id of a file of this shard, not of a v.blob() body`);
+        if (was && was.zero_since === null) {
+          if (Number(was.size) !== r.size || was.content_type !== type) throw new EmberError("ImportConflict", `This shard has another body with the id ${r.id} (${Number(was.size)} bytes, the import's has ${r.size})`);
+          if (was.state !== "stored") continue;
+          if (!o.lost?.has(String(was.key))) {
+            out.inR2.push({ id: r.id, key: String(was.key) });
+            continue;
+          }
+        }
+        let key = blobKey(shard, r.id);
+        if (!kept) {
+          const at = r.key === undefined ? undefined : o.objects.get(r.key);
+          const of = r.key === undefined ? null : parseBlobKey(r.key);
+          if (of && (!of.imported || of.shard !== shard || of.id !== r.id)) throw new EmberError("ValidationError", `${JSON.stringify(r.key)} is not the key of an upload of ${r.id} to ${shard}`);
+          // An object that is about to be too old, or whose key a row has had, may be deleted before anybody reads it.
+          if (!of || !at || at.size !== r.size || now - at.uploaded > o.maxAgeMs || exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE "key" = ? LIMIT 1`, r.key!).length) {
+            out.need.push(r.id);
+            continue;
+          }
+          key = r.key!;
+        } else if (!bytes) {
+          out.need.push(r.id);
+          continue;
+        }
+        const state = kept ? "local" : "stored";
+        if (was) {
+          for (const t of [BLOBS_NEW, BLOBS_KEPT]) exec(`DELETE FROM ${q(t)} WHERE "id" = ?`, r.id);
+          exec(
+            `UPDATE ${q(FILES_TABLE)} SET "size" = ?, "content_type" = ?, "state" = ?, "key" = ?, "updated_at" = ?, "zero_since" = NULL WHERE "id" = ?`,
+            r.size, type, state, key, now, r.id,
+          );
+          // (A body that stays in the shard never had an object.)
+          if (Number(was.size) > BLOB_KEEP_BYTES) this.blobRow({ id: newStorageId(now).replace(`${STORAGE_ID_PREFIX}_`, OLD_BODY), size: Number(was.size), type: String(was.content_type), state: "stored", key: String(was.key), table: null, createdAt: now, zeroSince: now });
+        } else {
+          this.blobRow({ id: r.id, size: r.size, type, state, key, table: r.table, createdAt: Math.floor(Number.isFinite(r.createdAt) ? r.createdAt : now), zeroSince: null });
+        }
+        if (bytes) exec(`INSERT INTO ${q(BLOBS_KEPT)} ("id", "bytes") VALUES (?, ?)`, r.id, bytes);
+        out.written++;
+      }
+      if (out.written) this.touch(FILES_TABLE);
+      return out;
+    });
+  }
+
+  private blobRow(r: { id: string; size: number; type: string; state: string; key: string; table: string | null; createdAt: number; zeroSince: number | null }): void {
+    this.d.driver.exec(
+      `INSERT INTO ${q(FILES_TABLE)} ("id", "size", "content_type", "refcount", "state", "key", "token", "created_at", "updated_at", "zero_since", ${q(TABLE_COLUMN)}) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+      r.id, r.size, r.type, r.state, r.key, randomToken(), r.createdAt, Date.now(), r.zeroSince, r.table,
+    );
+  }
+
+  /**
+   * Whether the schema has a `v.blob()` field, or the shard has, or had, a body: whoever exports or imports it must know of bodies, or
+   * leaves them out without a word.
+   */
+  hasBlobs(): boolean {
+    return Object.values(this.d.manifest.tables).some((t) => shapeHasBlobs(t.document)) || this.hadBlobs();
+  }
+  /** (The tables are made with the first body, and never dropped.) */
+  private hadBlobs(): boolean {
+    return this.rows(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '${BLOBS_KEPT}'`).length > 0;
+  }
+
+  /**
    * After the batches: re-stages the aggregates and external indexes of the tables written since the last call (the
    * backfill refills them) and, when documents with files or `_files` rows changed, recounts every refcount.
    */
@@ -363,8 +475,10 @@ export class Importer {
         }
       }
       let missingFiles: MissingFiles | undefined;
-      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, undefined, (f) => (missingFiles = f)) : null;
+      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { gone: goneUpTo((s, ...p) => this.rows(s, ...p), Date.now(), this.d.blobGraceMs), missing: (f) => (missingFiles = f) }) : null;
       this.d.driver.exec(`DELETE FROM "_ember_meta" WHERE key = ?`, TOUCHED_META);
+      // The next call counts again, and says it again if nothing came.
+      if (missingFiles) this.touch(FILES_TABLE);
       return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}) };
     });
     this.d.refresh();
@@ -400,14 +514,17 @@ export class Importer {
       .map((name) => ({ name, rows: Number(this.rows(`SELECT count(*) AS n FROM ${q(name)}`)[0]!.n) }));
     const files = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE "state" = 'ready'`)[0]!.n);
     const projections = Object.keys(this.d.manifest.tables).filter((t) => this.d.manifest.tables[t]!.projection && have.has(t) && this.rows(`SELECT 1 AS x FROM ${q(t)} LIMIT 1`).length);
-    return { foreignIds: parseForeignIds(this.meta(FOREIGN_IDS_META)) ?? null, classicTables: [...classicTables(this.d.driver)].sort(), tables, files, ...(projections.length ? { projections } : {}) };
+    const blobs = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE ${IS_BLOB} AND "zero_since" IS NULL`)[0]!.n);
+    return { foreignIds: parseForeignIds(this.meta(FOREIGN_IDS_META)) ?? null, classicTables: [...classicTables(this.d.driver)].sort(), tables, files, ...(blobs ? { blobs } : {}), ...(projections.length ? { projections } : {}) };
   }
 
   /**
    * One page (by `_rowid`) of `table`'s documents as stored (`ember export`); `_storage`: the ready `_files` rows as
-   * `{ id, sha256, size, contentType, createdAt }` (the shape `files()` takes back).
+   * `{ id, sha256, size, contentType, createdAt }` (the shape `files()` takes back). `_blobs`: the bodies of `v.blob()` fields
+   * (`ImportBody`), with their bytes when they are small: those with a reference, or the ones of `ids` that have a row, in one page. A document
+   * that was read earlier may name one that has lost its last document since.
    */
-  page(table: string, after: number, limit = 500): ImportExportPage {
+  page(table: string, after: number, limit = 500, ids?: readonly string[]): ImportExportPage {
     this.d.ensureMigrated();
     const n = Math.max(1, Math.min(2000, Math.floor(limit)));
     if (table === "_storage") {
@@ -416,10 +533,26 @@ export class Importer {
       const docs = rs.map((r) => ({ id: String(r.id), sha256: (r.sha256 as string | null) ?? null, size: r.size === null ? null : Number(r.size), contentType: (r.content_type as string | null) ?? null, createdAt: Number(r.created_at) }));
       return { docs, next: rs.length === n ? Number(rs[rs.length - 1]!.r) : null };
     }
+    if (table === "_blobs") {
+      if (!this.hadBlobs()) return { docs: [], next: null };
+      if (ids && ids.length > BLOB_PAGE_ROWS) throw new EmberError("ValidationError", `at most ${BLOB_PAGE_ROWS} ids of bodies in one call`);
+      const rs = this.rows(
+        `SELECT f."rowid" AS r, f."id", f."size", f."content_type", f."created_at", f.${q(TABLE_COLUMN)} AS tbl, k."bytes" FROM ${q(FILES_TABLE)} f LEFT JOIN ${q(BLOBS_KEPT)} k ON k."id" = f."id" ` +
+          `WHERE f."rowid" > ? AND ${IS_BLOB} AND ${ids ? `f."id" IN (SELECT "value" FROM json_each(?))` : `f."zero_since" IS NULL AND ? IS NULL`} AND substr(f."id", 1, ${STORAGE_ID_PREFIX.length}) = '${STORAGE_ID_PREFIX}' ORDER BY f."rowid" LIMIT ?`,
+        after, ids ? JSON.stringify(ids) : null, ids ? BLOB_PAGE_ROWS : Math.min(n, BLOB_PAGE_ROWS),
+      );
+      const docs = rs.map((r): ImportBody => ({
+        id: String(r.id), size: Number(r.size), text: r.content_type === TEXT_TYPE, table: (r.tbl as string | null) ?? null, createdAt: Number(r.created_at),
+        ...(r.bytes === null ? {} : { bytes: r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes as unknown as ArrayBuffer) }),
+      }));
+      return { docs, next: !ids && rs.length === Math.min(n, BLOB_PAGE_ROWS) ? Number(rs[rs.length - 1]!.r) : null };
+    }
     const t = this.appTable(table);
     const layout = tableLayout(table, t);
     const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ?`, after, n);
-    return { docs: rs.map((r) => decodeRow(layout, r)), next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
+    const docs = rs.map((r) => decodeRow(layout, r));
+    const refs = refsOf(layout.document);
+    return { docs, refs: [...new Set(docs.flatMap(refs))], next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
   }
 
   // ---------------------------------------------------------------------------------------------- internals

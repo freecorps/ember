@@ -179,7 +179,7 @@ export {
 } from "./migrate.ts";
 export { canonicalInteger, makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
-export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "./importer.ts";
+export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
 export { rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildReport } from "./rebuild.ts";
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";
 export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";
@@ -239,7 +239,7 @@ export { createEngine as default } from "./engine.ts";
 export { v, paginationOptsValidator, paginationResultValidator, unsafeRef } from "@freecorps/ember-values";
 export type { GenericValidator, ObjectValidator, PaginationOptions as PaginationOpts, PropertyValidators, Validator } from "@freecorps/ember-values";
 export type { BlobContent, BlobRef, Infer, GenericId, FileId } from "@freecorps/ember-values";
-export { BLOB_KEEP_BYTES, BLOBS_DDL, BLOBS_NEW, type BlobBacklog } from "./blobs.ts";
+export { BLOB_GRACE_MS, refsOf, shapeHasBlobs, BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobFields, blobPlan, mapBlobs, BLOBS_DDL, BLOBS_NEW, type BlobBacklog, type BlobPlan } from "./blobs.ts";
 export * from "./blob-bodies.ts";
 export * from "./files.ts";
 export { isStorageId } from "./storage-ids.ts";

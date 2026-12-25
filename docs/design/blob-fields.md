@@ -1,6 +1,6 @@
 # Blob fields: large bodies in R2 (#244)
 
-Status: **decided, revision 2** (after an independent review; what it changed is at the end of §1). No code yet. "Measured" means run locally in workerd for this document; "read" means read in the code
+Status: **decided, revision 2** (after an independent review; what it changed is at the end of §1). Slices 1 to 3 are in code (§12). "Measured" means run locally in workerd for this document; "read" means read in the code
 of `main` (`98f19038b`) or in Cloudflare's documentation. Nothing here ran on Cloudflare.
 
 A shard holds 10 GB. In an app that syncs messages, most of that is not business data but bodies: tens of KB of text and
@@ -160,7 +160,7 @@ send the first version that uses `ctx.blobs.url` to everybody at once.
 ## 4. Storage and the transaction
 
 A blob has one row in `_files`: its id, `size`, `content_type`, `refcount`, `state`, and
-`key = b/<b64url(shard)>/<id>`. No `sha256`. `token` cannot be null, and an empty one would match an empty one, so it is random and
+`key = b/<b64url(shard)>/<id>`, with a random part after it when an import made the row (§7). No `sha256`. `token` cannot be null, and an empty one would match an empty one, so it is random and
 never leaves the shard. A new column `tbl` names the table it was first written in (§9). The row is inserted with its final count, not with
 0 and then raised: that would write it twice, and `_files_gc_due` too.
 
@@ -232,8 +232,9 @@ A deleted blob's row waits with `refcount = 0` and `zero_since`. The collector t
 
 1. **When.** Each state has its own seek on `_files_gc_due`, and its own grace: `zero_since` plus 31 days, and not before the shard may delete
    at all (§7). With one grace for both, a blob would be "due" after a day and not collectable for thirty, and the alarm would fire without a pause.
-2. **Which.** Up to 100 rows that are due. Their ids are kept in memory while the turn runs. An import that writes one of them is refused and
-   repeats the call shortly after, as it does today for a file in `deleting`.
+2. **Which.** Up to 100 rows that are due. Their ids are kept in memory while the turn runs, so that no second turn takes them. An import needs no
+   refusal: it gives the body another key (§7, "A key is never used twice"). Before R2 is asked, the shard writes down the latest `zero_since` among them,
+   in one row for the whole turn (§7, "When a body is gone").
 3. **The objects** are deleted, in one call. If it fails nothing changes, and the next turn is 1 minute later, doubled up to an hour. The pause is
    kept beside the seek, so the alarm does not come back at once. The objects of `local` bodies above 16 KB go too: their put may have landed.
    A body with a put that has not ended is left for a later turn, since that put could write the object after its delete. The others go on without a pause.
@@ -241,10 +242,11 @@ A deleted blob's row waits with `refcount = 0` and `zero_since`. The collector t
    bytes of those that are in the shard.
 
 **When the shard dies** between 3 and 4, the row is still there and due, and the next turn deletes the object again, which does nothing.
-A put of the shard that died may land after all that: an object without a row, which costs its storage and which slice 3's sweep finds.
+A put or a delete of the shard that died may land after all that. Neither can lose a body: §7, "A key is never used twice".
 
-**Why no transaction can take such a blob back:** a reference is taken only from a document that this transaction has read (§2), and none
-has it. A file field cannot take it, since it is no file. An import can write the row, and step 2 is for that.
+**Why no transaction can take such a blob back:** a reference is taken only from a document that this transaction has read (§2). Only an import makes a document that
+names a body without a reference, when it brings the document and not the body, and then the rule of §7, "When a body is gone", decides. A file field cannot take it,
+since it is no file. An import that has the bytes writes the row, and then the row gets another key (§7).
 
 **Without a bucket** nothing can be copied: `ember deploy` refuses a schema with `v.blob()` when `resources.files` is off.
 
@@ -317,10 +319,10 @@ price is $0.0185 per GB-month from 2027 ($0.015 until then). The point of the fe
 | **Restore to before the copy** | – | The bytes come back in SQLite and are copied again to the same key. Same bytes, nothing lost |
 | **Restore to before a delete** | Rows come back. An object collected meanwhile does not; the grace is 24 h | **Not enough.** The grace is 31 days (`BLOB_GRACE_MS`), one more than a restore can reach, and it starts anew with each restore of the shard (below), so the object is there |
 | **Restore to before the write** | The object has no row. The orphan sweep finds it | The sweep learns the `b/` keys, and leaves them alone until 31 days after the shard's last restore, so undoing it finds the object again |
-| **`ember export`** | `ready` rows, bytes once for each content under their hash | Blobs in their own list, `_blobs/documents.jsonl` with id, size, kind and table, and `blobs/<shard>/<id>` with the bytes, `local` ones included. The bytes are read through the same lookup as a URL |
-| **`ember import`** | The Worker writes the object, then the rows, and looks for the object again | The same, with the ids kept: the documents name them. Rows are `stored`; small ones go into the shard and are `local`. The rest is below |
-| **Import from Convex** | `_storage` | A string or bytes in a field that is now `v.blob()` becomes a blob |
-| **An older CLI** | – | `import/meta`, `import/export` and `import/begin` of a shard that has blobs, or a schema with a blob field, answer 409 `blobs_not_understood` and "update the CLI", unless the request says `blobs=1`. The CLI is what writes an export's version, so an older one would make a backup without bodies that looks complete. An export with blobs has another `version` too, which an older CLI refuses to import |
+| **`ember export`** | `ready` rows, bytes once for each content under their hash | Blobs in their own list, `_blobs/documents.jsonl` with id, size, text or bytes, and table. A body of 16 KB or less has its bytes in its line; a larger one in `blobs/<shard>/<id>`, read through the same lookup as a URL, `local` ones included. The list is read after the documents. Each page of documents comes with the ids that they name, by the shard's own schema, and the CLI asks by its id for a body that the list has not: one that was let go of since. No clock is in it. What is then without bytes, body or file, is named in `missing` and in a warning, and the command ends with 1 once the ZIP is written, or with 0 when it was given `--allow-missing` |
+| **`ember import`** | The Worker writes the object, then the rows, and looks for the object again | The Worker writes the object under a new key, then the row, with the ids kept: the documents name them. Rows are `stored`; small ones go into the shard and are `local`. The rest is below |
+| **Import from Convex** | `_storage` | A string or bytes in a field that is now `v.blob()` becomes a blob. Its id is made from the document's id, the field and the content, so an import that is repeated, and `ember import verify`, make the same document. A snapshot has bytes as base64 text and does not say so: `transform` decodes them |
+| **An older CLI** | – | `import/meta`, `import/export` and `import/begin` of a shard that has blobs, or a schema with a blob field, answer 409 `BlobsNotUnderstood` and "update the CLI", unless the request says `blobs=1` (`begin`: `blobs: true`). The CLI is what writes an export's version, so an older one would make a backup without bodies that looks complete. An export with blobs has another `version` too, which an older CLI refuses to import |
 | **Rebuild of a table** (`rebuild.ts`) | Counts are made again from the documents | The same walk |
 | **Deleting a tenant** | There is no such operation in the runtime. Documents deleted one by one release their files | The same. Emptying a shard's storage by hand leaves its objects: the sweep finds them, as it does files |
 
@@ -337,39 +339,180 @@ restores can be chained, and `restoreFinish` keeps the bookmarks of the history 
 **The rule:** for `b/` keys neither the sweep nor the collector deletes anything until 31 days after the shard's last restore, on top of
 their own grace. Both sequences are tests of slice 3.
 
-**Why that is enough.** Take a delete on day D. The last restore was before D − 31, so every state that can still be restored, D − 30 to D, is one
-that the shard went through since then, in order. The collector's row had no reference in any of them. For the sweep the shard has no row now, and in
-that time only the collector takes one away, after the object.
+**What it counts from.** Not from the time at which the restore was asked for: it takes effect when the object next starts, which can be later. It counts from
+the later of these:
 
-**Where the time of the last restore is kept.** In two places, and the later one counts:
+1. **The outcome** that `restoreFinish` writes for each restore (`restore:<nonce>` in the shard's meta table, with `at`), after the restart. One that `failed` does not count.
+2. **The time at which this database first heard of the restore,** from a mark in R2 (below). For a mark whose nonce its meta table does not have, the shard writes `blob_restored:<nonce>` with the time of
+   that moment, and the wait starts there.
 
-1. **In the shard:** the outcome that `restoreFinish` writes for each restore (`restore:<nonce>` in its meta table, with `at`). A restore can
-   undo the record of an earlier one, since it is in the same database. That alone does no harm, because the later restore then writes its own, with a later time.
-2. **In R2:** an object `b/<b64url(shard)>/_restored` with the time. `restorePrepare` writes it before it schedules the restore, in a shard that has
-   blobs or a schema with them. If it cannot, it schedules nothing and says so.
+The second is for the time before `restoreFinish`. That call may come late: the System object repeats it, with pauses, when the one who asked is gone. Until then the shard has the old
+database and nothing in it says that it was restored, deleted rows of a month ago are due at once, and the alarm may fire first. No restore undoes what is in R2. A database from before the restore cannot
+have the nonce, so it always hears of it anew. The first alone covers a restore done by an older runtime, which writes no mark, from its `restoreFinish` on.
 
-The second is for the time in between. After the restart the shard has the old database and no outcome until `restoreFinish` ran, and nothing in
-it says that it was restored. That call may come late: the System object repeats it, with pauses, when the one who asked is gone. In that state deleted
-rows of a month ago are due at once, and the alarm may fire first. No restore undoes what is in R2.
-The first is for a restore that an older runtime did, which knows of no such object.
+**The mark** is an empty object, `b/<b64url(shard)>/_restored/<nonce>`, one for each restore, so that a put that lands late hides no other one.
 
-So a turn that has something to delete reads that object once. If the read fails it deletes nothing, and pauses (§5). A later time goes into the shard's meta
-table, so that the alarm is set for the right day. The sweep asks the shard, as for files, and the shard answers by the same rule: it refuses with `restored` and the day from which it
-will not. `_restored` itself is no orphan. The cost is one R2 read for each turn that deletes.
+- **It is there before the restore can take effect.** The shard writes it, waits until R2 has confirmed it, and only then calls `onNextSessionRestoreBookmark`. If R2 refuses or takes over 30 s, the restore
+  is **refused** (`StorageError`, "nothing was scheduled, retry"). One exception: it goes on, and logs that, when neither the shard nor a state it can be restored to had a body. The shard knows that from its own
+  database when all of these hold: no blob field in the schema; the two tables of bodies are not there (they are made with the first body and never dropped, also when their app table is, so no earlier state of this history
+  had one); and no restore is recorded in it (one leaves another history, which it does not know). In any other case, and when it cannot tell, it refuses.
+- **Nobody removes it.** The sweep does not take it for an orphan: its key has not the form of a body's. It is one empty object for each restore. A mark of a restore that was then not scheduled stays too, and
+  can only make a shard wait longer.
+- **When it is read:** once for each start of the object, before its first delete or its first answer to the sweep, and when `restoreFinish` ends. The last is so that the wait for marks of older restores, which the
+  database may not know either, starts then and not a month later. Only the shard itself writes marks, and a restart follows, so one list for each start is enough.
+- **When it cannot be read,** nothing is deleted. The collector pauses (§5) and the sweep gets `StorageError` for that shard and goes on with the others.
+- **While a restore is reserved or scheduled,** the shard deletes nothing.
+
+**A restore that Ember does not do.** Cloudflare documents no other way than `onNextSessionRestoreBookmark`, which only code inside the object can call: no API, dashboard or wrangler command (its database export reads
+only; checked December 2026). So only another class deployed under the same namespace could do it, or somebody who edits rows by hand in Data Studio. **The shard does not notice that, and this is a stated limit:** no
+bookmark or counter is compared at the start, since a restore takes back any counter in the database too. Whoever adds such code leaves a mark of its own first. If Cloudflare adds a restore from outside, this has to be
+looked at again.
+
+### Why a restore cannot land in between
+
+A restore may land after the shard has decided on a delete, and before R2 carries it out: in the collector, between the list and the delete; in the sweep, between the shard's answer and the Worker's
+delete. Neither checks again, and no time limit on the delete is needed. The bound is on the states, not on the time.
+
+Say the shard decides at time A. While a restore is prepared or scheduled and the object has not restarted yet, it decides nothing, so a restore that it does not know of is asked for after A. **It cannot see the older states, but it knows how it got here:** not restored since A − 31 days, so
+every state since then came from the one before it by the shard's own transactions. A restore reaches back 30 days from when it is asked for. So it can only bring back a state later than A − 30 days, one of that chain. (The
+day between is for clocks.) In that chain:
+
+- **The collector's key** is in a row whose `zero_since` is A − 31 days or earlier. A reference taken since then would have cleared it, and a loss of that reference made it later. So at every state since A − 30 days
+  the row had this same `zero_since` and no reference, unless an import gave the row another key.
+- **The sweep's key** is in no row now. A row loses its key in two ways only. The collector deletes the row, after 31 days without a reference. An import gives the row another key, and then the old
+  key is in a row of its own in the same transaction, which again only the collector deletes. So at every state since A − 30 days the key was in no row, or in one without a reference for 31 days or since an import.
+
+So a restored state may have a row with the key, but none with a reference. From such a state on nothing gives it one: its `zero_since` is 31 days ago by then, or a little less by another clock, so the body is gone ("When a body is gone"), and an import uses another key. Wherever the delete lands, nobody can miss the object.
+Two rules in the code carry this, and each has its test: only the collector deletes a row with a body, and an import never drops a key.
+
+### When a body is gone
+
+An import can bring a document back without its body: from an export that lacked it, or because the operator sent the documents alone. The document then names a row that has no reference. A mutation that reads it
+may copy the reference, `finish` counts it, and so does the rebuild after half-saved data. Whether they may is decided by what is true of the body, and not by who asks:
+
+> **A delete can only be under way for a body whose grace is over. A body whose grace is not over may be taken back by any write, recount or `finish`. One whose grace is over is gone for all of them, whether or not its
+> row and its object are still there: only an import that brings the bytes gives it back, under a new key.**
+
+| | Not over | Over |
+|---|---|---|
+| **A mutation adds a reference** | It counts, and `zero_since` is cleared | `BlobRefUnknown`, as for a body that does not exist |
+| **`finish`** | The references are counted, and `zero_since` is cleared | The row stays as it is, and the body is in `missingFiles` |
+| **The document that names it is deleted** | Nothing changes: it has no reference to lose, and `zero_since` stays | The same |
+| **An import with the bytes** | A new key | A new key |
+
+**"Over"** is the later of two times. A body with a `zero_since` at or before it is gone:
+
+1. **What the shard wrote down.** Before each request to R2, in a transaction of its own, the collector stores the latest `zero_since` among the bodies that it is about to delete (`blobs_gone` in `_ember_meta`; it only grows). The output gate
+   holds the request until that is stored.
+2. **The clock:** 30.5 days ago, or the grace if that is shorter. A delete is sent at 31 days, and a restore reaches back 30: with 31 here, a start whose clock is a moment behind the last one's would call a body alive
+   that a delete is under way for. So from 30.5 days on, a body is gone although the collector takes it only at 31.
+
+**Why the first: the grace may change between the delete and the write.** With a grace of an hour, a delete is sent for a body that lost its document two hours ago. The next deploy says 31 days. By the clock alone the grace
+would not be over, and a write would take back a body whose object is about to go. The same with a clock that goes back. The alternative was a mark in each row, one more row written for each collected body. This is one row for each turn that
+deletes, up to 100 bodies. Its price: a body that lost its document before the latest of a turn, and was not in that turn, is gone as well, and the collector takes it as due, whatever the new grace is. These are bodies whose old grace was over.
+
+**Why the second: a restore takes the note back too.** In every state that a restore can reach, a body whose delete was sent has the `zero_since` that it had then, and that is at least 31 days ago by the time anybody writes (the argument above). So the clock says of it what
+the note said. A longer grace does not move this limit: it may have been shorter when the delete was sent. So with a grace of 60 days a body can be 40 days old, still there, and gone all the same. It stays for a restore, and
+not for a document without its body.
+
+**The exceptions:**
+
+- **One transaction** may take away the last reference and add another, a move, whatever the grace is: no delete can be sent in between.
+- **Accepted half-saved data** ("Transaction guard" in contracts.md) is counted by the note alone. There a document can name a row that says that nobody does, since only one of the two was saved. A shard that was stopped, or slept, has deleted
+  nothing in the meantime, and the clock would give up a body that is there. After a restore that took the note back, it can count a body whose object is gone. That reads as missing, and an import with the bytes repairs it (below).
+
+**What is given up with a grace under 31 days,** besides what a restore loses: for 31 days after the grace was made longer, a restore to before a delete that was sent under the short one takes the note away, and the clock does not say it. And an import has to end within the grace: until
+`finish` its bodies have no reference, and one that the app copies and lets go of meanwhile is due after it.
+
+### A key is never used twice
+
+R2 may carry out a request after the shard that sent it has died, and nothing says when. The shard that starts next does not know of it: what
+was being put or deleted was in memory. Two things can land late, and one rule makes both harmless:
+
+> **An object key is given to a row once. A key that a row has had is never given to a row again, nor written with another body.**
+
+**What is stored, and when.** The key is in `_files.key`, written in the transaction that makes the row. All else (copy, delete, URL) uses the
+row's key and never builds one.
+
+| Who makes the row | Key | Why it is new |
+|---|---|---|
+| A write | `b/<b64url(shard)>/<id>` | The id is new: the time and 80 random bits. Two writes of the same content are two ids |
+| An import | `b/<b64url(shard)>/<id>/<random>` | The id may have had a row before, here or in a state that a restore undid. The 128 random bits are drawn for each upload |
+
+So a number for each write is not needed: only an import writes an id a second time.
+
+**A late put** writes the bytes that its key always had. If the row is still there, nothing changes. If the row is gone, or has another key by then, it leaves an object that no row
+names, and the sweep takes that. The transaction after a put marks the row `stored` only if the row still has the key that was
+written. Otherwise a put to the old key would drop the bytes of a body whose new key has no object yet.
+
+**A late delete** removes an object that no document can name. The collector sent it for a body without a reference for 31 days, in a shard not restored for
+31 days, so no state that a restore can reach has a reference to it. No write can add one ("When a body is gone"), and an import uses another key. With a lower `blobGraceMs` a restore can reach such a
+state, and the config's text says so.
+
+**What the sweep may delete.** An object under `b/<b64url(shard)>/` whose key is that of a body, when all three hold:
+
+1. no row of the shard has its key, in any state;
+2. R2 has had it for over 24 h (its `uploaded` time), also when the operator asks for less;
+3. the shard was last restored over 31 days ago, as it counts that itself (above). If not, it refuses with `restored` and the day from which it will answer.
+
+It needs no tombstone, which files have because a file's key comes back with its content. Here no row can get the key between the answer and the delete, except in an
+import, which takes no object older than 12 h (below). A put that lands after the sweep's own delete has a new `uploaded` time, and the next sweep finds it.
 
 ### What an import does to the rows
 
-- **It writes a key again,** most likely when somebody imports an old export to get deleted documents back. So it is refused for ids that are
-  being collected (§5), and the Worker looks for the objects once more after the rows are written, as it does for files.
-- **Its upsert clears `zero_since`.** The counts are made only at `finish`, and a turn of the collector before that would take the body from under
-  an imported document.
+`POST import/bodies` writes the rows and answers with the ids whose content it needs (`need`). The CLI asks first with no content for a body above 16 KB, so that one that is there is not sent. For those needed,
+`PUT import/body` writes the object under a new key and answers with it, and the row then names that key. The shard needs the content again if R2 has no such object, has it with another size or has had it
+for longer than 12 h, or if a row has or had the key. The CLI then uploads it again, under another key, and gives up after a few times. So a
+key whose row was collected does not return in a call that somebody repeats: its object is gone. (With a grace under 12 h, a call that hangs for longer than the grace between the look at R2 and the row could bring one. The document would be there, and its body not.)
+If R2 fails at the upload, the answer is 503 and the CLI repeats it. A wrong hash is 400. A key of another shard or id is an error. A body of 16 KB or less goes into the shard with the call, under the key that a write would have
+given it: it never has an object. These are endpoints of their own, not `import/blob` and `import/files`: a runtime without blobs answers 404, where it would have taken a body for a file.
+
+| The id has | What the import does |
+|---|---|
+| No row | Makes it, with the new key |
+| A row with a reference, or with `zero_since` null | Leaves it as it is. No delete can be under way for it. This is also what makes a repeated call harmless. If the row is `stored` and R2 does not have its object, the import brings it again: its content is in `need`, and the row takes the new key, with its references as they are. The Worker looks at R2 only for rows that were there before the call. Another size, or bytes instead of text, under the same id is `ImportConflict` |
+| A row with `zero_since` | **A delete may be under way,** from this shard or a dead one. The row takes the new key and the new bytes, and `zero_since` is cleared |
+
+In the last case the same transaction puts the **old key into a row of its own**, unless the body is of 16 KB or less and so never had an object. The collector takes its object after the grace.
+Without that row the sweep could take it at once, and a restore to before the delete would find the document and not its body. That goes for a row that was `local` too, though a restore brings
+its bytes back: the restored shard copies them to the old key again, and the sweep's delete could land after that copy.
+
+**The row of the old key:**
+
+- **Its id is `_old_<26 characters>`,** new and random. It has no reference, `zero_since` is the import's time, `state` is `stored`, `tbl` is null, and `size` is the old body's.
+- **No document can name it, now or after a restore.** The import tells nobody the id. It also has not the form of a storage id, so `v.blob()`, `v.file()`, `_e2ee.files`, `ctx.blobs.*`, `ctx.storage.*` and
+  `import/bodies` refuse it, and an imported document that names it is invalid. A restored state either has the row, and then the same holds, or is from before the import. There the old key is back in the
+  document's own row.
+- **Nobody reads it by its id:** `import/body` answers 404 and `ctx.blobs.url` `null`.
+- **It is not a second blob.** `ember export` takes the bodies with `zero_since` null. The number of blobs of a table and their bytes (§9) count rows with a reference. The rows that wait for the collector, this one and
+  those of deleted documents, are one line of their own for the shard, "deleted, kept until", with their bytes, since they cost storage.
+
+- **Clearing `zero_since`** matters because the counts are made only at `finish`: a turn of the collector before that would take the body from
+  under an imported document. A turn that is running finds another `zero_since` and leaves the row.
+- **`finish` does not bring back a body that is gone** ("When a body is gone"). It reports it as missing, as it does a file. One with a `zero_since` whose grace is not over gets its references: perhaps this import brought it, and the app
+  copied its document and deleted the copy in the meantime.
+- **What `finish` says is missing, the next `finish` says again,** also when nothing was written in between. The CLI does not note such a shard as finished. The same command then sends the bodies and files of that shard that it does not have, and
+  no document, since the app may have changed it.
 - **`finish` starts the grace** of a blob that no document names after the recount (`zero_since` null and no reference). A file is kept in that case,
   since `ctx.storage.delete` can remove it. For a blob there is no such call, so it would stay for ever.
-- **What is left,** as for files: a delete that R2 was sent just before the shard died, and that takes effect after the import wrote the object again.
+
+**What it costs:** an import that is repeated uploads again what it had not yet written as rows, and the sweep removes the rest.
+
+**Tests of slice 3,** each with the late request held back and let go at every later step: a put after its row was collected; a put to the old key after an
+import gave the row a new one; a delete after an import of the same id, by the same shard and by the next one; a restore to before such an import, of a `stored` and of a `local` row; a
+restore between the shard's answer and the sweep's delete, and between the collector's list and its delete; a restart long after a restore was scheduled; a sweep between an import's upload and its row; and all of them in the random histories of slice 2's model.
 
 **31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the config lowers it, for the time after a delete and after a restore alike, and its text
-says what is given up: a restore to before the delete finds the document without its body. `ctx.blobs.get` then gives
-`null` and the URL 404. The same happens when an object is deleted by hand.
+says what is given up ("When a body is gone" has the rest): a restore to before the delete finds the document without its body. `ctx.blobs.get` then gives
+`null` and the URL 404. The same happens when an object is deleted by hand. It holds for the row of an old key as well: with a grace of a day, a restore to before an import that was
+two days ago finds the document as it was, and the object of its old key gone. If the restored body was still `local`, the shard copies its bytes again, but a delete that lands late may take that copy. So with less than 31
+days, no restore over the grace back is sure of any body that was deleted or imported again.
+
+Two more things go with it:
+
+- **A restore that is undone.** With a grace of an hour, a body is written, and the shard is restored to a time before that. No row has the body's key any more. The sweep takes objects that are a day old, so 25 h after the write it
+  deletes this one. Undoing the restore then finds the document without its body, although nobody ever deleted, replaced or imported it. With 31 days the sweep waits until no undo can reach that far.
+- **A longer grace helps only 31 days after it was set.** Until then a restore can go back to a time when the short one held, and what that one let go is not in R2.
 
 **Files keep their 24 h.** A restore over a day back can miss a file. That is so today and is not changed here.
 
@@ -464,7 +607,7 @@ again, so the shard stops growing but does not get smaller.
 | **4** | Dashboard, `ember dev`, the codemod's line, the documentation beside `v.file()`, the measurement of §11 | No |
 | **5** | `.e2ee()` (§10), with its own design first | **Yes** |
 
-The flag stays until slice 3, since before it an export would leave the bodies out and a chain of restores could lose one.
+The flag stayed until slice 3, since before it an export would have left the bodies out and a chain of restores could have lost one.
 
 ## 13. Decisions
 
