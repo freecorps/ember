@@ -9,9 +9,8 @@ import { aesGcmEncrypt, encodeAad, hkdfExpand, hkdfExtract, randomBytes } from "
 import { utf8 } from "../../src/crypto/bytes.ts";
 import { unwrapDek } from "../../src/envelope-crypto.ts";
 import { sealFileBytes } from "../../src/files.ts";
-import { createBackup } from "../../src/backup.ts";
+import { createBackup, memoryBackupSink, resealRow, restoreBackup, type BackupOpenBody, type BackupRow } from "../../src/backup.ts";
 import { createGrant } from "../../src/grants.ts";
-import { E2eeMigrations, runClientMigration } from "../../src/migrations.ts";
 import { deriveScopeKeys } from "../../src/keys.ts";
 import { verifyUserSigchain } from "../../src/sigchain.ts";
 import { signer } from "../chains.ts";
@@ -433,22 +432,77 @@ describe("random writes by three clients", () => {
   });
 });
 
-describe("until the migrations and the backup take a sealed body, they refuse one by name", () => {
-  it("a migration of the table, on the server and on the operator's machine, in every direction", async () => {
-    const m = new E2eeMigrations({} as never, { e2ee: {} as never, manifest, module: "mig" });
-    const refusal = { code: "ValidationError", message: expect.stringContaining("table pages cannot be migrated: the migrations do not take an encrypted v.blob() field yet (body, maybe)") };
-    expect(() => m.publicWkm("pages")).toThrow(expect.objectContaining(refusal));
-    for (const direction of ["encrypt", "decrypt", "rekey", "upgrade-pq", "reshape-fields", "reseal-scope"] as const) await expect(runClientMigration({ manifest, table: "pages", direction } as never)).rejects.toMatchObject(refusal);
+describe("`.ember-backup`", () => {
+  const key = { recoveryKey: new Uint8Array(32).fill(3) };
+  const create = (t: ReturnType<typeof blobWorld>, sink: (b: Uint8Array) => void = () => {}) => createBackup({ sink, key, signer: signer(t.w.ana.master), userId: "ana", schemaVersion: "s", now: 1 });
+  const row = ({ _id: id, title, body, maybe }: Page): BackupRow => ({ id, fields: { title, body, maybe } });
+
+  it("a document's bodies go with it, and come back into an empty shard under new keys, sealed or in clear", async () => {
+    const t = blobWorld();
+    const { c, list } = t.user();
+    const bin = new Uint8Array(9000).map((_, i) => i * 7);
+    await c.mutation(api.pages.add, { title: "text and bytes", body: HTML, maybe: bin });
+    await c.mutation(api.pages.add, { title: "empty and null", body: "", maybe: null });
+    t.engine.runMutation("drafts:add", { title: "clear", body: "clear body" });
+    const [pages, drafts] = [await list(), await c.query(api.drafts.list, {}, { shard: SHARD })];
+    const asked: string[] = [];
+    const open: BackupOpenBody = (body, { id, field }) => {
+      asked.push(`${id}.${field}`);
+      const bytes = t.bytes(body.id);
+      return "key" in body ? openBody(bytes, body) : new TextDecoder().decode(bytes);
+    };
+    const out: Uint8Array[] = [];
+    const w = await create(t, (b) => void out.push(b));
+    await w.addRows("pages", pages.map(row), { openBody: open });
+    await w.addRows("drafts", drafts.map(row), { openBody: open });
+    await w.finish();
+    const [a, b] = ["text and bytes", "empty and null"].map((x) => pages.find((p) => p.title === x)!);
+    expect(asked.sort()).toEqual([`${a!._id}.body`, `${a!._id}.maybe`, `${b!._id}.body`, `${drafts[0]!._id}.body`].sort());
+
+    const sink = memoryBackupSink();
+    await restoreBackup({ source: () => out, key, trust: { keys: [{ suite: t.w.ana.master.suite, publicKey: t.w.ana.master.publicKey }] }, sink });
+    expect(sink.rows.get("drafts")).toEqual([{ id: drafts[0]!._id, fields: { title: "clear", body: "clear body" }, bodies: ["body"] }]);
+    // (Written again to another backup: the content is there already.)
+    await (await create(t)).addRows("pages", sink.rows.get("pages")!);
+
+    const to = blobWorld();
+    const reader = to.user();
+    const dest = { shard: SHARD, table: "pages", scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm" as const, scopeKey: deriveScopeKeys(to.w.secrets.get("org:acme")!, "x25519", to.w.ref("org:acme", 1)).scopeKey } };
+    for (const r of sink.rows.get("pages")!) {
+      await expect(resealRow(r, dest)).rejects.toMatchObject({ code: "ValidationError", message: expect.stringContaining("chainGen") });
+      const { id, _e2ee, bodies } = await resealRow(r, { ...dest, chainGen: 1 });
+      to.engine.runMutation("pages:add", { id, _e2ee, ...bodies });
+    }
+    const [x, y] = [await reader.get(a!._id), await reader.get(b!._id)];
+    expect([x.title, await openBody(to.bytes(x.body.id), x.body), await openBody(to.bytes(x.maybe.id), x.maybe)]).toEqual(["text and bytes", HTML, bin]);
+    expect([y.title, await openBody(to.bytes(y.body.id), y.body), y.maybe]).toEqual(["empty and null", "", null]);
+    expect([x.body.sealed, x.body.resend]).toEqual([{ chainGen: 1, scope: "org:acme", epoch: 1, wkm: "scope-aes-gcm" }, undefined]);
+    // Not the keys of the first shard, and an edit keeps the body.
+    expect([x.body.key, x.body.fid]).not.toEqual([a!.body.key, a!.body.fid]);
+    await reader.c.mutation(api.pages.edit, { id: x._id, title: "edited", body: x.body, maybe: x.maybe });
+    const edited = await reader.get(x._id);
+    expect([edited.title, edited.body.id]).toEqual(["edited", x.body.id]);
+    c.close();
+    reader.c.close();
   });
 
-  it("a backup of a document with one: refused at its row, never written without the body; a document without one goes", async () => {
+  it("a body is never left out in silence: without its content, with another one, or not sent yet, the row is refused by name", async () => {
     const t = blobWorld();
     const { c, get } = t.user();
-    const [one, none] = [await get(await c.mutation(api.pages.add, { title: "a", body: HTML })), await get(await c.mutation(api.pages.add, { title: "b", maybe: null }))];
-    const rows = (d: Page) => [{ id: d._id, fields: { title: d.title, body: d.body, maybe: d.maybe } }];
-    const backup = () => createBackup({ sink: () => {}, key: { recoveryKey: new Uint8Array(32).fill(3) }, signer: signer(t.w.ana.master), userId: "ana", schemaVersion: "s", now: 1 });
-    await expect((await backup()).addRows("pages", rows(one))).rejects.toMatchObject({ code: "ValidationError", message: `e2ee: body of ${one._id} is an encrypted v.blob(), whose content a .ember-backup does not carry yet` });
-    await (await backup()).addRows("pages", rows(none));
+    const one = await get(await c.mutation(api.pages.add, { title: "a", body: HTML }));
+    const add = async (r: BackupRow, openBody?: BackupOpenBody) => (await create(t)).addRows("pages", [r], openBody && { openBody });
+    const refused = (what: string) => ({ code: "ValidationError", message: `e2ee: body of ${one._id} ${what}` });
+    const clear = { id: `_storage_${"0".repeat(26)}`, size: 3 };
+    for (const body of [one.body, clear]) await expect(add({ id: one._id, fields: { body } })).rejects.toMatchObject(refused("is a v.blob(): pass addRows an openBody, which gives its content"));
+    for (const other of [`${HTML}!`, utf8(HTML), undefined]) await expect(add(row(one), () => other as never)).rejects.toMatchObject(refused(`is not what openBody gave for it (${one.body.id})`));
+    await expect(add({ id: one._id, fields: { body: clear } }, () => "four")).rejects.toMatchObject(refused(`is not what openBody gave for it (${clear.id})`));
+    await expect(add({ id: one._id, fields: { body: { pending: "p1", size: 3, text: true } } }, () => "abc")).rejects.toMatchObject(refused("is a v.blob() that is not sent yet: back the document up once it is"));
+    await expect(add({ id: one._id, fields: { body: "x".repeat((16 << 20) + 1) }, bodies: ["body"] })).rejects.toMatchObject(refused("is more than one row of a backup takes (16 MiB as JSON)"));
+    const offline = new Error("offline");
+    await expect(add(row(one), () => Promise.reject(offline))).rejects.toBe(offline);
+    // `bodies` that names no content; a value that only looks like a reference stays as it is.
+    for (const bodies of [["title"], ["body"], ["none"], ["body", "body"], "body"]) await expect(add({ id: one._id, fields: { title: 1, body: null }, bodies } as never)).rejects.toMatchObject({ code: "E2eeInvalidInput", data: { what: "entry", reason: "format" } });
+    await add({ id: one._id, fields: { title: "a", body: { id: "shoe", size: 42 } } });
     c.close();
   });
 });
