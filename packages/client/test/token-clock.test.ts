@@ -145,6 +145,19 @@ describe("a token's renewal and the device's clock (#699)", () => {
     expect(x.asked).toHaveLength(then);
   });
 
+  it("clock an hour behind, refused long before its end and taken again: renewed on time all the same", async () => {
+    ahead = -HOUR;
+    const token = mint(10 * MIN);
+    const x = start(() => token, { onError: () => {} });
+    await pass(5 * MIN);
+    x.server.expireAuth(SHARD);
+    await until(() => x.now().status === "refused");
+    await pass(4 * MIN);
+    const asked = x.asked.length;
+    await pass(MIN);
+    expect(x.asked.length).toBeGreaterThan(asked);
+  });
+
   it("the same token again does not start its life anew: not from the source, and not after `setAuth`", async () => {
     ahead = HOUR;
     const token = mint(10 * MIN);
@@ -221,5 +234,50 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
     token = mint(10 * MIN);
     await pass(31 * S);
     expect(b.values.at(-1)).toBe("ana");
+  });
+
+  const authTokens = (s: FakeEmberServer) => s.history.flatMap((x) => x.sent).flatMap((m) => (m !== "ping" && m.t === "auth" ? [m.token] : []));
+
+  it("the shard says that the shared token ended: another tab's that ended before it is not sent", async () => {
+    const browser = new FakeBrowser();
+    const server = serverOf();
+    const [old, older] = [mint(10 * MIN, { age: 9 * MIN }), mint(10 * MIN, { age: 9.5 * MIN })];
+    const a = tab(browser, server, () => old);
+    await until(() => a.c.tabRole === "leader" && a.values.at(-1) === "ana");
+    await pass(MIN + S);
+    server.expireAuth(SHARD);
+    await pass(S);
+    const b = tab(browser, server, () => older);
+    await pass(5 * S);
+    expect(b.values.filter((v) => v === "ana")).toEqual([]);
+    expect(authTokens(server)).not.toContain(older);
+  });
+
+  it("the shared token was revoked, not over: another tab's of the same time renews the socket", async () => {
+    const browser = new FakeBrowser();
+    const server = serverOf();
+    const [other, revoked] = [mint(10 * MIN, { age: S }), mint(10 * MIN)];
+    const a = tab(browser, server, () => revoked);
+    await until(() => a.c.tabRole === "leader" && a.values.at(-1) === "ana");
+    server.revokeSockets(SHARD);
+    await pass(10);
+    const b = tab(browser, server, () => other);
+    await until(() => b.values.at(-1) === "ana");
+    expect(authTokens(server)).toEqual([other]);
+  });
+
+  it("a tab joins with a later token: the socket ends with that one, for the tabs after it too", async () => {
+    const browser = new FakeBrowser();
+    const server = serverOf();
+    // Each source answers when its tab starts; its renewals hang.
+    const once = (token: string, from = Date.now()) => () => (Date.now() - from < S ? token : (new Promise<string>(() => {}) as unknown as string));
+    const a = tab(browser, server, once(mint(10 * MIN, { age: 4 * MIN })));
+    await until(() => a.c.tabRole === "leader" && a.values.at(-1) === "ana");
+    const [third, second] = [mint(10 * MIN, { age: S }), mint(10 * MIN)];
+    tab(browser, server, once(second));
+    await until(() => authTokens(server).includes(second));
+    await pass(7 * MIN);
+    const c = tab(browser, server, once(third));
+    await until(() => c.values.at(-1) === "ana");
   });
 });
