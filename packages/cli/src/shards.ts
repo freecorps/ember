@@ -2,6 +2,7 @@
 // <shard>` (one shard, live, through the existing admin endpoints: `status` for versions and size, `data` without a
 // table for the tables and their row counts, `inspect` for jobs, subscriptions and counters). No endpoint of its own.
 
+import { directFetch } from "./direct-fetch.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
 /** An admin endpoint target: the Worker's URL and the project's admin token (EMBER_ADMIN_TOKEN). */
@@ -41,11 +42,10 @@ export async function adminFetch(t: AdminTarget, method: "GET" | "POST", path: s
   const signal = AbortSignal.timeout(ms);
   try {
     const res = await abortable(
-      (t.fetch ?? fetch)(url, {
+      directFetch(t.fetch)(url, {
         method,
         headers: { ...t.headers, authorization: `Bearer ${t.adminToken}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        redirect: "error",
         signal,
       }),
       signal,

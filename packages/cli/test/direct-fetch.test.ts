@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { directFetch } from "../src/direct-fetch.ts";
 import { claimsVersionWarnings } from "../src/deploy/claims.ts";
 import { versionDirectoryReader } from "../src/deploy/directory.ts";
-import { directoryShards, preflightSupport } from "../src/deploy/preflight.ts";
+import { directoryShards, e2eeDeployGuard, preflightSupport } from "../src/deploy/preflight.ts";
 import { readReplicasPause, readReplicasStatus } from "../src/deploy/replicas.ts";
 import { adminCall } from "../src/e2ee.ts";
 import { envGet } from "../src/env.ts";
@@ -15,7 +15,9 @@ import { AdminClient } from "../src/import-convex.ts";
 import { ConvexStream } from "../src/import-convex-delta.ts";
 import { adminRun } from "../src/migrations.ts";
 import { runtimeAhead } from "../src/restore.ts";
+import { waitForShards } from "../src/deploy/wait.ts";
 import { uploadSourceMaps } from "../src/sentry.ts";
+import { adminRequest } from "../src/shards.ts";
 
 const url = "https://app.example";
 const SECRET = "SECRET";
@@ -48,6 +50,13 @@ describe.each<[string, (fetch: typeof globalThis.fetch) => Promise<unknown>]>([
   ["the import from Convex, with its deploy key", (fetch) => new ConvexStream(url, "key", fetch).get("/api/list_snapshot", {})],
   ["the catalog of shards", (fetch) => directoryShards({ ...o, fetch })],
   ["the deploy's preflight", (fetch) => preflightSupport({ ...o, fetch })],
+  // The deploy goes on without these when nothing answers, and so must not take a redirect for that.
+  ["the replicas' status", (fetch) => readReplicasStatus({ ...o, env: "prod", fetch })],
+  ["the replicas' pause", (fetch) => readReplicasPause({ ...o, env: "prod", fetch })],
+  // Not "not there yet": no second look, and no time that runs out.
+  ["the wait for the shards", (fetch) => waitForShards({ ...o, fetch, expectedVersion: "v", sleep: async () => {}, timeoutMs: 1, log: () => {} })],
+  ["the deploy's guard of .e2ee() tables", (fetch) => e2eeDeployGuard({ ...o, fetch, schema: { version: "v" }, log: () => {} })],
+  ["the commands over shards", (fetch) => adminRequest({ ...o, fetch }, "GET", "/api/_ember/status")],
   ["sentry sourcemaps upload", (fetch) => uploadSourceMaps(maps(), { url, token: "t", release: "r", fetch, log: () => {} } as never)],
 ])("%s", (_, ask) => {
   it("fails, and says it was a redirect: asked once, with nothing of the answer", async () => {
@@ -69,8 +78,6 @@ describe("reads whose failure is an answer of its own", () => {
   it.each<[string, (fetch: typeof globalThis.fetch) => Promise<unknown>, unknown]>([
     ["the claims version", (fetch) => claimsVersionWarnings({ ...o, fetch, refresh: {} as never }), [expect.stringMatching(IS)]],
     ["a version's directory", (fetch) => versionDirectoryReader({ worker: "w", url: async () => url, adminToken: "t", fetch })("v1"), { error: expect.stringMatching(IS) }],
-    ["the replicas' status", (fetch) => readReplicasStatus({ ...o, env: "prod", fetch }), null],
-    ["the replicas' pause", (fetch) => readReplicasPause({ ...o, env: "prod", fetch }), null],
     ["the runtime's age", (fetch) => runtimeAhead({ ...o, fetch }, "global:main"), null],
   ])("%s", async (_, ask, is) => {
     const { f, asked } = redirecting();
@@ -87,7 +94,7 @@ it("its error has the redirect's status, or 0 when it was followed; any other an
 
 it("every request of the CLI goes through it, or has a `redirect` of its own", () => {
   const src = new URL("../src/", import.meta.url);
-  const own = ["direct-fetch.ts", "shards.ts", "deploy/cf.ts"];
+  const own = ["direct-fetch.ts", "deploy/cf.ts"];
   const bare = (readdirSync(src, { recursive: true }) as string[])
     .filter((f) => f.endsWith(".ts") && !own.includes(f) && !f.startsWith("migrate/"))
     .flatMap((f) => readFileSync(new URL(f, src), "utf8").split("\n").flatMap((l, i) => (/\?\? (?:globalThis\.)?fetch\)?\(|\?\? fetch;|await fetch\(/.test(l) && !/^\s*(?:\/\/|\*)/.test(l) ? [`${f}:${i + 1}`] : [])));

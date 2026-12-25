@@ -227,7 +227,7 @@ describe("MCP tools", () => {
     const r = await call(s, "run", { fn: "messages:list", args: { channel: "general" } });
     expect(r.isError).toBe(false);
     expect(r.structuredContent).toEqual({ ok: true, env: "local", shard: "global:main", value: [{ _id: "m1", body: "hi" }], ms: 1.25 });
-    expect(rt.calls.at(-1)).toEqual({ url: `${DEV}/api/_ember/run`, method: "POST", body: { fn: "messages:list", args: { channel: "general" }, shard: "global:main" }, redirect: "error" });
+    expect(rt.calls.at(-1)).toEqual({ url: `${DEV}/api/_ember/run`, method: "POST", body: { fn: "messages:list", args: { channel: "general" }, shard: "global:main" }, redirect: "manual" });
     // A mutation runs on the local dev without any confirmation; acting as a user passes `as`.
     expect((await call(s, "run", { fn: "messages:send", args: { channel: "c", body: "x" }, as: { subject: "u1" } })).structuredContent.value).toBe("m2");
     expect(rt.calls.at(-1)!.body.as).toEqual({ subject: "u1" });
@@ -266,7 +266,7 @@ describe("MCP tools", () => {
     expect(on.rt.calls.slice(n).map((c) => `${c.method} ${new URL(c.url).pathname} ${c.env}`)).toEqual(["GET /api/_ember/capabilities prod", "POST /api/_ember/run prod"]);
     expect(on.rt.calls.at(-1)!.body).not.toHaveProperty("readOnly");
     // Pinned to the version that was checked; no redirects followed.
-    expect(on.rt.calls.slice(n).map((c) => [c.pin, c.redirect])).toEqual([[undefined, "error"], ['ember-chat-prod="v14-prod"', "error"]]);
+    expect(on.rt.calls.slice(n).map((c) => [c.pin, c.redirect])).toEqual([[undefined, "manual"], ['ember-chat-prod="v14-prod"', "manual"]]);
     // An application error with the guard's code (HTTP 400): the function's own failure, not "call again with confirm".
     const app = await call(on.s, "run", { fn: "messages:send", env: "prod", args: { channel: "c", body: "confirm" }, confirm: "prod" });
     expect([app.isError, app.content[0]!.text]).toEqual([true, expect.stringMatching(/^messages:send on prod \(global:main\) failed: confirm_required: app: needs a second approver/)]);

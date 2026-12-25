@@ -1,5 +1,13 @@
 import { redirected } from "@freecorps/ember-values";
 
+/** The address answered with a redirect: another one has the deployment. Not "unreachable", which some reads are fine with. */
+export class Redirected extends Error {
+  override readonly name = "Redirected";
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 /**
  * The `fetch` of a request with a credential to a deployment (`custom`, or the platform's): it goes to the address it was
  * given and nowhere else (#749). A redirect is an error that names the origin it leads to, before anything of the answer is
@@ -11,6 +19,6 @@ export function directFetch(custom: typeof fetch | undefined, of = "the deployme
     const why = redirected(res, String(input), !custom, of);
     if (!why) return res;
     const own = !res.redirected && res.status >= 300 && res.status < 400;
-    throw Object.assign(new Error(`${why}. No redirect is followed with a credential: use the address that answers`), { status: own ? res.status : 0 });
+    throw new Redirected(`${why}. No redirect is followed with a credential: use the address that answers`, own ? res.status : 0);
   }) as typeof fetch;
 }

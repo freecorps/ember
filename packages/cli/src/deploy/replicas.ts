@@ -7,7 +7,7 @@
 import { CloudflareApiError, type CfClient } from "./cf.ts";
 import { isConflict } from "./files.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
-import { directFetch } from "../direct-fetch.ts";
+import { directFetch, Redirected } from "../direct-fetch.ts";
 
 export const REPLICAS_BINDING = "EMBER_REPLICAS";
 export const REPLICAS_LAYOUT_VAR = "EMBER_REPLICAS_LAYOUT";
@@ -142,7 +142,8 @@ export async function readPreviousReplicated(exec: (sql: string, ...p: unknown[]
 }
 
 /**
- * `global:main`'s replicated status through the admin API (`ReplicasFacts.status`); null when it cannot be read. The
+ * `global:main`'s replicated status through the admin API (`ReplicasFacts.status`); null when it cannot be read, but a
+ * redirect throws: the deploy would decide the layout without the environment's own answer. The
  * token goes only to a URL `checkCredentialUrl` accepts (it throws otherwise, before any request).
  */
 export async function readReplicasStatus(o: { url: string; adminToken: string; env: string; fetch?: typeof fetch }): Promise<ReplicasFacts["status"]> {
@@ -155,13 +156,14 @@ export async function readReplicasStatus(o: { url: string; adminToken: string; e
     if (!s) return null;
     // `enabled: false` only when the deployed schema has no replicated table.
     return { enabled: s.enabled !== false, layout: typeof s.publish?.layout === "string" ? s.publish.layout : null };
-  } catch {
+  } catch (e) {
+    if (e instanceof Redirected) throw e;
     return null;
   }
 }
 
 /**
- * The migration's pause as `GET /api/_ember/replicas/migration` reports it, null when absent or unreadable. The deploy
+ * The migration's pause as `GET /api/_ember/replicas/migration` reports it, null when absent or unreadable (a redirect throws). The deploy
  * reads it after a migration ended (`done`, `aborted`): a restore of global:main into the migration's window brings the
  * pause back, which nothing else surfaces (review A-m6).
  */
@@ -172,7 +174,8 @@ export async function readReplicasPause(o: { url: string; adminToken: string; en
     if (!res.ok) return null;
     const p = ((await res.json()) as { paused?: unknown }).paused;
     return p && typeof p === "object" && typeof (p as { at?: unknown }).at === "number" ? { at: (p as { at: number }).at, refused: Number((p as { refused?: unknown }).refused ?? 0) } : null;
-  } catch {
+  } catch (e) {
+    if (e instanceof Redirected) throw e;
     return null;
   }
 }
