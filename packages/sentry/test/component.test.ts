@@ -511,6 +511,10 @@ describe("dashboard", () => {
 
   it("the embed page route serves a static document with the dashboard SDK inlined", async () => {
     const { EVENT_PAGE } = await import("../src/page.ts");
+    const route = sentry.http!.routes.find((r) => r.path === "/dashboard/event")!;
+    const res = (await route.handler.handler(null as never, new Request("https://app.test/sentry/dashboard/event"))) as Response;
+    expect(res.headers.get("content-security-policy")).toBe("sandbox allow-scripts; frame-ancestors 'none'");
+    expect(await res.text()).toBe(EVENT_PAGE);
     expect(EVENT_PAGE).toContain("EmberDashboard");
     expect(EVENT_PAGE).toContain("lib:latestEvent");
   });

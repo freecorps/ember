@@ -6,6 +6,7 @@
  */
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
+import { STORED_FILE_POLICY } from "@freecorps/ember-server";
 import { inRollout, parseMultipart, parseSfvDictionary } from "../../src/index.ts";
 import worker, { expoUpdatesProbes as probes } from "./worker.ts";
 
@@ -147,9 +148,18 @@ describe("expo-updates in workerd", () => {
     expect(a2.headers.get("x-ember-cache")).toBe("HIT");
     expect(a2.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     expect(a2.headers.get("content-type")).toBe("application/javascript");
+    // The publisher chose the type: served as any stored file is, from the edge too.
+    for (const a of [a1, a2]) expect(Object.fromEntries(a.headers)).toMatchObject({ "content-disposition": "attachment", ...STORED_FILE_POLICY });
     expect(await a2.text()).toBe("bundle-v1");
+    // A copy the edge took before the runtime sent these headers, which it keeps for a year.
+    const old = "e".repeat(64);
+    await caches.default.put(`${host}/__ember/expo-updates/expoUpdates/assets/${old}`, new Response("old", { headers: { "content-type": "text/html", "cache-control": "public, max-age=31536000" } }));
+    const a3 = await call(`${host}/expoUpdates/assets?key=${old}`);
+    expect(await a3.text()).toBe("old");
+    expect(Object.fromEntries(a3.headers)).toMatchObject({ "x-ember-cache": "HIT", "content-disposition": "attachment", ...STORED_FILE_POLICY });
     const img = await call(miss.manifest.assets[0].url);
     expect(img.headers.get("content-type")).toBe("image/png");
+    expect(img.headers.get("content-disposition")).toBeNull();
     expect(await img.text()).toBe("png-1");
     expect(assetCount.rpcs()).toBe(0);
 
