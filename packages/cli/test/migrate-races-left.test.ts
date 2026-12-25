@@ -674,6 +674,23 @@ const LEAVES_NONE: readonly Row[] = [
   ["a wait for some time", `${SHELF} ${SLEEP} shelf.at = "c"; await sleep(1); ${READ}`],
   ["a wait for a package, and for the language", `${SHELF} shelf.at = await loaded("a"); shelf.at += (await new Response("x").text()) + (await crypto.subtle.digest("SHA-512", new Uint8Array(1))).byteLength; ${READ}`],
 ];
+/** A function that makes another one is given to a call: who it is given to keeps it, or calls it, and hands on what it made. */
+const MAKER = "() => () => { void mark(shelf); }";
+const MAKERS = "const makers: Array<() => () => void> = [];";
+const MADE_THERE: readonly Row[] = [
+  ...KICK("a list, gone over", STOPS(`makers.push(${MAKER}); makers.forEach((g) => { c.signal.onabort = g(); });`, MAKERS)),
+  ...KICK("a list, by `map`", STOPS(`makers.push(${MAKER}); c.signal.onabort = makers.map((g) => g())[0]!;`, MAKERS)),
+  ...KICK("a list, by `reduce`", STOPS(`makers.push(${MAKER}); c.signal.onabort = makers.reduce<(() => void) | null>((_f, g) => g(), null);`, MAKERS)),
+  ...KICK("a map", STOPS(`by.set("a", ${MAKER}); by.forEach((g) => { c.signal.onabort = g(); });`, "const by = new Map<string, () => () => void>();")),
+  ...KICK("a set", STOPS(`by.add(${MAKER}); by.forEach((g) => { c.signal.onabort = g(); });`, "const by = new Set<() => () => void>();")),
+  ...KICK("a helper that calls it", STOPS(`on(${MAKER});`, "const on = (g: () => () => void) => { c.signal.onabort = g(); };")),
+  ...KICK("a helper that keeps it", STOPS(`keep(${MAKER}); c.signal.onabort = makers[0]!();`, `${MAKERS} const keep = (g: () => () => void) => { makers.push(g); };`)),
+];
+const MADE_THERE_NONE: readonly Row[] = [
+  // (Beside the hash it has one: what is written in `kick` counts as changed by it there.)
+  KICK("a helper that calls it, and drops what it made", STOPS(`on(${MAKER});`, "const on = (g: () => () => void) => { g(); };"))[1]!,
+  ...KICK("what is made starts nothing", STOPS(`on(() => () => { shelf.at.trim(); });`, "const on = (g: () => () => void) => { c.signal.onabort = g(); };")),
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -687,6 +704,7 @@ describe.each([
   ["written", all("a function that another gave", WRITES, WRITES_NONE)],
   ["named", all("another name, a member, a function of the language", NAMES_OF, NAMES_OF_NONE)],
   ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, HANDED_NONE)]],
+  ["made there", all("a function that makes another", MADE_THERE, MADE_THERE_NONE)],
   ["got", [...all("what a call gives of an object", GOT, GOT_NONE), ...all("a member that may be a function", OPTIONAL, OPTIONAL_NONE)]],
   ["defined", all("a getter by `defineProperty`", DEFINES, DEFINES_NONE)],
   ["loose", all("a function that may be called", LOOSE, LOOSE_NONE)],
@@ -764,6 +782,13 @@ it.each([
   ["a `ctx` with a `runMutation` of the app", "", `const own = { ...ctx, runMutation: async () => { await null; shelf.at = "b"; return null; } } as unknown as MutationCtx; void own.runMutation(null as any, {});`, true],
   ["a `runMutation` of the app, taken out of a `ctx`", "", `const own = { ...ctx, runMutation: async () => { await null; shelf.at = "b"; return null; } } as unknown as MutationCtx; const { runMutation } = own; void runMutation(null as any, {});`, true],
   ["a `ctx` whose query is the app's", "", `const own = { ...ctx, db: { ...ctx.db, query: (n: string) => ({ first: async () => { await null; shelf.at = "b"; return n; } }) } } as unknown as MutationCtx; void own.db.query("log").first();`, true],
+  ["an object of a class as a `ctx`", "", `class Own { runMutation = async () => { await null; shelf.at = "b"; return null; }; } const own = new Own() as unknown as MutationCtx; void own.runMutation(null as any, {});`, true],
+  ["an object of a class as a `ctx`, with a method", "", `class Own { async runMutation() { await null; shelf.at = "b"; return null; } } const own = new Own() as unknown as MutationCtx; void own.runMutation(null as any, {});`, true],
+  ["an object of a class as a `ctx`, with a function that it is given", "", `class Own { runMutation: any; constructor(f: any) { this.runMutation = f; } } const go = async () => { await null; shelf.at = "b"; return null; }; const own = new Own(go) as unknown as MutationCtx; void own.runMutation(null as any, {});`, true],
+  ["an object that copies no other as a `ctx`", "", `const ctxOf = (go: any) => ({ runMutation: go, runQuery: go }) as unknown as MutationCtx; const own = ctxOf(async () => { await null; shelf.at = "b"; return null; }); void own.runMutation(null as any, {});`, true],
+  ["an object of a class as a `ctx`, which starts nothing", "", `class Own { n = 0; async runMutation() { return this.n; } } const own = new Own() as unknown as MutationCtx; void own.runMutation(null as any, {});`, false],
+  ["a class that is not had as a `ctx`", "", `class Own { async runMutation() { await null; shelf.at = "b"; return null; } } void Own; void ctx.runMutation(null as any, {});`, false],
+  ["an object that is cast to something else", "", `const deskOf = (go: any) => ({ runMutation: go }) as { runMutation(): void }; void deskOf; void ctx.runMutation(null as any, {});`, false],
   ["a `ctx` with another member of the app", "", `const own = { ...ctx, later: async () => { await null; shelf.at = "b"; } }; void own; void ctx.db.query("log").first();`, false],
   ["a guarded `ctx`, of which a read starts something", GUARD({ get: LATER_B }), USE_GUARD, true],
   ["a guarded `ctx`, whose `db` the app writes to", GUARD({ pre: `(db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
