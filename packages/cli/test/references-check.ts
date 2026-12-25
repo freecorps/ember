@@ -11,7 +11,8 @@ const OPTIONS: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, module: ts
 // The same libraries are parsed once for every app.
 const registry = ts.createDocumentRegistry();
 
-export function missedReferences(dir: string): { missed: string[]; checked: number; found: number } {
+/** The language service over the files of `dir`, and what the codemod makes of them. */
+function open(dir: string): { service: ts.LanguageService; program: ts.Program; files: string[]; a: Analysis } {
   const files = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => /\.[cm]?[jt]sx?$/.test(f) && !/\.d\.ts$|(^|\/)(_generated|node_modules)\//.test(f)).map((f) => join(dir, f));
   const service = ts.createLanguageService(
     {
@@ -30,10 +31,15 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
     },
     registry,
   );
+  const program = service.getProgram()!;
+  const a = new Analysis(program, new Set(files), (f) => relative(dir, f));
+  a.run();
+  return { service, program, files, a };
+}
+
+export function missedReferences(dir: string): { missed: string[]; checked: number; found: number } {
+  const { service, program, files, a } = open(dir);
   try {
-    const program = service.getProgram()!;
-    const a = new Analysis(program, new Set(files), (f) => relative(dir, f));
-    a.run();
     const missed: string[] = [];
     let [checked, found] = [0, 0];
     const visit = (n: ts.Node): void => {
@@ -68,6 +74,44 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
     service.dispose();
   }
 }
+
+/**
+ * The same of each name that code declares: a variable, a parameter, what a pattern takes, a function. (`Uses` asks the index for all uses
+ * of one. `put` of `{ put }` is a member too: a use of that, `own.put`, is not one of the variable.)
+ */
+export function missedNames(dir: string): { missed: string[]; checked: number; found: number } {
+  const { service, program, files, a } = open(dir);
+  try {
+    const missed = new Set<string>();
+    let [checked, found] = [0, 0];
+    const isMember = (u: ts.Node): boolean => {
+      const p = u.parent;
+      return (ts.isPropertyAccessExpression(p) && p.name === u) || (ts.isPropertyAssignment(p) && p.name === u) || (ts.isBindingElement(p) && p.propertyName === u) || ts.isElementAccessExpression(p) && ts.isStringLiteralLike(u);
+    };
+    // (`{ f }` of a call, for what a pattern `({ f })` takes: the `f` there is another variable.)
+    const isAnothers = (u: ts.Node, n: ts.Declaration): boolean => ts.isShorthandPropertyAssignment(u.parent) && !program.getTypeChecker().getShorthandAssignmentValueSymbol(u.parent)?.declarations?.includes(n);
+    const visit = (n: ts.Node): void => {
+      if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) && n.name && ts.isIdentifier(n.name) && n.name.text !== "this" && !inTypes(n)) {
+        checked++;
+        const index = new Set<ts.Node>(a.references.of(n));
+        for (const s of service.findReferences(n.getSourceFile().fileName, n.name.getStart()) ?? [])
+          for (const r of s.references) {
+            const sf = program.getSourceFile(r.fileName)!;
+            const u = tokenAt(sf, r.textSpan.start);
+            if (sf.isDeclarationFile || !isUse(u) || isMember(u) || isAnothers(u, n)) continue;
+            found++;
+            if (!index.has(u)) missed.add(`${n.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
+          }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const f of files) visit(program.getSourceFile(f)!);
+    return { missed: [...missed], checked, found };
+  } finally {
+    service.dispose();
+  }
+}
+const inTypes = (n: ts.Node): boolean => ts.isParameter(n) && (ts.isTypeNode(n.parent) || ts.isTypeElement(n.parent) || !(n.parent as ts.FunctionLikeDeclaration).body);
 
 /** The declaration that names a function, and its name. */
 function nameOf(fn: ts.Node): { of: ts.Node; name: ts.Identifier } | undefined {
