@@ -147,8 +147,9 @@ export const archive = mutation({
 - **Limits.** 2 MiB for a body, 8 MiB for a mutation. No index, search or aggregate on the field, no `.replicated()` table, and not
   under `.e2ee()`. It needs `resources.files` in `ember.json`.
 - **Deleting.** A body goes 31 days after the last document that held it, and not within 31 days of a restore, so that `ember restore`
-  finds it. A Worker of your own can say otherwise, with `createEmberWorker({ files: { blobGraceMs } })`: with less, a restore can bring
-  back a document without its body. `ember deploy` has no setting for it yet.
+  finds it. An app that must erase sooner sets the Worker variable `EMBER_BLOB_GRACE_MS`, in milliseconds (`environments.<env>.vars` in `ember.json`), or
+  `createEmberWorker({ files: { blobGraceMs } })` in a Worker of its own. **With less than 31 days a restore to before the delete finds the
+  document without its body:** `ctx.blobs.get` then gives `null`, and its URL a 404.
 
 | | `v.file()` | `v.blob()` |
 |---|---|---|

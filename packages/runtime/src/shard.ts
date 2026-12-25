@@ -102,7 +102,9 @@ import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
   DEFAULT_CREATE_ENGINE,
+  blobGraceOf,
   compactFormatOf,
+  filesGraceOf,
   indexBuildBudgetOf,
   SYSTEM,
   getEmberConfig,
@@ -1398,15 +1400,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.hasExternal = this.externalTables.size > 0;
     this.replicated = replicatedSet(this.cfg.schema.manifest);
     const blobBacklog: BlobBacklog = { bytes: undefined };
+    const [filesGrace, blobGrace] = [filesGraceOf(this.cfg, env), blobGraceOf(this.cfg, env)];
     this.storageOpts = {
       shard: () => this.shardName,
       signer: fileSignerFromEnv(env, this.cfg.basePath),
-      // EMBER_FILES_GC_GRACE_MS (a Worker var) overrides the 24 h grace, e.g. for short-lived test environments.
-      ...(this.cfg.files?.gcGraceMs !== undefined
-        ? { gcGraceMs: this.cfg.files.gcGraceMs }
-        : Number(env.EMBER_FILES_GC_GRACE_MS) >= 0 && env.EMBER_FILES_GC_GRACE_MS !== undefined
-          ? { gcGraceMs: Number(env.EMBER_FILES_GC_GRACE_MS) }
-          : {}),
+      ...(filesGrace !== undefined ? { gcGraceMs: filesGrace } : {}),
       ...(this.cfg.files?.urlTtlSeconds !== undefined ? { urlTtlSeconds: this.cfg.files.urlTtlSeconds } : {}),
       onWrite: () => {
         this.nextFilesAt = undefined;
@@ -1414,7 +1412,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       },
       blobBacklog,
       blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
-      ...(this.cfg.files?.blobGraceMs !== undefined ? { blobGraceMs: this.cfg.files.blobGraceMs } : {}),
+      ...(blobGrace !== undefined ? { blobGraceMs: blobGrace } : {}),
     };
     this.files = FileStore.ofDriver(this.driver, this.storageOpts);
     this.bodies = BlobBodies.ofDriver(this.driver, this.storageOpts);

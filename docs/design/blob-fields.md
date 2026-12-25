@@ -502,7 +502,7 @@ its bytes back: the restored shard copies them to the old key again, and the swe
 import gave the row a new one; a delete after an import of the same id, by the same shard and by the next one; a restore to before such an import, of a `stored` and of a `local` row; a
 restore between the shard's answer and the sweep's delete, and between the collector's list and its delete; a restart long after a restore was scheduled; a sweep between an import's upload and its row; and all of them in the random histories of slice 2's model.
 
-**31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the runtime's config (`createEmberWorker`; `ember deploy` has no setting for it yet) lowers it, for the time after a delete and after a restore alike, and its text
+**31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the runtime's config, else the variable `EMBER_BLOB_GRACE_MS` (`environments.<env>.vars` in `ember.json`), lowers it, for the time after a delete and after a restore alike, and its text
 says what is given up ("When a body is gone" has the rest): a restore to before the delete finds the document without its body. `ctx.blobs.get` then gives
 `null` and the URL 404. The same happens when an object is deleted by hand. It holds for the row of an old key as well: with a grace of a day, a restore to before an import that was
 two days ago finds the document as it was, and the object of its old key gone. If the restored body was still `local`, the shard copies its bytes again, but a delete that lands late may take that copy. So with less than 31

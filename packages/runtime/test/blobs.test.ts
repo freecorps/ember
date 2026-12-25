@@ -3,10 +3,11 @@
 // of all this are test/blob-model.test.ts, and the cuts inside the two transactions test/turn-guard.test.ts.
 import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { actionGeneric as action, BlobBodies, BLOBS_DDL, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, restoresPrefix, unsafeRef, v, type ImportBody } from "@freecorps/ember-server";
+import { withEnv } from "cloudflare:workers";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { BLOB_MOVER } from "../src/blobs.ts";
-import { setEmberConfig } from "../src/config.ts";
+import { blobGraceOf, filesGraceOf, setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -926,7 +927,64 @@ describe("ctx.blobs and the URLs", () => {
   });
 });
 
-it("files.blobGraceMs is checked when the Worker starts", () => {
-  for (const blobGraceMs of [-1, Number.NaN, Infinity, "1d" as never]) expect(() => createEmberWorker({ ...app, files: { blobGraceMs } })).toThrow(/blobGraceMs/);
-  createEmberWorker(app);
+describe("how long a body stays", () => {
+  const { files: _f, ...plain } = app;
+  const HOUR = 3_600_000;
+  afterEach(() => void createEmberWorker(app));
+
+  it("the config's value is checked when the Worker starts", () => {
+    for (const blobGraceMs of [-1, Number.NaN, Infinity, "1d" as never]) expect(() => createEmberWorker({ ...app, files: { blobGraceMs } })).toThrow(/EmberConfig\.files\.blobGraceMs/);
+    createEmberWorker(app);
+  });
+
+  it("the variable's too, and an empty one is no number", () => {
+    const start = (cfg: EmberConfig, ms: unknown) => withEnv({ ...env, EMBER_BLOB_GRACE_MS: ms }, () => void createEmberWorker(cfg));
+    for (const ms of ["", " ", "1d", "-1", "NaN", "Infinity", null, true]) expect(() => start(plain, ms), String(ms)).toThrow(/^EMBER_BLOB_GRACE_MS: expected milliseconds/);
+    for (const ms of ["0", "86400000", 5, undefined]) start(plain, ms);
+    // Not the one that counts.
+    start(app, "1d");
+  });
+
+  it("the config, else the variable, else 31 days", () => {
+    const [day, set] = [{ EMBER_BLOB_GRACE_MS: "86400000" }, { files: { blobGraceMs: 7 } }];
+    expect([blobGraceOf(set, day), blobGraceOf({ files: { blobGraceMs: 0 } }, day), blobGraceOf({}, day), blobGraceOf({ files: {} }, { EMBER_BLOB_GRACE_MS: "0" }), blobGraceOf({}, {})]).toEqual([7, 0, 86_400_000, 0, undefined]);
+  });
+
+  it("an empty variable for the files' grace is as one that is not set", () => {
+    const of = (x: unknown) => filesGraceOf({}, { EMBER_FILES_GC_GRACE_MS: x });
+    expect(["", " ", "x", "-1", undefined].map(of)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    expect([of("0"), of("20000"), of(5), filesGraceOf({ files: { gcGraceMs: 7 } }, { EMBER_FILES_GC_GRACE_MS: "1" })]).toEqual([0, 20_000, 5, 7]);
+  });
+
+  it.each([["", undefined], ["20000", 20_000]])("a shard started with %j for the files' grace has %j", async (ms, grace) => {
+    createEmberWorker(plain);
+    const vars = env as unknown as Record<string, unknown>;
+    vars.EMBER_FILES_GC_GRACE_MS = ms;
+    try {
+      expect(await inside(fresh(), (i) => (i as unknown as { storageOpts: { gcGraceMs?: number } }).storageOpts.gcGraceMs)).toBe(grace);
+    } finally {
+      delete vars.EMBER_FILES_GC_GRACE_MS;
+    }
+  });
+
+  for (const [name, ms, grace] of [["the variable's", String(3 * HOUR), 3 * HOUR], ["31 days without one", undefined, 31 * 24 * HOUR]] as const) {
+    it(`a body is collected after ${name}`, async () => {
+      createEmberWorker(plain);
+      const vars = env as unknown as Record<string, unknown>;
+      if (ms !== undefined) vars.EMBER_BLOB_GRACE_MS = ms;
+      try {
+        const shard = fresh();
+        const { id, blob } = await save(shard);
+        await copied(shard);
+        await call("mutation", shard, "drop", { id });
+        const turn = (at: number) => ahead(at, () => inside(shard, (i) => i.alarm()));
+        await turn(grace - HOUR);
+        expect(await inR2(shard, blob.id)).toBe(BIG);
+        await turn(grace + HOUR);
+        expect([await rows(shard), await inR2(shard, blob.id)]).toEqual([{ files: [], waiting: 0, kept: 0 }, null]);
+      } finally {
+        delete vars.EMBER_BLOB_GRACE_MS;
+      }
+    });
+  }
 });
