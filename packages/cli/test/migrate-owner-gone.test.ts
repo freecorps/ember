@@ -139,6 +139,39 @@ export const f = noting({ args: { id: v.id("docs") }, ${all("await aside(ctx, id
   "caught in a closure, of an object that is gone in what is given to run": `${ASIDE}async function rounds(ctx: Any, ids: Id<"docs">[]) { const round = roundOf(ctx, { min: 1 }); const says: unknown[] = []; for (const id of ids) says.push(await round.visit(id), await round.visit(id)); return says; }
 export const f = noting({ args: { id: v.id("docs") }, ${all("await away(ctx, id, async () => { const n = await rounds(ctx, [id, args.id]); return [n, 1]; })")} });
 `,
+  "two loads side by side, in a load that is kept": `type Hold = { deep: Map<string, Promise<number>>; total?: Promise<{ depth: number; isAny: boolean }> };
+const newHold = (): Hold => ({ deep: new Map() });
+function deepOf(ctx: Any, hold: Hold, id: Id<"docs">) { const hit = hold.deep.get(id); if (hit) return hit; const p = (async () => { const d = await ctx.db.get(id); if (!d?.depth) throw new Error("no depth"); return d.depth; })(); hold.deep.set(id, p); return p; }
+async function anyOf(ctx: Any, cellar: Cellar) { const all = await ctx.db.query("docs").collect(); if (all.length > 40) throw new Error("too many"); return all.some((d) => (d.depth ?? 0) > cellar.min); }
+async function totalOf(ctx: Any, cellar: Cellar, id: Id<"docs">, at = Date.now(), hold: Hold = newHold()) { return (hold.total ??= (async () => { const [depth, isAny] = await Promise.all([deepOf(ctx, hold, id), anyOf(ctx, cellar)]); return { depth, isAny: isAny || depth > at }; })()); }
+async function totals(ctx: Any, id: Id<"docs">) { const hold = newHold(); const one = async () => { try { return (await totalOf(ctx, { min: 1 }, id, 5, hold)).isAny; } catch { return "none"; } }; return [await one(), await one()]; }
+export const f = noting({ args: { id: v.id("docs") }, ${all("await totals(ctx, id)")} });
+`,
+  "a small function that is given what to load": `type Sights = { docs: Map<string, Promise<boolean>>; nexts: Map<string, Promise<boolean>> };
+const newSights = (): Sights => ({ docs: new Map(), nexts: new Map() });
+function once<T>(kept: Map<string, Promise<T>>, key: string, read: () => Promise<T>) { const hit = kept.get(key); if (hit) return hit; const pending = read(); kept.set(key, pending); return pending; }
+function isDeep(ctx: Any, cellar: Cellar, id: Id<"docs">, sights: Sights) { return once(sights.docs, id, async () => { const d = await ctx.db.get(id); return !!d && (d.depth ?? 0) > cellar.min; }); }
+function isNext(ctx: Any, id: Id<"docs">, at: number, sights: Sights) { return once(sights.nexts, id, async () => { const d = await ctx.db.get(id); return !!d?.next && at > 0 && (await ctx.db.get(d.next)) !== null; }); }
+async function isShown(ctx: Any, cellar: Cellar, d: Doc<"docs">, options: { sights?: Sights; at?: number } = {}) { const sights = options.sights ?? newSights(); const at = options.at ?? Date.now(); if (await isDeep(ctx, cellar, d._id, sights)) return true; return await isNext(ctx, d._id, at, sights); }
+async function shownOf(ctx: Any, cellar: Cellar, rows: Doc<"docs">[], options: { sights?: Sights; at?: number } = {}) { const sights = options.sights ?? newSights(); const is = await Promise.all(rows.map((d) => isShown(ctx, cellar, d, { ...options, sights }))); return rows.filter((_, i) => is[i]); }
+export const f = noting({ args: { id: v.id("docs") }, handler: async (ctx, args) => { ${FILL} const says: unknown[] = []; for (const id of all) { const rows = await ctx.db.query("docs").collect(); says.push((await shownOf(ctx, { min: 2 }, rows)).map((d) => d.body), await isShown(ctx, { min: 1 }, rows[0]!)); await ctx.db.patch(id, { depth: 7 }); } return says; } });
+`,
+  "a small function that is given what to load, by what a kit has": `type Sights = { docs: Map<string, Promise<boolean>>; nexts: Map<string, Promise<boolean>> };
+const newSights = (): Sights => ({ docs: new Map(), nexts: new Map() });
+function once<T>(kept: Map<string, Promise<T>>, key: string, read: () => Promise<T>) { const hit = kept.get(key); if (hit) return hit; const pending = read(); kept.set(key, pending); return pending; }
+function isDeep(ctx: Any, cellar: Cellar, id: Id<"docs">, sights: Sights) { return once(sights.docs, id, async () => { const d = await ctx.db.get(id); return !!d && (d.depth ?? 0) > cellar.min; }); }
+function isNext(ctx: Any, id: Id<"docs">, at: number, sights: Sights) { return once(sights.nexts, id, async () => { const d = await ctx.db.get(id); return !!d?.next && at > 0 && (await ctx.db.get(d.next)) !== null; }); }
+async function isShown(ctx: Any, cellar: Cellar, d: Doc<"docs">, options: { sights?: Sights; at?: number } = {}) { const sights = options.sights ?? newSights(); const at = options.at ?? Date.now(); if (await isDeep(ctx, cellar, d._id, sights)) return true; return await isNext(ctx, d._id, at, sights); }
+async function shownOf(ctx: Any, cellar: Cellar, rows: Doc<"docs">[], options: { sights?: Sights; at?: number } = {}) { const sights = options.sights ?? newSights(); const is = await Promise.all(rows.map((d) => isShown(ctx, cellar, d, { ...options, sights }))); return rows.filter((_, i) => is[i]); }
+type Rack = { ripes: Map<string, Promise<number>>; shown: Sights };
+type Shelf = { kind: "all" } | { kind: "some"; bins: ReadonlySet<string> };
+async function shelfOf(ctx: Any, id: Id<"docs">): Promise<Shelf> { const d = await ctx.db.get(id); return d?.next ? { kind: "some", bins: new Set([String(d.next)]) } : { kind: "all" }; }
+async function open(ctx: Any, shelf: Shelf, d: Doc<"docs">, options: { sights?: Sights; at?: number } = {}) { if (shelf.kind === "some" && !shelf.bins.has(String(d._id)) && !(await isShown(ctx, { min: 1 }, d, options))) throw new Error("shut"); return d; }
+function rackOf(ctx: Any, id: Id<"docs">, at?: number) { const rack: Rack = { ripes: new Map(), shown: newSights() }; const shelf = () => shelfOf(ctx, id); return { see: async (d: Doc<"docs">) => { const on = await shelf(); return on.kind === "all" || (await isShown(ctx, { min: 1 }, d, { sights: rack.shown, at })); }, name: async (d: Doc<"docs">) => (await open(ctx, await shelf(), d, { sights: rack.shown, at })).body }; }
+async function told(ctx: Any, id: Id<"docs">) { try { const rack = rackOf(ctx, id); const rows = await ctx.db.query("docs").collect(); return [await Promise.all(rows.map((d) => rack.see(d))), await rack.name(rows[0]!)]; } catch { return "shut"; } }
+async function pages(ctx: Any) { const sights = newSights(); const says: unknown[] = []; for (const min of [2, 2]) says.push((await shownOf(ctx, { min }, await ctx.db.query("docs").collect(), { sights })).length); return says; }
+export const f = noting({ args: { id: v.id("docs") }, handler: async (ctx, args) => { ${FILL} const says: unknown[] = []; for (const id of all) { says.push(await told(ctx, id), await pages(ctx)); await ctx.db.patch(id, { depth: 7 }); says.push(await told(ctx, id), await isShown(ctx, { min: 0 }, (await ctx.db.get(id))!, { sights: newSights() })); } return says; } });
+`,
   "a test of a tree, in a query": `type Rule = { all: Rule[] } | { body: string } | { isRipe: boolean };
 async function fits(rule: Rule, test: (rule: Rule) => Promise<boolean>): Promise<boolean> { const go = async (r: Rule): Promise<boolean> => { if (!("all" in r)) return await test(r); for (const x of r.all) if (!(await go(x))) return false; return true; }; return await go(rule); }
 function linkedOf(ctx: Any, cellar: Cellar) { const memo = newMemo(); const rows = new Map<string, Promise<Doc<"docs"> | null>>(); return { ripe: async (id: Id<"docs">) => await bothRipe(ctx, cellar, memo, id).catch(() => null), bodyOf: async (id: Id<"docs">) => { let p = rows.get(id); if (!p) { p = ctx.db.get(id); rows.set(id, p); } return (await p)?.body; } }; }

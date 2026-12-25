@@ -14,8 +14,14 @@
 //  - a member of such a thing, and what operators, literals and `await` make of them;
 //  - what a function of the app gives that only reads, called with such things (`await scope()`).
 //
-// Not `Date.now()`: Ember has no clock that stands still for a whole run everywhere (in `ember dev` it goes on). Whether a member
-// is written meanwhile is asked by who compares two calls (`clash`, touches.ts), as for everything else that they read.
+// `Date.now()` is the same only where one query or mutation has all that ask, and the cache is made in it and kept nowhere else
+// (`isInOneRun`): Convex's clock stands still for that run, so nobody can tell there who asked first, and here the first that is
+// written gives its time, as without a cache. Not `new Date()`, a clock of the app's own, or what a caller says the time is: these
+// are what they are. Whether a member is written meanwhile is asked by who compares two calls (`clash`, touches.ts), as for
+// everything else that they read.
+//
+// Two caches that one function asks (`once(sights.docs, id, load)`, `once(sights.nexts, id, load)`) are two where it is seen that
+// they are made at two places, and that all that hold them only ask them or hand them on (`newsOf`).
 import ts from "typescript";
 import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { fnOf, isIn, type Part } from "./held.ts";
@@ -31,6 +37,8 @@ interface Dep {
 /** What cannot be told to be the same for all, and where it is. */
 interface Odd {
   odd: ts.Node;
+  /** That it is `Date.now()`: the same for all in one query or mutation, in Convex. */
+  isClock?: boolean;
 }
 /** What an expression is, as text, with the names that it goes by. */
 type Said = ReadonlyArray<string | Dep | Odd>;
@@ -48,6 +56,8 @@ interface Way {
   start: ts.Expression;
   /** What holds the cache. */
   on: Said | undefined;
+  /** The last name that had it: `sights`, of `(options.sights ?? newSights()).docs`. */
+  was?: Dep | undefined;
   key: readonly Part[] | undefined;
   needs: readonly Need[];
   depth: number;
@@ -142,11 +152,14 @@ class OneLoad {
    * each may run one, and both ask a cache of the module.)
    */
   private readonly isOneRun: boolean;
-  constructor(a: Analysis, keys: Keys, by: Actor, isOneRun = false) {
+  /** That it is asked of all that the app does with a cache, not of what these calls run (`newsOf`). */
+  private readonly isOfApp: boolean;
+  constructor(a: Analysis, keys: Keys, by: Actor, isOneRun = false, isOfApp = false) {
     this.a = a;
     this.keys = keys;
     this.by = by;
     this.isOneRun = isOneRun;
+    this.isOfApp = isOfApp;
   }
 
   /** Each way on which the calls come to the load, with what it goes by there; a text: why that is not known. */
@@ -170,7 +183,7 @@ class OneLoad {
     while (todo.length) {
       const way = this.inKey(todo.pop()!);
       // (A function that calls itself, and hands on what it was given.)
-      const said = [way.on ?? [], way.key?.map((p) => (typeof p === "string" ? p : { d: p.d, path: p.path })) ?? ["?"], ...way.needs.map((n) => n.said)].map((x) => this.text(x)).join(" | ") + `${way.start.pos} ${!!way.isHere}`;
+      const said = [way.on ?? [], way.key?.map((p) => (typeof p === "string" ? p : { d: p.d, path: p.path })) ?? ["?"], ...way.needs.map((n) => n.said), way.was ? [way.was] : []].map((x) => this.text(x)).join(" | ") + `${way.start.pos} ${!!way.isHere}`;
       if (seen.has(said)) continue;
       seen.add(said);
       const next = this.next(way);
@@ -366,7 +379,7 @@ class OneLoad {
     if (hit !== undefined) return hit;
     this.kept.set(key, true);
     const home = fnOf(d);
-    const is = !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || (this.isLent(r, home) && this.isOfRun(r, home))) && this.stays(r, path)));
+    const is = !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || (this.isLent(r, home) && (this.isOfApp || this.isOfRun(r, home)))) && this.stays(r, path)));
     this.kept.set(key, is);
     return is;
   }
@@ -448,9 +461,9 @@ class OneLoad {
     if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isLetName(p, p.name);
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
       const f = fnOf(x);
-      if (!f?.body || f.body === this.by.at || f.asteriskToken || this.a.callers.isRegistered(f)) return false;
+      if (!f?.body || (!this.isOfApp && f.body === this.by.at) || f.asteriskToken || this.a.callers.isRegistered(f)) return false;
       return this.a.oneRun.endsOf(f).every(({ at, call }) => {
-        if (call && !this.isRun(at)) return true;
+        if (call && !this.isOfApp && !this.isRun(at)) return true;
         const c = outerOf(at).parent;
         return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c);
       });
@@ -614,7 +627,82 @@ class OneLoad {
     // (Two queries: no run has both.)
     const [q, r] = [this.runOf(x), this.runOf(y)];
     if (q && r && q !== r) return false;
+    // (`once(sights.docs, id, …)` and `once(sights.nexts, id, …)`: two maps, one function that asks them.)
+    const [m, n] = [this.mapsOf(x), this.mapsOf(y)];
+    if (m && n && ![...m].some((z) => n.has(z))) return false;
     return !x.key || !y.key || x === y || !this.keys.isApart(x.key, y.key);
+  }
+  private nameOf(way: Way): Dep | undefined {
+    const [x, ...more] = way.on ?? [];
+    return x && !more.length && isDep(x) ? x : way.was;
+  }
+  private mapsOf(way: Way): ReadonlySet<ts.Node> | undefined {
+    const x = this.nameOf(way);
+    return x && (this.app ??= new OneLoad(this.a, this.keys, this.by, true, true)).newsOf(x);
+  }
+  private app: OneLoad | undefined;
+  private readonly news = new Map<string, ReadonlySet<ts.Node> | undefined>();
+  /**
+   * Where what a name has at a path is made: each `new Map()`, or literal, that it may be. All that hold it on the way only ask it,
+   * or hand it on (`keeps`), so nothing else is ever put there, and what is made at two places is two things. Undefined: not told.
+   */
+  private newsOf(from: Dep): ReadonlySet<ts.Node> | undefined {
+    const keyOfDep = ({ d, path }: Dep) => `${d.getSourceFile().fileName}:${d.pos}${path}`;
+    const key = keyOfDep(from);
+    if (this.news.has(key)) return this.news.get(key);
+    const seen = new Set<string>();
+    const out = new Set<ts.Node>();
+    const names: Dep[] = [from];
+    const go = (): boolean => {
+      for (let x = names.pop(); x; x = names.pop()) {
+        const top = this.topOf(x);
+        const f = top && fnOf(top.d);
+        if (!f || this.isSetAgain(top.d)) return false;
+        // (`walk(sights, depth - 1)`, in itself.)
+        if (seen.has(keyOfDep(top))) continue;
+        seen.add(keyOfDep(top));
+        const all = !this.keeps(top.d, top.path) ? undefined : ts.isParameter(top.d) ? this.givenTo(top.d, f) : ts.isVariableDeclaration(top.d) && top.d.initializer ? [top.d.initializer] : undefined;
+        if (!all?.every((e) => this.newsAt(e, top.path, out, names))) return false;
+      }
+      return true;
+    };
+    const is = go() ? out : undefined;
+    this.news.set(key, is);
+    return is;
+  }
+  /** All that a parameter may be: what each call gives, and its default. */
+  private givenTo(d: ts.ParameterDeclaration, f: FnNode): ts.Expression[] | undefined {
+    if (d.dotDotDotToken || this.a.callers.isRegistered(f) || usesArguments(f) || f.asteriskToken) return undefined;
+    const i = paramsOf(f).indexOf(d);
+    const out = d.initializer ? [d.initializer] : [];
+    for (const { at, call } of this.a.oneRun.endsOf(f)) {
+      const c = outerOf(at).parent;
+      if (!call || !ts.isCallExpression(c) || c.expression !== outerOf(at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return undefined;
+      if (c.arguments[i]) out.push(c.arguments[i]!);
+    }
+    return out;
+  }
+  /** Puts what `e` makes at `path` in `out`, and the names that it may be in `names`; false: it may be something else. */
+  private newsAt(e: ts.Expression, path: string, out: Set<ts.Node>, names: Dep[], depth = 0): boolean {
+    const x = skipOuter(e);
+    const to = (y: ts.Expression, at = path): boolean => this.newsAt(y, at, out, names, depth + 1);
+    if (depth > 8) return false;
+    if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
+    if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
+    if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
+    if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && to(x.expression, `.${x.name.text}${path}`);
+    if (ts.isCallExpression(x)) {
+      const f = this.a.functionOf(x.expression);
+      const given = f && !f.asteriskToken && !isAsync(f) ? this.a.returnsOf(f) : [];
+      return given.length > 0 && given.every((r) => !!r && to(r));
+    }
+    if (ts.isObjectLiteralExpression(x) && path) {
+      const at = this.memberAt(x, path);
+      return at === null || (!!at && to(at.e, at.path));
+    }
+    if (ts.isObjectLiteralExpression(x) || (ts.isNewExpression(x) && !path && this.isEmpty(x, "", undefined))) return !!out.add(x);
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    return !!d && names.push({ d, path }) > 0;
   }
   /** The query or the mutation whose names a way ends in. */
   private runOf(way: Way): FnNode | undefined {
@@ -636,13 +724,18 @@ class OneLoad {
       const m = y.needs[i];
       if (!m || x.needs.length !== y.needs.length) return `two loads may have one key: \`${norm(x.start, 40)}\` (${this.a.where(x.start)}) and \`${norm(y.start, 40)}\` (${this.a.where(y.start)})`;
       if (isKnown && this.text(n.said) !== this.text(m.said)) return `\`${n.name}\` is not in its key, and is not the same for all who ask: ${place(n)} and ${place(m)}`;
-      const odd = isKnown ? undefined : [[n, x] as const, [m, y] as const].find(([z, way]) => z.said.some((s) => isOdd(s) || (isDep(s) && !this.isOnce(s, way))));
+      const odd = isKnown ? undefined : [[n, x] as const, [m, y] as const].find(([z, way]) => z.said.some((s) => (isOdd(s) && !(s.isClock && this.isInOneRun(way))) || (isDep(s) && !this.isOnce(s, way))));
       if (odd) return `\`${n.name}\` is not in its key, and is not known to be the same for all who ask: ${place(odd[0])}`;
     }
     return undefined;
   }
   private text(said: Said): string {
-    return said.map((x) => (isDep(x) ? `<${this.a.where(x.d)} ${x.d.pos}${x.path}>` : isOdd(x) ? "?" : x)).join(" ");
+    return said.map((x) => (isDep(x) ? `<${this.a.where(x.d)} ${x.d.pos}${x.path}>` : isOdd(x) ? (x.isClock ? "now" : "?") : x)).join(" ");
+  }
+  private isInRun: boolean | undefined;
+  /** Whether one query or mutation has all that ask, and the cache too: it is made there, and kept nowhere else. */
+  private isInOneRun(way: Way): boolean {
+    return !!this.mapsOf(way) && (this.isInRun ??= this.a.started.isInRun(this.by.at));
   }
 
   /** The way with what is in its key by now said as that. */
@@ -771,7 +864,7 @@ class OneLoad {
       if (more) key.push(...more);
       else isKnown = false;
     }
-    return { start: way.start, on: way.on && (this.maker(way) ? way.on : go(way.on)), key: isKnown ? key : undefined, needs: way.needs.map((n) => ({ name: n.name, said: go(n.said), at: n.said.some((x) => isDep(x) && isOf(x)) ? (at ?? n.at) : n.at })), depth: way.depth + 1, made: way.made };
+    return { start: way.start, on: way.on && (this.maker(way) ? way.on : go(way.on)), was: this.nameOf(way), key: isKnown ? key : undefined, needs: way.needs.map((n) => ({ name: n.name, said: go(n.said), at: n.said.some((x) => isDep(x) && isOf(x)) ? (at ?? n.at) : n.at })), depth: way.depth + 1, made: way.made };
   }
   /** What the call `c` of `f` gives as the cache, or the default of that, where it is a new one. */
   private newAt(way: Way, f: FnNode, c: ts.CallExpression): ts.Node | undefined {
@@ -874,6 +967,7 @@ class OneLoad {
     }
     if (ts.isCallExpression(x) && !x.arguments.some(ts.isSpreadElement)) {
       const callee = skipOuter(x.expression);
+      if (!x.arguments.length && ts.isPropertyAccessExpression(callee) && callee.name.text === "now" && ts.isIdentifier(callee.expression) && callee.expression.text === "Date" && this.a.isGlobal(callee.expression)) return [{ odd: x, isClock: true }];
       if (ts.isIdentifier(callee) && ["String", "Number", "Boolean"].includes(callee.text) && this.a.isGlobal(callee)) return all(callee.text, "(", ...x.arguments, ")");
       const fns = this.a.heldAt(x.expression);
       const { writes, changes } = this.a.started.touches(x);

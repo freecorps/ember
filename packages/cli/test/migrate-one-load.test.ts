@@ -62,6 +62,21 @@ const own = (body: string) => `const read = new Map<string, Promise<string>>(); 
 /** One function that both call, of which the one that waits says so. */
 const GET = (body: string) => `const get = async (waits: boolean): Promise<string> => { if (waits) await ctx.db.get(id); ${body} }; return await Promise.all([get(true), get(false)]);`;
 
+/** Two loads by one id, each kept by the same small function, that is given the map and what to load. */
+const TWO = `type Two = { kept: Map<string, Promise<string>>; full: Map<string, Promise<string>> };
+const two = (): Two => ({ kept: new Map(), full: new Map() });
+function once(all: Map<string, Promise<string>>, key: string, load: () => Promise<string>) { const hit = all.get(key); if (hit) return hit; const asked = load(); all.set(key, asked); return asked; }
+const keeperOf = (ctx: QueryCtx, by: Two, id: TankId) => once(by.kept, id, async () => ((await ctx.db.get(id)) as Tank | null)?.keeper ?? "none");
+const sizeOf = (ctx: QueryCtx, by: Two, id: TankId) => once(by.full, id, async () => await measure(ctx, id, "l"));
+async function card(ctx: QueryCtx, id: TankId, given: { by?: Two; waits?: boolean } = {}) { const by = given.by ?? two(); if (given.waits) await ctx.db.query("tanks").collect(); return (await keeperOf(ctx, by, id)) + (await sizeOf(ctx, by, id)); }
+`;
+const CARDS = (by: string) => `${by} return await Promise.all([...ids, ...ids].map(async (x, i) => (i % 2 ? await sizeOf(ctx, by, x) : await keeperOf(ctx, by, x))));`;
+
+/** Two that ask at a time of their own. */
+const TOLD = `${NEW}return await Promise.all([told(ctx, notes, id), told(ctx, notes, id)]);`;
+const told = (now: string) => `async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: number = ${now}) { return await later(ctx, notes, id, at > 9 ? "l" : "pt"); }\n`;
+const UNKNOWN = /`unit` is not in its key, and is not known to be the same for all who ask/;
+
 /** `[what, the handler, what is declared beside it]` */
 const SAME: Array<[what: string, body: string, more?: string]> = [
   ["a literal", pair('"l"', '"l"')],
@@ -94,6 +109,12 @@ const SAME: Array<[what: string, body: string, more?: string]> = [
   ["one that asks when the first is done", `${NEW}const first = await level(ctx, notes, id, "l"); const known = notes.said.get(id); return [first, known ? await known : "not yet"];`],
   ["one that asks alone, whatever it gives", `${NEW}return await Promise.all([level(ctx, notes, id, String(Date.now() > 0)), ctx.db.get(id)]);`],
   ["a member that nobody asks for there", `const g = gauge(ctx); return await Promise.all(ids.map(async (x) => { const own = ids.length > 5 ? gauge(ctx) : g; return await own.litres(x); }));`, `function gauge(ctx: QueryCtx) { ${NEW}return { litres: async (id: TankId) => await level(ctx, notes, id, "l"), pints: async (id: TankId) => await level(ctx, notes, id, "pt") }; }\nexport const pints = query({ handler: async (ctx: QueryCtx, { id }: { id: TankId }) => await gauge(ctx).pints(id) });\n`],
+  ["the time, asked by each", TOLD, told("Date.now()")],
+  ["the time, asked by each item of a list", `${NEW}return await Promise.all([...ids, ...ids].map((x) => told(ctx, notes, x)));`, told("Date.now()")],
+  ["the time of each, of a cache that is given or made", `return await all(ctx, [...ids, ...ids]);`, `${told("Date.now()")}async function each(ctx: QueryCtx, id: TankId, given: { notes?: Notes; at?: number } = {}) { const notes = given.notes ?? { said: new Map() }; return await told(ctx, notes, id, given.at ?? Date.now()); }\nasync function all(ctx: QueryCtx, ids: TankId[], given: { notes?: Notes; at?: number } = {}) { const notes = given.notes ?? { said: new Map() }; return await Promise.all(ids.map((x) => each(ctx, x, { ...given, notes }))); }\n`],
+  ["two maps of one object, that one function asks", CARDS("const by = two();"), TWO],
+  ["two maps of one object, that is given or made", `const by = two(); return [await Promise.all(ids.map((x) => card(ctx, x, { by, waits: x === id }))), await card(ctx, id)];`, TWO],
+  ["two maps of one object, that a factory has", `const cards = cardsOf(ctx); return await cards.all([...ids, ...ids]);`, `${TWO}function cardsOf(ctx: QueryCtx) { const by = two(); return { one: async (id: TankId) => await card(ctx, id, { by }), all: async (ids: TankId[]) => await Promise.all(ids.map((x, i) => card(ctx, x, { by, waits: !i }))) }; }\n`],
 ];
 /** `[what, the handler, what the item says, what is declared beside it]` */
 const OTHER: Array<[what: string, body: string, says: RegExp, more?: string]> = [
@@ -104,7 +125,21 @@ const OTHER: Array<[what: string, body: string, says: RegExp, more?: string]> = 
   ["the place in the list", `${NEW}return await Promise.all([...ids, ...ids].map(async (x, i) => { if (!i) await ctx.db.get(x); return await level(ctx, notes, x, String(i)); }));`, /`unit` is not in its key, and is not known to be the same for all who ask: `i` \(a\.ts:\d+\)/],
   ["a list of units", `${NEW}return await Promise.all(["l", "pt"].map(async (unit) => await level(ctx, notes, id, unit)));`, /`unit` is not in its key, and is not known to be the same for all who ask: `unit`/],
   ["the default of a helper, and another", `${NEW}return await Promise.all([told(ctx, notes, id), level(ctx, notes, id, "pt")]);`, /`unit` is not in its key, and is not the same/, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, unit = \"l\") { return await later(ctx, notes, id, unit); }\n"],
-  ["the time, asked by each", `${NEW}return await Promise.all([told(ctx, notes, id), told(ctx, notes, id)]);`, /`unit` is not in its key, and is not known to be the same for all who ask: `Date\.now\(\)` \(a\.ts:\d+\)/, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: number = Date.now()) { return await later(ctx, notes, id, String(at)); }\n"],
+  ["the time by a clock of the app's own", TOLD, /`tick` outlives a call/, `let tick = () => Date.now();\nexport const setTick = (to: () => number) => { tick = to; };\n${told("tick()")}`],
+  ["the time by a function of the app", TOLD, UNKNOWN, `const tick = () => Date.now();\n${told("tick()")}`],
+  ["the time by a `Date` of the app's own", TOLD, UNKNOWN, `const Date = { now: () => Math.random() };\n${told("Date.now()")}`],
+  ["the time, where an action asks too", "return await signs(id);", /not only queries and mutations may call it/, `import { action } from "./_generated/server";
+type Marks = Map<string, Promise<string>>;
+async function sign(id: string, at: number) { const all = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id))); return all[0] + (at > 9 ? "l" : "pt"); }
+function signed(marks: Marks, id: string, at: number = Date.now()) { const hit = marks.get(id); if (hit) return hit; const asked = sign(id, at); marks.set(id, asked); return asked; }
+async function signs(id: string) { const marks: Marks = new Map(); return await Promise.all([signed(marks, id), signed(marks, id)]); }
+export const act = action({ handler: async (ctx, { id }: { id: string }) => { await ctx.runQuery("a:one" as never, { id } as never); return await signs(id); } });
+`],
+  ["the time by `new Date()`", TOLD, UNKNOWN, told("new Date().getTime()")],
+  ["the time, and another number for each", `${NEW}return await Promise.all([told(ctx, notes, id, Date.now() + 1), told(ctx, notes, id)]);`, /is not the same for all who ask/, told("Date.now()")],
+  ["the time, and what the client says it is", `${NEW}const at = ids.length; return await Promise.all([told(ctx, notes, id, at), told(ctx, notes, id)]);`, /is not the same for all who ask/, told("Date.now()")],
+  ["the time, where the cache may be from before", "return await Promise.all([told(ctx, NOTES, id), told(ctx, NOTES, id)]);", /./, `const NOTES: Notes = { said: new Map() };\n${told("Date.now()")}`],
+  ["the time, where the cache is kept by a kit of the module", "return await KIT.both(ctx, id);", /./, `${told("Date.now()")}function kit() { ${NEW}return { both: async (ctx: QueryCtx, id: TankId) => await Promise.all([told(ctx, notes, id), told(ctx, notes, id)]) }; }\nconst KIT = kit();\n`],
   ["the time of one, and what another is given", `${NEW}return await Promise.all([told(ctx, notes, id, "l"), told(ctx, notes, id)]);`, /is not the same for all who ask: `told\(ctx, notes, id, "l"\)` \(a\.ts:\d+\) and `Date\.now\(\)` \(a\.ts:\d+\)/, "async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: any = Date.now()) { return await later(ctx, notes, id, at); }\n"],
   ["a variable that is given twice", pair("unit", "unit", 'let unit = "l"; if (ids.length) unit = "pt"; '), /is not known to be the same for all who ask/],
   ["a ctx of its own", `const own = { ...ctx, db: ctx.db, tag: 1 } as QueryCtx; ${NEW}return await Promise.all([later(own, notes, id, "l"), level(ctx, notes, id, "l")]);`, /`ctx` is not in its key/],
@@ -112,6 +147,12 @@ const OTHER: Array<[what: string, body: string, says: RegExp, more?: string]> = 
   ["two objects that are given one cache", `${NEW}const [x, y] = [gauge(ctx, notes, "l"), gauge(ctx, notes, "pt")]; return await Promise.all([x.read(id), y.read(id)]);`, /`unit` is not in its key, and is not the same/, "const gauge = (ctx: QueryCtx, notes: Notes, unit: string) => ({ read: async (id: TankId) => await later(ctx, notes, id, unit) });\n"],
   ["a field that holds one", `${NEW}const slow = async () => { await ctx.db.get(id); return await last("l"); }; const last = (unit: string) => (notes.last ??= measure(ctx, id, unit)); return await Promise.all([slow(), last("pt")]);`, /what each gets from one cache goes by who asks first: `unit` is not in its key/],
   ["a variable that holds one", `let one: Promise<string> | undefined; const get = (unit: string) => (one ??= measure(ctx, id, unit)); const slow = async () => { await ctx.db.get(id); return await get("l"); }; return await Promise.all([slow(), get("pt")]);`, /what each gets from one cache goes by who asks first: `unit` is not in its key/],
+  ["one map at two members", CARDS("const all = new Map<string, Promise<string>>(); const by: Two = { kept: all, full: all };"), /`load` is not in its key, and is not the same for all who ask/, TWO],
+  ["one map that is put at the other member too", CARDS("const by = two(); by.full = by.kept;"), /`load` is not in its key, and is not the same for all who ask/, TWO],
+  ["one map that is put there by what is handed the object", CARDS("const by = two(); join(by);"), /`load` is not in its key, and is not the same for all who ask/, `${TWO}function join(by: Two) { by.full = by.kept; }\n`],
+  ["one map that is put there by `Object.assign`", CARDS("const by = two(); Object.assign(by, { full: by.kept });"), /`Object\.assign\(by/, TWO],
+  ["two maps that some have the other way round", `const by = two(); const back: Two = { kept: by.full, full: by.kept }; return await Promise.all([...ids.map((x) => card(ctx, x, { by, waits: true })), ...ids.map((x) => card(ctx, x, { by: back }))]);`, /`load` is not in its key, and is not the same for all who ask/, TWO],
+  ["one map, asked for two things", CARDS("const by = two();"), /`load` is not in its key, and is not the same for all who ask/, TWO.replace("once(by.full", "once(by.kept")],
   // One that asks for what it does not load.
   ["one that asks whether it is there", `${NEW}${LOOK("const known = notes.said.get(id); return known ? await known : \"not yet\";")}`, /`notes\.said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
   ["one that asks by `has`", `${NEW}${LOOK("if (notes.said.has(id)) return await notes.said.get(id)!; return \"not yet\";")}`, /`notes\.said\.has\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
