@@ -226,6 +226,20 @@ describe("has an item, and the query stays async", () => {
   });
 });
 
+describe("a size that the module keeps, of what a factory was given", () => {
+  // (Whoever asks first says which of the two it is of. `size` is of its own shelf, and may be asked first.)
+  it.each([
+    ["the variable after the factory", (factory: string, kept: string) => factory + kept],
+    ["the variable before it", (factory: string, kept: string) => kept + factory],
+  ])("has an item: %s", (_name, order) => {
+    const of = "JSON.stringify({ n: len() }).length";
+    const factory = `function shelf(name: string) { let size: number | undefined; const len = () => name.length; return { size: () => (size ??= ${of}), first: () => (measured ??= ${of}) }; }\n`;
+    const r = migrateFiles({ "b.ts": `import { query, type QueryCtx } from "./_generated/server";\n${order(factory, "let measured: number | undefined;\n")}const A = shelf("a"); const B = shelf("bbb");\nexport const see = query({ args: {}, handler: async (ctx: QueryCtx, a: { one: boolean }) => { const n = (await ctx.db.query("docs").collect()).length; return [n, A.size(), a.one ? A.first() : B.first()]; } });\n` });
+    expect(manualOf(r).filter((m) => m.startsWith("module-state")).map((m) => m.split(": one ")[0])).toEqual(["module-state: `measured` outlives a call"]);
+    expect(manualOf(r).join("\n")).toMatch(/query see stays async because it uses `measured`/);
+  });
+});
+
 const PRE = 'import { query, type QueryCtx } from "./_generated/server";\nconst far = async (_: { body: string }) => (await fetch("https://books.example")).ok;\n';
 const OTHER = "{ sees: far, opens: far }";
 const OTHERS: Record<string, string> = {
