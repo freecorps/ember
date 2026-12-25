@@ -17,6 +17,7 @@ import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, LOGICAL, outerOf,
 import { dbArgs, dbTable, dbTables } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { Knots } from "./knots.ts";
+import { MixedIn } from "./mixed-in.ts";
 import { ChangedParts } from "./parts.ts";
 import { addPoint, isOnePoint, type Point } from "./points.ts";
 import type { Cache } from "./caches.ts";
@@ -2248,10 +2249,39 @@ export class Database {
    * soon as one of them is not seen. `names`: those that such a literal had on the way.
    */
   private sources(e: ts.Expression, names?: Set<ts.Declaration>): readonly Source[] {
-    const hit = names ? undefined : this.sourced.get(e);
-    if (hit) return hit;
-    const out = this.sourcesOf(e, names ?? new Set(), new Set());
-    if (!names) this.sourced.set(e, out);
+    return names ? this.sourcesOf(e, names, new Set()) : this.sourcesNow(e).all;
+  }
+  /** `isCut`: it is asked for while what it goes by is being told (`isAsked`). */
+  private sourcesNow(e: ts.Expression): { all: readonly Source[]; isCut: boolean } {
+    const hit = this.sourced.get(e);
+    if (hit) return { all: hit, isCut: false };
+    const { out, isCut } = this.told(() => this.sourcesOf(e, new Set(), new Set()));
+    if (!isCut) this.sourced.set(e, out);
+    return { all: out, isCut };
+  }
+  /** What is being told now, and since when. */
+  private readonly telling = new Map<object, number>();
+  /** The first of them that was asked for again. */
+  private first = Infinity;
+  /** Whether that is being told now: then the answer to whatever asks for it may lack something, and is not kept. */
+  private isAsked(x: object): boolean {
+    const at = this.telling.get(x);
+    if (at !== undefined) this.first = Math.min(this.first, at);
+    return at !== undefined;
+  }
+  /** What `run` gives, and whether it asked for something that was being told before it. */
+  private told<T>(run: () => T): { out: T; isCut: boolean } {
+    const before = this.first;
+    this.first = Infinity;
+    const out = run();
+    const isCut = this.first < this.telling.size;
+    this.first = Math.min(before, this.first);
+    return { out, isCut };
+  }
+  private tellingOf<T>(x: object, run: () => T): T {
+    this.telling.set(x, this.telling.size);
+    const out = run();
+    this.telling.delete(x);
     return out;
   }
   private sourcesOf(e: ts.Expression, names: Set<ts.Declaration>, seen: Set<ts.Node>): readonly Source[] {
@@ -2312,10 +2342,15 @@ export class Database {
   private isHere(e: ts.Expression): boolean {
     const hit = this.here.get(e);
     if (hit !== undefined) return hit;
-    const from = this.written.everywhere ? undefined : this.originOf(e);
-    const is = !!from && (from.told || from.made || from.read) && (!from.told || this.changesArePlain()) && (!from.read || this.rowsArePlain()) && (!(from.made || from.read) || [...from.names].every((d) => this.stays(d)));
-    this.here.set(e, is);
-    return is;
+    if (this.isAsked(e)) return false;
+    const { out, isCut } = this.told(() =>
+      this.tellingOf(e, () => {
+        const from = this.written.everywhere ? undefined : this.originOf(e);
+        return !!from && (from.told || from.made || from.read) && (!from.told || this.changesArePlain()) && (!from.read || this.rowsArePlain()) && (!(from.made || from.read) || [...from.names].every((d) => this.stays(d)));
+      }),
+    );
+    if (!isCut) this.here.set(e, out);
+    return out;
   }
   /**
    * Whether `e` is the very object that the database gave, by whatever name, and not a member or an element that has been taken out
@@ -2331,8 +2366,9 @@ export class Database {
     let from = this.rowOrigins.get(e);
     if (from === undefined) {
       from = { names: new Set(), told: false, made: false, read: false, part: false };
-      this.rowOrigins.set(e, (from = this.isMade(e, from) ? from : null));
-    }
+      const to = from;
+      this.rowOrigins.set(e, (from = this.tellingOf(to, () => this.isMade(e, to)) ? to : null));
+    } else if (from) this.isAsked(from);
     return from ?? undefined;
   }
   private readonly rowOrigins = new Map<ts.Expression, Origin | null>();
@@ -3001,22 +3037,28 @@ export class Database {
    * no literal, and no class, that has the rest of the object (`{ name: "a", ...part }`, `Object.assign({ name }, { go })`).
    */
   private isMixedIn(m: ts.Node, parts: readonly ts.Type[], from: readonly Source[] = []): boolean {
-    const { checker } = this.a;
-    let to = this.mixes.get(m);
-    if (!to) {
-      const has = (t: ts.Type): boolean => partsOf(t).some((p) => isOpen(p) || p.getProperties().some((q) => q.declarations?.includes(m as ts.Declaration)));
-      const gives = (e: ts.Expression): boolean => has(checker.getTypeAtLocation(e)) || this.sources(e).some((x) => (x.made ? x.made === m.parent : this.mayBe(m.parent, x.t)));
-      to = this.written.mixed.flatMap((n): Array<ts.Type | ts.Node> => {
-        if (ts.isObjectLiteralExpression(n)) return n !== m.parent && n.properties.some((p) => ts.isSpreadAssignment(p) && gives(p.expression)) ? [n] : [];
-        const [o, ...xs] = n.arguments;
-        return o && (ts.isSpreadElement(o) || xs.some((x) => ts.isSpreadElement(x) || gives(x))) ? this.goesBy(n, ts.isSpreadElement(o) ? undefined : o) : [];
-      });
-      if (ts.isClassLike(m.parent)) to = [...to, ...this.written.derived.filter((c) => c !== m.parent && has(checker.getTypeAtLocation(c)))];
-      this.mixes.set(m, to);
-    }
-    return to.some((x) => ("kind" in x ? isOpen(checker.getTypeAtLocation(x)) || from.some((y) => y.made === x) || parts.some((p) => this.mayBe(x, p)) : [...parts, ...from.flatMap((y) => (y.made ? [y.t] : []))].some((p) => this.isAlike(p, x) || this.isOneOf(p, x))));
+    const { mixed, derived } = this.written;
+    // (It is asked for while those are being found, too.)
+    if (!this.mixes || this.mixes.of !== mixed.length + derived.length)
+      this.mixes = {
+        of: mixed.length + derived.length,
+        by: new MixedIn({
+          checker: this.a.checker,
+          mixed,
+          derived,
+          sources: (e) => this.sourcesNow(e),
+          goesBy: (n, o) => this.goesBy(n, o),
+          mayBe: (o, t) => this.mayBe(o, t),
+          asksOf: (t) => this.asksOf(t),
+          namesOf: (o) => this.namesOf(o),
+          isOne: (x, y) => this.isAlike(x, y) || this.isOneOf(x, y),
+          isOpen,
+          often: (name) => this.written.members.get(name)?.length ?? 0,
+        }),
+      };
+    return this.mixes.by.has(m, parts, from);
   }
-  private readonly mixes = new Map<ts.Node, ReadonlyArray<ts.Type | ts.Node>>();
+  private mixes: { of: number; by: MixedIn } | undefined;
   /** Whether the object literal that `d` holds goes to something that may put a method in it: all but what reads it, and what `names` has. */
   private isGivenOn(d: ts.Declaration, names: ReadonlySet<ts.Declaration>): boolean {
     return this.a.references.of(d).some((r) => {
@@ -3042,14 +3084,34 @@ export class Database {
   }
   /** Whether a value of the type may be what `o` (an object literal, a class) makes: it has every member that the type asks for. */
   private mayBe(o: ts.Node, t: ts.Type): boolean {
+    const has = this.namesOf(o);
+    return has === "any" || this.asksOf(t).some((names) => names === "any" || names.every((name) => has.has(name)));
+  }
+  private namesOf(o: ts.Node): ReadonlySet<string> | "any" {
     const { checker } = this.a;
     // (`{ ... } as unknown as Quiet`: it has what it has.)
-    if (ts.isObjectLiteralExpression(o) && ts.isAsExpression(o.parent)) return true;
-    const own = checker.getTypeAtLocation(o);
-    const made = ts.isClassExpression(o) ? own.getConstructSignatures().map((s) => s.getReturnType()) : [];
-    const has = new Set([own, ...made, ...(ts.isClassLike(o) && o.name ? [checker.getTypeOfSymbolAtLocation(checker.getSymbolAtLocation(o.name)!, o)] : [])].flatMap((x) => x.getProperties().map((p) => p.name)));
-    return this.parts(t).some((p) => !isValue(p) && (isOpen(p) || p.getProperties().every((q) => q.flags & ts.SymbolFlags.Optional || has.has(q.name))));
+    if (ts.isObjectLiteralExpression(o) && ts.isAsExpression(o.parent)) return "any";
+    let out = this.named.get(o);
+    if (!out) {
+      const own = checker.getTypeAtLocation(o);
+      const made = ts.isClassExpression(o) ? own.getConstructSignatures().map((s) => s.getReturnType()) : [];
+      out = new Set([own, ...made, ...(ts.isClassLike(o) && o.name ? [checker.getTypeOfSymbolAtLocation(checker.getSymbolAtLocation(o.name)!, o)] : [])].flatMap((x) => x.getProperties().map((p) => p.name)));
+      this.named.set(o, out);
+    }
+    return out;
   }
+  private readonly named = new Map<ts.Node, ReadonlySet<string>>();
+  /** The members that each part of the type asks for; `"any"`: it says nothing. */
+  private asksOf(t: ts.Type): ReadonlyArray<readonly string[] | "any"> {
+    let out = this.asks.get(t);
+    if (!out) {
+      const parts = this.parts(t).filter((p) => !isValue(p));
+      out = parts.some(isOpen) ? ["any"] : parts.map((p) => p.getProperties().flatMap((q) => (q.flags & ts.SymbolFlags.Optional ? [] : [q.name])));
+      this.asks.set(t, out);
+    }
+    return out;
+  }
+  private readonly asks = new Map<ts.Type, ReadonlyArray<readonly string[] | "any">>();
   /** The one function that `callee` calls, when nothing in the app puts another in its place. */
   only(callee: ts.Expression): FnNode | undefined {
     const [f, ...others] = this.targets(callee) ?? [];

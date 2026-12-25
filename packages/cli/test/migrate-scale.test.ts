@@ -424,6 +424,24 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.types / small.types).toBeLessThan(5);
     expect(large.looks / small.looks).toBeLessThan(5);
   });
+  // (What a spread takes was asked again for each member of the name that is called: the members times the spreads times those that call.)
+  it("grows with the members of one name and with the literals that have a spread, not with the one times the other", () => {
+    const piers = (n: number) => `${kits(2)}declare const gate: { pier: { note(at: number): string } };
+export const useGate = () => gate.pier.note(1);
+${Array.from({ length: n }, (_, i) => `interface Row${i} { id: string; f${i}: number; g${i}?: string }
+const pier${i} = { at${i}: ${i}, note(at: number) { return at + "${i}"; } };
+declare const gate${i}: { at${i}: number; note(at: number): string };
+export const say${i} = (to: string[]) => { to.push(gate${i}.note(${i}), pier${i}.note(1)); };
+export const rows${i} = (r: Row${i}, x: { id: string; h${i}: boolean }) => [{ ...r, a: 1 }, { ...x, b: 2 }, { ...r, ...x }, { ...(r.g${i} ? { g: r.g${i} } : {}), c: 3 }];
+`).join("")}`;
+    const [small, large] = [20, 80].map((n) => workOf({ ...PICK, "_generated/server.d.ts": `${SERVER}export declare const query: (def: { args?: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;\n`, "a.ts": piers(n) })) as [Work, Work];
+    // (The calls are reached: their functions are followed.)
+    expect(large.followed - small.followed).toBeGreaterThan(60 * 3);
+    expect(large.types / small.types).toBeLessThan(5);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.looks / small.looks).toBeLessThan(5);
+  });
   // (Two ways at each step: a function that is made was put down once for each way that leads to it.)
   it("grows with the steps by which a function is handed on, not with the ways through them", () => {
     const steps = (n: number) => `import { action, mutation } from "./_generated/server"; const encoder = new TextEncoder();
