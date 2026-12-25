@@ -9,7 +9,7 @@ const CATALOG_FLAG_ON = ["test/index-admin.test.ts", "test/index-build-walk.test
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only. That project carries the directory's test knobs too (knobs
 // only, inert unless a file sets one).
-const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
+const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/replicated-pull-cap.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
 // The due turn's test seams (#247, src/due.ts `dueTest`: skipping step 2's `sync()`, a batch that kills the isolate) and
 // those of jobs whose turn is killed (#505, src/killed-jobs.ts `jobKillTest`): a
 // build-time constant of the `due` project only, inert unless a test sets one.
