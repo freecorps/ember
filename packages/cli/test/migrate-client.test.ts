@@ -331,6 +331,39 @@ describe("leaves to a person", () => {
     expect([r.items, r.files.map((f) => f.file)]).toEqual([[], ["other/src/a.ts", "other/src/b.ts"]]);
   });
 
+  test("a config: what leads to the functions folder or names a package of Convex's, and nothing that is only called so", () => {
+    const of = (body: string, file = "vitest.config.ts", more: Files = {}) => {
+      const r = run({ [file]: `import { resolve } from "node:path";\nexport default { ${body} };\n`, "tests/convex/setup.ts": "export {};\n", ...more });
+      return r.findings.filter((f) => f.file === file).map((f) => /^`([^`]*)`/.exec(f.message)?.[1]);
+    };
+    for (const own of [
+      'test: { name: "convex" }',
+      'test: { projects: [{ test: { name: { label: "convex", color: "red" } } }] }',
+      'test: { include: ["tests/convex/**/*.test.ts", "./tests/convex", "**/tests/convex/**", "**/*.test.ts", "!tests/convex/setup.ts", "*/x.ts"] }',
+      'test: { setupFiles: ["tests/convex/setup.ts", resolve(__dirname, "tests/convex/setup.ts"), resolve("tests", "convex")] }',
+      'title: "how convex/ works", other: ["src/convex.ts", "convexity", "@convex/x", "src/convex/a.ts"]',
+    ]) expect(of(own), own).toEqual([]);
+    expect(of('test: { include: ["convex/**/*.test.ts"] }', "tests/vitest.config.ts", { "tests/convex/a.ts": "" })).toEqual([]);
+    for (const [body, ...texts] of [
+      ['test: { include: ["convex/**/*.test.ts"] }', "convex/**/*.test.ts"],
+      ['test: { include: ["./convex/a.test.ts"] }', "./convex/a.test.ts"],
+      ['test: { exclude: ["!**/convex/**"] }', "!**/convex/**"],
+      ['test: { include: ["{src,convex}/**/*.ts"] }', "{src,convex}/**/*.ts"],
+      ['test: { dir: resolve(__dirname, "convex/lib") }', 'resolve(__dirname, "convex/lib")'],
+      ['test: { setupFiles: ["~/convex/lib/format"] }', "~/convex/lib/format"],
+      ['optimizeDeps: { include: ["convex/react"] }', "convex/react"],
+      ['optimizeDeps: { include: ["convex"] }', "convex"],
+      ['ssr: { noExternal: ["@convex-dev/agent"] }', "@convex-dev/agent"],
+      ['alias: { "convex/react": "./src/fake.ts" }', "convex/react"],
+      ['x: resolve(root, "convex")', "convex"],
+    ] as const) expect(of(body), body).toEqual(texts);
+    // A config of another folder names it from there, and from the root of the project.
+    expect(of('test: { include: ["../convex/**", "convex/**"] }', "app/vitest.config.ts")).toEqual(["../convex/**"]);
+    expect(of('test: { include: ["convex/**"] }', "app/vitest.config.ts")).toEqual(["convex/**"]);
+    // The folder may have another name, and then `convex/` is nothing.
+    expect(of('test: { include: ["convex/**"], exclude: ["backend/**"] }', "vitest.config.ts", { "convex.json": '{ "functions": "backend/" }', "backend/_generated/api.d.ts": "" })).toEqual(["backend/**"]);
+  });
+
   test("a config whose module resolution knows no `exports`: once, and not where nothing moves", () => {
     const old = '{ "extends": "./base.json" }';
     const files = { "tsconfig.json": old, "base.json": '{ "compilerOptions": { "moduleResolution": "node" } }', "src/a.ts": hooks, "src/b.ts": hooks };
@@ -446,6 +479,38 @@ describe("leaves to a person", () => {
       test("one that is not read: what it leads to of `_generated` has an item, also in a test of the functions", () => {
         for (const value of ["process.env.BACKEND", 'where("convex")', '"./convex"', 'resolve(root, "convex")'])
           expect(convert(alias(value)), value).toEqual({ out: source.replace('"convex-test"', '"@freecorps/ember-testing/convex-test"'), items: ["tests/a.test.ts:1 review convex-test", "tests/a.test.ts:2 manual unresolved"] });
+      });
+
+      test("it leads to Ember's folder then, in each form, and a second run has nothing to do", () => {
+        for (const [value, now] of [
+          ['fileURLToPath(new URL("./convex", import.meta.url))', 'fileURLToPath(new URL("./ember", import.meta.url))'],
+          ["fileURLToPath(new URL('./convex/', import.meta.url))", "fileURLToPath(new URL('./ember/', import.meta.url))"],
+          ['resolve(__dirname, "convex")', 'resolve(__dirname, "ember")'],
+          ['resolve(__dirname, "convex/lib")', 'resolve(__dirname, "ember/lib")'],
+          ['__dirname + "/convex"', '__dirname + "/ember"'],
+        ] as const) {
+          const config = `${NODE}const at = (p: string) => resolve(__dirname, p);\nexport default { resolve: { alias: { "@functions": ${value}, "@own": at("src") } } };\n`;
+          const r = run({ "tests/a.test.ts": 'import "convex-test";\n', "vitest.config.ts": config });
+          expect([r.text("vitest.config.ts"), r.items], value).toEqual([config.replace(value, now), ["tests/a.test.ts:1 review convex-test"]]);
+          expect(migrateClient({ cwd: r.cwd, force: true })).toMatchObject({ files: [], findings: [] });
+        }
+        // The text is an argument of a function, the config of another folder, and Ember's folder has another name.
+        const config = `${NODE}const at = (p: string) => resolve(__dirname, p);\nexport default { resolve: { alias: [{ find: "@functions", replacement: at("../convex") }] } };\n`;
+        const r = run({ "tests/vite.config.ts": config, "ember.json": '{ "functionsDir": "server/ember" }', "server/ember/_generated/api.d.ts": "" });
+        expect([r.text("tests/vite.config.ts"), r.items]).toEqual([config.replace("../convex", "../server/ember"), []]);
+      });
+
+      test("not while an import by it needs the old folder, which the item names, nor when its text is not there", () => {
+        const config = `${NODE}export default { resolve: { alias: { "@functions": resolve(__dirname, "convex") } } };\n`;
+        for (const [path, text] of [["src/a.ts", 'import { gone } from "@functions/gone";\n'], ["src/A.vue", '<script setup>\nimport { gone } from "@functions/gone";\n</script>']] as const) {
+          const r = run({ [path]: text, "convex/gone.ts": "export const gone = 1;\n", "vite.config.ts": config });
+          expect(r.text("vite.config.ts")).toBe(config);
+          expect(r.findings.filter((f) => f.file === "vite.config.ts")).toEqual([expect.objectContaining({ line: 3, severity: "manual", message: `the alias \`@functions\` leads to the Convex folder, and an import by it still needs that folder: \`@functions/gone\` (${path}:${path.endsWith("vue") ? 2 : 1}) is not in \`ember\`. Port it, then point the alias at \`ember\`` })]);
+        }
+        const shared = `${NODE}const functions = resolve(__dirname, "convex");\nexport default { resolve: { alias: { "@functions": functions } } };\n`;
+        const r = run({ "vite.config.ts": shared });
+        expect([r.text("vite.config.ts"), r.items]).toEqual([shared, ["vite.config.ts:3 manual config", "vite.config.ts:4 manual config"]]);
+        expect(r.findings[1]!.message).toBe("the alias `@functions` leads to the Convex folder: point it at `ember`, or remove it");
       });
 
       test("a helper that a test knows by it makes a test of the functions of that one too", () => {

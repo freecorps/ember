@@ -8,5 +8,5 @@ export default defineConfig({
       "@helpers": fileURLToPath(new URL("./tests/helpers", import.meta.url)),
     },
   },
-  test: { include: ["convex/**/*.test.ts", "tests/**/*.test.ts"], server: { deps: { inline: [/convex/] } } },
+  test: { name: "convex", include: ["convex/**/*.test.ts", "tests/**/*.test.ts"], server: { deps: { inline: [/convex/] } } },
 });

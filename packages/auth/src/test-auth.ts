@@ -9,14 +9,16 @@ import type { AuthAdminRun, AuthReplicaSpec as RuntimeSpec } from "@freecorps/em
 import type { AuthAdminHost, SqlDriver } from "@freecorps/ember-server";
 import { authReplicaSpec, authReplicaTables, codegenOptions } from "./codegen.ts";
 import { migrate, replicaJournalDDL, ssoGuardDDL } from "./ddl.ts";
-import { isEmberAuthConfig, resolveAuthConfig, type AuthSession, type EmberAuthConfig } from "./define.ts";
+import { isEmberAuthConfig, resolveAuthConfig, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { organizationGuardDDL } from "./one-member.ts";
+import { appClaimsOf } from "./app-claims.ts";
 import { sessionClaims } from "./options.ts";
 import { sessionSubscriptionOf } from "./session-events.ts";
 import { testCommands } from "./test-commands.ts";
 import { testLimit } from "./test-limits.ts";
 import { taggedId } from "./test-shards.ts";
 import { AuthTestStore } from "./test-store.ts";
+import { guardedClaims, loadAuthConfig, type MissingOption, missingOptions, readingConfig, refuseHoles, tellMissing } from "./test-todos.ts";
 
 type RuntimeEntry = typeof import("@freecorps/ember-runtime/auth-replicas");
 
@@ -51,9 +53,26 @@ export interface CommandSender {
 }
 
 /** `shards`: how many Auth shards, instead of the config's `ember.shards`. */
-export async function openTestAuth({ config, env, now, shards }: { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined }) {
+type TestAuthOptions = { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined };
+async function open(o: TestAuthOptions) {
+  const { config } = o;
   if (!isEmberAuthConfig(config)) throw new Error("@freecorps/ember-auth/test: the default export of ember/auth.config.ts is not a defineAuth(...)");
   const runtime = await runtimeEntry();
+  return readingConfig(config, (missing) => {
+    try {
+      const auth = openOver(config, runtime, o, missing);
+      tellMissing(config, missing);
+      return auth;
+    } catch (e) {
+      // (What a plugin, or `ember.replicate`, lacks may be one of them.)
+      if (missing.length && e instanceof Error && !e.message.includes(missing[0]!.what)) e.message += `\nThis may be because ${missingOptions(missing)}`;
+      throw e;
+    }
+  });
+}
+
+function openOver(config: EmberAuthConfig | EmberAuthFactory, runtime: RuntimeEntry, { env, now, shards }: TestAuthOptions, missing: readonly MissingOption[]) {
+  refuseHoles(resolveAuthConfig(config, env) as EmberAuthConfig, missing);
   const { authReplicaReader, ensureReplicationTables, REPLICATION_TABLE } = runtime;
   const spec = authReplicaSpec(config);
   // As the deploy reads it, without an env: the tables do not depend on one.
@@ -80,10 +99,19 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
   // Never the same twice, as Convex's: rows of one millisecond have an order.
   let last = 0;
   db.function("ember_test_now", () => (last = Math.max(now(), last + 0.001)));
-  const store = new AuthTestStore(sql, options, "ember_test_now", commands.shards > 1 ? taggedId : undefined);
-  const claimsOf = sessionClaims(resolved, true);
+  const store = new AuthTestStore(sql, options, "ember_test_now", commands.shards > 1 ? taggedId : undefined, missing.length ? `. ${missingOptions(missing)}` : "");
+  const appClaims = appClaimsOf(resolved);
+  const claimsOf = sessionClaims(resolved, true, appClaims && guardedClaims(appClaims, { user: store.fieldsOf("user"), session: store.fieldsOf("session") }, missing));
   const events = sessionSubscriptionOf(resolved.ember, "ember/auth.config.ts") !== null;
   const adminLimit = testLimit(runtime.AUTH_ADMIN_DEADLINE_MS, "the call is `Unavailable`");
+  /**
+   * Better Auth never starts on a config with a hole: what is missing may be the hook that refuses. The app may catch this and
+   * answer as if it had been refused, so the call of the test that ran it fails too (`refused`).
+   */
+  let refusal: Error | undefined;
+  const whole = (what: string): void => {
+    if (missing.length) throw (refusal = new Error(`${what} runs through the app's Better Auth, whose hooks and plugins may refuse it, and ${missingOptions(missing)}\nPort them for a test that needs this`));
+  };
   /** The commands told to be waiting: once each. */
   const waiting = new Set<string>();
 
@@ -140,6 +168,7 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
           backoff: (attempts) => runtime.cmdBackoff(attempts),
           apply: async (at, rows) => {
             try {
+              whole("A command of ctx.authCommands");
               const answers = await commands.apply(env, at, shard, rows);
               const last = answers.at(-1);
               const row = rows[answers.length - 1];
@@ -175,6 +204,10 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
           },
           () => new Error(`the Auth shard did not answer within ${runtime.AUTH_ADMIN_DEADLINE_MS} ms`),
         );
+      if (missing.length) {
+        const no = async (): Promise<never> => whole("ctx.authAdmin") as never;
+        return { host: { read: no, write: no }, ended: () => last };
+      }
       const hook = { ...commands, apply: noted(commands.apply), read: noted(commands.read) };
       return { host: runtime.authAdminHost({ env: env as never, hook: hook as never, source, run, spend: () => {}, untimed: true }), ended: () => last };
     },
@@ -197,7 +230,16 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
       const session = store.session(sessionId, userId);
       return session && claimsOf(session as AuthSession);
     },
+    missing: missing.length ? missingOptions(missing) : "",
+    /** The error of a call to Better Auth that did not start, once. */
+    refused(): Error | undefined {
+      const e = refusal;
+      refusal = undefined;
+      return e;
+    },
     close: () => db.close(),
   };
 }
+/** `load`: reads ember/auth.config.ts for it, before any module of the app that may import the file. */
+export const openTestAuth = Object.assign(open, { load: loadAuthConfig });
 export type TestAuth = Awaited<ReturnType<typeof openTestAuth>>;

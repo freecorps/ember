@@ -1,4 +1,5 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { BaseSequencer } from "vitest/node";
 
 // Tests resolve the @freecorps/ember-* workspace packages to their TypeScript sources through the
@@ -22,9 +23,13 @@ export const workerdSourceResolve = {
  * Test options of every config using @cloudflare/vitest-plugin. A Durable Object's timers and alarms go on after the last
  * test, and Vitest sends each console line over the channel that it closes at the end: a line written at that moment
  * fails a run whose tests all passed (`Closing rpc while "onUserConsoleLog" was pending`). Written directly, a line is
- * still in the output, without the heading that names its test.
+ * still in the output, without the heading that names its test. The setup file does the same for the module that each
+ * alarm, fetch or RPC of an object asks Vitest for (`Closing rpc while "resolve" was pending`).
  */
-export const workerdTest = { disableConsoleIntercept: true };
+export const workerdTest = {
+  disableConsoleIntercept: true,
+  setupFiles: [fileURLToPath(new URL("./vitest.workerd-setup.mjs", import.meta.url))],
+};
 
 /**
  * Longest-processing-time-first shard sequencer for Vitest `--shard=i/n`.

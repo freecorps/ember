@@ -27,9 +27,15 @@ export interface TestAuth {
   admin(source: string, run: AuthRun | undefined): { host: AuthAdminHost; ended(): Promise<unknown> };
   call(kind: "query" | "mutation", fn: string, args: unknown): unknown;
   claims(userId: string, sessionId: string): Promise<Record<string, unknown> | null>;
+  refused(): Error | undefined;
+  /** The options that are still to write in the app's config, or "". */
+  missing: string;
   close(): void;
 }
-export type OpenTestAuth = (o: { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined }) => Promise<TestAuth>;
+export type OpenTestAuth = ((o: { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined }) => Promise<TestAuth>) & {
+  /** Loads ember/auth.config.ts, whose `todo()`s are recorded then, and answers its default export. */
+  load(module: () => Promise<unknown>): Promise<unknown>;
+};
 
 /** Real time, whatever fakes the timers later. */
 const [realSetTimeout, realClearTimeout] = [globalThis.setTimeout.bind(globalThis), globalThis.clearTimeout.bind(globalThis)];
@@ -52,6 +58,17 @@ export class AuthOfTest {
     private readonly track: (work: Promise<unknown>) => void,
     private readonly app: () => { triggers: TriggersDefinition | undefined; /** It has `users:sync`. */ profileSync: boolean },
   ) {}
+
+  /** Throws what a call of Better Auth failed with because its config is not whole, also when the app caught it. */
+  check(): void {
+    const e = this.auth.refused();
+    if (e) throw e;
+  }
+
+  /** An error about a copied table (or an index of one) that is not there says what the app's config lacks. */
+  explain(e: Error): void {
+    if (this.auth.missing && /Unknown table "auth:|ndex auth:/.test(e.message) && !e.message.includes(this.auth.missing)) e.message += `. ${this.auth.missing}`;
+  }
 
   get shards(): number {
     return this.auth.shards;
