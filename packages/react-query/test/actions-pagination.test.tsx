@@ -298,6 +298,33 @@ describe("emberPaginatedQuery", () => {
     ember.close();
   });
 
+  it("with maxPages, a cursor refused once and answered since may be refused again", async () => {
+    const { server, ember, wrap } = setup({ defaultShard: "org:acme" });
+    for (let n = 1; n <= 15; n++) server.mutateDirect("org:acme", "notes:add", { tag: "t", n });
+    let q!: UseInfiniteQueryResult<InfiniteData<Page<Note>, string | null>, unknown>;
+    function Feed() {
+      q = useInfiniteQuery({ ...emberPaginatedQuery(api.notes.feed, { tag: "t" }, { numItems: 2 }), maxPages: 2, notifyOnChangeProps: "all" });
+      return null;
+    }
+    wrap(<Feed />);
+    const params = (...want: Array<string | null>) => waitFor(() => expect([q.status, q.fetchStatus, q.data?.pageParams]).toEqual(["success", "idle", want]));
+    const more = () => act(async () => void (await q.fetchNextPage()));
+    await params(null);
+    for (let i = 0; i < 2; i++) await more();
+    await params("14", "12");
+    // Refused by one version of a deploy still going out, then answered: the list goes on past it.
+    index.refuses = "10";
+    await more();
+    await params(null);
+    index.refuses = null;
+    for (let i = 0; i < 3; i++) await more();
+    await params("12", "10");
+    index.refuses = "10";
+    await act(async () => void (await q.refetch()));
+    await params(null);
+    ember.close();
+  });
+
   it("with maxPages and nobody showing it, a refused list keeps its rows and gives the server's error", async () => {
     const { server, ember, queryClient, wrap } = setup({ defaultShard: "org:acme" });
     for (let n = 1; n <= 9; n++) server.mutateDirect("org:acme", "notes:add", { tag: "t", n });
