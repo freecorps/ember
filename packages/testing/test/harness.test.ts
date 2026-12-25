@@ -25,6 +25,7 @@ import {
   type ApiFromModules,
   type FileMetadata,
 } from "@freecorps/ember-server";
+import { STORED_FILE_POLICY } from "@freecorps/ember-server";
 import { emberTest } from "../src/index.ts";
 import { convexTest } from "../src/convex-test.ts";
 
@@ -56,6 +57,12 @@ it("a function that returns nothing answers null, to the test and to an action",
   expect([got, await t.action(api.fns.all)]).toEqual([[null, null, null], [null, null, null]]);
 });
 
+/** `[offset, length]` and what `read` answers; the same list as in packages/runtime/test/files.test.ts. */
+const PARTS: Array<[number[], string]> = [
+  [[0, 11], "hello parts"], [[6, 5], "parts"], [[10, 1], "s"], [[3, 0], ""], [[11, 0], ""],
+  [[6, 6], "ValidationError"], [[12, 0], "ValidationError"], [[-1, 2], "ValidationError"], [[0, -1], "ValidationError"], [[0.5, 1], "ValidationError"], [[0, 2 ** 53], "ValidationError"],
+];
+
 describe("ctx.storage in actions and HTTP actions", () => {
   const schema = defineSchema({
     shards: { org: defineShard({ key: v.string() }) },
@@ -84,6 +91,21 @@ describe("ctx.storage in actions and HTTP actions", () => {
       handler: async (ctx, { id }) => {
         const f = await ctx.storage.get(id);
         return f ? { text: new TextDecoder().decode(await f.arrayBuffer()), size: f.size, sha256: f.sha256, contentType: f.contentType } : null;
+      },
+    }),
+    parts: action({
+      args: { id: v.string(), reads: v.array(v.array(v.number())), remove: v.boolean() },
+      handler: async (ctx, { id, reads, remove }) => {
+        const f = await ctx.storage.open(id);
+        if (!f) return null;
+        const { read, ...about } = f;
+        const got: string[] = [];
+        for (const [offset, length] of reads) got.push(await read(offset!, length!).then((b) => new TextDecoder().decode(b), (e: { code?: string }) => e.code ?? String(e)));
+        if (remove) {
+          await ctx.storage.delete(id);
+          got.push(await read(0, 1).then((b) => `${b.length} byte`, (e: { code?: string; message: string }) => `${e.code}: ${e.message}`));
+        }
+        return { about, got };
       },
     }),
     meta: action({ args: { id: v.string() }, handler: async (ctx, { id }): Promise<FileMetadata | null> => ctx.storage.getMetadata(id) }),
@@ -152,6 +174,20 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.meta, { id: "nope" })).toBeNull();
   });
 
+  it.each(["emberTest", "convexTest"])("open: parts of a file, with the runtime's answers (%s)", async (harness) => {
+    using t = harness === "emberTest" ? emberTest({ schema, modules: { files } }) : convexTest(schema, { files });
+    const text = "hello parts";
+    const id = await t.action(api.files.store, { text, contentType: "text/plain" });
+    const reads = PARTS.map(([p]) => p);
+    const about = { storageId: id, size: 11, sha256: await sha256(text), contentType: "text/plain" };
+    const got = PARTS.map(([, answer]) => answer);
+    expect(await t.action(api.files.parts, { id, reads, remove: false })).toEqual({ about, got });
+    expect(await t.action(api.files.parts, { id, reads: [], remove: true })).toEqual({ about, got: [expect.stringMatching(/^FileChanged: File \S+ was deleted or replaced after ctx\.storage\.open/)] });
+    expect(await t.action(api.files.parts, { id, reads, remove: false })).toBeNull();
+    const raw = await t.action(api.files.store, { text: "raw" });
+    expect(await t.action(api.files.parts, { id: raw, reads: [], remove: false })).toMatchObject({ about: { contentType: "application/octet-stream" } });
+  });
+
   it("advance runs the file GC: a stored file nothing references goes after the grace period, a referenced one stays", async () => {
     using t = emberTest({ schema, modules: { files } });
     const kept = await t.action(api.files.store, { text: "kept" });
@@ -171,11 +207,16 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(url).toMatch(/^http:\/\/ember\.test\/api\/storage\/get\?/);
     const res = await t.fetch(url);
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe("text/markdown");
+    // As the runtime serves it: the type is the uploader's, so what is not on the list of shown types is a download.
+    expect(Object.fromEntries(res.headers)).toMatchObject({ "content-type": "text/markdown", "content-disposition": "attachment", ...STORED_FILE_POLICY });
     expect(await res.text()).toBe("body");
     const dl = await t.fetch((await t.action(api.files.url, { id, download: "notes.md" }))!);
     expect(dl.headers.get("content-disposition")).toContain("notes.md");
-    expect((await t.fetch(url.replace(/sig=[^&]+/, "sig=00"))).status).toBe(403);
+    const refused = await t.fetch(url.replace(/sig=[^&]+/, "sig=00"));
+    expect(refused.status).toBe(403);
+    expect(Object.fromEntries(refused.headers)).toMatchObject(STORED_FILE_POLICY);
+    const text = await t.action(api.files.store, { text: "shown", contentType: "text/plain" });
+    expect((await t.fetch((await t.action(api.files.url, { id: text }))!)).headers.get("content-disposition")).toBeNull();
     await t.advance(8 * 24 * 3600_000);
     expect((await t.fetch(url)).status).toBe(403);
   });
@@ -456,6 +497,69 @@ describe("advance syncs .replicated() tables between jobs", () => {
     await t.action(api.fx.plan, {});
     expect(await t.advance(5000)).toBe(2);
     expect(await t.query(api.fx.seen, {}, { shard: "org:a" })).toEqual([7]);
+  });
+});
+
+describe("what an async t.run writes after its first await reaches the other shards (#656)", () => {
+  const schema = defineSchema({
+    shards: { gym: defineShard({ key: v.string() }) },
+    tables: { prices: defineTable({ plan: v.string(), cents: v.number() }).replicated(), orders: defineTable({ plan: v.string() }) },
+  });
+  const fx = { set: mutation({ args: { cents: v.number() }, handler: (ctx, { cents }) => { for (const p of ctx.db.query("prices").collect()) ctx.db.patch(p._id, { cents }); } }) };
+  const triggers = defineTriggers({ orders: (ctx, c) => void ctx.db.insert("prices", { plan: `of ${String(c.newDoc?.plan)}`, cents: 0 }) });
+  const at = (t: ReturnType<typeof emberTest>, shard?: string) => t.run((ctx) => ctx.db.query("prices").collect().map((p) => `${String(p.plan)} ${String(p.cents)}`), shard ? { shard } : undefined);
+
+  it("a row before and after an await, and one of a trigger", async () => {
+    using t = emberTest({ schema, modules: { fx }, triggers });
+    expect(await at(t, "gym:north")).toEqual([]);
+    await t.syncReplicas(); // (its first copy)
+    await t.run(async (ctx) => {
+      ctx.db.insert("prices", { plan: "monthly", cents: 1 });
+      await Promise.resolve();
+      ctx.db.insert("prices", { plan: "yearly", cents: 2 });
+      await Promise.resolve();
+      ctx.db.insert("orders", { plan: "yearly" });
+      const gone = ctx.db.insert("prices", { plan: "gone", cents: 3 });
+      ctx.db.delete(gone);
+    });
+    expect(await t.syncReplicas()).toBeGreaterThan(0);
+    expect(await at(t, "gym:north")).toEqual(["monthly 1", "yearly 2", "of yearly 0"]);
+    expect(await t.syncReplicas()).toBe(0);
+  });
+
+  it("one that a mutation wrote too, and one that was written while the callback still runs", async () => {
+    using t = emberTest({ schema, modules: { fx } });
+    await at(t, "gym:north");
+    await t.syncReplicas();
+    await t.run(async (ctx) => {
+      await Promise.resolve();
+      const id = ctx.db.insert("prices", { plan: "monthly", cents: 1 });
+      await t.mutation(unsafeRef<"mutation">("fx:set"), { cents: 2 });
+      await t.syncReplicas();
+      expect(await at(t, "gym:north")).toEqual(["monthly 2"]);
+      ctx.db.patch(id, { cents: 3 });
+      await t.syncReplicas();
+      expect(await at(t, "gym:north")).toEqual(["monthly 3"]);
+      await t.mutation(unsafeRef<"mutation">("fx:set"), { cents: 4 });
+    });
+    await t.syncReplicas();
+    expect([await at(t), await at(t, "gym:north")]).toEqual([["monthly 4"], ["monthly 4"]]);
+  });
+
+  it("a callback that fails: what it had written stays, and is sent", async () => {
+    using t = emberTest({ schema, modules: { fx } });
+    await at(t, "gym:north");
+    await t.syncReplicas();
+    await expect(
+      t.run(async (ctx) => {
+        await Promise.resolve();
+        ctx.db.insert("prices", { plan: "monthly", cents: 1 });
+        expect(() => ctx.db.insert("prices", { plan: 1 } as never)).toThrow();
+        throw new Error("closed");
+      }),
+    ).rejects.toThrow("closed");
+    await t.syncReplicas();
+    expect([await at(t), await at(t, "gym:north")]).toEqual([["monthly 1"], ["monthly 1"]]);
   });
 });
 

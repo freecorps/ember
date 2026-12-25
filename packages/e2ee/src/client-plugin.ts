@@ -103,6 +103,7 @@ import { checkLegacyImport, collectLegacyProofs, legacyImportDigest, type Legacy
 import { plaintextAllowed, type LegacyImport, type LinkSigner, type OrgPolicy, type PolicyChange, type VerifiedOrgChain } from "./sigchain.ts";
 import { ktCovers, type KtResult } from "./kt/verify.ts";
 import { blindIndexHooks } from "./blind-index.ts";
+import type { E2eeBlobs } from "./blobs.ts";
 
 /** The org the client enforces: a verified chain (`verifyOrgSigchain`), with Key Transparency when verified with it. */
 export type E2eeVerifiedOrg = Pick<VerifiedOrgChain, "state" | "effectivePolicy" | "status"> & Partial<Pick<VerifiedOrgChain, "policyChange">> & Partial<Pick<KtResult, "ktStatus" | "entry" | "timestamp">>;
@@ -138,6 +139,8 @@ export type E2eeClientOptions = {
   /** Where the keys are (filled by custody / keyboxes). Default: a new one. `lock()` clears it. */
   keyring?: E2eeKeyring;
   provider?: CryptoProvider;
+  /** The encrypted `v.blob()` fields (`e2eeBlobs()` of `@freecorps/ember-e2ee/blobs`): required when the manifest has some. */
+  blobs?: E2eeBlobs;
   /** Decrypted documents kept (LRU): an integer >= 0 (0: none kept between two results). Default 10 000. */
   cacheMaxEntries?: number;
   /**
@@ -262,6 +265,13 @@ const CACHE_LABEL = "ember-e2ee:v1:client-cache";
 const OMIT: unique symbol = Symbol("omit");
 /** Deeper than any stored value (a cycle, or a hostile result built to overflow the stack). */
 const MAX_WALK_DEPTH = 1024;
+/** A document whose envelope (or whose "required" table) says that `fields` are encrypted never has one of them in clear (§2.2.1): nothing authenticates it. */
+const noneInClear = (x: Record<string, unknown>, fields: readonly string[], bodies?: object): void => {
+  // (`bodies`, beside an envelope: the reference to a sealed body, which `E2eeBlobs.merge` checks once it is open.)
+  if (fields.some((f) => x[f] !== undefined && !has(bodies, f))) throw invalidEnvelope("shape");
+};
+const has = (o: object | undefined, k: string): boolean => !!o && Object.hasOwn(o, k);
+
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !(x instanceof Uint8Array) && !Array.isArray(x);
 
 /** The scope key of `<kind>:<doc[field]>` (the server's `scopeKeyOf`): a string, a finite number (not -0) or a bigint. */
@@ -354,7 +364,7 @@ const TRIES = new WeakMap<object, number>();
 /** App args a `retry` opened from a SEALED call: sealed again whatever the policy allows now (`seal` with `force`). */
 const RESEAL = new WeakSet<object>();
 /**
- * Wire args sealed under an id this client generated, and app args opened from a sealed call (`unseal`) or built by a
+ * Wire args this client made, and app args opened from a sealed call (`unseal`) or built by a
  * `retry` → the session they were sealed (or opened) under. `seal` refuses such args under another identity (user,
  * org or chain generation: `E2eeLocked { cancelled }`): one org's fields are never sealed under another org's scope.
  * The same identity unlocked again after a `lock()` is not another one (the same org's keys, scope and shard).
@@ -431,6 +441,8 @@ export class E2eeClient {
   readonly plugin: ClientPlugin;
   /** The manifest it was built with (`_generated/e2ee.js`). */
   readonly manifest: E2eeClientManifest;
+  /** `E2eeClientOptions.blobs`. */
+  readonly blobs: E2eeBlobs | undefined;
   private readonly o: E2eeClientOptions;
   private readonly byPrefix = new Map<string, string>();
   private readonly hosts = new Set<ClientPluginHost>();
@@ -464,6 +476,7 @@ export class E2eeClient {
     if (typeof options !== "object" || options === null || typeof options.manifest !== "object" || options.manifest === null) throw invalidInput("manifest", "type");
     this.o = options;
     this.manifest = options.manifest;
+    const blobs = (this.blobs = options.blobs);
     const max = options.cacheMaxEntries ?? 10_000;
     if (!Number.isSafeInteger(max) || max < 0) throw invalidInput("length", "range");
     this.maxCache = max;
@@ -474,6 +487,7 @@ export class E2eeClient {
     const tables = options.manifest.tables ?? {};
     for (const [name, t] of Object.entries(tables)) {
       if (typeof t?.prefix !== "string" || !Array.isArray(t.wkms) || t.wkms.length === 0 || !Array.isArray(t.fields)) throw invalidInput("manifest", "format");
+      if (t.bodies && !blobs) throw invalidInput("manifest", "mismatch");
       this.byPrefix.set(t.prefix, name);
     }
     for (const [fn, names] of Object.entries(options.manifest.queries ?? {})) {
@@ -497,6 +511,8 @@ export class E2eeClient {
     this.plugin = {
       name: "e2ee",
       attach: (host) => void this.hosts.add(host),
+      // The key of a body leaves in no call's clear args.
+      ...(blobs && { queryArgs: blobs.outgoing, actionArgs: blobs.outgoing }),
       mutationArgs: (args, call) => self.seal(args, call),
       ownsArgs: (args) => RESEALED.has(args),
       restoredArgs: (wire, call) => self.restored(wire, call),
@@ -713,6 +729,7 @@ export class E2eeClient {
     this.gen++;
     for (const e of this.cache.values()) zeroBytes(e.fields);
     this.cache.clear();
+    this.blobs?.lock();
     this.inflight.clear();
     this.memo = new WeakMap();
   }
@@ -802,7 +819,7 @@ export class E2eeClient {
     const hit = sealed && t ? this.doc(x, t.name, t.t, w) : undefined;
     if (!sealed && t) {
       // A "required" table never holds an encrypted field in clear: such a document is the server's forgery.
-      if (t.t.mode === "required" && t.t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
+      if (t.t.mode === "required") noneInClear(x, t.t.fields);
       if (!INTERNAL.has(x)) INTERNAL.set(x, { meta: Object.freeze({ encrypted: false, mode: "plaintext", table: t.name, verified: false }) });
       if (this.verify && this.verifyPlain(x, t.name, t.t) === false) return OMIT;
     }
@@ -813,24 +830,25 @@ export class E2eeClient {
     // `_e2ee` is skipped only as an envelope: opened above (a table of the manifest) or valid (another table's, shown
     // as it is). Anything else under that key is clear data like the rest.
     const env = hit !== undefined || (sealed && isE2eeEnvelope(x._e2ee));
+    const bodies = hit && t?.t.bodies;
     const q = w.q;
     if (q) {
       const own = !sealed && t?.t.mode === "optional" && q.listed.has(t.name) ? t.t.fields : undefined;
-      if (Object.keys(x).some((k) => q.req.has(k) && x[k] !== undefined && !own?.includes(k))) throw invalidEnvelope("shape");
+      if (Object.keys(x).some((k) => q.req.has(k) && x[k] !== undefined && !own?.includes(k) && !has(bodies, k))) throw invalidEnvelope("shape");
     }
     // Every clear field, walked the same way (a sealed document nested in one is opened, a forged one refused).
     const clear: unknown[] = [];
     let changed = false;
     for (const k of Object.keys(x)) {
       if (env && k === "_e2ee") continue;
-      const v = this.walk(x[k], w, d + 1);
+      const v = has(bodies, k) ? x[k] : this.walk(x[k], w, d + 1);
       if (v !== x[k]) changed = true;
       clear.push(k, v === OMIT ? null : v);
     }
     if (hit) {
       // A miss anywhere in this pass: its value is never handed out (the second pass builds it).
       if (!hit.e || w.misses?.size) return x;
-      return this.output(x, hit.e, hit.key, hit.ctx, hit.env, clear);
+      return this.output(x, hit.e, hit.key, hit.ctx, hit.env, clear, bodies);
     }
     if (!changed) return x;
     const out = ownObject(clear);
@@ -850,8 +868,7 @@ export class E2eeClient {
     const gen = w.gen;
     if (!s || gen !== this.gen) throw locked(gen !== this.gen ? "cancelled" : "locked");
     const env = parseEnvelope(x._e2ee);
-    // A sealed document never carries an encrypted field in clear (§2.2.1): the envelope would not authenticate it.
-    if (t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
+    noneInClear(x, t.fields, t.bodies);
     const docId = x._id as string;
     const ctx: E2eeDocContext = { shard: w.call.shard, table, docId };
     const scope = this.expectedScope(t, x, s);
@@ -952,12 +969,13 @@ export class E2eeClient {
    * `{ ...doc without _e2ee, ...fields }` with its meta (the same object while nothing it shows changed). `clear`:
    * the document's clear fields as walked (key, value, key, value…).
    */
-  private output(x: Record<string, unknown>, e: Entry, key: string, ctx: E2eeDocContext, env: E2eeEnvelope, clear: unknown[]): Record<string, unknown> | typeof OMIT {
+  private output(x: Record<string, unknown>, e: Entry, key: string, ctx: E2eeDocContext, env: E2eeEnvelope, clear: unknown[], bodies: E2eeClientTable["bodies"]): Record<string, unknown> | typeof OMIT {
     const m = this.memo.get(x);
     // A memoized "member" is reused only while its KT head is still fresh.
     if (m && m.key === key && m.rev === this.rev && m.clear.length === clear.length && m.clear.every((v, i) => v === clear[i]) && (!INTERNAL.get(m.out)?.meta.verified || this.ktFresh())) return m.out;
     const rest = ownObject(clear);
     if (e.missing) {
+      for (const k in bodies) delete rest[k];
       // `onKeyMissing: "omit"`: the document without its encrypted fields, not verified.
       INTERNAL.set(rest, { meta: Object.freeze({ encrypted: true, mode: env.wkm === "scope-aes-gcm" ? "e2ee" : "zero-access", table: e.table, scope: env.scope, epoch: env.epoch, wkm: env.wkm, verified: false }) });
       return rest;
@@ -966,6 +984,7 @@ export class E2eeClient {
     const chainGen = e.historical ?? this.session?.chainGen;
     if (this.verify && this.verify({ table: e.table, doc: rest, fields: e.fields, encrypted: true, scope: e.scope, epoch: e.epoch, ...(chainGen !== undefined ? { chainGen } : {}), currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf(chainGen) }) === false) return OMIT;
     const out = { ...rest, ...e.fields };
+    if (bodies) this.blobs!.merge(out, x, e.fields, env.bodies, bodies, { ...e, chainGen: chainGen! });
     const provenance = this.provenance(e);
     INTERNAL.set(out, {
       meta: Object.freeze({ encrypted: true, mode: e.wkm === "scope-aes-gcm" ? "e2ee" : "zero-access", table: e.table, scope: e.scope, epoch: e.epoch, wkm: e.wkm, provenance, verified: provenance === "member" }),
@@ -1064,14 +1083,16 @@ export class E2eeClient {
   /** The plugin's `mutationArgs` (see the module comment). */
   seal(args: Record<string, unknown>, call: ClientPluginCall, force = false): ClientPluginMutation {
     const f = this.o.manifest.functions[call.fn];
+    // In clear only what has no body's key in it (without `blobs` there are none).
+    const inClear = (x: Record<string, unknown>) => (this.blobs?.outgoing(x), x);
     // Not an E2EE mutation.
-    if (!f) return { wireArgs: args };
+    if (!f) return { wireArgs: inClear(args) };
     const t = this.o.manifest.tables[f.table];
     if (!t) throw invalidInput("manifest", "mismatch");
     if (Object.hasOwn(args, "_e2ee")) {
       // Sealed by the app itself: only a valid envelope with nothing of it in clear beside it (never plaintext out).
-      if (!isE2eeEnvelope(args._e2ee) || f.fields.some((k) => args[k] !== undefined)) throw invalidInput("envelope", "format");
-      return { wireArgs: args };
+      if (!isE2eeEnvelope(args._e2ee) || !this.sealedOnly(args, f.fields, t)) throw invalidInput("envelope", "format");
+      return { wireArgs: inClear(args) };
     }
     const s = this.session;
     if (!s) throw locked("locked");
@@ -1086,23 +1107,26 @@ export class E2eeClient {
       plain[f.id] = docId = newDocId(t.prefix, this.o.now ?? Date.now);
       tries = TRIES.get(args) ?? 0;
     }
-    const mine = (w: Record<string, unknown>) => (tries === undefined || (TRIES.set(w, tries), ORIGIN.set(w, s)), w);
+    const mine = (w: Record<string, unknown>) => (ORIGIN.set(w, s), tries === undefined || TRIES.set(w, tries), w);
     // (`force`: `reseal`, or a `retry` of a sealed call, never turns a sealed call into one in clear, whatever the
     // policy allows now.)
-    if (!force && !RESEAL.has(args) && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(plain), optimisticArgs: plain };
+    if (!force && !RESEAL.has(args) && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(inClear(plain)), optimisticArgs: plain };
     if (f.id === undefined) throw invalidInput("id", "type");
     // This plugin seals with the scope key: a zero-access-only table is written by the app (`sealToPublicKey`).
     if (!t.wkms.includes("scope-aes-gcm")) throw invalidInput("mode", "mismatch");
     if (typeof docId !== "string" || this.table({ _id: docId })?.name !== f.table) throw invalidInput("id", "format");
     const scope = this.expectedScope(t, plain, s);
     if (scope === undefined) throw invalidInput("scope", "type");
+    const epochNow = () => s.org.state.scopes.get(scope)?.epoch ?? 0;
+    const taken = t.bodies && this.blobs!.take(plain, f.fields, t.bodies, { chainGen: s.chainGen, scope, epoch: epochNow(), wkm: "scope-aes-gcm" }, this.o.provider);
     const fields: Record<string, unknown> = {};
     const wire: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(plain)) {
+    for (const [k, v] of Object.entries(taken?.rest ?? plain)) {
       if (f.fields.includes(k)) {
         if (v !== undefined) fields[k] = v;
       } else wire[k] = v;
     }
+    inClear(wire);
     // ONE snapshot, the canonical copy of what an open returns: its files go in `_e2ee.files`, every attempt seals it
     // and it is the cache entry of the writer's own envelope (the app changing its args meanwhile changes none).
     const canonical = encodeJsonStable(fields);
@@ -1111,7 +1135,7 @@ export class E2eeClient {
     for (const [k, shape] of Object.entries(t.files ?? {})) filesIn(shape, opened[k], files);
     const ctx: E2eeDocContext = { shard: call.shard, table: f.table, docId };
     const gen = this.gen;
-    const missing = () => fail("E2eeKeyMissing", { scope, epoch: s.org.state.scopes.get(scope)?.epoch ?? 0, wkm: "scope-aes-gcm" });
+    const missing = () => fail("E2eeKeyMissing", { scope, epoch: epochNow(), wkm: "scope-aes-gcm" });
     // Last: between taking the seal key and the attempt that zeroizes it only the first extras run (zeroized on a throw).
     const first = this.keyring.sealKey(s.org, scope);
     if (!first) throw missing();
@@ -1131,13 +1155,15 @@ export class E2eeClient {
     const sealOnce = async (sk: { epoch: number; key: E2eeSealKey }): Promise<Record<string, unknown> | null> => {
       try {
         const extras = sk === first ? firstExtras : extrasFor(sk.epoch);
-        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields: opened, files, ...(this.o.provider ? { provider: this.o.provider } : {}) });
+        const b = await taken?.ready;
+        const all = b ? freeze({ ...opened, ...b.fields }) : opened;
+        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields: all, files, ...(b?.ids && { bodies: b.ids }), ...(this.o.provider ? { provider: this.o.provider } : {}) });
         // ---- synchronous section: a lock while sealing drops the call (nothing is sent nor cached); a verification
         // that rotated the scope meanwhile (a member removed) sends nothing under the old epoch: sealed again.
         if (gen !== this.gen || this.session !== s) throw locked("cancelled");
         if (s.org.state.scopes.get(scope)?.epoch !== sk.epoch) return null;
-        this.put(cacheKey(ctx, env), { fields: opened, wkm: env.wkm, scope, epoch: sk.epoch, table: f.table, docId: id, digest: legacyImportDigest(env), seen, gen });
-        return mine({ ...wire, ...extras, _e2ee: env });
+        this.put(cacheKey(ctx, env), { fields: all, wkm: env.wkm, scope, epoch: sk.epoch, table: f.table, docId: id, digest: legacyImportDigest(env), seen, gen });
+        return mine({ ...wire, ...extras, ...b?.wire, _e2ee: env });
       } finally {
         zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey);
       }
@@ -1167,7 +1193,12 @@ export class E2eeClient {
         : s.org.state.scopes.get(scope)?.epoch === (w._e2ee as E2eeEnvelope).epoch
           ? undefined
           : sealNow();
-    return { wireArgs: sealNow(), optimisticArgs: plain, confirm };
+    return { wireArgs: sealNow(), optimisticArgs: taken?.shown ?? plain, confirm };
+  }
+
+  /** Whether sealed args have none of `fields` in clear (`bodies`: the sealed bytes of one that the envelope names). @internal */
+  sealedOnly(args: Record<string, unknown>, fields: readonly string[], t: E2eeClientTable): boolean {
+    return this.blobs ? this.blobs.isSealed(args, fields, t.bodies) : fields.every((k) => args[k] === undefined);
   }
 
   /**
@@ -1201,9 +1232,9 @@ export class E2eeClient {
   /**
    * The args a sealed call was made of: its envelope opened with its own epoch's key (what the open expects comes from
    * the manifest and the session, as on read) and the wire's other args (no `_bi_*`). `current`: undefined when the
-   * envelope is already under the scope's current epoch.
+   * envelope is already under the scope's current epoch. A body is its descriptor. @internal
    */
-  private async unseal(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, current = false): Promise<{ plain: Record<string, unknown>; fields: Record<string, unknown> } | undefined> {
+  async unseal(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, current = false): Promise<{ plain: Record<string, unknown>; fields: Record<string, unknown> } | undefined> {
     const f = this.o.manifest.functions[call.fn];
     const t = f && this.o.manifest.tables[f.table];
     const env = wireArgs?._e2ee;
@@ -1225,6 +1256,7 @@ export class E2eeClient {
     const plain: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(wireArgs)) if (k !== "_e2ee" && !k.startsWith("_bi_")) plain[k] = v;
     ORIGIN.set(plain, s);
+    if (t.bodies) this.blobs!.carry(wireArgs, opened.fields, t.bodies);
     return { plain: Object.assign(plain, opened.fields), fields: opened.fields };
   }
 
@@ -1237,6 +1269,11 @@ export class E2eeClient {
     if (typeof wireArgs !== "object" || wireArgs === null || !TRIES.has(wireArgs)) return undefined;
     const s = ORIGIN.get(wireArgs);
     return s ? { userId: s.userId, orgId: s.orgId, chainGen: s.chainGen } : undefined;
+  }
+
+  /** The org whose keys `wireArgs` were made under; undefined for args the app sealed, or not of this session. @internal */
+  orgOf(wireArgs: object): string | undefined {
+    return ORIGIN.get(wireArgs)?.orgId;
   }
 
   /**
@@ -1358,19 +1395,34 @@ export class E2eeClient {
 
   /**
    * Opens a document shared with this user through a grant (`openSharedItem`): handed out like a decoded document,
-   * with `provenance: "grant"` (never `"member"`: a DEK holder can write a payload that opens this way).
+   * with `provenance: "grant"` (never `"member"`: a DEK holder can write a payload that opens this way). `doc` is the
+   * row as the server sent it, not a document that was decoded: an encrypted field of the table in clear is refused, and
+   * so are an `_id` that is not `input.item`'s, a scope field that does not give the envelope's scope, and the reference to a
+   * body whose key is not in the envelope. Every other
+   * clear field is the server's word. The table (`input.item.table`) has to be one of the manifest.
    */
   async openShared<T extends Record<string, unknown> = Record<string, unknown>>(doc: Record<string, unknown>, input: OpenSharedItemInput): Promise<T> {
     const gen = this.gen;
     if (!this.session) throw locked("locked");
+    const { tables } = this.o.manifest;
+    if (!Object.hasOwn(tables, input.item?.table)) throw invalidInput("manifest", "mismatch");
+    const t = tables[input.item.table]!;
+    // (A copy, taken before the wait: what was checked is what is handed out.)
+    const { _e2ee, ...rest } = doc;
+    noneInClear(rest, t.fields, t.bodies);
+    if (rest._id !== undefined && rest._id !== input.item.docId) throw invalidEnvelope("shape");
     const opened = await openSharedItem<T>(input);
     // ---- synchronous section.
     if (gen !== this.gen || !this.session) {
       zeroBytes(opened.fields);
       throw locked("cancelled");
     }
-    const { _e2ee: _drop, ...rest } = doc;
+    if (typeof t.scope === "object" && rest[t.scope.field] !== undefined && this.expectedScope(t, rest, this.session) !== opened.scope) {
+      zeroBytes(opened.fields);
+      throw invalidEnvelope("scope");
+    }
     const out = { ...rest, ...opened.fields } as T;
+    if (t.bodies) this.blobs!.merge(out, rest, opened.fields, (_e2ee as Partial<E2eeEnvelope> | undefined)?.bodies, t.bodies, { ...opened, chainGen: this.session.chainGen, wkm: "scope-aes-gcm" });
     INTERNAL.set(out, { meta: Object.freeze({ encrypted: true, mode: "e2ee", table: input.item.table, scope: opened.scope, epoch: opened.epoch, provenance: "grant", verified: false }) });
     return out;
   }

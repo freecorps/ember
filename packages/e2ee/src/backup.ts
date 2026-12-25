@@ -25,8 +25,9 @@
  * ## Inside (the plaintext stream, cut into chunks)
  * Records `u8 type ‖ u32 len ‖ payload`: `ENTRY` (canonical JSON: index, kind, name, contentType?), `DATA` (≤ 64 KiB
  * each), `END`, then one `MANIFEST` and one `SIGNATURE`, and nothing after. Entries are `rows` (a table: NDJSON lines
- * `{ id, fields, files? }` in Ember's tagged JSON) or `file` (a `FileId`'s bytes: the R2 object; streaming encrypted R2
- * files is PR 8, this is the entry interface). The manifest (canonical JSON, signed) holds the format version, the
+ * `{ id, fields, files?, bodies? }` in Ember's tagged JSON) or `file` (a `FileId`'s bytes: the R2 object; streaming encrypted R2
+ * files is PR 8, this is the entry interface). The content of a row's `v.blob()` fields is in the row, in their place, and
+ * `bodies` names them: `addRows` gets it through `openBody`, or refuses the row. The manifest (canonical JSON, signed) holds the format version, the
  * backup id, the header's SHA-256, the timestamp, the app's schema version, the counts and, per entry, its kind, name,
  * size, row count and SHA-256. The signature is the exporter's Ed25519 key (Ed25519 + ML-DSA-65 with `pq-hybrid`):
  * their Master Identity Key or an active device key, context `"ember-e2ee:v1:backup-manifest"`.
@@ -37,8 +38,10 @@
  * order, and that every `FileId` a row names is a file entry (integrity of `FileId`s). `restoreBackup` does that, then
  * reads the source AGAIN and hands each entry to the sink, committing it only after its hash matched the verified
  * manifest (a source that changed between the passes fails before the changed entry is committed). `resealRow` seals
- * a restored row for its destination `(shard, table, scope, epoch)` with the row's `files` bound in the AAD.
+ * a restored row for its destination `(shard, table, scope, epoch)` with the row's `files` bound in the AAD, and each of its
+ * bodies under a new key.
  */
+import { EmberError } from "@freecorps/ember-server";
 import { encodeJsonStable, parseValue } from "@freecorps/ember-values";
 import { codecGuard, decodeLabeled, encodeLabeled, type Kind } from "./codec.ts";
 import { commitLabels, commitment, committingKeys, type CommitKeys } from "./commit.ts";
@@ -49,6 +52,7 @@ import { hkdf, sha256 } from "./crypto/hkdf.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import { checkScryptLimits, decodeScryptParams, encodeScryptParams, newScryptParams, SCRYPT_DEFAULTS, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
+import { bodyBytes, bodyId, isBodyRef, isContent, sealBody } from "./body-core.ts";
 import { sealEnvelope, type E2eeSealKey } from "./envelope-crypto.ts";
 import type { E2eeEnvelope } from "./envelope.ts";
 import { assertBytes, backupInvalid, cryptoFailed, decryptFailed, guardAsync, invalidInput, isOwnErrorCode } from "./errors.ts";
@@ -74,8 +78,16 @@ const TAG = 16;
 export type BackupMode = "encrypted" | "plaintext";
 /** What keys an encrypted backup: the Recovery Key, or a passphrase chosen at export. */
 export type BackupKey = { recoveryKey: Uint8Array } | { passphrase: string; scrypt?: { N?: number; r?: number; p?: number }; scryptLimits?: ScryptLimitOverrides; runner?: ScryptRunner };
-/** One row of a `rows` entry: a document's id, its fields in clear, and the `FileId`s they reference. */
-export type BackupRow = { id: string; fields: Record<string, unknown>; files?: string[] };
+/**
+ * One row of a `rows` entry: a document's id, its fields in clear, and the `FileId`s they reference. `bodies`: which of its
+ * fields are a `v.blob()`; `fields` has their content (a string or bytes).
+ */
+export type BackupRow = { id: string; fields: Record<string, unknown>; files?: string[]; bodies?: string[] };
+/**
+ * The content of a document's `v.blob()` field, for `addRows`. `body`: what the document has there, an `E2eeBody` (open it with
+ * `openBody` of `/blobs`) or, in clear, `{ id, size }`.
+ */
+export type BackupOpenBody = (body: { readonly id: string; readonly size: number }, of: { id: string; field: string }) => string | Uint8Array | Promise<string | Uint8Array>;
 export type BackupEntryKind = "rows" | "file";
 export type BackupManifestEntry = { kind: BackupEntryKind; name: string; size: number; sha256: string; rows?: number; contentType?: string };
 export type BackupManifest = {
@@ -92,6 +104,31 @@ export type BackupManifest = {
 };
 /** The event a plaintext export records (the app writes it to `audit.log` in `onPlaintextExport`). */
 export type PlaintextExportEvent = { type: "e2ee.backup.plaintext_export"; backupId: string; userId: string; createdAt: number; schemaVersion: string };
+
+/** `bodies` of a row, undefined when it has none, null when it is not what a backup has. */
+const namesIn = ({ bodies, fields }: Partial<BackupRow>): string[] | undefined | null =>
+  bodies === undefined || (Array.isArray(bodies) && new Set(bodies).size === bodies.length && bodies.every((f) => typeof f === "string" && Object.hasOwn(Object(fields), f) && isContent(fields![f]))) ? bodies : null;
+const STORAGE_ID = /^_storage_[0-9A-HJKMNP-TV-Z]{26}$/;
+/** Whether a document's field is a `v.blob()`: a sealed body, one that is not sent yet, or the reference of one in clear. */
+const blobIn = (x: unknown): "sealed" | "pending" | "clear" | undefined => {
+  if (typeof x !== "object" || x === null) return undefined;
+  const { sealed, fid, pending, size, text } = x as Record<string, unknown>;
+  if (typeof sealed === "object" && sealed !== null && fid instanceof Uint8Array && fid.length === 16) return "sealed";
+  if (typeof pending === "string" && typeof size === "number" && typeof text === "boolean") return "pending";
+  return isBodyRef(x) && STORAGE_ID.test(x.id) ? "clear" : undefined;
+};
+
+/** The path of a `v.blob()` anywhere in `x`: an array, an object or a record may have one in clear. `files`: ids that are a `v.file()`. */
+const blobBelow = (x: unknown, path: string, files: readonly string[]): string | undefined => {
+  if (typeof x !== "object" || x === null || ArrayBuffer.isView(x)) return undefined;
+  const what = blobIn(x);
+  if (what) return what === "clear" && files.includes((x as { id: string }).id) ? undefined : path;
+  for (const [k, y] of Object.entries(x)) {
+    const at = blobBelow(y, Array.isArray(x) ? `${path}[${k}]` : `${path}.${k}`, files);
+    if (at) return at;
+  }
+  return undefined;
+};
 
 type Header = { mode: BackupMode; backupId: Bytes; kdf: string; chunkSize: number; createdAt: number; kc?: Bytes };
 
@@ -179,12 +216,22 @@ export type CreateBackupInput = {
 
 export interface BackupWriter {
   readonly backupId: string;
-  /** A table's rows (each `{ id, fields, files? }`; `files`: the `FileId`s the fields reference). */
-  addRows(table: string, rows: Iterable<BackupRow> | AsyncIterable<BackupRow>): Promise<void>;
+  /**
+   * A table's rows (each `{ id, fields, files? }`; `files`: the `FileId`s the fields reference). A `v.blob()` field is written with
+   * its content, which `openBody` gives. Without it, or when what it gives is not as long as the document says, the row is refused
+   * (`ValidationError` with its id and field): a backup never leaves a body out in silence. A `v.blob()` inside an array, an object or
+   * a record is refused with its path: a backup has no place for its content. (`{ id, size }` with the id of a `v.file()` that is in
+   * the row's `files` is none.)
+   */
+  addRows(table: string, rows: Iterable<BackupRow> | AsyncIterable<BackupRow>, o?: { openBody?: BackupOpenBody }): Promise<void>;
   /** A file's bytes under its `FileId`. */
   addFile(fileId: string, data: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>, o?: { contentType?: string }): Promise<void>;
-  /** Writes the manifest and its signature, and the last chunk. */
-  finish(): Promise<BackupManifest>;
+  /**
+   * Writes the manifest and its signature, and the last chunk. Refused (`ValidationError` with the file and its row) while a row's
+   * `files` name one that `addFile` was not given: add it and call this again, or say `externalFiles` for files that are kept
+   * elsewhere (the reader then has to say it too).
+   */
+  finish(o?: { externalFiles?: boolean }): Promise<BackupManifest>;
   /**
    * Gives up: wipes the signing key and the backup keys this writer holds, right away, and makes it unusable. What
    * was already handed to `sink` is an unfinished backup (no manifest, no signature: an import refuses it); discard
@@ -271,6 +318,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   let aborted = false;
   /** Whether the current operation changed the output (buffered or emitted bytes). */
   let touched = false;
+  /** The files that rows name, each with the first row that does. */
+  const referenced = new Map<string, string>();
   const wipe = () => {
     zeroize(signerSecret, keys?.encKey, keys?.commitKey);
     for (const p of parts) zeroize(p);
@@ -360,8 +409,10 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
 
   return {
     backupId: base64url(backupId),
-    addRows: (table, it) =>
-      guardBusy(() =>
+    addRows: async (table, it, opts = {}) => {
+      // (Said by name, and what `openBody` threw as it was: `guardBusy` would replace both.)
+      let refused: { e: unknown } | undefined;
+      await guardBusy(() =>
         entry("rows", table, undefined, async (data) => {
           let n = 0;
           let batch: Uint8Array[] = [];
@@ -377,11 +428,41 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           for await (const r of it as AsyncIterable<BackupRow>) {
             alive();
             if (typeof r !== "object" || r === null || typeof r.id !== "string" || typeof r.fields !== "object" || r.fields === null) throw invalidInput("entry", "format");
+            const fields = { ...r.fields };
+            const names = namesIn(r);
+            if (names === null) throw invalidInput("entry", "format");
+            const bodies = new Set(names);
+            const no = (field: string, why: string): never => {
+              throw (refused = { e: new EmberError("ValidationError", `e2ee: ${field} of ${r.id} ${why}`) }).e;
+            };
             if (r.files !== undefined && (!Array.isArray(r.files) || r.files.some((f) => typeof f !== "string"))) throw invalidInput("entry", "format");
-            const line = encodeJsonStable({ id: r.id, fields: r.fields, ...(r.files && r.files.length ? { files: [...new Set(r.files)].sort() } : {}) });
+            const files = r.files ?? [];
+            for (const [f, x] of Object.entries(r.fields)) {
+              if (bodies.has(f)) continue;
+              const at = blobBelow(x, f, files);
+              if (at && at !== f) no(at, "is a v.blob() inside another value, whose content a backup does not take: leave it out of the row, or move it to a field of the document");
+              const what = at && blobIn(x);
+              // (Its key, or its id, without its bytes would be a backup that cannot give it back.)
+              if (what === "pending") no(f, "is a v.blob() that is not sent yet: back the document up once it is");
+              if (!what) continue;
+              if (!opts.openBody) no(f, "is a v.blob(): pass addRows an openBody, which gives its content");
+              const { id, size, text } = x as { id: string; size: number; text?: boolean };
+              const content = await (async () => opts.openBody!(x as never, { id: r.id, field: f }))().catch((e: unknown) => {
+                throw (refused = { e }).e;
+              });
+              alive();
+              if (!isContent(content) || bodyBytes(content).length !== size || (text !== undefined && text !== (typeof content === "string"))) no(f, `is not what openBody gave for it (${id})`);
+              fields[f] = content;
+              bodies.add(f);
+            }
+            const line = encodeJsonStable({ id: r.id, fields, ...(files.length ? { files: [...new Set(files)].sort() } : {}), ...(bodies.size ? { bodies: [...bodies].sort() } : {}) });
             const b = utf8(line + "\n");
             // What the importer accepts (a row's bytes, newline excluded): never a backup it would refuse.
-            if (b.length - 1 > BACKUP_LIMITS.rowLine) throw invalidInput("entry", "length");
+            if (b.length - 1 > BACKUP_LIMITS.rowLine) {
+              if (bodies.size) no([...bodies].join(", "), "is more than one row of a backup takes (16 MiB as JSON)");
+              throw invalidInput("entry", "length");
+            }
+            for (const f of files) if (!referenced.has(f)) referenced.set(f, `${r.id} of ${table}`);
             batch.push(b);
             batchLen += b.length;
             if (batchLen >= BACKUP_LIMITS.dataRecord) await flush();
@@ -392,7 +473,10 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           rows += n;
           return n;
         }),
-      ),
+      ).catch((e: unknown) => {
+        throw refused ? refused.e : e;
+      });
+    },
     addFile: (fileId, src, opts = {}) =>
       guardBusy(() =>
         entry("file", fileId, opts.contentType, async (data) => {
@@ -408,8 +492,13 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           return undefined;
         }),
       ),
-    finish: () =>
-      guardBusy(async () => {
+    finish: async (f = {}) => {
+      // (Before anything is written: the file can still be added.)
+      if (!done && !busy && !failed && f.externalFiles !== true) {
+        const added = new Set(entries.flatMap((e) => (e.kind === "file" ? [e.name] : [])));
+        for (const [file, row] of referenced) if (!added.has(file)) throw new EmberError("ValidationError", `e2ee: file ${file}, which ${row} names, is not in the backup: add it with addFile, or say externalFiles when it is kept elsewhere`);
+      }
+      return guardBusy(async () => {
         const manifest: BackupManifest = {
           v: 1,
           backupId: base64url(backupId),
@@ -434,7 +523,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         done = true;
         zeroize(signerSecret, keys?.encKey, keys?.commitKey);
         return manifest;
-      }),
+      });
+    },
     abort: () => {
       if (done || failed) return;
       failed = true;
@@ -650,6 +740,7 @@ async function readPass(o: ReadBackupInput, r: Reader, hooks: SinkHooks | null, 
       if (!Array.isArray(x.files) || x.files.some((f) => typeof f !== "string")) throw backupInvalid("format");
       for (const f of x.files) referenced.add(f);
     }
+    if (namesIn(x) === null) throw backupInvalid("format");
     e.rows++;
   };
   const feedRows = (e: EntryState, b: Uint8Array) => {
@@ -912,10 +1003,30 @@ export function parseRows(bytes: Uint8Array): BackupRow[] {
 
 /**
  * Seals a restored row for its destination: the same id (or `docId`), the fields encrypted for `(shard, table,
- * scope, epoch)` under `key`, and its `files` bound in the AAD (the `FileId`s stay what they were).
+ * scope, epoch)` under `key`, and its `files` bound in the AAD (the `FileId`s stay what they were). A row with `bodies` needs
+ * `chainGen` (the generation of the org's chain that `key` is of): each body is sealed under a new key, and comes in `bodies`, by
+ * field, to be written beside `_e2ee` in the same call.
  */
-export async function resealRow(row: BackupRow, dest: { shard: string; table: string; scope: string; epoch: number; key: E2eeSealKey; docId?: string; provider?: CryptoProvider }): Promise<{ id: string; _e2ee: E2eeEnvelope }> {
+export async function resealRow(
+  row: BackupRow,
+  dest: { shard: string; table: string; scope: string; epoch: number; key: E2eeSealKey; chainGen?: number; docId?: string; provider?: CryptoProvider },
+): Promise<{ id: string; _e2ee: E2eeEnvelope; bodies?: Record<string, Uint8Array> }> {
+  const { shard, table, scope, epoch, key, chainGen } = dest;
   const docId = dest.docId ?? row.id;
-  const env = await sealEnvelope({ doc: { shard: dest.shard, table: dest.table, docId }, scope: dest.scope, epoch: dest.epoch, key: dest.key, fields: row.fields, ...(row.files ? { files: row.files } : {}), ...(dest.provider ? { provider: dest.provider } : {}) });
-  return { id: docId, _e2ee: env };
+  const provider = dest.provider ? { provider: dest.provider } : {};
+  const names = namesIn(row);
+  if (names === null) throw invalidInput("entry", "format");
+  if (names?.length && !Number.isSafeInteger(chainGen)) throw new EmberError("ValidationError", "e2ee: resealRow needs `chainGen` for a row with a v.blob()");
+  const fields = { ...row.fields };
+  const bodies: Record<string, Uint8Array> = {};
+  const ids: Record<string, string> = {};
+  for (const f of names ?? []) {
+    const x = fields[f] as string | Uint8Array;
+    const { d, bytes } = await sealBody(bodyBytes(x), typeof x === "string", { chainGen: chainGen!, scope, epoch, wkm: key.wkm }, dest.provider);
+    fields[f] = d;
+    bodies[f] = bytes;
+    ids[f] = bodyId(d.fid);
+  }
+  const env = await sealEnvelope({ doc: { shard, table, docId }, scope, epoch, key, fields, ...(row.files ? { files: row.files } : {}), ...(names?.length ? { bodies: ids } : {}), ...provider });
+  return { id: docId, _e2ee: env, ...(names?.length ? { bodies } : {}) };
 }

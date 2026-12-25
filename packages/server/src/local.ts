@@ -226,6 +226,11 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
       throw unsupported("ctx.storage");
     },
   };
+  const blobs = {
+    url: () => {
+      throw unsupported("ctx.blobs");
+    },
+  };
   const identity = o.identity ?? null;
   // Component calls need the component's tables and code, which a replica does not have.
   const runQuery = () => {
@@ -249,7 +254,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
   const user = (): never => {
     throw unsupported("ctx.auth.user");
   };
-  const ctx = { db, auth: authApi(identity, undefined, user), fail: failApi(fn), now: o.now ?? Date.now(), storage, scheduler, runQuery, meta };
+  const ctx = { db, auth: authApi(identity, undefined, user), fail: failApi(fn), now: o.now ?? Date.now(), storage, blobs, scheduler, runQuery, meta };
   // `authorize` (a query whose result is shared by every authorized caller) runs first here too: same outcome.
   if (fn.authorize) {
     const { authorize } = fn;
@@ -265,7 +270,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
     throw new EmberError("AsyncHandler", "query handlers must be synchronous");
   }
   if (fn.returns) {
-    const rr = validate(fn.returns, value, { tableOfId, acceptId });
+    const rr = validate(fn.returns, value, { tableOfId, acceptId, blobs: "reference" });
     if (!rr.ok) throw new EmberError("ValidationError", `Invalid return value: ${rr.path}: ${rr.message}`, { path: rr.path });
   }
   return { value, readSet };
@@ -347,7 +352,7 @@ export function documentsIn(m: SchemaManifest, value: unknown, max = 100_000, fo
 
 function isDocumentOf(shape: Shape, x: Record<string, unknown>): boolean {
   const { _id, _creationTime, ...fields } = x;
-  return validate(shape, fields).ok;
+  return validate(shape, fields, { blobs: "reference" }).ok;
 }
 
 // ------------------------------------------------------------------------------------------------ local SQLite

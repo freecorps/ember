@@ -22,6 +22,8 @@ import type { ForeignIds } from "./foreignIds.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
+import { bodyAt, checkBodies, keptBodies } from "./e2ee-bodies.ts";
+import { blobPlan, mapBlobs, noteBodies, shapeHasBlobs, type KnownBodies } from "./blobs.ts";
 import { shapeHasFiles } from "./files.ts";
 import { decodeRow, tableLayout } from "./layout.ts";
 import { localIds, OFFLINE_UNSUPPORTED, type LocalReader, type LocalRowChange, type LocalSchema } from "./local.ts";
@@ -124,6 +126,9 @@ export function overlayReader(base: LocalReader, schema: LocalSchema): OverlayRe
   };
 }
 
+/** The id of a body that an optimistic mutation wrote, until the server has it. What follows comes from the seed, as a row's id: the same at each replay. */
+const PENDING_BLOB = "pending:";
+
 export type LocalMutationOptions = {
   schema: LocalSchema;
   /** The overlay the mutation writes into (`overlayReader(replica, schema)`). */
@@ -193,6 +198,23 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     }
     return t;
   };
+  /** The table's plan when it has a `v.blob()` among its encrypted fields, whose rules a write then follows as on the server (e2ee-bodies.ts). */
+  const sealedBodies = (name: string): E2eeWritePlan | undefined => {
+    const plan = (table(name), plans.get(name));
+    return plan?.bodies.size ? plan : undefined;
+  };
+  const known: KnownBodies = new Map();
+  /** `checkBodies`, for every `.e2ee()` table. */
+  const checkNames = (name: string, id: string | undefined, before: Doc | undefined, given: Record<string, unknown>, after: Record<string, unknown>): void => {
+    const plan = (table(name), plans.get(name));
+    if (plan) checkBodies(plan, id, before, given, after, known);
+  };
+  /** `doc`, its sealed bodies noted: a write may keep or copy those of the documents this call has read. */
+  const saw = (name: string, doc: Doc): Doc => {
+    const plan = sealedBodies(name);
+    if (plan) noteBodies(known, blobPlan([plan.document])!, doc, (path) => bodyAt(doc, path, plan.bodies));
+    return doc;
+  };
   const readSet: ReadSet = [];
   const getById = (id: string): Doc | null => {
     if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
@@ -200,6 +222,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     if (!t) return null;
     const doc = layer.get(t, id);
     count(doc ? 1 : 0);
+    if (doc) saw(t, doc);
     // (The handler's own: this one is the overlay's, whose changes the queries then read.)
     return handOver(doc) as Doc | null;
   };
@@ -208,13 +231,13 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       const rows = layer.scan(t.name, index, lo, hi, asc, n);
       count(rows.length);
       // (Named: `key` is a getter of the class of a SQL row, which a spread leaves out.)
-      return rows.map((r) => ({ key: r.key, doc: handOver(r.doc) as Doc }));
+      return rows.map((r) => ({ key: r.key, doc: handOver(saw(t.name, r.doc)) as Doc }));
     },
     pluginQuery: (kind, t, spec, arg) => {
       if (!layer.pluginQuery) throw unsupported(`${kind.kind} index ${t.name}.${spec.name}`);
       const out = layer.pluginQuery(t.name, kind, spec, arg);
       count(out.docs.length);
-      return { ...out, docs: out.docs.map((d) => handOver(d) as (typeof out.docs)[number]) };
+      return { ...out, docs: out.docs.map((d) => handOver(saw(t.name, d as Doc)) as (typeof out.docs)[number]) };
     },
     table,
     readSet,
@@ -239,15 +262,24 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     }
     return out;
   };
+  /** `fields` with a pending reference in place of the content of a `v.blob()`: the body is in the call that waits, and the server names it. */
+  const withPendingBlobs = (name: string, fields: Record<string, unknown>): Record<string, unknown> => {
+    const t = table(name).manifest;
+    if (!shapeHasBlobs(t.document)) return fields;
+    return mapBlobs(blobPlan(t.variants ?? [t.document])!, fields, (x) => {
+      if (typeof x !== "string" && !(x instanceof Uint8Array) && !(x instanceof ArrayBuffer)) return x;
+      return { id: `${PENDING_BLOB}${makeId("blob", now, random)}`, size: typeof x === "string" ? new TextEncoder().encode(x).byteLength : x.byteLength };
+    }) as Record<string, unknown>;
+  };
   const checkDoc = (name: string, fields: Record<string, unknown>) => {
     const plan = (table(name), plans.get(name));
     if (plan) {
-      const bad = checkE2eeDoc(plan, fields, m.schemaValidation ? { tableOfId, acceptId } : null);
+      const bad = checkE2eeDoc(plan, fields, m.schemaValidation ? { tableOfId, acceptId, blobs: "reference" } : null);
       if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       return;
     }
     if (!m.schemaValidation) return;
-    const r = validate(writeShapeOf(table(name).manifest), fields, { tableOfId, acceptId });
+    const r = validate(writeShapeOf(table(name).manifest), fields, { tableOfId, acceptId, blobs: "reference" });
     if (!r.ok) throw new EmberError("ValidationError", `Document for ${name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
   };
   const normalize = (name: string, id: string, ct: number, fields: Record<string, unknown>): Doc => {
@@ -260,7 +292,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const t = typeof id === "string" ? tableOfId(id) : undefined;
     const doc = t ? layer.get(t, id) : null;
     if (!t || !doc) throw new EmberError("NotFound", `Document ${id} not found`);
-    return { table: t, doc };
+    return { table: t, doc: saw(t, doc) };
   };
   let lastCreationTime = o.lastCreationTime ?? 0;
   const named = (args: IArguments, most: 2 | 3) => isTableFirst(args, most, (t) => Object.hasOwn(m.tables, t));
@@ -269,17 +301,25 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const cur = current(id);
     const { _id, _creationTime, ...old } = cur.doc;
     const fields: Record<string, unknown> = { ...old };
-    for (const [k, x] of Object.entries(checkFields(value, cur.doc, cur.table, true))) {
+    const given = checkFields(value, cur.doc, cur.table, true);
+    const sealed = sealedBodies(cur.table);
+    if (sealed) keptBodies(sealed, given, cur.doc);
+    for (const [k, x] of Object.entries(withPendingBlobs(cur.table, given))) {
       if (x === undefined) delete fields[k];
       else fields[k] = x;
     }
     checkDoc(cur.table, fields);
+    checkNames(cur.table, id, cur.doc, given, fields);
     layer.put(cur.table, normalize(cur.table, _id as string, _creationTime as number, fields));
   };
   const replace = (id: string, value: unknown): void => {
     const cur = current(id);
-    const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.table)).filter(([, x]) => x !== undefined));
+    const given = checkFields(value, cur.doc, cur.table);
+    const sealed = sealedBodies(cur.table);
+    const kept = sealed && keptBodies(sealed, given, cur.doc);
+    const fields = { ...Object.fromEntries(Object.entries(withPendingBlobs(cur.table, given)).filter(([, x]) => x !== undefined)), ...kept };
     checkDoc(cur.table, fields);
+    checkNames(cur.table, id, cur.doc, given, fields);
     layer.put(cur.table, normalize(cur.table, cur.doc._id as string, cur.doc._creationTime as number, fields));
   };
   const remove = (id: string): void => layer.remove(current(id).table, id);
@@ -298,8 +338,12 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     },
     insert: (name: string, value: unknown, options?: { id?: string }): string => {
       const fieldsOf = (x: unknown) => {
-        const f = checkFields(x, undefined, name);
+        const given = checkFields(x, undefined, name);
+        const sealed = sealedBodies(name);
+        if (sealed) keptBodies(sealed, given, undefined);
+        const f = withPendingBlobs(name, given);
         checkDoc(name, f);
+        checkNames(name, undefined, undefined, given, f);
         return f;
       };
       if (options?.id !== undefined) {
@@ -431,6 +475,11 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       },
     },
   );
+  const blobs = {
+    url: () => {
+      throw unsupported("ctx.blobs");
+    },
+  };
   // The secret is not on the client.
   const tokens = {
     mint: () => {
@@ -444,7 +493,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   // The server's transaction budget: a replica has none.
   const meta = { getTransactionMetrics: call("ctx.meta.getTransactionMetrics") };
   // `ctx.authCommands` (#235, docs/design/auth-commands.md §2): a local run records nothing; the server's run writes the command.
-  const ctx = { db, auth: authApi(identity, undefined, call("ctx.auth.user")), fail: failApi(fn), now, random, scheduler, storage, tokens, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands(), txn: localTxn() };
+  const ctx = { db, auth: authApi(identity, undefined, call("ctx.auth.user")), fail: failApi(fn), now, random, scheduler, storage, blobs, tokens, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands(), txn: localTxn() };
   const value = answerOf(syncRun("mutation", "(local)", () => fn.handler(ctx, a)));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});

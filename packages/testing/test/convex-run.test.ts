@@ -15,6 +15,7 @@ import {
   unsafeRef,
   v,
   type ApiFromModules,
+  type MutationCtx,
 } from "@freecorps/ember-server";
 import { convexTest } from "../src/convex-test.ts";
 import { emberTest } from "../src/index.ts";
@@ -49,6 +50,7 @@ const gym = {
     ctx.db.insert("classes", { name: "of a mutation that fails" });
     throw new Error("nested");
   } }),
+  price: mutation({ args: { plan: v.string() }, handler: (ctx, a) => ctx.db.insert("prices", a) }),
   addFromAction: action({ args: { name: v.string() }, handler: async (ctx, a) => ctx.runMutation(unsafeRef<"mutation">("gym:add"), a) }),
   posterInQuery: query({ args: { id: v.string() }, handler: (ctx, { id }) => ({ url: ctx.storage.getUrl(id), meta: ctx.storage.getMetadata(id) }) }),
   posterInMutation: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => ({ url: ctx.storage.getUrl(id), size: ctx.storage.getMetadata(id)?.size }) }),
@@ -191,6 +193,52 @@ it("a `.replicated()` row written after an await reaches the other shards", asyn
   });
   await ember.syncReplicas();
   expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly", "yearly"]);
+});
+
+it("finishAllScheduledFunctions gives the shards the `.replicated()` rows, also of what a job wrote, and counts no round for it", async () => {
+  vi.useFakeTimers();
+  const t = start();
+  const at = { shard: "gym:north" };
+  expect(await t.query(api.gym.prices, {}, at)).toEqual([]);
+  await t.mutation(api.gym.price, { plan: "monthly" });
+  await t.finishAllScheduledFunctions(vi.runAllTimers, 1);
+  expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly"]);
+  await t.run((ctx) => void ctx.scheduler.runAfter(1000, api.gym.price, { plan: "yearly" }));
+  await t.finishAllScheduledFunctions(vi.runAllTimers, 2);
+  expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly", "yearly"]);
+  // A run that is open, and waits for a timer, ends meanwhile.
+  let run!: Promise<void>;
+  let ended = false;
+  await new Promise<void>((opened) => {
+    run = t.run(async (ctx) => {
+      opened();
+      await new Promise((r) => setTimeout(r, 1000));
+      ctx.db.insert("prices", { plan: "daily" });
+    });
+    void run.then(() => (ended = true));
+  });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect(ended).toBe(true);
+  expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly", "yearly", "daily"]);
+  // A job that starts once the shards were given what there was.
+  await t.run((ctx) => void ctx.scheduler.runAfter(0, api.gym.price, { plan: "weekly" }));
+  let calls = 0;
+  await t.finishAllScheduledFunctions(() => void (calls++ && vi.runAllTimers()));
+  expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly", "yearly", "daily", "weekly"]);
+});
+
+it("a job that a trigger on a `.replicated()` table schedules in the other shards runs", async () => {
+  vi.useFakeTimers();
+  const priced = defineTriggers({ prices: (ctx: MutationCtx, change: { newDoc: { plan: string } | null }) => void ctx.scheduler.runAfter(1000, unsafeRef<"mutation">("gym:add"), { name: `sells ${change.newDoc!.plan}` }) } as never);
+  const t = convexTest(schema, { gym }, { triggers: priced });
+  open.push(t);
+  const at = { shard: "gym:north" };
+  expect(await t.query(api.gym.classes, {}, at)).toEqual([]);
+  for (const plan of ["monthly", "yearly"]) {
+    await t.mutation(api.gym.price, { plan });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+  }
+  expect(await t.query(api.gym.classes, {}, at)).toEqual(["sells monthly", "sells yearly"]);
 });
 
 it("jobs scheduled after an await run, and those of a run that fails never do", async () => {

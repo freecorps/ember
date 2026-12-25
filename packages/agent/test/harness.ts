@@ -161,6 +161,8 @@ export function harness(def: {
     runAction,
     advance: (ms: number) => (now += ms),
     forgetJob: (id: string) => states.delete(id),
+    /** A failed job waits for its next attempt, as in the runtime. */
+    waitJob: (id: string) => void (states.get(id)!.state = { kind: "pending" }),
     live: (fn: string, args: unknown) => {
       const l = new Live(fn, args);
       subs.push(l);

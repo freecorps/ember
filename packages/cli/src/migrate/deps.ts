@@ -35,7 +35,7 @@ export interface LibraryCheck {
 const CODE = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
 const BUILTINS = new Set(builtinModules.filter((m) => !m.startsWith("_")));
 // Rewritten by the codemod (or replaced by Ember's own packages): not runtime dependencies of the converted code.
-const REWRITTEN = /^(convex|convex-helpers|@convex-dev\/[^/]+)(\/|$)/;
+export const REWRITTEN = /^(convex|convex-helpers|@convex-dev\/[^/]+)(\/|$)/;
 
 /**
  * The modules a file loads at run time, parsed (TypeScript's parser, so comments and string contents never count and a

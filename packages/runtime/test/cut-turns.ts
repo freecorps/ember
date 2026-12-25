@@ -2,7 +2,7 @@
 // (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
-import { action, createEngine, defineApp, defineSchema, defineTable, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, query, seededRandom, unsafeRef, v, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineTable, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, seededRandom, unsafeRef, v, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
 import { cutTest } from "../src/cut-test.ts";
@@ -35,6 +35,7 @@ export const tables = {
   shared: defineTable({ v: v.number() }).replicated(),
   attached: defineTable({ note: v.string(), file: v.optional(v.file()), more: v.optional(v.array(v.file())) }),
   vecs: defineTable({ vec: v.array(v.number()) }).vectorIndex("by_vec", { vectorField: "vec", dimensions: 32 }),
+  pages: defineTable({ html: v.blob() }),
 };
 /** A word of every document's `body` (terms are joined by OR). */
 const WORDS = "text busy second never job x";
@@ -60,6 +61,8 @@ export const functions = {
       },
     }),
     plan: mutation({ args: {}, handler: (ctx) => ([2, 3].forEach((n) => app(ctx).scheduler.runAfter(later, ref("t:job"), { n })), null) }),
+    pages: mutation({ args: {}, handler: (ctx) => (["x".repeat(20_000), "small"].forEach((html) => app(ctx).db.insert("pages", { html })), null) }),
+    remove: mutation({ args: { id: v.string() }, handler: (ctx, a) => (app(ctx).db.delete(a.id), null) }),
     nothing: mutation({ args: {}, handler: () => null }),
     fail: mutation({
       args: {},
@@ -140,7 +143,7 @@ export const withTables = (t: Record<string, unknown>): EmberConfig => ({
   app: defineApp({}),
   schema: defineSchema({ tables: t as never, privateSql: { ddl: ["CREATE TABLE IF NOT EXISTS notes (v INTEGER NOT NULL)"], tables: ["notes"] } }),
   functions,
-  files: { gcGraceMs: 0 },
+  files: { gcGraceMs: 0, blobGraceMs: later },
   auth: { ...config.auth!, appSync: { shards: 2, row: async () => null as never, targets: async () => [] as never, audit: async () => ({}) as never }, sessionEvents: { shards: 1, resync: async () => {}, audit: async () => ({}) as never, targets: async () => [] }, commands: { apply: async (_e, _t, _s, batch) => batch.map((c) => ({ id: c.id, ok: true as const })) } },
 });
 export const v1 = withTables(tables);
@@ -180,6 +183,20 @@ const twoFiles = async (i: Inst, s: DurableObjectState, shard: string): Promise<
   s.storage.sql.exec("UPDATE _files SET state = 'ready', zero_since = ?", realNow() + later);
   return ids;
 };
+/** Bodies of `v.blob()` fields, one to copy to R2 and one that stays, each in a page. R2 has none yet, and answers nothing here. */
+const twoBodies = async (i: Inst, shard: string): Promise<string[]> => {
+  i.env = { ...i.env, EMBER_FILES: { put: () => new Promise(() => undefined), delete: async () => undefined, list: async () => ({ objects: [], truncated: false }) } };
+  const ids: string[] = [];
+  for (const html of ["x".repeat(20_000), "small"]) ids.push(((await mutate(i, shard, "t:put", { table: "pages", doc: { html } })) as { value: string }).value);
+  return ids;
+};
+const blobsOf = (i: Inst) => (i as unknown as { blobs: { copy(): Promise<void>; collect(): Promise<void>; putting: Set<string>; running: boolean } }).blobs;
+/** Every body has its bytes in the shard or is said to be in R2, and there are no other bytes. */
+const bodiesWhole = (d: string): boolean => {
+  const here = [...rowsOf(d, "_ember_blobs_new"), ...rowsOf(d, "_ember_blobs_kept")].map((r) => r[0]);
+  const local = rowsOf(d, "_files").filter((r) => r.includes("local")).map((r) => r[0]);
+  return JSON.stringify(here.sort()) === JSON.stringify(local.sort());
+};
 const attachedTo = async (i: Inst, shard: string, files: string[]): Promise<void> => {
   for (const file of files) expect(await mutate(i, shard, "t:put", { table: "attached", doc: { note: "old", file } })).toMatchObject({ ok: true });
 };
@@ -190,7 +207,7 @@ let deployed: EmberConfig | undefined;
 // ------------------------------------------------------------------ driving a shard
 
 /** What the turns call: the shard's RPCs and its private boot. */
-export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
+export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importBodies" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
 export const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 export const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 export const mutate = (i: Inst, shard: string, fn: string, args: unknown = {}) => i.mutation(shard, fn, args, null, true);
@@ -439,6 +456,31 @@ export const turns: Record<string, Turn> = {
     run: (i) => i.alarm(),
     ahead: 48 * later,
   },
+  "a mutation that writes the first bodies of a shard": {
+    setup: (i) => void (i.env = { ...i.env, EMBER_FILES: undefined }),
+    run: async (i, _s, shard) => expect(await mutate(i, shard, "t:pages")).toMatchObject({ ok: true }),
+    pair: (d) => bodiesWhole(d) && rowsOf(d, "pages").length === rowsOf(d, "_files").length,
+  },
+  "the end of a copy of bodies to R2": {
+    setup: async (i, _s, shard) => void (await twoBodies(i, shard)),
+    run: async (i) => {
+      i.env = { ...i.env, EMBER_FILES: { put: async () => undefined } };
+      blobsOf(i).putting.clear();
+      await blobsOf(i).copy();
+    },
+    pair: bodiesWhole,
+    keeps: true,
+  },
+  "the collection of bodies": {
+    setup: async (i, _s, shard) => {
+      for (const id of await twoBodies(i, shard)) await mutate(i, shard, "t:remove", { id });
+      blobsOf(i).putting.clear();
+    },
+    run: (i) => blobsOf(i).collect(),
+    ahead: 2 * later,
+    pair: bodiesWhole,
+    keeps: true,
+  },
   "the hourly maintenance": {
     setup: async (i, s, shard) => {
       await mutate(i, shard, "t:add", { room: "a", n: 1 });
@@ -460,21 +502,37 @@ export const turns: Record<string, Turn> = {
     setup: async (i, _s, shard) => {
       const id = (await mutate(i, shard, "t:add", { room: "a", n: 1 })) as { value: string };
       (i as unknown as { doomed: string }).doomed = id.value;
-      expect(await i.importBegin(shard, { foreignIds: { convex: { 1: "docs" } }, tables: ["docs"] })).toMatchObject({ ok: true });
+      expect(await i.importBegin(shard, { foreignIds: { convex: { 1: "docs" } }, tables: ["docs"], blobs: true })).toMatchObject({ ok: true });
     },
     run: async (i, _s, shard) => {
-      const rows = (await i.importExport(shard, "docs", 0, 10)) as unknown as { value: { docs: Array<Record<string, unknown>> } };
+      const rows = (await i.importExport(shard, "docs", 0, 10, { blobs: true })) as unknown as { value: { docs: Array<Record<string, unknown>> } };
       const doomed = (i as unknown as { doomed: string }).doomed;
       return i.importBatch(shard, { table: "docs", docs: [{ ...rows.value.docs[0], n: 7 }, { ...rows.value.docs[0], _id: makeConvexId(1, seededRandom(1)), n: 8 }], deletes: [doomed] });
     },
     // The documents, the deletes and the epoch.
     pair: (d, before) => (JSON.stringify(rowsOf(d, "docs")) === JSON.stringify(rowsOf(before, "docs"))) === (metaOf(d, "epoch") === metaOf(before, "epoch")) && (rowsOf(d, "docs").length === 0 || JSON.stringify(rowsOf(d, "docs")) === JSON.stringify(rowsOf(before, "docs")) || rowsOf(d, "docs").length === 1),
   },
+  "an import's bodies": {
+    setup: async (i, s, shard) => {
+      for (const id of await twoBodies(i, shard)) await mutate(i, shard, "t:remove", { id });
+      expect(await i.importBegin(shard, { tables: ["pages"], blobs: true })).toMatchObject({ ok: true });
+      (i as unknown as { was: unknown[] }).was = s.storage.sql.exec('SELECT id, size FROM _files').toArray();
+    },
+    // Those that wait for their collection, with other bytes now, and new ones.
+    run: (i, _s, shard) => {
+      const was = (i as unknown as { was: Array<{ id: string; size: number }> }).was.map((r) => ({ id: r.id, size: r.size, text: true, table: "pages", createdAt: 1 }));
+      const key = newImportKey(shard, was.find((r) => r.size > 5)!.id);
+      const bytes = new TextEncoder().encode("small");
+      const rows = [...was.map((r) => (r.size > 5 ? { ...r, key } : { ...r, bytes })), { id: `_storage_${"0".repeat(26)}`, size: 5, text: true, table: "pages", createdAt: 1, bytes }];
+      return i.importBodies(shard, rows, new Map([[key, { size: 20_000, uploaded: Date.now() }]]));
+    },
+    pair: (d) => bodiesWhole(d) && [2, 4].includes(rowsOf(d, "_files").length),
+  },
   "an import's end": {
     setup: async (i, _s, shard) => {
       await mutate(i, shard, "t:add", { room: "a", n: 1 });
-      expect(await i.importBegin(shard, { tables: ["docs"] })).toMatchObject({ ok: true });
-      const rows = (await i.importExport(shard, "docs", 0, 10)) as unknown as { value: { docs: unknown[] } };
+      expect(await i.importBegin(shard, { tables: ["docs"], blobs: true })).toMatchObject({ ok: true });
+      const rows = (await i.importExport(shard, "docs", 0, 10, { blobs: true })) as unknown as { value: { docs: unknown[] } };
       expect(await i.importBatch(shard, { table: "docs", docs: rows.value.docs })).toMatchObject({ ok: true });
     },
     run: (i, _s, shard) => i.importFinish(shard),

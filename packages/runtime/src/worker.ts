@@ -1,9 +1,10 @@
-import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, withProjectionTables, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
-import { compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
+import { blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
@@ -19,7 +20,7 @@ import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
-import { installModuleEnv } from "./module-env.ts";
+import { installModuleEnv, moduleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
 import { isRefusedCommit, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
@@ -432,13 +433,14 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const composed = composeApp({ schema: input.schema, functions: input.functions, app: input.app ?? null, http: input.http ?? null });
   if (Object.prototype.hasOwnProperty.call(composed.functions, ADMIN_MODULE)) throw new Error(`createEmberWorker: the module name ${ADMIN_MODULE} is reserved (dashboard data functions)`);
   // Replica tables (`auth:member`, ...): in every shard's schema, written only by `_ember:replicaApply`.
-  const schema = withProjectionTables(withReplicas(composed.schema, input.replicas?.tables), input.app?.projections ?? []);
+  const schema = schemaInService(composed.schema, { replicas: input.replicas?.tables, projections: input.app?.projections });
   // Checked here, not first at a shard's boot: triggers only on the app's own tables (replica tables included: the
   // applier's writes fire them).
   if (input.triggers !== undefined) resolveTriggers(schema.manifest, input.triggers);
   // Also checked here, not first at a shard's boot: a bad value, or the config and the app disagreeing.
   compactFormatOf(input);
   indexBuildBudgetOf(input);
+  blobGraceOf(input, moduleEnv());
   const basePath = normalizeBasePath(input.basePath);
   const { basePath: _given, ...rest } = input;
   // `.replicated()` tables (replicated.ts): global:main is their source; the admin endpoints reach it like the others.
@@ -1134,7 +1136,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in.
           const label = `http:${hit.route.method} ${hit.route.path ?? hit.route.pathPrefix + "*"}`;
           const identity = (await verify(bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
-          return actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
+          const res = await actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
+          return isEmbedPage(config.dashboards, hit.route, url.pathname) ? withEmbedPolicy(res) : res;
         }
       }
 

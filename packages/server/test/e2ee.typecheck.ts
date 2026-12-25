@@ -1,7 +1,7 @@
 // Types of `.e2ee()` (docs/design/e2ee.md §4.3): the stored `Doc` of a "required" table has `_e2ee` and no encrypted
 // field; an "optional" one is a union narrowed by `if (!doc._e2ee)`; `.index()` takes the `_bi_*` columns;
 // `ctx.db.insert(t, doc, { id })`; `mutation({ e2ee: { table } })` types its args as the union. Checked by `tsc -b`.
-import { defineSchema, defineTable, v, type DataModelFromSchema, type E2eeEnvelope, type GenericId, type MutationBuilder, type QueryBuilder } from "../src/index.ts";
+import { defineSchema, defineTable, v, type BlobRef, type DataModelFromSchema, type E2eeEnvelope, type GenericId, type MutationBuilder, type QueryBuilder } from "../src/index.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const assert = <T extends true>() => {};
@@ -105,3 +105,30 @@ export const note = mutation({
 
 // @ts-expect-error `e2ee.table` is a table declared with .e2ee()
 export const badTable = mutation({ e2ee: { table: "plain" }, handler: () => null });
+
+// A `v.blob()` among the encrypted fields (docs/design/blob-fields.md §10): an encrypted document still has it, as the reference to
+// the sealed body, and a sealed call has bytes, `null` (remove it) or nothing (keep it).
+const bodies = defineSchema({
+  tables: {
+    pages: defineTable({ title: v.string(), html: v.blob(), more: v.optional(v.blob()), any: v.unsafeAny() }).e2ee({ mode: "required", scope: "org", fields: ["title", "html", "more", "any"] }),
+    both: defineTable({ title: v.string(), html: v.nullable(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "html"] }),
+  },
+});
+type BDM = DataModelFromSchema<typeof bodies>;
+assert<Equal<BDM["pages"]["document"], { _id: GenericId<"pages">; _creationTime: number; html?: BlobRef; more?: BlobRef; _e2ee: E2eeEnvelope }>>();
+assert<Equal<Extract<BDM["both"]["document"], { _e2ee: E2eeEnvelope }>["html"], BlobRef | undefined>>();
+assert<Equal<Exclude<BDM["both"]["document"], { _e2ee: E2eeEnvelope }>["html"], BlobRef | null>>();
+declare const bmutation: MutationBuilder<BDM, "public">;
+export const savePage = bmutation({
+  e2ee: { table: "pages" },
+  args: { id: v.id("pages"), title: v.string(), html: v.optional(v.blob()) },
+  handler: (ctx, { id, ...rest }) => {
+    assert<Equal<typeof rest, { _e2ee: E2eeEnvelope; html?: Uint8Array | null }>>();
+    ctx.db.patch(id, rest);
+    ctx.db.replace(id, rest);
+    ctx.db.patch(id, { _e2ee: rest._e2ee, html: ctx.db.get(id)!.html });
+    ctx.db.insert("pages", { _e2ee: rest._e2ee, html: new Uint8Array(1) });
+    // @ts-expect-error an encrypted field in clear
+    ctx.db.patch(id, { title: "x" });
+  },
+});

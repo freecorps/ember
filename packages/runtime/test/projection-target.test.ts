@@ -214,16 +214,20 @@ describe("what goes wrong", () => {
   it("a bucket that does not answer is asked again, without another notice from it, and the others are not held", async () => {
     const error = quiet("error");
     quiet("warn");
-    const [a, b] = [fresh(), fresh()];
+    const a = fresh();
+    let b = fresh();
+    while (partitionOf(b, N) === partitionOf(a, N)) b = fresh();
     const real = Shard.prototype.projPull;
-    let n = 0;
+    // Until it was seen: two failures are over sooner than the other's row arrives on a slow machine.
+    let [n, down] = [0, true];
     vi.spyOn(Shard.prototype, "projPull").mockImplementation(function (this: Shard, x) {
-      return x.b === partitionOf(a, N) && n++ < 2 ? Promise.reject(new Error("the network")) : real.call(this, x);
+      return x.b === partitionOf(a, N) && (n++ < 2 || down) ? Promise.reject(new Error("the network")) : real.call(this, x);
     });
     notices((_projs, pass, from) => (from === partitionOf(a, N) && n > 0 ? Promise.reject(new Error("the network")) : pass()));
     await run(a);
     await run(b);
     await until(async () => expect(await status()).toMatchObject([{ rows: 1, failing: [{ b: partitionOf(a, N), error: "the network" }], complete: false }]));
+    down = false;
     await until(async () => expect((await top()).map(([s]) => s).sort()).toEqual([a, b].sort()));
     expect(await status()).toMatchObject([{ rows: 2, failing: [], complete: true }]);
     expect(error).toHaveBeenCalledWith(expect.stringMatching(/index bucket \d+ could not be read for projection:.*the network/));

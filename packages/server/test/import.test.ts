@@ -12,6 +12,7 @@ import {
   DocSetHash,
   defineSchema,
   defineTable,
+  FileStore,
   isConvexId,
   localSchema,
   makeConvexId,
@@ -232,6 +233,31 @@ describe("engine import", () => {
     expect(engine.runQuery(metaQ, { id: f1 }).value).toMatchObject({ storageId: f1, sha256: sha("a"), size: 10, contentType: "image/png" });
   });
 
+  test("a file that waits for the collector and is imported again stays, also before `finish`", () => {
+    const { driver, engine, sql } = setup();
+    const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
+    const [f, o1] = [fileId(), orgId()];
+    const file = { id: f, sha256: "a".repeat(64), size: 10, contentType: "image/png", createdAt: 1 };
+    const doc = { _id: taskId(), _creationTime: 1, orgId: o1, title: "a", points: 1, done: false, file: f };
+    const imported = () => {
+      engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+      engine.importer.files([file]);
+      engine.importer.documents("tasks", [doc]);
+    };
+    imported();
+    engine.importer.finish();
+    // Its document went a day ago: the next turn of the collector would take it.
+    engine.importer.delete("tasks", [doc._id]);
+    engine.importer.finish();
+    const day = 24 * 3_600_000 + 1;
+    expect(store.nextGcAt()).toBeLessThanOrEqual(Date.now() + day);
+    // The export is imported again, and that turn comes before `finish`.
+    imported();
+    expect([store.nextGcAt(), store.gcBegin(Date.now() + day)]).toEqual([null, []]);
+    expect(engine.importer.finish().refcounts).toBe(1);
+    expect(sql("SELECT id, state, refcount, zero_since FROM _files")).toEqual([{ id: f, state: "ready", refcount: 1, zero_since: null }]);
+  });
+
   test("recount at scale: thousands of files in one chunk, each refcount from its own documents", () => {
     const { engine, sql, driver } = setup();
     engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
@@ -259,6 +285,75 @@ describe("engine import", () => {
     expect(new Set(pairs.map((x) => (x as [string, number])[0])).size).toBe(2000);
     const got = new Map(sql(`SELECT id, refcount, zero_since FROM _files`).map((r: any) => [r.id, r]));
     files.forEach((f, i) => expect(got.get(f.id)).toEqual({ id: f.id, refcount: i % 3, zero_since: null }));
+  });
+
+  test("a document that is imported without its file keeps it from the collector, or is refused when that holds it already", () => {
+    const { driver, engine, sql } = setup();
+    const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
+    const [f, other, o1] = [fileId(), fileId(), orgId()];
+    const files = [f, other].map((id, i) => ({ id, sha256: String(i).repeat(64), size: 10, contentType: null, createdAt: 1 }));
+    const naming = (file: string) => ({ _id: taskId(), _creationTime: 1, orgId: o1, title: "a", points: 1, done: false, file });
+    const [doc, second] = [naming(f), naming(other)];
+    const begin = () => engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+    const waiting = () => {
+      begin();
+      engine.importer.delete("tasks", [doc._id, second._id]);
+      engine.importer.finish();
+    };
+    begin();
+    engine.importer.files(files);
+    engine.importer.documents("tasks", [doc, second]);
+    engine.importer.finish();
+    waiting();
+    const day = 24 * 3_600_000 + 1;
+    // Only the one that is named: the collector's turn comes before `finish`.
+    begin();
+    expect(engine.importer.documents("tasks", [doc]).written).toBe(1);
+    const held = store.gcBegin(Date.now() + day);
+    expect(held.map((x) => x.id)).toEqual([other]);
+    // Now it holds the other one: nothing of the batch is written, whatever else is in it.
+    const both = [{ ...doc, title: "b" }, second];
+    expect(() => engine.importer.documents("tasks", both)).toThrow(expect.objectContaining({ code: "StorageError", message: expect.stringContaining(other) }));
+    expect(sql("SELECT title FROM tasks")).toEqual([{ title: "a" }]);
+    store.gcFinish([other]);
+    // Repeated with the file, as the message says.
+    engine.importer.files([files[1]!]);
+    engine.importer.documents("tasks", both);
+    expect(engine.importer.finish().refcounts).toBe(2);
+    const row = (id: string) => ({ id, state: "ready", refcount: 1, zero_since: null });
+    expect(sql("SELECT id, state, refcount, zero_since FROM _files ORDER BY id")).toEqual([f, other].sort().map(row));
+    // One that the app deleted (due at once) is kept, too, once a document names it; a document with no file, or with one that has no row, is written as before.
+    waiting();
+    store.delete(f, Date.now());
+    engine.importer.documents("tasks", [doc, { ...second, file: fileId() }, { ...second, _id: taskId(), file: undefined }]);
+    expect(store.gcBegin(Date.now()).map((x) => x.id)).toEqual([]);
+  });
+
+  test("`finish` says which files the documents name and the shard does not have", () => {
+    const { engine, driver } = setup();
+    const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
+    const o1 = orgId();
+    const files = Array.from({ length: 8 }, fileId).sort();
+    const doc = (file?: string) => ({ _id: taskId(), _creationTime: 1, orgId: o1, title: "a", points: 1, done: false, file });
+    const row = (id: string, i: number) => ({ id, sha256: String(i).repeat(64), size: 10, contentType: null, createdAt: 1 });
+    engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+    // Two documents that name one file count it once.
+    const docs = [...files, files[0]].map(doc);
+    engine.importer.documents("tasks", docs);
+    engine.importer.files([row(files[1]!, 1)]);
+    expect(engine.importer.finish()).toMatchObject({ refcounts: 8, missingFiles: { count: 7, ids: [files[0], ...files.slice(2, 6)] } });
+    engine.importer.files(files.map(row));
+    expect(engine.importer.finish()).not.toHaveProperty("missingFiles");
+    // A document with F, and again with G before `finish`: F stays, with no reference and no wait for the collector (contracts.md).
+    const [f, g] = files as [string, string];
+    engine.importer.delete("tasks", docs.map((d) => d._id));
+    engine.importer.finish();
+    const last = doc(f);
+    engine.importer.documents("tasks", [last]);
+    engine.importer.documents("tasks", [{ ...last, file: g }]);
+    engine.importer.finish();
+    expect(driver.exec("SELECT id, refcount, zero_since FROM _files WHERE id IN (?, ?) ORDER BY id", f, g).rows).toEqual([{ id: f, refcount: 0, zero_since: null }, { id: g, refcount: 1, zero_since: null }]);
+    expect(store.gcBegin(Date.now() + 1e10).map((x) => x.id).sort()).toEqual(files.slice(2));
   });
 
   test("the verify hash is order-independent and matches one computed from the source documents", () => {

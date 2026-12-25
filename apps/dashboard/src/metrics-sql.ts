@@ -6,6 +6,8 @@
 //
 // Counts are weighted by `_sample_interval` (Analytics Engine's own sampling) times double5 (Ember's sample weight).
 
+import { redirected } from "@freecorps/ember-values";
+
 export interface FunctionStats {
   project: string;
   env: string;
@@ -142,9 +144,9 @@ const lit = (s: string) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
  * (`blob5 = 'queue'`: fallbacks to partition 0 and failed sends, runtime metrics.ts `recordQueueEvent`, #219), and an
  * Auth shard outbox's lineage mints (`blob5 = 'lineage'`, `recordLineageEvent`, #396), and refused routable tokens
  * (`blob5 = 'token'`, `recordTokenEvent`, #248), and pre-warms that woke nothing (`blob5 = 'prewarm'`,
- * `recordPrewarmEvent`, #243).
+ * `recordPrewarmEvent`, #243), and failed deliveries to the index buckets (`blob5 = 'delivery'`, `recordDeliveryEvent`, #706).
  */
-const NOT_EXECUTIONS = ["blob5 != 'rum'", "blob5 != 'queue'", "blob5 != 'lineage'", "blob5 != 'token'", "blob5 != 'prewarm'"];
+const NOT_EXECUTIONS = ["blob5 != 'rum'", "blob5 != 'queue'", "blob5 != 'lineage'", "blob5 != 'token'", "blob5 != 'prewarm'", "blob5 != 'delivery'"];
 
 /**
  * The bucketed shard catalog's directory objects (`_dir:<b>`, `_dir:root`; #218 slice 7a′1, catalog §7.1, §15 row 49)
@@ -464,11 +466,15 @@ export function parseJobHistory(body: { data?: Array<Record<string, unknown>> })
 
 /** Runs one Analytics Engine SQL statement. `fetchImpl` lets the dashboard Worker and tests inject fetch. */
 export async function analyticsSql(o: { accountId: string; token: string; sql: string; fetch?: typeof fetch }): Promise<{ data: Array<Record<string, unknown>>; rows: number }> {
-  const res = await (o.fetch ?? fetch)(`https://api.cloudflare.com/client/v4/accounts/${o.accountId}/analytics_engine/sql`, {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${o.accountId}/analytics_engine/sql`;
+  const res = await (o.fetch ?? fetch)(url, {
     method: "POST",
+    redirect: "manual", // the token goes to that address and nowhere else
     headers: { authorization: `Bearer ${o.token}` },
     body: o.sql,
   });
+  const why = redirected(res, url, !o.fetch, "the Cloudflare API");
+  if (why) throw new Error(`Analytics Engine SQL → ${why}`);
   const text = await res.text();
   if (!res.ok) throw new Error(`Analytics Engine SQL → ${res.status}: ${text.slice(0, 300)}`);
   const body = JSON.parse(text) as { data?: Array<Record<string, unknown>>; rows?: number };

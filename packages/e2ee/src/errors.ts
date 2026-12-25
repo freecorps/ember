@@ -245,16 +245,19 @@ export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
  * (PR 6, `e2eeRestoredMutations`), a restored mutation queued by another user than the one unlocked now: dropped,
  * never sent as someone else; `replay` (PR 6, `e2eeRestoredMutations`), a parked copy a restart found marked in flight
  * without the replacement that marked it: that replacement may have run, so the copy is dropped (at most once). Its
- * outcome is UNKNOWN, not refused: the app reconciles (reads the document) before calling it again.
+ * outcome is UNKNOWN, not refused: the app reconciles (reads the document) before calling it again; `superseded`
+ * (`e2eeRestoredMutations`), a restored mutation that opened only after a later one of its document had been let past it: not
+ * sent, since an envelope has all the encrypted fields and would undo the later one. The app gets what it was made of. It does
+ * not say that the later one was written: the server may have refused that one for good.
  */
-export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch", "identity", "replay"] as const;
+export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch", "identity", "replay", "superseded"] as const;
 export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
 /**
  * Why a data migration (`migrations.ts`, PR 7) stopped. `direction`: not possible for this table (`decrypt` of a
  * "required" table, a server-side `encrypt` without an `hpke-*` mode); `table` / `module` / `batch`: an unknown
  * table, a bad module name or batch size; `scope`: the document's scope cannot be derived; `key`: no key for the
  * scope's current epoch (or not of the suite the direction needs: rotate first); `files`: a sealed file blob that is
- * malformed or missing; `grants`: a rekey of shared items without a grantor; `legacy`: content from the server to
+ * malformed or missing; `bodies`: the same for the body of a `v.blob()` field, or one too large to seal; `grants`: a rekey of shared items without a grantor; `legacy`: content from the server to
  * publish without a `legacy_import` signer; `kt`: the witness did not cover the `legacy_import` in time (nothing of
  * the batch was written); `state`: no scheduler or pool to run the server side; `retries`: the same writes refused
  * again after verifying the chain again (not a lost CAS: the engine refuses them); `head`: the verified org view is
@@ -262,7 +265,7 @@ export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
  * acts on revocations without a `minHead`); `revoke`: a forced job started with a revocation list (`grants.revoke`)
  * resumed without it (pass the same list again, or restart).
  */
-export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head", "revoke", "audit"] as const;
+export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "bodies", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head", "revoke", "audit"] as const;
 export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

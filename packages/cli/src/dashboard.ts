@@ -25,7 +25,7 @@ import { DEFAULT_METRICS_DATASET, type Binding, type WorkerMetadata } from "./de
 import { adminTokenKey } from "@freecorps/ember-dashboard/projects";
 import { PREVIEW_PREFIX } from "./config.ts";
 import type { D1Registry } from "./registry.ts";
-import { CLI_ROOT, FROM_SOURCE } from "./source.ts";
+import { CLI_ROOT, FROM_SOURCE, SOURCE_CONDITIONS } from "./source.ts";
 
 export const DEFAULT_DASHBOARD_NAME = "ember-dashboard";
 
@@ -76,6 +76,8 @@ export async function dashboardFromSource(dir = dashboardDir()): Promise<Dashboa
     target: "es2022",
     jsx: "automatic",
     minify: true,
+    // (esbuild leaves "module" out once there is a list.)
+    conditions: [...SOURCE_CONDITIONS, "module"],
     define: { "process.env.NODE_ENV": '"production"' },
     absWorkingDir: dir,
     logLevel: "silent",

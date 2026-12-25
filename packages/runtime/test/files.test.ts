@@ -3,10 +3,10 @@
 // refcounts and alarm GC, action helpers (store/get/thumbnail with a mock Images binding).
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_PART_SIZE, fileKey, s3Signer, tmpKey, type UploadTicket } from "@freecorps/ember-server";
+import { DEFAULT_PART_SIZE, fileKey, proxySigner, s3Signer, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
-import { fileSignerFromEnv, type R2EventMessage, type Shard } from "../src/index.ts";
+import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
 import { schemaRefused } from "./app.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
 import worker, { config, probes } from "./worker.ts";
@@ -111,6 +111,61 @@ describe("files: single upload (proxy mode), confirm, download", () => {
     const obj = await env.EMBER_FILES.get(fileKey(shard, file.sha256));
     expect(await obj!.text()).toBe("no hash known up front");
     expect(obj!.httpMetadata?.contentType).toBe("text/plain");
+  });
+});
+
+describe("files: the headers a stored file is served with (proxy mode)", () => {
+  const headersOf = async (r: Response) => {
+    await r.arrayBuffer();
+    const h = (k: string) => r.headers.get(k);
+    return { status: r.status, type: h("content-type"), disposition: h("content-disposition"), policy: { "x-content-type-options": h("x-content-type-options"), "content-security-policy": h("content-security-policy") } };
+  };
+  const policy = { ...STORED_FILE_POLICY };
+
+  it.each([
+    ["a type in the ticket that may be shown", "image/png", "image/png", "image/png", null],
+    ["HTML in the ticket", "text/html", "text/html", "text/html", "attachment"],
+    ["SVG in the ticket", "image/svg+xml", "image/svg+xml", "image/svg+xml", "attachment"],
+    ["none in the ticket, HTML in the upload's own header", undefined, "text/html; charset=utf-8", "text/html; charset=utf-8", "attachment"],
+    ["none at all", undefined, undefined, "application/octet-stream", "attachment"],
+    ["a script in the ticket", "text/javascript", "text/javascript", "application/octet-stream", "attachment"],
+    ["two types in one", "image/png, text/html", "image/png, text/html", "application/octet-stream", "attachment"],
+  ])("%s: 200, 206, 304 and HEAD", async (name, declared, sent, type, disposition) => {
+    const shard = "org:headers";
+    const data = enc.encode(`<script>1</script> ${name}`);
+    const t = (await mutate(shard, "files:generate", { size: data.length, ...(declared ? { contentType: declared } : {}) })) as UploadTicket;
+    expect((await SELF.fetch(abs(t.url!), { method: "PUT", headers: sent ? { "content-type": sent } : {}, body: data })).status).toBe(200);
+    expect((await confirm(shard, t)).status).toBe(200);
+    const url = abs((await query(shard, "files:url", { id: await mutate(shard, "files:add", { title: name, file: t.storageId }) })) as string);
+    const full = await SELF.fetch(url);
+    const etag = full.headers.get("etag")!;
+    expect(await headersOf(full)).toEqual({ status: 200, type, disposition, policy });
+    expect(await headersOf(await SELF.fetch(url, { headers: { range: "bytes=0-3" } }))).toEqual({ status: 206, type, disposition, policy });
+    // A browser takes these for the copy it already has.
+    expect(await headersOf(await SELF.fetch(url, { headers: { "if-none-match": etag } }))).toEqual({ status: 304, type, disposition, policy });
+    expect(await headersOf(await SELF.fetch(url, { method: "HEAD" }))).toEqual({ status: 200, type, disposition, policy });
+  });
+
+  it("what the upload stored beside the type does not decide; a download name does; errors have the policy too", async () => {
+    const key = fileKey("org:headers", "c".repeat(64));
+    await env.EMBER_FILES.put(key, "<p>stored</p>", { httpMetadata: { contentType: "text/html", contentDisposition: "inline", cacheControl: "public, max-age=99", contentLanguage: "pt-BR" } });
+    const signer = fileSignerFromEnv(env as never)!;
+    const get = (o: { contentType?: string; download?: string }, change = (u: URL) => u) => SELF.fetch(change(new URL(abs(signer.getUrl(key, { ...o, now: Date.now(), expiresIn: 60 })))));
+    const r = await get({});
+    expect(r.headers.get("cache-control")).toBe("private, max-age=3600, immutable");
+    expect(r.headers.get("content-language")).toBe("pt-BR");
+    expect(await headersOf(r)).toEqual({ status: 200, type: "text/html", disposition: "attachment", policy });
+    // A type the app signs into the URL is under the same rule.
+    expect(await headersOf(await get({ contentType: "application/xhtml+xml" }))).toEqual({ status: 200, type: "application/xhtml+xml", disposition: "attachment", policy });
+    expect((await headersOf(await get({ contentType: "text/plain" }))).disposition).toBeNull();
+    expect((await headersOf(await get({ contentType: "image/png", download: "a.png" }))).disposition).toBe(`attachment; filename="a.png"; filename*=UTF-8''a.png`);
+    // A type with a line break that a row already has is an answer with the policy, not an error without it.
+    expect(await headersOf(await get({ contentType: "text/plain;\r\ncharset=utf-8" }))).toEqual({ status: 200, type: "application/octet-stream", disposition: "attachment", policy });
+    const set = (k: string, v: string) => (u: URL) => (u.searchParams.set(k, v), u);
+    const expired = proxySigner({ secret: (env as unknown as { EMBER_STORAGE_SECRET: string }).EMBER_STORAGE_SECRET }).getUrl(key, { now: 0, expiresIn: 1 });
+    const missing = signer.getUrl(fileKey("org:headers", "d".repeat(64)), { now: Date.now(), expiresIn: 60 });
+    const answers = [await get({}, set("ct", "text/html")), await SELF.fetch(abs(expired)), await SELF.fetch(abs(missing)), await SELF.fetch(abs(missing), { method: "DELETE" }), await SELF.fetch("http://ember/api/storage/none")];
+    expect(await Promise.all(answers.map(headersOf))).toEqual([403, 403, 404, 405, 404].map((status) => ({ status, type: "application/json", disposition: null, policy })));
   });
 });
 
@@ -344,7 +399,40 @@ describe("files: refcount + GC", () => {
   });
 });
 
+/** `[offset, length]` and what `read` answers; the same list as in packages/testing/test/harness.test.ts. */
+const PARTS: Array<[number[], string]> = [
+  [[0, 11], "hello parts"], [[6, 5], "parts"], [[10, 1], "s"], [[3, 0], ""], [[11, 0], ""],
+  [[6, 6], "ValidationError"], [[12, 0], "ValidationError"], [[-1, 2], "ValidationError"], [[0, -1], "ValidationError"], [[0.5, 1], "ValidationError"], [[0, 2 ** 53], "ValidationError"],
+];
+
 describe("files: actions", () => {
+  it("ctx.storage.open: the parts asked for; a part outside the file, and a file deleted or replaced meanwhile, are errors", async () => {
+    const shard = "org:files-open";
+    const run = async (fn: string, args: unknown) => {
+      const res = await SELF.fetch("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: `files:${fn}`, args, shard }) });
+      return ((await res.json()) as any).value;
+    };
+    const text = "hello parts";
+    const id = await run("store", { text, contentType: "text/plain" });
+    const reads = PARTS.map(([p]) => p);
+    const about = { storageId: id, size: 11, sha256: await sha(enc.encode(text)), contentType: "text/plain" };
+    expect(await run("parts", { id, reads })).toEqual({ about, got: PARTS.map(([, answer]) => answer) });
+    expect(await run("parts", { id: "nope", reads })).toBeNull();
+
+    // Another object under its key, which only something outside Ember writes: never a part of each.
+    const bucket = env.EMBER_FILES;
+    const key = (await bucket.list({ prefix: `f/` })).objects.map((o) => o.key).find((k) => k.endsWith(about.sha256))!;
+    const storage = actionStorage(env as never, shard, () => shardStub(shard) as unknown as FileRpc);
+    const f = (await storage.open(id))!;
+    expect(new TextDecoder().decode(await f.read(0, 5))).toBe("hello");
+    await bucket.put(key, "HELLO PARTS");
+    await expect(f.read(6, 5)).rejects.toMatchObject({ code: "FileChanged" });
+    await bucket.delete(key);
+    await expect(f.read(6, 5)).rejects.toMatchObject({ code: "FileChanged" });
+    expect(await f.read(6, 0)).toHaveLength(0);
+    expect(await storage.open(id)).toBeNull();
+  });
+
   it("ctx.storage.store/get/getUrl and ctx.images.thumbnail (mock Images binding)", async () => {
     const shard = "org:files8";
     const res = await SELF.fetch("http://ember/api/action", {
@@ -375,6 +463,29 @@ describe("files: signer selection", () => {
     expect(put.url).toBe(s3Signer({ accountId: "acct", bucket: "ember-x-prod", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } }).putUrl("f/x/y", { storageId: "s", token: "t", shard: "a:b", now: 1_700_000_000_000, expiresIn: 60, contentType: "text/plain" }).url);
     expect(fileSignerFromEnv({ ...s3env, EMBER_FILES_MODE: "proxy" } as never)!.mode).toBe("proxy");
     expect(fileSignerFromEnv({ SHARD: env.SHARD } as never)).toBeNull();
+  });
+});
+
+describe("files: S3 calls and a redirect (#749)", () => {
+  it("a signed request goes to the bucket's address only: a redirect fails the upload and says so", async () => {
+    const asked: Array<string | undefined> = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (_u: string, init?: RequestInit) => {
+      asked.push(init?.redirect);
+      return new Response("<UploadId>theirs</UploadId>", { status: 307, headers: { location: "https://elsewhere.test/b?sig=1" } });
+    }) as typeof fetch;
+    try {
+      const c = { accountId: "acct", bucket: "b", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } };
+      const why = "failed (307): HTTP 307: a redirect to https://elsewhere.test, not an answer of the bucket's";
+      await expect(s3Multipart.create(c, "k", null)).rejects.toThrow(`CreateMultipartUpload ${why}`);
+      await expect(s3Multipart.complete(c, "k", "u", [])).rejects.toThrow(`CompleteMultipartUpload ${why}`);
+      // Followed all the same: the 200 of another address completes nothing.
+      globalThis.fetch = (async () => Object.defineProperty(new Response("<ETag>theirs</ETag>"), "redirected", { value: true })) as typeof fetch;
+      await expect(s3Multipart.complete(c, "k", "u", [])).rejects.toThrow("CompleteMultipartUpload failed (0): a redirect, not an answer of the bucket's");
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(asked).toEqual(["manual", "manual"]);
   });
 });
 

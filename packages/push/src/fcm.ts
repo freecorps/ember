@@ -14,8 +14,10 @@ import {
   sharedPushLimiter,
   deadlineSignal,
   soundName,
+  directFetch,
   fetchWithRetry,
   limitedFetch,
+  PushRedirected,
   mapLimit,
   resolveTtlSeconds,
   resolveUrgency,
@@ -167,7 +169,7 @@ async function exchange(o: FcmOptions, sa: ServiceAccount, tokenUrl: string, now
   const key = await importSigningKey(sa.private_key, "RS256");
   const iat = Math.floor(now / 1000);
   const assertion = await signJwt("RS256", key, { iss: sa.client_email, scope: FCM_SCOPE, aud: tokenUrl, iat, exp: iat + 3600 }, sa.private_key_id ? { kid: sa.private_key_id } : {});
-  const fetchFn = (o.fetch ?? globalThis.fetch).bind(globalThis);
+  const fetchFn = directFetch(o.fetch, "Google");
   const res = await fetchWithRetry(
     fetchFn,
     tokenUrl,
@@ -178,7 +180,9 @@ async function exchange(o: FcmOptions, sa: ServiceAccount, tokenUrl: string, now
     }),
     o,
     signal,
-  );
+  ).catch((e: unknown) => {
+    throw e instanceof PushRedirected ? new Error(`Google token endpoint: ${e.message}`) : e;
+  });
   const body = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; error?: string; error_description?: string };
   if (!res.ok || !body.access_token) {
     throw Object.assign(new Error(`Google token endpoint: ${res.status} ${body.error ?? ""} ${body.error_description ?? ""}`.trim()), { credentials: res.status === 400 || res.status === 401 });
@@ -235,11 +239,9 @@ export function fcmMessage(m: AddressedPushMessage, fallback: PushFallback = DEF
  * fails every message with `InvalidCredentials`.
  */
 export async function sendFcm(messages: AddressedPushMessage[], o: FcmOptions): Promise<PushTicket[]> {
-  const rawFetch = (o.fetch ?? globalThis.fetch)?.bind(globalThis);
-  if (!rawFetch) throw new Error("@freecorps/ember-push: no fetch available; pass options.fetch");
   // Sends and the token exchange share the limiter's slots. The exchange gets this fetch as is (`parsed.fetch`, never
   // wrapped again): one slot per request, taken while no send of this call holds one waiting on the token.
-  const fetchFn = limitedFetch(rawFetch, o.limiter ?? sharedPushLimiter);
+  const fetchFn = limitedFetch(directFetch(o.fetch, "Google"), o.limiter ?? sharedPushLimiter);
   let sa: ServiceAccount;
   try {
     sa = parseServiceAccount(o.serviceAccount);
@@ -290,6 +292,7 @@ export async function sendFcm(messages: AddressedPushMessage[], o: FcmOptions): 
       }
     } catch (e) {
       const err = e as Error & { credentials?: boolean };
+      if (e instanceof PushRedirected) return { token: m.to, status: "error", error: "RequestFailed", message: `FCM: ${e.message}`, ...(e.httpStatus ? { httpStatus: e.httpStatus } : {}) };
       const message = err.message.startsWith("Google") ? err.message : err.credentials ? `FCM service account key: ${err.message}` : `FCM unreachable: ${err.message}`;
       return { token: m.to, status: "error", error: err.credentials ? "InvalidCredentials" : "RequestFailed", message };
     }

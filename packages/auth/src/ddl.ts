@@ -85,6 +85,7 @@ function computeTableSpecs(options: BetterAuthOptions): TableSpec[] {
       if (name === "id") continue;
       let sqlType = sqlTypeFor(field);
       let references: ColumnSpec["references"];
+      let kind = String(field.type);
       if (field.references) {
         const target = tables[field.references.model];
         const targetField = field.references.field;
@@ -93,9 +94,10 @@ function computeTableSpecs(options: BetterAuthOptions): TableSpec[] {
           column: target?.fields[targetField]?.fieldName ?? targetField,
           onDelete: field.references.onDelete ?? "cascade",
         };
-        if (targetField === "id" && numericIds) sqlType = "INTEGER";
+        // An integer in the table, text for everybody who reads it, whatever type the field declares (Better Auth too).
+        if (targetField === "id" && numericIds) [sqlType, kind] = ["INTEGER", "string"];
       }
-      const col: ColumnSpec = { name, field: fieldKey, sqlType, kind: String(field.type), notNull: field.required !== false, unique: field.unique === true };
+      const col: ColumnSpec = { name, field: fieldKey, sqlType, kind, notNull: field.required !== false, unique: field.unique === true };
       const def = literalDefault(field);
       if (def !== undefined) col.defaultLiteral = def;
       if (references) col.references = references;
@@ -202,7 +204,10 @@ export class AuthMigrationError extends Error {
 }
 
 export type MigrateOptions = DDLOptions & {
-  /** Drop and recreate incompatible tables (tests / adapter conformance only). */
+  /**
+   * Drop and recreate incompatible tables (tests / adapter conformance only). With integer ids, those of the rows dropped
+   * can be given again: a `DROP` fires no delete trigger (`id-floor.ts`).
+   */
   destructive?: boolean;
 };
 
@@ -340,6 +345,8 @@ export function userJournalDDL(options: BetterAuthOptions, hidden: ReadonlySet<s
     const col = `OLD.${q(c.name)}`;
     if (c.kind === "date") return `CAST((julianday(${col}) - 2440587.5) * 86400000 AS INTEGER)`;
     if (c.kind === "boolean") return `CASE WHEN ${col} IS NULL THEN NULL WHEN ${col} THEN json('true') ELSE json('false') END`;
+    // An integer id the row refers to (`generateId: "serial"`): text, as the hook's argument has it.
+    if (c.kind === "string" && c.sqlType === "INTEGER") return `CAST(${col} AS TEXT)`;
     return col;
   };
   const old = `json_object(${columns.slice(0, 63).map((c) => `'${c.field.replaceAll("'", "''")}', ${value(c)}`).join(", ")})`;

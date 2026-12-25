@@ -63,17 +63,25 @@ function inOrder(all: string, part: string) {
   return i === part.length;
 }
 
-/** Two replies to one prompt: the second is asked for while the first is written. */
+/**
+ * Two replies to one prompt: the second is asked for while the first is written, and begins before the first writes
+ * more. (Without that wait a slow computer may finish the first one before, and the prompt has its answer.)
+ */
 const askedAgain = (threadId: string, text: string) =>
   record(threadId, async (ctx) => {
     const ask = (said: any, args: object) => botOf([[said]]).streamText(ctx, { threadId }, args as never, NOW).catch(() => undefined);
     const promptMessageId = prompt(threadId, "go");
     let n = 0;
     let second: Promise<unknown> | undefined;
+    let begins = () => {};
+    const begun = new Promise<void>((done) => (begins = done));
     const { write } = on;
     on.write = (name) => {
-      if (name.endsWith("streams:append") && ++n === 6) second = ask(said("Another answer, here."), { promptMessageId });
-      return write(name);
+      write(name);
+      if (second && name.endsWith("generations:begin")) begins();
+      if (!name.endsWith("streams:append")) return;
+      if (second) return begun;
+      if (++n === 6) second = ask(said("Another answer, here."), { promptMessageId });
     };
     await ask(said(`${text}Done and done.`), { promptMessageId });
     await second;

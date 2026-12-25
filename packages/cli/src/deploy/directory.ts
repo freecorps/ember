@@ -28,6 +28,7 @@ import { directoryIntent, envConfig, isDerivedPreview, PREVIEW_BASE, resolveDire
 import { SENTINEL_KEY } from "../directory-migrate.ts";
 import type { CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
+import { directFetch } from "../direct-fetch.ts";
 
 /** The directory as one Worker version reports it (`GET /api/_ember/capabilities` `directory`, catalog §4.1). */
 export interface VersionDirectory {
@@ -58,7 +59,7 @@ export function versionDirectoryReader(o: { worker: string; url: () => Promise<s
     if (!base) return { error: "no deployment URL" };
     try {
       checkCredentialUrl(base);
-      const res = await (o.fetch ?? fetch)(apiUrl(base, "/api/_ember/capabilities"), {
+      const res = await directFetch(o.fetch)(apiUrl(base, "/api/_ember/capabilities"), {
         headers: { authorization: `Bearer ${o.adminToken}`, [VERSION_OVERRIDE_HEADER]: `${o.worker}="${versionId}"` },
         signal: AbortSignal.timeout(o.timeoutMs ?? 15_000),
       });

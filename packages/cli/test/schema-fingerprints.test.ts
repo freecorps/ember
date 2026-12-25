@@ -23,6 +23,8 @@
 // #239 (slice 2) re-recorded `components/migrations` (hash and DDL) on purpose: the optional fields `chain` (in `_json`)
 // and `paused` (a column), which only migrations of `/convex` have; the migration from the previous schema is one
 // `addColumn paused`, and every other field and both indexes are as they were (`packages/migrations/test/rollback.test.ts`).
+// #637 re-recorded `components/agent` (hash and DDL) on purpose: the optional `messages.crowded` and `messages.answers`; the
+// migration from the previous schema is two `addColumn`s, and every other field and all indexes are as they were.
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";

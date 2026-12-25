@@ -37,6 +37,11 @@
       "@freecorps/ember-source": "./src/convex.ts",
       "types": "./dist/convex.d.ts",
       "default": "./dist/convex.js"
+    },
+    "./test": {
+      "@freecorps/ember-source": "./src/test.ts",
+      "types": "./dist/test.d.ts",
+      "default": "./dist/test.js"
     }
   },
   "files": [

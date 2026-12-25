@@ -119,6 +119,9 @@ export const tally = defineComponent({
           { kind: "embed", id: "big", route: "/dashboard/big" },
           { kind: "embed", id: "shadowed", route: "/dashboard/shadowed" },
           { kind: "embed", id: "empty", route: "/dashboard/empty" },
+          { kind: "embed", id: "partial", route: "/dashboard/partial" },
+          { kind: "embed", id: "own", route: "/dashboard/own" },
+          { kind: "embed", id: "files", route: "/dashboard/files/page" },
         ],
       },
     ],
@@ -136,6 +139,9 @@ export const tally = defineComponent({
       }),
     })
     .route({ path: "/dashboard/empty", method: "GET", handler: c.httpAction(async () => new Response(null, { status: 204 })) })
+    .route({ path: "/dashboard/partial", method: "GET", handler: c.httpAction(async () => new Response("<p>partial</p>", { headers: { "content-type": "text/html", "content-security-policy": "default-src 'none'" } })) })
+    .route({ path: "/dashboard/own", method: "GET", handler: c.httpAction(async () => new Response("<p>own</p>", { headers: { "content-type": "text/html", "content-security-policy": "sandbox allow-scripts; Frame-Ancestors https://dash.example" } })) })
+    .route({ pathPrefix: "/dashboard/files/", method: "GET", handler: c.httpAction(async () => new Response("<p>file</p>", { headers: { "content-type": "text/html" } })) })
     .route({ path: "/dashboard/shadowed", method: "GET", handler: c.httpAction(async () => new Response("<p>tally's own page</p>", { headers: { "content-type": "text/html" } })) }),
 });
 
@@ -276,12 +282,14 @@ const installs = (base: AppDefinition) =>
     .use(workflows)
     .use(hooksComponent, { config: { domain: "hooks.test", shard: "hooks:main" } });
 // Ephemeral channels (ephemeral.test.ts): signed-in rooms, a "vip" room only ana may join, rooms of the active
-// organization (the `org` claim), typed payloads and member state, and a channel tied to its shard.
+// organization (the `org` claim), typed payloads and member state, a channel tied to its shard, and one for the tokens
+// issued before a time (`iat`, a field that a renewal changes).
 const channels = {
   "room:*": { authorize: (identity, { param }) => identity !== null && (param !== "vip" || identity.subject === "ana") },
   "org:*": { authorize: (identity, { param }) => identity?.claims?.org === param },
   "typed:*": { authorize: () => true, payload: v.object({ x: v.number(), y: v.number() }), state: v.optional(v.object({ name: v.string() })) },
   "here:*": { authorize: (_identity, { param, shard }) => shard === `eph:${param}` },
+  "before:*": { authorize: (identity, { param }) => (identity?.iat ?? Infinity) < Number(param) },
   open: { authorize: () => true },
 } satisfies ChannelsConfig;
 export const app = installs(defineApp({ limits: { documentsRead: 20_000 }, dashboard: appScreens, channels }));

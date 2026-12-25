@@ -61,6 +61,13 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
         blindIndexes: { title: { field: "title", normalize: "lowercase" } },
       }),
       projects: defineTable({ project: v.string(), title: v.string() }).e2ee({ mode: "optional", scope: { kind: "project", field: "project" }, fields: ["title"], wkms: ["scope-aes-gcm"] as never }),
+      /** Encrypted `v.blob()` fields (blob-fields.md §10.8). */
+      pages: defineTable({ title: v.string(), status: v.optional(v.string()), body: v.optional(v.blob()), maybe: v.optional(v.nullable(v.blob())) }).e2ee({
+        mode: "optional",
+        scope: "org",
+        fields: ["title", "body", "maybe"],
+        wkms: ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] as never,
+      }),
       vault: defineTable({ title: v.string(), doc: v.optional(e2eeFileRefValidator), either: v.optional(v.union(v.file(), e2eeFileRefValidator)), plain: v.optional(v.file()) }).e2ee({
         mode: "optional",
         scope: "org",
@@ -97,6 +104,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
         }
       : fns,
     pubfiles: {
+      readBody: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readBody)(ctx, a) as never }),
       readFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readFile)(ctx, a) as never }),
       writeFile: actionGeneric({ args: { bytes: v.bytes(), sealed: v.boolean() }, handler: (ctx: any, a: any) => handler(fns.writeFile)(ctx, a) as never }),
       deleteFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.deleteFile)(ctx, a) as never }),
@@ -136,6 +144,16 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
       insert: mutationGeneric({ args: { doc: v.any(), id: v.optional(v.string()) }, handler: (ctx: any, x: any) => (x.id ? ctx.db.insert("vault", x.doc, { id: x.id }) : ctx.db.insert("vault", x.doc)) }),
       get: queryGeneric({ args: { id: v.string() }, handler: (ctx: any, x: any) => ctx.db.get(x.id) }),
       all: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("vault").collect() }),
+    },
+    pages: {
+      insert: mutationGeneric({ args: { doc: v.any(), id: v.optional(v.string()) }, handler: (ctx: any, x: any) => ctx.db.insert("pages", x.doc, ...(x.id ? [{ id: x.id }] : [])) }),
+      patch: mutationGeneric({ args: { id: v.string(), doc: v.any() }, handler: (ctx: any, x: any) => ctx.db.patch(x.id, x.doc) }),
+      /** A new page with the body of `from` (sealed by the caller: `doc` has the envelope, for `id`). */
+      copy: mutationGeneric({ args: { from: v.string(), doc: v.any(), id: v.string() }, handler: (ctx: any, x: any) => ctx.db.insert("pages", { ...x.doc, body: ctx.db.get(x.from).body }, { id: x.id }) }),
+      get: queryGeneric({ args: { id: v.string() }, handler: (ctx: any, x: any) => ctx.db.get(x.id) }),
+      all: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("pages").collect() }),
+      share: mutationGeneric({ args: { docId: v.string(), grant: v.any() }, handler: (ctx: any, x: any) => e2ee.share(ctx, { table: "pages", docId: x.docId, grant: x.grant }) }),
+      item: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => e2ee.itemWithGrants(ctx, { shard: "org:acme", table: "pages", docId: x.docId }) }),
     },
     projects: {
       insert: mutationGeneric({ args: { doc: v.any() }, handler: (ctx: any, x: any) => ctx.db.insert("projects", x.doc) }),
@@ -233,6 +251,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     notes: anyApi.notes as Record<string, never>,
     projects: anyApi.projects as Record<string, never>,
     vault: anyApi.vault as Record<string, never>,
+    pages: anyApi.pages as Record<string, never>,
   };
   return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, createScopes, verify, serverOrg, pin, keyring, hpkeSecret, transport, api, schema, auditCalls };
 }

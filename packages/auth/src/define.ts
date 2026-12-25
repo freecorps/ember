@@ -12,6 +12,7 @@
  */
 import type { BetterAuthOptions } from "better-auth";
 import { commandClassesOf, type EmberAuthCommands } from "./command-classes.ts";
+import { usesNumericIds } from "./ddl.ts";
 import { installFetchTimeout } from "./fetch-timeout.ts";
 import { prewarmOf } from "./minted.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
@@ -290,7 +291,7 @@ const UNSHARDABLE: Record<string, string> = {
 const SHARDABLE = new Set(["organization", "admin", "two-factor", "passkey", "api-key", "sso", "magic-link", "email-otp", "phone-number", "username", "anonymous", "multi-session", "jwt", "bearer", "expo", "stripe", "siwe", "generic-oauth", "one-tap", "one-time-token", "custom-session", "have-i-been-pwned", "captcha", "open-api", "last-login-method", "additional-fields"]);
 
 /** D-c10 (§8, §15 row 4): what `ember.shards` > 1 refuses. Nothing is checked at N = 1. */
-function assertShardable(options: DefineAuthInput): void {
+export function assertShardable(options: DefineAuthInput): void {
   const refuse = (what: string, why: string) => new Error(`defineAuth: ${what} is not supported with ember.shards > 1 (${why}); see docs/design/auth-sharding.md §8`);
   for (const p of options.plugins ?? []) {
     if (UNSHARDABLE[p.id] !== undefined) throw refuse(`plugin "${p.id}"`, UNSHARDABLE[p.id]!);
@@ -298,6 +299,7 @@ function assertShardable(options: DefineAuthInput): void {
     if (p.id === "anonymous" && typeof (p as { options?: { generateRandomEmail?: unknown } }).options?.generateRandomEmail === "function") throw refuse('plugin "anonymous" with a custom generateRandomEmail', "a custom email generator is not audited across Auth shards");
   }
   if ((options as { advanced?: { database?: { generateId?: unknown } } }).advanced?.database?.generateId !== undefined) throw refuse("advanced.database.generateId", "ids carry their Auth shard's tag");
+  if (usesNumericIds(options)) throw refuse("advanced.database.useNumberId", "ids carry their Auth shard's tag");
 }
 
 /** A valid `ember.fetchTimeoutMs` as milliseconds (0: no bound); anything else throws, so a typo never turns it off. */

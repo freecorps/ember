@@ -8,91 +8,19 @@
  * - the deploy guard of `ember deploy` (the CLI's `e2eeDeployGuard`) asking this shard: "required" -> "optional" over
  *   encrypted documents is refused with the count (`E2eeDowngradeError`) unless --allow-e2ee-downgrade.
  */
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
-import { decodeJson, encodeJson } from "@freecorps/ember-values";
+import { SELF } from "cloudflare:test";
 import { E2EE_PLANNER_VERSION, makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
-import { deriveScopeKeys, E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers } from "../../src/keys.ts";
-import { openFileBlob, runClientMigration, type E2eeMigrationStatus, type E2eeMigrationTransport } from "../../src/migrations.ts";
+import { deriveScopeKeys } from "../../src/keys.ts";
+import { openFileBlob, runClientMigration } from "../../src/migrations.ts";
 import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "../../src/files.ts";
-import { collectSigchainPages, signLink, verifyOrgSigchain, type SigchainPage, type SigchainPin } from "../../src/sigchain.ts";
-import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
 import { e2eeDeployGuard, throwE2eeRefusals, E2eeDowngradeError } from "../../../cli/src/deploy/preflight.ts";
+import { BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, sql, status, transport } from "./world.ts";
 import { manifest, schema } from "./worker.ts";
 
-const BASE = "http://localhost";
-const SHARD = "org:acme";
-const shardStub = () => env.SHARD.get(env.SHARD.idFromName(SHARD));
-
-/** An app function through the admin function runner (`POST /api/_ember/run`, tagged JSON), as `who`. */
-async function run(fn: string, args: Record<string, unknown>, who = "ana"): Promise<any> {
-  const res = await SELF.fetch(`${BASE}/api/_ember/run`, {
-    method: "POST",
-    headers: { authorization: "Bearer admin-secret", "content-type": "application/json" },
-    body: encodeJson({ fn, args, shard: SHARD, as: { subject: who } }),
-  });
-  const body = decodeJson(await res.text()) as { ok: boolean; value?: unknown; error?: { code: string; message: string; data?: unknown } };
-  if (!body.ok) throw Object.assign(new Error(`${fn}: ${body.error?.code}: ${body.error?.message}`), body.error);
-  return body.value;
-}
-const transport: E2eeMigrationTransport = { query: (fn, a) => run(fn, a), mutation: (fn, a) => run(fn, a), action: (fn, a) => run(fn, a) };
-const status = (direction: string) => run("mig:status", { table: "notes", direction }) as Promise<E2eeMigrationStatus>;
-const status_ = (table: string, direction: string) => run("mig:status", { table, direction }) as Promise<E2eeMigrationStatus>;
-const sql = <T = Record<string, unknown>>(statement: string, ...params: unknown[]) => runInDurableObject(shardStub(), (_i, state) => state.storage.sql.exec(statement, ...(params as never[])).toArray()) as Promise<T[]>;
-
 type Note = { _id: string; n: number; title?: string; body?: string; attachments?: string[]; _e2ee?: E2eeEnvelope };
-
-/** Waits until `until` holds (the shard's alarm runs the scheduled steps on its own; nudged in case it idles). */
-async function poll(until: () => Promise<boolean>, timeoutMs = 120_000) {
-  const end = Date.now() + timeoutMs;
-  for (let i = 0; Date.now() < end; i++) {
-    if (await until()) return;
-    if (i % 20 === 19) await runDurableObjectAlarm(shardStub());
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  throw new Error("the migration did not get there");
-}
-
-// ------------------------------------------------------------------------------------------ the org
-
-const ana = makeUser("ana");
-const bob = makeUser("bob");
-const org = makeOrg("acme", ana);
-const secret = newScopeSecret();
-const ref = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 };
-let ready: Promise<void> | undefined;
-/** The operator's pin (the chain as set up): the runner refuses an org verified on first contact. */
-let pin: SigchainPin | undefined;
-function setup() {
-  return (ready ??= (async () => {
-    append(org.chain, "org", "acme", memberKey(ana), [signer(ana.master)]);
-    append(org.chain, "org", "acme", memberKey(bob), [signer(ana.master)]);
-    append(org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519", ref) }, [signer(ana.master)]);
-    for (const link of org.chain) await run("chain:appendOrg", { link });
-    pin = verifyOrgSigchain(org.chain, { orgId: "acme" }).pin;
-    await run("chain:publish", { boxes: await sealForMembers(verifyOrgSigchain(org.chain, { orgId: "acme" }), { scope: "org:acme", epoch: 1, secret }) });
-  })());
-}
-/** The chain as the server serves it, verified against the pin (a signed weakening policy change confirmed). */
-const serverOrg = async () => {
-  const links = (await collectSigchainPages("org", (fromSeq) => run("mig:orgLinks", { fromSeq }) as Promise<SigchainPage | null>))!.links;
-  const v = verifyOrgSigchain(links, { orgId: "acme", pin: pin! });
-  const c = v.policyChange;
-  return v.status === "policyChanged" && c ? verifyOrgSigchain(links, { orgId: "acme", pin: pin!, acceptPolicyChange: { chainGen: c.chainGen, seq: c.seq, hash: c.hash } }) : v;
-};
-/** A signed `set_policy` leaving `notes` in clear (what a `decrypt` needs), at the server's head. */
-const clearNotes = async () => {
-  const head = (await serverOrg()).state;
-  const event = { type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never;
-  await run("chain:appendOrg", { link: signLink({ chain: "org", entity: "acme", chainGen: head.chainGen, seq: head.seq + 1, prevHash: head.head, time: Date.now(), event, signers: [signer(ana.master)] }) });
-};
-const keyring = () => {
-  const k = new E2eeKeyring();
-  k.addScope(ref, secret, "x25519");
-  return k;
-};
 
 describe("#203: EMBERF2 where the schema holds an E2eeFileRef (real R2)", () => {
   it("the server-side encrypt turns a bare id into a reference and rotates a reference that was in clear", async () => {
@@ -104,7 +32,7 @@ describe("#203: EMBERF2 where the schema holds an E2eeFileRef (real R2)", () => 
     const a = await run("refs:insert", { doc: { title: "bare", file: plainId } });
     const b = await run("refs:insert", { doc: { title: "ref", file: oldRef } });
     expect(await run("mig:start", { table: "refs", direction: "encrypt" })).toMatchObject({ side: "server", state: "running" });
-    await poll(async () => (await status_("refs", "encrypt")).state === "done");
+    await poll(async () => (await status("encrypt", "refs")).state === "done");
     const docs = (await run("refs:all", {})) as Array<{ _id: string; _e2ee: E2eeEnvelope }>;
     const key = { wkm: "hpke-x25519" as const, secretKey: deriveScopeKeys(secret, "x25519", ref).secretKey };
     const open = async (id: string) => {

@@ -54,6 +54,11 @@
       "@freecorps/ember-source": "./src/e2ee.ts",
       "types": "./dist/e2ee.d.ts",
       "default": "./dist/e2ee.js"
+    },
+    "./test": {
+      "@freecorps/ember-source": "./src/test.ts",
+      "types": "./dist/test.d.ts",
+      "default": "./dist/test.js"
     }
   },
   "files": [

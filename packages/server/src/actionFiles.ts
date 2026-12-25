@@ -14,6 +14,20 @@ export interface StoredFile {
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
+/** A stored file, read in parts (`ctx.storage.open`). */
+export interface OpenedFile {
+  storageId: string;
+  size: number;
+  sha256: string | null;
+  contentType: string | null;
+  /**
+   * `length` bytes from `offset`, all of them inside the file (`ValidationError` otherwise). Each call is one read of R2,
+   * and none asks the shard again. `FileChanged` when the object is no longer the one that was opened: the file was deleted
+   * meanwhile. Two parts are never of two files.
+   */
+  read(offset: number, length: number): Promise<Uint8Array>;
+}
+
 export type StorableData = Uint8Array | ArrayBuffer | Blob | string;
 
 export interface ActionStorage {
@@ -21,6 +35,11 @@ export interface ActionStorage {
   getMetadata(storageId: string): Promise<FileMetadata | null>;
   /** The object's bytes (null when unknown or not uploaded yet). */
   get(storageId: string): Promise<StoredFile | null>;
+  /**
+   * The file, to read in parts: for a format whose index is at its end (a zip), or one too large to hold. Null when `get`
+   * answers null. It reads no byte itself.
+   */
+  open(storageId: string): Promise<OpenedFile | null>;
   /** Hashes and stores bytes (content-addressed, deduplicated per shard); returns a ready storage id. */
   store(data: StorableData, opts?: { contentType?: string }): Promise<FileId>;
   /** Same as `ctx.storage.generateUploadUrl` in a mutation, through an RPC to the shard. */

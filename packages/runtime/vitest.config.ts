@@ -51,6 +51,7 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/replicated-pull-shard.test.ts": 26,
   "test/ring-resize.test.ts": 21,
   "test/rows-written.test.ts": 20,
+  "test/blob-model.test.ts": 15,
   "test/auth-commands.test.ts": 14,
   "test/auth-session-events.test.ts": 14,
   "test/directory-root-loss.test.ts": 13,

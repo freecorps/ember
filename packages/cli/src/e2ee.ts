@@ -40,6 +40,7 @@ import { LossError, scrubRefusals, type LossFacts, type OccupancyFinding } from 
 import { KINDS_ALL_FEATURE, runtimeFeatures } from "./catalog.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 /** The deadline of one `deleteFile` request (the runner's own wait is bounded by `CLEANUP_TIMEOUT_MS`, the same). */
 const CLEANUP_DEADLINE_MS = 15_000;
@@ -61,10 +62,22 @@ export type E2eeJob = {
   changed: number;
   conflicts: number;
   batches: number;
+  /** Bodies of `v.blob()` fields that no document used any more once the job wrote others, and those another document held then. */
+  bodiesReplaced?: number;
+  bodiesHeld?: number;
+  finishedAt?: number;
   lastError?: string;
 };
 
-export type E2eeShardOutcome = { shard: string; job: E2eeJob | null; error?: string };
+/**
+ * When the old bodies of a job that is done are really gone (docs/design/blob-fields.md §10.8.2), as ISO dates; all of them null when
+ * the shard did not say it (`unknown`: why). `deletedFrom`: the shard's grace after the last one was replaced, or after its last restore.
+ * `restorableUntil`: a point-in-time restore of the shard can bring them back until then. `urlsUntil`: a URL signed before works at
+ * most until then. A restore of the shard moves the first two.
+ */
+export type E2eeOldBodies = { replaced: number; held: number; deletedFrom: string | null; restorableUntil: string | null; urlsUntil: string | null; unknown?: string };
+
+export type E2eeShardOutcome = { shard: string; job: E2eeJob | null; error?: string; oldBodies?: E2eeOldBodies };
 
 export interface E2eeCliOptions {
   url: string;
@@ -207,7 +220,7 @@ export function e2eeModule(manifest: EmberManifest, module?: string): string {
 
 /** Tagged-JSON admin call (bytes and int64 survive, unlike `ember run`'s plain JSON). */
 export async function adminCall<T>(o: Pick<E2eeCliOptions, "url" | "adminToken" | "fetch" | "as">, fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<T> {
-  const res = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
+  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
     method: "POST",
     headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
     body: encodeJson({ fn, args, shard, ...(o.as ? { as: { subject: o.as } } : {}) }),
@@ -237,18 +250,83 @@ async function shardsOf(o: E2eeCliOptions): Promise<string[]> {
   return shards;
 }
 
+const DAY_MS = 24 * 3_600_000;
+/** How long a shard can be restored to a point in time (the runtime's `PITR_RETENTION_MS`). */
+const RESTORE_MS = 30 * DAY_MS;
+/** The longest a file's URL can be signed for. */
+const URL_MS = 7 * DAY_MS;
+
+/** What `GET /api/_ember/blobs` says that the dates need. */
+type BlobDates = { tables: { table: string; goneBodies: number; goneAt: number | null; goneHere: boolean }[]; atLeast: boolean; graceMs: number; restoredAt: number | null };
+
+/** The dates of `E2eeOldBodies` from what the shard says. `finishedAt`: when the job ended. */
+export function oldBodyDates(table: string, finishedAt: number, b: BlobDates): Pick<E2eeOldBodies, "deletedFrom" | "restorableUntil" | "urlsUntil"> {
+  const t = b.tables.find((x) => x.table === table);
+  // The last body that the job replaced went before its end; what a later edit replaces is not the job's.
+  const gone = Math.min(finishedAt, (!b.atLeast && t?.goneAt) || Infinity);
+  const deleted = Math.max(gone, b.restoredAt ?? 0) + b.graceMs;
+  // A body whose bytes stay in the shard is in its history until it is deleted; the others left it when they were copied to R2.
+  // (When not every row was read, one of the first may be there.)
+  const here = t?.goneHere || b.atLeast;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  return { deletedFrom: iso(deleted), restorableUntil: iso(here ? deleted + RESTORE_MS : Math.max(deleted, gone + RESTORE_MS)), urlsUntil: iso(gone + URL_MS) };
+}
+
+/** `outs` with the dates of the old bodies, asked of each shard whose job is done and replaced some. */
+async function withOldBodies(o: E2eeCliOptions, outs: E2eeShardOutcome[]): Promise<E2eeShardOutcome[]> {
+  return pool(outs, o.concurrency ?? 8, async (x) => {
+    const { job } = x;
+    const [replaced, held] = [job?.bodiesReplaced ?? 0, job?.bodiesHeld ?? 0];
+    if (x.error || job?.state !== "done" || !(replaced + held)) return x;
+    try {
+      const url = new URL(apiUrl(checkCredentialUrl(o.url), "/api/_ember/blobs"));
+      url.searchParams.set("shard", x.shard);
+      const res = await directFetch(o.fetch)(url.href, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(30_000) });
+      const b = (await res.json().catch(() => null)) as (BlobDates & { error?: { message?: string } }) | null;
+      if (!res.ok || !Array.isArray(b?.tables)) throw new Error(b?.error?.message ?? `HTTP ${res.status}`);
+      if (typeof b.graceMs !== "number") throw new Error("the deployed runtime does not say them: deploy again");
+      // (Some of them, or all, may be deleted by now: a job's number is also that of the jobs before it.)
+      const there = b.atLeast ? replaced : Math.min(replaced, b.tables.find((t) => t.table === job.table)?.goneBodies ?? 0);
+      return { ...x, oldBodies: { replaced: there, held, ...oldBodyDates(job.table, job.finishedAt ?? Date.now(), b) } };
+    } catch (e) {
+      return { ...x, oldBodies: { replaced, held, deletedFrom: null, restorableUntil: null, urlsUntil: null, unknown: (e as Error).message } };
+    }
+  });
+}
+
+/** (A day later than the moment itself: what the line says of a day is true for all of it.) */
+const day = (iso: string) => new Date(Date.parse(iso) + DAY_MS - 1).toISOString().slice(0, 10);
+
+/** What the command says of them below the shard's line. */
+function oldBodyLines(x: E2eeShardOutcome): string[] {
+  const { oldBodies: b, job } = x;
+  if (!b || !job) return [];
+  const n = (k: number) => k.toLocaleString("en-US");
+  const what = job.direction === "encrypt" ? "clear bodies" : "old bodies";
+  const held = b.held ? [`${n(b.held)} more were still in another document when they were replaced: they stay until that one is migrated as well, or deleted.`] : [];
+  if (!b.replaced) return held;
+  if (!b.deletedFrom || !b.restorableUntil || !b.urlsUntil)
+    return [`${n(b.replaced)} ${what} are no longer used, but they may not be gone yet: it is not known until when they stay (${b.unknown}).`, ...held];
+  return [
+    `${n(b.replaced)} ${what} are no longer used. They are deleted from ${day(b.deletedFrom)} on, and can come back in a point-in-time restore until ${day(b.restorableUntil)}.`,
+    "Later if this shard is restored before then.",
+    `A URL signed before now works until it ends, ${day(b.urlsUntil)} at the latest.`,
+    ...held,
+  ];
+}
+
 const line = (x: E2eeShardOutcome, width: number) => {
   if (x.error) return `  ${x.shard.padEnd(width)}  FAILED: ${x.error}`;
   const j = x.job;
   if (!j) return `  ${x.shard.padEnd(width)}  never ran here`;
-  return `  ${x.shard.padEnd(width)}  ${j.table} ${j.direction} (${j.side})  ${j.state.padEnd(8)}  read ${j.processed}, written ${j.changed}, CAS retries ${j.conflicts}, batches ${j.batches}${j.lastError ? `  error: ${j.lastError}` : ""}`;
+  return `  ${x.shard.padEnd(width)}  ${j.table} ${j.direction} (${j.side})  ${j.state.padEnd(8)}  read ${j.processed}, written ${j.changed}, CAS retries ${j.conflicts}, batches ${j.batches}${j.lastError ? `  ${j.state === "running" ? "note" : "error"}: ${j.lastError}` : ""}`;
 };
 
 function print(o: E2eeCliOptions, outs: E2eeShardOutcome[]) {
   const log = o.log ?? ((l: string) => console.log(l));
   if (o.json) return log(JSON.stringify(outs, null, 2));
   const width = Math.max(1, ...outs.map((x) => x.shard.length));
-  for (const x of outs) log(line(x, width));
+  for (const x of outs) for (const l of [line(x, width), ...oldBodyLines(x).map((t) => `      ${t}`)]) log(l);
 }
 
 /** The table as the codegen manifest knows it (`.e2ee()` with its accepted modes). */
@@ -359,6 +437,10 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
     throw new Error(t.wkms.some((w) => w.startsWith("hpke-")) ? `${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)` : `${o.table} accepts neither scope-aes-gcm nor an hpke-* mode: add one to .e2ee({ wkms }) first`);
   const shards = await shardsOf(o);
   const fn = (name: string) => `${mod}:${name}`;
+  const hasFn = (name: string) => manifest.functions.some((f) => !f.component && f.name === fn(name));
+  const clientManifest = e2eeClientManifest(manifest.schema.tables as never, []);
+  // (Before anything runs: a job would stop at its first document with a body.)
+  if (side === "client" && clientManifest.tables[o.table]?.bodies && !hasFn("readBody")) throw new Error(`${o.table} has an encrypted v.blob(), and ${mod} does not export readBody: add it to what ember/${mod}.ts exports from functions(), then deploy`);
   const args = { table: o.table, direction: o.direction, ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}), ...(o.restart ? { restart: true } : {}) };
 
   if (side === "server") {
@@ -372,6 +454,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
     });
     if (o.wait) outs = await waitFor(o, mod, outs);
     if (o.purgeAudit) await purgeAuditOf(o, mod, outs, log);
+    outs = await withOldBodies(o, outs);
     print(o, outs);
     return outs;
   }
@@ -400,11 +483,10 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   if (o.witness && (!e2ee.httpWitness || !e2ee.verifyOrgWithKt)) throw new Error("--witness: the installed @freecorps/ember-e2ee does not export httpWitness / verifyOrgWithKt (upgrade it)");
   // The directory: `sharded` when the app declares the `e2ee_dir` shard kind (a user's chain lives in e2ee_dir:<userId>).
   const sharded = Object.hasOwn((manifest.schema.shards ?? {}) as Record<string, unknown>, "e2ee_dir");
-  const hasFn = (name: string) => manifest.functions.some((f) => !f.component && f.name === fn(name));
   const keyring = new e2ee.E2eeKeyring();
   const secrets: Uint8Array[] = [];
   const signer = { suite: keys.signer.suite, secretKey: fromB64url(keys.signer.secretKey) };
-  const outs: E2eeShardOutcome[] = [];
+  let outs: E2eeShardOutcome[] = [];
   try {
     for (const s of keys.scopes) {
       const secret = fromB64url(s.secret);
@@ -455,7 +537,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
         const job = await e2ee.runClientMigration({
           transport,
           module: mod,
-          manifest: e2eeClientManifest(manifest.schema.tables as never, []),
+          manifest: clientManifest,
           table: o.table,
           direction: o.direction,
           shard,
@@ -498,8 +580,8 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
               : {}),
           },
           legacy: witness ? { signer, verifyKt: verify } : { signer, kt: false },
-          onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number }) =>
-            !o.json && log(`  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)${s.droppedGrants ? `, ${s.droppedGrants} grant(s) dropped (revoked, expired, a #k= link, or proving nothing: re-share)` : ""}`),
+          onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number; waits?: string }) =>
+            !o.json && log(s.waits ? `  ${shard}: waiting: ${s.waits}` : `  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)${s.droppedGrants ? `, ${s.droppedGrants} grant(s) dropped (revoked, expired, a #k= link, or proving nothing: re-share)` : ""}`),
         });
         outs.push({ shard, job });
       } catch (e) {
@@ -521,6 +603,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
     signer.secretKey.fill(0);
   }
   if (o.purgeAudit) await purgeAuditOf({ ...o, as }, mod, outs, log);
+  outs = await withOldBodies(o, outs);
   print(o, outs);
   return outs;
 }
@@ -706,7 +789,7 @@ export async function e2eeStatus(o: E2eeCliOptions & { table?: string; direction
   const mod = e2eeModule(manifestOf(o.project), o.module);
   if (!!o.table !== !!o.direction) throw new Error("--table and --direction go together");
   const shards = await shardsOf(o);
-  const outs = (
+  const jobs = (
     await pool(shards, o.concurrency ?? 8, async (shard): Promise<E2eeShardOutcome[]> => {
       try {
         if (o.table) return [{ shard, job: await adminCall<E2eeJob | null>(o, `${mod}:status`, { table: o.table, direction: o.direction }, shard) }];
@@ -717,6 +800,7 @@ export async function e2eeStatus(o: E2eeCliOptions & { table?: string; direction
       }
     })
   ).flat();
+  const outs = await withOldBodies(o, jobs);
   print(o, outs);
   return outs;
 }

@@ -30,16 +30,17 @@ const CT = "Q0lQSEVSVEVYVENJUEhFUlRFWFRDSVBIRVJURVhU"; // base64 of "CIPHERTEXTC
 const ENVELOPE = { __e2ee: 1, alg: "aes-256-gcm", scope: "org:acme", epoch: 3, wkm: "scope-aes-gcm", wk: { $bytes: "d2t3a3drd2t3aw==" }, iv: { $bytes: "aXZpdml2aXZpdml2" }, ct: { $bytes: CT }, kc: { $bytes: "a2Nrc2tja2NrY2tja2Nr" } };
 const VAULT = {
   name: "vault",
-  document: { kind: "object", fields: { owner: { shape: { kind: "string" }, optional: false }, folder: { shape: { kind: "string" }, optional: true }, secret: { shape: { kind: "string" }, optional: true } } },
+  document: { kind: "object", fields: { owner: { shape: { kind: "string" }, optional: false }, folder: { shape: { kind: "string" }, optional: true }, secret: { shape: { kind: "string" }, optional: true }, letter: { shape: { kind: "blob" }, optional: true } } },
   indexes: [],
   shard: null,
-  e2ee: { mode: "optional", scope: "org", fields: ["secret"], wkms: ["scope-aes-gcm"], blindIndexes: ["secret"] },
+  e2ee: { mode: "optional", scope: "org", fields: ["secret", "letter"], wkms: ["scope-aes-gcm"], blindIndexes: ["secret"] },
   sql: { table: "vault", columns: ["_rowid", "_id", "_creationTime", "owner", "folder", "secret", "_e2ee", "_bi_secret", "_json"] },
 };
 const LEDGER = { ...VAULT, name: "ledger", e2ee: { ...VAULT.e2ee, mode: "required" } };
+const LETTER = { id: `_storage_${"1".padStart(26, "0")}`, size: 5000 };
 const ROWS = [
-  { _id: "vault_1", _creationTime: 1, owner: "ana", folder: "inbox", _e2ee: ENVELOPE, _bi_secret: "QkxJTkRJTkRFWEJMSU5ESQ" },
-  { _id: "vault_2", _creationTime: 2, owner: "bo", secret: "plain-and-visible" },
+  { _id: "vault_1", _creationTime: 1, owner: "ana", folder: "inbox", _e2ee: ENVELOPE, _bi_secret: "QkxJTkRJTkRFWEJMSU5ESQ", letter: LETTER },
+  { _id: "vault_2", _creationTime: 2, owner: "bo", secret: "plain-and-visible", letter: { ...LETTER, size: 7 } },
 ];
 const q = (fn: string) => fn;
 const E2EE_SPEC = {
@@ -138,7 +139,7 @@ describe.skipIf(!hasBrowser)("E2EE in the dashboard (Chromium)", () => {
 
   beforeAll(async () => {
     reg.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'global:main', 'global', 'main', 'abc', 2048, 1, 1)");
-    const spa = await build({ entryPoints: [join(here, "../../src/app/main.tsx")], bundle: true, write: false, format: "esm", platform: "browser", target: "es2022", jsx: "automatic", minify: true, define: { "process.env.NODE_ENV": '"production"' }, logLevel: "silent" });
+    const spa = await build({ entryPoints: [join(here, "../../src/app/main.tsx")], bundle: true, write: false, format: "esm", platform: "browser", target: "es2022", jsx: "automatic", minify: true, conditions: ["@freecorps/ember-source", "module"], define: { "process.env.NODE_ENV": '"production"' }, logLevel: "silent" });
     const app = createDashboard({ html: HTML, js: spa.outputFiles[0]!.text, css: readFileSync(join(here, "../../src/app/style.css"), "utf8") });
     env = { DASHBOARD_TOKEN: "admin-token-for-tests", REGISTRY: reg.binding, EMBER_ADMIN_TOKEN: "proj-admin", EMBER_SERVICES: JSON.stringify({ "ember-chat-prod": "EMBER_SVC_0" }), EMBER_SVC_0: project.svc };
     server = createServer(async (rq, rs) => {
@@ -187,14 +188,19 @@ describe.skipIf(!hasBrowser)("E2EE in the dashboard (Chromium)", () => {
     // The plaintext document of the mixed table is shown as it is.
     await t.getByText("plain-and-visible").waitFor();
     expect(await page.content()).not.toContain(CT);
+    // An encrypted body says so, and is not loaded; the one in clear beside it is a body as any other.
+    await t.getByText(/^🔒 blob · /).waitFor();
+    await t.getByText(/^blob · 7/).waitFor();
 
     // The sealed document: its summary, never the ciphertext.
     await t.getByText("ana").click();
     const dialog = page.getByRole("dialog");
-    await dialog.getByText("Encrypted fields (secret) are not readable here.").waitFor();
+    await dialog.getByText("Encrypted fields (secret, letter) are not readable here.").waitFor();
     const shown = await dialog.locator("pre").first().textContent();
     expect(shown).toContain('"encrypted": true');
     expect(shown).not.toContain(CT);
+    await dialog.getByText(/encrypted: not readable here/).waitFor();
+    expect(await dialog.getByRole("button", { name: "Load the body of letter" }).count()).toBe(0);
     // The editor holds only the clear fields; an encrypted field (or _e2ee / _bi_*) in clear is refused before sending.
     await dialog.getByRole("button", { name: "Edit" }).click();
     const editor = page.getByLabel("Document JSON");
@@ -212,7 +218,7 @@ describe.skipIf(!hasBrowser)("E2EE in the dashboard (Chromium)", () => {
     await page.getByText("Saved vault_1").waitFor();
     const sent = project.posts.at(-1)!;
     expect(sent.path).toBe("data/replace");
-    expect(sent.body.doc).toEqual({ owner: "ana", folder: "archive", _e2ee: ENVELOPE, _bi_secret: ROWS[0]!._bi_secret });
+    expect(sent.body.doc).toEqual({ owner: "ana", folder: "archive", _e2ee: ENVELOPE, _bi_secret: ROWS[0]!._bi_secret, letter: LETTER });
     expect(problems).toEqual([]);
     await close();
   });

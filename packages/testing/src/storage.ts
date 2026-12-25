@@ -4,7 +4,7 @@
 // (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
-import { EmberError, FileStore, fileKey, fileMetadata, proxyGetSignature, proxySigner, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
+import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
 import type { FileId } from "@freecorps/ember-values";
 
 export const STORAGE_ORIGIN = "http://ember.test";
@@ -13,6 +13,9 @@ const SECRET = "ember-testing";
 
 /** The test deployment's URL signer (proxy mode, absolute URLs on `STORAGE_ORIGIN`). */
 export const testSigner: FileSigner = proxySigner({ secret: SECRET, baseUrl: STORAGE_ORIGIN, basePath: BASE_PATH });
+
+/** The URLs of `v.blob()` bodies. */
+export const testBlobUrls = blobUrls({ secret: SECRET, base: STORAGE_ORIGIN + BASE_PATH });
 
 type Blob_ = { bytes: Uint8Array; contentType: string };
 
@@ -68,6 +71,12 @@ export function memoryStorage(opts: {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
   };
+  const ready = async (id: string, what: string) => {
+    for (let w; (w = opts.wait?.(what)); ) await w;
+    const row = files().get(id);
+    const object = row?.state === "ready" ? opts.bucket.objects.get(row.key) : undefined;
+    return row && object ? { row, object } : null;
+  };
   return {
     async getUrl(id, o) {
       for (let w; (w = opts.wait?.("ctx.storage.getUrl")); ) await w;
@@ -78,11 +87,26 @@ export function memoryStorage(opts: {
       return files().getMetadata(id);
     },
     async get(id) {
-      for (let w; (w = opts.wait?.("ctx.storage.get")); ) await w;
-      const r = files().get(id);
-      if (!r || r.state !== "ready") return null;
-      const o = opts.bucket.objects.get(r.key);
-      return o ? storedFile(id, r.sha256, r.contentType, o) : null;
+      const f = await ready(id, "ctx.storage.get");
+      return f && storedFile(id, f.row.sha256, f.row.contentType, f.object);
+    },
+    async open(id) {
+      const f = await ready(id, "ctx.storage.open");
+      if (!f) return null;
+      const { size, sha256, contentType } = storedFile(id, f.row.sha256, f.row.contentType, f.object);
+      return {
+        storageId: id,
+        size,
+        sha256,
+        contentType,
+        async read(offset, length) {
+          if (!checkFilePart(id, size, offset, length)) return new Uint8Array(0);
+          // A ready file's key names its content (`fileKey`): an object that is there is the one that was opened.
+          const o = opts.bucket.objects.get(f.row.key);
+          if (!o) throw fileChanged(id);
+          return o.bytes.slice(offset, offset + length);
+        },
+      };
     },
     async store(data, o) {
       const bytes = await toBytes(data);
@@ -111,13 +135,32 @@ export function memoryStorage(opts: {
   };
 }
 
+/** `ctx.blobs` of an action / HTTP action on `shard`. The bodies stay in the shard: there is no copy to a bucket to wait for. */
+export function memoryBlobs(opts: { driver: () => SqlDriver; now: () => number; wait?: (what: string) => Promise<void> | undefined }): ActionBlobs {
+  const bodies = () => BlobBodies.ofDriver(opts.driver(), { shard: () => null, blobUrls: testBlobUrls });
+  return {
+    async get(ref) {
+      for (let w; (w = opts.wait?.("ctx.blobs.get")); ) await w;
+      const b = bodies().read(blobIdOf(ref, "ctx.blobs.get"));
+      return b?.bytes ? blobContent(b.text, b.bytes) : null;
+    },
+    async url(ref, o) {
+      for (let w; (w = opts.wait?.("ctx.blobs.url")); ) await w;
+      return bodies().url(ref, o, opts.now());
+    },
+  };
+}
+
 /**
  * A GC turn of a shard's files, as the Shard's alarm (FileStore `gcBegin` / `gcFinish`): rows deleted explicitly and
- * files left unreferenced past the grace period (24 h) go, with their objects. Returns how many rows went.
+ * files left unreferenced past the grace period (24 h) go, with their objects, and bodies of `v.blob()` fields past theirs (31 days).
+ * Returns how many rows went.
  */
 export function collectFiles(driver: SqlDriver, shard: string, bucket: MemoryBucket, now: number): number {
   const files = FileStore.ofDriver(driver, { shard: () => shard, signer: testSigner });
+  const bodies = BlobBodies.ofDriver(driver, { shard: () => shard });
   let n = 0;
+  for (let due; (due = bodies.due(now, 100)).length; ) n += driver.transaction(() => bodies.collected(due));
   for (;;) {
     const due = driver.transaction(() => files.gcBegin(now));
     if (!due.length) return n;
@@ -127,7 +170,7 @@ export function collectFiles(driver: SqlDriver, shard: string, bucket: MemoryBuc
   }
 }
 
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...STORED_FILE_POLICY } });
 const fail = (status: number, code: string, message: string) => json({ ok: false, error: { code, message } }, status);
 
 /**
@@ -164,9 +207,21 @@ export async function serveStorage(
     if (exp * 1000 < o.now()) return fail(403, "expired", "the URL has expired");
     const obj = o.bucket.objects.get(key);
     if (!obj) return fail(404, "not_found", "no such file");
-    const headers = new Headers({ "content-type": ct || obj.contentType, "content-length": String(obj.bytes.byteLength) });
-    if (dl) headers.set("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(dl)}`);
+    const headers = new Headers({ ...storedFileHeaders(ct || obj.contentType, dl), "content-length": String(obj.bytes.byteLength) });
     return new Response(request.method === "HEAD" ? null : (obj.bytes.slice() as Uint8Array<ArrayBuffer>), { headers });
+  }
+
+  if (route === "blob") {
+    const r = await serveBlob(request, url.searchParams, {
+      secrets: [SECRET],
+      equal: (a, b) => a === b,
+      now: o.now(),
+      read: async (t) => {
+        const driver = o.driverOf(t.shard);
+        return driver && (BlobBodies.ofDriver(driver, { shard: () => t.shard }).read(t.id)?.bytes ?? null);
+      },
+    });
+    return r instanceof Response ? r : fail(...r);
   }
 
   if (route === "put") {

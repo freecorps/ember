@@ -384,6 +384,39 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
       client.close();
     });
 
+    // A query that lists one range and then another, with the first one's cursor: one page of the list can never be read. As the
+    // end of the page before it (`endCursor`) the cursor is good, or it is refused there too.
+    it.each([
+      { pages: 1, as: "a start" },
+      { pages: 3, as: "a start" },
+      { pages: 1, as: "a start and an end" },
+      { pages: 3, as: "a start and an end" },
+    ])("a page that is always refused after $pages (as $as), in a list that loads more by itself: an error, not a loop", async ({ pages, as }) => {
+      const { server, client, ref, add } = versioned();
+      for (let i = 0; i < 30; i++) add(i);
+      let runs = 0;
+      const inner = server.queries["items:page"]!;
+      server.queries["items:page"] = ((db: FakeDb, a: Parameters<typeof paginate>[1], ctx: never) => {
+        runs++;
+        // (The cursor after `pages` pages of 5, of the rows 29, 28, ...)
+        const bad = (c: string | null | undefined) => typeof c === "string" && c.startsWith(`k:c${30 - pages * 5}|`);
+        if (bad(a.paginationOpts.cursor) || (as !== "a start" && bad(a.paginationOpts.endCursor))) throw new FakeFunctionError("InvalidCursor", "Invalid pagination cursor");
+        return inner(db, a as never, ctx);
+      }) as never;
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const more = () => void (h.getSnapshot().status === "CanLoadMore" && !h.getSnapshot().error && h.loadMore(5));
+      const off = h.subscribe(() => queueMicrotask(more));
+      await until(() => h.getSnapshot().error?.code === "InvalidCursor");
+      await tick(30);
+      const was = runs;
+      // Each page is run twice at most (as it loads and pinned), in each of the two rounds.
+      expect(was).toBeLessThanOrEqual(4 * (pages + 1));
+      await tick(100);
+      expect([runs, h.getSnapshot().error?.code]).toEqual([was, "InvalidCursor"]);
+      off();
+      client.close();
+    });
+
     // What the client still holds of the first page has a cursor of the old kind, and its rows did not change: the server
     // would answer `unchanged`, and the list would be refused again.
     it.each([

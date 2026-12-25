@@ -34,14 +34,14 @@ export type DocValidator<Name extends string, V extends GenericValidator> = V ex
 
 /**
  * `schema.doc("t")` of an `.e2ee()` table: the validator of its stored document `D`. `C` are the encrypted fields (gone
- * in "required" mode, else optional) and `B` the blind indexes.
+ * in "required" mode, but for its bodies `S`; else optional) and `B` the blind indexes.
  */
-export type StoredDocValidator<Name extends string, V, D, Mode, C extends string, B extends string> = V extends { readonly fields: infer F extends PropertyValidators }
+export type StoredDocValidator<Name extends string, V, D, Mode, C extends string, B extends string, S extends string = never> = V extends { readonly fields: infer F extends PropertyValidators }
   ? VObject<
       D,
       Expand<
         Omit<F, C> &
-          (Mode extends "required" ? { _e2ee: typeof e2eeEnvelopeValidator } : { [K in C & keyof F]: VOptional<F[K]> } & { _e2ee: VOptional<typeof e2eeEnvelopeValidator> }) &
+          (Mode extends "required" ? { [K in S & keyof F]: VOptional<F[K]> } & { _e2ee: typeof e2eeEnvelopeValidator } : { [K in C & keyof F]: VOptional<F[K]> } & { _e2ee: VOptional<typeof e2eeEnvelopeValidator> }) &
           { [K in B as `_bi_${K}`]: VString<string, "optional"> } &
           SystemFieldValidators<Name>
       >
@@ -60,9 +60,9 @@ export function storedDocValidator(table: string, document: ObjectShape): Generi
   return withSystemFields(table, validatorFromShape(document));
 }
 
-/** Convex's JSON form of a validator (`documentType` of `export()`). `file` is Ember's `v.file()`. */
+/** Convex's JSON form of a validator (`documentType` of `export()`). `file` and `blob` are Ember's `v.file()` and `v.blob()`. */
 export type ValidatorJSON =
-  | { type: "null" | "number" | "bigint" | "boolean" | "string" | "bytes" | "any" | "file" }
+  | { type: "null" | "number" | "bigint" | "boolean" | "string" | "bytes" | "any" | "file" | "blob" }
   | { type: "literal"; value: string | number | boolean | { $integer: string } }
   | { type: "id"; tableName: string }
   | { type: "array"; value: ValidatorJSON }

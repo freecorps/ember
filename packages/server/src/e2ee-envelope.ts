@@ -3,10 +3,11 @@
  * the `E2eeEnvelope` v1 type, its `v.*` validator, the `isE2eeEnvelope` guard and its size constants.
  *
  * This is the one definition. The engine checks every `_e2ee` it stores with it, and `@freecorps/ember-e2ee/envelope`
- * re-exports it (so the two can never disagree). No cryptography and no import but `@freecorps/ember-values`: the
+ * re-exports it (so the two can never disagree). No cryptography and nothing imported but `@freecorps/ember-values` and one check: the
  * core stays crypto-agnostic, and this entry point stays light for clients, the Dashboard and any component.
  */
-import { v, type FileId, type Infer } from "@freecorps/ember-values";
+import { v, type BlobRef, type FileId, type Infer } from "@freecorps/ember-values";
+import { areBodyNames } from "./e2ee-names.ts";
 
 /** Key-wrapping modes of `wk`. */
 export const E2EE_WKMS = ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] as const;
@@ -77,6 +78,12 @@ export type E2eeEnvelope = {
   files?: FileId[];
   /** Version of the encrypted field list (a short hash of the field names, for `reshape-fields`). Not authenticated. */
   fv?: string;
+  /**
+   * The sealed bodies (`v.blob()`) of the document: by covered field, the id in the body's header (16 bytes, base64url).
+   * The engine holds it against the bodies the row refers to, so an envelope never lands beside another body than the one it
+   * has the key of (docs/design/blob-fields.md §10). Not authenticated: a client opens a body by what is in `ct` alone.
+   */
+  bodies?: Record<string, string>;
 };
 
 /** `v.*` validator of the envelope's shape (sizes are checked by `isE2eeEnvelope`). Pure: a bundle that never reads it leaves it out. */
@@ -94,6 +101,7 @@ export const e2eeEnvelopeValidator = /* @__PURE__ */ (() =>
     kc: v.bytes(),
     files: v.optional(v.array(v.file()).max(E2EE_LIMITS.files)),
     fv: v.optional(v.string().max(E2EE_LIMITS.fv)),
+    bodies: v.optional(v.record(v.string())),
   }))();
 
 // Compile-time check that the validator and the type agree.
@@ -124,17 +132,18 @@ export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
     e.ct.length <= E2EE_LIMITS.ct &&
     e.kc.length === E2EE_KC_LENGTH &&
     e.wk.length === E2EE_WK_LENGTH[e.wkm] &&
-    (e.files === undefined || isCanonicalFileList(e.files, E2EE_LIMITS.fileId))
+    (e.files === undefined || isCanonicalFileList(e.files, E2EE_LIMITS.fileId)) &&
+    areBodyNames(e.bodies ?? {})
   );
 }
 
 /**
- * A document whose fields `K` of `T` are either in clear (no `_e2ee`) or sealed in `_e2ee` (and then absent).
- * `if (!doc._e2ee)` narrows to the plaintext side.
+ * A document whose fields `K` of `T` are either in clear (no `_e2ee`) or sealed in `_e2ee` (and then absent; a `v.blob()` field
+ * then holds the reference to the sealed body). `if (!doc._e2ee)` narrows to the plaintext side.
  */
 export type PlainOrEncrypted<T extends object, K extends keyof T = keyof T> =
   | (T & { _e2ee?: undefined })
-  | (Omit<T, K> & { [P in K]?: undefined } & { _e2ee: E2eeEnvelope });
+  | (Omit<T, K> & { [P in K]?: T[P] extends BlobRef | null | undefined ? BlobRef : undefined } & { _e2ee: E2eeEnvelope });
 
 // ------------------------------------------------------------------------------------------------ canonical files
 

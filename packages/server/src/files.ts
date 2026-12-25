@@ -10,13 +10,22 @@
 // the whole truth and GC needs no cross-shard coordination.
 
 import type { Shape } from "@freecorps/ember-values";
+import type { BlobUrls } from "./blob-bodies.ts";
+import type { BlobBacklog } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError, type EmberErrorCode } from "./errors.ts";
-import { isConvexId } from "./foreignIds.ts";
 import { ulid } from "./ids.ts";
 import { base64, encodeKeyPath, hexToBytes, hmacSha256, hex, presignUrl, type SigV4Credentials } from "./sigv4.ts";
+import { isStorageId, STORAGE_ID_RE } from "./storage-ids.ts";
 
 export const FILES_TABLE = "_files";
+/**
+ * The states of a blob's row (a body of a `v.blob()` field, blobs.ts): its bytes are in the shard, or in R2. Never a `FileState`, so
+ * what works on files by naming their states leaves blobs alone.
+ */
+const BLOB_STATES: readonly string[] = ["local", "stored"];
+/** @internal */
+export const IS_BLOB = `"state" IN (${BLOB_STATES.map((s) => `'${s}'`).join(", ")})`;
 export const STORAGE_ID_PREFIX = "_storage";
 export const DEFAULT_GC_GRACE_MS = 24 * 3_600_000;
 /** Below this a single presigned PUT is used; S3 caps a single PUT at ~5 GiB. */
@@ -52,6 +61,19 @@ export const FILES_DDL = [
   // The rows a GC turn holds (few): `nextGcAt` and the stale-turn retry find them without a table scan.
   `CREATE INDEX IF NOT EXISTS "_files_deleting" ON "_files" ("updated_at") WHERE "state" = 'deleting'`,
 ];
+
+/**
+ * Whether there is anything to read of a part that `OpenedFile.read` is asked for; a part that is not inside the file is
+ * refused, so that a wrong offset is no shorter answer.
+ * @internal
+ */
+export function checkFilePart(id: string, size: number, offset: number, length: number): boolean {
+  const ok = Number.isSafeInteger(offset) && Number.isSafeInteger(length) && offset >= 0 && length >= 0 && offset + length <= size;
+  if (!ok) throw err("ValidationError", `ctx.storage.open: read(${offset}, ${length}) is not a part of ${id}, which has ${size} bytes: read(offset, length) takes two whole numbers from 0, up to the end of the file`);
+  return length > 0;
+}
+/** @internal */
+export const fileChanged = (id: string) => err("FileChanged", `File ${id} was deleted or replaced after ctx.storage.open: open it again (null: it is gone)`);
 
 /** `DELETE … WHERE id IN (…)` in chunks under the 100 bind parameters of DO SQLite. */
 const ID_CHUNK = 90;
@@ -170,8 +192,11 @@ export function s3Signer(c: S3Config): FileSigner {
     },
     getUrl(key, o) {
       const u = new URL(s3ObjectUrl(c, key));
-      if (o.contentType) u.searchParams.set("response-content-type", o.contentType);
-      if (o.download) u.searchParams.set("response-content-disposition", contentDisposition(o.download));
+      // R2 answers these itself, so of the headers only these two can be chosen. Without a type in the ticket the object
+      // has the one its upload sent, which is not known here.
+      const h = storedFileHeaders(o.contentType, o.download, { scripts: true });
+      if (o.contentType) u.searchParams.set("response-content-type", h["content-type"]!);
+      if (h["content-disposition"]) u.searchParams.set("response-content-disposition", h["content-disposition"]);
       return presignUrl({ method: "GET", url: u.toString(), credentials: c.credentials, date: o.now, expiresIn: o.expiresIn });
     },
     partUrl(key, o) {
@@ -215,12 +240,62 @@ export function proxySigner(o: { secret: string; baseUrl?: string; basePath?: st
   };
 }
 
+/**
+ * When a URL asked for at `now` is signed from and for how long: from the start of the window, for `ttl` and the window, so it
+ * is the same for the whole window (a query's value stays the same) and good for at least `ttl` seconds after `now`.
+ */
+export function signedWindow(now: number, ttl: number = DEFAULT_URL_TTL_S): { from: number; seconds: number } {
+  const seconds = Math.max(1, Math.min(604_800, Math.floor(ttl)));
+  return { from: Math.floor(now / URL_TIME_WINDOW_MS) * URL_TIME_WINDOW_MS, seconds: Math.min(604_800, seconds + URL_TIME_WINDOW_MS / 1000) };
+}
+
 export const proxyGetSignature = (secret: string, key: string, exp: number, ct: string, dl: string): string =>
   hex(hmacSha256(secret, `ember-get\n${key}\n${exp}\n${ct}\n${dl}`));
 
 export function contentDisposition(name: string): string {
   const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+/**
+ * The types a browser may show by a stored file's URL: raster images, audio, video, PDF and plain text. None of them runs
+ * a script of its own there. Any other type (HTML, SVG, XML, a type nobody has heard of) is sent as a download.
+ */
+const INLINE_TYPES: ReadonlySet<string> = new Set([
+  ...["png", "jpeg", "jpg", "gif", "webp", "avif", "apng", "bmp", "heic", "heif", "tiff", "x-icon", "vnd.microsoft.icon"].map((x) => `image/${x}`),
+  ...["mpeg", "mp3", "mp4", "x-m4a", "aac", "ogg", "opus", "wav", "x-wav", "wave", "webm", "flac"].map((x) => `audio/${x}`),
+  ...["mp4", "x-m4v", "webm", "ogg", "quicktime"].map((x) => `video/${x}`),
+  "application/pdf",
+  "text/plain",
+]);
+/** One `type/subtype` with its parameters. A list of types, or anything else a browser could read in another way, is none. */
+const MEDIA_TYPE = /^([\w!#$&^.+-]+\/[\w!#$&^.+-]+)(?:[ \t]*;[ \t]*[\w!#$&^.+-]+=(?:[\w!#$&^.+-]+|"[\w !#$&^.+:/=-]*"))*[ \t]*;?$/;
+/** The types a browser runs as a script (every JavaScript type of the MIME Sniffing standard). */
+const SCRIPT_TYPE = /^(?:text|application)\/(?:x-)?(?:java|ecma|j|live)script[\d.]*$/;
+/** What a header's value cannot carry. */
+const NOT_IN_A_HEADER = /[^\t\x20-\x7e\x80-\xff]/;
+
+/** For every answer of a route that serves stored files, errors included. `media-src`: a video or a sound opened by its URL. */
+export const STORED_FILE_POLICY: Readonly<Record<string, string>> = Object.freeze({
+  "x-content-type-options": "nosniff",
+  "content-security-policy": "default-src 'none'; media-src 'self'; sandbox",
+});
+
+/**
+ * The headers a stored file is served with: its type was chosen by whoever uploaded it, and the page that a browser makes
+ * of it would be on the server's own origin. `download`: the name to save it under, which makes any type a download.
+ * A `<script src>` runs a download too, so a JavaScript type is not repeated, unless `scripts`: for a route whose
+ * scripts are not its users' (an app's bundles), or for an answer from another origin than the server's.
+ */
+export function storedFileHeaders(contentType: string | null | undefined, download?: string, o: { scripts?: boolean } = {}): Record<string, string> {
+  const type = (contentType ?? "").trim();
+  const essence = MEDIA_TYPE.exec(type)?.[1]?.toLowerCase();
+  const disposition = download ? contentDisposition(download) : essence && INLINE_TYPES.has(essence) ? null : "attachment";
+  return {
+    ...STORED_FILE_POLICY,
+    "content-type": essence && (o.scripts || !SCRIPT_TYPE.test(essence)) ? type : "application/octet-stream",
+    ...(disposition ? { "content-disposition": disposition } : {}),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ keys
@@ -234,6 +309,23 @@ function unb64url(s: string): string {
 }
 
 export const fileKey = (shard: string, sha256: string): string => `f/${b64url(shard)}/${sha256}`;
+/** A blob's object (blobs.ts): its own, whatever its content, so no other write ever shares it. */
+export const blobKey = (shard: string, id: string): string => `b/${b64url(shard)}/${id}`;
+/** The object of an imported body: another one for each upload, as its id may have had a row before (docs/design/blob-fields.md §7). */
+export const newImportKey = (shard: string, id: string): string => `${blobKey(shard, id)}/${hex(crypto.getRandomValues(new Uint8Array(16)))}`;
+/** The body behind an object key, only when it is exactly what `blobKey` or `newImportKey` gives. */
+export function parseBlobKey(key: string): { shard: string; id: string; imported: boolean } | null {
+  const m = /^b\/([A-Za-z0-9_-]+)\/([^/]+)(\/[0-9a-f]{32})?$/.exec(key);
+  if (!m || !STORAGE_ID_RE.test(m[2]!)) return null;
+  try {
+    const at = { shard: unb64url(m[1]!), id: m[2]!, imported: m[3] !== undefined };
+    return blobKey(at.shard, at.id) + (m[3] ?? "") === key ? at : null;
+  } catch {
+    return null;
+  }
+}
+/** Under it, an empty object for each restore of the shard (runtime blobs.ts): `<nonce>`, never the form of an id. */
+export const restoresPrefix = (shard: string): string => `b/${b64url(shard)}/_restored/`;
 export const tmpKey = (shard: string, storageId: string): string => `t/${b64url(shard)}/${storageId}`;
 
 /** `{ shard, kind, rest }` of an Ember object key, or null for foreign keys. */
@@ -248,7 +340,6 @@ export function parseFileKey(key: string): { shard: string; kind: "f" | "t"; res
 }
 
 const SHA_RE = /^[0-9a-f]{64}$/;
-const STORAGE_ID_RE = /^_storage_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * The owner of an object key Ember writes (`f/<shard>/<sha256>`, `t/<shard>/<storageId>`), only when the key is
@@ -261,16 +352,16 @@ export function emberObjectKey(key: string): { shard: string; kind: "f" | "t" } 
   if (p.kind === "f" ? !SHA_RE.test(p.rest) || fileKey(p.shard, p.rest) !== key : !STORAGE_ID_RE.test(p.rest) || tmpKey(p.shard, p.rest) !== key) return null;
   return { shard: p.shard, kind: p.kind };
 }
-/** An Ember storage id, or a Convex one an import kept (its `_files` row has the original id). */
-export const isStorageId = (x: unknown): x is string => typeof x === "string" && (STORAGE_ID_RE.test(x) || isConvexId(x));
 
-function randomToken(): string {
+/** @internal */
+export function randomToken(): string {
   const b = new Uint8Array(24);
   crypto.getRandomValues(b);
   return hex(b);
 }
 
-function newStorageId(now: number): string {
+/** @internal */
+export function newStorageId(now: number): string {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
   let i = 0;
@@ -453,6 +544,14 @@ export interface FileStoreOptions {
   /** Grace before an unreferenced file is collected (default 24 h). */
   gcGraceMs?: number;
   urlTtlSeconds?: number;
+  /** The most bytes of `v.blob()` bodies that may wait for their copy (default `BLOB_BACKLOG_BYTES`). Tests lower it. */
+  blobBacklogBytes?: number;
+  /** What waits for its copy, shared by the engine, which writes it, and the shard, which copies it. */
+  blobBacklog?: BlobBacklog;
+  /** How long a body stays once no document holds it (default `BLOB_GRACE_MS`). */
+  blobGraceMs?: number;
+  /** Signs the URLs of bodies; null: there is no bucket. */
+  blobUrls?: BlobUrls | null;
   /**
    * Called before every statement that may write `_files` (the shard drops its cached next GC time: `armAlarm`). A
    * write that is later rolled back still calls it (a spurious re-read, never a missed one).
@@ -549,10 +648,11 @@ export class FileStore {
     return this.options.signer;
   }
 
+  /** The file `id`; null too for the id of a blob (blobs.ts), which is no file for anything here. */
   get(id: string): FileRow | null {
     if (typeof id !== "string") return null;
     const r = this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "id" = ?`, id)[0];
-    return r ? toRow(r) : null;
+    return r && !BLOB_STATES.includes(r.state as string) ? toRow(r) : null;
   }
 
   byKey(key: string): FileRow[] {
@@ -605,12 +705,8 @@ export class FileStore {
   getUrl(id: string, opts: GetUrlOptions = {}, now: number): string | null {
     const r = this.get(id);
     if (!r || r.state !== "ready") return null;
-    const window = Math.floor(now / URL_TIME_WINDOW_MS) * URL_TIME_WINDOW_MS;
-    const ttl = Math.max(1, Math.min(604_800, Math.floor(opts.expiresIn ?? this.options.urlTtlSeconds ?? DEFAULT_URL_TTL_S)));
-    // Signed at the window start, valid for ttl + window: identical within the window (stable query values) and
-    // always valid for at least `ttl` seconds after `now`.
-    const expiresIn = Math.min(604_800, ttl + URL_TIME_WINDOW_MS / 1000);
-    return this.signer().getUrl(r.key, { contentType: r.contentType, ...(opts.download ? { download: opts.download } : {}), now: window, expiresIn });
+    const { from, seconds } = signedWindow(now, opts.expiresIn ?? this.options.urlTtlSeconds);
+    return this.signer().getUrl(r.key, { contentType: r.contentType, ...(opts.download ? { download: opts.download } : {}), now: from, expiresIn: seconds });
   }
 
   getMetadata(id: string): FileMetadata | null {
@@ -876,7 +972,7 @@ export class FileStore {
 
   stats(): { total: number; ready: number; pending: number; deleting: number; unreferenced: number } {
     const r = this.exec(
-      `SELECT count(*) AS total, sum("state" = 'ready') AS ready, sum("state" = 'pending') AS pending, sum("state" = 'deleting') AS deleting, sum("refcount" = 0) AS unreferenced FROM ${q(FILES_TABLE)}`,
+      `SELECT count(*) AS total, sum("state" = 'ready') AS ready, sum("state" = 'pending') AS pending, sum("state" = 'deleting') AS deleting, sum("refcount" = 0) AS unreferenced FROM ${q(FILES_TABLE)} WHERE NOT (${IS_BLOB})`,
     )[0]!;
     return { total: Number(r.total ?? 0), ready: Number(r.ready ?? 0), pending: Number(r.pending ?? 0), deleting: Number(r.deleting ?? 0), unreferenced: Number(r.unreferenced ?? 0) };
   }
@@ -925,7 +1021,7 @@ function checkUploadOptions(o: UploadOptions): UploadOptions {
   if (typeof o !== "object" || o === null) throw err("ValidationError", "generateUploadUrl: options must be an object");
   const out: UploadOptions = {};
   if (o.contentType !== undefined) {
-    if (typeof o.contentType !== "string" || o.contentType.length > 255 || /[\r\n]/.test(o.contentType)) throw err("ValidationError", "generateUploadUrl: bad contentType");
+    if (typeof o.contentType !== "string" || o.contentType.length > 255 || NOT_IN_A_HEADER.test(o.contentType)) throw err("ValidationError", "generateUploadUrl: bad contentType");
     out.contentType = o.contentType;
   }
   if (o.size !== undefined) {

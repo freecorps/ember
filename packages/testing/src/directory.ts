@@ -28,6 +28,8 @@ export class HarnessDirectory {
     private readonly manifest: SchemaManifest,
     private readonly now: () => number,
     private readonly projections: readonly ProjectionDefinition[] = [],
+    /** Before each delivery: what was written and is not in `onChanges` yet. */
+    private readonly before: () => void = () => {},
   ) {
     this.indexes = globalIndexesOf(manifest);
   }
@@ -78,6 +80,7 @@ export class HarnessDirectory {
 
   /** Everything that waits, in every shard. One delivery at a time: a second one waits for the calls of the first. */
   deliver(): Promise<void> {
+    this.before();
     const run = async () => {
       const { of, check } = await this.digests;
       for (const [shard, s] of this.shards) {

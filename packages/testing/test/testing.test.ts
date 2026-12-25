@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { anyApi, AppError, MAX_ANSWER_BYTES, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
-import { emberTest, expectError } from "../src/index.ts";
+import { anyApi, AppError, MAX_ANSWER_BYTES, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules, type MutationCtx } from "@freecorps/ember-server";
+import { emberTest, type EmberTestOptions, expectError } from "../src/index.ts";
+import { AUTH_HOST, type AuthHost } from "../src/held-run.ts";
 import { harnessCatalog } from "../src/catalog-layout.ts";
 import { harnessReplicas } from "../src/replicas-layout.ts";
 
@@ -310,6 +311,12 @@ describe("replica tables (seedReplica)", () => {
     await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", role: "member" }]);
     await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", role: "admin" }, { id: "m1", delete: true }]);
     expect(await t.query(api.messages.log, {})).toEqual(["insert member", "update admin", "delete admin"]);
+    // What a trigger schedules is scheduled, as after a mutation (#242).
+    const later = defineTriggers({ "auth:member": (ctx) => void ctx.scheduler.runAfter(0, "messages:audit", { what: "later" }) });
+    const t3 = emberTest({ schema, modules: { messages }, replicas, triggers: later });
+    await t3.seedReplica("auth:member", [{ id: "m1", userId: "ana", role: "member" }]);
+    await t3.finishScheduled();
+    expect(await t3.query(api.messages.log, {})).toEqual(["later"]);
     const bad = defineTriggers({ log: (ctx) => void ctx.db.insert("auth:member", { id: "y", userId: "u", role: "x" }) });
     const t2 = emberTest({ schema, modules: { messages }, replicas, triggers: bad });
     await expect(t2.run((ctx) => ctx.db.insert("log", { what: "x" }))).rejects.toMatchObject({ code: "ReadOnlyTable" });
@@ -392,6 +399,41 @@ describe(".replicated() tables and ctx.shards", () => {
       await t.syncReplicas();
       expect(await t.query(rapi.rates.get, { base: "USD" }, { shard: "org:b" })).toEqual({ rate: 8, state: "ready" });
       await expect(t.mutation(rapi.rates.forge, {}, { shard: "org:a" })).rejects.toMatchObject({ code: "ReadOnlyTable" });
+    } finally {
+      harnessReplicas.layout = "push";
+    }
+  });
+
+  it.each(["push", "pull"] as const)("what a trigger on one schedules and commands goes out (%s layout)", async (layout) => {
+    harnessReplicas.layout = layout;
+    try {
+      const committed = new Set<string>();
+      const jobs = { note: internalMutation({ args: { rateId: v.id("fxRates") }, handler: (ctx, { rateId }) => void ctx.db.insert("quotes", { rateId, amount: 0 }) }) };
+      const triggers = defineTriggers({
+        fxRates: (ctx: MutationCtx, change: { newDoc: { _id: string; base: string; rate: number } | null }) => {
+          const { _id: rateId, base, rate } = change.newDoc!;
+          if (rate === 1) ctx.scheduler.runAfter(0, unsafeRef<"mutation">("jobs:note"), { rateId });
+          else ctx.authCommands.user!.update([{ field: "id", value: base }], { name: "x" });
+        },
+      } as never);
+      const host: AuthHost = { shards: () => 1, committed: (shard) => void committed.add(shard), admin: () => Promise.reject(new Error("none")) as never };
+      const t = emberTest({ schema: rschema, modules: { rates, jobs }, triggers, [AUTH_HOST]: host } as EmberTestOptions);
+      const at = { shard: "org:a" };
+      const noted = () => t.run((ctx) => ctx.db.query("quotes").collect().map((q) => q.rateId), at);
+      const set = (base: string, rate: number) => t.mutation(rapi.rates.set, { base, rate });
+      // A copy, then what comes after it.
+      const usd = await set("USD", 1);
+      expect(await noted()).toEqual([]);
+      await t.syncReplicas();
+      const eur = await set("EUR", 1);
+      await t.syncReplicas();
+      await t.finishScheduled();
+      expect(await noted()).toEqual([usd, eur]);
+      committed.clear();
+      await set("BRL", 2);
+      expect([...committed]).toEqual(["global:main"]);
+      await t.syncReplicas();
+      expect([...committed]).toEqual(["global:main", "org:a"]);
     } finally {
       harnessReplicas.layout = "push";
     }

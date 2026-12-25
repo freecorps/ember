@@ -81,7 +81,7 @@ describe("CodeRabbit r4733422641: a scope grant follows its scope across an org 
       const scopeKey = keyring.scopeKey({ orgId: "acme", chainGen: view.state.chainGen, scope: "org:acme", epoch: to })!;
       const made = await createGrant({ gid: g.gid, org: "acme", item: d.doc, kc: envelope.kc, dek, to: { kind: "scope", scope: "org:acme", epoch: to, scopeKey }, grantor: grantor(w), now: Date.now(), verifiedOrg: view });
       const item = { id: d.id, readKc: cur.kc, envelope, grants: { readGrantsVersion: (await rows()).grantsVersion, replace: [made.grant] } };
-      return w.as("ana").mutation(w.api.mig("applyOne"), { table: "notes", direction: "rekey", item } as never, ORG as never);
+      return ((await w.as("ana").mutation(w.api.mig("applyOne"), { table: "notes", direction: "rekey", item } as never, ORG as never)) as { result: string }).result;
     };
     // Within generation 1: back from epoch 3 to epoch 2 (not the current one) is refused.
     await expect(reseal(w.keyring(), g1, 2)).rejects.toMatchObject({ code: "E2eeBadRequest", data: { what: "target" } });

@@ -16,10 +16,15 @@
 // are not in the spec, so they never leave the Auth DO. The spec is computed by `@freecorps/ember-auth`
 // (`authReplicaSpec`, at codegen/build) so the runtime never loads Better Auth.
 
-import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
+import { canonicalInteger, type ReplicaFieldSpec, type ReplicaSnapshotRow, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 import { enqueueReplica, REPLICATION_TARGETS, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
 import type { AppSyncShard } from "./auth-sync-out.ts";
+
+// The entry `@freecorps/ember-runtime/auth-replicas` is for `@freecorps/ember-auth/test` (#242), whose test sends commands and
+// answers `ctx.authAdmin` as the shard does. Internal: not part of the package's API.
+export { AUTH_ADMIN_DEADLINE_MS, authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
+export { cmdBackoff, cmdFailedLine, cmdKeysAt, cmdNextAt, cmdPairs, cmdResolveKeys, cmdSendPair, cmdTablesExist, type AuthCommandAnswer, type AuthCommandSend } from "./auth-commands.ts";
 
 const META = "_ember_replication_meta";
 
@@ -44,6 +49,8 @@ export interface AuthReplicaSpec {
    * declared once, on the side that writes it).
    */
   journal: string;
+  /** The Auth DO's ids are integers (`generateId: "serial"`). They leave it as text, which is what the tables declare. */
+  numericIds?: true;
   tables: AuthReplicaTable[];
 }
 
@@ -69,6 +76,9 @@ function decode(kind: string, x: unknown): unknown {
       } catch {
         return kind === "json" ? x : undefined;
       }
+    case "string":
+      // A reference to an integer id.
+      return typeof x === "number" ? String(x) : x;
     default:
       return x;
   }
@@ -93,6 +103,8 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
   const journalPending = (sql: SqlStorage): boolean => hasJournal(sql) && sql.exec(`SELECT 1 FROM ${J} LIMIT 1`).toArray().length > 0;
   const journalCount = (sql: SqlStorage): number => (hasJournal(sql) ? Number(sql.exec(`SELECT COUNT(*) AS n FROM ${J}`).toArray()[0]!.n) : 0);
   const byModel = new Map(spec.tables.map((t) => [t.model, t]));
+  /** A row's id as its table declares it. The queries take it as the Auth DO has it. */
+  const idOf = (t: AuthReplicaTable, id: unknown) => (t.idType === "string" ? String(id) : (id as string | number));
   const col = (t: AuthReplicaTable, field: string) => q(t.columns[field]?.column ?? field);
   const docOf = (t: AuthReplicaTable, row: Record<string, unknown>): { id: string | number; doc: Record<string, unknown> } => {
     const doc: Record<string, unknown> = {};
@@ -101,7 +113,7 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
       const x = decode(c?.kind ?? "string", row[c?.column ?? f.name]);
       if (x !== undefined) doc[f.name] = x;
     }
-    return { id: row.id as string | number, doc };
+    return { id: idOf(t, row.id), doc };
   };
   /** Whose a row is: the condition that takes an organization's id (none for the organization itself). */
   const ownerIs = (t: AuthReplicaTable): string | null => {
@@ -161,6 +173,8 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     const prefix = `${spec.shardKind}:`;
     if (!shard.startsWith(prefix)) return [];
     const org = shard.slice(prefix.length);
+    // SQLite would find organization 5 for `org:05` too: that shard is nobody's, and an empty snapshot clears it.
+    if (spec.numericIds && !canonicalInteger(org)) return [];
     // D-95: an org homed elsewhere has no rows here, and an empty snapshot would delete its shard's replicas.
     const s = sharded(sql);
     const home = s?.homeOf(org);
@@ -205,7 +219,7 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     const journal = sql.exec(`SELECT seq, model, row_id, event, org, user_id FROM ${J} ORDER BY seq LIMIT ?`, limit).toArray();
     if (!journal.length) return 0;
     const out: ReplicaChange[] = [];
-    const name = (model: string) => byModel.get(model)?.name;
+    const user = byModel.get("user");
     for (const j of journal) {
       if (j.event === "resync") {
         // Replication turned on (again): writes made while it was off were never journaled. Changes before this row go
@@ -217,7 +231,8 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
       const model = String(j.model);
       const t = byModel.get(model);
       if (!t) continue;
-      const id = j.row_id as string | number;
+      const id = j.row_id;
+      const sent = idOf(t, id);
       const del = j.event === "delete";
       if (model === "user") {
         // Fan-out to the user's organizations as they are now (a membership added later sends the user itself).
@@ -225,7 +240,7 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
         if (!del && !cur) continue; // deleted since: its own delete row follows
         if (cur === "stale") continue; // its current fields journal it again when they arrive (D-94)
         for (const org of orgsOf(sql, id)) {
-          out.push(cur ? { target: target(org), table: t.name, id, op: "upsert", doc: cur.doc } : { target: target(org), table: t.name, id, op: "delete" });
+          out.push(cur ? { target: target(org), table: t.name, id: sent, op: "upsert", doc: cur.doc } : { target: target(org), table: t.name, id: sent, op: "delete" });
           // The last of a waiting org's members current: its snapshot is taken now, not on its backoff (re-check C nit-2).
           if (cur && sharded(sql) && snapshotWaits(sql, target(org)) && !staleIn(sql, org)) requestSnapshot(sql, target(org), now);
         }
@@ -235,21 +250,19 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
       if (j.org === null || j.org === undefined) continue;
       const to = target(j.org);
       if (del) {
-        out.push({ target: to, table: t.name, id, op: "delete" });
-        const u = name("user");
-        if (model === "member" && u && j.user_id !== null && !isMember(sql, j.org, j.user_id)) out.push({ target: to, table: u, id: j.user_id as string | number, op: "delete" });
+        out.push({ target: to, table: t.name, id: sent, op: "delete" });
+        if (model === "member" && user && j.user_id !== null && !isMember(sql, j.org, j.user_id)) out.push({ target: to, table: user.name, id: idOf(user, j.user_id), op: "delete" });
         continue;
       }
       // The row as it is now, so only while it is still this organization's: deleted or moved since, its delete row follows.
       const cur = one(sql, model, id, j.org);
       if (!cur || cur === "stale") continue;
-      out.push({ target: to, table: t.name, id, op: "upsert", doc: cur.doc });
+      out.push({ target: to, table: t.name, id: sent, op: "upsert", doc: cur.doc });
       if (model === "member" && j.user_id !== null) {
         const u = one(sql, "user", j.user_id);
-        const un = name("user");
         // Its user not current yet (D-94): the org is resynced once it is, so its user never trails its member row.
         if (u === "stale") requestSnapshot(sql, to, now);
-        else if (u && un) out.push({ target: to, table: un, id: u.id, op: "upsert", doc: u.doc });
+        else if (u && user) out.push({ target: to, table: user.name, id: u.id, op: "upsert", doc: u.doc });
       }
     }
     enqueueReplica(sql, out, now);
@@ -288,3 +301,9 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
 
   return { snapshot, convert, bootstrap, allTargets, journalPending, journalCount };
 }
+
+/**
+ * @internal The entry `@freecorps/ember-runtime/auth-replicas` is for `@freecorps/ember-auth/test` alone, which delivers an
+ * auth write to the shards of a test as the Auth DO does: this file, and the outbox it writes. It loads in plain Node.
+ */
+export { ensureReplicationTables, REPLICATION_TABLE } from "./replication.ts";

@@ -20,12 +20,13 @@ export default defineSchema({
       .index("by_folder", ["folder"])
       .index("by_subject_bi", ["_bi_subject"]),
     notes: defineTable(message).e2ee({ mode: "optional", scope: "org", exclude: ["mailboxId", "folder"] }).index("by_subject", ["subject"]),
+    pages: defineTable({ title: v.string(), text: v.blob(), more: v.optional(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "text", "more"] }),
   },
 });
 `;
 
 const MAIL = `import { v } from "@freecorps/ember-server";
-import type { Doc, E2eeEnvelope, Id, PlainDoc } from "./_generated/dataModel";
+import type { BlobRef, Doc, E2eeEnvelope, Id, PlainDoc } from "./_generated/dataModel";
 import { mutation, query } from "./_generated/server";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -45,6 +46,24 @@ export const note = mutation({
   e2ee: { table: "notes" },
   args: { mailboxId: v.string(), folder: v.string(), subject: v.string(), body: v.string() },
   handler: (ctx, args) => ctx.db.insert("notes", args),
+});
+
+// A \`v.blob()\` among the encrypted fields (docs/design/blob-fields.md §10): sealed bytes beside the envelope.
+export const page = mutation({
+  e2ee: { table: "pages", id: "id" },
+  args: { id: v.id("pages"), title: v.string(), text: v.blob(), more: v.optional(v.blob()) },
+  handler: (ctx, { id, ...rest }) => {
+    if (rest._e2ee) {
+      assert<Equal<typeof rest.text, Uint8Array | null | undefined>>();
+      ctx.db.patch(id, rest);
+      ctx.db.replace(id, rest);
+      const x = ctx.db.get(id)!;
+      if (x._e2ee) {
+        assert<Equal<typeof x.text, BlobRef | undefined>>();
+        ctx.db.patch(id, { ...rest, text: x.text });
+      }
+    } else ctx.db.replace(id, rest);
+  },
 });
 
 export const inbox = query({
@@ -89,6 +108,8 @@ assert<Equal<PlainDoc<"mailboxes">, Doc<"mailboxes">>>();
 type Note = Doc<"notes">;
 assert<Equal<Extract<Note, { _e2ee: E2eeEnvelope }>["subject"], undefined>>();
 assert<Equal<Exclude<Note, { _e2ee: E2eeEnvelope }>["subject"], string>>();
+assert<Equal<Extract<Doc<"pages">, { _e2ee: E2eeEnvelope }>["text"], BlobRef | undefined>>();
+assert<Equal<PlainDoc<"pages">["text"], BlobRef>>();
 export const _id: Id<"sealed"> | null = null;
 
 // App types named like the generated helpers (api.d.ts declares E2ee and imports E2eeArgs): renamed there, no clash.
@@ -102,7 +123,7 @@ export const helperNamed2 = query({ handler: (): E2eeArgs => ({ count: 1 }) });
 `;
 
 const CLIENT = `import type { api } from "./_generated/api";
-import type { E2eeEnvelope, Id } from "./_generated/dataModel";
+import type { BlobRef, E2eeEnvelope, Id } from "./_generated/dataModel";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const assert = <T extends true>() => {};
@@ -118,7 +139,13 @@ const mixed: Note["_args"] = { mailboxId: "m", folder: "f", subject: "s", _e2ee:
 // The client hook: the plaintext arguments and the table, for the E2EE plugin.
 assert<Equal<NonNullable<Send["_e2ee"]>["table"], "sealed">>();
 assert<Equal<NonNullable<Send["_e2ee"]>["args"]["subject"], string>>();
-export { ok, sealed, mixed };
+// A body: on the wire sealed bytes, null or nothing; for the plugin new content, the one that was read, or null to remove it.
+type Page = (typeof api)["mail"]["page"];
+const page: Page["_args"] = { id: "p" as Id<"pages">, text: new Uint8Array(1), more: null, _e2ee: {} as E2eeEnvelope };
+// @ts-expect-error text beside an envelope
+const text: Page["_args"] = { id: "p" as Id<"pages">, text: "in clear", _e2ee: {} as E2eeEnvelope };
+assert<Equal<NonNullable<Page["_e2ee"]>["args"], { id: Id<"pages">; title: string; text: string | Uint8Array | BlobRef; more?: string | Uint8Array | BlobRef | null }>>();
+export { ok, sealed, mixed, page, text };
 `;
 
 describe("codegen: .e2ee() tables", () => {
@@ -137,7 +164,7 @@ describe("codegen: .e2ee() tables", () => {
     writeFileSync(join(project.dir, "123.ts"), 'import { query } from "./_generated/server";\nexport type E2ee = { n: number };\nexport const digits = query({ handler: (): E2ee => ({ n: 1 }) });\n');
     writeFileSync(join(project.dir, "client.ts"), CLIENT);
     // "sealed" has the epoch guard (what `E2ee.epochGuard()` marks), "notes" none: one warning, for "notes".
-    writeFileSync(join(project.dir, "triggers.ts"), 'import { defineTriggers } from "./_generated/server";\nconst guard = Object.assign(() => {}, { [Symbol.for("ember.e2ee.epochGuard")]: true });\nexport default defineTriggers({ sealed: [guard, () => {}] });\n');
+    writeFileSync(join(project.dir, "triggers.ts"), 'import { defineTriggers } from "./_generated/server";\nconst guard = Object.assign(() => {}, { [Symbol.for("ember.e2ee.epochGuard")]: true });\nexport default defineTriggers({ sealed: [guard, () => {}], pages: [guard] });\n');
     result = await codegen(project);
   }, 120_000);
   afterAll(() => cleanup(project));
@@ -156,7 +183,7 @@ describe("codegen: .e2ee() tables", () => {
     expect(dm).toMatch(/sealed: \{[^|]*folder: string;\n {4}_e2ee: E2eeEnvelope;\n {4}_bi_subject\?: string;\n {2}\};/);
     expect(dm).toMatch(/notes: \{[\s\S]*_e2ee\?: undefined;\n {2}\} \| \{/);
     const api = gen("api.d.ts");
-    expect(api).toContain('import type { Doc, FileId, Id, E2eeArgs } from "./dataModel";');
+    expect(api).toContain('import type { BlobRef, Doc, FileId, Id, E2eeArgs } from "./dataModel";');
     expect(api).toMatch(/send: Mutation<E2eeArgs<\{[\s\S]*\}, "required", "subject" \| "body", "_bi_subject">, Id<"sealed">, never> & E2ee<"sealed", \{/);
     // The app's own E2ee / E2eeArgs keep their shape under a module-qualified name.
     expect(api).toMatch(/helperQualified: Query<\{\}, mail_E2ee, never>/);
@@ -185,7 +212,9 @@ describe("codegen: .e2ee() tables", () => {
 
   it("e2ee.js: the client plugin's manifest (prefixes, scope, wkms, file fields, sealed mutations)", async () => {
     const { e2eeManifest } = (await import(join(project.generatedDir, "e2ee.js"))) as { e2eeManifest: { tables: Record<string, Record<string, unknown>>; functions: Record<string, unknown> } };
-    expect(Object.keys(e2eeManifest.tables).sort()).toEqual(["notes", "sealed"]);
+    expect(Object.keys(e2eeManifest.tables).sort()).toEqual(["notes", "pages", "sealed"]);
+    expect(e2eeManifest.tables.pages!.bodies).toEqual({ text: "required", more: "optional" });
+    expect(e2eeManifest.tables.sealed).not.toHaveProperty("bodies");
     const m = JSON.parse(gen("manifest.json")) as { schema: { tables: Record<string, { idPrefix: string }> } };
     expect(e2eeManifest.tables.sealed).toEqual({
       prefix: m.schema.tables.sealed!.idPrefix,
@@ -199,7 +228,7 @@ describe("codegen: .e2ee() tables", () => {
     });
     expect(e2eeManifest.tables.notes).not.toHaveProperty("blindIndexes");
     expect(e2eeManifest.tables.notes).toMatchObject({ mode: "optional", scope: "org", files: { attachments: { kind: "array", item: { kind: "file" } } } });
-    expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] } });
+    expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] }, "mail:page": { table: "pages", fields: ["title", "text", "more"], id: "id" } });
     // The queries returning documents of a "required" table (inferred `Doc<"sealed">[]`, a `returns:` with `_id:
     // v.id("sealed")`); `subjects` reads "optional" notes only, so it is not listed.
     // `aliased` returns `InboxBox` (named), which holds `InboxPage`, which holds `Doc<"sealed">[]`.

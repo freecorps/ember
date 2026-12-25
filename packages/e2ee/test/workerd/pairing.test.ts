@@ -6,12 +6,13 @@
  * co-signed `add_device`. The channel's shard writes nothing (rows and version unchanged); another user cannot join.
  */
 import { env, SELF } from "cloudflare:test";
-import { EmberClient, type WebSocketLike } from "@freecorps/ember-client";
+import { EmberClient } from "@freecorps/ember-client";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import { setupEncryptedAccount, unlockVault, type VaultSlotRow } from "../../src/custody/index.ts";
 import { joinPairing, pairingChannelName, startPairing } from "../../src/pairing.ts";
 import { linkRef, verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
+import { SelfWebSocket } from "./world.ts";
 
 const BASE = "http://localhost:8787";
 
@@ -39,46 +40,6 @@ async function call(kind: "query" | "mutation", fn: string, args: Record<string,
   const body = decodeJson(await res.text()) as { ok: boolean; value?: unknown; error?: unknown };
   if (!body.ok) throw Object.assign(new Error(`${fn}: ${JSON.stringify(body.error)}`), body.error);
   return body.value;
-}
-
-class SelfWebSocket implements WebSocketLike {
-  readyState = 0;
-  onopen: ((ev: any) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: any) => void) | null = null;
-  onerror: ((ev: any) => void) | null = null;
-  private ws: WebSocket | null = null;
-  constructor(url: string) {
-    SELF.fetch(url.replace(/^ws/, "http"), { headers: { Upgrade: "websocket" } }).then(
-      (res) => {
-        const ws = res.webSocket;
-        if (!ws || this.readyState !== 0) return this.closed(1006);
-        ws.accept();
-        this.ws = ws;
-        this.readyState = 1;
-        ws.addEventListener("message", (e) => this.onmessage?.({ data: e.data }));
-        ws.addEventListener("close", (e) => this.closed(e.code));
-        this.onopen?.({});
-      },
-      () => this.closed(1006),
-    );
-  }
-  private closed(code: number): void {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    this.onclose?.({ code });
-  }
-  send(data: string): void {
-    this.ws!.send(data);
-  }
-  close(code = 1000, reason = ""): void {
-    this.readyState = 3;
-    try {
-      this.ws?.close(code, reason);
-    } catch {
-      /* already closed */
-    }
-  }
 }
 
 function client(shard: string, jwt: string) {

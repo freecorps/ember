@@ -2,6 +2,7 @@
 // <shard>` (one shard, live, through the existing admin endpoints: `status` for versions and size, `data` without a
 // table for the tables and their row counts, `inspect` for jobs, subscriptions and counters). No endpoint of its own.
 
+import { directFetch } from "./direct-fetch.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
 /** An admin endpoint target: the Worker's URL and the project's admin token (EMBER_ADMIN_TOKEN). */
@@ -41,11 +42,10 @@ export async function adminFetch(t: AdminTarget, method: "GET" | "POST", path: s
   const signal = AbortSignal.timeout(ms);
   try {
     const res = await abortable(
-      (t.fetch ?? fetch)(url, {
+      directFetch(t.fetch)(url, {
         method,
         headers: { ...t.headers, authorization: `Bearer ${t.adminToken}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        redirect: "error",
         signal,
       }),
       signal,
@@ -221,6 +221,8 @@ export interface ShardReport {
     bookmarks: number;
     files: Record<string, number>;
     outbox: Record<string, number>;
+    /** Bodies of `v.blob()` fields that wait for their copy to R2; null: it never had one, or an older runtime. */
+    blobs: ShardBodies | null;
     /** Its global indexes (docs/design/routing.md §3.9): the build it is done with, the version's, and what waits. */
     globalIndexes: ShardIndex[];
     projections: ShardProjection[];
@@ -232,7 +234,11 @@ export interface ShardReport {
 
 /** A projection (runtime `ProjectionInspection`). `due`: when its row is sent next; `failing`: the readers are told that `map` fails. */
 type ShardProjection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean; importUntil?: number };
-type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
+/** `retried` and `lastFailure`: absent from an older runtime. */
+type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null; retried?: number; lastFailure?: { at: number; reason: string; bucket: number; error: string } | null };
+
+/** Past `limit` bytes that wait, writes of bodies are refused. */
+type ShardBodies = { bodies: number; bytes: number; oldestAt: number | null; limit: number; lastError: string | null };
 
 type RawInspection = {
   epoch: string;
@@ -246,6 +252,7 @@ type RawInspection = {
   bookmarks: number;
   files: Record<string, number>;
   outbox: Record<string, number>;
+  blobs?: ShardBodies | null;
   globalIndexes?: ShardIndex[];
   projections?: ShardProjection[];
 };
@@ -285,6 +292,7 @@ export async function inspectShard(t: AdminTarget, shard: string): Promise<Shard
           bookmarks: i.bookmarks,
           files: i.files,
           outbox: i.outbox,
+          blobs: i.blobs ?? null,
           globalIndexes: i.globalIndexes ?? [],
           projections: i.projections ?? [],
         }
@@ -312,10 +320,12 @@ export function formatShardReport(r: ShardReport): string {
     out.push(`  jobs        ${open || "none open"}; ${l.finishedJobs} finished${l.alarm ? `; next alarm ${new Date(l.alarm).toISOString()}` : ""}`);
     const f = l.files;
     if (f.total) out.push(`  files       ${f.total} (${f.ready ?? 0} ready, ${f.pending ?? 0} pending, ${f.unreferenced ?? 0} unreferenced)`);
+    const b = l.blobs;
+    if (b) out.push(`  bodies      ${b.bodies ? `${b.bodies} v.blob() ${b.bodies === 1 ? "body waits" : "bodies wait"} for the copy to R2 (${bytes(b.bytes)} of ${bytes(b.limit)}, past which they are refused), the oldest since ${when(b.oldestAt)}` : "no v.blob() body waits for its copy to R2"}${b.lastError ? `; ${b.lastError}` : ""}`);
     const o = l.outbox;
     if ((o.pending ?? 0) + (o.inFlight ?? 0) + (o.parked ?? 0)) out.push(`  outbox      ${o.pending ?? 0} pending, ${o.inFlight ?? 0} in flight, ${o.parked ?? 0} parked`);
     for (const g of l.globalIndexes)
-      out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}`);
+      out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}${g.retried ? `; ${g.retried} deliver${g.retried === 1 ? "y" : "ies"} needed more than one attempt` : ""}${g.lastFailure ? `; the last call that failed, ${when(g.lastFailure.at)}, bucket ${g.lastFailure.bucket}, ${g.lastFailure.reason}: ${g.lastFailure.error}` : ""}`);
     for (const p of l.projections)
       out.push(`  projection  ${p.projection}: ${p.build === p.target && p.target ? "done" : p.target ? `not done with the build ${p.target}` : "this version names no build of it"}; ${p.due === null ? (p.rows ? "its row is sent" : "no row") : p.attempts ? `failed ${p.attempts} time${p.attempts === 1 ? "" : "s"}${p.failing ? " (counted as failing)" : ""}, next at ${when(p.due)}: ${p.lastError ?? ""}` : `its row is due at ${when(p.due)}`}${p.importUntil ? `; an import holds it until its end, or until ${when(p.importUntil)}` : ""}`);
     out.push(`  bookmarks   ${l.bookmarks}${l.backfilling ? "; backfilling" : ""}`);

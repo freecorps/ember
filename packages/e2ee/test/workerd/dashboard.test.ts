@@ -9,6 +9,8 @@ import { makeIdMicros } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import { sealEnvelope } from "../../src/envelope-crypto.ts";
+import { sealFileBytes } from "../../src/files.ts";
+import { base64url } from "../../src/grants.ts";
 import { deriveScopeKeys } from "../../src/keys.ts";
 import { call, sql, world } from "./world.ts";
 
@@ -27,7 +29,7 @@ describe("dashboard over an E2EE app", () => {
     const w = await world();
     const schema = await admin("schema");
     const messages = schema.body.tables.find((t: { name: string }) => t.name === "messages");
-    expect(messages.e2ee).toEqual({ mode: "required", scope: "org", fields: ["subject", "body"], wkms: ["scope-aes-gcm"] });
+    expect(messages.e2ee).toEqual({ mode: "required", scope: "org", fields: ["subject", "body", "note"], wkms: ["scope-aes-gcm"] });
 
     const keys = deriveScopeKeys(w.secret, "x25519", { orgId: w.orgId, chainGen: 1, scope: `org:${w.orgId}`, epoch: 1 });
     const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
@@ -48,6 +50,23 @@ describe("dashboard over an E2EE app", () => {
     expect((await admin("data/replace", { shard: w.shard, table: "messages", id, doc: { _e2ee: stored._e2ee } })).status).toBe(200);
     const after = (await sql<{ _e2ee: string }>(w.shard, `SELECT "_e2ee" FROM "messages" WHERE "_id" = ?`, id))[0]!;
     expect(decodeJson(after._e2ee)).toMatchObject({ scope: `org:${w.orgId}` });
+  });
+
+  it("a document with an encrypted body: its clear fields can be edited, with the reference as it is or left out; nothing else in its place", async () => {
+    const w = await world();
+    const [keys, id] = [deriveScopeKeys(w.secret, "x25519", { orgId: w.orgId, chainGen: 1, scope: `org:${w.orgId}`, epoch: 1 }), makeIdMicros("pages", Date.now() * 1000, Math.random)];
+    const { sealed, sha256, file } = await sealFileBytes(new TextEncoder().encode("<p>hello</p>"));
+    const bodies = { body: base64url(file.fid) };
+    const envelope = await sealEnvelope({ doc: { shard: w.shard, table: "pages", docId: id }, scope: `org:${w.orgId}`, epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { title: "t", body: { ...file, sha256 } }, bodies });
+    await call("mutation", "pages:add", { id, _e2ee: envelope, body: sealed }, w.shard, w.anaA);
+    const get = async () => (await admin(`data/list?shard=${encodeURIComponent(w.shard)}&table=pages&id=${id}`)).body.value.page[0];
+    const { _id, _creationTime, ...doc } = await get();
+    expect(doc.body).toEqual({ id: expect.stringMatching(/^_storage_/), size: sealed.length });
+    const write = (op: string, x: Record<string, unknown>) => admin(`data/${op}`, { shard: w.shard, table: "pages", id, [op === "patch" ? "fields" : "doc"]: x }).then((r) => r.status);
+    const { body, ...rest } = doc;
+    expect([await write("replace", { ...doc, status: "a" }), await write("replace", { ...rest, status: "b" }), await write("patch", { status: "c", body }), await write("patch", { status: "d" })]).toEqual([200, 200, 200, 200]);
+    for (const x of [null, "text", { ...body, size: 1 }, { ...body, id: "_storage_01J00000000000000000000001" }]) expect([await write("replace", { ...doc, body: x }), await write("patch", { body: x })]).toEqual([403, 403]);
+    expect(await get()).toEqual({ _id, _creationTime, ...doc, status: "d" });
   });
 
   it("the e2eeComponent screen: read-only queries of the org shard, fingerprints only", async () => {

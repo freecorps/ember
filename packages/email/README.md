@@ -5,17 +5,22 @@ Routing (receiving). It runs in your own Cloudflare account.
 
 ```ts
 // ember/ember.config.ts
-import { defineApp, createFunctionHandle } from "@freecorps/ember-server";
+import { defineApp } from "@freecorps/ember-server";
 import { email } from "@freecorps/ember-email";
+import { internal } from "./_generated/api";
 
 export default defineApp().use(email, {
   config: {
     domains: ["acme.com"],                                 // inbound domains routed to this Worker
     rateLimit: { rate: 100, period: 60_000 },              // per project
-    hooks: { onInbound: createFunctionHandle("support:onInbound") },
+    hooks: { onInbound: internal.support.onInbound },
   },
 });
 ```
+
+`hooks` and `zeroAccess.key` take a function reference: it is a function of whoever writes the config, the app or a
+component that installs this one for itself, and one that does not exist, or is of another type, is an error of `ember codegen` and
+`ember deploy`. A handle (`createFunctionHandle(...)`) names the **app's** function, also inside a component.
 
 ```ts
 // ember/users.ts
@@ -39,7 +44,8 @@ export const signup = mutation({
 - **Send.** `lib:send` / `email.send(ctx, ...)` is a mutation: atomic with the caller, optionally `sendAt`. It also
   handles idempotency keys per project, suppressions per project (hard bounces and complaints are added
   automatically), and a per-project token-bucket rate limit (nested `rateLimit` component, same transaction).
-  Delivery goes through the `send_email` binding (the deploy adds it) or the REST API, with retries. Headers the
+  Delivery goes through the `send_email` binding (the deploy adds it) or the REST API, with retries. The REST API's
+  requests follow no redirect (`E_REDIRECTED`): a `fetch` of your own has to pass `init.redirect` on. Headers the
   provider refuses are dropped, keeping threading and `X-` headers. Since 0.10 the email row is written once (with its
   job), and the indexes on optional fields (idempotency key, provider message id, thread, snooze) are sparse: a send
   without key or thread writes 3 index rows instead of 6. Right after the upgrade those indexes backfill; until then
@@ -218,7 +224,7 @@ answer within `screenTimeoutMs` (default 5000, at least 100) files the message a
 
 ```ts
 defineApp().use(email, {
-  config: { hooks: { onInbound: createFunctionHandle("support:onInbound"), onScreen: createFunctionHandle("spam:screen") } },
+  config: { hooks: { onInbound: internal.support.onInbound, onScreen: internal.spam.screen } },
 });
 ```
 
@@ -266,7 +272,7 @@ anything is stored**. `{ sealed: false }` is the app's explicit "this mailbox is
 mail and attachments when enabled, take the ordinary storage path. `null` ("no key") is plaintext too, unless the
 install sets `requireSealed: true`: then it is refused, so a mailbox whose key row is missing (or a lookup that
 wrongly answered `null`) never lands in clear, and a mixed install names its plaintext mailboxes with
-`{ sealed: false }`. A key query that throws, an answer of another shape, and a returned key whose sealing fails (no
+`{ sealed: false }`. A key query that throws, an answer of another shape (`sealed: false` in a row that has a field of a key too), and a returned key whose sealing fails (no
 sealer, no files bucket, a sealer error) all reject the message ("Mailbox unavailable"), never stored in clear. So does
 a `null` that nobody wrote: when the key query, or a query that it calls, ends with no `return`, its `null` is taken for a
 mistake (`const k = ctx.runQuery(internal.keys.find, a); if (!k) return null;` with a `find` that falls off its end). For
@@ -278,7 +284,7 @@ a mailbox that is plaintext, write `return null` in `find` too, or answer `{ sea
 import { setEmailZeroAccess } from "@freecorps/ember-email";
 import { zeroAccessInbound } from "@freecorps/ember-email/e2ee";
 setEmailZeroAccess(zeroAccessInbound());
-defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroAccessKey), requireSealed: true } } });
+defineApp().use(email, { config: { zeroAccess: { key: internal.mail.zeroAccessKey, requireSealed: true } } });
 ```
 
 - The `.eml` and each attachment become encrypted files (`@freecorps/ember-e2ee/files`, a File DEK each); subject, text,

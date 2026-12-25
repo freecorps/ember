@@ -46,7 +46,7 @@ export interface SqlExecutor {
   exec(query: string, params: SqlValue[], o?: { changes?: boolean }): ExecResult | Promise<ExecResult>;
   /**
    * The executor answers `changes` when asked, read in the same synchronous step as the statement (no other statement
-   * can run in between). Without it `deleteMany` counts with `RETURNING rowid`.
+   * can run in between). Without it `updateMany` and `deleteMany` count with `RETURNING rowid`.
    */
   reportsChanges?: boolean;
   /**
@@ -78,10 +78,12 @@ export type DOSqliteAdapterConfig = {
   onCreate?: (table: string, row: Record<string, unknown>) => void;
   /**
    * A row `create` inserts without an id (`generateId: "serial"`) into this physical table gets a rowid above the
-   * number answered (`null`: SQLite's own, the highest plus one). The Auth DO: `jwksRowidFloor`, so a key minted after
-   * an emergency rotation emptied `jwks` never takes a deleted kid (#217).
+   * number answered (`null`: SQLite's own, the highest plus one). The Auth DO: the highest id that was deleted, so no
+   * id is given twice (`idFloor`, and `jwksRowidFloor` for a kid that an emergency rotation deleted, #217).
    */
   rowidFloor?: (table: string) => number | null;
+  /** What a `create` and a delete wait for (the Auth DO: until its boot can answer `rowidFloor` and sees each delete); undefined: nothing. */
+  ready?: () => Promise<void> | undefined;
   /**
    * The Auth DO's placement at N > 1 (`shards/placement.ts`, #217 c1); absent: none of it. `generateId` is the
    * factory's `customIdGenerator`, so Better Auth's options keep no `advanced.database.generateId` and its paths gated
@@ -314,6 +316,18 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
       },
       adapter: ({ getFieldName, getDefaultFieldName, getModelName }) => {
         const run = async (sql: string, params: SqlValue[], o?: { changes?: boolean }) => (o ? exec.exec(sql, params, o) : exec.exec(sql, params));
+        /**
+         * The rows that a write of many changed itself, without FK cascades, triggers or indexes (`rowsWritten` counts
+         * those too): `changes()`, or RETURNING with an executor that cannot report it. The statement runs once either
+         * way: an executor that claims `reportsChanges` and answers none breaks its contract (a second DELETE would
+         * count 0).
+         */
+        const changed = async (x: SqlExecutor, sql: string, params: SqlValue[]): Promise<number> => {
+          if (!x.reportsChanges) return (await x.exec(`${sql} RETURNING rowid`, params)).rows.length;
+          const { changes } = await x.exec(sql, params, { changes: true });
+          if (changes === undefined) throw new Error("ember auth: an executor with reportsChanges answered no `changes`");
+          return changes;
+        };
         const runRead = (sql: string, params: SqlValue[]) => raw.exec(sql, params);
         const dir = config.directory;
         /** The write `w` after the directory's binding step `bind`, atomically: inside Better Auth's transaction, or in one of its own. */
@@ -481,13 +495,19 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           return `rowid = (SELECT rowid FROM ${q(model)}${w.sql} LIMIT 1)`;
         };
 
+        const ready = async () => {
+          const wait = config.ready?.();
+          if (wait) await wait;
+        };
+
         const methods: CustomAdapter = {
           async create({ model, data }) {
+            await ready();
             const entries = Object.entries(data as Record<string, unknown>).filter(([, v]) => v !== undefined);
             // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
             // the first `defaultFindManyLimit` rows (100 by default) by rowid, so it finds the newest key minted here.
             const first = entries.length > 0 && frontTables().has(model);
-            // A row the database numbers (no `id` given) above `rowidFloor` when the table has one (serial `jwks` ids, #217).
+            // A row the database numbers (no `id` given) above `rowidFloor` when the table has one (integer ids).
             const floor = !first && entries.length > 0 && !entries.some(([k]) => k === "id") ? (config.rowidFloor?.(model) ?? null) : null;
             const sql = first
               ? `INSERT INTO ${q(model)} (rowid, ${entries.map(([k]) => q(k)).join(", ")}) VALUES ((SELECT COALESCE(MIN(rowid), 1) - 1 FROM ${q(model)}), ${entries.map(() => "?").join(", ")}) RETURNING *`
@@ -572,39 +592,25 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             const sets = Object.entries(update).some(([k, v]) => v !== null && v !== undefined && !!dir && dir.keyColumns(model).has(k));
             if (sets) throw notRoutable(`updateMany sets a directory key of ${model} on Auth shards; set it row by row with update`);
             const w = whereSql(modelKey, where);
-            let rowsWritten: number;
             try {
-              ({ rowsWritten } = await run(
-                `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")}${w.sql}`,
-                [...entries.map(([, v]) => toSqlValue(v)), ...w.params],
-              ));
+              return await changed(exec, `UPDATE ${q(model)} SET ${entries.map(([k]) => `${q(k)} = ?`).join(", ")}${w.sql}`, [...entries.map(([, v]) => toSqlValue(v)), ...w.params]);
             } catch (e) {
               guardRefusal(e);
             }
-            return rowsWritten;
           },
           async delete({ model, modelKey = model, where }) {
             if (!where.length) return;
+            await ready();
             const w = whereSql(modelKey, where);
             await stamped(model, async (x) => x.exec(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params));
           },
           async deleteMany({ model, modelKey = model, where }) {
+            await ready();
             const w = whereSql(modelKey, where);
-            // Rows this statement deleted, without FK cascades or triggers (`rowsWritten` counts those, and index
-            // writes, too): `changes()`, or RETURNING with an executor that cannot report it. One DELETE either way:
-            // an executor that claims `reportsChanges` and answers none breaks its contract (a second DELETE would
-            // count 0).
-            return stamped(model, async (x) => {
-              if (x.reportsChanges) {
-                const r = await x.exec(`DELETE FROM ${q(model)}${w.sql}`, w.params, { changes: true });
-                if (r.changes === undefined) throw new Error("ember auth: an executor with reportsChanges answered no `changes`");
-                return r.changes;
-              }
-              const { rows } = await x.exec(`DELETE FROM ${q(model)}${w.sql} RETURNING rowid`, w.params);
-              return rows.length;
-            });
+            return stamped(model, (x) => changed(x, `DELETE FROM ${q(model)}${w.sql}`, w.params));
           },
           async consumeOne({ model, modelKey = model, where }) {
+            await ready();
             const w = whereSql(modelKey, where);
             const { rows } = await run(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, w.params);
             return (rows[0] ?? null) as any;

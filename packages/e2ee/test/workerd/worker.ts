@@ -43,12 +43,15 @@ const ktE2ee = new E2ee(ktComponent, { recentAuth: () => true });
 const valveComponent = anyComponents.e2eeValve as E2eeComponentApi;
 const valve = new E2ee(valveComponent);
 
+const page = { title: v.string(), status: v.optional(v.string()), body: v.optional(v.blob()), maybe: v.optional(v.nullable(v.blob())) };
 export const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
   tables: {
-    messages: defineTable({ subject: v.string(), body: v.string() }).e2ee({ mode: "required", scope: "org", fields: ["subject", "body"] }),
+    messages: defineTable({ subject: v.string(), body: v.string(), note: v.optional(v.string()), pinned: v.optional(v.boolean()) }).e2ee({ mode: "required", scope: "org", fields: ["subject", "body", "note"] }),
     /** PR 8 (files.test.ts): a document holding an encrypted file's reference (its id lands in `_e2ee.files`). */
     docs: defineTable({ title: v.string(), file: e2eeFileRefValidator }).e2ee({ mode: "required", scope: "org", fields: ["title", "file"] }),
+    /** blobs.test.ts: encrypted bodies. */
+    pages: defineTable(page).e2ee({ mode: "required", scope: "org", fields: ["title", "body", "maybe"] }),
   },
 });
 
@@ -82,6 +85,7 @@ export const functions = {
   msgs: {
     insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("messages", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
     replace: m((ctx, a) => (ctx.db as { replace(id: unknown, d: unknown): unknown }).replace(a.id, { _e2ee: a._e2ee }), { id: any, _e2ee: any }),
+    get: q((ctx, a) => (ctx.db as { get(id: unknown): unknown }).get(a.id), { id: any }),
   },
   kt: {
     appendOrg: m((ctx, a) => ktE2ee.appendOrgLink(ctx, a.link as never), { link: any }),
@@ -113,6 +117,14 @@ export const functions = {
     url: q((ctx, a) => (ctx as unknown as { storage: { getUrl(id: unknown): unknown } }).storage.getUrl(a.id), { id: any }),
     share: m((ctx, a) => e2ee.share(ctx, { table: "docs", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),
     item: q((ctx, a) => e2ee.itemWithGrants(ctx, { shard: a.shard as string, table: "docs", docId: a.docId as string, target: a.target as string }), { shard: any, docId: any, target: any }),
+  },
+  pages: {
+add: mutationGeneric({ args: { id: v.optional(v.id("pages")), ...page }, e2ee: { table: "pages" }, handler: ((ctx: any, { id, ...doc }: Record<string, unknown>) => ctx.db.insert("pages", doc, { id })) as never }),
+    edit: mutationGeneric({ args: { id: v.id("pages"), ...page }, e2ee: { table: "pages" }, handler: ((ctx: any, { id, ...doc }: Record<string, unknown>) => ctx.db.patch(id, doc)) as never }),
+    get: q((ctx, a) => (ctx.db as { get(id: unknown): unknown }).get(a.id), { id: any }),
+    url: q((ctx, a) => (ctx as unknown as { blobs: { url(ref: unknown): unknown } }).blobs.url(a.ref), { ref: any }),
+    share: m((ctx, a) => e2ee.share(ctx, { table: "pages", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),
+    item: q((ctx, a) => e2ee.itemWithGrants(ctx, { shard: a.shard as string, table: "pages", docId: a.docId as string, target: a.target as string }), { shard: any, docId: any, target: any }),
   },
   share: {
     create: m((ctx, a) => e2ee.share(ctx, { table: "messages", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),

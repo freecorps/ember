@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError, path } from "../api.ts";
-import { fmtNum, text } from "../format.ts";
+import { fmtBytes, fmtNum, text } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, ConfirmDialog, Dialog, Empty, JsonView, Loading, Mono, Problem, Table } from "../ui.tsx";
 import type { SchemaTable, Shape } from "./types.ts";
@@ -47,6 +47,7 @@ export function shapeText(s: Shape): string {
 export function template(s: Shape): unknown {
   switch (s.kind) {
     case "string":
+    case "blob":
       return "";
     case "number":
       return 0;
@@ -101,6 +102,9 @@ export function envelopeOf(x: unknown): EnvelopeInfo | null {
 const sealedDoc = (d: Doc) => envelopeOf(d._e2ee) !== null;
 /** Fields the dashboard never shows nor writes as data: the envelope and the blind indexes. */
 const isE2eeField = (k: string) => k === "_e2ee" || k.startsWith("_bi_");
+
+/** Whether `field` of `d` is written by a client with the keys only: those, and the reference to an encrypted `v.blob()`. */
+const isSealedField = (table: SchemaTable, d: Doc, field: string) => isE2eeField(field) || (sealedDoc(d) && (table.e2ee?.fields ?? []).includes(field));
 
 /** `🔒 E2EE (scope · epoch · alg)`; zero-access (`hpke-*`) envelopes say so. */
 function E2eeBadge({ info }: { info: EnvelopeInfo }) {
@@ -228,22 +232,84 @@ function refOf(shape: Shape | undefined): { kind: "id"; table: string } | { kind
   return null;
 }
 
+type Body = { path: string; id: string; size: number };
+/** Whether a `v.blob()` field can stand in a value of this shape. */
+const hasBlob = (s: Shape): boolean =>
+  s.kind === "blob" || (s.kind === "object" ? Object.values(s.fields).some((f) => hasBlob(f.shape)) : s.kind === "array" ? hasBlob(s.item) : s.kind === "record" ? hasBlob(s.value) : s.kind === "union" && s.members.some(hasBlob));
+/** The `v.blob()` bodies in `value`, by the shape of its table. */
+function bodiesIn(shape: Shape, value: unknown, at = ""): Body[] {
+  if (!value || typeof value !== "object") return [];
+  const of = (key: string) => (at ? `${at}.${key}` : key);
+  const v = value as Record<string, unknown>;
+  if (shape.kind === "blob") return typeof v.id === "string" && typeof v.size === "number" ? [{ path: at, id: v.id, size: v.size }] : [];
+  if (shape.kind === "object") return Object.entries(shape.fields).flatMap(([k, f]) => bodiesIn(f.shape, v[k], of(k)));
+  if (shape.kind === "record") return Object.entries(v).flatMap(([k, x]) => bodiesIn(shape.value, x, of(k)));
+  if (shape.kind === "array") return Array.isArray(value) ? value.flatMap((x, i) => bodiesIn(shape.item, x, `${at}[${i}]`)) : [];
+  // Each place once, whichever members have it.
+  if (shape.kind === "union") return [...new Map(shape.members.flatMap((m) => bodiesIn(m, value, at)).map((b) => [b.path, b])).values()];
+  return [];
+}
+
+/** One body: its size, and its content once asked for, as text in a box. It is never rendered. */
+function BodyView({ scope, body, sealed }: { scope: { project: string; env: string; shard: string }; body: Body; sealed: boolean }) {
+  const [content, setContent] = useState<{ text: string; bytes: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const load = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const { blob, type } = await api.blob(path("/api/blobs/body", { ...scope, id: body.id }));
+      setContent({ text: await blob.text(), bytes: type !== "text/plain" });
+    } catch (e) {
+      setError(e as ApiError);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="body-view">
+      <p>
+        <Mono>{body.path}</Mono> <span className="muted">{sealed ? `🔒 blob · ${fmtBytes(body.size)}, encrypted: not readable here` : `blob · ${fmtBytes(body.size)}`}</span>{" "}
+        {!sealed && (
+          <button type="button" className="small" onClick={() => (content ? setContent(null) : void load())} disabled={busy} aria-label={`${content ? "Hide" : "Load"} the body of ${body.path}`}>
+            {content ? "Hide" : busy ? "Loading…" : "Load body"}
+          </button>
+        )}
+      </p>
+      {error && <Problem error={error} />}
+      {content?.bytes && <p className="muted small">Written as bytes, shown as if they were UTF-8 text.</p>}
+      {content && <textarea className="editor" readOnly value={content.text} spellCheck={false} rows={12} aria-label={`Body of ${body.path}`} />}
+    </div>
+  );
+}
+
 interface RowLinks {
   project: string;
   env: string;
   shard: string;
   /** Top-level field shapes of the table (links for `v.id()` / `v.file()` values). */
   fields: Record<string, { shape: Shape; optional: boolean }>;
+  /** The encrypted fields of an `.e2ee()` table. */
+  encrypted?: string[] | undefined;
 }
 
-function Cell({ value, field, links }: { value: unknown; field: string; links?: RowLinks | undefined }) {
+function Cell({ value, field, links, sealed }: { value: unknown; field: string; links?: RowLinks | undefined; sealed: boolean }) {
   if (value === null || value === undefined) return <span className="muted">—</span>;
   if (field === "_e2ee") {
     const info = envelopeOf(value);
     return info ? <E2eeBadge info={info} /> : <span className="muted">—</span>;
   }
   if (field.startsWith("_bi_")) return <span className="muted" title="Blind index (HMAC of an encrypted field): not the value">blind index</span>;
-  const ref = links ? refOf(links.fields[field]?.shape) : null;
+  const shape = links?.fields[field]?.shape;
+  const [body] = shape ? bodiesIn(shape, value, field) : [];
+  if (body?.path === field)
+    return (
+      <span className="muted" title={sealed ? `${body.id}: encrypted, the server cannot read it` : `${body.id}: open the document to load it`}>
+        {sealed && "🔒 "}blob · {fmtBytes(body.size)}
+      </span>
+    );
+  const ref = refOf(shape);
   if (ref && typeof value === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(value)) {
     const to =
       ref.kind === "id"
@@ -278,7 +344,7 @@ function Rows({
   const ids = rows.map((r) => String(r._id ?? r.id ?? ""));
   const allOn = !!selection && rows.length > 0 && ids.every((id) => selection.ids.has(id));
   const cells = (r: Doc, i: number): ReactNode[] => {
-    const out: ReactNode[] = cols.map((c) => <Cell value={r[c]} field={c} links={links} />);
+    const out: ReactNode[] = cols.map((c) => <Cell value={r[c]} field={c} links={links} sealed={sealedDoc(r) && links?.encrypted?.includes(c) === true} />);
     if (selection)
       out.unshift(
         <input type="checkbox" checked={selection.ids.has(ids[i]!)} onChange={() => selection.toggle(ids[i]!)} onClick={stop} onKeyDown={stop} aria-label={`Select ${ids[i]}`} />,
@@ -391,6 +457,12 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
     }),
   );
   const page = rows.data?.value;
+  // A deploy that changed the index since the page before: its cursor is refused from now on, so back to the first page.
+  useEffect(() => {
+    if (cursor === null || rows.error?.code !== "InvalidCursor") return;
+    setCursors([null]);
+    setSelected(new Set());
+  }, [cursor, rows.error]);
   const cols = useMemo(() => {
     const declared = Object.keys(table.document.fields);
     const seen = page ? columnsOf(page.page) : [];
@@ -601,7 +673,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
           <Loading lines={8} />
         ) : (
           <>
-            <Rows table={table.name} rows={page.page} cols={cols} onOpen={setOpen} links={{ project, env, shard, fields: table.document.fields }} {...(selection ? { selection } : {})} />
+            <Rows table={table.name} rows={page.page} cols={cols} onOpen={setOpen} links={{ project, env, shard, fields: table.document.fields, encrypted: table.e2ee?.fields }} {...(selection ? { selection } : {})} />
             {!lookup && (
               <div className="toolbar">
                 <span className="spacer" />
@@ -617,6 +689,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
         <EditorDialog
           title={`New document in ${table.name}`}
           initial={template(table.document) as Doc}
+          {...(hasBlob(table.document) ? { note: BLOB_NOTE } : {})}
           save={(doc) => api.post<{ value: string }>("/api/doc/insert", { project, env, shard, table: table.name, doc }).then((r) => r.value)}
           onClose={() => setCreating(false)}
           onSaved={(id) => {
@@ -739,14 +812,14 @@ function DocDialog({
   const [error, setError] = useState<ApiError | null>(null);
   const id = String(doc._id);
   const sealed = sealedDoc(doc);
-  // A sealed document: only its clear fields are editable; the envelope and blind indexes go back exactly as stored.
-  const kept = Object.fromEntries(Object.entries(doc).filter(([k]) => isE2eeField(k)));
+  // A sealed document: only its clear fields are editable; the envelope, what it names and the blind indexes go back exactly as stored.
+  const kept = Object.fromEntries(Object.entries(doc).filter(([k]) => isSealedField(table, doc, k)));
   if (editing)
     return (
       <EditorDialog
         title={`Edit ${id}`}
-        initial={sealed ? Object.fromEntries(Object.entries(withoutSystem(doc)).filter(([k]) => !isE2eeField(k))) : withoutSystem(doc)}
-        {...(sealed ? { check: (d: Doc) => e2eeEditProblem(table, d), note: "🔒 Encrypted document: only its clear fields are shown and editable; the envelope is kept as it is." } : {})}
+        initial={sealed ? Object.fromEntries(Object.entries(withoutSystem(doc)).filter(([k]) => !isSealedField(table, doc, k))) : withoutSystem(doc)}
+        {...(sealed ? { check: (d: Doc) => e2eeEditProblem(table, d), note: "🔒 Encrypted document: only its clear fields are shown and editable; the envelope is kept as it is." } : hasBlob(table.document) ? { note: BLOB_NOTE } : {})}
         save={(d) => api.post<{ value: Doc }>("/api/doc/replace", { project, env, shard, table: table.name, id, doc: sealed ? { ...d, ...kept } : d }).then((r) => r.value)}
         onClose={() => setEditing(false)}
         onSaved={(d) => {
@@ -766,6 +839,9 @@ function DocDialog({
             </p>
           )}
           <JsonView value={shown(doc)} />
+          {bodiesIn(table.document, doc).map((b) => (
+            <BodyView key={b.path} scope={{ project, env, shard }} body={b} sealed={isSealedField(table, doc, b.path)} />
+          ))}
         </div>
         {s.isAdmin && !readOnlyIn(table, shard) && (
           <footer className="dialog-foot">
@@ -810,6 +886,8 @@ function DocDialog({
     </>
   );
 }
+
+const BLOB_NOTE = 'A stored v.blob() field shows as { id, size }. Leave it so to keep its body, or put a string (or {"$bytes": "<base64>"}) in its place to write a new one.';
 
 /** JSON editor for a document (tagged JSON: {"$int64": "1"}, {"$bytes": "<base64>"}). The engine validates on save. */
 function EditorDialog({

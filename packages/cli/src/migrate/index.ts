@@ -24,6 +24,7 @@ import { dbUsesItem } from "./db-uses.ts";
 import { errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
+import { type Packaged, packageItems } from "./package-functions.ts";
 import { renderReport } from "./report.ts";
 import { loadedBy, Loads } from "./loads.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
@@ -387,6 +388,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     }
   };
 
+  const packaged: Packaged[] = [];
   const threw = new Map<string, unknown>();
   for (const [file, f] of abs) {
     const sf = program.getSourceFile(file);
@@ -424,6 +426,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     files.push({ file: f, status: text === null && !moved ? "unchanged" : "converted", changes: { ...Object.fromEntries(rw.counts), ...(moved ? { "import paths": 1 } : {}) }, ...(from ? { from } : {}) });
     if (text !== null || moved) outputs.set(f, text ?? sf.text);
     for (const [node, kept] of rw.dropped) dropped.set(node, kept);
+    packaged.push(...rw.packaged);
   }
   if (threw.size) throw new FileError(threw);
   lostModules();
@@ -433,6 +436,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     a.reportBlocked();
     streamItems(a);
     heldBuildersItems(a);
+    packageItems(a, packaged);
     triggersItem(a);
     unloadedTriggersItems(a);
     triggersOrderItem(a);

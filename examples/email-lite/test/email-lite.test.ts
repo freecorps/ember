@@ -2,6 +2,7 @@
 // component's local queue, and inbound mail through the Worker's email() handler (thread, attachment in R2, reply).
 import { createExecutionContext, env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { fileSignerFromEnv } from "@freecorps/ember-runtime";
 import worker from "./worker.ts";
 
 const BASE = "http://email-lite.test";
@@ -94,5 +95,22 @@ describe("email-lite", () => {
     const reply = await api("POST", `/threads/${threads[0]._id}/reply`, { text: "Fixed!" });
     expect(reply.status).toBe(200);
     expect((await api("GET", `/threads/${threads[0]._id}`)).body.thread.status).toBe("waiting");
+  });
+
+  it("an attachment is served as a download, whatever type its sender gave it", async () => {
+    await api("POST", "/mailboxes", { name: "files", address: "files@acme.test" });
+    const page = "<script>1</script>";
+    const raw = mime({ from: "eva@user.test", to: "files@acme.test", subject: "x", text: "x", id: "in-3@user.test" }).replace("Content-Type: application/pdf", "Content-Type: text/html").replace(btoa("%PDF-1.4 fake"), btoa(page)).replaceAll("invoice.pdf", "invoice.html");
+    const m = inbound("eva@user.test", "files@acme.test", raw);
+    await worker.email(m.msg as never, env as never, createExecutionContext());
+    expect(m.out.rejected).toBeNull();
+    const stored = (await env.EMBER_FILES.list({ include: ["httpMetadata"] } as never)).objects.filter((o) => o.httpMetadata?.contentType === "text/html");
+    expect(stored.length).toBe(1);
+    const files = { ...env, EMBER_STORAGE_SECRET: "email-lite-tests-storage-secret-of-32-bytes" };
+    const url = fileSignerFromEnv(files as never)!.getUrl(stored[0]!.key, { contentType: "text/html", now: Date.now(), expiresIn: 60 });
+    const r = await worker.fetch(new Request(new URL(url, BASE)) as never, files as never, createExecutionContext());
+    expect(await r.text()).toBe(page);
+    expect(Object.fromEntries(r.headers)).toMatchObject({ "content-type": "text/html", "content-disposition": "attachment", "x-content-type-options": "nosniff" });
+    expect(r.headers.get("content-security-policy")).toContain("sandbox");
   });
 });

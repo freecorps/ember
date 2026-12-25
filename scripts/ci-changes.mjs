@@ -119,6 +119,7 @@ export const GIDX_MODEL_PATHS = [
   /^packages\/runtime\/test\/(gidx|projection)-model\//,
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/runtime\/package\.json$/,
+  /^packages\/runtime\/src\/index-sender\.ts$/,
   /^packages\/server\/src\/(gidx|projection-rules|projection-hop)\.ts$/,
 ];
 
@@ -195,7 +196,7 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/cli\/src\/codegen\//,
   // Every packages/cli/src file the two directories above import, directly or not (scripts/ci-changes.test.ts
   // walks the imports and fails when one is missing).
-  /^packages\/cli\/src\/(auth-todo|build|config|eval-error|modules|not-migrated|secure-url|source|worker-bundle)\.ts$/,
+  /^packages\/cli\/src\/(auth-todo|build|config|direct-fetch|eval-error|modules|not-migrated|secure-url|source|worker-bundle)\.ts$/,
   /^packages\/cli\/src\/deploy\/claims\.ts$/,
   /^packages\/cli\/test\/corpus\//,
   /^packages\/cli\/test\/fixtures\/convex-app\//,

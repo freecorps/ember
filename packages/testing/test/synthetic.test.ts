@@ -359,6 +359,14 @@ describe("synthetic: sinks", () => {
     expect(await t.query(unsafeRef<"query">("load:byId"), { id: line._id }, { shard: data.tenants[2]!.shard })).toEqual(line);
   });
 
+  it("a v.blob() gets text, as a mutation takes it, of the sizes the config names", () => {
+    const pages = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { pages: defineTable({ orgId: org(), html: v.blob(), more: v.optional(v.array(v.blob())) }).shard("org", "orgId") } });
+    const data = synthetic(pages, { ...config(), tables: { pages: { rows: { total: 20 }, fields: { html: { min: 30, max: 40 } } } } } as never);
+    const rows = [...data.rows()].map((r) => r.doc as { html: unknown });
+    expect(rows.length).toBeGreaterThan(0);
+    for (const { html } of rows) expect(html).toSatisfy((x: unknown) => typeof x === "string" && x.length >= 30 && x.length <= 40);
+  });
+
   it("emberExportZip writes the ember export format: every line is a document the import accepts", () => {
     const data = synthetic(schema, config());
     const chunks = [...emberExportZip(data.rows(), { chunkBytes: 4096 })];

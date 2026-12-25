@@ -24,12 +24,11 @@ const B64_LOOKUP = (() => {
 
 const B64_CODES = Uint8Array.from(B64, (c) => c.charCodeAt(0));
 const B64_URL_CODES = Uint8Array.from(B64_URL, (c) => c.charCodeAt(0));
-/** Base64 is ASCII, so valid UTF-8: the platform decoder turns the char codes into the string natively. */
+/** Base64 is ASCII, so valid UTF-8: the platform decoder, where there is one, turns the char codes into the string natively. */
 const ascii = typeof TextDecoder === "function" ? new TextDecoder() : undefined;
 
 /** Standard base64 (with padding). `url` = base64url without padding. Pure JS: no Buffer/btoa. */
 export function bytesToBase64(bytes: Uint8Array, url = false): string {
-  if (!ascii) return bytesToBase64Concat(bytes, url);
   const A = url ? B64_URL_CODES : B64_CODES;
   const len = bytes.length;
   const rest = len % 3;
@@ -59,27 +58,8 @@ export function bytesToBase64(bytes: Uint8Array, url = false): string {
     out[o++] = A[(n >> 6) & 63]!;
     if (!url) out[o++] = 61;
   }
-  return ascii.decode(o === out.length ? out : out.subarray(0, o));
-}
-
-/** `bytesToBase64` where the platform has no TextDecoder. */
-function bytesToBase64Concat(bytes: Uint8Array, url: boolean): string {
-  const A = url ? B64_URL : B64;
-  let out = "";
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out += A[n >> 18]! + A[(n >> 12) & 63]! + A[(n >> 6) & 63]! + A[n & 63]!;
-  }
-  const rest = bytes.length - i;
-  if (rest === 1) {
-    const n = bytes[i]! << 16;
-    out += A[n >> 18]! + A[(n >> 12) & 63]! + (url ? "" : "==");
-  } else if (rest === 2) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-    out += A[n >> 18]! + A[(n >> 12) & 63]! + A[(n >> 6) & 63]! + (url ? "" : "=");
-  }
-  return out;
+  const codes = out.subarray(0, o);
+  return ascii ? ascii.decode(codes) : codes.reduce((s, c) => s + String.fromCharCode(c), "");
 }
 
 /** Either alphabet, padding optional (trailing `=` only). */
@@ -359,8 +339,8 @@ function patternWithFlags(pattern: string, flags: string | undefined): string {
   return mods ? `(?${mods}:${pattern})` : pattern;
 }
 
-/** JSON Schema (2020-12) of the wire form of `shape`. */
-export function toJsonSchema(shape: Shape): JsonSchema {
+/** JSON Schema (2020-12) of the wire form of `shape`. `blobs`: what a `v.blob()` is there, as in `ValidateOptions`. */
+export function toJsonSchema(shape: Shape, blobs?: "reference"): JsonSchema {
   switch (shape.kind) {
     case "string": {
       const c = shape.checks;
@@ -375,6 +355,10 @@ export function toJsonSchema(shape: Shape): JsonSchema {
     }
     case "file":
       return { type: "string", "x-ember-file": true };
+    case "blob":
+      return blobs === "reference"
+        ? { type: "object", properties: { id: { type: "string" }, size: { type: "integer", minimum: 0 } }, required: ["id", "size"], additionalProperties: false, "x-ember-blob": true }
+        : { anyOf: [{ type: "string" }, toJsonSchema({ kind: "bytes" })], "x-ember-blob": true };
     case "id":
       return { type: "string", "x-ember-id": shape.table };
     case "number": {
@@ -410,17 +394,17 @@ export function toJsonSchema(shape: Shape): JsonSchema {
     case "array":
       return {
         type: "array",
-        items: toJsonSchema(shape.item),
+        items: toJsonSchema(shape.item, blobs),
         ...(shape.checks?.minItems !== undefined ? { minItems: shape.checks.minItems } : {}),
         ...(shape.checks?.maxItems !== undefined ? { maxItems: shape.checks.maxItems } : {}),
       };
     case "record":
-      return { type: "object", additionalProperties: toJsonSchema(shape.value), propertyNames: { pattern: "^[^$]" } };
+      return { type: "object", additionalProperties: toJsonSchema(shape.value, blobs), propertyNames: { pattern: "^[^$]" } };
     case "object": {
       const properties: Record<string, JsonSchema> = {};
       const required: string[] = [];
       for (const [k, f] of Object.entries(shape.fields)) {
-        const p = toJsonSchema(f.shape);
+        const p = toJsonSchema(f.shape, blobs);
         if (f.description !== undefined) p.description = f.description;
         if (f.default !== undefined) p.default = f.default;
         properties[k] = p;
@@ -429,7 +413,7 @@ export function toJsonSchema(shape: Shape): JsonSchema {
       return { type: "object", properties, required, additionalProperties: false };
     }
     case "union":
-      return { anyOf: shape.members.map(toJsonSchema) };
+      return { anyOf: shape.members.map((m) => toJsonSchema(m, blobs)) };
   }
 }
 

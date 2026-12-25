@@ -53,6 +53,7 @@ describe("defineAuth with ember.shards (§2.1, §8, D-c10)", () => {
     ["oauthPopup", { plugins: [plugin("oauth-popup")] }, 'plugin "oauth-popup"', "it forwards OAuth state Ember has not audited"],
     ["an unaudited plugin id", { plugins: [plugin("my-plugin")] }, 'plugin "my-plugin"', "not audited for Auth shards"],
     ["advanced.database.generateId", { advanced: { database: { generateId: () => "x" } } }, "advanced.database.generateId", "ids carry their Auth shard's tag"],
+    ["advanced.database.useNumberId", { advanced: { database: { useNumberId: true } } }, "advanced.database.useNumberId", "ids carry their Auth shard's tag"],
     ["a custom anonymous generateRandomEmail", { plugins: [anonymous({ generateRandomEmail: () => "a@b.test" })] }, 'plugin "anonymous" with a custom generateRandomEmail', "a custom email generator is not audited across Auth shards"],
   ];
   for (const [name, options, what, why] of refused) {

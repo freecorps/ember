@@ -22,7 +22,7 @@ const config = {
   trustedOrigins: [ORIGIN],
   rateLimit: { enabled: false },
   plugins: [
-    organization(),
+    organization({ teams: { enabled: true } }),
     stripe({
       stripeClient,
       stripeWebhookSecret: SUBS_SECRET,
@@ -32,14 +32,27 @@ const config = {
   ],
   ember: { replicate: { organization: true, subscription: { indexes: { by_status_plan: ["status", "plan"] } } } },
 };
-const outbox = authOutbox({ fn: "no:sync", replicate: authReplicaSpec(config as never, { project: "plug-subs" })!, replication: { backoffBaseMs: 20, backoffMaxMs: 100 } });
+const outboxOf = (c: object) => authOutbox({ fn: "no:sync", replicate: authReplicaSpec(c as never, { project: "plug-subs" })!, replication: { backoffBaseMs: 20, backoffMaxMs: 100 } });
+const outbox = outboxOf(config);
 export const subsReplicas = outbox.replicas!;
 export const subsOne = emberAuth(config as never, { project: "plug-subs", binding: "AUTH_SUBS_ONE" });
 export const SubsOneAuth = outbox.wrap(subsOne.Auth);
 export const subsFour = emberAuth(config as never, withTestShards({ project: "plug-subs", binding: "AUTH_SUBS_FOUR" }, { shards: SUBS_SHARDS, placeKey: SUBS_PLACE_KEY }));
 export const SubsFourAuth = outbox.wrap(subsFour.Auth);
 
+/**
+ * The same organizations with integer ids (#765, `serial-ids.test.ts`), which allow neither a copy of the subscriptions
+ * nor N > 1. The app's shards have one set of replica tables: the ids' type is the same in both.
+ */
+const serialConfig = { ...config, plugins: [organization({ teams: { enabled: true } })], advanced: { database: { generateId: "serial" as const } }, ember: { replicate: { organization: true } } };
+export const subsSerial = emberAuth(serialConfig as never, { project: "plug-subs", binding: "AUTH_SUBS_SERIAL" });
+export const SubsSerialAuth = outboxOf(serialConfig).wrap(subsSerial.Auth);
+
 export const subsTriggers = defineTriggers({
+  "auth:member": (ctx, change) => {
+    const [was, is] = [change.oldDoc, change.newDoc] as Array<Record<string, unknown> | null>;
+    ctx.db.insert("memberLog" as never, { change: [change.operation, (is ?? was)!.id, (is ?? was)!.userId, is?.role ?? null] } as never);
+  },
   "auth:subscription": (ctx, change) => {
     const [was, is] = [change.oldDoc, change.newDoc] as Array<Record<string, unknown> | null>;
     ctx.db.insert("subscriptionLog" as never, { reference: (is ?? was)!.referenceId, change: [change.operation, was?.status ?? null, is?.status ?? null, is?.cancelAtPeriodEnd ?? null] } as never);

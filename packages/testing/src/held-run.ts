@@ -3,15 +3,57 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, MutationCtx } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, AuthAdminHost, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver } from "@freecorps/ember-server";
+import type { SystemReader } from "./system-tables.ts";
 
-/** The method of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
+/** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
 export const RUN_HELD: unique symbol = Symbol("ember.testing.runHeld");
+export const RUN_ACTION: unique symbol = Symbol("ember.testing.runAction");
+export const HELD_WAIT: unique symbol = Symbol("ember.testing.heldWait");
+export const APPLY_ROWS: unique symbol = Symbol("ember.testing.applyRows");
+export const ALONE: unique symbol = Symbol("ember.testing.alone");
+export const SHARD: unique symbol = Symbol("ember.testing.shard");
+/** The option of `emberTest` that `convexTest` gives it. */
+export const AUTH_HOST: unique symbol = Symbol("ember.testing.authHost");
 
-/** The callback's ctx: a mutation's, and what an action does to files as Convex's `t.run` has it. */
-export type HeldRunCtx = Omit<MutationCtx, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store" | "get"> };
+/** A job's run of an action, as the runtime's: `ctx.authAdmin` derives the ids of its writes from it. */
+export interface AuthRun {
+  job: string;
+  writes: Map<string, number>;
+}
+/** What `emberTest` asks of the Better Auth of a `convexTest`. */
+export interface AuthHost {
+  /** The app's Auth shards. Throws when nobody knows, so that the command of who asks is refused. */
+  shards(): number;
+  /** A transaction of this shard committed: it may have written commands (`ctx.authCommands`). */
+  committed(shard: string): void;
+  /** `ctx.authAdmin` of an action in `shard`. */
+  admin(shard: string, run: AuthRun | undefined): AuthAdminHost;
+}
+
+type WithSystem<C extends { db: unknown }> = Omit<C, "db"> & { db: C["db"] & { /** Convex's system tables. (An app's functions have none on Ember: `ctx.scheduler`, `ctx.storage`.) */ system: SystemReader } };
+export type HeldMutationCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<MutationCtx<DM>>;
+export type HeldQueryCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<QueryCtx<DM>>;
+/** The ctx of `t.run`'s callback: a mutation's, and what an action does to files as Convex's `t.run` has it. */
+export type HeldRunCtx<DM extends GenericDataModel = AnyDataModel> = Omit<HeldMutationCtx<DM>, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store" | "get"> };
+/** `run`: `t.run`'s callback. `mutation`, `query`: a function given to `t.mutation`, `t.query`, whose answer is encoded as theirs is. */
+export type HeldKind = "run" | "mutation" | "query";
+/** Told, synchronously and before any other call goes on, that the run committed or rolled back. What `commit` throws, the run rejects with. */
+export interface HeldEnd {
+  commit(): void;
+  rollback(): void;
+}
 export interface HeldRunner {
-  [RUN_HELD](fn: (ctx: HeldRunCtx) => unknown, opts?: { shard?: string }): Promise<unknown>;
+  [RUN_HELD](kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string; end?: HeldEnd }): Promise<unknown>;
+  [RUN_ACTION](fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
+  /** Waits until no run is open (an error inside one: `HeldRuns.wait`). */
+  [HELD_WAIT](what: string): Promise<void>;
+  /** Runs `fn` alone, as a run is. */
+  [ALONE]<T>(what: string, fn: () => Promise<T>): Promise<T>;
+  /** A shard's database, and its queue of jobs. */
+  [SHARD](shard: string): { driver: SqlDriver; queue(jobs: Job[]): void };
+  /** Rows of a source of replica tables, applied to a shard in one transaction, its triggers included. */
+  [APPLY_ROWS](shard: string, source: string, rows: ReadonlyArray<{ table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> }>): void;
 }
 
 type Hold = { open: boolean; done: Promise<void> };
@@ -32,7 +74,7 @@ export class HeldRuns {
   wait(what: string): Promise<void> | undefined {
     if (!this.current) return undefined;
     if (this.isInside) {
-      throw new Error(`${what} inside t.run's callback: the run is one transaction, which would wait for itself. Use its ctx (ctx.runMutation, ctx.runQuery), or make the call after t.run`);
+      throw new Error(`${what} inside t.run's callback (or a function given to t.mutation or t.query): it is one transaction, which would wait for itself. Use its ctx (ctx.runMutation, ctx.runQuery), or make the call after it`);
     }
     return this.current.done;
   }

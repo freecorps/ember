@@ -168,7 +168,7 @@ describe("zero-access inbound", () => {
     for (const requireSealed of [undefined, false]) {
       const good = { scope: "mailbox:support", epoch: 1, wkm: "hpke-x25519", publicKey: new Uint8Array(32).fill(7) };
       // An object of the wrong shape too (Mira, #207): never handed to the sealer.
-      const wrong = [{}, { error: "not found" }, { ...good, publicKey: undefined }, { ...good, publicKey: "AAAA" }, { ...good, scope: "" }, { ...good, epoch: "1" }, { ...good, epoch: -1 }, { ...good, wkm: "scope-aes-gcm" }, { ...good, publicKey: new Uint8Array(0) }];
+      const wrong = [{}, { error: "not found" }, { ...good, publicKey: undefined }, { ...good, publicKey: "AAAA" }, { ...good, scope: "" }, { ...good, epoch: "1" }, { ...good, epoch: -1 }, { ...good, wkm: "scope-aes-gcm" }, { ...good, publicKey: new Uint8Array(0) }, { ...good, sealed: false }, { scope: good.scope, sealed: false }];
       for (const bad of [false, 0, "", undefined, "key", 1, true, [], ...wrong]) {
         const z = zeroHarness(true, requireSealed);
         probe.zeroKey = () => bad;

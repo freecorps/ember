@@ -2,6 +2,7 @@
 // `ember deploy` uploads. One is in the list, the other is not.
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,6 +135,43 @@ describe.skipIf(!hasBrowser)("a page on another origin, in Chromium", () => {
     // The line of the refused mutation's own status, and none of CORS.
     expect(seen.errors).toEqual([expect.stringContaining("the server responded with a status of 4")]);
     expect((await run<unknown[]>(page, "read", requests(token))).filter((r) => typeof r !== "number")).toEqual([]);
+  });
+
+  it("follows no redirect (#731): nobody else is asked, and the first value comes over the socket", async () => {
+    const { token } = await signedUp();
+    expect((await post("/api/mutation", { fn: "notes:add", args: { text: "one" } }, { authorization: `Bearer ${token}` })).status).toBe(200);
+    // Both allow the page's origin, so that Chromium itself would follow.
+    const cors = { "access-control-allow-origin": listed, "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "POST" };
+    const asked: Record<"front" | "other", string[]> = { front: [], other: [] };
+    const serve = async (name: "front" | "other", status: number, headers: Record<string, string>) => {
+      const server = createServer((rq, rs) => {
+        asked[name].push(`${rq.method} ${rq.url}`);
+        rs.writeHead(rq.method === "OPTIONS" ? 204 : status, rq.method === "OPTIONS" ? cors : { ...cors, ...headers }).end(rq.method === "OPTIONS" ? undefined : '{"ok":true,"value":"not Ember\'s"}');
+      });
+      server.on("upgrade", (rq, socket, head) => {
+        const { hostname, port } = new URL(ember);
+        const up = connect(Number(port), hostname, () => {
+          const lines = rq.rawHeaders.flatMap((h, i) => (i % 2 ? [] : [`${h}: ${rq.rawHeaders[i + 1]}`]));
+          up.write([`${rq.method} ${rq.url} HTTP/1.1`, ...lines, "", ""].join("\r\n"));
+          up.write(head);
+          socket.pipe(up).pipe(socket);
+        });
+        for (const [a, b] of [[socket, up], [up, socket]] as const) a.on("error", () => b.destroy()).on("close", () => b.destroy());
+        stops.push(() => up.destroy());
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      stops.push(() => (server.close(), server.closeAllConnections()));
+      return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    };
+    const other = await serve("other", 200, {});
+    const front = await serve("front", 307, { location: `${other}/?token=secret` });
+    const { page } = await open(listed);
+    expect(await run(page, "redirected", front, token)).toEqual({
+      action: expect.objectContaining({ code: "bad_response", outcome: "unknown", message: "a redirect, not an answer of Ember's" }),
+      subscribed: ["one"],
+    });
+    expect(asked.front).toEqual(["OPTIONS /api/action", "POST /api/action", "OPTIONS /api/query", "POST /api/query"]);
+    expect(asked.other).toEqual([]);
   });
 
   it("can read none of them when it is not listed", async () => {

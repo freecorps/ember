@@ -73,6 +73,15 @@ async function bundle(entry: string) {
  * #514: every entry reaches `v`, and /custody had 116 B left on CI. Entries that never read the envelope's validator or
  *   `paginationOptsValidator` now leave them out. The minified bytes are the same on macOS and on CI: only gzip differs,
  *   up to 1.1% larger there, so elsewhere than on Linux a size counts 1% more against its ceiling.
+ * #244 slice 5 (`v.blob()` in an `.e2ee()` table), on macOS: /blobs is new, 20 317 B (sealing and opening a body with
+ *   /files' format, the refused calls of the offline store): 22 KiB. /client 64 346 B (the hook points for it: the
+ *   reference beside `_e2ee`, `_e2ee.bodies`, the checks that a key is in no clear argument), past 63 KiB -> 63.5 KiB (0.1% left
+ *   with the 1%; 64 365 B with what a descriptor may claim). /offline 12 944 B (its hook points, the order of restored calls, #782, and a
+ *   refusal that `onResult` gets), past 12.5 KiB -> 13 KiB (1.8% left).
+ *   #788 (a restored call waits for its own org, runs once with several tabs, and is never written over a later one): 13 676 B, past 13 KiB
+ *   -> 13.5 KiB (1.1% left, 0.1% with the 1%). An app without such a field does not load /blobs.
+ *   Its bodies in the data migrations: /migrations 75 480 B (sealing and opening them, batches cut by what they send, that wait while R2 is behind), past 72 KiB ->
+ *   75 KiB (0.7% left with the 1%); it runs on the operator's machine. In `.ember-backup`: /backup 57 780 B, its ceiling stays.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -91,14 +100,15 @@ const CEILINGS = {
   pairing: 54 * KiB,
   backup: 58 * KiB,
   rn: 48 * KiB,
-  client: 63 * KiB,
+  client: 63.5 * KiB,
   multitab: 41 * KiB,
-  migrations: 72 * KiB,
+  migrations: 75 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 12.5 * KiB,
+  offline: 13.5 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,
+  blobs: 22 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -136,6 +146,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/multitab", `export * from "@freecorps/ember-e2ee/multitab";`, CEILINGS.multitab],
     ["@freecorps/ember-e2ee/migrations (everything)", `export * from "@freecorps/ember-e2ee/migrations";`, CEILINGS.migrations],
     ["@freecorps/ember-e2ee/blind-index", `export * from "@freecorps/ember-e2ee/blind-index";`, CEILINGS.blindIndex],
+    ["@freecorps/ember-e2ee/blobs", `export * from "@freecorps/ember-e2ee/blobs";`, CEILINGS.blobs],
     ["@freecorps/ember-e2ee/offline", `export * from "@freecorps/ember-e2ee/offline";`, CEILINGS.offline],
     ["@freecorps/ember-e2ee/search (everything)", `export * from "@freecorps/ember-e2ee/search";`, CEILINGS.search],
     ["@freecorps/ember-e2ee/search/worker", `export * from "@freecorps/ember-e2ee/search/worker";`, CEILINGS.searchWorker],

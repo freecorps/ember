@@ -11,7 +11,9 @@ import {
   storageShape,
   toJSONValue,
   v,
+  type BlobRef,
   type Expand,
+  type HasBlob,
   type FunctionReference,
   type GenericId,
   type GenericValidator,
@@ -27,6 +29,7 @@ import {
   hasDefaults,
 } from "@freecorps/ember-values";
 import { aggregateKind } from "./aggregate.ts";
+import { checkTableBlobs } from "./blobs.ts";
 import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocument, type E2eeManifest, type E2eeTableConfig } from "./e2ee.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import { textReadAsFile } from "./files.ts";
@@ -261,8 +264,11 @@ export type E2eeTypeInfo<V extends GenericValidator, C> = {
   mode: C extends { mode: infer M } ? M : never;
   fields: E2eeFieldsOf<V, C>;
   blind: C extends { blindIndexes: infer B } ? keyof B & string : never;
+  bodies: V extends { readonly fields: infer F } ? { [K in keyof F & E2eeFieldsOf<V, C>]: HasBlob<F[K]> extends true ? K : never }[keyof F & E2eeFieldsOf<V, C>] : never;
 };
-type E2eeInfoOf<Ext> = Ext extends { e2ee: infer I extends { mode: unknown; fields: string; blind: string } } ? I : never;
+/** What the types know of a table's `.e2ee()`. `bodies`: its encrypted `v.blob()` fields. */
+export type E2eeInfo = { mode: unknown; fields: string; blind: string; bodies: string };
+type E2eeInfoOf<Ext> = Ext extends { e2ee: infer I extends E2eeInfo } ? I : never;
 /** The `_bi_<name>` fields of a table (indexable with `.index()`). */
 export type BlindIndexPathsOf<Ext> = [E2eeInfoOf<Ext>] extends [never] ? never : `_bi_${E2eeInfoOf<Ext>["blind"]}`;
 /** What `.index()` takes: the document's paths, plus the `_bi_*` columns of an `.e2ee()` table. */
@@ -271,13 +277,14 @@ export type IndexPathsOf<V extends GenericValidator, Ext> = FieldPathsOf<V> | Bl
 /**
  * A stored document of an `.e2ee()` table (docs/design/e2ee.md §4.3), from its plaintext form `D`: "required" has
  * only the fields in clear and `_e2ee`; "optional" is the union of the document in clear and the encrypted one, so
- * `if (!doc._e2ee)` narrows to the fields in clear. `_bi_*` are optional on both sides.
+ * `if (!doc._e2ee)` narrows to the fields in clear. `_bi_*` are optional on both sides. An encrypted `v.blob()` is the one
+ * field that an encrypted document still has: the reference to its sealed body.
  */
-export type E2eeDocument<D, I extends { mode: unknown; fields: string; blind: string }> = I["mode"] extends "required"
-  ? Expand<Omit<D, I["fields"]> & { _e2ee: E2eeEnvelope } & BlindFields<I["blind"]>>
+export type E2eeDocument<D, I extends E2eeInfo> = I["mode"] extends "required"
+  ? Expand<Omit<D, I["fields"]> & { [K in I["bodies"]]?: BlobRef } & { _e2ee: E2eeEnvelope } & BlindFields<I["blind"]>>
   :
       | Expand<D & { _e2ee?: undefined } & BlindFields<I["blind"]>>
-      | Expand<Omit<D, I["fields"]> & { [K in I["fields"] & keyof D]?: undefined } & { _e2ee: E2eeEnvelope } & BlindFields<I["blind"]>>;
+      | Expand<Omit<D, I["fields"]> & { [K in I["fields"] & keyof D]?: K extends I["bodies"] ? BlobRef : undefined } & { _e2ee: E2eeEnvelope } & BlindFields<I["blind"]>>;
 /** The optional `_bi_<name>` fields of a table with blind indexes `B`. */
 export type BlindFields<B extends string> = [B] extends [never] ? {} : { [K in B as `_bi_${K}`]?: string };
 /** `DocFor` with `.e2ee()` applied (the stored form). */
@@ -572,6 +579,8 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         add(spec);
       }
 
+      checkTableBlobs(name, { document, ...(variants ? { variants } : {}), indexes, ...(def.shardRef ? { shard: def.shardRef.field } : {}), replicated: def.replicatedRef !== undefined, encrypted: e2ee?.fields ?? [] });
+
       let shard: TableManifest["shard"];
       if (def.shardRef) {
         const s = shardManifests[def.shardRef.name];
@@ -669,7 +678,7 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
 export type DocValidatorOf<Name extends string, T> = T extends TableDefinition<infer V, infer _I, infer E>
   ? [E2eeInfoOf<E>] extends [never]
     ? DocValidator<Name, V>
-    : StoredDocValidator<Name, V, DocWithE2ee<Name, V, E>, E2eeInfoOf<E>["mode"], E2eeInfoOf<E>["fields"], E2eeInfoOf<E>["blind"]>
+    : StoredDocValidator<Name, V, DocWithE2ee<Name, V, E>, E2eeInfoOf<E>["mode"], E2eeInfoOf<E>["fields"], E2eeInfoOf<E>["blind"], E2eeInfoOf<E>["bodies"]>
   : never;
 
 /** Stable hash of a manifest (keys sorted, `version`/`hash` excluded). */
@@ -688,7 +697,11 @@ export { canonicalJson };
  */
 export type PrivateSql = { tables: readonly string[]; ddl: readonly string[] };
 
-export type SchemaOptions = { indexKinds?: IndexKind[]; schemaValidation?: boolean; privateSql?: PrivateSql };
+export type SchemaOptions = {
+  indexKinds?: IndexKind[];
+  schemaValidation?: boolean;
+  privateSql?: PrivateSql;
+};
 
 /**
  * `defineSchema({ tables: {...}, shards?: {...}, indexKinds?, schemaValidation? })` (PLAN §2), or the Convex form
@@ -716,6 +729,8 @@ export type TableInfo = {
   fieldPaths: string;
   indexes: GenericIndexes;
   ext: GenericExt;
+  /** The table has a `v.blob()` field: a write takes its content where the document has the reference. */
+  blobs?: true;
 };
 export type GenericDataModel = Record<string, TableInfo>;
 /** The data model of untyped (generic) builders. */
@@ -736,7 +751,7 @@ export type DataModelFromSchema<SD> =
               fieldPaths: FieldPathsOf<V> | "_id" | BlindIndexPathsOf<E>;
               indexes: Expand<I & SystemIndexes>;
               ext: E;
-            }
+            } & (HasBlob<V> extends true ? { blobs: true } : unknown)
           : never;
       }
     : never;

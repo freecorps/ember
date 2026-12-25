@@ -74,6 +74,32 @@ describe("ember.replicate.subscription in auth.config.ts", () => {
     }
   });
 
+  it("integer ids are text in the generated types, a row's own and those it refers to (#765)", async () => {
+    try {
+      write("auth.config.ts", CONFIG("false", '\n  advanced: { database: { generateId: "serial" } },'));
+      write("triggers.ts", `import { defineTriggers } from "./_generated/server";
+import type { AuthDocuments } from "./_generated/dataModel";
+
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+export const text: [Equal<AuthDocuments["auth:user"]["id"], string>, Equal<AuthDocuments["auth:session"]["userId"], string>] = [true, true];
+
+export default defineTriggers({
+  "auth:member": (ctx, change) => {
+    const copy = change.newDoc!;
+    const same: [Equal<(typeof copy)["id"], string>, Equal<(typeof copy)["organizationId"], string>] = [true, true];
+    if (same[0]) ctx.db.query("auth:organization").withIndex("by_source_id", (q) => q.eq("id", copy.organizationId)).first();
+  },
+});
+`);
+      await codegen(project);
+      const v = await verifyMigration(project.dir, { root: project.root, compilerOptions: { customConditions: ["@freecorps/ember-source"], types: ["node"] } });
+      expect([v.codegenError, v.diagnostics]).toEqual([undefined, []]);
+    } finally {
+      write("auth.config.ts", CONFIG('{ indexes: { by_status_plan: ["status", "plan"] } }'));
+      write("triggers.ts", TRIGGERS);
+    }
+  });
+
   it("the build refuses a runtime that does not copy them (no marker in its package.json), only while the app asks", async () => {
     expect(runtimeSubscriptionReplica(project.dir)).toBe(true);
     await build();

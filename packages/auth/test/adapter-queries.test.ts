@@ -1,7 +1,7 @@
 /**
  * What the DO SQLite adapter sends to SQLite (statements per operation), inside a real Durable Object: `in`/`not_in`
  * lists and one-to-one joins as one `json_each` parameter (#307: DO SQL binds at most 100), single-row ops by primary
- * key without the rowid subquery, `deleteMany` counted with `changes()`, one adapter per transaction executor.
+ * key without the rowid subquery, `updateMany` and `deleteMany` counted with `changes()`, one adapter per transaction executor.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import type { BetterAuthOptions } from "better-auth";
@@ -207,6 +207,32 @@ describe("DO SQLite adapter: statements", () => {
       await a.create({ model: "user", data: { id: "d3", email: "d3@x.test", name: "d3", emailVerified: false, createdAt: now, updatedAt: now }, forceAllowId: true });
       await expect(doSqliteAdapter(broken)(options(false)).deleteMany({ model: "user", where: [] })).rejects.toThrow(/reportsChanges answered no `changes`/);
       expect(ran.filter((q) => q.startsWith("DELETE"))).toEqual([`DELETE FROM "user"`]);
+    });
+  });
+
+  it("updateMany counts the rows it updated, not the index's or a trigger's writes (#770); RETURNING for executors that cannot", async () => {
+    await runInDurableObject(fresh(), async (_i, state) => {
+      const sql = state.storage.sql;
+      migrate(sql, options(false), { destructive: true, withReferences: false });
+      const log: Log = [];
+      const own = doSqliteAdapter(counting(sql, state.storage, log));
+      const now = new Date();
+      for (const id of ["s1", "s2", "s3"]) await own(options(false)).create({ model: "session", data: { id, userId: id === "s3" ? "b" : "a", token: id, expiresAt: now, createdAt: now, updatedAt: now }, forceAllowId: true });
+      const move = (by: ReturnType<typeof doSqliteAdapter>, from: string, to: string) => by(options(false)).updateMany({ model: "session", where: [{ field: "userId", value: from }], update: { userId: to } });
+      log.length = 0;
+      // `userId` has an index. SQLite's own count has its writes.
+      expect(sql.exec(`UPDATE "session" SET "userId" = 'c' WHERE "userId" = 'b'`).rowsWritten).toBeGreaterThan(1);
+      expect(await move(own, "c", "b")).toBe(1);
+      expect(log).toEqual([{ sql: `UPDATE "session" SET "updatedAt" = ?, "userId" = ? WHERE "userId" = ?`, changes: true, params: 3 }]);
+      expect(await move(own, "a", "c")).toBe(2);
+      expect(await move(own, "nobody", "c")).toBe(0);
+      sql.exec(`CREATE TABLE "seen" ("id" TEXT)`);
+      sql.exec(`CREATE TRIGGER "sees" AFTER UPDATE ON "session" BEGIN INSERT INTO "seen" VALUES (NEW."id"), (OLD."id"); END`);
+      expect(await move(own, "c", "a")).toBe(2);
+      expect(sql.exec(`SELECT COUNT(*) AS n FROM "seen"`).one().n).toBe(4);
+      // An executor without `reportsChanges` (e.g. over RPC).
+      const plain = doSqliteAdapter({ exec: (q, p) => sqlStorageExecutor(sql).exec(q, p) });
+      expect([await move(plain, "a", "c"), await move(plain, "nobody", "c")]).toEqual([2, 0]);
     });
   });
 

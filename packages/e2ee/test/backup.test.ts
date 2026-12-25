@@ -31,7 +31,7 @@ async function build(o: Partial<CreateBackupInput> & { rows?: BackupRow[]; files
   const w = await createBackup({ sink: (b) => void bytes.push(b), mode: o.mode ?? "encrypted", ...(o.mode === "plaintext" ? {} : { key: o.key ?? { recoveryKey: RK } }), signer: { suite: signer.suite, secretKey: signer.secretKey }, userId: "ana", schemaVersion: "schema-1", now: 1_800_000_000_000, chunkSize: o.chunkSize ?? 1024, ...(o.allowPlaintext !== undefined ? { allowPlaintext: o.allowPlaintext } : {}), ...(o.onPlaintextExport ? { onPlaintextExport: o.onPlaintextExport } : {}) });
   await w.addRows("messages", o.rows ?? ROWS);
   for (const [id, data] of o.files ?? [["file_a", FILE] as [string, Uint8Array]]) await w.addFile(id, data, { contentType: "application/octet-stream" });
-  const manifest = await w.finish();
+  const manifest = await w.finish({ externalFiles: o.files !== undefined });
   return { bytes, manifest };
 }
 
@@ -279,12 +279,28 @@ describe(".ember-backup review fixes (PR 4)", () => {
     expect(events).toContain("commit messages");
   });
 
+  it("finish() wants every file that a row names: added before or after its row, also in a later entry", async () => {
+    const mk = () => createBackup({ sink: () => {}, key: { recoveryKey: RK }, signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: "ana", schemaVersion: "s", now: 1, chunkSize: 1024 });
+    const w = await mk();
+    await w.addFile("file_a", FILE);
+    await w.addRows("messages", ROWS);
+    await w.addRows("more", [{ id: "m1", fields: {}, files: ["file_a", "file_b"] }]);
+    expect(await errorOf(w.finish())).toMatchObject({ code: "ValidationError", message: expect.stringContaining("file file_b, which m1 of more names,") });
+    expect(await errorOf(w.finish({ externalFiles: false }))).toMatchObject({ code: "ValidationError" });
+    await w.addFile("file_b", FILE);
+    expect((await w.finish()).counts).toMatchObject({ rows: 3, files: 2 });
+    // A table of that name is no file.
+    const t = await mk();
+    await t.addRows("file_a", ROWS);
+    expect(await errorOf(t.finish())).toMatchObject({ code: "ValidationError" });
+  });
+
   it("two entries of one table: the memory sink keeps both entries' rows", async () => {
     const bytes: Uint8Array[] = [];
     const w = await createBackup({ sink: (b) => void bytes.push(b), key: { recoveryKey: RK }, signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: "ana", schemaVersion: "s", now: 1, chunkSize: 1024 });
     await w.addRows("messages", [ROWS[0]!]);
     await w.addRows("messages", [ROWS[1]!]);
-    await w.finish();
+    await w.finish({ externalFiles: true });
     const sink = memoryBackupSink();
     await restoreBackup({ source: source(whole(bytes)), key: { recoveryKey: RK }, trust: TRUST, sink, externalFiles: true });
     expect(sink.rows.get("messages")!.map((r) => r.id)).toEqual(["msg_1", "msg_2"]);
@@ -310,7 +326,11 @@ describe(".ember-backup review fixes (PR 4)", () => {
     const ok = await mk();
     expect(await errorOf(ok.w.addRows("bad\u0001name", ROWS))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "entry" } });
     await ok.w.addRows("messages", ROWS);
-    await ok.w.finish();
+    // Neither does a file that is missing: it can still be added, or said to be elsewhere.
+    const before = ok.bytes.length;
+    expect(await errorOf(ok.w.finish())).toMatchObject({ code: "ValidationError", message: expect.stringMatching(/^e2ee: file file_a, which msg_1 of messages names, is not in the backup: /) });
+    expect(ok.bytes.length).toBe(before);
+    await ok.w.finish({ externalFiles: true });
     expect((await read(whole(ok.bytes), { externalFiles: true })).manifest.counts.rows).toBe(2);
     // abort(): unusable, and what was written does not import.
     const ab = await mk();
@@ -437,7 +457,7 @@ describe(".ember-backup review fixes (PR 4)", () => {
         await w.addRows("t", ROWS);
         const g = gate();
         s.holdNext(g.p);
-        const fin = w.finish();
+        const fin = w.finish({ externalFiles: true });
         await s.held; // finish's only encryption is the last chunk (manifest and signature buffered with it)
         const before = out.length;
         w.abort();

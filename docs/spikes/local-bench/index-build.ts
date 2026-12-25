@@ -45,6 +45,9 @@ const CASES = {
   "small rows, 30 sums": one(838, 20, (t) => t.aggregate("g", { by: ["a"], sum: nums(30) }), 30),
   "small rows, aggregate of 30 fields, one group": one(114, 20, agg(30, []), 30),
   "1 KB groups, aggregate of 8 fields": one(135, 900, agg(8, ["body"]), 8),
+  "1 KB groups, count only": one(680, 1000, (t) => t.aggregate("g", { by: ["body"] })),
+  // Each character is two in the group's row, which holds the value as JSON.
+  "1 KB of quotes, min and max": one(455, "quotes", (t) => t.aggregate("g", { by: ["a"], min: ["body"], max: ["body"] })),
   "small rows, key of 16 fields": one("rows", 20, on(1, nums(16)), 16),
   "1 KB keys, 1 index": one(950, 1000, on(1, ["body"])),
   "1 KB keys, 16 indexes": one(59, 1000, on(16, ["body"])),
@@ -54,6 +57,7 @@ const CASES = {
   "4 KB rows, search": one(90, 4096, (t) => t.searchIndex("s", { searchField: "body" })),
   "4 KB rows, trigram search": one(9, 4096, (t) => t.searchIndex("s", { searchField: "body", tokenizer: "trigram" })),
   "100 tables of 1 row, 1 index each": many(100),
+  "330 tables of 1 row, 1 index each": many(330),
 };
 export class Bench extends DurableObject {
   async run({ name, budget }) {
@@ -68,16 +72,16 @@ export class Bench extends DurableObject {
     const tables = Object.keys(c.from());
     const step = c.body > 100_000 ? 10 : 100;
     for (let i = 0; i < n; i += step) {
-      v1.runMutation(mutationGeneric((ctx) => { for (const t of tables) for (let k = i; k < Math.min(n, i + step); k++) ctx.db.insert(t, { a: "a" + ((k * 7919) % 100003), n: k, body: words(c.body, k + 1), ...Object.fromEntries(nums(c.extra ?? 0).map((f, j) => [f, k * (j + 1)])) }); }), {});
+      v1.runMutation(mutationGeneric((ctx) => { for (const t of tables) for (let k = i; k < Math.min(n, i + step); k++) ctx.db.insert(t, { a: "a" + ((k * 7919) % 100003), n: k, body: c.body === "quotes" ? '"'.repeat(990) + String(k).padStart(10, "0") : words(c.body, k + 1), ...Object.fromEntries(nums(c.extra ?? 0).map((f, j) => [f, k * (j + 1)])) }); }), {});
       await this.ctx.storage.sync();
     }
     const v2 = createEngine({ schema: defineSchema({ tables: c.to() }), driver, ...(budget.on ? { indexBuildBudget: { rows: budget.rows, bytes: budget.bytes } } : {}) });
     sql.exec("CREATE TABLE mark (k TEXT PRIMARY KEY, v TEXT)");
     await this.ctx.storage.sync();
     // As a shard's boot does it: the mark first, stored for good, when there is something to build.
-    let written = 0;
+    let written = 0, read = 0;
     const exec = driver.exec;
-    driver.exec = (s, ...p) => { const r = exec(s, ...p); written += r.rowsWritten; return r; };
+    driver.exec = (s, ...p) => { const r = exec(s, ...p); written += r.rowsWritten; read += r.rowsRead; return r; };
     const at = performance.now();
     if (v2.buildsIndexes()) {
       sql.exec("INSERT INTO mark VALUES ('index_build', 'v2')");
@@ -87,7 +91,7 @@ export class Bench extends DurableObject {
     const ms = performance.now() - at;
     await this.ctx.storage.sync();
     const durable = performance.now() - at;
-    return { ms, durable, written, staged: report.staged.length, left: sql.exec("SELECT cursor FROM _ember_indexes").toArray().length };
+    return { ms, durable, written, read, staged: report.staged.length, left: sql.exec("SELECT cursor FROM _ember_indexes").toArray().length };
   }
 }
 export default { async fetch(req, env) {
@@ -121,10 +125,10 @@ try {
       const r = await ask({ name, budget: { ...budget, max: budget.rows, on: o } });
       if (i) (xs as any[]).push(r);
     }
-    const row = { staged: stat(off.map((r: any) => r.ms)), built: stat(on.map((r: any) => r.ms)), durable: { staged: stat(off.map((r: any) => r.durable)), built: stat(on.map((r: any) => r.durable)) }, rowsWritten: (on[0] as any).written, leftStaged: (on[0] as any).staged };
+    const row = { staged: stat(off.map((r: any) => r.ms)), built: stat(on.map((r: any) => r.ms)), durable: { staged: stat(off.map((r: any) => r.durable)), built: stat(on.map((r: any) => r.durable)) }, rowsWritten: (on[0] as any).written, rowsRead: (on[0] as any).read, leftStaged: (on[0] as any).staged };
     (result.cases as Record<string, unknown>)[name] = row;
     const f = (s: ReturnType<typeof stat>) => `${s.median} (${s.min} to ${s.max})`;
-    console.log(`${name.padEnd(40)} staged ${f(row.staged).padEnd(24)} built ${f(row.built).padEnd(24)} durable ${row.durable.staged.median} -> ${row.durable.built.median}   rows written ${row.rowsWritten}   left staged ${row.leftStaged}`);
+    console.log(`${name.padEnd(40)} staged ${f(row.staged).padEnd(24)} built ${f(row.built).padEnd(24)} durable ${row.durable.staged.median} -> ${row.durable.built.median}   rows written ${row.rowsWritten}   rows read ${row.rowsRead}   left staged ${row.leftStaged}`);
   }
 } finally {
   await mf.dispose();

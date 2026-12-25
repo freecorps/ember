@@ -37,7 +37,8 @@ import {
   type TableStorage,
 } from "./ddl.ts";
 import { isCompactV3Sql, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
-import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
@@ -80,13 +81,14 @@ export type MigrationStep =
        * counted), `blindIndex` a blind index changes its `{ field, normalize }` while documents hold its `_bi_*`.
        * PR 7: `downgrade` "required" -> "optional" with encrypted documents (`E2eeDowngradeError`), `encrypt` the
        * table becomes "required" (or gets `.e2ee()` "required") while documents are in clear, `remove` `.e2ee()` goes
-       * while documents are encrypted. `E2EE_RELAXED_BY` says which flag relaxes which; `encrypt` and `remove` none.
+       * while documents are encrypted. `bodies`: a `v.blob()` field leaves the encrypted ones while an envelope names its
+       * body. `E2EE_RELAXED_BY` says which flag relaxes which; `encrypt`, `remove` and `bodies` none.
        */
       e2ee?: E2eeRefusal;
     };
 
 /** The `.e2ee()` refusals of the planner (docs/design/e2ee.md §7.1). */
-export type E2eeRefusal = "field" | "scope" | "wkm" | "files" | "blindIndex" | "downgrade" | "encrypt" | "remove";
+export type E2eeRefusal = "field" | "scope" | "wkm" | "files" | "blindIndex" | "downgrade" | "encrypt" | "remove" | "bodies";
 
 /**
  * The deploy flags that relax `.e2ee()` refusals (docs/design/e2ee.md §7.1, PR 7): `migration` is
@@ -101,8 +103,10 @@ export type E2eeAllow = { migration?: boolean; downgrade?: boolean };
 /**
  * Which flag relaxes each refusal. Never: `encrypt` (documents in clear), `remove` (sealed data would be lost),
  * `scope` (the runners derive the scope from the schema, so an envelope sealed under the old scope could not be
- * re-sealed: decrypt first, or move the documents to a new table) and `files` (the engine would stop counting the
- * `_e2ee.files` references, and their blobs would never be collected: clear the references first).
+ * re-sealed: decrypt first, or move the documents to a new table), `files` (the engine would stop counting the
+ * `_e2ee.files` references, and their blobs would never be collected: clear the references first) and `bodies` (the only
+ * key of a sealed body is in its document's envelope: the next edit would seal one without it and lose the body with no
+ * error, an import would refuse the document, and the sealed reference would count as one to a clear body).
  */
 export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | null>> = Object.freeze({
   field: "migration",
@@ -113,6 +117,7 @@ export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | nul
   downgrade: "downgrade",
   encrypt: null,
   remove: null,
+  bodies: null,
 });
 
 /**
@@ -160,7 +165,7 @@ export function formatE2eeAllow(version: string, allow: E2eeAllow, token?: strin
  * `EMBER_E2EE_ALLOW`): what the runtime publishes (`capabilities`, `preflight`) and `ember deploy` compares before
  * trusting a preflight with `--allow-e2ee-*`. Monotonic: raise it whenever those rules change.
  */
-export const E2EE_PLANNER_VERSION = 1;
+export const E2EE_PLANNER_VERSION = 2;
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 
@@ -468,7 +473,7 @@ function countOutsideVariants(
   write: Shape,
   tableOfId: (id: string) => string | undefined,
 ): number {
-  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId }).ok);
+  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId, blobs: "reference" }).ok);
 }
 
 /** Whether the table has more documents than a row check reads (found by offset, without a scan). */
@@ -702,11 +707,26 @@ function planTable(
     }
   }
 
+  // A sealed body whose field is no longer an encrypted `v.blob()` (`bodies`, never relaxed). Read only where the previous
+  // schema had such a field that this one has not, or is not known. (No `.e2ee()` at all is `remove`, above.)
+  if (t.e2ee && have.hasData && have.columns.has("_e2ee")) {
+    const now = bodyFields(t.document, t.e2ee.fields);
+    const was = prevStored?.fields._e2ee ? bodyFields(prev!.document, prev!.e2ee!.fields) : undefined;
+    if (!was || was.some((f) => !now.includes(f))) {
+      const named = rows(driver, `SELECT b.key AS field, count(*) AS n FROM ${q(table)}, json_each("_e2ee", '$.bodies') AS b WHERE "_e2ee" IS NOT NULL GROUP BY b.key ORDER BY b.key`);
+      for (const { field, n } of named as Array<{ field: string; n: number }>) {
+        if (now.includes(field)) continue;
+        refuse.push({ op: "refuse", table, field, e2ee: "bodies", reason: `field ${field} is no longer an encrypted v.blob() field but ${n} encrypted document(s) have a sealed body in it, whose only key is in their _e2ee (decrypt them first: ember e2ee migrate --direction decrypt)` });
+      }
+    }
+  }
+
   // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
   // "required" mode, so enabling, tightening or dropping `.e2ee()` is planned like any field change (a new required
   // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).
   const doc = storedDocument(t.document, t.e2ee);
   const prevDoc = prevStored;
+  const countedDoc = countedAs && storedDocument(countedAs.document, countedAs.e2ee);
   // Union tables (docs/design/union-tables.md): fields narrowed in place, left to the variants' check below.
   const union = !!(prev?.variants || t.variants);
   const prevLayout = prev && tableLayout(table, prev);
@@ -715,6 +735,12 @@ function planTable(
     const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
     const actual = have.columns.get(field);
+    // A body is counted and stored apart from its document (blobs.ts), which a schema change cannot do for what is there.
+    const heldAs = countedDoc && Object.hasOwn(countedDoc.fields, field) ? countedDoc.fields[field]! : undefined;
+    if (heldAs && have.hasData && !replica && blobsMayDiffer(heldAs.shape, f.shape)) {
+      refuse.push({ op: "refuse", table, field, reason: `field ${field} gains or loses a v.blob() and the table has data: add another optional field with the new type, write it for each document with a data migration (@freecorps/ember-migrations), and drop this one in a later deploy` });
+      continue;
+    }
     if (!pf && prev) {
       if (!f.optional && have.hasData) {
         if (replica) {
@@ -819,7 +845,6 @@ function planTable(
   // File references (files.ts `collectFiles`) are counted with the document's type as each write commits. A type change
   // that reads other references in the same bytes would leave those counts wrong: a file released while a document
   // points at it, or never released. Checked whatever else is refused: a flag may lift that (`e2eeAllow`, below).
-  const countedDoc = countedAs && storedDocument(countedAs.document, countedAs.e2ee);
   const refsMayDiffer = Object.keys(doc.fields).filter((k) => {
     const [pf, f] = [countedDoc && Object.hasOwn(countedDoc.fields, k) ? countedDoc.fields[k]! : undefined, doc.fields[k]!];
     return pf !== undefined && fileRefsMayDiffer(pf.shape, f.shape);
@@ -1021,14 +1046,17 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       // half filled, it would list only some documents. Staged only after a turn saved halfway (partial-writes.md §5): a
       // table gets it with its first row.
       if (index === CREATION_INDEX.name) driver.exec(`DROP INDEX IF EXISTS ${q(`${table}__${index}`)}`);
-      return { done: stagedIndexes(driver).length === 0, table, index, processed: 0, indexReady: true };
+      return { done: !anyStaged(driver), table, index, processed: 0, indexReady: true };
     }
-    return fillIndex(driver, t, kinds, job, limit);
+    const r = fillIndex(driver, t, kinds, job, limit);
+    return { done: r.indexReady && !anyStaged(driver), ...r };
   });
 }
 
+const anyStaged = (driver: SqlDriver): boolean => rows(driver, `SELECT 1 AS x FROM "_ember_indexes" LIMIT 1`).length > 0;
+
 /** The index's work for the next `limit` rows of a staged index (`job`, its `_ember_indexes` row), and the cursor's move. In a transaction. */
-function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number): BackfillProgress {
+function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number) {
   const table = String(job.tbl);
   const index = String(job.name);
   const cursor = Number(job.cursor);
@@ -1088,7 +1116,7 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
   const ready = end >= until || processed < limit;
   if (ready) driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
   else driver.exec(`UPDATE "_ember_indexes" SET "cursor" = ? WHERE "tbl" = ? AND "name" = ?`, end, table, index);
-  return { done: ready && stagedIndexes(driver).length === 0, table, index, processed, indexReady: ready };
+  return { table, index, processed, indexReady: ready };
 }
 
 /** How much a migration may index in its own transaction: rows and stored bytes, over all its indexes together. */

@@ -28,7 +28,8 @@ export type Limits = {
   bytesRead: number;
   /**
    * Bytes of documents written per mutation (`TransactionMetrics.bytesWritten`): each insert, patch or replace adds the
-   * new document's encoded size (the `documentSize` measure), a delete 0. Error: `TooManyBytesWritten`.
+   * new document's encoded size (the `documentSize` measure), a delete 0, and each new body of a `v.blob()` its bytes.
+   * Error: `TooManyBytesWritten`.
    */
   bytesWritten: number;
   /** Bytes per document (approximate encoded size). Error: `DocumentTooLarge`. */
@@ -134,6 +135,11 @@ export function readBytes(u: Usage, n: number): void {
 /** One document about to be written (`size`: its encoded size, `checkDoc`'s; 0 for a delete), before the write. */
 export function wroteDocument(u: Usage, size: number): void {
   u.documentsWritten++;
+  wroteBytes(u, size);
+}
+
+/** `size` more bytes written that are no document of their own: a body of a `v.blob()` field. */
+export function wroteBytes(u: Usage, size: number): void {
   u.bytesWritten += size;
   if (u.bytesWritten > u.limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${u.limits.bytesWritten})`);
 }

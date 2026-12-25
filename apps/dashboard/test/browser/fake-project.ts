@@ -16,6 +16,7 @@ export const FILES = [
   file("_storage_svg", "image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg" onload="window.__xss=3"/>`),
 ];
 
+const REFUSED = { ok: false, error: { code: "InvalidCursor", message: "Invalid pagination cursor" } };
 const str = { shape: { kind: "string" }, optional: false };
 const status = { shape: { kind: "union", members: [{ kind: "literal", value: "pending" }, { kind: "literal", value: "running" }, { kind: "literal", value: "failed" }] }, optional: true };
 /** An opaque cursor of N Auth shards' positions (#217 c6b): longer than the 100 characters other parameters keep. */
@@ -134,7 +135,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
   ];
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   /** Remote auth (`remoteAuth`): users, sessions and keys live at this origin; the runtime answers no_local_auth. */
-  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; userShards: { n: number; missing: number[]; old?: true; capsDown?: true } | null } = { authFrom: null, directory: null, authShards: false, userShards: null };
+  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; userShards: { n: number; missing: number[]; old?: true; capsDown?: true } | null; /** `next`: `data/list` has a next page. `refused`: a deploy changed the indexes, and no cursor is taken. */ cursors: "next" | "refused" | null } = { authFrom: null, directory: null, authShards: false, userShards: null, cursors: null };
   /** Every `auth/users` query the project got (#217 c6b: the cursor and the shard forwarded as given). */
   const userQueries: Array<Record<string, string>> = [];
   const noLocalAuth = () =>
@@ -241,6 +242,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         if (fn === "@pool/lib:stats") return json({ ok: true, value: { pending: 1, running: 1, totals: { succeeded: 12 } }, ms: 1, type: "query" });
         if (fn === "@pool/lib:item") return json({ ok: true, value: WORK.find((w) => w._id === args.id) ?? null, ms: 1, type: "query" });
         if (fn === "@pool/lib:listWork") {
+          if (state.cursors === "refused" && args.paginationOpts?.cursor) return json(REFUSED, 400);
           const all = WORK.filter((w) => !args.status || w.status === args.status);
           const start = Number(args.paginationOpts?.cursor ?? 0);
           const n = args.paginationOpts?.numItems ?? 25;
@@ -435,6 +437,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       }
       if (p === "data/list") {
         lists.push(Object.fromEntries(url.searchParams));
+        if (state.cursors === "refused" && url.searchParams.get("cursor")) return json(REFUSED, 400);
         const rows: Array<Record<string, unknown>> = [
           { _id: "messages_1", _creationTime: 1, author: "ana", body: XSS },
           { _id: "messages_2", _creationTime: 2, author: XSS, body: { nested: XSS }, replyTo: "messages_1", attachment: "_storage_png" },
@@ -446,7 +449,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         if (id !== null) return json({ ok: true, value: { page: rows.filter((r) => r._id === id), isDone: true, continueCursor: "" } });
         if (search !== null) return json({ ok: true, value: { page: rows.filter((r) => typeof r.body === "string" && r.body.includes(search)), isDone: true, continueCursor: "" } });
         const page = eq ? rows.filter((r) => r.author === (JSON.parse(eq) as string[])[0]) : rows;
-        return json({ ok: true, value: { page: url.searchParams.get("order") === "desc" ? [...page].reverse() : page, isDone: true, continueCursor: "" } });
+        return json({ ok: true, value: { page: url.searchParams.get("order") === "desc" ? [...page].reverse() : page, isDone: state.cursors !== "next", continueCursor: url.searchParams.get("cursor") ? "c2" : "c1" } });
       }
       if (p === "status") {
         const shards = url.searchParams.getAll("shard");
@@ -503,5 +506,5 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     },
   };
-  return { svc, posts, lists, dashQueries, calls, remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), userShards: (v: { n: number; missing: number[]; old?: true; capsDown?: true } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
+  return { svc, posts, lists, dashQueries, calls, cursors: (v: "next" | "refused" | null) => void (state.cursors = v), remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), userShards: (v: { n: number; missing: number[]; old?: true; capsDown?: true } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
 }

@@ -37,9 +37,9 @@ import { expoChannel, expoList, expoPause, expoPublish, expoRollback, expoRollou
 import { cancelMigration, exitCode, migrationStatus, runMigration } from "./migrations.ts";
 import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection } from "./e2ee.ts";
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
-import { importConvex, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
+import { importConvex, importLacks, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
-import { exportEmber, importEmber } from "./export.ts";
+import { exportEmber, exportLacks, importEmber } from "./export.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { emberCommand } from "./ember-command.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
@@ -290,19 +290,26 @@ Commands:
                                           Lists them (dry run) unless --delete; pages through the bucket. Exits 1
                                           when a shard could not answer
   import convex <snapshot.zip> [--env name | --url URL] [--admin-token T] [--dry-run] [--strict] [--only t1,t2] [--fresh]
+         [--allow-missing]
                                           Import a Convex snapshot ZIP keeping its ids, _creationTime and storage ids,
                                           routed into shards by ember/import.config.ts (defineImport). Streams the ZIP,
                                           uploads in batches, resumes from .ember/import/ (--fresh starts over);
-                                          --dry-run reads, routes and validates without uploading. Dev by default
+                                          --dry-run reads, routes and validates without uploading. Dev by default.
+                                          Every import does all that it can, then exits 1 when the documents of a
+                                          shard name files or v.blob() bodies that the shard does not have (a snapshot
+                                          without its files); --allow-missing accepts that. The same command, or one
+                                          with a ZIP that has the bytes, sends them later
   import convex --from-deployment <convex URL> --deploy-key-env VAR [--since cursor] [--watch [--interval 5]]
-               [--env name | --url URL] [--strict] [--fresh]
+               [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
                                           Same import from a live deployment (streaming export API: snapshot, then
                                           deltas with deletes; cursor kept in .ember/import/). --watch keeps tailing
                                           until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP
-  import ember <export.zip> [--env name | --url URL] [--strict] [--fresh]
+  import ember <export.zip> [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
                                           Load an \`ember export\` (refresh staging without Convex)
-  export --out <file.zip> (--shard kind:key ... | --all) [--env name | --url URL]
-                                          Every document and file of the shards, in Ember's export format
+  export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]
+                                          Every document, file and v.blob() body of the shards, in Ember's export
+                                          format. Exits 1, with the ZIP written, when a shard does not have the bytes
+                                          of a file or body that its documents name; --allow-missing accepts that
   import verify convex <snapshot.zip> [--env name | --url URL] [--only t1,t2]
                                           Count and hash (order-independent) the documents per table and shard, and
                                           compare with what the shards hold; exits 1 on a difference
@@ -442,6 +449,13 @@ Credentials and --url: commands that send the admin token (restore, import, expo
 env get --reveal, deploy --wait), \`run --token\` and \`import convex --from-deployment\` only talk to https:// URLs,
 or to plain http:// on localhost, 127.0.0.1 and [::1] (\`ember dev\`); any other http:// URL is refused before a request
 is made. EMBER_ALLOW_INSECURE_HTTP=1 allows it (a dev runtime on another machine of a trusted network) with a warning.`;
+
+/** The exit code of an export or import, 1 when it is not whole (`lacks`), unless `--allow-missing` accepts it. */
+function exitWhole(lacks: string | null, allow = false): number {
+  if (!lacks) return 0;
+  console.error(`${allow ? "warning" : "error"}: ${lacks}${allow ? "" : "; --allow-missing accepts it"}`);
+  return allow ? 0 : 1;
+}
 
 function printImportReport(r: ConvexImportReport): void {
   const rows = Object.entries(r.tables).map(([t, x]) => `  ${t.padEnd(24)} ${String(x.read).padStart(9)} read ${String(x.imported).padStart(9)} ${r.dryRun ? "valid" : "imported"} ${String(x.invalid).padStart(7)} invalid ${String(x.skipped + x.orphans).padStart(7)} skipped  ${Object.keys(x.shards).length} shard(s)`);
@@ -861,7 +875,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const report = await preflightDeploy({
           url,
           adminToken,
-          schema: gen.manifest.schema,
+          schema: gen.schema,
           localRuntime: runtimeVersion(project.dir),
           ...(values.shard?.length ? { shards: values.shard } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),
@@ -1431,6 +1445,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           strict: { type: "boolean" },
           only: { type: "string" },
           fresh: { type: "boolean" },
+          "allow-missing": { type: "boolean" },
           json: { type: "boolean" },
           "from-deployment": { type: "string" },
           "deploy-key-env": { type: "string" },
@@ -1452,7 +1467,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
         const r = await importEmber({ project, zip, target: target(), ...(values.fresh ? { fresh: true } : {}), ...(values.strict ? { strict: true } : {}), log });
         console.log(JSON.stringify(r, null, 2));
-        return 0;
+        return exitWhole(importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), values["allow-missing"]);
       }
       if (!verify && source === "convex" && values["from-deployment"]) {
         const keyVar = values["deploy-key-env"] ?? "CONVEX_DEPLOY_KEY";
@@ -1467,7 +1482,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         });
         console.log(JSON.stringify(r, null, 2));
         console.error(`next: --since ${r.cursor} (or run the same command again: the cursor is kept in ${r.stateFile})`);
-        return 0;
+        return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);
       }
       if (source !== "convex" || !zip) throw new Error(`usage: ember import ${verify ? "verify " : ""}convex <snapshot.zip> [options] (see ember help)`);
       if (verify) {
@@ -1479,7 +1494,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : { target: target() }), ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), log });
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
-      return 0;
+      return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);
     }
     case "e2ee": {
       const { values, positionals } = parseArgs({
@@ -1802,9 +1817,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case "export": {
       const { values } = parseArgs({
         args: rest,
-        options: { out: { type: "string" }, shard: { type: "string", multiple: true }, all: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
+        options: { out: { type: "string" }, shard: { type: "string", multiple: true }, all: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, "allow-missing": { type: "boolean" } },
       });
-      if (!values.out) throw new Error("usage: ember export --out <file.zip> (--shard kind:key ... | --all) [--env name | --url URL]");
+      if (!values.out) throw new Error("usage: ember export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]");
       const project = loadProject();
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("ember export needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
@@ -1817,7 +1832,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       const m = await exportEmber({ project, target: { url, adminToken }, shards, out: values.out, log: (l) => console.error(l) });
       console.log(`${values.out}: ${m.shards.length} shard(s)`);
-      return 0;
+      return exitWhole(exportLacks(m), values["allow-missing"]);
     }
     case "env": {
       const { values, positionals } = parseArgs({

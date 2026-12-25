@@ -14,7 +14,7 @@ import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session
 import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
-import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
+import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs, usesNumericIds } from "./ddl.ts";
 import { sessionSubscriptionOf, type SessionEventKind } from "./session-events.ts";
 import { AUTH_TABLE_PREFIX, isReservedAuthTable } from "./reserved-tables.ts";
 
@@ -43,7 +43,8 @@ export type AuthTableDescriptor = {
   model: string;
   table: string;
   readOnly: true;
-  idType: "string" | "number";
+  /** Text also with `generateId: "serial"`: the integer stays inside the Auth DO's tables, as Better Auth's API has it. */
+  idType: "string";
   fields: AuthFieldDescriptor[];
 };
 
@@ -242,6 +243,7 @@ const SESSION_FIELDS: ReadonlySet<string> = new Set(["id", "token", "userId", "e
 export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}): AuthTableDescriptor[] {
   const resolved = resolveAuthConfig(config, {});
   const options = codegenOptions(resolved, o);
+  const numericIds = usesNumericIds(options);
   const tables = getAuthTables(options);
   const specs = new Map(tableSpecs(options).map((s) => [s.key, s]));
   // `ember.hiddenUserFields`: checked here (codegen), so a typo fails before a deploy.
@@ -260,7 +262,7 @@ export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | 
       const d: AuthFieldDescriptor = {
         name: key,
         column: f.fieldName ?? key,
-        type: fieldType(f),
+        type: numericIds && f.references?.field === "id" ? "string" : fieldType(f),
         optional: f.required === false,
         unique: f.unique === true,
         hidden: hidden.has(key),
@@ -268,13 +270,12 @@ export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | 
       if (f.references) d.references = `${AUTH_TABLE_PREFIX}${f.references.model}`;
       fields.push(d);
     }
-    const idCol = spec.columns[0]!;
     out.push({
       name: `${AUTH_TABLE_PREFIX}${model}`,
       model,
       table: table.modelName,
       readOnly: true,
-      idType: idCol.sqlType === "INTEGER" ? "number" : "string",
+      idType: "string",
       fields,
     });
   }
@@ -318,7 +319,7 @@ export type AuthReplicaTable = {
   /** `auth:<model>`: the table app code queries in the org shard. */
   name: `auth:${string}`;
   source: "auth";
-  idType: "string" | "number";
+  idType: "string";
   /** Visible fields only: hidden ones never leave the Auth DO. */
   fields: ReplicaFieldSpec[];
   /**
@@ -339,6 +340,8 @@ export type AuthReplicaSpec = {
   version: string;
   /** Table the replication triggers write (`REPLICA_JOURNAL_TABLE`): the runtime reads it from here, never a copy. */
   journal: string;
+  /** The Auth DO's ids are integers (`generateId: "serial"`): `05` finds row 5 there, so only `5` names a shard's organization. */
+  numericIds?: true;
   tables: AuthReplicaTable[];
 };
 
@@ -406,11 +409,11 @@ function declaredIndexes(replicate: unknown): Map<string, Record<string, unknown
 }
 
 /** What `ember.replicate.subscription` needs of the config: the stripe plugin's model, and ids that say whose a row is. */
-function checkSubscriptions(descriptors: ReadonlyMap<string, AuthTableDescriptor>): void {
+function checkSubscriptions(descriptors: ReadonlyMap<string, AuthTableDescriptor>, numericIds: boolean): void {
   if (!descriptors.get("subscription")?.fields.some((f) => f.name === "referenceId")) {
     throw new Error("auth: ember.replicate.subscription needs the subscriptions of @better-auth/stripe: add stripe({ ..., subscription: { enabled: true, plans } }) to the plugins of auth.config.ts");
   }
-  if (descriptors.get("organization")!.idType === "number") {
+  if (numericIds) {
     throw new Error('auth: ember.replicate.subscription does not work with integer ids (generateId: "serial"): a subscription names its owner by referenceId alone, and 5 is both a user and an organization, so a user\'s subscription could reach an organization\'s shard. Use text ids, or read subscriptions with ctx.authAdmin.subscription on a system shard');
   }
 }
@@ -471,7 +474,8 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
   const specs = new Map(tableSpecs(options).map((s) => [s.key, s]));
   const tables: AuthReplicaTable[] = [];
   const subscriptions = !!resolved.ember?.replicate?.subscription;
-  if (subscriptions) checkSubscriptions(descriptors);
+  const numericIds = usesNumericIds(options);
+  if (subscriptions) checkSubscriptions(descriptors, numericIds);
   for (const model of REPLICATED_MODELS) {
     if (model === "subscription" && !subscriptions) continue;
     const d = descriptors.get(model);
@@ -501,7 +505,7 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
     if (!t) throw new Error(`auth: ember.replicate.${model}.indexes: this auth config has no ${model} model (is its option of the organization() plugin on?)`);
     t.indexes.push(...appIndexes(model, indexes, t, new Set(descriptors.get(model)!.fields.filter((f) => f.hidden).map((f) => f.name))));
   }
-  return { shardKind, version, journal: REPLICA_JOURNAL_TABLE, tables };
+  return { shardKind, version, journal: REPLICA_JOURNAL_TABLE, ...(numericIds ? { numericIds: true as const } : {}), tables };
 }
 
 /** The app's subscription to session events (`ember.replicate.events.session`, #235) as the CLI reads it, or null. */
