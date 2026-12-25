@@ -15,7 +15,7 @@ import { AUTH_BUCKETS, importPlaceKey, notRoutable, place, shardOf, taggedRandom
 import { type KeySpec, keyOf, keySpecsOf, ownerOf } from "./shards/directory.ts";
 import { outputs } from "./shards/mirror.ts";
 import { createPlacement, ownerBucket, type ShardHooks } from "./shards/placement.ts";
-import { COPY_FIELDS, REF_CHANGED, refTablesOf, REGISTRATION_MS, userGone, userUnknown } from "./shards/refs.ts";
+import { COPY_FIELDS, REF_CHANGED, refTablesOf, userGone, userUnknown } from "./shards/refs.ts";
 import { KeyTaken } from "./shards/reservations.ts";
 import { type AdapterOp, createRouter, type InnerAdapter, LOCAL_MODELS, type OpArgs } from "./shards/router.ts";
 
@@ -23,7 +23,7 @@ type Row = Record<string, unknown>;
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 /** Where a new root's row goes is a matter of this key: nothing here is secret. */
 const PLACE_KEY = "e7".repeat(32);
-/** The users that a shard registered with their home (`refAdd`), and those that were deleted. In tables, so that a transaction which rolls back takes them along. */
+/** The users that a shard registered with their home (`refAdd`; without the 60 s that it lasts, which a test may move its clock by between two steps), and those that were deleted. In tables, so that a transaction which rolls back takes them along. */
 const [REGISTERED, GONE] = ["_ember_test_registered", "_ember_test_gone"];
 
 /** The id of a row that the test writes, by its logical fields: with its owner's tag, or, a user's or an organization's, that of any shard. */
@@ -33,7 +33,6 @@ export interface TestShardsDeps {
   n: number;
   sql: SqlLike;
   options: BetterAuthOptions;
-  now(): number;
   /** The Better Auth of a shard, started. */
   start(shard: number): Promise<{ internalAdapter: object }>;
 }
@@ -44,7 +43,7 @@ export interface TestShard {
   commands: NonNullable<CommandApplierDeps["shards"]>;
 }
 
-export function testShards({ n, sql, options, now, start }: TestShardsDeps) {
+export function testShards({ n, sql, options, start }: TestShardsDeps) {
   const specs = tableSpecs(options);
   const keys = keySpecsOf(specs);
   const { member, org, tm, team } = outputs(options);
@@ -53,9 +52,9 @@ export function testShards({ n, sql, options, now, start }: TestShardsDeps) {
   const uid = column(user, "id");
   const references = refTablesOf(specs);
   const all = (query: string, ...params: unknown[]) => sql.exec(query, ...params).toArray();
-  sql.exec(`CREATE TABLE ${REGISTERED} (shard INTEGER NOT NULL, user TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (shard, user))`);
+  sql.exec(`CREATE TABLE ${REGISTERED} (shard INTEGER NOT NULL, user TEXT NOT NULL, PRIMARY KEY (shard, user))`);
   sql.exec(`CREATE TABLE ${GONE} (user TEXT PRIMARY KEY)`);
-  sql.exec(`CREATE TRIGGER ${GONE} AFTER DELETE ON ${q(user.name)} BEGIN INSERT OR IGNORE INTO ${GONE} VALUES (OLD.${q(uid)}); END`);
+  sql.exec(`CREATE TRIGGER ${GONE} AFTER DELETE ON ${q(user.name)} BEGIN INSERT OR IGNORE INTO ${GONE} VALUES (OLD.${q(uid)}); DELETE FROM ${REGISTERED} WHERE user = OLD.${q(uid)}; END`);
 
   let imported: ReturnType<typeof importPlaceKey> | undefined;
   const placeKey = () => (imported ??= importPlaceKey(PLACE_KEY));
@@ -84,7 +83,7 @@ export function testShards({ n, sql, options, now, start }: TestShardsDeps) {
     const register = (userId: string) => {
       if (all(`SELECT 1 FROM ${GONE} WHERE user = ?`, userId).length) throw userGone();
       if (!all(`SELECT 1 FROM ${q(user.name)} WHERE ${q(uid)} = ?`, userId).length) throw userUnknown(userId);
-      sql.exec(`INSERT OR REPLACE INTO ${REGISTERED} VALUES (?, ?, ?)`, self, userId, now());
+      sql.exec(`INSERT OR REPLACE INTO ${REGISTERED} VALUES (?, ?)`, self, userId);
     };
     /** The keys that the running request reserved. */
     const reserved = new AsyncLocalStorage<Set<string>>();
@@ -113,7 +112,7 @@ export function testShards({ n, sql, options, now, start }: TestShardsDeps) {
       scoped,
       refAdd: async (userId) => register(userId),
       refs: {
-        registered: (userId) => names(userId) || all(`SELECT 1 FROM ${REGISTERED} WHERE shard = ? AND user = ? AND at >= ?`, self, userId, now() - REGISTRATION_MS).length > 0,
+        registered: (userId) => names(userId) || all(`SELECT 1 FROM ${REGISTERED} WHERE shard = ? AND user = ?`, self, userId).length > 0,
         registerHere: register,
         copied: (ids) => new Map(ids.filter(names).flatMap((id) => all(`SELECT ${COPY_FIELDS.map((f) => q(column(user, f))).join(", ")} FROM ${q(user.name)} WHERE ${q(uid)} = ?`, id).map((row) => [id, row] as const))),
       },

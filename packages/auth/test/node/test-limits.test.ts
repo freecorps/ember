@@ -1,11 +1,24 @@
-// `testLimit` (#242): production's limits of time in a `convexTest`, on the test's clock, and with real timers.
-import { afterEach, expect, it, vi } from "vitest";
+// `testLimit` (#242): production's limits of time in a `convexTest`, on what a call's own timers take, and with real timers.
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { testLimit } from "../../src/test-limits.ts";
 
-const real = (ms: number) => new Promise((go) => realSetTimeout(go, ms));
-const realSetTimeout = globalThis.setTimeout;
+const native = { ...pick() };
+function pick() {
+  const { setTimeout, setInterval, clearTimeout, clearInterval } = globalThis;
+  return { setTimeout, setInterval, clearTimeout, clearInterval };
+}
+const real = (ms: number) => new Promise((go) => native.setTimeout(go, ms));
+const wait = (ms: number) => new Promise((go) => setTimeout(go, ms));
 const late = () => new Error("late");
-const answer = (p: Promise<unknown>) => p.then((x) => x, (e: Error) => e.message);
+const answer = (p: Promise<unknown>) => p.then((x) => x ?? "done", (e: Error) => e.message);
+/** `move` until it is over. */
+const until = async (p: Promise<unknown>, move: () => unknown = () => vi.runAllTimers()) => {
+  let open = true;
+  void p.then(() => (open = false));
+  for (; open; await real(1)) move();
+  return p;
+};
+const run = (fn: () => Promise<unknown>, limit = testLimit(1_000, "it fails")()) => answer(limit(fn, late));
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -13,35 +26,112 @@ afterEach(() => {
 
 it("with real timers nothing fails; the console says so once", async () => {
   const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
-  const bounded = testLimit(20, "it fails");
-  const slow = (ms: number) => bounded(async () => (await real(ms), "done"), Date.now() + 20, late);
-  expect(await slow(0)).toBe("done");
+  const limit = testLimit(20, "it fails");
+  expect(await run(() => real(0), limit())).toBe("done");
   await real(30);
   expect(warned).not.toHaveBeenCalled();
-  expect([await slow(60), await slow(60)]).toEqual(["done", "done"]);
+  expect([await run(() => real(60), limit()), await run(() => real(60), limit())]).toEqual(["done", "done"]);
   expect(warned.mock.calls).toEqual([[expect.stringMatching(/^convexTest: late\. In production it fails after 0\.02 s; not here, .*vi\.useFakeTimers\(\).*once/)]]);
 });
 
-it("with fake timers what ends after the limit fails, also when nothing ever ends it", async () => {
-  vi.useFakeTimers();
-  const bounded = testLimit(1_000, "it fails");
-  const wait = (ms: number) => new Promise((go) => setTimeout(() => go("done"), ms));
-  const run = (fn: () => Promise<unknown>) => answer(bounded(fn, Date.now() + 1_000, late));
-  const all = async (p: Promise<unknown>) => {
-    let open = true;
-    void p.then(() => (open = false));
-    for (; open; await real(1)) vi.runAllTimers();
-    return p;
+it("timers that are faked, or restored, while it runs: said, since the limit is not checked", async () => {
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const turned = async () => {
+    vi.useFakeTimers();
+    await wait(30_000);
   };
-  expect(await all(run(async () => (await wait(400), await real(50), wait(600))))).toBe("done");
-  expect(await all(run(async () => (await wait(400), wait(601))))).toBe("late");
-  // Longer than the clock may stand, and it does not move: no failure.
-  expect(await run(async () => (await real(2_100), "done"))).toBe("done");
+  expect(await until(run(turned), () => vi.isFakeTimers() && vi.runAllTimers())).toBe("done");
+  expect(warned.mock.calls).toEqual([[expect.stringMatching(/faked or restored while this ran, so its limit of time is not checked: in production it fails after 1 s/)]]);
+  const back = async () => void vi.useRealTimers();
+  expect(await run(back)).toBe("done");
+  expect(warned).toHaveBeenCalledTimes(2);
+  expect(pick()).toEqual(native);
+});
+
+describe.each([["every timer", undefined], ["setTimeout alone, with the real clock", ["setTimeout", "clearTimeout"] as const]])("with fake timers (%s)", (_, toFake) => {
+  const fake = () => void vi.useFakeTimers(toFake ? { toFake: [...toFake] } : {});
+
+  it("what waits past the limit fails, by what it waited in all", async () => {
+    fake();
+    const before = pick();
+    expect(await until(run(async () => (await wait(400), await real(20), await wait(600))))).toBe("done");
+    expect(await until(run(async () => (await wait(400), await real(20), await wait(601))))).toBe("late");
+    // Together, not one after the other.
+    expect(await until(run(() => Promise.all([wait(900), wait(900)]).then(() => undefined)))).toBe("done");
+    // In parts, of one call.
+    const parts = testLimit(1_000, "it fails")();
+    expect([await until(run(() => wait(600), parts)), await until(run(() => wait(600), parts))]).toEqual(["done", "late"]);
+    expect(pick()).toEqual(before);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the clock of the test, moved far, does not count, nor do timers that others set", async () => {
+    fake();
+    void wait(5_000);
+    const step = () => vi.advanceTimersByTime(60_000);
+    expect(await until(run(() => real(30)), step)).toBe("done");
+    expect(await until(run(async () => (await real(20), await wait(900), await real(20))), step)).toBe("done");
+  });
+
+  it("nothing that ends it: the limit on the test's clock, once that has stood", async () => {
+    fake();
+    expect(await until(run(() => new Promise(() => {})))).toBe("late");
+    // A test that moves no clock has no limit.
+    expect(await run(() => real(2_100))).toBe("done");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a wait past the limit, and a test that moves the clock only so far", async () => {
+    fake();
+    const p = run(() => wait(30_000));
+    vi.advanceTimersByTime(999);
+    expect(await Promise.race([p, real(100)])).toBeUndefined();
+    vi.advanceTimersByTime(1);
+    expect(await p).toBe("late");
+  });
+
+  it("a timeout of its own, longer than the limit, is no wait", async () => {
+    fake();
+    const guarded = async () => {
+      const timer = setTimeout(() => {}, 30_000);
+      await wait(100);
+      await real(5);
+      clearTimeout(timer);
+    };
+    expect(await until(run(guarded))).toBe("done");
+    // Once cleared it is none, however far the test moves its clock.
+    const cleared = async () => {
+      clearTimeout(setTimeout(() => {}, 30_000));
+      await wait(100);
+      await wait(100);
+    };
+    const p = run(cleared);
+    vi.advanceTimersByTime(60_000);
+    await real(100);
+    vi.advanceTimersByTime(60_000);
+    expect(await p).toBe("done");
+    // Nor is one that nobody clears.
+    expect(await until(run(async () => (void wait(30_000), await wait(100))))).toBe("done");
+  });
+});
+
+it("a call within a call: its waits are of both", async () => {
+  vi.useFakeTimers();
+  const inner = testLimit(3_000, "it fails")();
+  let left: Promise<unknown> | undefined;
+  expect(await until(run(() => (left = run(() => wait(2_000), inner))))).toBe("late");
+  // The inner one goes on, and is over when its own limit allows.
+  expect(await until(left!)).toBe("done");
+  vi.advanceTimersByTime(0);
   expect(vi.getTimerCount()).toBe(0);
-  expect(await all(run(() => new Promise(() => {})))).toBe("late");
-  // Told apart from it by the clock alone.
-  const stuck = run(() => new Promise(() => {}));
-  vi.advanceTimersByTime(1_001);
-  expect(await stuck).toBe("late");
-  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("setInterval: every turn counts", async () => {
+  vi.useFakeTimers();
+  const turns = (n: number) => () => new Promise<void>((go) => {
+    const timer = setInterval(() => --n || (clearInterval(timer), go()), 100);
+  });
+  const step = () => vi.advanceTimersByTime(100);
+  expect(await until(run(turns(10)), step)).toBe("done");
+  expect(await until(run(turns(11)), step)).toBe("late");
 });

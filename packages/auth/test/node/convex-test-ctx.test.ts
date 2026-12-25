@@ -44,11 +44,6 @@ const gym = {
     },
   }),
   done: internalMutation({ args: authCommandResult, handler: (ctx, r) => log(ctx, r.ok ? "done" : `failed: ${r.error!.code}`) }),
-  /** One that schedules itself. */
-  again: internalMutation({ args: { left: v.number() }, handler: (ctx, { left }) => {
-    log(ctx, `again ${left}`);
-    if (left) ctx.scheduler.runAfter(3_600_000, unsafeRef<"mutation">("gym:again"), { left: left - 1 });
-  } }),
   admin: internalAction({ args: { model: v.string(), op: v.string(), args: v.array(v.any()) }, handler: (ctx, { model, op, args }) => call(ctx.authAdmin, [model, op as never, ...args]) }),
 };
 const api = anyApi as never as { gym: { [K in keyof typeof gym]: never } };
@@ -262,7 +257,71 @@ const work = async () => {
   await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new Uint8Array(16), iterations: 300_000 }, key, 256);
 };
 
+describe.each([1, 4])("how far a test moves the clock says nothing of a hook that waits for no timer, %i Auth shards", (authShards) => {
+  it("a call of ctx.authAdmin, in an action that waits itself", async () => {
+    const w = start({}, { authShards });
+    const { id, bia } = await world(w);
+    onMember = async () => (await work(), undefined);
+    const waited = w.t.action(async (ctx) => {
+      await new Promise((go) => setTimeout(go, 1_000));
+      return ctx.authAdmin.member!.create(member(id, bia));
+    }, {}, { shard: `gym:${id}` });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await waited).toMatchObject({ userId: bia });
+    await leave(w, bia);
+    const begun = w.admin(id, "member", "create", member(id, bia));
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(5_000), await turn();
+    expect(await begun).toMatchObject({ userId: bia });
+  });
+
+  it.each([1_000, 10_000, 60_000])("a command, with finishAllScheduledFunctions moving it by %i ms at a time", async (ms) => {
+    const warned = mute("warn");
+    const w = start({}, { authShards });
+    const { id, bia } = await world(w);
+    onMember = async () => (await work(), undefined);
+    await w.send([["member", "create", member(id, bia), told]], id);
+    await w.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(ms));
+    expect(await w.log(id)).toEqual(["insert owner", "insert member", "done"]);
+    expect(warned).not.toHaveBeenCalled();
+  });
+
+  it("only setTimeout is faked, and the clock is real: what the hook waits for counts all the same", async () => {
+    mute("warn");
+    const w = start({}, { authShards });
+    const { id, bia } = await world(w);
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onMember = () => new Promise((go) => setTimeout(() => go(undefined), 30_000));
+    const write = w.admin(id, "member", "create", member(id, bia)).then(() => "ok", (e: { code: string }) => e.code);
+    let answered = false;
+    void write.then(() => (answered = true));
+    for (; !answered; await turn()) vi.runAllTimers();
+    expect(await write).toBe("Unavailable");
+  });
+});
+
 describe("ctx.authCommands", () => {
+  it("one that is tried again: finishAllScheduledFunctions gets there in small steps, and says so when it cannot", async () => {
+    mute("warn");
+    const w = start();
+    const { id, bia } = await world(w);
+    let failures = 3;
+    onMember = () => {
+      if (failures-- > 0) throw new Error("the door is shut");
+    };
+    await w.send([["member", "create", member(id, bia), told]], id);
+    await w.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(100));
+    expect(await w.log(id)).toEqual(["insert owner", "insert member", "done"]);
+    await leave(w, bia);
+    failures = 1;
+    await w.send([["member", "create", member(id, bia)]], id);
+    vi.advanceTimersByTime(0);
+    await w.t.finishInProgressScheduledFunctions();
+    await expect(w.t.finishAllScheduledFunctions(() => {})).rejects.toThrow(/a command of ctx\.authCommands in gym:.* waits until .*vi\.runAllTimers does/);
+    await w.finish();
+    expect(await w.members(id)).toEqual(["owner", "member"]);
+  });
+
   it("the hooks that a plugin adds as it starts run", async () => {
     const w = start({ "../ember/auth.config.ts": { default: config({}, { plugins: [organization(), lowerCase] }) } });
     await w.send([["organization", "create", org("STEEL")]]);
@@ -293,30 +352,6 @@ describe("ctx.authCommands", () => {
     expect(await w.log(id)).toEqual(["insert owner", "failed: HookFailed"]);
     expect(warned.mock.calls).toEqual([[expect.stringMatching(/^convexTest: authCommands\.member\.create waits, and is tried again: .*the door is shut/)]]);
     expect(Date.now() - NOW).toBeGreaterThan(10 * 60_000);
-  });
-
-  it("a job that is due while a hook runs does not move the hook's clock, and one whose time the test passes is not lost", async () => {
-    const warned = mute("warn");
-    const w = start();
-    const { id, bia } = await world(w);
-    onMember = async () => (await work(), undefined);
-    await w.send([["member", "create", member(id, bia), told]], id);
-    await w.t.run(async (ctx) => void ctx.scheduler.runAfter(0, unsafeRef<"mutation">("gym:again"), { left: 3 }), { shard: `gym:${id}` });
-    await w.finish();
-    expect(await w.log(id)).toEqual(expect.arrayContaining(["done", "again 3", "again 0"]));
-    expect(warned).not.toHaveBeenCalled();
-    await leave(w, bia);
-    let go!: (x?: undefined) => void;
-    const reached = new Promise<void>((ok) => (onMember = () => (ok(), new Promise((r) => (go = r)))));
-    await w.send([["member", "create", member(id, bia)]], id);
-    await w.t.run(async (ctx) => void ctx.scheduler.runAfter(1_000, unsafeRef<"mutation">("gym:again"), { left: 0 }), { shard: `gym:${id}` });
-    const before = (await w.log(id)).filter((x) => x === "again 0").length;
-    vi.advanceTimersByTime(0);
-    await reached;
-    vi.advanceTimersByTime(2_000);
-    go();
-    await w.t.finishInProgressScheduledFunctions();
-    expect((await w.log(id)).filter((x) => x === "again 0")).toHaveLength(before + 1);
   });
 
   it("a hook that waits for a call of the test", async () => {
@@ -463,6 +498,21 @@ describe.each([1, 4])("ctx.authAdmin, %i Auth shards", (authShards) => {
 });
 
 describe("ctx.authAdmin", () => {
+  it("answered Unavailable, and the next call waits for a hook that nothing moves: the console says what for", async () => {
+    const warned = mute("warn");
+    const w = start();
+    const { id, bia } = await world(w);
+    onMember = () => new Promise((go) => setTimeout(() => go(undefined), 5_000));
+    const write = expect(w.admin(id, "member", "create", member(id, bia))).rejects.toMatchObject({ code: "Unavailable" });
+    let answered = false;
+    void write.then(() => (answered = true));
+    for (; !answered; await turn()) if (vi.getTimerCount() && Date.now() < NOW + 2_000) vi.advanceTimersByTime(500);
+    const next = w.members(id);
+    await vi.waitFor(() => expect(warned).toHaveBeenCalledWith(expect.stringMatching(/answered Unavailable, .*still runs.*vi\.runAllTimers\(\)/)), { timeout: 4_000 });
+    vi.advanceTimersByTime(3_000);
+    expect(await next).toEqual(["owner", "member"]);
+  });
+
   it("a hook that throws is Unavailable, at once; a call inside t.run's callback is refused", async () => {
     const w = start();
     const { id, bia } = await world(w);

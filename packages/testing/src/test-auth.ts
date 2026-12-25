@@ -31,6 +31,10 @@ export interface TestAuth {
 }
 export type OpenTestAuth = (o: { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined }) => Promise<TestAuth>;
 
+/** Real time, whatever fakes the timers later. */
+const [realSetTimeout, realClearTimeout] = [globalThis.setTimeout.bind(globalThis), globalThis.clearTimeout.bind(globalThis)];
+/** How long a hook goes on after its call was answered, before the console says what the test waits for. */
+const STUCK_MS = 2_000;
 const closedError = () => new Error("emberTest: this harness is closed (t.close())");
 type AnyCtx = { runQuery?(ref: unknown, args?: unknown): unknown; runMutation?(ref: unknown, args?: unknown): unknown };
 
@@ -39,37 +43,18 @@ export class AuthOfTest {
   private closed = false;
   /** Whether the run that is open wrote. */
   private writing = false;
-  /** The commands and the calls of `ctx.authAdmin` that run now: the app's hooks may be running. */
-  private running = 0;
 
   constructor(
     readonly name: string,
     private readonly auth: TestAuth,
     private readonly harness: () => HeldRunner,
-    private readonly test: { /** What `finishAllScheduledFunctions` waits for. */ track(work: Promise<unknown>): void; onBusy(busy: boolean): void },
+    /** What `finishAllScheduledFunctions` waits for. */
+    private readonly track: (work: Promise<unknown>) => void,
     private readonly app: () => { triggers: TriggersDefinition | undefined; /** It has `users:sync`. */ profileSync: boolean },
   ) {}
 
   get shards(): number {
     return this.auth.shards;
-  }
-  get busy(): boolean {
-    return this.running > 0;
-  }
-
-  /** Runs `fn` alone, as a transaction of the test is, with the app's hooks. */
-  private async alone(what: string, fn: () => Promise<void>): Promise<void> {
-    let begun = false;
-    try {
-      await this.harness()[ALONE](what, () => {
-        begun = true;
-        if (!this.running++) this.test.onBusy(true);
-        return fn();
-      });
-    } finally {
-      // Outside the run, or the timers that are set again would fire as its own.
-      if (begun && !--this.running) this.test.onBusy(false);
-    }
   }
 
   /** The component's function that `ref` names (`adapter:create`), or undefined. */
@@ -172,7 +157,7 @@ export class AuthOfTest {
 
   /** Sends the commands of a shard that are due. Rejects when the app's Better Auth does not start. */
   send(shard: string): Promise<void> {
-    return this.alone("the commands of ctx.authCommands", async () => {
+    return this.harness()[ALONE]("the commands of ctx.authCommands", async () => {
       if (this.closed) return;
       const { driver, queue } = this.harness()[SHARD](shard);
       const onComplete = (fn: string, args: unknown) => queue([{ id: makeId("job", Date.now(), Math.random), fn, args, kind: "mutation", runAt: Date.now() }]);
@@ -185,7 +170,7 @@ export class AuthOfTest {
     const { host, ended } = this.auth.admin(shard, run);
     const alone = (fn: () => Promise<unknown>, after?: () => void): Promise<unknown> =>
       new Promise((resolve, reject) => {
-        const work = this.alone("ctx.authAdmin", async () => {
+        const work = this.harness()[ALONE]("ctx.authAdmin", async () => {
           if (this.closed) throw closedError();
           try {
             const value = await fn();
@@ -193,11 +178,15 @@ export class AuthOfTest {
             resolve(value);
           } catch (e) {
             reject(this.closed ? closedError() : (e as Error));
+            const stuck = realSetTimeout(() => {
+              if (!this.closed) this.say("stuck", "a call of ctx.authAdmin answered Unavailable, and a hook of the app's Better Auth that it began still runs. The next call of the test waits for its end, and a hook that waits for a timer ends when the test's clock gets there: vi.runAllTimers(), or vi.advanceTimersByTime(ms)");
+            }, STUCK_MS);
             await ended();
+            realClearTimeout(stuck);
             after?.();
           }
         });
-        this.test.track(work.catch(reject));
+        this.track(work.catch(reject));
       });
     return {
       read: (...a) => alone(() => host.read(...a)),
