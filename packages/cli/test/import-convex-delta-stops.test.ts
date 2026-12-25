@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { makeConvexId, seededRandom } from "@freecorps/ember-server";
 import { loadProject, type Project } from "../src/config.ts";
-import { importConvexDeltas, type ConvexDeltaReport } from "../src/import-convex-delta.ts";
+import { deltaKept, importConvexDeltas, type ConvexDeltaReport } from "../src/import-convex-delta.ts";
 import type { ImportTarget } from "../src/import-convex.ts";
 import { TMP } from "./helpers.ts";
 
@@ -37,11 +37,11 @@ export default defineSchema({
 });
 `;
 /** `v2`: another shard for every organization. */
-const configure = (o: { v2?: boolean; skip?: string } = {}) =>
+const configure = (o: { v2?: boolean; skip?: string; nowhere?: string } = {}) =>
   writeFileSync(
     join(root, "ember", "import.config.ts"),
     `import { defineImport } from "@freecorps/ember-server";
-export default defineImport({ route: (table, doc) => (table === "plans" ? "global:main" : "org:${o.v2 ? "v2-" : ""}" + doc.org), via: { tasks: "projectId" }${o.skip ? `, skip: ["${o.skip}"]` : ""} });
+export default defineImport({ route: (table, doc) => (table === "${o.nowhere ?? ""}" ? null : table === "plans" ? "global:main" : "org:${o.v2 ? "v2-" : ""}" + doc.org), via: {${o.nowhere ? "" : ` tasks: "projectId" `}}${o.skip ? `, skip: ["${o.skip}"]` : ""} });
 `,
   );
 
@@ -52,10 +52,13 @@ const doc = (n: number, fields: object): Doc => ({ _id: makeConvexId(n, rnd), _c
 const plans = ["free", "team"].map((name) => doc(10_061, { name }));
 const projects = ["acme", "acme", "globex", "globex", "initech"].map((org, i) => doc(10_062, { org, name: `p${i}` }));
 const tasks = [0, 1, 2, 3, 4, 0, 2].map((p, i) => doc(10_063, { projectId: projects[p]!._id, title: `t${i}` }));
+const other = doc(10_063, { projectId: projects[4]!._id, title: "other" });
 const late = doc(10_062, { org: "umbrella", name: "late" });
 
 /** A deployment, whose pages have two documents. */
 class Convex {
+  /** A table that is missing from its list. */
+  unlisted?: string;
   log: Array<{ ts: number; table: string; id: string; doc: Doc | null }> = [];
   write(table: string, id: string, d: Doc | null) {
     this.log.push({ ts: this.log.length + 1, table, id, doc: d });
@@ -69,7 +72,7 @@ class Convex {
   docs = (table: string, at = Infinity) => this.since(0, at).filter((e) => e.table === table && e.doc).map((e) => e.doc!);
   answer(u: URL): object {
     const q = u.searchParams;
-    if (u.pathname === "/api/json_schemas") return { plans: {}, projects: {}, tasks: {} };
+    if (u.pathname === "/api/json_schemas") return Object.fromEntries(["plans", "projects", "tasks"].filter((t) => t !== this.unlisted).map((t) => [t, {}]));
     if (u.pathname === "/api/list_snapshot") {
       const snapshot = Number(q.get("snapshot") ?? this.log.length);
       const from = Number(q.get("cursor") ?? 0);
@@ -86,7 +89,7 @@ class World {
   convex = new Convex();
   rows = new Map<string, Map<string, Doc>>();
   unfinished = new Set<string>();
-  /** How many tables are imported. */
+  /** How many tables are imported (0: not looked at). */
   tables = 3;
   requests: string[] = [];
   stopAt: { n: number; done: boolean } | null = null;
@@ -129,7 +132,7 @@ class World {
       return this.step(path, () => {
         if (path === "begin") {
           // A document that names one of another table is refused without its number.
-          if (Object.keys(b.foreignIds.convex).length !== this.tables) throw new Error(`table numbers: ${JSON.stringify(b.foreignIds)}`);
+          if (this.tables && Object.keys(b.foreignIds.convex).length !== this.tables) throw new Error(`table numbers: ${JSON.stringify(b.foreignIds)}`);
           return { ok: true, value: { converted: [] } };
         }
         if (path === "finish") return this.unfinished.delete(b.shard), { ok: true, value: {} };
@@ -143,9 +146,9 @@ class World {
       });
     }) as typeof fetch,
   };
-  run(o: { fresh?: boolean | undefined; since?: string; log?: string[] } = {}): Promise<ConvexDeltaReport> {
+  run(o: { fresh?: boolean | undefined; since?: string; deleteEmptied?: boolean; log?: string[] } = {}): Promise<ConvexDeltaReport> {
     this.requests = [];
-    return importConvexDeltas({ project, target: this.target, deployment: "http://127.0.0.1:1", deployKey: "k", convexFetch: this.convexFetch, ...(o.fresh ? { fresh: true } : {}), ...(o.since ? { since: o.since } : {}), log: (l) => o.log?.push(l) });
+    return importConvexDeltas({ project, target: this.target, deployment: "http://127.0.0.1:1", deployKey: "k", convexFetch: this.convexFetch, ...(o.fresh ? { fresh: true } : {}), ...(o.since ? { since: o.since } : {}), ...(o.deleteEmptied ? { deleteEmptied: true } : {}), log: (l) => o.log?.push(l) });
   }
   /** Where each document is, with its content. */
   state(): Record<string, string[]> {
@@ -299,8 +302,129 @@ describe("--fresh", () => {
     const r = await w.run({ fresh: true, log });
     // Moved: a project and its two tasks. Deleted: a project, its two tasks, a plan.
     expect(r.snapshot).toMatchObject({ done: true, documents: 11, moved: 3, deletes: 4 });
-    expect(log).toContainEqual("4 document(s) that an earlier run sent and this snapshot did not: deleted");
+    // Of every table, before the first is deleted.
+    const said = (table: string, n: number, of: number, now: number) => `${table}: ${n} of the ${of} document(s) that earlier runs sent were not sent again (not in the new snapshot, or without a shard now); it sent ${now}: deleting them`;
+    expect(log.filter((l) => l.includes("earlier runs"))).toEqual([said("plans", 1, 2, 1), said("projects", 1, 5, 5), said("tasks", 2, 7, 5)]);
+    expect(r.kept).toBeUndefined();
     expect(w.state()).toEqual(w.want());
+  });
+
+  describe("a table that would lose everything", () => {
+    const rowsOf = (w: World, table: { _id: string }[]) => table.filter((d) => w.state()[d._id]).length;
+    const deletes = (w: World) => w.requests.length;
+    it.each([
+      ["the deployment has none of its documents any more", (w: World) => tasks.forEach((t) => w.convex.write("tasks", t._id, null)), "tasks: 7 of the 7 document(s) that earlier runs sent were not sent again"],
+      ["it has others in their place", (w: World) => (tasks.forEach((t) => w.convex.write("tasks", t._id, null)), w.convex.write("tasks", other._id, other)), "it sent 1: kept"],
+      ["its list lacks the table", (w: World) => void (w.convex.unlisted = "tasks"), "tasks: 7 of the 7 document(s) that earlier runs sent are of a table that the deployment does not list: kept"],
+      ["the route gives them no shard now", () => configure({ nowhere: "tasks" }), "without a shard now); it sent 0: kept"],
+    ])("%s: they stay, the run says so, and so does each later one; with deleteEmptied they go", async (_name, empty, line) => {
+      configure();
+      const start = new World();
+      await start.run();
+      empty(start);
+      const { as } = start.copy();
+      const unlisted = start.convex.unlisted;
+      const again = () => {
+        const w = as();
+        // (A table without a document has no number.)
+        w.tables = 0;
+        if (unlisted) w.convex.unlisted = unlisted;
+        return w;
+      };
+      const w = again();
+      const log: string[] = [];
+      const r = await w.run({ fresh: true, log });
+      expect(r.kept).toEqual({ tasks: 7 });
+      expect(deltaKept(r)).toContain("7 of tasks");
+      expect(log).toContainEqual(expect.stringContaining(line));
+      expect(rowsOf(w, tasks)).toBe(7);
+      expect((await w.run()).kept).toEqual({ tasks: 7 });
+      // Another --fresh does not take them either, were there others by now.
+      expect((await w.run({ fresh: true })).kept).toEqual({ tasks: 7 });
+      expect((await w.run({ fresh: true, since: String(w.convex.log.length) })).kept).toEqual({ tasks: 7 });
+      // Later, and at once.
+      const said: string[] = [];
+      expect((await w.run({ deleteEmptied: true, log: said })).kept).toBeUndefined();
+      expect(said).toContainEqual("tasks: 7 document(s) that a --fresh kept: deleting them");
+      expect(rowsOf(w, tasks)).toBe(0);
+      expect((await w.run()).kept).toBeUndefined();
+      const at = again();
+      expect((await at.run({ fresh: true, deleteEmptied: true })).kept).toBeUndefined();
+      expect(rowsOf(at, tasks)).toBe(0);
+      expect(rowsOf(at, [other])).toBe(rowsOf(w, [other]));
+      expect([...at.unfinished, ...w.unfinished]).toEqual([]);
+    });
+
+    it("all of the tables at once: nothing is deleted; those that come back are no longer counted", async () => {
+      configure();
+      const w = new World();
+      w.tables = 0;
+      await w.run();
+      const had = w.state();
+      const log = w.convex.log;
+      w.convex.log = [];
+      expect((await w.run({ fresh: true })).kept).toEqual({ plans: 2, projects: 5, tasks: 7 });
+      expect(w.state()).toEqual(had);
+      w.convex.log = [...log, ...log.filter((e) => e.table === "plans").map((e) => ({ ...e, ts: e.ts + 100 }))];
+      expect((await w.run()).kept).toBeUndefined();
+      expect(w.state()).toEqual(had);
+    });
+
+    it("stopped at each request of the deletion: the next run ends it", async () => {
+      configure();
+      const start = new World();
+      await start.run();
+      for (const t of tasks) start.convex.write("tasks", t._id, null);
+      start.tables = 0;
+      await start.run({ fresh: true });
+      const { as: copy } = start.copy();
+      const as = () => Object.assign(copy(), { tables: 0 });
+      const whole = as();
+      await whole.run({ deleteEmptied: true });
+      for (let n = 1; n <= deletes(whole); n++) {
+        for (const done of [false, true]) {
+          const w = as();
+          w.stopAt = { n, done };
+          await w.run({ deleteEmptied: true }).catch(() => undefined);
+          w.stopAt = null;
+          expect((await w.run({ deleteEmptied: true })).kept).toBeUndefined();
+          expect(w.state(), `request ${n}`).toEqual(w.want());
+          expect([...w.unfinished], `request ${n}`).toEqual([]);
+        }
+      }
+    });
+  });
+
+  it("an earlier version ends a stopped --fresh: the next run deletes what is left, and --since is not refused", async () => {
+    for (const since of [false, true]) {
+      configure();
+      const w = new World();
+      const { stateFile } = await w.run();
+      change(w.convex);
+      w.stopAt = { n: 9, done: true };
+      await expect(w.run({ fresh: true })).rejects.toThrow("stopped");
+      w.stopAt = null;
+      // What it does: the rest of the snapshot, with the routes alone and no deletion.
+      const db = new DatabaseSync(stateFile);
+      const org = new Map(w.convex.docs("projects").map((d) => [d._id, String(d.org)]));
+      const ends: Array<[string, Doc, string | null]> = [
+        ...w.convex.docs("plans").map((d): [string, Doc, string] => ["plans", d, "global:main"]),
+        ...w.convex.docs("projects").map((d): [string, Doc, string] => ["projects", d, `org:${d.org}`]),
+        ...w.convex.docs("tasks").map((d): [string, Doc, string | null] => ["tasks", d, org.has(String(d.projectId)) ? `org:${org.get(String(d.projectId))}` : null]),
+      ];
+      for (const [table, d, shard] of ends) {
+        db.prepare(`INSERT INTO routes (id, tbl, shard) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET shard = excluded.shard`).run(d._id, table, shard);
+        if (shard) w.rows.set(shard, (w.rows.get(shard) ?? new Map()).set(d._id, d));
+      }
+      const cursor = String(w.convex.log.length);
+      for (const [k, v] of [["phase", "deltas"], ["cursor", cursor]]) db.prepare(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).run(k!, v!);
+      db.close();
+      expect(w.state()).not.toEqual(w.want());
+      const r = await w.run(since ? { since: cursor } : {});
+      expect(r.snapshot.deletes).toBeGreaterThan(0);
+      expect(w.state()).toEqual(w.want());
+      expect((await w.run()).snapshot.deletes).toBe(0);
+    }
   });
 
   it("the state file of an earlier version, which has the routes alone: nothing stays behind", async () => {

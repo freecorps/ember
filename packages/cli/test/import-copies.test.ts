@@ -53,7 +53,7 @@ class Environment {
       const after = Number(q.get("after"));
       const next = after + this.page < ids.length ? after + this.page : null;
       const docs = ids.slice(after, after + this.page).map((_id) => ({ _id }));
-      if (name.startsWith("export")) return { docs, next };
+      if (name.startsWith("export")) return { docs: docs.map((d) => ({ ...d, _creationTime: this.log.find((x) => x.id === d._id)?.at ?? 0 })), next };
       const h = new DocSetHash();
       for (const d of docs) h.add(d);
       return { count: h.count, sum: h.sum, next, ...(checked === undefined ? {} : { checked }) };
@@ -122,6 +122,34 @@ describe("LiveCopies", () => {
     expect(await live.check("org:0", "plans")).toEqual({ rows: 1, ids: ["left"] });
     expect(await live.check("org:1", "plans")).toBeNull();
     expect(e.calls.length).toBeLessThan(30);
+  });
+
+  it("the source loses and gains rows all the time: one wait for the rows that it never had, however many shards have them", async () => {
+    for (const same of [true, false]) {
+      const e = new Environment(rows(3), shards(20));
+      for (const s of shards(20)) e.extra.set(s, same ? ["left"] : [`left-${s}`]);
+      let n = 0;
+      // (Of the row that goes, a copy has heard by then: the deletion is not what this one is about.)
+      e.lag = 0;
+      e.before = () => (e.write(`w${n++}`), e.write(`w${n - 9}`, true));
+      const live = e.live();
+      for (const s of shards(20)) expect(await live.check(s, "plans")).toEqual({ rows: 1, ids: [same ? "left" : `left-${s}`] });
+      expect(e.waits).toHaveLength(1);
+    }
+  });
+
+  it("a row that the source got and lost between two reads of it: not named, while a copy may still have it", async () => {
+    const e = new Environment(rows(3), shards(3));
+    e.extra.set("org:0", ["left"]);
+    const live = e.live();
+    expect(await live.check("org:0", "plans")).toEqual({ rows: 1, ids: ["left"] });
+    e.clock += 60_000;
+    e.write("brief");
+    e.clock += 5_000;
+    e.write("brief", true);
+    e.write("other");
+    expect(await live.check("org:1", "plans")).toBeNull();
+    expect(e.waits).toHaveLength(2);
   });
 
   it("one insert between two shards costs the source's hash again, not its rows, nor either of them for each shard after", async () => {

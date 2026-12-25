@@ -12,7 +12,7 @@
 // - `held`: every shard that may have a document. Written before the document is sent there; a row goes only once the shard
 //   has answered the document's deletion. So wherever a run stopped, the next one that sees the document deletes it from
 //   every shard but the one it goes to now. `gen` is the `--fresh` it was last sent in: a `--fresh` keeps these rows, and
-//   after its snapshot deletes what the snapshot did not send again (`sweep`).
+//   after its snapshot deletes what the snapshot did not send again (`sweep`), but for a table that would lose all it had.
 // - `unfinished`: the shards written to since their last `import/finish`.
 // - `meta`: the snapshot and the place in it, or the delta cursor, saved with what the page's sending left in `held`: a page
 //   that a run did not get through is read again, and applying it again is idempotent.
@@ -47,6 +47,8 @@ export interface ConvexDeltaOptions {
   signal?: AbortSignal;
   strict?: boolean;
   fresh?: boolean;
+  /** After a `--fresh`: also delete the documents of a table that would lose every one an earlier run sent, or that the deployment does not list. */
+  deleteEmptied?: boolean;
   log?: (line: string) => void;
   /** For the Convex calls (tests); the Ember calls use `target.fetch`. */
   convexFetch?: typeof fetch;
@@ -59,10 +61,18 @@ export interface ConvexDeltaReport {
   invalid: number;
   /** Shards whose documents name files that they do not have (no file comes this way), those of earlier runs included. */
   missing?: string[];
+  /** Tables of which a `--fresh` found nothing that earlier runs sent, and how many of those documents are still there (`deleteEmptied`). */
+  kept?: Record<string, number>;
   cursor: string | null;
   shards: string[];
   foreignIds: ForeignIds;
   stateFile: string;
+}
+
+/** What a `--fresh` left where it was, in words; null: nothing. */
+export function deltaKept(r: Pick<ConvexDeltaReport, "kept">): string | null {
+  const all = Object.entries(r.kept ?? {}).map(([table, n]) => `${n} of ${table}`);
+  return all.length ? `documents that earlier runs sent, and that the deployment did not have at the last --fresh, are still there (${all.join(", ")}): --delete-emptied-tables deletes them` : null;
 }
 
 type Page = { values: Record<string, unknown>[]; hasMore: boolean; cursor: string | null; snapshot?: string };
@@ -325,10 +335,13 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
   const stateFile = join(dir, `convex-stream-${createHash("sha256").update(`${o.deployment}\n${o.target.url}`).digest("hex").slice(0, 16)}.sqlite`);
   const db = new DatabaseSync(stateFile);
   try {
+    // Two transactions for each page, whose ids are all over the file: appended to a log (synced at each commit, as without one) and not
+    // written in place, and the pages of a large table kept in memory.
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -65536");
     db.exec(
       `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, shard TEXT);
        CREATE TABLE IF NOT EXISTS held (id TEXT NOT NULL, tbl TEXT NOT NULL, shard TEXT NOT NULL, gen INTEGER NOT NULL, PRIMARY KEY (id, shard)) WITHOUT ROWID;
-       CREATE INDEX IF NOT EXISTS held_gen ON held (gen); CREATE TABLE IF NOT EXISTS unfinished (shard TEXT PRIMARY KEY)`,
+       CREATE TABLE IF NOT EXISTS unfinished (shard TEXT PRIMARY KEY)`,
     );
     const saved = (fn: () => void) => {
       db.exec("BEGIN");
@@ -349,7 +362,8 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     db.prepare(`INSERT INTO held (id, tbl, shard, gen) SELECT id, tbl, shard, ? FROM routes WHERE shard IS NOT NULL ON CONFLICT (id, shard) DO UPDATE SET gen = excluded.gen WHERE gen <> excluded.gen`).run(gen);
     const sent = db.prepare(`SELECT DISTINCT tbl AS "table", shard FROM held ORDER BY tbl, shard`).all() as Array<{ table: string; shard: string }>;
     // A `--fresh` that has not got through its snapshot: what it has not sent, and not deleted, is known in this file alone.
-    const partial = getMeta("fresh") !== undefined;
+    // (An earlier version that went on with it has read the snapshot to its end, and knows nothing of the `sweep`: see below.)
+    const partial = getMeta("fresh") !== undefined && getMeta("phase") !== "deltas";
     if (o.since && (partial || (o.fresh && sent.some((x) => isCopy(manifest, x.table, x.shard))))) {
       throw new Error(`--since skips the snapshot, and ${partial ? "the --fresh import that this state file records has not got through it" : "only the snapshot sends every document again"}: run it without --since${partial ? " (it resumes)" : ""} (${stateFile})`);
     }
@@ -358,9 +372,11 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       saved(() => {
         // Rows of a copy are its source's to delete.
         for (const x of sent) if (isCopy(manifest, x.table, x.shard)) db.prepare(`DELETE FROM held WHERE tbl = ? AND shard = ?`).run(x.table, x.shard);
-        db.exec(`DELETE FROM routes; DELETE FROM meta WHERE key <> 'missing'`);
+        db.exec(`DELETE FROM routes; DELETE FROM meta WHERE key NOT IN ('missing', 'kept')`);
         setMeta("gen", String(gen));
-        if (sent.length && !o.since) setMeta("fresh", "1");
+        if (!sent.length || o.since) return;
+        setMeta("fresh", "1");
+        setMeta("had", JSON.stringify(Object.fromEntries((db.prepare(`SELECT tbl, COUNT(DISTINCT id) AS n FROM held GROUP BY tbl`).all() as Array<{ tbl: string; n: number }>).map((x) => [x.tbl, x.n]))));
       });
     } else refuseCopies(manifest, sent);
     const store: RouteStore = {
@@ -400,15 +416,16 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       );
     /** The shards that each document of a page is deleted from. */
     let placed = new Map<string, Set<string>>();
-    /** A document's new place: deleted from every other shard that may have it. True: there was one. */
-    const place = (table: string, id: string, r: Pick<Routed, "shard" | "why">): boolean => {
+    /** A document's new place: deleted from every other shard that may have it. True: there was one. `swept`: a `sweep` follows. */
+    const place = (table: string, id: string, r: Pick<Routed, "shard" | "why">, swept = false): boolean => {
       let gone = placed.get(id);
       if (!gone) placed.set(id, (gone = new Set()));
       let left = false;
       for (const h of getHeld.all(id) as Array<{ tbl: string; shard: string; gen: number }>) {
         // No route for want of its parent, which may be one that this state has not seen since a `--fresh`: not a reason to delete what was
-        // sent before it. (The `sweep` does, once a whole snapshot has shown that there is none.)
-        if (h.shard === r.shard || (r.why === "orphan" && h.gen < gen)) continue;
+        // sent before it. (The `sweep` does, once a whole snapshot has shown that there is none; so it does for each that has no shard
+        // now, as it first says how many they are.)
+        if (h.shard === r.shard || (h.gen < gen && (r.why === "orphan" || (swept && r.shard === null)))) continue;
         up.delete(h.shard, table, id);
         gone.add(h.shard);
         left = true;
@@ -432,16 +449,19 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
         next();
       });
     };
-    /** After the snapshot of a `--fresh`: what earlier runs sent, and the snapshot did not send again, goes from the shards that have it. */
-    const sweep = async () => {
-      const before = report.snapshot.deletes;
-      const ours = JSON.stringify(Object.keys(manifest.tables).filter((t) => !t.includes("$") && !skip.has(t)));
-      for (;;) {
-        const old = db.prepare(`SELECT id, tbl, shard FROM held WHERE gen < ? AND tbl IN (SELECT value FROM json_each(?)) LIMIT 5000`).all(gen, ours) as Array<{ id: string; tbl: string; shard: string }>;
-        if (!old.length) break;
+    const ours = (table: string) => !table.includes("$") && !!manifest.tables[table] && !skip.has(table);
+    /** What a `--fresh` left in place: of each table, the documents last sent before that `gen`. */
+    const kept: Record<string, number> = JSON.parse(getMeta("kept") ?? "{}");
+    const older = (table: string, before: number) => (db.prepare(`SELECT COUNT(DISTINCT id) AS n FROM held WHERE tbl = ? AND gen < ?`).get(table, before) as { n: number }).n;
+    /** Deletes the documents of `table` last sent before the `--fresh` `before`, from every shard that may have them. */
+    const drop = async (table: string, before: number) => {
+      for (let last = { id: "", shard: "" }; ; ) {
+        const old = db.prepare(`SELECT id, shard FROM held WHERE (id, shard) > (?, ?) AND gen < ? AND tbl = ? ORDER BY id, shard LIMIT 5000`).all(last.id, last.shard, before, table) as Array<{ id: string; shard: string }>;
+        if (!old.length) return;
+        last = old.at(-1)!;
         await apply(
           () => {
-            for (const h of old) up.delete(h.shard, h.tbl, h.id);
+            for (const h of old) up.delete(h.shard, table, h.id);
           },
           () => {
             for (const h of old) delHeld.run(h.id, h.shard);
@@ -449,10 +469,36 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
         );
         report.snapshot.deletes += old.length;
       }
-      if (report.snapshot.deletes > before) log(`${report.snapshot.deletes - before} document(s) that an earlier run sent and this snapshot did not: deleted`);
-      for (const x of db.prepare(`SELECT tbl, COUNT(*) AS n FROM held WHERE gen < ? GROUP BY tbl`).all(gen) as Array<{ tbl: string; n: number }>) {
-        log(`warning: ${x.tbl}: ${x.n} document(s) that an earlier run sent stay where they are: the table is not imported now`);
+    };
+    /**
+     * After the snapshot of a `--fresh`: what earlier runs sent, and the snapshot did not send again, goes from the shards that have it. Said
+     * for every table before the first is deleted. A table that would lose all that it had keeps it, unless `deleteEmptied`: the deployment
+     * may have been emptied since, or its list may lack the table.
+     */
+    const sweep = async () => {
+      const had: Record<string, number> = JSON.parse(getMeta("had") ?? "{}");
+      const go: string[] = [];
+      for (const { tbl, n, now } of db.prepare(`SELECT tbl, COUNT(DISTINCT CASE WHEN gen < ? THEN id END) AS n, COUNT(DISTINCT CASE WHEN gen >= ? THEN id END) AS now FROM held GROUP BY tbl ORDER BY tbl`).all(gen, gen) as Array<{ tbl: string; n: number; now: number }>) {
+        if (!n) {
+          delete kept[tbl];
+          continue;
+        }
+        if (!ours(tbl)) {
+          log(`warning: ${tbl}: ${n} document(s) that an earlier run sent stay where they are: the table is not imported now`);
+          continue;
+        }
+        const unlisted = !!remote && !remote.includes(tbl);
+        const what = `${tbl}: ${n} of the ${had[tbl] ?? n + now} document(s) that earlier runs sent ${unlisted ? "are of a table that the deployment does not list" : `were not sent again (not in the new snapshot, or without a shard now); it sent ${now}`}`;
+        if (!o.deleteEmptied && (unlisted || tbl in kept || n >= (had[tbl] ?? n + now))) {
+          kept[tbl] = gen;
+          log(`warning: ${what}: kept. --delete-emptied-tables deletes them`);
+        } else {
+          delete kept[tbl];
+          go.push(tbl);
+          log(`${what}: deleting them`);
+        }
       }
+      for (const tbl of go) await drop(tbl, gen);
     };
     const twice = db.prepare(`SELECT id, tbl, group_concat(shard, ', ') AS shards FROM held WHERE tbl NOT IN (SELECT value FROM json_each(?)) GROUP BY id, tbl HAVING COUNT(*) > 1`).all(JSON.stringify(tables)) as Array<{ id: string; tbl: string; shards: string }>;
     if (twice.length) log(`warning: a run that stopped may have left ${twice.length} document(s) of tables that are not imported now in more than one shard (${twice.slice(0, 5).map((x) => `${x.tbl} ${x.id}: ${x.shards}`).join("; ")}${twice.length > 5 ? "; ..." : ""})`);
@@ -505,7 +551,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
               for (const v of page.values) {
                 if (learn(table, v._id)) up.setForeign(foreign());
                 const r = pipe.route(table, strip(v));
-                if (place(table, r.doc._id, r)) report.snapshot[r.shard ? "moved" : "deletes"]++;
+                if (place(table, r.doc._id, r, true)) report.snapshot[r.shard ? "moved" : "deletes"]++;
                 if (r.shard) {
                   up.upsert(r.shard, table, r.doc);
                   report.snapshot.documents++;
@@ -525,14 +571,25 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
         log(`${table}: snapshot imported`);
         warnUnsure(table);
       }
+    }
+    // `fresh` with the phase already `deltas`: an earlier version read the rest of the snapshot, and its routes are in `held` by now.
+    if (getMeta("phase") !== "deltas" || getMeta("fresh") !== undefined) {
       await sweep();
       await finish();
-      const from = snapshot;
       saved(() => {
-        setMeta("cursor", from);
+        if (getMeta("phase") !== "deltas") setMeta("cursor", snapshot!);
         setMeta("phase", "deltas");
-        db.exec(`DELETE FROM meta WHERE key = 'fresh'`);
+        setMeta("kept", JSON.stringify(kept));
+        db.exec(`DELETE FROM meta WHERE key IN ('fresh', 'had')`);
       });
+    } else if (o.deleteEmptied) {
+      for (const [table, before] of Object.entries(kept)) {
+        if (!ours(table)) continue;
+        log(`${table}: ${older(table, before)} document(s) that a --fresh kept: deleting them`);
+        await drop(table, before);
+        delete kept[table];
+        setMeta("kept", JSON.stringify(kept));
+      }
     }
     report.snapshot.done = true;
 
@@ -581,6 +638,8 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     }
     if (o.watch) await finish(true);
     if (up.lacking.size) report.missing = [...up.lacking].sort();
+    const still = Object.entries(kept).map(([table, before]) => [table, ours(table) ? older(table, before) : 0] as const).filter(([, n]) => n);
+    if (still.length) report.kept = Object.fromEntries(still);
     report.cursor = cursor;
     report.invalid = up.invalid;
     report.shards = [...up.shards].sort();

@@ -37,8 +37,15 @@ export function copiesLack(shards: ReadonlyArray<{ name: string; unsourced?: Rec
  * the push layout a delivery takes less, unless it is failing.
  */
 const SETTLE_MS = 6_000;
+/** What this computer's clock and that of an environment may differ by. */
+const CLOCKS_MS = 60_000;
 
-type Source = { hash: DocSetHash; /** The ids it had. */ ids?: Set<string>; /** Since when it has lacked every other. */ at: number };
+/**
+ * What is known of a source. `ids`: those it had when its rows were last read (`stale`: its hash is another by now). It has lacked every other
+ * one since `at`, the first time they were read, but for those it lost: since `lost`. This outlives a change of the source, so that one that
+ * changes all the time does not cost a wait for each shard.
+ */
+type Source = { hash: DocSetHash; ids?: Set<string>; stale?: boolean; at: number; lost: Map<string, number> };
 
 /** The copies of a running environment against their source. */
 export class LiveCopies {
@@ -66,10 +73,10 @@ export class LiveCopies {
     return { hash, checked };
   }
 
-  private async *rows(shard: string, table: string): AsyncGenerator<{ _id: string }> {
+  private async *rows(shard: string, table: string): AsyncGenerator<{ _id: string; _creationTime?: number }> {
     for (let after: number | null = 0; after !== null; ) {
       const p: ImportExportPage = await this.admin.call("GET", `/api/_ember/import/export?${new URLSearchParams({ shard, table, after: String(after), limit: "1000", blobs: "1" })}`);
-      for (const d of p.docs) yield d as { _id: string };
+      for (const d of p.docs) yield d as { _id: string; _creationTime: number };
       after = p.next;
     }
   }
@@ -77,9 +84,10 @@ export class LiveCopies {
   private async read(source: Source, table: string): Promise<Set<string>> {
     const ids = new Set<string>();
     for await (const { _id } of this.rows(REPLICATED_SOURCE, table)) ids.add(_id);
-    // What it lacks now it lacked then too, unless it lost a row since.
-    for (const id of source.ids ?? []) if (!ids.has(id)) source.at = Infinity;
-    source.at = Math.min(source.at, this.now());
+    const now = this.now();
+    for (const id of source.ids ?? []) if (!ids.has(id)) source.lost.set(id, now);
+    source.at = Math.min(source.at, now);
+    source.stale = false;
     return (source.ids = ids);
   }
 
@@ -99,25 +107,35 @@ export class LiveCopies {
   /** `among`: of these alone. `at`: the source did not have them then. `settled`: nor, long enough before the copy asked for changes. */
   private async lacking(shard: string, table: string, among?: ReadonlySet<string>): Promise<{ ids: string[]; at: number; checked: boolean; settled: boolean } | null> {
     let source = this.sources.get(table);
-    if (!source) this.sources.set(table, (source = { hash: (await this.hash(REPLICATED_SOURCE, table)).hash, at: Infinity }));
+    if (!source) this.sources.set(table, (source = { hash: (await this.hash(REPLICATED_SOURCE, table)).hash, at: Infinity, lost: new Map() }));
     const asked = this.now();
     const copy = await this.hash(shard, table, true);
     if (same(copy.hash, source.hash)) return null;
     // The source may be the one that changed, since an earlier shard's turn.
     const { hash } = await this.hash(REPLICATED_SOURCE, table);
     if (!same(hash, source.hash)) {
-      this.sources.set(table, (source = { hash, at: Infinity }));
+      source.hash = hash;
+      source.stale = true;
       if (same(copy.hash, hash)) return null;
     }
-    const had = source.ids ?? (await this.read(source, table));
-    const settled = asked >= source.at + SETTLE_MS;
-    let ids: string[] = [];
-    for await (const { _id } of this.rows(shard, table)) if (!had.has(_id) && (!among || among.has(_id))) ids.push(_id);
-    if (!ids.length) return null;
+    const had = source.ids && !source.stale ? source.ids : await this.read(source, table);
+    const found: Array<{ _id: string; _creationTime?: number }> = [];
+    for await (const { _id, _creationTime } of this.rows(shard, table)) if (!had.has(_id) && (!among || among.has(_id))) found.push({ _id, ...(_creationTime === undefined ? {} : { _creationTime }) });
+    if (!found.length) return null;
     // A row written since the source was read is there now.
     const has = await this.read(source, table);
-    ids = ids.filter((id) => !has.has(id));
-    return ids.length ? { ids, at: source.at, checked: copy.checked, settled } : null;
+    const now = this.now();
+    const ids: string[] = [];
+    let at = 0;
+    for (const { _id, _creationTime = 0 } of found) {
+      const lost = source.lost.get(_id);
+      // Deleted there a moment ago: it says nothing of this copy, and a wait for each such row would be one for every shard.
+      if (has.has(_id) || (lost !== undefined && lost + SETTLE_MS > asked)) continue;
+      ids.push(_id);
+      // One made since the first read may have come and gone between two of them.
+      at = Math.max(at, lost ?? (_creationTime > source.at - CLOCKS_MS ? now : source.at));
+    }
+    return ids.length ? { ids, at, checked: copy.checked, settled: asked >= at + SETTLE_MS } : null;
   }
 }
 
