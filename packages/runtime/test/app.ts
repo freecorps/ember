@@ -42,8 +42,6 @@ export const probes = {
   syncCalls: 0,
   /** What `users:sync` does with the user it is given, before anything else. */
   syncChanges: undefined as ((user: Record<string, unknown>) => void) | undefined,
-  /** What each call `misc:late` made after its mutation ended answered (#518). */
-  late: [] as string[],
 };
 
 const messageFields = {
@@ -345,22 +343,6 @@ const misc = {
   // Deliberately async: the engine must reject it and roll back.
   async: mutation((async (ctx: M) => {
     ctx.db.insert("messages", { channel: "async", body: "x" });
-  }) as any),
-  /** Refused too, and still running after its `await` (#518): `probes.late` holds what each late call answered. */
-  late: mutation((async (ctx: M) => {
-    await Promise.resolve();
-    for (const call of [
-      () => ctx.db.insert("messages", { channel: "late", body: "x" }),
-      () => ctx.scheduler.runAfter(0, "jobs:record" as any, { label: "late" } as any),
-      () => ctx.runMutation("messages:send" as any, { channel: "late", body: "y" } as any),
-    ]) {
-      try {
-        call();
-        probes.late.push("accepted");
-      } catch (e) {
-        probes.late.push((e as { code?: string }).code ?? String(e));
-      }
-    }
   }) as any),
   ping: internalMutation({ args: { n: v.optional(v.number()), fail: v.optional(v.boolean()) }, handler: () => null }),
   /** Stores a row, then answers (or fails) with something of `kind` that may not travel (#520). */
