@@ -32,6 +32,7 @@ import { MOST_DEEP, MOST_HANDED, STEPS, WORK } from "./records.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
 import { streamItems } from "./streams.ts";
+import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, testFiles, type TestResult } from "./test-files.ts";
 import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, triggersOrderItem, unloadedTriggersItems } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
@@ -239,15 +240,22 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const sibling = dirname(outDir) === dirname(src);
   const outside = outsideModules(src, code, all, sibling);
   const start = (f: string) => outside.texts.get(f) ?? read(f);
-  const own = [...code, ...outside.copies.keys()];
+  const compiler = compilerOptions(src, outside.options);
+  const host = hostWith(new Map([...outside.texts].map(([f, text]) => [join(src, f), text])), compiler);
+  const known = new Set(code);
+  // (Only tests use them: test-files.ts converts these, and no rule for the app's code looks at them.)
+  const tests = testFiles(code, start, (from, spec) => {
+    const to = ts.resolveModuleName(spec, join(src, from), compiler, host).resolvedModule?.resolvedFileName;
+    const f = to && posix(relative(src, to));
+    return f && known.has(f) ? f : undefined;
+  });
+  const own = [...code.filter((f) => !tests.has(f)), ...outside.copies.keys()];
   // (One of convex.config.ts, say: nothing is converted without it.)
   for (const [f, error] of left) if (!own.includes(f)) throw new FileError(new Map([[f, error]]));
   const failed = new Map([...left, ...own.flatMap((f): Array<[string, string]> => (!left.has(f) && isLeftOut(start(f)) ? [[f, "an earlier run failed on it, and it was not ported since"]] : []))]);
   const abs = new Map(own.filter((f) => !failed.has(f)).map((f) => [join(src, f), f]));
-  // (With what is not converted: its calls of the app's functions are read, callers.ts.)
-  const others = [...new Set([...all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")), ...failed.keys()])].map((f) => join(src, f)).filter((f) => !abs.has(f));
-  const compiler = compilerOptions(src, outside.options);
-  const host = hostWith(new Map([...outside.texts].map(([f, text]) => [join(src, f), text])), compiler);
+  // (With what is not converted: its calls of the app's functions are read, callers.ts. What a test does says nothing of the app.)
+  const others = [...new Set([...all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")), ...failed.keys()])].filter((f) => !tests.has(f)).map((f) => join(src, f)).filter((f) => !abs.has(f));
   const program = ts.createProgram([...abs.keys(), ...others], compiler, host);
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
   // (TypeScript makes something of a file that has a syntax error, and what it made of it is not what was meant.)
@@ -487,7 +495,38 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });
   a.findings.push(...componentFindings(a, src, all, components, auth));
   const crons = classifyCrons(a);
-  for (const f of all) if (!abs.has(join(src, f)) && !skipped.has(f) && !inComponent.has(f) && !outputs.has(f)) files.push({ file: f, status: "copied", changes: {} });
+  const installs = testComponents(src, all, read);
+  let hasTestComponents = false;
+  /** What tests take of the app's modules. */
+  const imported: Array<{ file: string; of: TestResult["taken"] }> = [];
+  for (const f of tests) {
+    const text = start(f);
+    const sf = ts.createSourceFile(f, text, ts.ScriptTarget.Latest, true);
+    const r = rewriteTest(sf, {
+      moduleOf: (spec) => {
+        if (/^\.\.?(\/|$)/.test(spec)) {
+          const to = posix(join(dirname(f), spec)).replace(CODE, "");
+          return to.startsWith("../") ? undefined : all.some((x) => x.replace(CODE, "") === `${to}/index`) ? `${to}/index` : to;
+        }
+        const to = ts.resolveModuleName(spec, join(src, f), compiler, host).resolvedModule?.resolvedFileName;
+        const path = to && !to.includes("/node_modules/") ? posix(relative(src, to)) : undefined;
+        if (path !== undefined && !path.startsWith("../")) return path.replace(/(\.d)?\.[cm]?[jt]sx?$/, "");
+        // (An alias to what Convex generates, which may be in no commit.)
+        return to === undefined ? /(?:^|\/)(_generated\/(?:api|server|dataModel))(?:\.js)?$/.exec(spec)?.[1] : undefined;
+      },
+      moved: (spec) => spec,
+      glob: (pattern) => pattern,
+      components: installs,
+    });
+    a.findings.push(...r.findings.map((x) => ({ file: f, ...x })));
+    imported.push({ file: f, of: r.taken });
+    if (r.components) hasTestComponents = true;
+    const moved = outside.texts.has(f);
+    if (r.edits.length || moved) outputs.set(f, editText(text, r.edits));
+    files.push({ file: f, status: r.edits.length || moved ? "converted" : "unchanged", changes: { ...Object.fromEntries(r.counts), ...(moved ? { "import paths": 1 } : {}) } });
+  }
+  if (hasTestComponents) generated(`${TEST_COMPONENTS}.ts`, testComponentsFile([...installs.auth][0]!));
+  for (const f of all) if (!tests.has(f) && !abs.has(join(src, f)) && !skipped.has(f) && !inComponent.has(f) && !outputs.has(f)) files.push({ file: f, status: "copied", changes: {} });
 
   // Generated: ember/errors.ts (ConvexError codes) and ember/triggers.ts (convex-helpers triggers).
   const errors = [...st.errors.values()].sort((x, y) => (x.code === "AppError" ? 1 : y.code === "AppError" ? -1 : x.code.localeCompare(y.code)));
@@ -518,6 +557,15 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       outputs.set("triggers.ts", `// From the convex-helpers Triggers found by \`ember migrate convex\` (contracts.md "Triggers").\n${triggersImports(st.triggers, null)}\n${triggersDefault(st.triggers, false)}`);
       files.push({ file: "triggers.ts", status: "generated", changes: { triggers: st.triggers.length } });
     }
+  }
+
+  const exported = new Map<string, Set<string> | undefined>();
+  for (const { file, of } of imported) for (const t of of) {
+    const to = files.find((r) => CODE.test(r.file) && r.file.replace(CODE, "") === t.module);
+    if (!to || to.status === "failed") continue;
+    if (!exported.has(to.file)) exported.set(to.file, to.status === "skipped" ? new Set() : exportsOf(outputs.get(to.file) ?? read(to.file)));
+    const names = exported.get(to.file);
+    if (names && !names.has(t.name)) a.findings.push({ file, ...missingExport(t) });
   }
 
   // Out of the folder, a relative import means something else from an output that is not next to it.

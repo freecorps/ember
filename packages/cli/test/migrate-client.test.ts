@@ -345,24 +345,69 @@ describe("leaves to a person", () => {
   describe("the tests of the functions", () => {
     const uses = 'import { api, components } from "../../convex/_generated/api";\nimport type { DataModel } from "../../convex/_generated/dataModel";\nimport { ConvexError } from "convex/values";\n';
 
-    test("left whole, with one item each, whatever is in them; and so are the helpers that only they use", () => {
+    test("converted as those in the functions folder are, and so are the helpers that only they use", () => {
       const files: Files = {
-        "tests/convex/a.test.ts": `import { convexTest } from "convex-test";\n${uses}await t.mutation(api.files.makeUrl);\nconst site = "https://a.convex.site";\n`,
+        "tests/convex/a.test.ts": `import { convexTest } from "convex-test";\n${uses}const modules = import.meta.glob("../../convex/**/*.ts");\nawait t.mutation(api.files.makeUrl);\nconst site = "https://a.convex.site";\nvoid [components, ConvexError];\nexport type M = DataModel;\n`,
         // By a module over it, and by one of the functions folder.
         "tests/convex/setup.ts": 'import { convexTest } from "convex-test";\nexport const setup = () => convexTest();\n',
-        "tests/convex/b.test.ts": `import { setup } from "./setup";\n${uses}`,
+        "tests/convex/b.test.ts": 'import { setup } from "./setup";\nimport { format } from "../../convex/lib/format";\nsetup(format);\n',
         "convex/test.setup.ts": 'import { convexTest } from "convex-test";\nexport const t = convexTest();\n',
+        "ember/test.setup.ts": 'export const t = 1;\n',
         "convex/test.more.ts": 'export { t } from "./test.setup";\n',
-        "tests/convex/c.test.ts": `${uses}import { t } from "../../convex/test.more";\n`,
+        "ember/test.more.ts": 'export { t } from "./test.setup";\n',
+        "tests/convex/c.test.ts": 'import { t } from "../../convex/test.more";\nvi.mock("../../convex/lib/format");\nconst all = await import("../../convex/lib");\nvoid [t, all];\n',
         // Helpers.
-        "tests/convex/lib/seed.ts": `import { plain } from "./plain";\n${uses.replaceAll("../../", "../../../")}`,
+        "tests/convex/lib/seed.ts": 'import { plain } from "./plain";\nimport type { DataModel } from "../../../convex/_generated/dataModel";\nexport const seed = (x: DataModel) => plain;\n',
         "tests/convex/lib/plain.ts": "export const plain = 1;\n",
-        "tests/convex/d.test.ts": 'import { convexTest } from "convex-test";\nimport { seed } from "./lib/seed";\n',
+        "tests/convex/d.test.ts": 'import { convexTest } from "convex-test";\nimport { seed } from "./lib/seed";\nseed(convexTest);\n',
       };
       const r = run(files);
-      expect(r.items).toEqual(["tests/convex/a.test.ts:1 review functions-test", "tests/convex/b.test.ts:2 review functions-test", "tests/convex/c.test.ts:1 review functions-test", "tests/convex/d.test.ts:1 review functions-test", "tests/convex/lib/seed.ts:2 review functions-test", "tests/convex/setup.ts:1 review functions-test"]);
-      expect([r.files, r.packages, r.mixed]).toEqual([[], [], []]);
-      expect(r.findings[4]!.message).toContain("only the tests of the functions use it");
+      expect(r.items).toEqual(["tests/convex/a.test.ts:1 review convex-test", "tests/convex/d.test.ts:1 review convex-test", "tests/convex/setup.ts:1 review convex-test"]);
+      expect(r.files.map((f) => f.file)).toEqual(["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts", "lib/seed.ts", "setup.ts"].map((f) => `tests/convex/${f}`));
+      expect([r.packages, r.mixed]).toEqual([[{ file: "package.json", added: ["@freecorps/ember-server", "@freecorps/ember-testing"] }], []]);
+      expect(r.text("tests/convex/a.test.ts")).toBe(
+        'import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { api } from "../../ember/_generated/api";\nimport { components } from "../../ember/_generated/server";\nimport type { DataModel } from "../../ember/_generated/server";\nimport { AppError as ConvexError } from "@freecorps/ember-server";\nconst modules = import.meta.glob("../../ember/**/*.ts");\nawait t.mutation(api.files.makeUrl);\nconst site = "https://a.convex.site";\nvoid [components, ConvexError];\nexport type M = DataModel;\n',
+      );
+      expect(r.text("tests/convex/b.test.ts")).toBe('import { setup } from "./setup";\nimport { format } from "../../ember/lib/format";\nsetup(format);\n');
+      expect(r.text("tests/convex/c.test.ts")).toBe('import { t } from "../../ember/test.more";\nvi.mock("../../ember/lib/format");\nconst all = await import("../../ember/lib");\nvoid [t, all];\n');
+      expect(r.text("tests/convex/lib/seed.ts")).toContain('import type { DataModel } from "../../../ember/_generated/server";');
+    });
+
+    test("their globs: of the functions folder, of more than it, of something else", () => {
+      const glob = (pattern: string) => `export const m = import.meta.glob(${pattern});\n`;
+      const patterns = ['"../convex/**/*.ts"', "['../convex/**/*.ts', '!../convex/**/*.test.ts']", '"/convex/**/*.ts"', '"./../convex/lib/*.ts"', '"./data/*.json"', '"../**/*.ts"', '"@/../convex/*.ts"'];
+      const r = run({ "tests/a.test.ts": `import "convex-test";\n${patterns.map(glob).join("")}` });
+      const now = ['"../ember/**/*.ts"', "['../ember/**/*.ts', '!../ember/**/*.test.ts']", '"/ember/**/*.ts"', '"../ember/lib/*.ts"', ...patterns.slice(4)];
+      expect(r.text("tests/a.test.ts")).toBe(`import "@freecorps/ember-testing/convex-test";\n${now.map(glob).join("")}`);
+      expect(r.items).toEqual(["tests/a.test.ts:1 review convex-test", "tests/a.test.ts:7 manual glob", "tests/a.test.ts:8 manual glob"]);
+    });
+
+    test("Better Auth's component is installed by `register`, also when the Convex folder is gone, and `components` has its type", () => {
+      const test = 'import { convexTest } from "convex-test";\nimport { components } from "../convex/_generated/api";\nimport authSchema from "../convex/betterAuth/schema";\nconst t = convexTest();\nt.registerComponent("betterAuth", authSchema, import.meta.glob("../convex/betterAuth/**/*.ts"));\nt.run((ctx) => ctx.runMutation(components.betterAuth.adapter.create, {}));\n';
+      const cwd = app({
+        "tests/a.test.ts": test,
+        "ember/auth.config.ts": "export default {};\n",
+        "convex/betterAuth/convex.config.ts": 'import { defineComponent } from "convex/server";\nexport default defineComponent("betterAuth");\n',
+        "convex/betterAuth/adapter.ts": 'import { createApi } from "@convex-dev/better-auth";\n',
+        "convex/betterAuth/schema.ts": "export default {};\n",
+      });
+      const now = 'import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { components } from "../ember/test.components";\nimport { register as registerAuth } from "@freecorps/ember-auth/test";\nconst t = convexTest();\nregisterAuth(t);\nt.run((ctx) => ctx.runMutation(components.betterAuth.adapter.create, {}));\n';
+      for (const gone of [false, true]) {
+        if (gone) {
+          rmSync(join(cwd, "convex"), { recursive: true });
+          rmSync(join(cwd, "ember/test.components.ts"));
+          writeFileSync(join(cwd, "tests/a.test.ts"), test);
+        }
+        const r = migrateClient({ cwd, force: true });
+        expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+        expect(readFileSync(join(cwd, "tests/a.test.ts"), "utf8")).toBe(now);
+        expect(readFileSync(join(cwd, "ember/test.components.ts"), "utf8")).toContain("{ betterAuth: BetterAuthTestApi<any> }");
+      }
+    });
+
+    test("a name that the converted module does not export", () => {
+      const r = run({ "tests/a.test.ts": 'import "convex-test";\nimport { format, gone } from "../convex/lib/format";\nimport x from "../convex/away";\n', "convex/away.ts": "export default 1;\n" });
+      expect(r.items).toEqual(["tests/a.test.ts:1 review convex-test", "tests/a.test.ts:2 manual test-import", "tests/a.test.ts:3 manual unresolved"]);
     });
 
     test("a file that the app uses too is the app's, and so is one with hooks, or away from the tests", () => {
@@ -375,8 +420,8 @@ describe("leaves to a person", () => {
         "src/Board.tsx": hooks,
         "lib/away.ts": values,
       });
-      expect(r.items).toEqual(["src/a.test.ts:1 review functions-test"]);
-      expect(r.files.map((f) => f.file)).toEqual(["lib/away.ts", "src/Board.tsx", "src/deep.ts", "src/shared.ts"]);
+      expect(r.items).toEqual(["src/a.test.ts:1 review convex-test"]);
+      expect(r.files.map((f) => f.file)).toEqual(["lib/away.ts", "src/Board.tsx", "src/a.test.ts", "src/deep.ts", "src/shared.ts"]);
     });
 
     test("also when the test comes to it before the file that makes it the app's", () => {
@@ -387,7 +432,8 @@ describe("leaves to a person", () => {
         "src/shared.ts": `import "./deep";\n${values}`,
         "src/main.ts": 'import "./shared";\n',
       });
-      expect(r.files.map((f) => f.file)).toEqual(["src/deep.ts", "src/shared.ts"]);
+      expect(r.files.map((f) => f.file)).toEqual(["src/a.test.ts", "src/deep.ts", "src/shared.ts"]);
+      expect(r.text("src/deep.ts")).toContain(COMPAT);
     });
 
     test("one that runs on Ember's `convex-test` already is a file like any other", () => {
@@ -395,9 +441,9 @@ describe("leaves to a person", () => {
       expect([r.items, r.files]).toEqual([[], [{ file: "tests/a.test.ts", imports: 1 }]]);
     });
 
-    test("they do not count for an alias", () => {
+    test("an alias that they use is to be pointed at Ember's folder", () => {
       const r = run({ "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "@s/*": ["../convex/*"] } } }', "web/a.test.ts": 'import "convex-test";\nimport { api } from "@s/_generated/api";\n' });
-      expect(r.items).toEqual(["web/a.test.ts:1 review functions-test", "web/tsconfig.json:1 review alias"]);
+      expect(r.items).toEqual(["web/a.test.ts:1 review convex-test", "web/tsconfig.json:1 manual alias"]);
     });
   });
 

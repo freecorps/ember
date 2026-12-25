@@ -1,12 +1,14 @@
 // `ember migrate convex-client`: moves the imports of a Convex app's clients to Ember (`@freecorps/ember-convex-compat`,
 // the Ember functions folder). It runs after `ember migrate convex` and `ember codegen`, edits files in place, and lists
-// what it does not know. Only names of modules are changed. Nothing is shared with the backend's codemod (../migrate).
+// what it does not know. Only names of modules are changed; the tests of the functions (`convex-test`) are converted as
+// `ember migrate convex` converts those in the functions folder (../migrate/test-files.ts).
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import { CLI_ROOT } from "../source.ts";
+import { exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, type TestPlace, type TestResult } from "../migrate/test-files.ts";
 import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
 import { GUARD, MODULES } from "./names.ts";
 import { type Counted, type Holds, planNative } from "./native.ts";
@@ -85,26 +87,57 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   const native = options.native ? planNative(read.filter(({ path, r }) => r.native && !otherApp(path) && !tests.has(path)), name) : undefined;
   /** What imports go through on their way to the Convex folder, with how many do. */
   const through = new Map<string, Through & { imports: number; files: Set<string> }>();
+  const led = (path: string, { file, line, name, package: isPackage }: Through) => {
+    const key = `${file}\0${name}`;
+    let all = through.get(key);
+    if (!all) through.set(key, (all = { file, line, name, package: isPackage, imports: 0, files: new Set() }));
+    all.imports++;
+    all.files.add(path);
+  };
+  let installs: TestPlace["components"] | undefined;
+  /** A test imports `components` from the module that has Better Auth's too. */
+  let withComponents = false;
+  const placeOf = (path: string): TestPlace => ({
+    moduleOf: (specifier) => {
+      const to = resolver.resolve(specifier, path);
+      return to === undefined ? undefined : resolver.functionsModule(to);
+    },
+    moved: (specifier) => {
+      const to = resolver.resolve(specifier, path)!;
+      return resolver.inEmber(specifier, path, to) ?? (resolver.through(specifier, path, to) ? specifier : undefined);
+    },
+    glob: (pattern) => globInEmber(layout, path, pattern),
+    components: (installs ??= installsOf(layout)),
+  });
+  /** What a test takes of a module that has it no more. */
+  const lacking = ({ taken }: TestResult) =>
+    taken.flatMap((t) => {
+      const file = [".ts", ".tsx", ".js", ".mjs"].map((e) => join(emberDir, t.module + e)).find((f) => existsSync(f));
+      const names = !existsSync(emberDir) ? undefined : file ? exportsOf(readFileSync(file, "utf8")) : new Set<string>();
+      return names && !names.has(t.name) ? [missingExport(t)] : [];
+    });
   const olds = new Set<string>();
   for (const { path, source, r } of read) {
     if (otherApp(path)) continue;
-    const test = tests.get(path);
-    if (test) {
-      if (test === "test") findings.push({ file: name(path), line: r.line, severity: "review", code: "functions-test", message: "a test of the functions (`convex-test`), left whole: `@freecorps/ember-testing/convex-test` takes its place, see \"Porting a convex-test suite\" in that package's README. `components` and `DataModel` are in `_generated/server` on Ember" });
-      else if (r.edits.length || r.findings.length || r.through.length) findings.push({ file: name(path), line: r.line, severity: "review", code: "functions-test", message: "only the tests of the functions use it: left whole, to move with them" });
+    if (tests.has(path)) {
+      const t = rewriteTest(ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), placeOf(path));
+      for (const x of r.through) led(path, x);
+      findings.push(...[...t.findings, ...lacking(t)].sort((a, b) => a.line - b.line).map((f) => ({ file: name(path), ...f })));
+      for (const n of t.needs) packageOf(path).needs.add(n);
+      if (t.needs.has("@freecorps/ember-auth")) packageOf(path).needs.add("@freecorps/ember-runtime");
+      if (t.components) withComponents = true;
+      if (!t.edits.length) continue;
+      files.push({ file: name(path), imports: [...t.counts.values()].reduce((a, b) => a + b, 0) });
+      out.push({ path, text: applyEdits(source, t.edits) });
       continue;
     }
     if (r.start !== undefined && !guarded(resolver.packageJson(path)))
       r.findings.push({ line: r.start, severity: "manual", code: "start", message: `in \`src/start.ts\` (of every app that uses this package, if it is a shared one), add \`createMiddleware().server(${GUARD})\`, of \`@freecorps/ember-auth/react-start\`, as the first of \`requestMiddleware\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. After it there has to be \`createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" })\`, whether you make the file for this or have it already: Start's own check of who calls a server function is only there while the app has no \`src/start.ts\`. README of the compat package, "Better Auth"` });
     const p = packageOf(path);
-    for (const { types, ...t } of r.through) {
-      const key = `${t.file}\0${t.name}`;
-      let all = through.get(key);
-      if (!all) through.set(key, (all = { ...t, imports: 0, files: new Set() }));
-      all.imports++;
-      all.files.add(path);
+    for (const t of r.through) {
+      led(path, t);
       // (Its hooks are Ember's, and the `api` it gives them is Convex's until the alias is changed.)
-      if (!types) p.stays.add(t.name);
+      if (!t.types) p.stays.add(t.name);
     }
     const config = JS_CONFIG.test(posix(path));
     const { edits, needs, imports } = native?.plans.get(path) ?? { ...r, imports: r.edits.length };
@@ -141,6 +174,12 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   }
   for (const path of layout.json) if (!otherApp(path)) findings.push(...inJson(path, layout).flatMap(({ alias, ...f }) => (alias !== undefined && through.has(`${path}\0${alias}`) ? [] : [{ file: name(path), ...f }])));
 
+  const components = join(emberDir, `${TEST_COMPONENTS}.ts`);
+  if (withComponents && !existsSync(components)) {
+    files.push({ file: name(components), imports: 0 });
+    out.push({ path: components, text: testComponentsFile([...installs!.auth][0]!) });
+  }
+
   const added: ClientResult["packages"] = [];
   for (const [path, p] of packages) {
     if (!path || !p.needs.size) continue;
@@ -171,6 +210,31 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     ...(native && { holds: native.holds, moved: native.moved }),
   };
   return { ...result, report: renderReport(result) };
+}
+
+/** What the app's tests may install. With the Convex folder gone, only that Better Auth is there is known. */
+function installsOf({ convexDir, emberDir }: Layout): TestPlace["components"] {
+  if (!existsSync(convexDir)) return { auth: new Set(existsSync(join(emberDir, "auth.config.ts")) ? ["betterAuth"] : []), local: [], triggers: new Set() };
+  const files = ts.sys.readDirectory(convexDir, [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"], ["**/node_modules", "**/_generated"]).map((f) => posix(relative(convexDir, f)));
+  return testComponents(convexDir, files, (f) => readFileSync(join(convexDir, f), "utf8"));
+}
+
+/** A pattern of `import.meta.glob` in `file` that is of the Convex folder, for the same files of the Ember one. */
+function globInEmber({ cwd, convexDir, emberDir }: Layout, file: string, pattern: string): string | undefined {
+  const [, not, path] = /^(!?)(.*)$/s.exec(pattern)!;
+  // (Up to the first name that is a pattern. `/convex/**`: from the root of the project, which is taken to be here.)
+  const fixed = path!.slice(0, path!.search(/[*?{[(!]|$/)).replace(/[^/]*$/, "");
+  const from = path!.startsWith("/") ? cwd : /^\.\.?\//.test(path!) ? dirname(file) : undefined;
+  if (from === undefined) return undefined;
+  const dir = join(from, fixed);
+  const convex = `${convexDir}/`;
+  if (!dir.startsWith(convex)) {
+    // (`../src/**`: not of the functions. `../**` has them, and more.)
+    return convex.startsWith(dir) ? undefined : pattern;
+  }
+  const to = join(emberDir, dir.slice(convex.length));
+  const now = path!.startsWith("/") ? `/${posix(relative(cwd, to))}` : posix(relative(dirname(file), to));
+  return `${not}${/^[./]/.test(now) ? now : `./${now}`}${now.endsWith("/") ? "" : "/"}${path!.slice(fixed.length)}`;
 }
 
 /** The edits are in place: git has to have what was there. */
