@@ -242,6 +242,7 @@ export type { BlobContent, BlobRef, Infer, GenericId, FileId } from "@freecorps/
 export { BLOB_KEEP_BYTES, BLOBS_DDL, BLOBS_NEW, type BlobBacklog } from "./blobs.ts";
 export * from "./blob-bodies.ts";
 export * from "./files.ts";
+export { isStorageId } from "./storage-ids.ts";
 export type * from "./actionFiles.ts";
 export type * from "./actionBrowser.ts";
 export {

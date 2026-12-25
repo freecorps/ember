@@ -24,12 +24,11 @@ const B64_LOOKUP = (() => {
 
 const B64_CODES = Uint8Array.from(B64, (c) => c.charCodeAt(0));
 const B64_URL_CODES = Uint8Array.from(B64_URL, (c) => c.charCodeAt(0));
-/** Base64 is ASCII, so valid UTF-8: the platform decoder turns the char codes into the string natively. */
+/** Base64 is ASCII, so valid UTF-8: the platform decoder, where there is one, turns the char codes into the string natively. */
 const ascii = typeof TextDecoder === "function" ? new TextDecoder() : undefined;
 
 /** Standard base64 (with padding). `url` = base64url without padding. Pure JS: no Buffer/btoa. */
 export function bytesToBase64(bytes: Uint8Array, url = false): string {
-  if (!ascii) return bytesToBase64Concat(bytes, url);
   const A = url ? B64_URL_CODES : B64_CODES;
   const len = bytes.length;
   const rest = len % 3;
@@ -59,27 +58,8 @@ export function bytesToBase64(bytes: Uint8Array, url = false): string {
     out[o++] = A[(n >> 6) & 63]!;
     if (!url) out[o++] = 61;
   }
-  return ascii.decode(o === out.length ? out : out.subarray(0, o));
-}
-
-/** `bytesToBase64` where the platform has no TextDecoder. */
-function bytesToBase64Concat(bytes: Uint8Array, url: boolean): string {
-  const A = url ? B64_URL : B64;
-  let out = "";
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out += A[n >> 18]! + A[(n >> 12) & 63]! + A[(n >> 6) & 63]! + A[n & 63]!;
-  }
-  const rest = bytes.length - i;
-  if (rest === 1) {
-    const n = bytes[i]! << 16;
-    out += A[n >> 18]! + A[(n >> 12) & 63]! + (url ? "" : "==");
-  } else if (rest === 2) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-    out += A[n >> 18]! + A[(n >> 12) & 63]! + A[(n >> 6) & 63]! + (url ? "" : "=");
-  }
-  return out;
+  const codes = out.subarray(0, o);
+  return ascii ? ascii.decode(codes) : codes.reduce((s, c) => s + String.fromCharCode(c), "");
 }
 
 /** Either alphabet, padding optional (trailing `=` only). */

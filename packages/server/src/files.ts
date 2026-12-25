@@ -14,9 +14,9 @@ import type { BlobUrls } from "./blob-bodies.ts";
 import type { BlobBacklog } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError, type EmberErrorCode } from "./errors.ts";
-import { isConvexId } from "./foreignIds.ts";
 import { ulid } from "./ids.ts";
 import { base64, encodeKeyPath, hexToBytes, hmacSha256, hex, presignUrl, type SigV4Credentials } from "./sigv4.ts";
+import { isStorageId, STORAGE_ID_RE } from "./storage-ids.ts";
 
 export const FILES_TABLE = "_files";
 /**
@@ -323,7 +323,6 @@ export function parseFileKey(key: string): { shard: string; kind: "f" | "t"; res
 }
 
 const SHA_RE = /^[0-9a-f]{64}$/;
-const STORAGE_ID_RE = /^_storage_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * The owner of an object key Ember writes (`f/<shard>/<sha256>`, `t/<shard>/<storageId>`), only when the key is
@@ -336,8 +335,6 @@ export function emberObjectKey(key: string): { shard: string; kind: "f" | "t" } 
   if (p.kind === "f" ? !SHA_RE.test(p.rest) || fileKey(p.shard, p.rest) !== key : !STORAGE_ID_RE.test(p.rest) || tmpKey(p.shard, p.rest) !== key) return null;
   return { shard: p.shard, kind: p.kind };
 }
-/** An Ember storage id, or a Convex one an import kept (its `_files` row has the original id). */
-export const isStorageId = (x: unknown): x is string => typeof x === "string" && (STORAGE_ID_RE.test(x) || isConvexId(x));
 
 /** @internal */
 export function randomToken(): string {

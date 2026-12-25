@@ -1,6 +1,6 @@
 // PR 2A's faster encoders against what they replaced: the same bytes, the same values.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { base64ToBytes, bytesToBase64, encodeJson, encodeJsonStable, fromJSONValue, parseValue } from "../src/json.ts";
 import { encodeWithDocs, rowDiffJson } from "../src/rowdiff.ts";
 import { valueSize } from "../src/sql.ts";
@@ -75,6 +75,22 @@ function randomValue(r: () => number, depth: number): unknown {
 }
 
 describe("encoders: identical to the ones they replaced", () => {
+  it("bytesToBase64 where the platform has no TextDecoder", async () => {
+    vi.stubGlobal("TextDecoder", undefined);
+    vi.resetModules();
+    try {
+      const { bytesToBase64: bare } = await import("../src/json.ts");
+      const r = prng(7);
+      for (const n of [0, 1, 2, 3, 4, 5, 64, 10_000]) {
+        const b = Uint8Array.from({ length: n }, () => Math.floor(r() * 256));
+        for (const url of [false, true]) expect(bare(b, url)).toBe(refBase64(b, url));
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
   it("bytesToBase64 (both alphabets, every length up to 64, large inputs) and its inverse", () => {
     const r = prng(3);
     for (let n = 0; n < 64; n++) {

@@ -389,9 +389,6 @@ function make<V = GenericValidator>(shape: Shape, parts?: Parts, isOptional: Opt
 
 const object = <V = GenericValidator>(fields: PropertyValidators, isOptional?: Optionality): V => make(objectShape(fields), { fields: Object.freeze({ ...fields }) }, isOptional);
 
-/** The members of a union, and those of the unions in it; any other shape alone. */
-const membersOf = (shape: Shape): Shape[] => (shape.kind === "union" ? shape.members.flatMap(membersOf) : [shape]);
-
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function objectShape(fields: PropertyValidators): Shape {
@@ -435,10 +432,6 @@ export const v = {
   object: <F extends PropertyValidators>(fields: F): ObjectValidator<F> => object(fields),
   union: <const Vs extends GenericValidator[]>(...members: Vs): VUnion<Infer<Vs[number]>, Vs> => {
     if (!members.length) throw new Error("v.union() needs at least one member");
-    const kinds = members.flatMap((m) => membersOf(m.shape)).map((m) => m.kind);
-    if (kinds.includes("blob") && kinds.some((k) => k !== "blob" && k !== "null")) {
-      throw new Error("v.union(): a v.blob() goes with v.null() only (beside another type, nothing says whether a string or an object is a body)");
-    }
     return make({ kind: "union", members: members.map((m) => m.shape) }, { members: Object.freeze([...members]) });
   },
   /** Optional field (keeps the inner validator's description and `.default()`). */
