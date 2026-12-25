@@ -541,7 +541,10 @@ test("the other entries bundle nothing of /convex; an app that uses only its dat
     const r = await esbuild.build({ stdin: { contents, resolveDir: fileURLToPath(new URL("..", import.meta.url)), loader: "ts" }, bundle: true, write: false, format: "esm", conditions: ["@freecorps/ember-source"], external: ["react"], metafile: true, logLevel: "silent" });
     return Object.values(r.metafile.outputs).flatMap((o) => Object.entries(o.inputs).flatMap(([f, i]) => (i.bytesInOutput ? [f] : [])));
   };
-  for (const entry of ["index", "react"]) expect((await inputs(`export * from "./src/${entry}.ts"`)).filter((f) => /src\/convex/.test(f))).toEqual([]);
+  for (const entry of ["index", "react"]) expect((await inputs(`export * from "./src/${entry}.ts"`)).filter((f) => /src\/convex|packages\/e2ee|\.\.\/e2ee/.test(f))).toEqual([]);
+  const sealed = await inputs('export * from "./src/e2ee.ts"');
+  expect(sealed.some((f) => /\.\.\/e2ee\/src/.test(f))).toBe(true);
+  expect(sealed.filter((f) => /src\/convex|node_modules\/(\.bun\/)?(ai|@ai-sdk)/.test(f))).toEqual([]);
   const data = await inputs('export { agent, createThread, docsToModelMessages, getThreadMetadata, listMessages, listUIMessages, saveMessage, saveMessages, toUIMessages, updateThreadMetadata, vMessageDoc } from "./src/convex.ts"');
   expect(data.filter((f) => /src\/convex/.test(f)).length).toBeGreaterThan(1);
   expect(data.filter((f) => /node_modules|convex\/(agent|generate|steps|tools|mock)\.ts/.test(f))).toEqual([]);

@@ -7,6 +7,7 @@ import type { DashboardTheme, EmbedContext, EmbedErrorInfo } from "./protocol.ts
 
 /** The parts of `window` the SDK uses (tests pass a fake pair of windows). */
 export interface SdkWindow {
+  readonly origin?: string;
   readonly parent: { postMessage(message: unknown, targetOrigin: string): void };
   addEventListener(type: "message", listener: (event: { data: unknown; origin: string; source: unknown }) => void): void;
   removeEventListener(type: "message", listener: (event: { data: unknown; origin: string; source: unknown }) => void): void;
@@ -98,7 +99,7 @@ export function emberDashboardSdk(): DashboardSdk {
     const applyTheme = options.applyTheme !== false;
     const queryTimeout = options.queryTimeoutMs ?? 30_000;
     let hostOrigin: string | null = null;
-    let closed = false;
+    let closed: string | null = null;
     let theme: DashboardTheme | null = null;
     let seq = 0;
     let lastHeight = -1;
@@ -207,7 +208,7 @@ export function emberDashboardSdk(): DashboardSdk {
 
     const request = <T>(op: "query" | "mutate" | "action", name: string, args: Record<string, unknown> = {}): Promise<T> =>
       new Promise<T>((resolve, reject) => {
-        if (closed) return reject(new DashboardError({ code: "disconnected", message: "the bridge is closed" }));
+        if (closed) return reject(new DashboardError({ code: "disconnected", message: closed }));
         if (typeof name !== "string" || !name) return reject(new DashboardError({ code: "bad_request", message: "name: a function name (dashboard:threads)" }));
         if (!args || typeof args !== "object" || Array.isArray(args)) return reject(new DashboardError({ code: "bad_request", message: "args must be an object" }));
         // A snapshot now: what is sent is the args as they were at the call (a request may wait for the handshake),
@@ -226,7 +227,7 @@ export function emberDashboardSdk(): DashboardSdk {
     let observer: { disconnect(): void } | null = null;
     function shut(why: string) {
       if (closed) return;
-      closed = true;
+      closed = why;
       win.removeEventListener("message", onMessage);
       if (helloTimer !== undefined) win.clearTimeout(helloTimer);
       observer?.disconnect();
@@ -234,7 +235,11 @@ export function emberDashboardSdk(): DashboardSdk {
       for (const id of [...pending.keys()]) settle(id)?.reject(new DashboardError({ code: "disconnected", message: why }));
       rejectContext(new DashboardError({ code: "disconnected", message: why }));
     }
-    hello();
+    // The dashboard shows the page in a sandbox: its origin is opaque. With any other origin this is the page at its
+    // route's own URL, on the app's origin, without the policy the runtime sends: whoever framed it is not the
+    // dashboard, and what it would answer must not reach the page.
+    if (win.origin !== undefined && win.origin !== "null") shut("the page is not in the dashboard's sandbox");
+    else hello();
 
     const height = (h?: number) => {
       const root = win.document?.documentElement;
@@ -243,7 +248,7 @@ export function emberDashboardSdk(): DashboardSdk {
       lastHeight = n;
       post({ type: "resize", height: n });
     };
-    if (options.autoResize !== false && win.ResizeObserver && win.document?.documentElement) {
+    if (!closed && options.autoResize !== false && win.ResizeObserver && win.document?.documentElement) {
       const o = new win.ResizeObserver(() => height());
       o.observe(win.document.body ?? win.document.documentElement);
       observer = o;

@@ -25,6 +25,7 @@ import {
   type ApiFromModules,
   type FileMetadata,
 } from "@freecorps/ember-server";
+import { STORED_FILE_POLICY } from "@freecorps/ember-server";
 import { emberTest } from "../src/index.ts";
 import { convexTest } from "../src/convex-test.ts";
 
@@ -171,11 +172,16 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(url).toMatch(/^http:\/\/ember\.test\/api\/storage\/get\?/);
     const res = await t.fetch(url);
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe("text/markdown");
+    // As the runtime serves it: the type is the uploader's, so what is not on the list of shown types is a download.
+    expect(Object.fromEntries(res.headers)).toMatchObject({ "content-type": "text/markdown", "content-disposition": "attachment", ...STORED_FILE_POLICY });
     expect(await res.text()).toBe("body");
     const dl = await t.fetch((await t.action(api.files.url, { id, download: "notes.md" }))!);
     expect(dl.headers.get("content-disposition")).toContain("notes.md");
-    expect((await t.fetch(url.replace(/sig=[^&]+/, "sig=00"))).status).toBe(403);
+    const refused = await t.fetch(url.replace(/sig=[^&]+/, "sig=00"));
+    expect(refused.status).toBe(403);
+    expect(Object.fromEntries(refused.headers)).toMatchObject(STORED_FILE_POLICY);
+    const text = await t.action(api.files.store, { text: "shown", contentType: "text/plain" });
+    expect((await t.fetch((await t.action(api.files.url, { id: text }))!)).headers.get("content-disposition")).toBeNull();
     await t.advance(8 * 24 * 3600_000);
     expect((await t.fetch(url)).status).toBe(403);
   });

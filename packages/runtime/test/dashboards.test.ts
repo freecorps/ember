@@ -122,6 +122,26 @@ describe("dashboards (admin API)", () => {
     expect((await SELF.fetch("http://ember/api/_ember/dashboards/embed?dashboard=tally&route=%2Fdashboard%2Fpage", { method: "POST", headers: { authorization: "Bearer admin-secret" } })).status).toBe(405);
   });
 
+  it("an embed page at its own public URL has a policy by default: sandboxed, in nobody's frame", async () => {
+    const policy = async (path: string) => {
+      const r = await SELF.fetch(`http://ember${path}`);
+      await r.arrayBuffer();
+      return [r.status, r.headers.get("content-security-policy")];
+    };
+    const ours = "sandbox allow-scripts; frame-ancestors 'none'";
+    expect(await policy("/tally/dashboard/page")).toEqual([200, ours]);
+    expect(await policy("/tally/dashboard/empty")).toEqual([204, ours]);
+    // A policy that does not say who may frame the page stays, beside ours; one that does is the author's decision.
+    expect(await policy("/tally/dashboard/partial")).toEqual([200, `default-src 'none', ${ours}`]);
+    expect(await policy("/tally/dashboard/own")).toEqual([200, "sandbox allow-scripts; Frame-Ancestors https://dash.example"]);
+    // A route behind a prefix serves the page for an escaped spelling of its path too, and other paths without it.
+    expect(await policy("/tally/dashboard/files/page")).toEqual([200, ours]);
+    expect(await policy("/tally/dashboard/files/p%61ge")).toEqual([200, ours]);
+    expect(await policy("/tally/dashboard/files/other")).toEqual([200, null]);
+    // The app's own route at the path of tally's embed is no embed page.
+    expect(await policy("/tally/dashboard/shadowed")).toEqual([200, null]);
+  });
+
   it("an embed page over 1 MiB is refused even when the route streams it without content-length", async () => {
     const big = await SELF.fetch(`http://ember/api/_ember/dashboards/embed?${new URLSearchParams({ dashboard: "tally", route: "/dashboard/big" })}`, { headers: { authorization: "Bearer admin-secret" } });
     expect(big.status).toBe(413);

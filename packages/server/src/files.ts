@@ -177,8 +177,11 @@ export function s3Signer(c: S3Config): FileSigner {
     },
     getUrl(key, o) {
       const u = new URL(s3ObjectUrl(c, key));
-      if (o.contentType) u.searchParams.set("response-content-type", o.contentType);
-      if (o.download) u.searchParams.set("response-content-disposition", contentDisposition(o.download));
+      // R2 answers these itself, so of the headers only these two can be chosen. Without a type in the ticket the object
+      // has the one its upload sent, which is not known here.
+      const h = storedFileHeaders(o.contentType, o.download, { scripts: true });
+      if (o.contentType) u.searchParams.set("response-content-type", h["content-type"]!);
+      if (h["content-disposition"]) u.searchParams.set("response-content-disposition", h["content-disposition"]);
       return presignUrl({ method: "GET", url: u.toString(), credentials: c.credentials, date: o.now, expiresIn: o.expiresIn });
     },
     partUrl(key, o) {
@@ -228,6 +231,47 @@ export const proxyGetSignature = (secret: string, key: string, exp: number, ct: 
 export function contentDisposition(name: string): string {
   const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+/**
+ * The types a browser may show by a stored file's URL: raster images, audio, video, PDF and plain text. None of them runs
+ * a script of its own there. Any other type (HTML, SVG, XML, a type nobody has heard of) is sent as a download.
+ */
+const INLINE_TYPES: ReadonlySet<string> = new Set([
+  ...["png", "jpeg", "jpg", "gif", "webp", "avif", "apng", "bmp", "heic", "heif", "tiff", "x-icon", "vnd.microsoft.icon"].map((x) => `image/${x}`),
+  ...["mpeg", "mp3", "mp4", "x-m4a", "aac", "ogg", "opus", "wav", "x-wav", "wave", "webm", "flac"].map((x) => `audio/${x}`),
+  ...["mp4", "x-m4v", "webm", "ogg", "quicktime"].map((x) => `video/${x}`),
+  "application/pdf",
+  "text/plain",
+]);
+/** One `type/subtype` with its parameters. A list of types, or anything else a browser could read in another way, is none. */
+const MEDIA_TYPE = /^([\w!#$&^.+-]+\/[\w!#$&^.+-]+)(?:[ \t]*;[ \t]*[\w!#$&^.+-]+=(?:[\w!#$&^.+-]+|"[\w !#$&^.+:/=-]*"))*[ \t]*;?$/;
+/** The types a browser runs as a script (every JavaScript type of the MIME Sniffing standard). */
+const SCRIPT_TYPE = /^(?:text|application)\/(?:x-)?(?:java|ecma|j|live)script[\d.]*$/;
+/** What a header's value cannot carry. */
+const NOT_IN_A_HEADER = /[^\t\x20-\x7e\x80-\xff]/;
+
+/** For every answer of a route that serves stored files, errors included. `media-src`: a video or a sound opened by its URL. */
+export const STORED_FILE_POLICY: Readonly<Record<string, string>> = Object.freeze({
+  "x-content-type-options": "nosniff",
+  "content-security-policy": "default-src 'none'; media-src 'self'; sandbox",
+});
+
+/**
+ * The headers a stored file is served with: its type was chosen by whoever uploaded it, and the page that a browser makes
+ * of it would be on the server's own origin. `download`: the name to save it under, which makes any type a download.
+ * A `<script src>` runs a download too, so a JavaScript type is not repeated, unless `scripts`: for a route whose
+ * scripts are not its users' (an app's bundles), or for an answer from another origin than the server's.
+ */
+export function storedFileHeaders(contentType: string | null | undefined, download?: string, o: { scripts?: boolean } = {}): Record<string, string> {
+  const type = (contentType ?? "").trim();
+  const essence = MEDIA_TYPE.exec(type)?.[1]?.toLowerCase();
+  const disposition = download ? contentDisposition(download) : essence && INLINE_TYPES.has(essence) ? null : "attachment";
+  return {
+    ...STORED_FILE_POLICY,
+    "content-type": essence && (o.scripts || !SCRIPT_TYPE.test(essence)) ? type : "application/octet-stream",
+    ...(disposition ? { "content-disposition": disposition } : {}),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ keys
@@ -939,7 +983,7 @@ function checkUploadOptions(o: UploadOptions): UploadOptions {
   if (typeof o !== "object" || o === null) throw err("ValidationError", "generateUploadUrl: options must be an object");
   const out: UploadOptions = {};
   if (o.contentType !== undefined) {
-    if (typeof o.contentType !== "string" || o.contentType.length > 255 || /[\r\n]/.test(o.contentType)) throw err("ValidationError", "generateUploadUrl: bad contentType");
+    if (typeof o.contentType !== "string" || o.contentType.length > 255 || NOT_IN_A_HEADER.test(o.contentType)) throw err("ValidationError", "generateUploadUrl: bad contentType");
     out.contentType = o.contentType;
   }
   if (o.size !== undefined) {

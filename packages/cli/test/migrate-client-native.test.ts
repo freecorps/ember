@@ -259,6 +259,12 @@ describe("the report", () => {
     expect(migrateClient({ cwd: r.cwd, native: true, dryRun: true }).holds!.find((h) => h.tests)!.tests).toHaveLength(12);
   });
 
+  test("ten tests are all there is to say", () => {
+    const tests = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`src/t${i}.test.tsx`, `import "./a";\nvi.mock("${COMPAT}/react", () => ({ useQuery: vi.fn() }));`]));
+    const { report } = run({ ...tests, "src/a.tsx": `${API}import { useQuery } from "${COMPAT}/react"; useQuery(api.a.b);` }, { dryRun: true });
+    expect(report.match(/^  - .*$/gm)).toEqual(Array.from({ length: 10 }, (_, i) => `  - \`src/t${i}.test.tsx\` (1 file)`));
+  });
+
   test("a mock of names that stay for another reason still imports the package", () => {
     const r = run({ "src/a.test.tsx": `import "./a";\nvi.mock("${COMPAT}/react", () => ({ useAction: vi.fn() }));`, "src/a.tsx": `import { useAction } from "${COMPAT}/react";` });
     expect(r.report).toContain("- Mocks in the app's tests, of names that nothing imports or that stay anyway:\n  - `src/a.test.tsx` (0 files)");

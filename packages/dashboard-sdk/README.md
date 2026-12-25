@@ -35,8 +35,13 @@ npm install @freecorps/ember-dashboard-sdk
    action opens the dashboard's confirmation dialog first, showing the component, the function and the args, and is
    audited as `dashboard.embed.run`. Only the functions the block lists can be called.
 
-The route is a public route like any other: serve only the static document. The data comes through the bridge, for
-the person signed in to the dashboard.
+The route is a public route like any other, on your app's origin: serve only the static document. The data comes
+through the bridge, for the person signed in to the dashboard. The runtime answers it with
+`content-security-policy: sandbox allow-scripts; frame-ancestors 'none'`, so that at its own URL the page runs apart from
+your app and no site can frame it (the dashboard shows a copy, under its own policy). A `content-security-policy` of
+yours is sent beside that one, unless it has a `frame-ancestors` of its own: then only yours is sent, and it should keep
+`sandbox allow-scripts`. `connect()` talks to nobody when the page is not in a sandbox (requests reject with
+`disconnected`).
 
 ## The page
 

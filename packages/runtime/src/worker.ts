@@ -1,4 +1,5 @@
 import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, withProjectionTables, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
@@ -1134,7 +1135,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in.
           const label = `http:${hit.route.method} ${hit.route.path ?? hit.route.pathPrefix + "*"}`;
           const identity = (await verify(bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
-          return actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
+          const res = await actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
+          return isEmbedPage(config.dashboards, hit.route, url.pathname) ? withEmbedPolicy(res) : res;
         }
       }
 
