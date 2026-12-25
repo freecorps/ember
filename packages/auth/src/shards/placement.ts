@@ -55,6 +55,21 @@ const LOCAL = new Set(["jwks", "verification"]);
 /** Models whose rows are the roots their references are placed by. */
 const ROOTS = new Set(["user", "organization"]);
 
+/** The bucket of a row whose owner is `value` (§2.2): its tag's, or bucket 0 (shard 0 at every N) for a legacy id. */
+const ofOwner = (value: unknown): number => bucketOfTag(value) ?? 0;
+/** §2.3: the bucket of a row that goes where its owner is; undefined: a root, a row of the shard that writes it, or one without an owner. */
+export function ownerBucket(model: string, data: Record<string, unknown>): number | undefined {
+  if (ROOTS.has(model) || LOCAL.has(model) || model === "rateLimit") return undefined;
+  if (BY_USER.has(model)) return ofOwner(data.userId);
+  if (BY_ORG.has(model)) return ofOwner(data.organizationId);
+  if (model === "teamMember") return ofOwner(data.teamId);
+  if (BY_REFERENCE.has(model)) return ofOwner(data.referenceId);
+  if (model === "ssoProvider") return ofOwner(data.organizationId ?? data.userId);
+  // Another plugin's model: the owner rule's fields in order (§2.3).
+  const owner = data.organizationId ?? data.referenceId ?? data.userId;
+  return owner !== undefined && owner !== null ? ofOwner(owner) : undefined;
+}
+
 const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 
 /**
@@ -83,8 +98,6 @@ export function createPlacement(o: {
     if (o.self === null) throw new Error("auth: this Auth DO is not one of the Auth shards (its name is not the instance's): it creates nothing");
     return o.self;
   };
-  /** The bucket of a row whose owner is `value` (§2.2): its tag's, or bucket 0 (shard 0 at every N) for a legacy id. */
-  const ofOwner = (value: unknown): number => bucketOfTag(value) ?? 0;
   /** A key-placed bucket on this shard, with the key's high bits (§2.3: `(v_k − v_k mod N) + X`). */
   const keyed = async (key: string): Promise<number> => keepHighBits(await place(await o.placeKey(), key), self(), n);
   /**
@@ -115,14 +128,7 @@ export function createPlacement(o: {
     // itself; until then the row's tag still names the shard that holds it.
     if (model === "rateLimit") return keyed("rl:" + String(data.key ?? ""));
     if (LOCAL.has(model)) return self();
-    if (BY_USER.has(model)) return ofOwner(data.userId);
-    if (BY_ORG.has(model)) return ofOwner(data.organizationId);
-    if (model === "teamMember") return ofOwner(data.teamId);
-    if (BY_REFERENCE.has(model)) return ofOwner(data.referenceId);
-    if (model === "ssoProvider") return ofOwner(data.organizationId ?? data.userId);
-    // Another plugin's model: the owner rule's fields in order (§2.3), else this shard.
-    const owner = data.organizationId ?? data.referenceId ?? data.userId;
-    return owner !== undefined && owner !== null ? ofOwner(owner) : randomBucketOf(self(), n);
+    return ownerBucket(model, data) ?? randomBucketOf(self(), n);
   }
 
   /**

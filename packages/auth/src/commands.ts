@@ -188,6 +188,8 @@ export interface CommandApplierDeps {
     namedBy(model: string): string[];
   };
   now?: () => number;
+  /** What a command's hooks may wait for, instead of `COMMAND_DEADLINE_MS`. `Infinity`: no timer (`./test-commands.ts`). */
+  deadlineMs?: number;
 }
 
 /**
@@ -238,7 +240,7 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 async function withinDeadline(t: Try, by: string, run: () => Promise<unknown>): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new DOMException(`the command's hooks did not finish within its deadline (${by} was running)`, "TimeoutError")), Math.max(0, t.deadline - Date.now()));
+    if (t.deadline !== Infinity) timer = setTimeout(() => reject(new DOMException(`the command's hooks did not finish within its deadline (${by} was running)`, "TimeoutError")), Math.max(0, t.deadline - Date.now()));
   });
   try {
     return await Promise.race([run(), late]);
@@ -705,8 +707,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // 2. Commit: `seen` again, the effect, `seen` written, in one transaction. At N > 1 the transaction may roll back and
     // run again (a key to reserve, a user to register): a run starts with what the others left of the hooks' time, and
     // nothing of a run before it counts, nor writes.
-    let t = newTry(commandsTest.deadlineMs ?? COMMAND_DEADLINE_MS);
-    let left = commandsTest.deadlineMs ?? COMMAND_DEADLINE_MS;
+    let left = commandsTest.deadlineMs ?? deps.deadlineMs ?? COMMAND_DEADLINE_MS;
+    let t = newTry(left);
     const committed = async (): Promise<Stored> => {
       t.dead = true;
       const run = (t = newTry(left));

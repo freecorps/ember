@@ -21,6 +21,11 @@ import { isValidShardName } from "./config.ts";
 import { enqueueReplica, REPLICATION_TARGETS, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
 import type { AppSyncShard } from "./auth-sync-out.ts";
 
+// The entry `@freecorps/ember-runtime/auth-replicas` is for `@freecorps/ember-auth/test` (#242), whose test sends commands and
+// answers `ctx.authAdmin` as the shard does. Internal: not part of the package's API.
+export { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
+export { cmdBackoff, cmdFailedLine, cmdKeysAt, cmdNextAt, cmdPairs, cmdResolveKeys, cmdSendPair, cmdTablesExist, type AuthCommandAnswer, type AuthCommandSend } from "./auth-commands.ts";
+
 const META = "_ember_replication_meta";
 
 /** One replicated Better Auth model: the replica table plus how to read it in the Auth DO. */
