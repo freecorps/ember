@@ -1,9 +1,11 @@
 // What goes on beside a hash that becomes synchronous, though the call that started it is over, or does not say so (#722): what an
 // awaited call leaves behind, an object that has another name, a callback that gives a value, a member that came by a spread, a file
 // outside of the app, a constructor, a tag, a `toString`, a handler, a getter by `Object.defineProperty`.
+import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { app, compare, HEAD } from "./migrate-app.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
+import { missedNames } from "./references-check.ts";
 
 /** What makes a line of a list, and code that calls it: long, and all of it over when it gives its text. */
 const LINE = `interface Format { mark: string; guards: boolean }
@@ -489,6 +491,88 @@ const PLAIN_NONE: readonly Row[] = [
   ...KICK("under a name by a text", `const kick = () => ({ n: 1, "later"() { return mark(shelf); } }) as { n: number };`),
   ...KICK("one that comes by the first parameter, or the second", `const pair = (a: any, b: any) => { const o = { it_I: a ?? b }; return o; }; const kick = () => { const g = async () => { await null; shelf.at = "never"; }; const a = pair(g, null); const b = pair(null, g); return { a, b: b.it_I }; };`),
 ];
+/** A desk that may have a `go`, which its type says or not, and another whose `go` is found: the first is not found by the second. */
+const DESK_OF = (deskOf: string, call = `const d = deskOf(${LATE}); d.go_I?.();`, go = "() => void", pre = ""): string =>
+  `interface Desk_I { name: string; go_I?: ${go} } const noop = () => {}; const other: Desk_I = { name: "q", go_I: noop }; ${pre} ${deskOf} const kick = () => { ${call} return other.name.length; };`;
+/** `base` got its `put`, which has a `this`, in such a way. */
+const PUT_OF = (baseOf: string, of = "baseOf(put)", pre = ""): string =>
+  STOPS(`const base = ${of}; const own = { ...base, f_I: ${LATE} }; own.put_I?.();`, `function put(this: any) { c.signal.onabort = this.f_I; } interface Base_I { n: number; put_I?: () => void } const noop = () => {}; const other: Base_I = { n: 1, put_I: noop }; void other; ${pre} ${baseOf}`);
+const THEN = `"then"(this: any, r: (n: number) => void) { this.f_I?.(); r(1); }`;
+const OWN_CTX = `{ ..._ctx, ${THEN} } as ActionCtx`;
+const PUT_THEN = `function (this: any, r: (n: number) => void) { this.f_I?.(); r(1); }`;
+const CTX_KICK = `const kick = () => ({ ..._ctx, f_I: ${LATE} }) as unknown as { n: number };`;
+const TOUR = `interface Tour_I { stops: Map<string, number>; notes: { id: string }[]; at?: Date } const tourOf = (ctx: object): Tour_I => { const t = (ctx as { tour_I?: Tour_I }).tour_I; if (!t) throw new Error("no tour"); return t; };`;
+const TOURS = `const tour = tourOf(own); let n = 0; for (const [id, at] of tour.stops) { n += at; tour.notes.push({ id }); }`;
+const NEW_TOUR = `tour_I: { stops: new Map([["a", 1]]), notes: [] as { id: string }[] }`;
+/** One of the functions that a member may be is found, and another is not. */
+const FOUND: readonly Row[] = [
+  ...KICK("a member that may be there", DESK_OF("const deskOf = (f?: () => void): Desk_I => ({ name: \"a\", go_I: f });")),
+  ...KICK("a member that may be there, by a `const`", DESK_OF("const deskOf = (f?: () => void): Desk_I => { const g = f; return { name: \"a\", go_I: g }; };")),
+  ...KICK("a member of any type", DESK_OF("const deskOf = (f: any): Desk_I => ({ name: \"a\", go_I: f });")),
+  ...KICK("a member of no known type", DESK_OF("const deskOf = (f: unknown): Desk_I => ({ name: \"a\", go_I: f as undefined });")),
+  ...KICK("a member out of options", DESK_OF("const deskOf = (o: { done?: () => void }): Desk_I => ({ name: \"a\", go_I: o.done });", `const d = deskOf({ done: ${LATE} }); d.go_I?.();`)),
+  ...KICK("a member or null", DESK_OF("const deskOf = (f: (() => void) | null): { go_I: (() => void) | null } => ({ go_I: f });")),
+  ...KICK("a member that is cast to never", DESK_OF("const deskOf = (f: () => void): Desk_I => ({ name: \"a\", go_I: f as never });")),
+  ...KICK("a member of a type that the caller gives", DESK_OF("const deskOf = <F>(f: F): { go_I: F } => ({ go_I: f });")),
+  ...KICK("what is spread got one that may be there", PUT_OF("const baseOf = (f?: () => void): Base_I => ({ n: 1, put_I: f });")),
+  ...KICK("what is spread got one of any type", PUT_OF("const baseOf = (f: any): Base_I => ({ n: 1, put_I: f });")),
+  ...KICK("what is spread got one by a parameter property", PUT_OF("class Base2_I { n = 1; constructor(public put_I?: () => void) {} }", "new Base2_I(put)")),
+  ...KICK("what is spread got one, as a `ctx`", PUT_OF("const baseOf = (f?: () => void) => ({ ..._ctx, put_I: f });")),
+  ...KICK("what a caller gives as a `ctx` got one", STOPS("const own = add(ctxOf(put)); own.put_I?.();", `function put(this: any) { c.signal.onabort = this.f_I; } const noop = () => {}; const other: { put_I?: () => void } = { put_I: noop }; void other; const ctxOf = (f?: () => void) => ({ ..._ctx, put_I: f }); const add = <C extends ActionCtx>(ctx: C) => ({ ...ctx, f_I: ${LATE} });`)),
+];
+const FOUND_NONE: readonly Row[] = [
+  ...KICK("a member that is a function or not, each found", `const deskOf = (n: number) => ({ n, go_I: n > 1 ? () => 1 : undefined }); const kick = () => { const d = deskOf(2); return d.go_I?.(); };`),
+  ...KICK("a member of any type that is not called", `interface Desk_I { name: string; of_I?: unknown } const deskOf = (of: unknown): Desk_I => ({ name: "a", of_I: of }); const kick = () => { const d = deskOf(2); return d.name.length; };`),
+];
+/** What an object has: its type does not say, so where it comes from is to be seen. */
+const SEEN: readonly Row[] = [
+  ...KICK("a getter of what a `Proxy` is over gets the `Proxy`", STOPS("own.n_I;", "const base = { get n_I() { c.signal.onabort = (this as any).f_I; return 1; } };").replace("const kick = () => { ", `const kick = () => { const f = ${LATE}; const own = new Proxy(base, { get(t, k, r) { if (k === "f_I") return f; return Reflect.get(t, k, r); } }); `)),
+  ...KICK("a getter that no type has gets the `Proxy`", STOPS("own.n_I;", "const base = { n: 1, get n_I() { c.signal.onabort = (this as any).f_I; return 1; } } as { n: number };").replace("const kick = () => { ", `const kick = () => { const f = ${LATE}; const own = new Proxy(base, { get(t, k, r) { if (k === "f_I") return f; return Reflect.get(t, k, r); } }); `)),
+  ...KICK("a `then` that no type has, in what is spread", `const base = { n: 1, ${THEN} } as { n: number }; const kick = () => ({ ...base, f_I: ${LATE} }) as { n: number };`),
+  ...KICK("a `then` that no type has, in what a caller gives as a `ctx`", `const add = <C extends ActionCtx>(ctx: C) => ({ ...ctx, f_I: ${LATE} }); const kick = () => add(${OWN_CTX}) as unknown as { n: number };`),
+  ...KICK("a `then` that no type has, in what a `Proxy` is over", `const base = { n: 1, ${THEN} } as { n: number }; const kick = () => { const f = ${LATE}; return new Proxy(base, { get(t, k, r) { if (k === "f_I") return f; return Reflect.get(t, k, r); } }) as { n: number }; };`),
+  ...KICK("a method of the language has it by `this`", STOPS(`const own = { length: 1, 0: ${LATE}, each_I: Array.prototype.forEach }; own.each_I((f: any) => { c.signal.onabort = f; });`)),
+  ...KICK("an object of the app that is typed as a `ctx`", `const mine: ActionCtx = ${OWN_CTX}; const kick = () => ({ ...mine, f_I: ${LATE} }) as unknown as { n: number };`),
+  ...KICK("a `ctx` out of a map", `const kept = new Map<string, ActionCtx>([["a", ${OWN_CTX}]]); const kick = () => ({ ...kept.get("a")!, f_I: ${LATE} }) as unknown as { n: number };`),
+  ...KICK("a `ctx` or another, by a caller", `const add = (ctx: ActionCtx) => ({ ...ctx, f_I: ${LATE} }) as unknown as { n: number }; const kick = () => { void add(_ctx).n; return add(${OWN_CTX}); };`),
+  ...KICK("a handler's `ctx` gets a `then`", `(_ctx as any).then = ${PUT_THEN}; ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` gets a `then` by a text", `(_ctx as any)["then"] = ${PUT_THEN}; ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` gets a `then` by another name", `const o: any = _ctx; o.then = ${PUT_THEN}; ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` gets a `then` in a helper", `const put = (o: any) => { o.then = then; }; const then = ${PUT_THEN}; put(_ctx); ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` gets a `then` in a helper, by a pattern", `const put = ({ ctx }: { ctx: any }) => { ctx.then = then; }; const then = ${PUT_THEN}; put({ ctx: _ctx }); ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` gets a `then` of another object", `const more = () => ({ ${THEN} }); Object.assign(_ctx, more()); ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` gets a method that has it by `this`", STOPS(`const own: any = { ..._ctx, f_I: ${LATE} }; own.go_I();`, "(_ctx as any).go_I = function (this: any) { c.signal.onabort = this.f_I; };")),
+  ...KICK("a handler's `ctx` is another", `_ctx = ${OWN_CTX}; ${CTX_KICK}`),
+  ...KICK("a handler's `ctx` is another, by a pattern", `[_ctx] = [${OWN_CTX}]; ${CTX_KICK}`),
+  ...KICK("the `ctx` of a helper is another", `const add = (ctx: ActionCtx) => { ctx = { ...ctx, ${THEN} } as ActionCtx; return { ...ctx, f_I: ${LATE} } as unknown as { n: number }; }; const kick = () => add(_ctx);`),
+  ...KICK("a plain object that gets a `then` later", `const base: { n: number } = { n: 1 }; Object.assign(base, { ${THEN} }); const kick = () => ({ ...base, f_I: ${LATE} }) as { n: number };`),
+  ...KICK("a plain object that a helper gives a `then`", `const put = (o: any) => { o.then = function (this: any, r: (n: number) => void) { this.f_I?.(); r(1); }; }; const base: { n: number } = { n: 1 }; put(base); const kick = () => ({ ...base, f_I: ${LATE} }) as { n: number };`),
+  ...KICK("the key of a `Map`", STOPS(`const seen = new Map<any, number>(); const own = { f_I: ${LATE} }; seen.set(own, 1); for (const k of seen.keys()) c.signal.onabort = k.f_I;`)),
+  ...KICK("the value of a `WeakMap`", STOPS(`const own = { f_I: ${LATE} }; seen.set(_ctx, own); c.signal.onabort = seen.get(_ctx).f_I;`, "const seen = new WeakMap<object, any>();")),
+  ...KICK("the key of a class of the app that is called `WeakMap`", STOPS(`const own = { f_I: ${LATE} }; seen.set(own, 1);`, "class WeakMap { set(k: any, _n: number) { c.signal.onabort = k.f_I; } } const seen = new WeakMap();")),
+  ...KICK("the key of one that extends `WeakMap`", STOPS(`const own = { f_I: ${LATE} }; seen.set(own, 1);`, "class Seen_I extends WeakMap<object, number> { set(k: any, n: number) { c.signal.onabort = k.f_I; return super.set(k, n); } } const seen = new Seen_I();")),
+  ...KICK("the key of a `WeakMap` whose method is another's", STOPS(`const own = { f_I: ${LATE} }; seen.set(own, 1);`, "const seen = new WeakMap<object, number>(); (seen as any).set = (k: any) => { c.signal.onabort = k.f_I; };")),
+  ...KICK("the key of a `WeakMap`, or of another", STOPS(`const own = { f_I: ${LATE} }; seen.set(own, 1);`, "let seen: { set(k: any, n: number): unknown } = new WeakMap<object, number>(); seen = { set: (k: any) => { c.signal.onabort = k.f_I; } };")),
+  ...KICK("it is put under a name of data later", `${TOUR} const kick = () => { const own = { ..._ctx, ${NEW_TOUR} }; const tour: any = tourOf(own); void tour; (own as any).tour_I = ${LATE}; (tourOf(own) as any)(); return 1; };`),
+  ...KICK("a helper puts it under a name of data", `${TOUR} const put = (own: any, f: unknown) => { own.tour_I = f; }; const kick = () => { const own = { ..._ctx, ${NEW_TOUR} }; put(own, ${LATE}); (tourOf(own) as any)(); return 1; };`),
+  ...KICK("it is put in a list under a name of data", `${TOUR} const kick = () => { const own = { ..._ctx, ${NEW_TOUR} }; const tour = tourOf(own); tour.notes.push((${LATE}) as any); (tour.notes[0] as any)(); return 1; };`),
+  ...KICK("the object is under a name of data", `${TOUR} const kick = () => { const own: any = { ..._ctx, f_I: ${LATE} }; own.tour_I = own; (tourOf(own) as any).f_I(); return 1; };`),
+  ...KICK("a getter under a name of data", STOPS(`const own = { ..._ctx, f_I: ${LATE}, get tour_I(): any { c.signal.onabort = this.f_I; return { stops: new Map(), notes: [] }; } }; void tourOf(own).stops;`, TOUR)),
+  ...KICK("it is under a name that is not known", `${TOUR} const kick = () => { const k: string = "tour_I"; const own: any = { ..._ctx, [k]: ${LATE} }; (tourOf(own) as any)(); return 1; };`),
+  ...KICK("a type under another name that has a function", `const kick = () => { const own: any = { ..._ctx }; own.f_I = ${LATE}; own.tour_I = { go: own.f_I }; const t = (own as { tour_I: { go: () => void } }).tour_I; t.go(); return 1; };`),
+];
+const SEEN_NONE: readonly Row[] = [
+  ...KICK("a handler's `ctx` is spread", `const kick = () => ({ ..._ctx, ${OVER} }).later;`),
+  ...KICK("a handler's `ctx` is spread by a helper", `const add = <C extends ActionCtx>(ctx: C, by: string) => ({ ...ctx, by, ${OVER} }); const kick = () => add(_ctx, "a").later;`),
+  ...KICK("a handler's `ctx` is spread by a helper of a helper", `const add = (ctx: ActionCtx, { by }: { by: string }) => ({ ...ctx, by, ${OVER} }); const to = (ctx: ActionCtx) => { const own = add(ctx, { by: "a" }); return own; }; const kick = () => to(_ctx).later;`),
+  ...KICK("a handler's `ctx` got data", `const mark2 = (ctx: ActionCtx) => { (ctx as any).tour_I = { n: 1 }; (ctx as any).tour_I.n += 1; }; const kick = () => { mark2(_ctx); return { ..._ctx, ${OVER} }.later; };`),
+  ...KICK("a handler's `ctx` comes by a pattern", `const add = ({ ctx, by }: { ctx: ActionCtx; by: string }) => ({ ...ctx, by, ${OVER} }); const kick = () => add({ ctx: _ctx, by: "a" }).later;`),
+  ...KICK("a plain object is spread by a helper", `const add = (base: { n: number }) => ({ ...base, ${OVER} }); const kick = () => { const base = { n: 1 }; return add(base).later; };`),
+  ...KICK("the key of a `WeakMap`", `const seen = new WeakMap<object, number>(); const kick = () => { const own = { ..._ctx, ${OVER} }; if (!seen.has(own)) seen.set(own, 1); const n = seen.get(own); seen.delete(own); return { n, later: own.later }; };`),
+  ...KICK("the key of a `WeakMap`, in a helper", `const seen = new WeakMap<object, Map<string, number>>(); const seenOf = (ctx: object) => { const hit = seen.get(ctx); if (hit) return hit; const made = new Map<string, number>(); seen.set(ctx, made); return made; }; const kick = () => { const own = { ..._ctx, ${OVER} }; seenOf(own).set("a", 1); return { n: seenOf(own).size, later: own.later }; };`),
+  ...KICK("data under another name", `${TOUR} const kick = () => { const base = { ..._ctx, ${NEW_TOUR} }; const own = { ...(base as ActionCtx), ${OVER} }; ${TOURS} return { n, later: own.later }; };`),
+  ...KICK("data under another name, or nothing", `${TOUR} const kick = () => { const own = { ..._ctx, ${OVER} }; const t = (own as { tour_I?: Tour_I }).tour_I; return { n: t ? t.notes.length : 0, later: own.later }; };`),
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -506,6 +590,8 @@ describe.each([
   ["defined", all("a getter by `defineProperty`", DEFINES, DEFINES_NONE)],
   ["loose", all("a function that may be called", LOOSE, LOOSE_NONE)],
   ["plain", all("an object that has it", PLAIN, PLAIN_NONE)],
+  ["found", all("a member whose function is not found", FOUND, FOUND_NONE)],
+  ["seen", all("where it comes from", SEEN, SEEN_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
@@ -514,6 +600,12 @@ describe.each([
     a = await app(`races-left-${which.replace(" ", "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
+  // (`Uses` asks the index for every use of a name.)
+  it("the index of uses has each use of a name that TypeScript finds", () => {
+    const { missed, checked } = missedNames(join(a.dir, "convex"));
+    expect(missed).toEqual([]);
+    expect(checked).toBeGreaterThan(cases.length);
+  }, 60_000);
   it.each(cases.map(([what, , isItem], i) => [what, i, isItem] as const))("%s", (_, i, isItem) => {
     expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
     expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);

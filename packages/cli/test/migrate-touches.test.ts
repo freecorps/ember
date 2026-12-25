@@ -529,7 +529,8 @@ describe("what has no effect converts, with nothing to say", () => {
     ["", {}, []],
     // (`String(e)`, of whatever is caught: one of those texts may be its own. So may an accessor be an entry's.)
     [", in an app that has accessors, iterators and texts of its own", { "noise.ts": NOISE }, ["an error", "the entries of a record", "a part of a row, printed"]],
-    [", in an app that has a `Proxy`, and objects that are given members by a descriptor", { "trapped.ts": TRAPPED }, ["an error"]],
+    // (`t[k] = v`, of a `t` and a `v` of type `any`, may be the `plus` of what it makes.)
+    [", in an app that has a `Proxy`, and objects that are given members by a descriptor", { "trapped.ts": TRAPPED }, ["an error", "an object that it makes"]],
   ] as Array<[string, Files, string[]]>)("all of them%s", (_, more, except) => {
     const r = migrateFiles(files(more));
     const names = Object.keys(STILL);

@@ -18,6 +18,7 @@ import { dbArgs, dbTable } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { Knots } from "./knots.ts";
 import { ChangedParts } from "./parts.ts";
+import { Sources } from "./sources.ts";
 import { allGiven, type Given, Uses } from "./uses.ts";
 
 const ALL = "*";
@@ -230,7 +231,8 @@ export class Database {
   constructor(a: Analysis) {
     this.a = a;
     this.changedParts = new ChangedParts(a, (n, p) => [...this.outline(n).changes.keys()].some((d) => ownerOf(d) === p), (e) => this.targets(e), (e) => isValue(a.checker.getTypeAtLocation(e)));
-    this.uses = new Uses(a, { targetsOf: (x) => (a.promiseStatic(x) ? undefined : this.targets(x.expression)), isProxy: (e) => this.isProxy(e), membersOf: (e, isSpread) => this.membersOf(e, isSpread) });
+    const sources = new Sources(a, { codeOf: (e) => this.codeAt(e), isValue: (e) => isValue(a.checker.getTypeAtLocation(e)), isProxy: (e) => this.isProxy(e) });
+    this.uses = new Uses(a, { targetsOf: (x) => (a.promiseStatic(x) ? undefined : this.targets(x.expression)), isProxy: (e) => this.isProxy(e), codeOf: (e) => this.codeAt(e), isSeen: (e) => sources.isSeen(e), isData: (t) => this.hasNoCode(t), isWeakMap: (e) => this.isWeakMap(e) });
   }
 
   /** What `n` does as it runs, with the functions it calls, and the triggers of what it writes. */
@@ -389,40 +391,43 @@ export class Database {
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
     return init ? to(init) : this.addMembers(x, out) ? out : lost();
   }
-  /** `Calls.membersOf` (uses.ts). None, of what Convex or the language gives. */
-  private membersOf(given: ts.Expression, isSpread: boolean): readonly ts.Node[] | undefined {
-    const { checker } = this.a;
+  /** The functions of the app that the value `given` may be: none, of what Convex or the language gives. Undefined: there may be another. */
+  private codeAt(given: ts.Expression): readonly ts.Node[] | undefined {
     const e = skipOuter(given);
-    const t = checker.getTypeAtLocation(e);
-    const mayBeCode = (x: ts.Type): boolean => !isValue(x) && partsOf(x).some((y) => isOpen(y) || y.getCallSignatures().length > 0 || y.getConstructSignatures().length > 0);
-    if (this.a.ctxPath(e) || (!isSpread && !mayBeCode(t))) return [];
-    if (!isSpread) {
-      const { fs, ds, isOpen: isLost } = this.functionsIn(e);
-      if (!isLost && !ds.size) return [...fs];
-      const d = ts.isPropertyAccessExpression(e) ? this.a.declOf(e.name) : undefined; // (`Date.now`)
-      return d && this.isLibrary(d) && this.isLibrary(this.a.declOf((e as ts.PropertyAccessExpression).expression)) ? [] : undefined;
-    }
-    const out: ts.Node[] = [];
-    for (const y of partsOf(t).filter((x) => !isValue(x))) {
-      const of = checker.getApparentType(y);
-      // (Of a type that a caller gives, it has more than this says: only `C extends MutationCtx`.)
-      if ((y.flags & ts.TypeFlags.Instantiable && !of.symbol?.declarations?.every((d) => this.isOfConvex(d))) || (isOpen(of) && !this.isBare(of)) || checker.getIndexInfosOfType(of).length || checker.getPropertyOfType(of, "then")) return undefined;
-      for (const p of checker.getPropertiesOfType(of)) {
-        if (!mayBeCode(checker.getTypeOfSymbolAtLocation(p, e))) continue;
-        const all = this.isKeyed() ? undefined : this.writtenAs(p.name, of, false, undefined, (x) => !!this.a.ctxPath(x));
-        if (!all || (!all.length && !p.declarations?.every((d) => this.isOfConvex(d)))) return undefined;
-        out.push(...all);
-      }
-    }
-    return out;
+    if (this.a.ctxPath(e) || !this.mayBeCode(e)) return [];
+    const { fs, ds, isOpen: isLost } = this.functionsIn(e);
+    if (!isLost && !ds.size) return [...fs];
+    // (`Date.now`. Not `Array.prototype.forEach`, which has a `this`.)
+    const on = ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) ? e : undefined;
+    return on && this.isLibrary(this.a.declOf(on.name)) && this.isLibrary(this.a.declOf(on.expression)) ? [] : undefined;
+  }
+  /** Whether a value of this type has no function in it, all the way down, and nothing of an open type. */
+  private hasNoCode(t: ts.Type, above: readonly ts.Type[] = []): boolean {
+    const { checker } = this.a;
+    const to = (x: ts.Type): boolean => this.hasNoCode(x, [...above, t]);
+    if (isValue(t)) return true;
+    if (isOpen(t) || above.length > 8 || above.includes(t)) return false;
+    if (t.isUnionOrIntersection()) return t.types.every(to);
+    if (t.getCallSignatures().length || t.getConstructSignatures().length) return false;
+    if (checker.isArrayType(t) || checker.isTupleType(t)) return checker.getTypeArguments(t as ts.TypeReference).every(to);
+    if (this.isOfLibrary(t)) return /^(Date|(Readonly)?(Map|Set))$/.test(t.symbol?.name ?? "") && ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference).filter((x) => x !== t).every(to) : true);
+    return checker.getIndexInfosOfType(t).every((i) => to(i.type)) && t.getProperties().every((p) => !(p.flags & (ts.SymbolFlags.Accessor | ts.SymbolFlags.Method)) && to(checker.getTypeOfSymbol(p)));
+  }
+  /** `const seen = new WeakMap<object, number>()`, of which each use is a call of `get`, `has`, `set` or `delete`. */
+  private isWeakMap(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
+    const made = init && skipOuter(init);
+    if (!made || !ts.isNewExpression(made) || !ts.isIdentifier(made.expression) || made.expression.text !== "WeakMap" || !this.isLibrary(this.a.declOf(made.expression))) return false;
+    const d = this.a.declOf(x);
+    return !!d && ts.isVariableDeclaration(d) && !!this.a.constUses(d)?.every((r) => {
+      const at = outerOf(r).parent;
+      return ts.isTypeQueryNode(r.parent) || ts.isImportSpecifier(r.parent) || ts.isExportSpecifier(r.parent) || (ts.isPropertyAccessExpression(at) && /^(get|has|set|delete)$/.test(at.name.text) && ts.isCallExpression(at.parent) && at.parent.expression === at);
+    });
   }
   /** `{}`, that is written so. */
   private isBare(t: ts.Type): boolean {
     return !!t.symbol?.declarations?.some(ts.isObjectLiteralExpression);
-  }
-  /** A member that Convex declares: `runQuery` of its `ctx`, or `runQuery: QueryCtx["runQuery"]`. */
-  private isOfConvex(d: ts.Declaration): boolean {
-    return /\/node_modules\/convex\/|\/_generated\//.test(d.getSourceFile().fileName) || (ts.isPropertySignature(d) && !!d.type && this.isConvexs(d.type));
   }
   /** `filter(Boolean)`; `map(String)` and `map(Number)`, where what is turned is of no type with a method of its own. They run nothing of the app. */
   private isTurning(x: ts.Expression): boolean {
@@ -610,7 +615,9 @@ export class Database {
       const { checker } = this.a;
       const isLanguage = this.isLibrary(checker.getResolvedSignature(x)?.declaration);
       const t = checker.getTypeAtLocation(x);
-      if (LATER.has(memberName(callee) ?? (ts.isIdentifier(callee) ? callee.text : "")) || (!(isLanguage && t.flags & ts.TypeFlags.Any) && this.isThenable(x, this.isOfCollection(x)))) return false;
+      // (`seen.set(ctx.db, row)` gives the `WeakMap`, whose type may have an open one in it.)
+      const isPut = ts.isPropertyAccessExpression(callee) && callee.name.text === "set" && this.isWeakMap(callee.expression);
+      if (LATER.has(memberName(callee) ?? (ts.isIdentifier(callee) ? callee.text : "")) || (!isPut && !(isLanguage && t.flags & ts.TypeFlags.Any) && this.isThenable(x, this.isOfCollection(x)))) return false;
       const { fs, by, isOpen: isLost, isLate, isHanded } = this.runner(x);
       if (isLost || isLate || isHanded) return false;
       for (const e of by) {
@@ -2000,9 +2007,15 @@ export class Database {
       if (g) out.push(g);
       else if (isConvexs && ts.isPropertyAssignment(m) && isConvexs(m.initializer)) continue;
       else if (to === "value") continue;
-      else if (to === "other" || ts.isAccessor(m) || this.a.checker.getTypeAtLocation(to ?? m).getCallSignatures().length) ok = false;
+      else if (to === "other" || ts.isAccessor(m) || this.mayBeCode(to ?? (ts.isPropertyAssignment(m) ? m.initializer : m))) ok = false;
     }
     return ok ? out : undefined;
+  }
+  /** Whether the value `n` may be a function by its type, or by that of what is cast to it: `go?: () => void`, `any`, `f as never`. */
+  private mayBeCode(n: ts.Node): boolean {
+    return [n, ...(ts.isExpression(n) ? [skipOuter(n)] : [])].some((x) =>
+      partsOf(this.a.checker.getTypeAtLocation(x)).some((t) => !isValue(t) && (t.getCallSignatures().length > 0 || t.getConstructSignatures().length > 0 || t.symbol?.name === "Function" || !!(t.flags & ts.TypeFlags.Never) || (isOpen(t) && !this.isBare(t)))),
+    );
   }
   /** `hooks.note = ...`, or `Object.defineProperty(hooks, "note", { value: ... })`, among the members of a name. */
   private isLater(m: ts.Node): boolean {
