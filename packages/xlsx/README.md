@@ -41,7 +41,8 @@ export const insertRows = internalMutation({
 ```
 
 - **The source** is what `ctx.storage.open(id)` answers, a `Uint8Array`, a `Blob`, or anything with `size` and
-  `read(offset, length)`. A stream is not one: the index of the file is at its end.
+  `read(offset, length)`. A stream is not one: the index of the file is at its end. A source of your own must not change while it is
+  read: each part is read twice, and a change may be seen only after some rows were delivered.
 - **A sheet** has `name`, `index`, `hidden` and `rowCount`. It is read in its turn, before the loop goes on to the next.
 - **A row** is `{ row: 17, cells: [...] }`, with the number that the spreadsheet shows. Rows without a value are left out.
 - **It is not one transaction.** Each batch commits by itself. To go on after a failure, save the last `row` and pass it:
@@ -60,8 +61,15 @@ export const insertRows = internalMutation({
 | `#N/A` and the others | `{ error: "#N/A" }` |
 | Empty | `null`; nothing after the last value of the row |
 
-A date that does not exist (Excel's 29 February 1900), a negative one and one after the year 9999 stay the `number` they are in
-the file. `dates: "number"` leaves all of them so.
+**Dates follow the cell's format.** One that shows a day gives the day, one with a time gives both, one of a time alone gives the time;
+a time that the number has is never dropped. A date that the file has as text (strict Open XML) follows the format too:
+`2026-12-25T00:00:00` in a cell formatted `dd/mm/yyyy` is `"2026-12-25"`, and without a date's format it stays as it is.
+
+- A date that does not exist (Excel's 29 February 1900), a negative one and one after the year 9999 stay the `number` they are in the
+  file. `dates: "number"` leaves all of them so.
+- Some of Excel's built-in formats are a date in one language and a time in another, and the file does not say which. There a whole
+  number is a day, and one below 1 a time.
+- A format with a digit's place is a number, whatever letters it has beside it: `0 ppm`, `0 m`.
 
 ## Limits
 
@@ -72,13 +80,20 @@ readXlsx(source, { limits: { rowsPerSheet: 30_000 } });
 | Limit | Default | |
 |---|---|---|
 | `unpackedBytes` | 300 MiB | the parts that are read, unpacked |
+| `tags` | 25,000,000 | tags, comments and entities (`&amp;`) in those parts |
 | `rowsPerSheet` | 250,000 | rows with a value |
 | `columns` | 1,000 | |
 | `rowBytes` | 2 MiB | a row's texts in UTF-8, and 8 bytes for each cell |
 | `sharedStringsBytes` | 64 MiB | the table of texts, as held in memory |
+| `numberFormats` | 4,096 | those that the file declares (Excel has about 250) |
 | `parts` | 5,000 | files in the zip |
 
-A sheet that `sheets` leaves out is not read and counts for nothing. The errors are application errors (`xlsxErrors`), and none
+**Files from strangers.** The defaults are for files that people make. A hostile file of less than 1 MB may take 15 to 20 s of CPU at the
+defaults (measured in Node on a loaded laptop; how fast production is next to it is not known). So read such files in an action or a
+job of a queue, never in the request, and lower `unpackedBytes`, not `tags`: at 50 MiB, which is still about 70,000 rows of 20 columns,
+the same files took 6 s or less.
+
+A sheet that `sheets` leaves out is not read and counts for nothing. The error of a limit names the option that raises it. The errors are application errors (`xlsxErrors`), and none
 has the content of a cell:
 
 | Error | Data | |
