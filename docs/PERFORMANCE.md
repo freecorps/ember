@@ -143,7 +143,7 @@ Measured on 2026-11-25, same laptop (Apple M3), "before" = `main` at `6a0b8e20`.
 | Multipart part with 5xx/429/network error | entire upload aborted | up to 3 retries (`Retry-After` or backoff) before aborting |
 | 120-row `snap` with `zframe` | 21,638 B (text) | **2,498 B** (11.5%, binary deflate-raw) |
 
-- The "single file" bundle grows because a bundler without code splitting inlines the dynamic `import()` (and wraps modules for lazy initialization). To avoid wrapping the entire `values` package, `multitab.ts`, `files.ts`, and their imports (`jwt.ts`, `zframe.ts`, `protocol.ts`, `errors.ts`) do not import `values` at runtime (diffs reach the leader through `MultiTabHost.applyDiff`).
+- The "single file" bundle grows because a bundler without code splitting inlines the dynamic `import()` (and wraps modules for lazy initialization). To avoid wrapping the entire `values` package, `multitab.ts`, `files.ts`, and their imports (`jwt.ts`, whose one import is the values package's small `/token-end`, `zframe.ts`, `protocol.ts`, `errors.ts`) do not import `values` at runtime (diffs reach the leader through `MultiTabHost.applyDiff`).
 - `zframe` is opt-in on the client (`zframe: true`): compression spends shard CPU, which is billed, to save egress bytes, which are not; worth enabling on slow links or when measured. No effect in React Native (no `DecompressionStream`).
 
 ## Workflows: one read per action step (0.10 PR 5c)
