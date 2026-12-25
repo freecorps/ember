@@ -46,7 +46,7 @@ const valve = new E2ee(valveComponent);
 export const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
   tables: {
-    messages: defineTable({ subject: v.string(), body: v.string() }).e2ee({ mode: "required", scope: "org", fields: ["subject", "body"] }),
+    messages: defineTable({ subject: v.string(), body: v.string(), note: v.optional(v.string()), pinned: v.optional(v.boolean()) }).e2ee({ mode: "required", scope: "org", fields: ["subject", "body", "note"] }),
     /** PR 8 (files.test.ts): a document holding an encrypted file's reference (its id lands in `_e2ee.files`). */
     docs: defineTable({ title: v.string(), file: e2eeFileRefValidator }).e2ee({ mode: "required", scope: "org", fields: ["title", "file"] }),
   },
@@ -82,6 +82,7 @@ export const functions = {
   msgs: {
     insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("messages", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
     replace: m((ctx, a) => (ctx.db as { replace(id: unknown, d: unknown): unknown }).replace(a.id, { _e2ee: a._e2ee }), { id: any, _e2ee: any }),
+    get: q((ctx, a) => (ctx.db as { get(id: unknown): unknown }).get(a.id), { id: any }),
   },
   kt: {
     appendOrg: m((ctx, a) => ktE2ee.appendOrgLink(ctx, a.link as never), { link: any }),
