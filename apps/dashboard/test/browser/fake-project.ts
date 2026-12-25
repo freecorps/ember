@@ -135,7 +135,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
   ];
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   /** Remote auth (`remoteAuth`): users, sessions and keys live at this origin; the runtime answers no_local_auth. */
-  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; userShards: { n: number; missing: number[]; old?: true; capsDown?: true } | null; /** `next`: `data/list` has a next page. `refused`: a deploy changed the indexes, and no cursor is taken. */ cursors: "next" | "refused" | null } = { authFrom: null, directory: null, authShards: false, userShards: null, cursors: null };
+  const state: { authFrom: string | null; directory: "global" | "buckets" | null; authShards: boolean; failing: unknown; userShards: { n: number; missing: number[]; old?: true; capsDown?: true } | null; /** `next`: `data/list` has a next page. `refused`: a deploy changed the indexes, and no cursor is taken. */ cursors: "next" | "refused" | null } = { authFrom: null, directory: null, authShards: false, failing: null, userShards: null, cursors: null };
   /** Every `auth/users` query the project got (#217 c6b: the cursor and the shard forwarded as given). */
   const userQueries: Array<Record<string, string>> = [];
   const noLocalAuth = () =>
@@ -276,7 +276,8 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
                   "fx:3": { enabled: true, journal: 0, convert: null, targets: [target({ target: "org:fx", last_seq: 4 })], next: null, outbox: { seq: 4, depth: 0, parked: 0, oldestAt: null }, maxAttempts: 10 },
                 }
               : {}),
-            "global:main": { enabled: true, journal: 0, seq: 77, targets: [target({ target: "org:beta", kind: "org", last_seq: 70, scan_seq: 70, attempts: 2, pending: 7, oldest_at: now - 90_000, last_error: "timeout" })], next: now + 5000, outbox: { seq: 77, depth: 7, parked: 0, oldestAt: now - 90_000 }, maxAttempts: 10 },
+            ...(state.failing ? { "global:main": { enabled: true, journal: 0, seq: 77, targets: [], next: null, outbox: { seq: 77, depth: 0, parked: 0, oldestAt: null }, maxAttempts: 10, publish: { layout: "pull" }, failing: state.failing } } : {
+            "global:main": { enabled: true, journal: 0, seq: 77, targets: [target({ target: "org:beta", kind: "org", last_seq: 70, scan_seq: 70, attempts: 2, pending: 7, oldest_at: now - 90_000, last_error: "timeout" })], next: now + 5000, outbox: { seq: 77, depth: 7, parked: 0, oldestAt: now - 90_000 }, maxAttempts: 10 } }),
           },
         });
       }
@@ -506,5 +507,5 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     },
   };
-  return { svc, posts, lists, dashQueries, calls, cursors: (v: "next" | "refused" | null) => void (state.cursors = v), remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), userShards: (v: { n: number; missing: number[]; old?: true; capsDown?: true } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
+  return { svc, posts, lists, dashQueries, calls, cursors: (v: "next" | "refused" | null) => void (state.cursors = v), remoteAuth: (from: string | null) => void (state.authFrom = from), directory: (layout: "global" | "buckets" | null) => void (state.directory = layout), authShards: (on: boolean) => void (state.authShards = on), /** The pull layout, and what `global:main`'s source says of the shards that cannot apply. */ failing: (v: unknown) => void (state.failing = v), userShards: (v: { n: number; missing: number[]; old?: true; capsDown?: true } | null) => void (state.userShards = v), userQueries, held, release: () => held.splice(0).forEach((r) => r()) };
 }

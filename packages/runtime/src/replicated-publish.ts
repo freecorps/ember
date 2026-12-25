@@ -20,6 +20,7 @@
 //   push and never collects the log, so an abort leaves push every row it still owes.
 
 import { DocSetHash, EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { replicasLayoutOf } from "./config.ts";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables } from "./replicated.ts";
 import { parse, stringify } from "./wire.ts";
 import type { HeadCacheLayer } from "./replicated-pull.ts";
@@ -66,6 +67,10 @@ export const replicasTest: {
   /** `global:main`'s push deliveries (the drain's RPC to a target), counted when set to a number (C1: 0 in the pull layout). */
   pushRpcs?: number | undefined;
 } = {};
+
+/** `EMBER_REPLICAS_LAYOUT` (D-73); the `replicas` test project's build defaults it to `"pull"` (`replicasTest.layout`). */
+export const layoutOf = (env: object): "pull" | "migrating" | null =>
+  replicasLayoutOf(env) ?? (REPLICAS_TEST_FLAG ? (replicasTest.layout === undefined ? "pull" : replicasTest.layout) : null);
 
 export const PUBLISH_PREFIX = "rep/v1/";
 export const HEAD_KEY = `${PUBLISH_PREFIX}head.json`;

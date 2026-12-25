@@ -114,7 +114,6 @@ import {
   indexEnv,
   indexOverlay,
   isValidShardName,
-  replicasLayoutOf,
   type ActionJobMessage,
   type ActionQueue,
   type AppSyncRead,
@@ -149,6 +148,7 @@ import { INDEX_BUILD_MARK } from "./index-budget.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
+import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures } from "./pull-failures.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
@@ -170,7 +170,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
+import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, layoutOf, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer, type PullApplyOutcome } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
 import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
@@ -1339,6 +1339,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private publisherMemo: Publisher | null | undefined;
   /** A target's puller of the pull layout (replicated-pull.ts): undefined until the name is known. */
   private pullerMemo: Puller | null | undefined;
+  private pullFailures: PullFailures | null = null;
   /** In the pull layout, whether `_ember_bcast_targets` still holds push rows to delete in pages (undefined: unknown). */
   private pushRowsLeft: boolean | undefined;
   /** Query functions a live subscription ran with a replicated read (`pull_fns` meta): a dormant one counts (D-55). */
@@ -2675,9 +2676,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.publisherMemo;
   }
 
-  /** `EMBER_REPLICAS_LAYOUT` (D-73); the `replicas` test project's build defaults it to `"pull"` (`replicasTest.layout`). */
   private get replicasLayout(): "pull" | "migrating" | null {
-    return replicasLayoutOf(this.env) ?? (REPLICAS_TEST_FLAG ? (replicasTest.layout === undefined ? "pull" : replicasTest.layout) : null);
+    return layoutOf(this.env);
   }
 
   /**
@@ -2704,6 +2704,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const bucket = (this.env as EmberEnv).EMBER_REPLICAS;
     const group = this.pullGroup;
     const t = REPLICAS_TEST_FLAG ? replicasTest : {};
+    const failures = (this.pullFailures = bucket
+      ? new PullFailures({
+          shard: this.shardName,
+          code: `${deployVersionId(this.env) ?? ""}:${this.cfg.schema.manifest.version}`,
+          bucket: t.pullBucket ? t.pullBucket(bucket) : bucket,
+          read: () => this.getMeta(PULL_FAIL_META),
+          write: (v) => (v === null ? this.deleteMeta(PULL_FAIL_META) : this.setMeta(PULL_FAIL_META, v)),
+          sync: () => this.ctx.storage.sync(),
+        })
+      : null);
     this.pullerMemo =
       bucket && group
         ? new Puller({
@@ -2717,6 +2727,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               console.error("ember: replicated tables: a pull failed (keeping the copy, retrying with backoff)", e);
               if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) });
             },
+            // (One that refuses its schema applies nothing: that has its own report, and its own end.)
+            failures: () => (this.refused ? null : failures),
             now: t.pullNow, // (the test clock of when it was made: its alarms still run after a test took the clock away)
             staleness: t.staleness,
             headTtl: t.headTtl,
@@ -9937,6 +9949,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // this instance scheduled it.
         const pending = this.getMeta("restore_pending");
         if (pending !== null && pending !== this.restoring) this.deleteMeta("restore_pending");
+        // What it brings back of its failed pulls is over, and the object that tells of them may be there (#812).
+        if (this.pullGroup) this.setMeta(PULL_FAIL_META, PULL_FAIL_AFTER_RESTORE);
+        this.pullFailures?.reread();
         for (const r of info.rows) {
           // The restored database has the rows up to its bookmark, and the boot after the restore may have recorded
           // one of its own (`deploy:<v>`) under the id a later row had. A row is already there only when its bookmark

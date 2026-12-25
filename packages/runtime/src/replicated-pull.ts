@@ -11,9 +11,11 @@
 //   (gotcha 10). Immutable objects go through the same cache by key.
 // - **The decision** (§6.2, `decide`), then the fetch with SHA-256 checks, then one applier call per catch-up (the
 //   switch and the deltas past it, coalesced, D-r9/D-r10), re-validated inside its transaction (`ReplicaPull`).
-// - **Failures** (§6.5): the copy is kept; the next check comes after `min(staleness, backoff)`, backoff 1 s → 60 s.
+// - **Failures** (§6.5): the copy is kept; the next check comes after `min(staleness, backoff)`, backoff 1 s → 60 s. A switch that the applier
+//   refused, or in which the object was killed, is not tried again by every check, and an operator sees the shard (`pull-failures.ts`, #812).
 
 import { coalesceReplicaRows, readReplicaPull, REPLICATED_SOURCE, type ReplicaApplyResult, type ReplicaPull, type ReplicaRow, type ReplicaSnapshotRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
+import type { PullContext, PullFailures } from "./pull-failures.ts";
 import { chainFrom, decodeObjectSized, HEAD_KEY, parseHead, type DeltaRef, type Head, type HeadGroup, type Lineage, type ObjectLine, type ObjectRef, type ReplicaBucket } from "./replicated-publish.ts";
 
 /** A check at most once per this, on a request or the live-subscription alarm (§6.1; 25 s keeps §6.7's 2 s of slack). */
@@ -118,7 +120,7 @@ export const HEAD_GET_TIMEOUT_MS = 5_000;
 export const OBJECT_GET_TIMEOUT_MS = 30_000;
 
 /** `p`, or a rejection after `ms` (the timer cleared either way). */
-async function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+export async function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([p, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`replicated tables: ${what} timed out after ${ms} ms`)), ms)))]);
@@ -379,6 +381,8 @@ export interface PullerOptions {
   settled?: (() => void) | undefined;
   /** A failure, once per object instance (§6.5: "log once per boot"). */
   report: (e: unknown, applier: boolean) => void;
+  /** What the shard keeps and tells of its failures, asked at each check (null: nothing now). */
+  failures?: (() => PullFailures | null) | undefined;
   now?: (() => number) | undefined;
   staleness?: number | undefined;
   headTtl?: number | undefined;
@@ -501,7 +505,17 @@ export class Puller {
   private async runCheck(): Promise<void> {
     const t0 = this.now();
     this.stats.checks++;
+    const kept = this.o.failures?.() ?? null;
+    const { switches } = this.stats;
+    let wants: PullContext["wants"] = null;
+    const context = (): PullContext => {
+      const h = this.held();
+      return { held: h && { tl: h.tl, seq: h.seq }, wants };
+    };
     try {
+      const killed = kept?.interrupted(t0);
+      // Told apart from what the applier says: it hides no later failure of this instance.
+      if (killed) this.o.report(killed, true);
       const heads = this.o.heads();
       // After a missing or corrupt object, this check reads the head and the objects from R2 (§6.5).
       const fresh = this.uncachedNext;
@@ -523,11 +537,34 @@ export class Puller {
         this.brokenLogged = true;
         console.error(`ember: replicated tables: R2's head of this shard's group has no delta chain from its snapshot at ${plan.snapshot.seq}`);
       }
+      const key = plan.kind === "apply" && plan.snapshot ? snapshotKey(plan) : null;
+      if (kept && plan.kind === "apply") {
+        wants = { tl: plan.tl, seq: plan.to };
+        // Before the apply: this one may end with the object killed too.
+        await kept.tell(this.now(), context());
+        const until = key === null ? null : kept.waits(key, this.now());
+        if (until !== null) {
+          // The head is read as often as before: a new snapshot does not wait.
+          this.checkedAt = null;
+          this.failures = Math.max(1, this.failures);
+          this.retryAt = Math.min(this.now() + this.staleness, until);
+          return;
+        }
+      }
       // A plan the copy changed under (§6.4's re-validation) is not a failure: the next request checks again.
       // A switch waits for the isolate's other switches (review A3); the applier re-validates the plan when it runs.
-      const caught = plan.kind !== "apply" || (await (plan.snapshot ? heads.exclusive(snapshotKey(plan), (share) => this.catchUp(heads, plan, fresh, share)) : this.catchUp(heads, plan, fresh)));
+      const caught =
+        plan.kind !== "apply" ||
+        (await (key === null
+          ? this.catchUp(heads, plan, fresh)
+          : heads.exclusive(key, async (share) => {
+              await kept?.begin(key, this.now());
+              return this.catchUp(heads, plan, fresh, share);
+            })));
       this.checkedAt = caught ? t0 : null;
       this.failures = 0;
+      if (!caught) kept?.undone();
+      else if (plan.kind !== "wait") await kept?.applied();
     } catch (e) {
       this.failures++;
       this.stats.failures++;
@@ -538,6 +575,11 @@ export class Puller {
       if (!this.reported.has(applier)) {
         this.reported.add(applier);
         this.o.report(e, applier);
+      }
+      if (applier) await kept?.refused(e.error, this.now(), context(), this.stats.switches > switches);
+      else {
+        kept?.undone();
+        await kept?.unread(e, this.failures, this.now(), context());
       }
     }
   }

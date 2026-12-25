@@ -2,7 +2,8 @@
 // `.replicated()` tables) with its outbox and its targets — how far each target acknowledged (its seq against the
 // source's), what still waits and since when, retries against `maxAttempts`, parked targets and the last error — and a
 // resync of one target (admin, confirmed, audited as replica.resync). Runtime admin `GET /api/_ember/replicas`;
-// the outbox depth, the oldest waiting row and maxAttempts need admin API level 18 (`replicas/lag`).
+// the outbox depth, the oldest waiting row and maxAttempts need admin API level 18 (`replicas/lag`). In the pull layout `global:main` has no
+// targets: the shards that cannot apply what it publishes are listed instead (level 48).
 
 import { useMemo, useState } from "react";
 import { api, ApiError, path } from "../api.ts";
@@ -38,6 +39,20 @@ interface SourceStatus {
   /** Level 18. */
   outbox?: { seq: number; depth: number; parked: number; oldestAt: number | null };
   maxAttempts?: number;
+  /** The pull layout: the shards fetch their changes, and those that cannot apply them say so (level 48). */
+  publish?: { layout: "pull" | "migrating" };
+  failing?: { count: number; more: boolean; shards: FailingShard[] } | { error: string };
+}
+
+interface FailingShard {
+  shard: string;
+  error: { code: string; message: string };
+  since: number;
+  at: number;
+  failures: number;
+  held: { tl: [number, string]; seq: number } | null;
+  wants: { tl: [number, string]; seq: number } | null;
+  nextAt: number | null;
 }
 
 interface ReplicasBody {
@@ -153,6 +168,58 @@ export function Replication({ project, env }: { project: string; env: string }) 
   );
 }
 
+/** The shards that cannot apply what `global:main` publishes, as each wrote it (pull layout). */
+function Failing({ of, filter }: { of: NonNullable<SourceStatus["failing"]>; filter: string }) {
+  if ("error" in of) {
+    return (
+      <div className="notice bad" role="alert">
+        <strong>Unknown whether every shard can apply its changes</strong>
+        <p className="err-text">{of.error}</p>
+      </div>
+    );
+  }
+  if (!of.count) return <p className="muted small">No shard reports that it cannot apply its changes.</p>;
+  const shards = of.shards.filter((f) => !filter || f.shard.includes(filter));
+  return (
+    <>
+      <div className="notice bad" role="alert">
+        <strong>
+          {fmtNum(of.count)}
+          {of.more ? " or more shards" : of.count === 1 ? " shard" : " shards"} cannot apply the replicated changes
+        </strong>
+        <p>Each keeps the rows it has and tries again. Another version of the app, or a new snapshot, is tried at once.</p>
+      </div>
+      <Table
+        label="Shards that cannot apply"
+        empty="No failing shard matches."
+        rowKeys={shards.map((f) => f.shard)}
+        cols={[{ h: "Shard" }, { h: "Has seq", num: true }, { h: "Error" }, { h: "Failing for" }, { h: "Failures", num: true }, { h: "Reported" }, { h: "Next try" }]}
+        rows={shards.map((f) => [
+          <Mono>{f.shard}</Mono>,
+          <span title={f.held ? `lineage ${f.held.tl.join("/")}` : undefined}>
+            {f.held ? fmtNum(f.held.seq) : "no copy"}
+            {f.wants && (
+              <span className="muted" title={`lineage ${f.wants.tl.join("/")}`}>
+                {" "}
+                / {fmtNum(f.wants.seq)}
+                {f.held && f.held.tl.join("/") !== f.wants.tl.join("/") ? " of a new lineage" : ""}
+              </span>
+            )}
+          </span>,
+          <span className="err-text">
+            {f.error.code}: {f.error.message}
+          </span>,
+          <span title={fmtTime(f.since)}>{age(f.since)}</span>,
+          fmtNum(f.failures),
+          <span title={fmtTime(f.at)}>{ago(f.at)}</span>,
+          f.nextAt !== null && f.nextAt > Date.now() ? fmtTime(f.nextAt) : <span className="muted">at its next check</span>,
+        ])}
+      />
+      {of.shards.length < of.count && <p className="muted small">The {fmtNum(of.shards.length)} listed are not all of them.</p>}
+    </>
+  );
+}
+
 function SourcePanel({ name, src: given, tables, filter, canResync, onResync }: { name: string; src: SourceStatus | { ok: false; error: string }; tables: string[]; filter: string; canResync: boolean; onResync: (target: string) => void }) {
   if (!("targets" in given)) {
     return (
@@ -204,9 +271,10 @@ function SourcePanel({ name, src: given, tables, filter, canResync, onResync }: 
               </p>
             </div>
           )}
+          {src.failing && <Failing of={src.failing} filter={filter} />}
           <Table
             label={`Targets of ${name}`}
-            empty={filter ? "No target matches." : "No targets yet."}
+            empty={src.publish?.layout === "pull" ? "The shards fetch their changes from R2: this source keeps no list of them." : filter ? "No target matches." : "No targets yet."}
             rowKeys={targets.map((t) => t.target)}
             cols={[{ h: "Target" }, { h: "Acked seq", num: true }, { h: "Lag" }, { h: "State" }, { h: "Last error" }, { h: "Delivered" }, { h: "" }]}
             rows={targets.map((t) => {
