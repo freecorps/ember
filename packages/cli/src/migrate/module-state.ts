@@ -445,11 +445,14 @@ export class ModuleState {
    * writes only to what it makes, and names nothing around it that may be another later.
    */
   private isSteadyFn(f: FnNode, by: ts.Node): boolean {
-    const hit = this.steadyFns.get(f);
+    // (`const len = () => name.length` is the same for what is kept beside it, by the same call, and not for what the module keeps.)
+    const at = fnOf(by) ?? by.getSourceFile();
+    const key = [at, f].map((n) => `${n.getSourceFile().fileName}:${n.pos}-${n.end}`).join("|");
+    const hit = this.steadyFns.get(key);
     if (hit === false) this.intoPackages ??= this.intoPackagesOf.get(f);
     if (hit !== undefined) return hit;
     if (!f.body || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken || ["toJSON", "toString", "valueOf"].some((k) => this.byName.has(k))) return false;
-    this.steadyFns.set(f, true); // (one that calls itself)
+    this.steadyFns.set(key, true); // (one that calls itself)
     const isNameOnly = (n: ts.Identifier): boolean => ((ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent)) && n.parent.name === n) || (ts.isBindingElement(n.parent) && n.parent.propertyName === n) || ts.isBreakOrContinueStatement(n.parent) || ts.isLabeledStatement(n.parent);
     const isIn = (d: ts.Node): boolean => d.getSourceFile() === f.getSourceFile() && d.pos >= f.pos && d.end <= f.end;
     const isMine = (e: ts.Expression): boolean => {
@@ -502,8 +505,8 @@ export class ModuleState {
     };
     const is = isAll(f);
     // (What was asked meanwhile may have gone by this one.)
-    if (!is) for (const g of [...this.steadyFns.keys()].slice([...this.steadyFns.keys()].indexOf(f))) this.steadyFns.delete(g);
-    this.steadyFns.set(f, is);
+    if (!is) for (const g of [...this.steadyFns.keys()].slice([...this.steadyFns.keys()].indexOf(key))) this.steadyFns.delete(g);
+    this.steadyFns.set(key, is);
     if (!is) this.intoPackagesOf.set(f, this.intoPackages);
     return is;
   }
@@ -546,7 +549,8 @@ export class ModuleState {
     }
     return !names.length || (!put.has(undefined) && !names.some((name) => put.has(name)));
   }
-  private readonly steadyFns = new Map<FnNode, boolean>();
+  /** By where what is kept is, and the function. */
+  private readonly steadyFns = new Map<string, boolean>();
   /** A name of what is there before the call: a function that is steady, what a package exports or made, or plain data. */
   private isSteadyOther(n: ts.Identifier, d: ts.Declaration | undefined, by: ts.Node): boolean {
     const f = this.a.functionOf(n);
