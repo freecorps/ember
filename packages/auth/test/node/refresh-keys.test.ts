@@ -182,7 +182,7 @@ function authDO(o: {
   const onCreate = (table: string, row: Record<string, unknown>) => {
     if (!o.legacy && names && table === names.table) noteJwksRowid(store.sql, names, row[names.id]);
   };
-  // As the Auth DO: a serial key goes above the kids an emergency rotation deleted.
+  // As the Auth DO: a serial key goes above the kids that were deleted.
   const rowidFloor = (table: string) => (!o.noFloor && names && table === names.table ? jwksRowidFloor(store.sql, names) : null);
   const options = resolveAuthOptions(config, { project: "acme", ...o.secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(o.transactions ? store.transactional : store.executor, { onCreate, rowidFloor }) });
   if (!o.db) {
@@ -1108,6 +1108,45 @@ describe("#298: more than 100 jwks rows", () => {
       d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(boundary).toISOString(), oldest);
       return { d, bearer, old, signing, oldest, at };
     };
+
+    it("a key that is deleted never gives its kid to another: after the boot's prune, a rotation's without a grace period, and the recovery", async () => {
+      const d = authDO({ secrets: rotated(1), serial: true });
+      const bearer = await d.signUp("serial-kid@example.com", "Serial");
+      const seen = new Set<string>();
+      /** The key that signs now, which no other was before. */
+      const fresh = async () => {
+        const kid = decodeProtectedHeader(await d.token(bearer)).kid!;
+        expect([...seen]).not.toContain(kid);
+        ids(d).forEach((id) => seen.add(id));
+      };
+      for (let i = 0; i < 3; i++) await d.rotate();
+      ids(d).forEach((id) => seen.add(id));
+      expire(d, ids(d), d.graceMs + DAY);
+      expect(pass(d).pruned).toBe(seen.size);
+      expect(ids(d)).toEqual([]);
+      await fresh();
+      expire(d, ids(d), 1000);
+      await rotateJwkRows({ sql: d.store.sql, n: d.n!, graceMs: 0, transaction: d.store.transactionSync, mint: d.signJWT });
+      expect(ids(d)).toHaveLength(1);
+      await rotateJwkRows({ sql: d.store.sql, n: d.n!, graceMs: -1000, transaction: d.store.transactionSync, mint: d.signJWT });
+      expect(ids(d)).toHaveLength(1);
+      expect(Number(ids(d)[0])).toBe(seen.size + 2);
+
+      // The recovery moves the newest rows out, one that signs no more among them.
+      const o = await outage();
+      const last = ids(o.d).at(-1)!;
+      expire(o.d, [last], 0);
+      expect(pass(o.d).recovered).toBeDefined();
+      expect(ids(o.d)).not.toContain(last);
+      await o.d.rotate();
+      expect(ids(o.d).at(-1)).toBe(String(Number(last) + 1));
+      // Text ids: none is kept.
+      const t = authDO({ secrets: rotated(1) });
+      await t.rotate();
+      expire(t, ids(t), t.graceMs + DAY);
+      expect(pass(t).pruned).toBeGreaterThan(0);
+      expect(t.store.sql.exec(`SELECT 1 FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_ID_FLOOR_META).toArray()).toEqual([]);
+    });
 
     it("a key this version mints raises the mark only when it is the one row above it: after a failed boot pass, a rollback's rows stay above, and the next boot moves them out", async () => {
       const d = authDO({ secrets: rotated(1), serial: true });
