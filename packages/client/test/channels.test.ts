@@ -48,6 +48,23 @@ describe("client.channel()", () => {
     expect(s.history).toHaveLength(1);
   });
 
+  it("data and state that JSON does not carry are refused at the call; nothing is sent (#691)", async () => {
+    const s = server();
+    const a = client(s, "user:ana");
+    const at = new Date(0);
+    const refused = (path: string) => expect.objectContaining({ code: "bad_args", message: `Cannot convert Date to JSON (at ${path}): give its getTime() or toISOString()` });
+    expect(() => a.channel("room:1", { state: { at } })).toThrow(refused("state.at"));
+    const room = a.channel<unknown, unknown>("room:1", { state: { n: 1 } });
+    // Before it is joined too: the state would wait for the socket, and fail there.
+    expect(() => room.setState({ at })).toThrow(refused("state.at"));
+    expect(() => room.publish([{ at }])).toThrow(refused("data[0].at"));
+    await until(() => room.status() === "joined");
+    expect(room.members()).toMatchObject([{ state: { n: 1 } }]);
+    expect(() => room.publish(at)).toThrow(refused("data"));
+    expect(sent(s, "pub")).toEqual([]);
+    expect(sent(s, "join")).toHaveLength(1);
+  });
+
   it("members and messages between two clients; publish needs to be joined; state updates", async () => {
     const s = server();
     const a = client(s, "user:ana");

@@ -21,6 +21,7 @@ const asker = defineComponent({
   schema: defineSchema({}),
   functions: { lib: { ask: action({ args: {}, handler: async (ctx) => ({ given: String(await runQueryAsGiven(ctx, ref("&app:query"), {})), none: String(await runQueryAsGiven(ctx, ref("&app:none"), {})), usual: String(await ctx.runQuery(ref<"query">("&app:query"))) }) }) } },
 });
+const LOSSY: Record<string, unknown> = { Date: new Date(7), Map: new Map([[1, 2]]), Set: new Set([1]), ArrayBuffer: new ArrayBuffer(1) };
 const app = {
   none: query({ handler: () => null }),
   /** Not of a component: the app's own calls have one answer. */
@@ -33,6 +34,12 @@ const app = {
   asks: action({ handler: async (ctx) => ({ got: await asked(ctx) }) }),
   /** Run by its own shard, which calls the functions with no RPC. */
   job: action({ dispatch: "shard", handler: async (ctx) => void seen.push(await asked(ctx)) }),
+  /** Answers with what JSON does not carry (#691). */
+  lossyQuery: query({ args: { kind: v.string() }, handler: (_ctx, { kind }) => ({ rows: [{ x: LOSSY[kind] }] }) }),
+  lossyMutation: mutation({ args: { kind: v.string() }, handler: (ctx, { kind }) => (ctx.scheduler.runAfter(60_000, ref<"action">("app:job"), {}), { rows: [{ x: LOSSY[kind] }] }) }),
+  lossyAction: action({ args: { kind: v.string() }, handler: async (_ctx, { kind }) => ({ rows: [{ x: LOSSY[kind] }] }) }),
+  /** Reads one from an action, which gets it as it is: nothing is encoded between them. */
+  lossyAsks: action({ handler: async (ctx) => ((await ctx.runAction(ref<"action">("app:lossyAction"), { kind: "Date" })) as { rows: Array<{ x: Date }> }).rows[0]!.x.getTime() }),
   later: mutation({ handler: (ctx) => void ctx.scheduler.runAfter(0, ref<"action">("app:job"), {}) }),
 };
 const http = httpRouter();
@@ -95,4 +102,33 @@ it("a component's check gets what the handler gave, whatever the shard has cache
   expect(await asked()).toMatchObject(want);
   c.close();
   expect(await fetchJson("/api/action", { fn: "app:tries", args: {}, shard })).toMatchObject({ value: "null" });
+});
+
+it.each(Object.keys(LOSSY))("a %s in an answer: refused with its path, over HTTP and a socket, and a mutation stores nothing (#691)", async (kind) => {
+  const shard = `answers:lossy-${kind}`;
+  const refused = (fn: string) => ({ code: "ResultNotEncodable", message: expect.stringContaining(`The result of app:${fn} cannot be encoded: Cannot convert ${kind} to JSON (at rows[0].x): give `) });
+  const args = { kind };
+  for (const fn of ["lossyQuery", "lossyMutation", "lossyAction"]) {
+    expect(await fetchJson(`/api/${fn.slice(5).toLowerCase()}`, { fn: `app:${fn}`, args, shard })).toMatchObject({ ok: false, error: refused(fn) });
+  }
+  // One of a batch: the others are answered.
+  expect(await fetchJson("/api/query/batch", { shard, queries: [{ fn: "app:none", args: {} }, { fn: "app:lossyQuery", args }] })).toMatchObject({ ok: true, results: [{ ok: true, value: null }, { ok: false, error: refused("lossyQuery") }] });
+
+  // `warm`: the run is kept for the subscription, which is refused as well.
+  await fetchJson("/api/query", { fn: "app:lossyQuery", args, shard, warm: true });
+  const c = await connect(shard);
+  await hello(c);
+  c.send({ t: "sub", qid: 1, fn: "app:lossyQuery", args });
+  expect(await c.waitFor(is("err"))).toMatchObject({ qid: 1, ...refused("lossyQuery") });
+  c.send({ t: "q", qid: "q", fn: "app:lossyQuery", args });
+  expect(await c.waitFor(is("qres"))).toMatchObject({ ok: false, error: refused("lossyQuery") });
+  c.send({ t: "mut", mid: "m1", fn: "app:lossyMutation", args });
+  expect(await c.waitFor(is("mres"))).toMatchObject({ ok: false, error: refused("lossyMutation") });
+  c.close();
+  expect(await shardStub(shard).mutation(shard, "app:lossyMutation", args, null)).toMatchObject({ ok: false, error: refused("lossyMutation") });
+  expect((await shardStub(shard).inspect()).version).toBe(0);
+});
+
+it("an action gets what another answered as it is: nothing is encoded between them (#691)", async () => {
+  expect(await fetchJson("/api/action", { fn: "app:lossyAsks", args: {}, shard: "answers:lossy" })).toMatchObject({ ok: true, value: 7 });
 });

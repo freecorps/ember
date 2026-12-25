@@ -6,6 +6,7 @@ import {
   createMatchIndex,
   answerCopy,
   answerText,
+  checkAnswer,
   errorInfo,
   sendableError,
   kindReceivesReplicated,
@@ -1053,6 +1054,15 @@ const MAX_VOLATILE = 4096;
 const MAX_VOLATILE_UNITS = 256 * 1024;
 /** An effect-free outcome larger than this is not kept in memory: it goes to the dedup generations, as before. */
 const MAX_VOLATILE_ENTRY_UNITS = 16 * 1024;
+/** What the query `fn` answered, encoded; `ResultNotEncodable` when it cannot be. */
+function encodedAnswer(fn: string, value: unknown): EncodedValue {
+  try {
+    return encodeParts(value);
+  } catch (e) {
+    checkAnswer(fn, value); // (its error has the whole path)
+    throw e;
+  }
+}
 /** An entry's size in the ring row: its JSON, flagged (the longer form), plus the separating comma. */
 const entryUnits = (e: OutcomeEntry): number => stringify([e[0], e[1], e[2], e[3], 1]).length + 1;
 /**
@@ -4623,8 +4633,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const changes = this.changesSince(p.version);
       if (changes === null || (changes.length && this.engine.matches(p.readSet, changes))) return undefined;
     }
+    let parts: EncodedValue;
+    try {
+      parts = encodeParts(p.value);
+    } catch {
+      return undefined; // (it cannot be encoded: the `sub` runs it, and is told why)
+    }
     this.stats.prefetchHits++;
-    const { json, docs, fields } = encodeParts(p.value);
+    const { json, docs, fields } = parts;
     return { value: p.value, json, docs, fields, readSet: p.readSet, error: null, touched: p.touched, identityRead: p.track.read, tokenRead: p.track.token === true };
   }
 
@@ -4662,7 +4678,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let usage: Usage | undefined;
     try {
       const r = this.engine.runQuery(fn, args, ctx, { touched, identity: track, ...phase, ...(profile ? { profile } : {}), nested });
-      const { json, docs, fields } = encodeParts(r.value);
+      const { json, docs, fields } = encodedAnswer(fn, r.value);
       this.emit(p, "subscription", fn, null, () => json.length, "none", r.usage);
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
@@ -8288,6 +8304,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const r = cached ?? this.engine.runQuery(msg.fn, msg.args, ctx);
           const value = r.value;
           const usage = "usage" in r ? r.usage : undefined;
+          if (!cached) checkAnswer(msg.fn, value);
           this.emit(p, "query", msg.fn, null, () => stringify(value ?? null).length, "none", usage);
           this.limitAdvice(msg.fn, usage);
           this.send(ws, { t: "qres", qid: msg.qid, ok: true, value, version: this.version });
@@ -8970,6 +8987,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
       const value = r.value;
+      // (RPC would carry a `Date` or a `Map` to the Worker, whose JSON has none.)
+      if (opts.caller && !cached) checkAnswer(fn, value);
       const at = { version: this.version, epoch: this.epoch, ik: identTag(identity, cached ? cached.entry.who : whoOf(identity, { identityRead: true, tokenRead: track.token === true })) };
       // The caller's value (same epoch and identity) is still current: nothing it read changed since its version.
       const rs = opts.resume;

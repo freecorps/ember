@@ -36,6 +36,7 @@ import {
   compareCodePoints,
   errorFromWire,
   answerCopy,
+  checkAnswer,
   errorInfo,
   sendableError,
   flattenFunctions,
@@ -798,6 +799,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const make = (identity: Identity | null, system = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
 
+    /** What a query or an action answered, to a client: refused when it has no JSON, as a shard and the Worker do. */
+    const toCaller = <T>(ref: AnyFunctionReference, value: T): T => {
+      try {
+        checkAnswer(getFunctionName(ref), value);
+        return value;
+      } catch (e) {
+        return asClientError(e);
+      }
+    };
     const runQuery = (name: AnyFunctionReference | string, args: unknown, shard: string, asGiven = false) => {
       try {
         const r = outsideAction(() => engineOf(shard).runQuery(name as never, args ?? {}, auth, asGiven ? { asGiven: true } : undefined));
@@ -1231,7 +1241,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           const shard = shardOf(ref, args, opts?.shard, identity);
           if (globalIndexes.fills(shard)) await filled(shard);
           for (let w; (w = runs.wait("t.query")); ) await w;
-          return runQuery(ref, args, shard);
+          return toCaller(ref, runQuery(ref, args, shard));
         }),
       mutation: (ref, ...rest) =>
         tracked(async () => {
@@ -1245,7 +1255,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         tracked(async () => {
           const { args, opts } = split(rest);
           for (let w; (w = runs.wait("t.action")); ) await w;
-          return runAction(getFunctionName(ref), args, shardOf(ref, args, opts?.shard, identity), false);
+          return toCaller(ref, await runAction(getFunctionName(ref), args, shardOf(ref, args, opts?.shard, identity), false));
         }),
       _action: (name, args, shard, run) => runAction(name, args, shard, true, false, run),
       withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),

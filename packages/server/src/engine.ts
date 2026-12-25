@@ -34,6 +34,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { notEncodable } from "./answer.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -2339,7 +2340,7 @@ class EngineImpl implements Engine {
     try {
       r.value = answer(r.value, index);
     } catch (e) {
-      throw new EmberError("ResultNotEncodable", `The result of ${fnName} cannot be encoded: ${errorInfo(e).message}`);
+      throw notEncodable(fnName, errorInfo(e).message);
     }
     return r;
   }

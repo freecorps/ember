@@ -36,6 +36,7 @@ import {
   type ShardsApi,
   ownIdentity,
   answerOf,
+  checkAnswer,
   handOver,
   actionTokens,
   type ActionTokens,
@@ -189,6 +190,8 @@ export interface RunActionOptions {
   system?: boolean;
   /** `args` already went through `prepare` (defaults applied, validated): not done again. */
   prepared?: boolean;
+  /** Its answer leaves as JSON (a client called it): one that has none fails, `ResultNotEncodable`. */
+  asJson?: boolean;
   /** The id of the job that runs it (the same on each of the job's runs): `ctx.authAdmin`'s writes derive theirs from it. */
   job?: string;
   /** An HTTP action called it, itself or through others: it has no shard of its own to mint a token for. */
@@ -337,6 +340,7 @@ export class ActionRunner {
         const r = this.validate(fn, f.returns, value, "return value");
         if (r) return r;
       }
+      if (opts.asJson) checkAnswer(fn, value);
       return { ok: true, value, version: 0 };
     } catch (e) {
       const info = errInfo(e);

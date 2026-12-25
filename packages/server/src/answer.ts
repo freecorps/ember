@@ -2,8 +2,8 @@
  * What a mutation answered as it leaves, read inside its own part of the transaction (#520): the shard and `emberTest`
  * share these, so what one refuses the other does too.
  */
-import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import type { WireData, WireError } from "./errors.ts";
+import { decodeJson, encodeJson, encodeOrSay, unencodable } from "@freecorps/ember-values";
+import { EmberError, type WireData, type WireError } from "./errors.ts";
 
 /**
  * The most an answer may be, as JSON in UTF-8. Outcomes are kept for retries, each in one value of the shard's SQLite,
@@ -13,9 +13,19 @@ export const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
 /** An error's message longer than this is cut: it is kept as an answer is. */
 const MAX_MESSAGE_UNITS = 64 * 1024;
 
+/** The error of a function whose answer has no JSON, or none that may be kept (`why`). */
+export const notEncodable = (fn: string, why: string): EmberError =>
+  new EmberError("ResultNotEncodable", `The result of ${fn} cannot be encoded: ${why}`);
+
+/** Throws when what the query or action `fn` answered cannot be sent: a `Date`, a `Map`, a function (`unencodable`). */
+export function checkAnswer(fn: string, value: unknown): void {
+  const why = unencodable(value);
+  if (why) throw notEncodable(fn, why);
+}
+
 /** The JSON of an answer. Throws when it has none, or a larger one than `MAX_ANSWER_BYTES`. */
 export function answerText(value: unknown): string {
-  const text = encodeJson(value);
+  const text = encodeOrSay(encodeJson, value);
   // 1 to 3 bytes a unit: most are told from the length alone.
   const bytes = text.length * 3 <= MAX_ANSWER_BYTES ? 0 : new TextEncoder().encode(text).byteLength;
   if (bytes > MAX_ANSWER_BYTES) throw new Error(`its JSON has ${bytes} bytes, and the limit is ${MAX_ANSWER_BYTES}`);

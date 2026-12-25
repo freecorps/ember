@@ -204,6 +204,21 @@ describe("an answer that cannot be encoded (#520)", () => {
     expect(await t.query(api.messages.list, { room: "a" })).toEqual([]);
   });
 
+  it("a `Date` in an answer is refused to a client, as by a shard and the Worker, not between actions (#691)", async () => {
+    const answers = {
+      q: query({ args: {}, handler: () => ({ rows: [{ at: new Date(7) }] }) }),
+      m: mutation({ args: {}, handler: () => ({ rows: [{ at: new Date(7) }] }) }),
+      a: action({ args: {}, handler: async () => ({ rows: [{ at: new Date(7) }] }) }),
+      asks: action({ args: {}, handler: async (ctx) => ((await ctx.runAction(unsafeRef<"action">("answers:a"), {})) as { rows: Array<{ at: Date }> }).rows[0]!.at.getTime() }),
+    };
+    using t = emberTest({ schema, modules: { messages, answers } });
+    const api = anyApi.answers!;
+    for (const [name, call] of [["q", () => t.query(api.q!, {})], ["m", () => t.mutation(api.m!, {})], ["a", () => t.action(api.a!, {})]] as const) {
+      await expect(call()).rejects.toMatchObject({ code: "ResultNotEncodable", message: `The result of answers:${name} cannot be encoded: Cannot convert Date to JSON (at rows[0].at): give its getTime() or toISOString()` });
+    }
+    expect(await t.action(api.asks!, {})).toBe(7);
+  });
+
   it("a copy is answered, and an error's data is copied or left out, as from a shard", async () => {
     class Point { x = 1; }
     let reads = 0;

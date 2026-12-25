@@ -5,6 +5,7 @@
 //   Field names starting with "$" are rejected by validation, so tags cannot collide with user data.
 // - JSON Schema of a Shape (for OpenAPI / tooling), describing the wire form.
 
+import { builtIn } from "./built-in.ts";
 import { literalValue, type Shape } from "./shape.ts";
 import { isPlainObject } from "./validate.ts";
 
@@ -88,7 +89,10 @@ export function base64ToBytes(s: string): Uint8Array {
   return out;
 }
 
-/** Ember value -> JSON-safe value (tags for bigint, bytes and non-finite / negative-zero numbers). */
+/**
+ * Ember value -> JSON-safe value (tags for bigint, bytes and non-finite / negative-zero numbers). Throws for what JSON
+ * does not carry (`unencodable` says where it is): a function, a symbol, a `Date`, a `Map`, a `Set`, an `ArrayBuffer` or another built-in.
+ */
 export function toJSONValue(x: unknown): JSONValue {
   switch (typeof x) {
     case "string":
@@ -105,6 +109,8 @@ export function toJSONValue(x: unknown): JSONValue {
       if (x === null) return null;
       if (x instanceof Uint8Array) return { $bytes: bytesToBase64(x) };
       if (Array.isArray(x)) return x.map(toJSONValue);
+      const other = builtIn(x);
+      if (other) throw new Error(`Cannot convert ${other} to JSON`);
       const out: Record<string, JSONValue> = {};
       for (const [k, item] of Object.entries(x)) {
         if (item === undefined) continue;
@@ -266,9 +272,8 @@ const floatTag = (x: number): string => `{"$float":"${Number.isNaN(x) ? "NaN" : 
 function stableJson(x: unknown): string {
   switch (typeof x) {
     case "string":
-      return JSON.stringify(x);
     case "boolean":
-      return x ? "true" : "false";
+      return JSON.stringify(x);
     case "number":
       return Number.isFinite(x) && !Object.is(x, -0) ? JSON.stringify(x) : floatTag(x);
     case "bigint":
@@ -288,6 +293,8 @@ function stableJson(x: unknown): string {
         for (let i = 0; i < n; i++) s += (i ? "," : "") + (i in x ? stableJson(x[i]) : "null");
         return s + "]";
       }
+      const other = builtIn(x);
+      if (other) throw new Error(`Cannot convert ${other} to JSON`);
       // `toJSONValue` walks `Object.entries` (own enumerable string keys), leaving undefined values out. Its values
       // are all read before any is converted (a getter's side effects land before the conversion of its siblings).
       const pairs: Array<[string, string]> = [];

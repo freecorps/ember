@@ -12,7 +12,7 @@ import {
   type ArgsAndOptions,
   type FunctionReference,
 } from "./functions.ts";
-import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
+import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, unencodable, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { jwtPayload } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
@@ -2098,8 +2098,13 @@ export class EmberClient {
 
   // ---------------------------------------------------------------------------------------------- queries
 
-  /** Rejects invalid args when the client knows the function's shape (`validate` option). */
+  /**
+   * Rejects args that cannot be sent (a `Date`, a `Map`, a `Set`, an `ArrayBuffer`, a function: JSON would lose them),
+   * before anything is stored or sent, and invalid ones when the client knows the function's shape (`validate` option).
+   */
   private checkArgs(fn: string, args: Record<string, unknown>): void {
+    const why = unencodable(args, "args");
+    if (why) throw new EmberError("bad_args", `Invalid arguments for ${fn}: ${why}`, undefined, { outcome: "rejected" });
     const shape = this.options.validate?.[fn] as ObjectShape | undefined;
     if (!shape) return;
     const r = validate(shape, args);

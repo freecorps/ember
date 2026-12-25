@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { base64ToBytes, bytesToBase64, fromJSONValue, parseValue, stringifyValue, toJSONValue } from "../src/json.ts";
+import { base64ToBytes, bytesToBase64, encodeJson, encodeJsonStable, fromJSONValue, parseValue, stringifyValue, toJSONValue } from "../src/json.ts";
+import { encodeOrSay, unencodable } from "../src/unencodable.ts";
 
 /** The two-pass definitions the fast paths must match byte for byte. */
 const refStringify = (x: unknown) => JSON.stringify(toJSONValue(x));
@@ -41,6 +42,45 @@ describe("stringifyValue (one pass when nothing needs a tag)", () => {
   it("still rejects what toJSONValue rejects", () => {
     expect(() => stringifyValue({ f: () => 1 })).toThrow(/Cannot convert function/);
     expect(() => stringifyValue([Symbol("s")])).toThrow(/Cannot convert symbol/);
+  });
+
+  it("refuses the built-ins that JSON would lose, and says which one and where", () => {
+    const when = new Date(0);
+    const cases: Array<[unknown, string]> = [
+      [when, "Cannot convert Date to JSON: give its getTime() or toISOString()"],
+      [{ at: when }, "Cannot convert Date to JSON (at at): give its getTime() or toISOString()"],
+      [{ a: [1, { b: new Map([[1, 2]]) }] }, "Cannot convert Map to JSON (at a[1].b): give Object.fromEntries(map) or [...map]"],
+      [[[new Set([1])]], "Cannot convert Set to JSON (at [0][0]): give [...set]"],
+      [{ file: new ArrayBuffer(2) }, "Cannot convert ArrayBuffer to JSON (at file): give new Uint8Array(buffer)"],
+      [{ x: Int8Array.of(1) }, "Cannot convert Int8Array to JSON (at x)"],
+      [{ x: new DataView(new ArrayBuffer(1)) }, "Cannot convert DataView to JSON (at x)"],
+      [{ x: /a/ }, "Cannot convert RegExp to JSON (at x)"],
+      [{ x: Promise.resolve(1) }, "Cannot convert Promise to JSON (at x)"],
+      [{ x: new Error("no") }, "Cannot convert Error to JSON (at x)"],
+      [{ x: new (class Day extends Date {})(0) }, "Cannot convert Date to JSON (at x): give its getTime() or toISOString()"],
+      [{ x: [() => 1] }, "Cannot convert function to JSON (at x[0])"],
+      // (Beside what needs a tag, which is another walk.)
+      [{ n: 1n, x: { y: when } }, "Cannot convert Date to JSON (at x.y): give its getTime() or toISOString()"],
+    ];
+    for (const [x, message] of cases) {
+      for (const encode of [encodeJson, encodeJsonStable, toJSONValue]) {
+        expect(() => encode(x)).toThrow(new Error(/^Cannot convert \w+ to JSON/.exec(message)![0]));
+        expect(() => encodeOrSay<unknown>(encode, x)).toThrow(new Error(message));
+      }
+      expect(unencodable(x)).toBe(message);
+    }
+    expect(unencodable({ a: [when] }, "args")).toBe("Cannot convert Date to JSON (at args.a[0]): give its getTime() or toISOString()");
+  });
+
+  it("an object of an app's class is its own fields, and what is a value is not refused", () => {
+    class Point {
+      constructor(
+        readonly x: number,
+        readonly y: number,
+      ) {}
+    }
+    expect(encodeJson({ p: new Point(1, 2) })).toBe('{"p":{"x":1,"y":2}}');
+    for (const x of [undefined, null, 1, "s", 1n, NaN, new Uint8Array(2), Buffer.from("a"), [], {}, Object.create(null), new Point(1, 2), { a: [{ b: undefined }] }]) expect(unencodable(x)).toBeUndefined();
   });
 
   it("writes a __proto__ own key as data on both paths", () => {
