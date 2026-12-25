@@ -3,7 +3,7 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, AnyDataModel, AuthAdminHost, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, AuthAdminHost, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
 import type { SystemReader } from "./system-tables.ts";
 
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
@@ -35,7 +35,17 @@ type WithSystem<C extends { db: unknown }> = Omit<C, "db"> & { db: C["db"] & { /
 export type HeldMutationCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<MutationCtx<DM>>;
 export type HeldQueryCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<QueryCtx<DM>>;
 /** The ctx of `t.run`'s callback: a mutation's, and what an action does to files as Convex's `t.run` has it. */
-export type HeldRunCtx<DM extends GenericDataModel = AnyDataModel> = Omit<HeldMutationCtx<DM>, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store" | "get"> };
+export type HeldRunCtx<DM extends GenericDataModel = AnyDataModel> = Omit<HeldMutationCtx<DM>, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store"> & { get: (id: string) => Promise<StoredBlob | null> } };
+/** A file as Convex's `ctx.storage.get` gives it, a `Blob` (`.text()`, `.type`), that has what Ember's `StoredFile` has too. */
+export type StoredBlob = StoredFile & Omit<Blob, "arrayBuffer">;
+/** `ctx.storage.get` of `t.run`. (An action of the app gets Ember's `StoredFile`, there as in production.) */
+export const blobsOf = (get: ActionStorage["get"], getMetadata: MutationCtx["storage"]["getMetadata"]) => async (id: string): Promise<StoredBlob | null> => {
+  const file = await get(id);
+  if (!file) return null;
+  // (Stored without a type, it has none, as in convex-test; `StoredFile` says `application/octet-stream`.)
+  const blob = new Blob([await file.arrayBuffer()], { type: getMetadata(id)?.contentType ?? "" });
+  return Object.assign(blob, { storageId: file.storageId, sha256: file.sha256, contentType: file.contentType, body: blob.stream() });
+};
 /** `run`: `t.run`'s callback. `mutation`, `query`: a function given to `t.mutation`, `t.query`, whose answer is encoded as theirs is. */
 export type HeldKind = "run" | "mutation" | "query";
 /** Told, synchronously and before any other call goes on, that the run committed or rolled back. What `commit` throws, the run rejects with. */

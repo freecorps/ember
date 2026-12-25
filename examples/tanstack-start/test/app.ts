@@ -68,7 +68,9 @@ export async function startApp(source: Source = example()): Promise<App> {
   const runtime = buildWorker(project, { outDir: join(state, "build"), loaded: gen.loaded }).then((build) => startLocal(project, build, { port: emberPort, persist: false, vars: { EMBER_ADMIN_TOKEN: "admin-secret", WEB_URL: web } }));
 
   source.prepare?.();
-  Object.assign(process.env, source.env(ember));
+  // The router's plugin writes the route tree in a folder of the one it runs in, then renames it into the app: not where that is
+  // another file system (a /tmp in memory).
+  Object.assign(process.env, source.env(ember), { TSR_TMP_DIR: join(root, ".tanstack/tmp") });
   process.env.NODE_ENV = "production";
   const builder = await createBuilder({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", mode: "production" });
   await builder.buildApp();

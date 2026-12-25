@@ -5,7 +5,7 @@
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, type WorkerBuild } from "./build.ts";
-import { codegen } from "./codegen/index.ts";
+import { codegen, type CodegenResult } from "./codegen/index.ts";
 import { authTodosLeftWarning } from "./auth-todo.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
@@ -59,6 +59,31 @@ export interface DevSession {
 
 export async function dev(project: Project, opts: DevOptions = {}): Promise<DevSession> {
   const log = opts.log ?? ((l: string) => console.log(l));
+  // The app's type errors are only warnings: they are looked for and told once its new version runs, or once it failed to.
+  let find: (() => string[]) | undefined;
+  const typeErrors: TypeErrors = {
+    of: (gen) => void (find = gen.typeErrors),
+    tell: () => {
+      const f = find;
+      find = undefined;
+      try {
+        for (const w of f?.() ?? []) log(`warning: ${w}`);
+      } catch (e) {
+        log(`error: ${(e as Error).message}`);
+      }
+    },
+  };
+  try {
+    return await devSession(project, opts, log, typeErrors);
+  } catch (e) {
+    typeErrors.tell();
+    throw e;
+  }
+}
+
+type TypeErrors = { of(gen: CodegenResult): void; tell(): void };
+
+async function devSession(project: Project, opts: DevOptions, log: (line: string) => void, typeErrors: TypeErrors): Promise<DevSession> {
   const outDir = join(project.stateDir, "build", "dev");
   // One incremental esbuild context for the session's Worker bundles (disposed in close()).
   const buildContext = createWorkerBuildContext();
@@ -72,7 +97,8 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   type Built = { build: WorkerBuild; schema: SchemaManifestLike; projections: ProjectionManifest[]; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"]; origins: AppOrigins | undefined };
   const rebuild = async (p: Project): Promise<Built> => {
     const t = Date.now();
-    const gen = await codegen(p, { oracle });
+    const gen = await codegen(p, { oracle, typeErrorsLater: true });
+    typeErrors.of(gen);
     for (const w of gen.warnings) log(`warning: ${w}`);
     const build = await buildWorker(p, { outDir, loaded: gen.loaded, context: buildContext });
     // (With one codegen did reach, its warnings already say that nothing deploys.)
@@ -261,6 +287,8 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       log(kind === "config" ? `${CONFIG_FILE}: reloaded` : "reloaded");
     } catch (e) {
       log(`error: ${(e as Error).message}`);
+    } finally {
+      typeErrors.tell();
     }
   };
   // Due indexes: the shards of the local state arm for the bindings a build adds, as a deploy's walk does. The session's
@@ -274,7 +302,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   };
   // Global indexes and projections: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more.
   const settleIndexes = () => indexes.settle({ url: url.origin, adminToken: sessionToken }, () => apply(project, current, devVars().vars, components), log);
-  let running: Promise<void> = armDue().then(settleIndexes);
+  let running: Promise<void> = armDue().then(settleIndexes).finally(typeErrors.tell);
   const reload = (kind: "code" | "config" | "vars") => (running = running.then(() => reloadNow(kind)));
 
   // Debounced per kind (a save often fires several events); a code change wins over a vars one in the same burst.

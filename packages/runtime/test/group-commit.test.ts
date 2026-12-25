@@ -5,7 +5,7 @@ import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
 import { appWithoutScreens } from "./components-app.ts";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 type Mres = Extract<ServerMessage, { t: "mres" }>;
@@ -206,7 +206,7 @@ describe("group commit", () => {
         const r = await run(`late:${kind}`, { id });
         if (kind === "refused") expect(r).toMatchObject({ ok: false, error: { code: "AsyncHandler" } });
         else expect(r).toMatchObject({ ok: true });
-        await expect.poll(() => Object.keys(answers).length).toBe(Object.keys(lateCalls).length);
+        await expect.poll(() => Object.keys(answers).length, SOON).toBe(Object.keys(lateCalls).length);
         expect(answers).toEqual(Object.fromEntries(Object.keys(lateCalls).map((name) => [name, "AsyncHandler"])));
         await sleep(20);
         expect(await stored()).toEqual(kind === "refused" ? before : { ...before, notes: ["kept", "seed"] });

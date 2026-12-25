@@ -33,6 +33,9 @@ export const probes = {
   /** #597: a target that answers after so many ms, if the alarm that called it is still open then (`cut`: how often not). */
   replicaSlow: new Map<string, number>(),
   replicaCut: 0,
+  /** A target that answers only once this settles; and every call to a target, as it starts. */
+  replicaHolds: new Map<string, Promise<void>>(),
+  replicaCalls: [] as string[],
   replicaDeliveries: [] as Array<{ target: string; args: import("@freecorps/ember-server").ReplicaApplyArgs }>,
 };
 
@@ -244,11 +247,12 @@ const replication: AuthOutboxOptions["replication"] = {
   backoffMaxMs: 4_000,
   timeoutMs: 4_000,
   deliver: async (_env, target, args) => {
+    probes.replicaCalls.push(target);
     if (probes.replicaHangs.has(target)) return new Promise(() => {});
     const slow = probes.replicaSlow.get(target);
     if (slow !== undefined) {
       const alarm = replicaAlarm;
-      await new Promise((r) => setTimeout(r, slow));
+      await (probes.replicaHolds.get(target) ?? new Promise((r) => setTimeout(r, slow)));
       if (alarm.over) return new Promise(() => void probes.replicaCut++);
     }
     probes.replicaDeliveries.push({ target, args });

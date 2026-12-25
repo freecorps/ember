@@ -5,6 +5,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { describe, expect, it, vi } from "vitest";
 import { authOutbox, authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
+import { resyncRestored } from "../src/replication.ts";
 import { probes, replicaSpec } from "./worker.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replication-${crypto.randomUUID()}`));
@@ -155,6 +156,171 @@ describe("replication outbox", () => {
       sql.exec(`UPDATE _ember_replication_targets SET dead = 1`);
       requestSnapshot(sql, "org:a");
       expect(replicationTargets(sql, { target: "org:a" })[0]).toMatchObject({ dead: 0, snapshot: 1 });
+    });
+  });
+
+  describe("the source is back at an earlier time (#602)", () => {
+    const GAP = 2 ** 32;
+    const member = (id: string) => ({ table: "auth:member", id, doc: { role: "member" } });
+    /** The source has these members for each target, and each target the mark and members of the erased time. */
+    const back = async (o: { rows: Record<string, string[]>; marks: Record<string, [number, string[]]>; batch?: number }, run: (w: { sql: SqlStorage; storage: DurableObjectStorage; t: ReturnType<typeof fakeTargets>; add(target: string, id: string): void; drain(deliver?: unknown): ReturnType<typeof drainReplication>; members(target: string): string[]; resyncs(target: string): number }) => Promise<void>) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const t = fakeTargets();
+      await runInDurableObject(box(), async (_i, { storage }) => {
+        const { sql } = storage;
+        ensureReplicationTables(sql);
+        for (const [target, [seq, ids]] of Object.entries(o.marks)) {
+          t.state.set(target, { seq, rows: new Map(ids.map((id) => [`auth:member/${id}`, member(id).doc])) });
+          sql.exec(`INSERT INTO _ember_replication_targets (target) VALUES (?)`, target);
+        }
+        const options = { ...opts(t, (_s, target) => o.rows[target]!.map(member)), batch: o.batch ?? 100, backoffBaseMs: 0 };
+        await run({
+          sql,
+          storage,
+          t,
+          add: (target, id) => void enqueueReplica(sql, [o.rows[target]!.includes(id) ? { target, op: "upsert", ...member(id) } : { target, op: "delete", table: "auth:member", id }]),
+          drain: (deliver = t.deliver) => drainReplication(storage, env as never, { ...options, deliver: deliver as NonNullable<ReplicationOptions["deliver"]> }),
+          members: (target) => [...t.state.get(target)!.rows.keys()].map((k) => k.slice("auth:member/".length)).sort(),
+          resyncs: (target) => t.calls.filter((c) => c.target === target && "snapshot" in c.args).length,
+        });
+      });
+    };
+
+    it("a target that holds a number it was never given shows it, however many changes the others got: every target is resynced, once", async () => {
+      await back({ rows: { "org:a": ["m1"], "org:b": ["m1"], "org:c": ["m1"] }, marks: { "org:a": [20, ["gone", "m1", "undone"]], "org:b": [0, []], "org:c": [3, ["m1", "undone"]] } }, async (w) => {
+        w.add("org:a", "gone");
+        // The numbers pass a's mark with b's changes, and c's is below them already.
+        for (let i = 0; i < 40; i++) w.add("org:b", "m1");
+        await w.drain();
+        expect(await w.drain()).toMatchObject({ next: null });
+        expect([w.members("org:a"), w.members("org:b"), w.members("org:c")]).toEqual([["m1"], ["m1"], ["m1"]]);
+        expect([w.resyncs("org:a"), w.resyncs("org:b"), w.resyncs("org:c")]).toEqual([1, 1, 1]);
+        expect(replicationOutbox(w.sql)).toMatchObject({ seq: 41 + GAP, depth: 0 });
+        w.add("org:a", "m1");
+        expect(await w.drain()).toMatchObject({ delivered: 1, next: null });
+      });
+    });
+
+    it("a second target that answers in the same turn does not ask for all again, and its change is not lost", async () => {
+      await back({ rows: { "org:a": [], "org:c": [] }, marks: { "org:a": [100, ["gone"]], "org:c": [200, ["gone"]] } }, async (w) => {
+        w.add("org:a", "gone");
+        w.add("org:c", "gone");
+        // c answers while a's delivery is out.
+        let yes = (): void => {};
+        const c = new Promise<void>((r) => (yes = r));
+        await w.drain(async (e: unknown, target: string, args: ReplicaApplyArgs) => {
+          if (target === "org:a") await c;
+          const r = await w.t.deliver(e, target, args);
+          if (target === "org:c") setTimeout(yes, 20);
+          return r;
+        });
+        expect(await w.drain()).toMatchObject({ next: null });
+        expect([w.members("org:a"), w.members("org:c"), w.resyncs("org:a"), w.resyncs("org:c")]).toEqual([[], [], 1, 1]);
+      });
+    });
+
+    it("a target that answers a higher number each time is resynced alone after the first time, and one at a time", async () => {
+      await back({ rows: { "org:a": ["m1"], "org:b": ["m1"] }, marks: { "org:a": [0, []], "org:b": [0, []] } }, async (w) => {
+        let high = 2 ** 40;
+        const wild = async (e: unknown, target: string, args: ReplicaApplyArgs) => {
+          const r = await w.t.deliver(e, target, args);
+          return target === "org:a" ? { ...r, seq: (high += 2 ** 34) } : r;
+        };
+        for (let i = 0; i < 5; i++) {
+          w.add("org:a", "m1");
+          await w.drain(wild);
+          expect(await w.drain(wild)).toMatchObject({ next: null });
+          // Nothing new, nothing sent.
+          const calls = w.t.calls.length;
+          await w.drain(wild);
+          expect(w.t.calls.length).toBe(calls);
+        }
+        expect([w.resyncs("org:a"), w.resyncs("org:b")]).toEqual([5, 1]);
+      });
+    });
+
+    it("an answer that is no number of a source resyncs its target, and the numbers stay", async () => {
+      await back({ rows: { "org:a": ["m1"], "org:b": ["m1"] }, marks: { "org:a": [0, []], "org:b": [0, []] } }, async (w) => {
+        for (const seq of [2 ** 52, 2 ** 53, Infinity]) {
+          w.add("org:a", "m1");
+          await w.drain(async (e: unknown, target: string, args: ReplicaApplyArgs) => ({ ...(await w.t.deliver(e, target, args)), seq }));
+          await w.drain();
+        }
+        expect([w.resyncs("org:a"), w.resyncs("org:b"), replicationOutbox(w.sql).seq]).toEqual([3, 0, 3]);
+      });
+    });
+
+    it.each([["in one batch", 100], ["in several", 2]])("a target whose own changes pass its mark, %s: it skipped the first ones, so it is resynced", async (_n, batch) => {
+      await back({ rows: { "org:a": ["m1"], "org:b": ["m1"] }, marks: { "org:a": [4, ["gone", "m1"]], "org:b": [0, []] }, batch }, async (w) => {
+        w.add("org:a", "gone");
+        for (let i = 0; i < 9; i++) w.add("org:a", "m1");
+        w.add("org:b", "m1");
+        await w.drain();
+        expect(await w.drain()).toMatchObject({ next: null });
+        expect([w.members("org:a"), w.resyncs("org:a"), w.resyncs("org:b"), replicationOutbox(w.sql).seq]).toEqual([["m1"], 1, 0, 11]);
+      });
+    });
+
+    it("a second try of rows whose answer was lost: skipped, as they should be, and no resync", async () => {
+      await back({ rows: { "org:a": ["m1"] }, marks: { "org:a": [0, []] } }, async (w) => {
+        w.add("org:a", "m1");
+        await w.drain(async (e: unknown, target: string, args: ReplicaApplyArgs) => (await w.t.deliver(e, target, args), Promise.reject(new Error("the answer is lost"))));
+        expect(replicationTargets(w.sql)[0]).toMatchObject({ attempts: 1, pending: 1 });
+        w.add("org:a", "m1");
+        expect(await w.drain()).toMatchObject({ delivered: 2, next: null });
+        expect(w.resyncs("org:a")).toBe(0);
+      });
+    });
+
+    it("a target that says of everything that it skipped it, its resync too: one resync", async () => {
+      await back({ rows: { "org:a": ["m1"] }, marks: { "org:a": [0, []] } }, async (w) => {
+        const skips = async (e: unknown, target: string, args: ReplicaApplyArgs) => ({ ...(await w.t.deliver(e, target, args)), applied: 0, skipped: 1 });
+        for (let i = 0; i < 5; i++) {
+          w.add("org:a", "m1");
+          await w.drain(skips);
+          expect(await w.drain(skips)).toMatchObject({ next: null });
+        }
+        expect([w.resyncs("org:a"), replicationOutbox(w.sql).depth]).toEqual([1, 0]);
+      });
+    });
+
+    it("the numbers stay exact, and the queue goes on, however high an answer and however often the source is restored", async () => {
+      await back({ rows: { "org:a": ["m1"] }, marks: { "org:a": [2 ** 52 - 1, []] } }, async (w) => {
+        w.add("org:a", "m1");
+        await w.drain();
+        expect(await w.drain()).toMatchObject({ next: null });
+        expect(replicationOutbox(w.sql).seq).toBe(2 ** 52 - 1 + GAP);
+        w.sql.exec(`UPDATE sqlite_sequence SET seq = ? WHERE name = '_ember_replication'`, 2 ** 53 - 2 ** 40 - 5);
+        for (let i = 0; i < 3; i++) resyncRestored(w.sql, (f) => f(), () => ["org:a"], 2 ** 52);
+        expect(replicationOutbox(w.sql).seq).toBe(2 ** 53 - 2 ** 40);
+        await w.drain();
+        w.add("org:a", "m1");
+        expect(await w.drain()).toMatchObject({ delivered: 1, next: null });
+        expect(w.t.state.get("org:a")!.seq).toBe(2 ** 53 - 2 ** 40 + 1);
+      });
+    });
+
+    it("the numbers go up and the resyncs are asked for together, or neither", async () => {
+      await back({ rows: { "org:a": ["m1"] }, marks: { "org:a": [20, []] } }, async (w) => {
+        w.add("org:a", "m1");
+        const state = () => [replicationOutbox(w.sql).seq, replicationTargets(w.sql)[0]!.snapshot];
+        const tx = <T>(f: () => T) => w.storage.transactionSync(f);
+        expect(() => resyncRestored(w.sql, tx, () => ["org:a"], 0, () => { throw new Error("it dies here"); })).toThrow("it dies here");
+        expect(state()).toEqual([1, 0]);
+        // It was not asked: the next sign counts.
+        await w.drain();
+        expect(state()).toEqual([20 + GAP, 1]);
+      });
+    });
+
+    it("a delivery of the erased time that lands after the resync is skipped", async () => {
+      await back({ rows: { "org:a": ["m1"] }, marks: { "org:a": [20, ["m1", "undone"]] } }, async (w) => {
+        w.add("org:a", "m1");
+        await w.drain();
+        await w.drain();
+        expect(await w.t.deliver(null, "org:a", { source: "test", prev: 0, rows: [{ seq: 21, op: "upsert", ...member("undone") }] })).toMatchObject({ applied: 0, skipped: 1 });
+        expect(w.members("org:a")).toEqual(["m1"]);
+      });
     });
   });
 

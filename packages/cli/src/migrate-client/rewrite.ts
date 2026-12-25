@@ -37,6 +37,8 @@ export interface FileResult {
   harness: boolean;
   /** It imports a client of Convex's. */
   client: boolean;
+  /** The lines with an import of `_generated` that resolves to no file: whose it is, only its name says. */
+  nowhere: Set<number>;
   /** The line that imports `convexBetterAuthReactStart`, Convex's or the compat package's. */
   start?: number;
   /** It uses `keepTokenPrivate`, no test does. Where it uses it is not looked at (`src/start.ts`, the first middleware). */
@@ -233,7 +235,7 @@ const CLIENTS = new Set(["ConvexReactClient", "ConvexHttpClient", "ConvexClient"
 
 export function rewriteFile(file: string, source: string, cx: Context): FileResult {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.[cm]?tsx?$/.test(file) ? (file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) : ts.ScriptKind.JSX);
-  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, guards: false, line: 1, wrappers: new Map() };
+  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, guards: false, nowhere: new Set(), line: 1, wrappers: new Map() };
   const find = (n: ts.Node, severity: Severity, code: string, message: string) => {
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     if (!r.findings.some((f) => f.line === line && f.code === code && f.message === message)) r.findings.push({ line, severity, code, message });
@@ -329,8 +331,10 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
         r.moved.add(u.specifier);
         if (!from) for (const n of lib.needs) r.needs.add(n);
       }
-    } else if (u.resolved === undefined && /(^|\/)_generated\/(api|dataModel|server)(\.js)?$/.test(u.specifier)) find(u.node, "manual", "unresolved", `\`${u.specifier}\` stays: it resolves to no file. Install the dependencies first, and give \`tsconfig.json\` the aliases that the bundler has`);
-    else if (u.resolved !== undefined && /[/\\]_generated[/\\](api|dataModel|server)\.[a-z.]+$/.test(u.resolved) && !cx.resolver.ofEmber(u.resolved)) {
+    } else if (u.resolved === undefined && /(^|\/)_generated\/(api|dataModel|server)(\.js)?$/.test(u.specifier)) {
+      r.nowhere.add(sf.getLineAndCharacterOfPosition(u.node.getStart(sf)).line + 1);
+      find(u.node, "manual", "unresolved", `\`${u.specifier}\` stays: it resolves to no file. Install the dependencies first, and give \`tsconfig.json\` the aliases of the bundler and of the tests (of their own configs only those are read that are a plain path, \`fileURLToPath(new URL(…))\` or \`path.resolve(__dirname, …)\`)`);
+    } else if (u.resolved !== undefined && /[/\\]_generated[/\\](api|dataModel|server)\.[a-z.]+$/.test(u.resolved) && !cx.resolver.ofEmber(u.resolved)) {
       find(u.node, "manual", "other-app", `\`${u.specifier}\` stays: it is of another functions folder than the one that was converted`);
       stay(u);
     } else if (/^(@[^/]+\/)?[a-z0-9]/i.test(u.specifier) && !u.specifier.startsWith("@freecorps/")) {

@@ -9,7 +9,7 @@ import { setEmberConfig } from "../src/config.ts";
 import { CUT_TEST_FLAG, cutTest } from "../src/cut-test.ts";
 import type { Shard } from "../src/index.ts";
 import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, later, metaOf, mutate, past, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, v2, VEC } from "./cut-turns.ts";
-import { shardStub } from "./helpers.ts";
+import { shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 /** Every cut of `t`: how many, and those whose stored state the platform's rules do not explain. */
@@ -139,7 +139,7 @@ describe("the data a half-saved transaction left is accepted (src/accept.ts)", (
     const target = fresh("copy");
     await inside(target, (i) => mutate(i, target, "t:nothing").then(() => i.registerInCatalog(true)));
     const snapshots = () => inside("global:main", (_i, s) => s.storage.sql.exec("SELECT target, snapshot FROM _ember_bcast_targets").toArray());
-    await expect.poll(async () => (await snapshots()).some((r) => r.target === target)).toBe(true);
+    await expect.poll(async () => (await snapshots()).some((r) => r.target === target), SOON).toBe(true);
     await inside("global:main", (_i, s) => void s.storage.sql.exec("UPDATE _ember_bcast_targets SET snapshot = 0, dead = 1"));
     await stop("global:main");
     const r = await shardStub("global:main").acceptPartialWrite("global:main", "ada");

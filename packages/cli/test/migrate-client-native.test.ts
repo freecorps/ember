@@ -214,14 +214,15 @@ describe("what is not a client's import of the compat package", () => {
     expect([r.files, r.moved, r.holds]).toEqual([[], [], {}]);
   });
 
-  test("a test of the functions, and another app, are not counted", () => {
+  test("a test of the functions is converted as one, and not counted; nor is another app", () => {
     const r = run({
       "tests/a.test.ts": `import { convexTest } from "convex-test";\nimport { v } from "convex/values";\nimport { useAction } from "${COMPAT}/react";\n`,
       "other/package.json": "{}",
       "other/convex/_generated/server.d.ts": "",
       "other/src/a.ts": `import { v } from "convex/values";\nimport { useAction } from "${COMPAT}/react";\n`,
     });
-    expect([r.foreign, r.files, r.moved, r.holds]).toEqual([["other/convex"], [], [], {}]);
+    expect([r.foreign, r.files, r.moved, r.holds]).toEqual([["other/convex"], [{ file: "tests/a.test.ts", imports: 2 }], [], {}]);
+    expect(r.text("tests/a.test.ts")).toBe(`import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { v } from "@freecorps/ember-server";\nimport { useAction } from "${COMPAT}/react";\n`);
   });
 });
 

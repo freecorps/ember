@@ -742,17 +742,23 @@ export type DocFor<TableName extends string, V extends GenericValidator> = Expan
   { _id: GenericId<TableName>; _creationTime: number } & Infer<V>
 >;
 
-export type DataModelFromSchema<SD> =
-  SD extends SchemaDefinition<infer T, any>
-    ? {
-        [Name in keyof T & string]: T[Name] extends TableDefinition<infer V, infer I, infer E>
-          ? {
-              document: DocWithE2ee<Name, V, E>;
-              fieldPaths: FieldPathsOf<V> | "_id" | BlindIndexPathsOf<E>;
-              indexes: Expand<I & SystemIndexes>;
-              ext: E;
-            } & (HasBlob<V> extends true ? { blobs: true } : unknown)
-          : never;
-      }
-    : never;
+/** The tables of a schema. `never` for anything else. */
+type TablesOfSchema<SD> = SD extends SchemaDefinition<infer T, any> ? T : never;
+/**
+ * The tables' document, field path and index types. A mapped type at the top, and no conditional around it: only then does
+ * `type DataModel = DataModelFromSchema<typeof schema>` keep its name. By that name the checker knows that nothing in it is
+ * to be inferred; without it, each `query({...})` walks every table of the schema (#725), and a `ctx` is shown with all of them.
+ */
+export type DataModelFromSchema<SD> = {
+  [Name in keyof TablesOfSchema<SD> & string]: [TablesOfSchema<SD>] extends [never]
+    ? never
+    : TablesOfSchema<SD>[Name] extends TableDefinition<infer V, infer I, infer E>
+      ? {
+          document: DocWithE2ee<Name, V, E>;
+          fieldPaths: FieldPathsOf<V> | "_id" | BlindIndexPathsOf<E>;
+          indexes: Expand<I & SystemIndexes>;
+          ext: E;
+        } & (HasBlob<V> extends true ? { blobs: true } : unknown)
+      : never;
+};
 
