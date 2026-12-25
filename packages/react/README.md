@@ -79,6 +79,9 @@ latest (inline) function runs, and `mutate` keeps its identity.
 
 ## Limits
 
+- Results are read-only: every component that reads a query gets the same object. In development a change in place
+  throws (`Cannot assign to read only property`, `object is not extensible`); write `[...rows].sort()`, not
+  `rows.sort()`. More in the [client's README](https://github.com/freecorps/ember/tree/main/packages/client#results-are-read-only).
 - Arguments are compared by value (stable JSON), so an inline object does not resubscribe on every render.
 - `useSuspenseQuery` releases the subscription it opened to suspend once the component mounts with the value (its own
   subscription holds the query then), or a few seconds after the value if it never mounts. Its promise is per signed-in
