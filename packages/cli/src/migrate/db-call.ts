@@ -46,20 +46,29 @@ export function dbTable(checker: ts.TypeChecker, op: string, args: readonly ts.E
   const names = dbTables(checker, op, args);
   return names?.length === 1 ? names[0] : undefined;
 }
-/** Each table that it may be: `ctx.db.get(mark.id)` of an `Id<"docks"> | Id<"boats">`; undefined when it may be one that is not said. */
+/**
+ * Each table that it may be: `ctx.db.get(mark.id)` of an `Id<"docks"> | Id<"boats">`, of an `Id<"docks" | "boats">`, and of an
+ * `Id<T>` in a function of `<T extends "docks" | "boats">`; undefined when it may be one that is not said.
+ */
 export function dbTables(checker: ts.TypeChecker, op: string, args: readonly ts.Expression[]): string[] | undefined {
   const { table, id } = dbArgs(checker, op, args);
   const at = table ?? id;
   if (!at) return undefined;
   const x = skipOuter(at);
   if (table && ts.isStringLiteralLike(x)) return [x.text];
-  const t = checker.getTypeAtLocation(x);
+  /** What a type may be, and what one that is a parameter of a function is said to be at most. */
+  const partsOf = (t: ts.Type): readonly ts.Type[] => {
+    const of = t.flags & ts.TypeFlags.Instantiable ? (checker.getBaseConstraintOfType(t) ?? t) : t;
+    return of.isUnion() ? of.types : [of];
+  };
   const names = new Set<string>();
-  for (const p of t.isUnion() ? t.types : [t]) {
+  for (const p of partsOf(checker.getTypeAtLocation(x))) {
     const s = table ? undefined : p.getProperty("__tableName");
     const n = table ? p : s && checker.getTypeOfSymbolAtLocation(s, x);
-    if (!n?.isStringLiteral()) return undefined;
-    names.add(n.value);
+    for (const m of n ? partsOf(n) : [undefined]) {
+      if (!m?.isStringLiteral()) return undefined;
+      names.add(m.value);
+    }
   }
   return names.size ? [...names] : undefined;
 }
