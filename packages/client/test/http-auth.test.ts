@@ -484,3 +484,47 @@ describe("a query asked as somebody, and the source answers for another user as 
     c.close();
   });
 });
+
+describe("a query that the shard refuses because the token has ended (#834)", () => {
+  const me = unsafeRef<"query">("users:me");
+  /** A client with an open socket under ana's token; the shard takes it for ended, and the source answers `next` from now on. */
+  async function ended(next: (first: string) => string | null, revoked = false) {
+    let token: string | null = jwt("ana", 3600);
+    let asked = 0;
+    const ended = new Set<string>();
+    const server = messagesServer({
+      query: true,
+      verify: (t) => (ended.has(t) ? null : { subject: (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }),
+    });
+    const c = makeClient(server, { auth: () => (asked++, token), onError: () => {} });
+    c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    await until(() => c.localQueryResult(unsafeRef<"query">("messages:count"), {}).status === "success");
+    expect(await c.query(me, {})).toBe("ana");
+    ended.add(token!);
+    token = next(token!);
+    if (revoked) server.revokeSockets(SHARD);
+    else server.expireAuth(SHARD, false);
+    const before = asked;
+    const seen = await c.query(me, {}).catch((e: EmberError) => e.code);
+    const sent = server.open(SHARD).flatMap((ws) => ws.sent).filter((m) => m !== "ping" && m.t === "q").length;
+    c.close();
+    return { seen, sent, http: server.httpRequests.length, asked: asked - before };
+  }
+
+  it("the source has a newer one of the same user: answered", async () => {
+    expect(await ended(() => jwt("ana", 7200))).toMatchObject({ seen: "ana", sent: 2 });
+    // Revoked, and signed in again since.
+    expect((await ended(() => jwt("ana", 7200), true)).seen).toBe("ana");
+  });
+
+  it("it has nothing newer: `auth_expired`, after one more try", async () => {
+    const r = await ended((t) => t);
+    expect(r).toMatchObject({ seen: "auth_expired", sent: 2, http: 1 });
+    expect(r.asked).toBeLessThanOrEqual(3);
+  });
+
+  it("it answers for another user, or for nobody: `identity_changed`, never their data", async () => {
+    expect((await ended(() => jwt("eve", 7200))).seen).toBe("identity_changed");
+    expect((await ended(() => null)).seen).toBe("identity_changed");
+  });
+});

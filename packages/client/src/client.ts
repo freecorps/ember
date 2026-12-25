@@ -471,7 +471,7 @@ interface Conn {
    */
   authGen?: number;
   /** One-shot callers belong only to this socket; never persisted or replayed on another socket. */
-  queries: Map<string, { resolve: (value: unknown) => void; reject: (error: EmberError) => void; retry: () => void }>;
+  queries: Map<string, { resolve: (value: unknown) => void; reject: (error: EmberError) => void; retry: (why?: EmberError) => void }>;
   /**
    * The server confirmed feature "ack" on the current socket: settled mutations are acknowledged (`{t:"ack"}`), so the
    * shard never writes a dedup row for them. `acks` waits for the next flush; `ackGen` is the socket they belong to
@@ -3085,13 +3085,14 @@ export class EmberClient {
         conn.queries.set(qid, {
           resolve,
           reject,
-          retry: () => {
+          retry: (why) => {
             // Over HTTP it would run with the token of whoever is signed in now: the caller asked as the identity of
             // `gen` (a sign-in/out since must never answer it with someone else's data).
             if (gen !== this.authGen || idGen !== this.identityGen) return reject(new EmberError("identity_changed", "the signed-in identity changed before the query was answered"));
             // Decode only on fallback, so a caller changing args while q is in flight cannot change the retry.
             const { args } = parse(frame) as Extract<ClientMessage, { t: "q" }>;
-            void this.http("query", fn, args, shard).then(resolve, reject);
+            // (Refused there too, no newer token to be had: as it was refused here.)
+            void this.http("query", fn, args, shard).then(resolve, (e: EmberError) => reject(why && e.code === "unauthenticated" ? why : e));
           },
         });
         // Feature "batch": in this turn's frame, with the subscriptions and mutations sent alongside.
@@ -4614,7 +4615,12 @@ export class EmberClient {
         if (!q) return;
         conn.queries.delete(String(m.qid));
         if (m.ok) q.resolve(m.value);
-        else q.reject(errorFromWire(m.error, "Error"));
+        else {
+          const err = errorFromWire(m.error, "Error");
+          // The token ended on the way: asked once more over HTTP, which renews it first, and never as anyone else.
+          if (err.code === "auth_expired") q.retry(err);
+          else q.reject(err);
+        }
         this.release(conn.shard);
         return;
       }
