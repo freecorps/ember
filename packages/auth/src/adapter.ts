@@ -78,8 +78,8 @@ export type DOSqliteAdapterConfig = {
   onCreate?: (table: string, row: Record<string, unknown>) => void;
   /**
    * A row `create` inserts without an id (`generateId: "serial"`) into this physical table gets a rowid above the
-   * number answered (`null`: SQLite's own, the highest plus one). The Auth DO: `jwksRowidFloor`, so a key minted after
-   * an emergency rotation emptied `jwks` never takes a deleted kid (#217).
+   * number answered (`null`: SQLite's own, the highest plus one). The Auth DO: the highest id that was deleted, so no
+   * id is given twice (`idFloor`, and `jwksRowidFloor` for a kid that an emergency rotation deleted, #217).
    */
   rowidFloor?: (table: string) => number | null;
   /**
@@ -487,7 +487,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
             // the first `defaultFindManyLimit` rows (100 by default) by rowid, so it finds the newest key minted here.
             const first = entries.length > 0 && frontTables().has(model);
-            // A row the database numbers (no `id` given) above `rowidFloor` when the table has one (serial `jwks` ids, #217).
+            // A row the database numbers (no `id` given) above `rowidFloor` when the table has one (integer ids).
             const floor = !first && entries.length > 0 && !entries.some(([k]) => k === "id") ? (config.rowidFloor?.(model) ?? null) : null;
             const sql = first
               ? `INSERT INTO ${q(model)} (rowid, ${entries.map(([k]) => q(k)).join(", ")}) VALUES ((SELECT COALESCE(MIN(rowid), 1) - 1 FROM ${q(model)}), ${entries.map(() => "?").join(", ")}) RETURNING *`

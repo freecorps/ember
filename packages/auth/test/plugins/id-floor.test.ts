@@ -1,0 +1,158 @@
+/**
+ * An integer id (`generateId: "serial"`) is never given twice, on the real Auth object: by each way to delete, after a
+ * restart, on an object from before the floors, and after a restore. Synthetic data only.
+ */
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
+import { GAP, GAP_MANY, ID_FLOOR_TABLE } from "../../src/id-floor.ts";
+import type { AuthRpc } from "../../src/worker.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ORIGIN, password, rnd } from "./helpers.ts";
+import { generations, tenantOne, tenantSerial } from "./worker.ts";
+
+type Row = Record<string, unknown>;
+const NAME = "auth";
+const stub = () => env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName(NAME));
+const sql = (q: string, ...args: SqlStorageValue[]) => runInDurableObject(stub(), (_i, s) => s.storage.sql.exec(q, ...args).toArray() as Row[]);
+/** The object starts again; `boot`: its boot is over. */
+const restart = async () => {
+  await evictDurableObject(stub());
+  await sql("SELECT 1");
+};
+/** What a restore does: the rows of `at` are back, and the platform moves the bookmark's first field. */
+const rowsOf = async (...tables: string[]) => Object.fromEntries(await Promise.all(tables.map(async (t) => [t, await sql(`SELECT * FROM "${t}"`)] as const)));
+async function restore(at: Record<string, Row[]>, generation: string) {
+  await runInDurableObject(stub(), (_i, s) => {
+    const { sql } = s.storage;
+    const triggers = sql.exec(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'`).toArray();
+    for (const t of triggers) sql.exec(`DROP TRIGGER "${t.name}"`);
+    for (const t of Object.keys(at).reverse()) sql.exec(`DELETE FROM "${t}"`);
+    for (const [t, rows] of Object.entries(at)) for (const r of rows) sql.exec(`INSERT INTO "${t}" (${Object.keys(r).map((k) => `"${k}"`).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`, ...(Object.values(r) as SqlStorageValue[]));
+    for (const t of triggers) sql.exec(String(t.sql));
+  });
+  generations.set(NAME, generation);
+  await restart();
+}
+
+let calls = 0;
+async function call(path: string, token: string | null, body: unknown): Promise<any> {
+  const res = (await tenantSerial.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "cf-connecting-ip": `203.0.113.${++calls % 250}`, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) }), env as never))!;
+  const text = await res.text();
+  expect(res.status, `${path}: ${text}`).toBe(200);
+  return JSON.parse(text);
+}
+async function person() {
+  const { user, token } = await call("/sign-up/email", null, { email: `floor-${rnd()}@example.test`, password, name: "Synthetic" });
+  return { id: Number(user.id), token: token as string };
+}
+const organization = async (token: string) => Number((await call("/organization/create", token, { name: "Synthetic", slug: `floor-${rnd()}` })).id);
+const top = async (table: string) => Number((await sql(`SELECT MAX("id") AS id FROM "${table}"`))[0]!.id ?? 0);
+const command = async (model: string, id: number) => {
+  const c = { id: crypto.randomUUID().replaceAll("-", ""), model, op: "delete", where: [{ field: "id", value: String(id) }], data: {}, createdAt: Date.now() } as AuthCommandIn;
+  const [a] = (await (stub() as unknown as AuthRpc).applyCommands("global:main", [c])) as AuthCommandOut[];
+  expect(a).toMatchObject({ ok: expect.anything() });
+};
+const adapter = (run: (a: { deleteMany(o: object): Promise<number> }) => Promise<unknown>) =>
+  runInDurableObject(stub(), async (i) => run((await (i as unknown as { auth: { $context: Promise<{ adapter: never }> } }).auth.$context).adapter));
+
+afterEach(() => vi.restoreAllMocks());
+
+/** Each deletes the row it is given, the newest of its table. */
+const WAYS: Array<[string, (table: "user" | "organization", id: number, token: string) => Promise<unknown>]> = [
+  ["the API", (table, id, token) => (table === "organization" ? call("/organization/delete", token, { organizationId: String(id) }) : adapter(async (a) => (a as unknown as { delete(o: object): Promise<void> }).delete({ model: "user", where: [{ field: "id", value: String(id) }] })))],
+  ["deleteMany", (table, id) => adapter((a) => a.deleteMany({ model: table, where: [{ field: "id", value: [String(id)], operator: "in" }] }))],
+  ["raw SQL", (table, id) => sql(`DELETE FROM "${table}" WHERE "id" = ?`, id)],
+  ["a command", (table, id) => command(table, id)],
+];
+describe.each(WAYS)("the newest row deleted by %s", (_, del) => {
+  it.each([false, true])("its id is not the next one's (a restart between: %s)", async (again) => {
+    const owner = await person();
+    const org = await organization(owner.token);
+    await del("organization", org, owner.token);
+    if (again) await restart();
+    const next = await organization(owner.token);
+    expect(next).toBe(org + 1);
+    const user = await person();
+    await del("user", user.id, user.token);
+    if (again) await restart();
+    expect((await person()).id).toBe(user.id + 1);
+  });
+});
+
+it("a cascade: the rows that go with their user or their organization", async () => {
+  const owner = await person();
+  await organization(owner.token);
+  const was = { member: await top("member"), session: await top("session"), account: await top("account") };
+  await sql(`DELETE FROM "user" WHERE "id" = ?`, owner.id);
+  expect([await top("member") < was.member, await top("session") < was.session, await top("account") < was.account]).toEqual([true, true, true]);
+  const next = await person();
+  await organization(next.token);
+  expect({ member: await top("member"), session: await top("session"), account: await top("account") }).toEqual({ member: was.member + 1, session: was.session + 1, account: was.account + 1 });
+});
+
+it("a delete writes one row more, and only for the newest of the table", async () => {
+  const people = [await person(), await person(), await person()];
+  const written = (q: string, ...args: SqlStorageValue[]) => runInDurableObject(stub(), (_i, s) => {
+    const c = s.storage.sql.exec(q, ...args);
+    c.toArray();
+    return c.rowsWritten;
+  });
+  const [older, newest] = [people[1]!, people[2]!].map((p) => p.id) as [number, number];
+  const sessionOf = async (user: number) => Number((await sql(`SELECT "id" FROM "session" WHERE "userId" = ?`, user))[0]!.id);
+  const [a, b] = [await sessionOf(older), await sessionOf(newest)];
+  const one = await written(`DELETE FROM "session" WHERE "id" = ?`, a);
+  expect(await written(`DELETE FROM "session" WHERE "id" = ?`, b)).toBe(one + 1);
+  // All of them at once: one row, not one each.
+  await sql(`DELETE FROM "${ID_FLOOR_TABLE}" WHERE "tbl" = 'session'`);
+  await sql(`DELETE FROM "session"`);
+  expect(await sql(`SELECT "id" FROM "${ID_FLOOR_TABLE}" WHERE "tbl" = 'session'`)).toHaveLength(1);
+});
+
+it("an object from before the floors: its first boot takes the highest id that anything still shows", async () => {
+  const [owner, gone] = [await person(), await person()];
+  const org = await organization(owner.token);
+  await sql(`UPDATE "session" SET "activeOrganizationId" = ? WHERE "userId" = ?`, String(org + 7), owner.id);
+  await sql(`DELETE FROM "user" WHERE "id" = ?`, gone.id);
+  await runInDurableObject(stub(), (_i, s) => {
+    const { sql } = s.storage;
+    for (const t of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${ID_FLOOR_TABLE}%'`).toArray()) sql.exec(`DROP TRIGGER "${t.name}"`);
+    sql.exec(`DROP TABLE "${ID_FLOOR_TABLE}"`);
+    sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'id_floor_generation'`);
+  });
+  await restart();
+  // The session's active organization was deleted with an earlier release; the user deleted last left no trace.
+  expect(await organization(owner.token)).toBe(org + 8);
+  expect((await person()).id).toBe(gone.id);
+});
+
+it("a restore: the ids given since are not given again, and a start without one skips none", async () => {
+  const warned = vi.spyOn(console, "warn");
+  const owner = await person();
+  const org = await organization(owner.token);
+  const at = await rowsOf("user", "account", "session", "organization", "member", ID_FLOOR_TABLE, "_ember_auth_meta");
+  // What the restore takes back.
+  const [lost, lostUser] = [await organization(owner.token), (await person()).id];
+  const session = await top("session");
+  await restore(at, "00000002");
+  expect(await top("organization")).toBe(org);
+  expect(warned.mock.calls.filter(([m]) => /may have been restored/.test(String(m)))).toHaveLength(1);
+  const [next, nextUser] = [await organization(owner.token), await person()];
+  expect([next, nextUser.id]).toEqual([lost + GAP, lostUser + GAP]);
+  expect(await top("session")).toBeGreaterThanOrEqual(session + GAP_MANY - 2);
+  await restart();
+  await restart();
+  expect([await organization(owner.token), (await person()).id]).toEqual([next + 1, nextUser.id + 1]);
+  // It cannot be read, where it could: once. Read again: once more.
+  for (const [g, skipped] of [[null, GAP], [null, 0], ["00000002", GAP], ["00000002", 0]] as const) {
+    const before = (await person()).id;
+    generations.set(NAME, g);
+    await restart();
+    expect([g, (await person()).id - before - 1]).toEqual([g, skipped]);
+  }
+});
+
+it("text ids: no table, no trigger", async () => {
+  const text = env.AUTH_TENANT_ONE.get(env.AUTH_TENANT_ONE.idFromName(NAME));
+  await tenantOne.api("signUpEmail", { body: { email: `floor-${rnd()}@example.test`, password, name: "Synthetic" } }, env as never).catch(() => undefined);
+  expect(await runInDurableObject(text, (_i, s) => s.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name LIKE '${ID_FLOOR_TABLE}%' UNION ALL SELECT "key" FROM "_ember_auth_meta" WHERE "key" LIKE 'id_floor%'`).toArray())).toEqual([]);
+});
