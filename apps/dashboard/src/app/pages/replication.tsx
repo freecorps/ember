@@ -59,7 +59,7 @@ const SOURCE_LABEL: Record<string, string> = { auth: "Auth DO (organizations)", 
 const age = (at: number | null | undefined) => (typeof at === "number" && at > 0 ? ago(at).replace(/ ago$/, "") : "—");
 
 function state(t: TargetRow, max: number | undefined): { label: string; tone: "ok" | "bad" | "warn" | "info" | undefined; title?: string } {
-  if (t.dead) return { label: "parked", tone: "bad", title: `Failed ${t.attempts}${max ? ` of ${max}` : ""} attempts; waits for a resync` };
+  if (t.dead) return { label: "parked", tone: "bad", title: `Failed ${t.attempts}${max ? ` of ${max}` : ""} attempts; ${t.next_at > Date.now() ? `next try ${fmtTime(t.next_at)}, or at a resync` : "waits for a resync"}` };
   // No answer is no refusal: it is sent again and never parked.
   if (t.silent) return { label: t.snapshot ? "resync: no answer" : "no answer", tone: "warn", title: `${t.silent} in a row, sent again; next ${fmtTime(t.next_at)}` };
   const tries = `${t.attempts}${max ? `/${max}` : ""}`;

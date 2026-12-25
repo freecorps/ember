@@ -48,7 +48,8 @@ import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { isLiteralSet, writeShapeOf } from "./variants.ts";
-import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds } from "./foreignIds.ts";
+import { TABLE_SEP } from "./components.ts";
+import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
 import type { IndexSpec, OwnedObject } from "./types.ts";
 
@@ -473,7 +474,7 @@ function countOutsideVariants(
   write: Shape,
   tableOfId: (id: string) => string | undefined,
 ): number {
-  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId, blobs: "reference" }).ok);
+  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId, ...(table.includes(TABLE_SEP) ? {} : { acceptId: isForeignId }), blobs: "reference" }).ok);
 }
 
 /** Whether the table has more documents than a row check reads (found by offset, without a scan). */

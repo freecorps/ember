@@ -6,8 +6,19 @@
 //   varint(table number) ++ 14 random bytes ++ 2 timestamp bytes ++ 2 bytes of version and checksum
 // The varint is LEB128 (7 bits per byte, low bits first), 1–5 bytes, so an id is 31–37 characters. The table number
 // is what tells the table: the shard keeps `table number → table` from the snapshot (`_ember_meta.foreign_ids`).
-// The checksum is not verified (its exact algorithm is not documented): an id is recognized by its structure, and a
-// table number that no imported table has is "no table", like a malformed id.
+// The checksum is not verified (its exact algorithm is not documented): an id is recognized by its structure.
+//
+// Unknown numbers (#803). A shard learns numbers from the imports that write to it, and from the rows of `.replicated()`
+// tables that reach it (replica.ts). Those are the only two ways a document with a foreign id gets in, so a number that
+// a shard does not know has no document there. It may still be a good id: of a document in another shard. So:
+// - Where an id only has to be a possible one (`v.id()` of arguments, documents and results), it is accepted, for any
+//   table (`ValidateOptions.acceptId`). A known number is checked as ever in arguments and in documents this shard writes.
+// - So a stored id may turn out to be another table's, and not where it can be put right: in a copy, or in what a function
+//   reads. There the number is not looked at (`anyForeign`), or one such value would stop every copy and every list with it.
+// - A read of it finds nothing, and a write to it is `NotFound`.
+// - A component's tables are never imported: there it stays an id of no table.
+
+import type { Shape } from "@freecorps/ember-values";
 
 /** Convex's base32 alphabet (Crockford, lowercase: no i, l, o, u). */
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
@@ -81,6 +92,45 @@ export const isConvexId = (id: unknown): id is string => convexTableNumber(id) !
 
 /** Whether `id` is a foreign id of any supported source (structure only). */
 export const isForeignId = isConvexId;
+
+/** `tableOfId` that says nothing of a foreign id: with `acceptId: isForeignId`, it is accepted for any table. */
+export const anyForeign =
+  (tableOfId: (id: string) => string | undefined) =>
+  (id: string): string | undefined =>
+    isForeignId(id) ? undefined : tableOfId(id);
+
+/**
+ * What a refusal of a union's member leaves out, when the value at `at` (the validator's path) is an id of a table that the union does not
+ * name: that table and the ones it takes (else ""). Here and not in the validator, which every client has in its bundle.
+ */
+export function unionIdNote(shape: Shape, value: unknown, at: string, tableOfId: (id: string) => string | undefined): string {
+  const tables = new Set<string>();
+  let table: string | undefined;
+  const visit = (s: Shape, x: unknown, path: string): void => {
+    if (s.kind === "union") for (const m of s.members) visit(m, x, path);
+    else if (path === at) {
+      if (s.kind === "id" && typeof x === "string") {
+        tables.add(s.table);
+        table = tableOfId(x);
+      }
+    } else if (!at.startsWith(path)) return;
+    else if (s.kind === "array" && Array.isArray(x)) x.forEach((v, i) => visit(s.item, v, `${path}[${i}]`));
+    else if ((s.kind === "object" || s.kind === "record") && x !== null && typeof x === "object") {
+      for (const [k, v] of Object.entries(x)) {
+        const next = s.kind === "record" ? s.value : Object.hasOwn(s.fields, k) ? s.fields[k]!.shape : undefined;
+        if (next) visit(next, v, path ? `${path}.${k}` : k);
+      }
+    }
+  };
+  visit(shape, value, "");
+  return table === undefined ? "" : `: an id of ${table}, expected ${[...tables].map((t) => `Id<"${t}">`).join(" or ")}`;
+}
+
+/**
+ * Not a table: what a query reads when it asks about an id of an unknown number (by the number, as its `_id`), and what changes
+ * when the shard learns it. The answers to such a question are other ones then (`normalizeId`, `get(table, id)`).
+ */
+export const FOREIGN_NUMBERS = "_foreign_ids";
 
 /**
  * A Convex-shaped id for `tableNumber` (tests, fixtures, `ember import` synthetic snapshots): our own encoding of the
