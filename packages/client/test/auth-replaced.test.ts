@@ -528,3 +528,48 @@ describe("optimistic values are their caller's", () => {
     x.c.close();
   });
 });
+
+describe("a mutation called as the client starts, and dropped by a sign-in while the stored ones are read (#824)", () => {
+  /** Reads what is there when asked, and answers `ms` later. */
+  const slow = (ms: number) => {
+    const storage = disk();
+    const load = storage.load.bind(storage);
+    const slowly = async () => {
+      await tick(ms);
+      const records = await load();
+      await tick(ms);
+      return records;
+    };
+    return Object.assign(storage, { load: slowly });
+  };
+
+  it.each([
+    ["a microtask later, in memory", undefined, 0],
+    ["while a slow storage answers", 20, 30],
+  ] as const)("%s: it was not sent, as its caller hears, and nobody else writes it", async (_, ms, after) => {
+    const s = server();
+    const restored: unknown[] = [];
+    const c = makeClient(s, { auth: never, ...(ms ? { storage: slow(ms) } : {}), onError: () => {}, onRestoredMutationResult: (_r, x) => void restored.push(x.ok) });
+    const call = ended(c.mutation(send, { as: "ana" }));
+    if (after) await tick(after);
+    else await Promise.resolve();
+    c.setAuth(() => jwt("bob"));
+    expect(await call).toEqual(["identity_changed", "rejected"]);
+    expect(await ended(c.mutation(send, { as: "bob" }))).toBe("ran");
+    await tick(50);
+    expect(rows(s)).toEqual(["bob as bob"]);
+    expect(restored).toEqual([]);
+    c.close();
+  });
+
+  it("one that was not dropped goes out once, and one of an earlier session is still restored, before it", async () => {
+    const s = server();
+    const storage = slow(20);
+    await storage.put({ mid: "earlier-1", shard: SHARD, fn: "messages:send", args: { as: "ana" }, createdAt: 1 });
+    const c = makeClient(s, { auth: () => jwt("ana"), storage });
+    expect(await ended(c.mutation(send, { as: "ana too" }))).toBe("ran");
+    await tick(50);
+    expect(rows(s)).toEqual(["ana as ana", "ana too as ana"]);
+    c.close();
+  });
+});
