@@ -53,6 +53,7 @@ import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { checkRotateTokens, rotateTokens } from "./token-keys.ts";
 import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
 import { deleteCommands, deleteSecret, putNewSecret, putSecret, secretNames } from "./worker-secrets.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 export type RotateKind = "jwt" | "files" | "auth-secret" | "tokens";
 
@@ -140,7 +141,7 @@ function rotateCommand(o: Pick<RotateOptions, "pruneOldGenerations" | "emergency
 export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const log = o.log ?? ((l: string) => console.log(l));
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const f = o.fetch ?? fetch;
+  const f = directFetch(o.fetch);
   const out: RotateResult = {};
   const kinds = new Set(o.kinds.length ? o.kinds : (["jwt"] as RotateKind[]));
   // One of the two: what is lost differs, and one --yes must not confirm both.

@@ -27,10 +27,11 @@ type Answer = Pick<Response, "status" | "url" | "redirected"> & { type: string; 
  * that answered tells (`ownFetch`: it is the platform's `fetch`; an app's may have an address of its own).
  *
  * It gives the status of a redirect of Ember's, never the one that another address answered with. On a server it names
- * the origin that the redirect goes to, never the path or the query: they may hold a token.
+ * the origin that the redirect goes to, never the path or the query: they may hold a token. `of`: whose answer was asked
+ * for (the senders of push and email ask others than Ember).
  * @internal
  */
-export function redirected(res: Answer, url: string, ownFetch: boolean): string | undefined {
+export function redirected(res: Answer, url: string, ownFetch: boolean, of = "Ember's"): string | undefined {
   const { status } = res;
   const mine = ownFetch && res.url ? originOf(url) : null;
   const followed = res.redirected || (mine !== null && originOf(res.url) !== mine);
@@ -40,5 +41,5 @@ export function redirected(res: Answer, url: string, ownFetch: boolean): string 
   const to = location && originOf(location, url);
   // (Whatever it does: the body of an app's `fetch` may know no `cancel`, and one that is being read refuses it.)
   void (async () => res.body?.cancel())().catch(() => undefined);
-  return `${redirect && !followed ? `HTTP ${status}: ` : ""}a redirect${to ? ` to ${to}` : ""}, not an answer of Ember's`;
+  return `${redirect && !followed ? `HTTP ${status}: ` : ""}a redirect${to ? ` to ${to}` : ""}, not an answer of ${of}`;
 }

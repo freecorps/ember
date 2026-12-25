@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_PART_SIZE, fileKey, proxySigner, s3Signer, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
-import { fileSignerFromEnv, type R2EventMessage, type Shard } from "../src/index.ts";
+import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
 import { schemaRefused } from "./app.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
 import worker, { config, probes } from "./worker.ts";
@@ -463,6 +463,29 @@ describe("files: signer selection", () => {
     expect(put.url).toBe(s3Signer({ accountId: "acct", bucket: "ember-x-prod", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } }).putUrl("f/x/y", { storageId: "s", token: "t", shard: "a:b", now: 1_700_000_000_000, expiresIn: 60, contentType: "text/plain" }).url);
     expect(fileSignerFromEnv({ ...s3env, EMBER_FILES_MODE: "proxy" } as never)!.mode).toBe("proxy");
     expect(fileSignerFromEnv({ SHARD: env.SHARD } as never)).toBeNull();
+  });
+});
+
+describe("files: S3 calls and a redirect (#749)", () => {
+  it("a signed request goes to the bucket's address only: a redirect fails the upload and says so", async () => {
+    const asked: Array<string | undefined> = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (_u: string, init?: RequestInit) => {
+      asked.push(init?.redirect);
+      return new Response("<UploadId>theirs</UploadId>", { status: 307, headers: { location: "https://elsewhere.test/b?sig=1" } });
+    }) as typeof fetch;
+    try {
+      const c = { accountId: "acct", bucket: "b", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } };
+      const why = "failed (307): HTTP 307: a redirect to https://elsewhere.test, not an answer of the bucket's";
+      await expect(s3Multipart.create(c, "k", null)).rejects.toThrow(`CreateMultipartUpload ${why}`);
+      await expect(s3Multipart.complete(c, "k", "u", [])).rejects.toThrow(`CompleteMultipartUpload ${why}`);
+      // Followed all the same: the 200 of another address completes nothing.
+      globalThis.fetch = (async () => Object.defineProperty(new Response("<ETag>theirs</ETag>"), "redirected", { value: true })) as typeof fetch;
+      await expect(s3Multipart.complete(c, "k", "u", [])).rejects.toThrow("CompleteMultipartUpload failed (0): a redirect, not an answer of the bucket's");
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(asked).toEqual(["manual", "manual"]);
   });
 });
 

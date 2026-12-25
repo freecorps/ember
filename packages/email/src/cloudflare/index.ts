@@ -8,6 +8,8 @@
 //   let d = await syncDomain(c, { name: "mail.acme.com" }, { prev: null, mailboxes: ["support@mail.acme.com"], worker, queue: eventsQueue });
 //   // keep `d` (it holds the ids of what was created); later: await destroyDomain(c, d)
 
+import { redirected } from "@freecorps/ember-values";
+
 export {
   CfError,
   deleteEventSubscription,
@@ -44,7 +46,10 @@ export function emailResources(project: string, env: string, install = "email"):
 export async function resolveAccountId(apiToken: string, o: { env?: Record<string, string | undefined>; fetch?: typeof fetch } = {}): Promise<string> {
   const fromEnv = o.env?.CLOUDFLARE_ACCOUNT_ID;
   if (fromEnv) return fromEnv;
-  const res = await (o.fetch ?? fetch)("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${apiToken}` } });
+  const url = "https://api.cloudflare.com/client/v4/accounts";
+  const res = await (o.fetch ?? fetch)(url, { redirect: "manual", headers: { authorization: `Bearer ${apiToken}` } });
+  const why = redirected(res, url, !o.fetch, "the Cloudflare API");
+  if (why) throw new Error(`could not list Cloudflare accounts (${why}): set CLOUDFLARE_ACCOUNT_ID`);
   const r = (await res.json().catch(() => null)) as { success?: boolean; result?: Array<{ id?: string }>; errors?: Array<{ message?: string }> } | null;
   if (!res.ok || !r?.success) throw new Error(`could not list Cloudflare accounts (${res.status} ${r?.errors?.[0]?.message ?? res.statusText}): set CLOUDFLARE_ACCOUNT_ID`);
   const accounts = (r.result ?? []).filter((a): a is { id: string } => typeof a.id === "string" && a.id !== "");

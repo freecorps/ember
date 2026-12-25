@@ -14,6 +14,7 @@ import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
 import { adminRun, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 export type ExpoPlatform = "ios" | "android";
 const PLATFORMS: readonly ExpoPlatform[] = ["ios", "android"];
@@ -182,7 +183,7 @@ type Ticket = { storageId: string; shard: string; token: string; url: string; me
 async function send(o: ExpoOptions, url: string, init: RequestInit): Promise<Response> {
   // Relative URLs (proxy mode) are the runtime's own; presigned S3 URLs go to R2 directly.
   const target = /^https?:\/\//.test(url) ? url : apiUrl(checkCredentialUrl(o.url), url).href;
-  return (o.fetch ?? fetch)(target, init);
+  return directFetch(o.fetch)(target, init);
 }
 
 export interface PublishOptions {

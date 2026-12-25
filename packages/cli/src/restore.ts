@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Project } from "./config.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 /** Durable Object PITR history (Cloudflare): bookmarks older than this cannot be restored. */
 export const PITR_RETENTION_MS = 30 * 24 * 3_600_000;
@@ -150,7 +151,7 @@ export interface RestoreResult {
 }
 
 async function admin<T>(o: RestoreClientOptions, method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-  const res = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), path), {
+  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), path), {
     method,
     headers: { authorization: `Bearer ${o.adminToken}`, ...(body ? { "content-type": "application/json" } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
