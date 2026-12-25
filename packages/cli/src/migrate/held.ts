@@ -1301,7 +1301,7 @@ export class Held {
   }
   /** `console.warn(...)`, of the language. */
   private isLog(e: ts.Expression): boolean {
-    return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && !this.a.inProjectDecl((e.expression as ts.PropertyAccessExpression).expression as ts.Identifier);
+    return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.a.isGlobal((e.expression as ts.PropertyAccessExpression).expression as ts.Identifier);
   }
   /** Each place an error of `n` may be caught, from the inside out. */
   private *catchers(n: ts.Expression, seen = new Set<ts.Node>(), ran: ts.Node[] = []): Generator<Catcher, void> {
@@ -1418,7 +1418,7 @@ export class Held {
     if (!ts.isIdentifier(name)) return true;
     let hit = false;
     const visit = (n: ts.Node): void => {
-      if (ts.isCallExpression(n) && ts.isExpressionStatement(n.parent) && /^console\.\w+$/.test(n.expression.getText())) return;
+      if (ts.isCallExpression(n) && ts.isExpressionStatement(n.parent) && /^console\.\w+$/.test(n.expression.getText()) && this.a.isGlobal((n.expression as ts.PropertyAccessExpression).expression as ts.Identifier)) return;
       if (ts.isIdentifier(n) && n !== name && n.text === name.text && this.a.declOf(n) === name.parent) hit = true;
       if (!hit) ts.forEachChild(n, visit);
     };
