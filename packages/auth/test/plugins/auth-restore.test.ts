@@ -7,26 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, shardOf } from "../../src/routing.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN, password, rnd, until } from "./helpers.ts";
-import { SUBS_PLACE_KEY, SUBS_SHARDS, subsFour, subsOne, subsSerial } from "./subscriptions-world.ts";
+import { bookmark, SUBS_PLACE_KEY, SUBS_SHARDS, subsFour, subsOne, subsSerial } from "./subscriptions-world.ts";
 
 type Row = Record<string, unknown>;
-/** What `getCurrentBookmark` says of every object: so many generations on (never back: the tests share the Auth objects), and whether it can be read. */
-const bookmark = { by: 0, readable: true, silent: false };
-let patched = false;
-async function patchBookmarks(any: DurableObjectStub) {
-  if (patched) return;
-  await runInDurableObject(any, (_i, s) => {
-    const proto = Object.getPrototypeOf(s.storage) as { getCurrentBookmark(): Promise<string> };
-    const real = proto.getCurrentBookmark;
-    proto.getCurrentBookmark = async function (this: unknown) {
-      if (bookmark.silent) return new Promise(() => {});
-      if (!bookmark.readable) throw new Error("injected: no bookmark");
-      const { by } = bookmark;
-      return (await real.call(this)).replace(/^[0-9a-f]+/i, (g) => (parseInt(g, 16) + by).toString(16).padStart(g.length, "0"));
-    };
-    patched = true;
-  });
-}
 afterEach(() => {
   Object.assign(bookmark, { readable: true, silent: false });
   vi.restoreAllMocks();
@@ -103,7 +86,6 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
         for (const t of triggers) sql.exec(String(t.sql));
       });
     });
-    await patchBookmarks(home);
     bookmark.by++;
     bookmark.readable = readable;
     await evictDurableObject(home);
@@ -220,7 +202,6 @@ it("integer ids: a bookmark that never comes does not hold the start, and the id
   };
   const first = await signUp();
   expect((await signUp()) - first).toBe(1);
-  await patchBookmarks(home);
   bookmark.silent = true;
   await evictDurableObject(home);
   const at = Date.now();
