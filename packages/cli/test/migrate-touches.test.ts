@@ -846,9 +846,9 @@ export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1,
   ])("a member of %s is read: no `Proxy` is one", async (_, files) => {
     expect(isSync(files)).toBe(true);
     const rows = { docs: ["a", "b"].map((name, i) => ({ _id: `docs:${name}`, _creationTime: i, body: name, shelf: `shelf ${name}` })) };
-    const answer = await runConvex(load(files["a.ts"]!, "f"), {}, rows);
-    expect(answer).toHaveProperty("value");
-    expect(runEmber(load(migrateFiles(files).outputs["a.ts"]!, "f"), {}, rows)).toEqual(answer);
+    const answer = await runConvex(signedIn(load(files["a.ts"]!, "f"), false), {}, rows);
+    expect(answer).toMatchObject({ value: [[2, "shelf a"], [2, "shelf a"]] });
+    expect(runEmber(signedIn(load(migrateFiles(files).outputs["a.ts"]!, "f"), false), {}, rows)).toEqual(answer);
   });
   const GET = "{ get: (t: any, k: string) => String(t[k]) + k }";
   it.each<[string, Files]>([
