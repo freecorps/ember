@@ -7,7 +7,7 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-builders.test.ts": 158.3,
   "test/migrate-wrapped-ctx.test.ts": 124.6,
-  "test/migrate-races-left.test.ts": 87.1,
+  "test/migrate-races-left.test.ts": 95,
   "test/import-convex-delta-stops.test.ts": 82.7,
   "test/migrate-states.test.ts": 67.2,
   "test/migrate-customizations.test.ts": 65.7,

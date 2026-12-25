@@ -77,6 +77,8 @@ class World {
   unfinished = new Set<string>();
   requests: string[] = [];
   stopAt: { n: number; done: boolean } | null = null;
+  /** Run once, before the next answer. */
+  during: (() => Promise<void>) | null = null;
   constructor() {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -101,6 +103,9 @@ class World {
       const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table: string; docs: Doc[]; deletes?: string[] };
       if (b.deletes) throw new Error("a delete");
       this.requests.push(path);
+      const { during } = this;
+      this.during = null;
+      await during?.();
       const stops = this.stopAt?.n === this.requests.length;
       const value = stops && !this.stopAt!.done ? null : this.answer(path, b);
       return stops ? new Response("stopped", { status: 400 }) : Response.json({ ok: true, value });
@@ -297,6 +302,32 @@ describe("--fresh with another route", () => {
     named(w, r);
     expect(moved(r).filter((m) => m.table === "teams").length).toBe(3);
   });
+});
+
+it("a second run of the same import at the same time stops before it sends anything, and the first ends as if there had been none (#837)", async () => {
+  configure();
+  const w = new World();
+  const sent: string[] = [];
+  const target: ImportTarget = { url: "http://127.0.0.1:2/", adminToken: "t", fetch: (async (u: RequestInfo | URL) => (sent.push(String(u)), Response.json({ ok: true, value: {} }))) as typeof fetch };
+  let state = "";
+  w.during = async () => {
+    const files = () => readdirSync(dir).filter((f) => !f.includes(".lock")).map((f) => [f, readFileSync(join(dir, f), "utf8")]);
+    const before = files();
+    for (const o of [{}, { fresh: true }]) await expect(importConvex({ project, target, zip, ...o })).rejects.toThrow(`another run of this import (${zip} into http://127.0.0.1:2/) is going on (process ${process.pid}, since `);
+    expect(files()).toEqual(before);
+    // One that sends nothing is not held back.
+    await importConvex({ project, zip, dryRun: true });
+    state = "looked";
+  };
+  await w.run();
+  expect([state, sent]).toEqual(["looked", []]);
+  expect(w.state()).toEqual(want());
+  // The lock went with the run, and with one that is stopped.
+  w.stopAt = { n: 1, done: false };
+  await expect(w.run({ fresh: true })).rejects.toThrow("stopped");
+  w.stopAt = null;
+  await w.run();
+  expect(w.state()).toEqual(want());
 });
 
 describe("what a run cannot compare with", () => {

@@ -1282,7 +1282,10 @@ export class Database {
       if (isCalled(x)) {
         const { fs, by } = this.runner(x);
         by.forEach(add);
-        if (!ts.isTaggedTemplateExpression(x)) for (const f of fs) if (f.body) for (const d of this.calledFrom(f.body, round)) if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
+        if (!ts.isTaggedTemplateExpression(x)) for (const f of fs) if (f.body) for (const d of this.calledFrom(f.body, round)) {
+            if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
+            else if (!this.isIn(d, n)) out.add(d); // (of a function around `f`: `read`, of `shelfOf((id) => load(id)).get(id)`)
+          }
       }
       ts.forEachChild(x, visit);
     };
