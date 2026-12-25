@@ -91,7 +91,7 @@ export const send = mutation({
   The row that holds its `hash` decides access and one-time use
   ([`routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/routing.md)).
 - Actions: `ctx.runQuery` / `runMutation` / `runAction`, `ctx.onShard(shard)`, `ctx.shards` (`list`, `fanOut`),
-  `ctx.env`, `ctx.storage` (bytes and URLs), `ctx.images`, `ctx.browser`, vector and AI search.
+  `ctx.env`, `ctx.storage` (bytes, whole or in parts with `open`, and URLs), `ctx.images`, `ctx.browser`, vector and AI search.
 - `ctx.auth.getUserIdentity()` / `ctx.auth.require()` return an `Identity<Claims>`. With `ember/auth.config.ts`,
   `ember codegen` prints the claims it signs in (`ember/_generated/claims.d.ts`: Better Auth's `sid`, `email`, `name`,
   `emailVerified`, `org?` with the organization plugin, and what `ember.claims` returns, optional) and the builders of

@@ -62,6 +62,19 @@ export const FILES_DDL = [
   `CREATE INDEX IF NOT EXISTS "_files_deleting" ON "_files" ("updated_at") WHERE "state" = 'deleting'`,
 ];
 
+/**
+ * Whether there is anything to read of a part that `OpenedFile.read` is asked for; a part that is not inside the file is
+ * refused, so that a wrong offset is no shorter answer.
+ * @internal
+ */
+export function checkFilePart(id: string, size: number, offset: number, length: number): boolean {
+  const ok = Number.isSafeInteger(offset) && Number.isSafeInteger(length) && offset >= 0 && length >= 0 && offset + length <= size;
+  if (!ok) throw err("ValidationError", `ctx.storage.open: read(${offset}, ${length}) is not a part of ${id}, which has ${size} bytes: read(offset, length) takes two whole numbers from 0, up to the end of the file`);
+  return length > 0;
+}
+/** @internal */
+export const fileChanged = (id: string) => err("FileChanged", `File ${id} was deleted or replaced after ctx.storage.open: open it again (null: it is gone)`);
+
 /** `DELETE … WHERE id IN (…)` in chunks under the 100 bind parameters of DO SQLite. */
 const ID_CHUNK = 90;
 

@@ -4,7 +4,7 @@
 // (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
-import { BlobBodies, blobContent, blobIdOf, blobUrls, EmberError, FileStore, fileKey, fileMetadata, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
+import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
 import type { FileId } from "@freecorps/ember-values";
 
 export const STORAGE_ORIGIN = "http://ember.test";
@@ -71,6 +71,12 @@ export function memoryStorage(opts: {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
   };
+  const ready = async (id: string, what: string) => {
+    for (let w; (w = opts.wait?.(what)); ) await w;
+    const row = files().get(id);
+    const object = row?.state === "ready" ? opts.bucket.objects.get(row.key) : undefined;
+    return row && object ? { row, object } : null;
+  };
   return {
     async getUrl(id, o) {
       for (let w; (w = opts.wait?.("ctx.storage.getUrl")); ) await w;
@@ -81,11 +87,26 @@ export function memoryStorage(opts: {
       return files().getMetadata(id);
     },
     async get(id) {
-      for (let w; (w = opts.wait?.("ctx.storage.get")); ) await w;
-      const r = files().get(id);
-      if (!r || r.state !== "ready") return null;
-      const o = opts.bucket.objects.get(r.key);
-      return o ? storedFile(id, r.sha256, r.contentType, o) : null;
+      const f = await ready(id, "ctx.storage.get");
+      return f && storedFile(id, f.row.sha256, f.row.contentType, f.object);
+    },
+    async open(id) {
+      const f = await ready(id, "ctx.storage.open");
+      if (!f) return null;
+      const { size, sha256, contentType } = storedFile(id, f.row.sha256, f.row.contentType, f.object);
+      return {
+        storageId: id,
+        size,
+        sha256,
+        contentType,
+        async read(offset, length) {
+          if (!checkFilePart(id, size, offset, length)) return new Uint8Array(0);
+          // A ready file's key names its content (`fileKey`): an object that is there is the one that was opened.
+          const o = opts.bucket.objects.get(f.row.key);
+          if (!o) throw fileChanged(id);
+          return o.bytes.slice(offset, offset + length);
+        },
+      };
     },
     async store(data, o) {
       const bytes = await toBytes(data);

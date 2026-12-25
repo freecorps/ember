@@ -33,6 +33,7 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   InvalidCursor: "nothing",
   FileNotFound: "nothing",
   FileInUse: "nothing",
+  FileChanged: "not a mutation's",
   // R2, which a transaction does not undo.
   StorageError: "may have written",
   TokenSecretMissing: "nothing",

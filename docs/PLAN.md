@@ -233,7 +233,7 @@ Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2
 - **Confirmation:**
   - `object-create` events for `f/` and `t/` prefixes go to the `ember-<project>-<env>-files` Queue, and the consumer marks the file `ready` ✅🌐 (1–4 s after PUT, measured).
   - There is also `POST /api/storage/confirm`, which the client helper always calls. Both paths are idempotent.
-- **Download:** `ctx.storage.getUrl()` in a query or mutation, after the app's permission check. Signing rounds timestamps to 5-minute windows so query results remain stable. Actions have `ctx.storage.get/store/getUrl/generateUploadUrl/delete`.
+- **Download:** `ctx.storage.getUrl()` in a query or mutation, after the app's permission check. Signing rounds timestamps to 5-minute windows so query results remain stable. Actions have `ctx.storage.get/open/store/getUrl/generateUploadUrl/delete` (`open`: a file read in parts).
 - **Thumbnails:** `ctx.images.transform/info/thumbnail` over the Images binding. PNG to WebP tested live 🌐; **HEIC too** ✅🌐 (R14: `info` recognizes `image/heic`, and HEIC → WebP/JPEG/AVIF works; iPhone photos work directly with no fallback).
 - **Garbage collection:**
   - Refcount updates **in the same transaction** as insert, patch, replace, and delete on documents with `v.file()` fields.

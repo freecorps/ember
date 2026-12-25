@@ -57,6 +57,12 @@ it("a function that returns nothing answers null, to the test and to an action",
   expect([got, await t.action(api.fns.all)]).toEqual([[null, null, null], [null, null, null]]);
 });
 
+/** `[offset, length]` and what `read` answers; the same list as in packages/runtime/test/files.test.ts. */
+const PARTS: Array<[number[], string]> = [
+  [[0, 11], "hello parts"], [[6, 5], "parts"], [[10, 1], "s"], [[3, 0], ""], [[11, 0], ""],
+  [[6, 6], "ValidationError"], [[12, 0], "ValidationError"], [[-1, 2], "ValidationError"], [[0, -1], "ValidationError"], [[0.5, 1], "ValidationError"], [[0, 2 ** 53], "ValidationError"],
+];
+
 describe("ctx.storage in actions and HTTP actions", () => {
   const schema = defineSchema({
     shards: { org: defineShard({ key: v.string() }) },
@@ -85,6 +91,21 @@ describe("ctx.storage in actions and HTTP actions", () => {
       handler: async (ctx, { id }) => {
         const f = await ctx.storage.get(id);
         return f ? { text: new TextDecoder().decode(await f.arrayBuffer()), size: f.size, sha256: f.sha256, contentType: f.contentType } : null;
+      },
+    }),
+    parts: action({
+      args: { id: v.string(), reads: v.array(v.array(v.number())), remove: v.boolean() },
+      handler: async (ctx, { id, reads, remove }) => {
+        const f = await ctx.storage.open(id);
+        if (!f) return null;
+        const { read, ...about } = f;
+        const got: string[] = [];
+        for (const [offset, length] of reads) got.push(await read(offset!, length!).then((b) => new TextDecoder().decode(b), (e: { code?: string }) => e.code ?? String(e)));
+        if (remove) {
+          await ctx.storage.delete(id);
+          got.push(await read(0, 1).then((b) => `${b.length} byte`, (e: { code?: string; message: string }) => `${e.code}: ${e.message}`));
+        }
+        return { about, got };
       },
     }),
     meta: action({ args: { id: v.string() }, handler: async (ctx, { id }): Promise<FileMetadata | null> => ctx.storage.getMetadata(id) }),
@@ -151,6 +172,20 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.meta, { id })).toBeNull();
     expect(await t.action(api.files.read, { id })).toBeNull();
     expect(await t.action(api.files.meta, { id: "nope" })).toBeNull();
+  });
+
+  it.each(["emberTest", "convexTest"])("open: parts of a file, with the runtime's answers (%s)", async (harness) => {
+    using t = harness === "emberTest" ? emberTest({ schema, modules: { files } }) : convexTest(schema, { files });
+    const text = "hello parts";
+    const id = await t.action(api.files.store, { text, contentType: "text/plain" });
+    const reads = PARTS.map(([p]) => p);
+    const about = { storageId: id, size: 11, sha256: await sha256(text), contentType: "text/plain" };
+    const got = PARTS.map(([, answer]) => answer);
+    expect(await t.action(api.files.parts, { id, reads, remove: false })).toEqual({ about, got });
+    expect(await t.action(api.files.parts, { id, reads: [], remove: true })).toEqual({ about, got: [expect.stringMatching(/^FileChanged: File \S+ was deleted or replaced after ctx\.storage\.open/)] });
+    expect(await t.action(api.files.parts, { id, reads, remove: false })).toBeNull();
+    const raw = await t.action(api.files.store, { text: "raw" });
+    expect(await t.action(api.files.parts, { id: raw, reads: [], remove: false })).toMatchObject({ about: { contentType: "application/octet-stream" } });
   });
 
   it("advance runs the file GC: a stored file nothing references goes after the grace period, a referenced one stays", async () => {

@@ -20,11 +20,13 @@ import {
   blobContent,
   blobIdOf,
   blobUrls,
+  checkFilePart,
   EmberError,
   EMPTY_SHA256,
   ORPHAN_CLAIM_MS,
   emberObjectKey,
   equalText,
+  fileChanged,
   fileMetadata,
   fileKey,
   tmpKey,
@@ -716,6 +718,25 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       const obj = await bucket().get(r.key);
       if (!obj) return null;
       return { storageId: id, size: obj.size, sha256: r.sha256, contentType: r.contentType ?? obj.httpMetadata?.contentType ?? null, body: obj.body, arrayBuffer: () => obj.arrayBuffer() };
+    },
+    async open(id) {
+      const r = await rpc().fileMeta(shard, id);
+      if (!r || r.state !== "ready") return null;
+      const head = await bucket().head(r.key);
+      if (!head) return null;
+      return {
+        storageId: id,
+        size: head.size,
+        sha256: r.sha256,
+        contentType: r.contentType ?? head.httpMetadata?.contentType ?? null,
+        async read(offset, length) {
+          if (!checkFilePart(id, head.size, offset, length)) return new Uint8Array(0);
+          const o = await bucket().get(r.key, { range: { offset, length }, onlyIf: { etagMatches: head.etag } });
+          // Null: deleted. Without a body: another object under the key.
+          if (!o || !("body" in o)) throw fileChanged(id);
+          return new Uint8Array(await o.arrayBuffer());
+        },
+      };
     },
     async store(data, opts) {
       const bytes = await toBytes(data);
