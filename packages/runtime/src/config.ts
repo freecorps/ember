@@ -525,6 +525,12 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
   return own ?? fromApp;
 }
 
+/** `files.blobGraceMs`, checked: a value that is no number would let bodies go at once, or never. */
+export function checkBlobGrace(cfg: Pick<EmberConfig, "files">): void {
+  const ms: unknown = cfg.files?.blobGraceMs;
+  if (ms !== undefined && !(typeof ms === "number" && Number.isFinite(ms) && ms >= 0)) throw new Error(`EmberConfig.files.blobGraceMs: expected milliseconds, 0 or more, got ${String(ms)}`);
+}
+
 /**
  * What a shard's migration may index itself: `indexBuildBudget` of the config, else the default; undefined: nothing. Throws
  * on anything but two whole numbers from 0: SQLite refuses the rest as a `LIMIT`, and a missing one would be no limit.

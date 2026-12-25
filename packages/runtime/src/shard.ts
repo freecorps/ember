@@ -129,7 +129,8 @@ import {
   type ServerMessage,
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
-import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
+import { BlobMover, type BlobBucket } from "./blobs.ts";
+import { blobUrlsFromEnv, fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, singletonScope, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
@@ -144,7 +145,7 @@ import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BlobBodies, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -811,6 +812,9 @@ export interface ShardInspection {
     prewarms: number;
     /** `_files` rows removed by GC (since boot). */
     filesCollected: number;
+    /** Bodies of `v.blob()` fields whose bytes went to R2, and those deleted with the last document that held them. */
+    blobsCopied: number;
+    blobsCollected: number;
     /** External-index outbox messages delivered (sent to the queue, or indexed in-process). */
     outboxSent: number;
     /** In-process deliveries that failed (retried later). */
@@ -1153,6 +1157,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** `_files` (PLAN §7): same options as the engine's `ctx.storage`. */
   private readonly storageOpts: FileStoreOptions;
   private readonly files: FileStore;
+  /** The bodies of `v.blob()` fields, and what moves them to R2 (blobs.ts). */
+  private readonly bodies: BlobBodies;
+  private readonly blobs: BlobMover;
   private engine!: Engine;
   /** Due indexes (due.ts, docs/design/due-indexes.md): made at boot from the schema's bindings. */
   private due!: DueIndexes;
@@ -1278,7 +1285,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private armedInside: { stored: number | null } | null = null;
   /** Last commit with changes (shard catalog `lastWrite`; persisted at report time). */
   private lastWrite: number | null = null;
-  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
+  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, blobsCopied: 0, blobsCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
   /** The schema has external indexes (Vectorize / AI Search): commits feed the outbox. */
   private readonly hasExternal: boolean;
   /** Tables with an external index (Vectorize, AI Search): only a commit touching one may have written the outbox. */
@@ -1380,6 +1387,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.externalTables = new Set(externalIndexes(this.cfg.schema.manifest, this.cfg.schema.indexKinds).map((x) => x.table));
     this.hasExternal = this.externalTables.size > 0;
     this.replicated = replicatedSet(this.cfg.schema.manifest);
+    const blobBacklog: BlobBacklog = { bytes: undefined };
     this.storageOpts = {
       shard: () => this.shardName,
       signer: fileSignerFromEnv(env, this.cfg.basePath),
@@ -1392,9 +1400,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...(this.cfg.files?.urlTtlSeconds !== undefined ? { urlTtlSeconds: this.cfg.files.urlTtlSeconds } : {}),
       onWrite: () => {
         this.nextFilesAt = undefined;
+        this.blobs.changed();
       },
+      blobBacklog,
+      blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
+      ...(this.cfg.files?.blobGraceMs !== undefined ? { blobGraceMs: this.cfg.files.blobGraceMs } : {}),
     };
     this.files = FileStore.ofDriver(this.driver, this.storageOpts);
+    this.bodies = BlobBodies.ofDriver(this.driver, this.storageOpts);
+    this.blobs = new BlobMover({
+      bodies: this.bodies,
+      backlog: blobBacklog,
+      bucket: () => (r2BucketOf(this.env) as BlobBucket | undefined) ?? null,
+      mayWrite: () => !this.refused && !this.readOnlyStop,
+      transaction: (fn) => this.driver.transaction(fn),
+      arm: () => this.armAlarm(),
+      background: (p) => this.ctx.waitUntil(p),
+      stats: this.stats,
+    });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     void ctx.blockConcurrencyWhile(() => this.boot());
   }
@@ -5965,6 +5988,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.backfillDue = undefined;
     this.reportTimes = undefined;
     this.due.reset();
+    this.blobs.changed();
   }
 
   /**
@@ -6020,6 +6044,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (committed) return this.due.settled(Date.now());
     this.storedAlarm = was.stored;
     this.lastArmed = undefined;
+    // (The engine takes back what a mutation of its own wrote; this was the whole batch.)
+    this.storageOpts.blobBacklog!.bytes = undefined;
     this.pullFnsMemo = undefined;
     this.cmdTables = undefined;
     this.resetAlarmCache();
@@ -6076,6 +6102,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.alarmStats.alarmFileReads++;
     }
     if (this.nextFilesAt !== null) candidates.push(Math.max(this.nextFilesAt, now));
+    for (const at of this.blobs.nextAt(now)) candidates.push(Math.max(at, now));
     // #235: the Auth commands' pairs (nothing is read on a shard that never wrote one).
     if (this.hasAuthCommands()) {
       if (this.nextCmdAt === undefined) this.nextCmdAt = cmdNextAt(this.driver);
@@ -7493,6 +7520,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     /** What this turn does about jobs whose turn was killed (`jobTurn`). */
     let kind: JobTurn | undefined;
     turn: try {
+      this.blobs.beginTurn(Date.now());
       if (this.refused) {
         // An acceptance whose caller died before the restart: this one, retried on the new instance, starts the backfill.
         // A shard that only reads (`readOnlyStop`): the alarm that fired was theirs (jobs, leases, maintenance). It is armed
@@ -7601,6 +7629,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const maint = this.getMeta("next_maint");
       if (maint !== null && Number(maint) <= Date.now()) await this.maintenance();
       await this.filesGc();
+      await this.blobs.collect();
       if (this.hasExternal) await this.flushOutbox();
       if (this.replicated.size && this.isReplicatedSource) {
         const pub = this.publisher;
@@ -10070,6 +10099,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r.value;
   }
 
+  /** Also in a shard whose migration was refused: `_files` and the bodies are the runtime's own. */
+  async blobRead(shard: string, id: string): Promise<StoredBody | null> {
+    const r = this.fileOp(shard, () => this.bodies.read(id), true, true);
+    if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+    return r.value;
+  }
+
+  async blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null> {
+    const r = this.fileOp(shard, () => this.bodies.url(ref, opts, Date.now()), true, true);
+    if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+    return r.value;
+  }
+
   async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null }): Promise<FileResult<string>> {
     return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
   }
@@ -10231,6 +10273,8 @@ export const SHARD_ENTRY_POINTS = [
   "filesByKey",
   "fileMeta",
   "fileUrl",
+  "blobRead",
+  "blobUrl",
   "fileRegister",
   "fileGenerateUpload",
   "fileOrphans",

@@ -102,7 +102,7 @@ import {
   type ShardSpec,
   type Visibility,
 } from "@freecorps/ember-values";
-import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testSigner } from "./storage.ts";
+import { collectFiles, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testBlobUrls, testSigner } from "./storage.ts";
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
@@ -601,7 +601,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...(triggers ? { triggers } : {}),
         scheduledFunctions: readerOf(shard),
         // `ctx.storage` of queries and mutations over the shard's `_files`, with the test deployment's URLs.
-        storage: { shard: () => shard, signer: testSigner },
+        storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
         anyOperatorToken: true,
@@ -923,6 +923,14 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             return drivers.get(shard)!;
           },
           bucket,
+          now,
+          wait: (what) => runs.wait(what),
+        }),
+        blobs: memoryBlobs({
+          driver: () => {
+            engineOf(shard);
+            return drivers.get(shard)!;
+          },
           now,
           wait: (what) => runs.wait(what),
         }),

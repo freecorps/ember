@@ -6,6 +6,7 @@
 //                                sign the first batch of part URLs too: `partNumbers` → `partUrls`)
 //   POST /api/storage/confirm    explicit confirmation (dev, or a client that wants `ready` before continuing)
 //   GET  /api/storage/get        proxy-mode download (HMAC-signed, expiring query)
+//   GET  /api/storage/blob       a body of a `v.blob()` field, from R2 or from its shard (signed as `get`, in every mode)
 //
 // Confirmation also arrives from R2 event notifications (object-create → Queue → `queue()`): both paths run
 // `confirmUpload`, which is idempotent.
@@ -16,6 +17,9 @@ import { readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { isRefusedCommit } from "./turn-guard.ts";
 import {
+  blobContent,
+  blobIdOf,
+  blobUrls,
   EmberError,
   EMPTY_SHA256,
   ORPHAN_CLAIM_MS,
@@ -27,6 +31,7 @@ import {
   parseFileKey,
   partPlan,
   proxyGetSignature,
+  serveBlob,
   proxySigner,
   s3ObjectUrl,
   s3Signer,
@@ -35,8 +40,10 @@ import {
   toHex,
   STORED_FILE_POLICY,
   storedFileHeaders,
+  type ActionBlobs,
   type ActionImages,
   type ActionStorage,
+  type BlobUrls,
   type FileMetadata,
   type FileRow,
   type FileSigner,
@@ -44,6 +51,7 @@ import {
   type ImageInput,
   type S3Config,
   type StorableData,
+  type StoredBody,
   type StuckPage,
   type UploadOptions,
   type UploadTicket,
@@ -67,6 +75,11 @@ export interface FilesConfig {
   gcGraceMs?: number;
   /** Lifetime of upload and download URLs in seconds (default 3600). */
   urlTtlSeconds?: number;
+  /**
+   * A body of a `v.blob()` field goes this long after no document holds it any more (default 31 days, one more than a restore
+   * can reach back). With less, a restore to before the delete finds the document without its body.
+   */
+  blobGraceMs?: number;
   /** Images binding override (default `env.EMBER_IMAGES`); tests pass a mock. */
   images?: ImagesBindingLike;
 }
@@ -81,6 +94,9 @@ export interface FileRpc {
   filesByKey(shard: string, key: string): Promise<FileRow[]>;
   fileMeta(shard: string, id: string): Promise<FileRow | null>;
   fileUrl(shard: string, id: string, opts: GetUrlOptions): Promise<string | null>;
+  /** A body of a `v.blob()` field, with its bytes when the shard has them. Null: no such body. */
+  blobRead(shard: string, id: string): Promise<StoredBody | null>;
+  blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null>;
   fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null }): Promise<FileResult<string>>;
   fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>>;
   fileDelete(shard: string, id: string): Promise<FileResult<null>>;
@@ -165,6 +181,19 @@ export function fileSignerFromEnv(env: EmberEnv, basePath = ""): FileSigner | nu
       throw new EmberError("StorageError", "EMBER_STORAGE_SECRET is not set, so file download URLs cannot be signed: set it as a secret of the Worker, to at least 32 random bytes (`ember deploy` does)");
     },
   };
+}
+
+/** The URLs of `v.blob()` bodies: always this Worker's, also where files have presigned ones. Null without a bucket. */
+export function blobUrlsFromEnv(env: EmberEnv, basePath = ""): BlobUrls | null {
+  if (!r2BucketOf(env)) return null;
+  const secret = storageSecrets(env)[0];
+  if (!secret) {
+    return () => {
+      throw new EmberError("StorageError", "EMBER_STORAGE_SECRET is not set, so the URLs of v.blob() bodies cannot be signed: set it as a secret of the Worker, to at least 32 random bytes (`ember deploy` does)");
+    };
+  }
+  const baseUrl = str(env.EMBER_PUBLIC_URL)?.replace(/\/+$/, "");
+  return blobUrls({ secret, base: `${baseUrl ? `${baseUrl}${basePath}` : ""}/api/storage` });
 }
 
 const CORS: Record<string, string> = {
@@ -411,6 +440,22 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     return new Response(request.method === "HEAD" ? null : obj.body, { headers });
   }
 
+  if (route === "blob") {
+    if (request.method !== "GET" && request.method !== "HEAD") return fail(405, "method_not_allowed", "use GET");
+    const r = await serveBlob(request, url.searchParams, {
+      secrets: storageSecrets(deps.env),
+      equal: equalText,
+      now: Date.now(),
+      read: async (t) => {
+        const shard = deps.checkShard(t.shard);
+        return shard ? readBody(bucket, deps.rpc(shard), shard, t.id, t.small ? null : t.key) : null;
+      },
+    });
+    if (!(r instanceof Response)) return fail(...r);
+    for (const [k, v] of Object.entries(CORS)) r.headers.set(k, v);
+    return r;
+  }
+
   if (route === "put" || route === "part") {
     if (request.method !== "PUT") return fail(405, "method_not_allowed", "use PUT");
     const shard = deps.checkShard(url.searchParams.get("shard"));
@@ -560,6 +605,39 @@ export async function handleR2Event(msg: R2EventMessage, deps: StorageDeps): Pro
 }
 
 // ------------------------------------------------------------------------------------------------ actions
+
+/**
+ * The bytes of a body, from R2 or from its shard; null when neither has it. `first`: its key, to look in R2 before asking the
+ * shard. What the shard says is asked again of R2: the copy may have finished in between.
+ */
+async function readBody(bucket: R2Bucket, rpc: Pick<FileRpc, "blobRead">, shard: string, id: string, first: string | null): Promise<Uint8Array | null> {
+  const inR2 = async (key: string) => {
+    const o = await bucket.get(key);
+    return o && new Uint8Array(await o.arrayBuffer());
+  };
+  const there = first === null ? null : await inR2(first);
+  if (there) return there;
+  const row = await rpc.blobRead(shard, id);
+  return row && (row.bytes ?? inR2(row.key));
+}
+
+/** `ctx.blobs` of an action on `shard`. */
+export function actionBlobs(env: EmberEnv, shard: string, rpc: () => FileRpc): ActionBlobs {
+  return {
+    async get(ref) {
+      const row = await rpc().blobRead(shard, blobIdOf(ref, "ctx.blobs.get"));
+      if (!row) return null;
+      let { bytes } = row;
+      if (!bytes) {
+        const o = await r2BucketOf(env)?.get(row.key);
+        if (!o) return null;
+        bytes = new Uint8Array(await o.arrayBuffer());
+      }
+      return blobContent(row.text, bytes);
+    },
+    url: async (ref, opts) => rpc().blobUrl(shard, { id: blobIdOf(ref, "ctx.blobs.url") }, opts ?? {}),
+  };
+}
 
 async function toBytes(data: StorableData): Promise<Uint8Array> {
   if (typeof data === "string") return new TextEncoder().encode(data);

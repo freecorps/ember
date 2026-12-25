@@ -200,21 +200,25 @@ One copy runs at a time:
 
 1. Read bodies in id order, up to 4 of them and 8 MiB. An object may have 6 connections open, and two stay free for everything else.
 2. `bucket.put(key, bytes, { sha256 })`, all at once, each with 30 s to answer. One that hangs counts as failed, so it does not stop the queue;
-   if it lands later, it writes the same bytes. R2 checks the hash and refuses a body that differs. Writes are
+   if it lands later, it writes the same bytes. Until it ends it keeps its place among the 4, or puts that hang would take every connection of
+   the object. So when 4 hang, the copy waits for one of them, or for the object's next start. R2 checks the hash and refuses a body that differs. Writes are
    strongly consistent once the promise resolves, so no `HEAD` follows.
-3. In one transaction, for those that succeeded: `_files.state = 'stored'`, and the row in `_ember_blobs_new` goes.
+3. In one transaction, for those that succeeded and whose row still has the key that was written: `_files.state = 'stored'`, and the row in `_ember_blobs_new` goes.
 4. Again, until the table is empty.
 
-**When it fails.** The failed ones stay, and the copy goes on to the next ids, so one bad put does not hold back the others.
-A round with a failure is followed by a pause: 1 s, doubled up to 5 minutes, with jitter. The pause is the shard's, not
-the blob's, because what fails is R2. A pause of over 5 s is the alarm's: a timer would keep the object awake, and billed.
+**When it fails.** A failed one stays and has a pause of its own: 1 s, doubled up to 5 minutes, with jitter. The copy goes on with the others, so one bad body
+holds back nobody, and a stream of good ones does not shorten its pause. A round in which every put failed is followed by the same pause for the whole shard,
+because then it is R2 that fails. A pause of over 5 s is the alarm's: a timer would keep the object awake, and billed. When only puts that hang are left, the alarm comes back every 5 minutes, and the end of one asks at once.
+
+**When the migration was refused,** nothing is copied or deleted, but the alarm keeps its times, at least 5 minutes ahead. The next deploy may migrate nothing, and then no start would set
+an alarm.
 
 **When the shard dies.** Between the put and the transaction, the bytes are still in SQLite. The next start writes the same
 bytes to the same key again. That costs one R2 write and changes nothing. Before the put, the same.
 
 **Waking.** A commit that finds `_ember_blobs_new` empty sets the time of the safety net, 60 s from then, for a shard that dies before it
-has copied. **That time stays fixed** until the alarm has fired or the table is empty: made from the clock at each arm, it would write the alarm again
-in every commit. Besides that, a shard wakes for blobs only for a deletion: 31 days later, and once at 30, because no alarm is set further ahead than that.
+has copied. **That time stays fixed** until the alarm has fired, also when the table is empty by then: made from the clock at each arm, it would write
+the alarm again in every commit, and to move it once the copy is done costs the same row as the turn that finds nothing. Besides that, a shard wakes for blobs only for a deletion: 31 days later, and once at 30, because no alarm is set further ahead than that.
 
 | Case | Alarms | Cost |
 |---|---|---|
@@ -231,11 +235,13 @@ A deleted blob's row waits with `refcount = 0` and `zero_since`. The collector t
 2. **Which.** Up to 100 rows that are due. Their ids are kept in memory while the turn runs. An import that writes one of them is refused and
    repeats the call shortly after, as it does today for a file in `deleting`.
 3. **The objects** are deleted, in one call. If it fails nothing changes, and the next turn is 1 minute later, doubled up to an hour. The pause is
-   kept beside the seek, so the alarm does not come back at once.
+   kept beside the seek, so the alarm does not come back at once. The objects of `local` bodies above 16 KB go too: their put may have landed.
+   A body with a put that has not ended is left for a later turn, since that put could write the object after its delete. The others go on without a pause.
 4. **The rows,** in one transaction: `DELETE … WHERE id = ? AND refcount = 0 AND zero_since = ?`, with the value read in step 2, and the
    bytes of those that are in the shard.
 
 **When the shard dies** between 3 and 4, the row is still there and due, and the next turn deletes the object again, which does nothing.
+A put of the shard that died may land after all that: an object without a row, which costs its storage and which slice 3's sweep finds.
 
 **Why no transaction can take such a blob back:** a reference is taken only from a document that this transaction has read (§2), and none
 has it. A file field cannot take it, since it is no file. An import can write the row, and step 2 is for that.
@@ -267,8 +273,19 @@ has it. A file field cannot take it, since it is no file. An import can write th
   | A second pass beside the first (× 2) | 72 |
   | And what the copy holds | **80** |
 
-  With the 16 MiB of before and no double count it was 152, more than there is. 8 MiB are 4 bodies of the largest size or 32 of 250 KB. These are
-  estimates; slice 2 measures them in workerd with that batch.
+  With the 16 MiB of before and no double count it was 152, more than there is. 8 MiB are 4 bodies of the largest size or 32 of 250 KB.
+
+  **Measured** (slice 2, `docs/spikes/local-bench/blob-memory.ts`: the real shard in workerd on macOS, a process for each run, 5 runs, load
+  average 7; the most memory the process ever had, less what it had with the shard open and no body yet, median and range):
+
+  | | MiB |
+  |---|---|
+  | One mutation with 8 MiB of bodies | 37 (37–38) |
+  | The batch above, no item fails | 37 (37–40) |
+  | The last item fails, so the batch runs again | 58 (51–61) |
+  | And the copy holds 4 bodies of 2 MiB whose puts hang | **73** (72–78) |
+
+  V8 has no limit there and collects when it likes. Not shown: the same under the limit of Cloudflare.
 
 **Rows written for one blob over 16 KB** (measured in workerd, 40 bodies of 250 KB, each number the same for all):
 

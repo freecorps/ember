@@ -37,7 +37,7 @@ export const BLOBS_DDL: readonly string[] = [BLOBS_NEW, BLOBS_KEPT].map((t) => `
 /** The table a blob was first written in, for the numbers per table of the dashboard. */
 const TABLE_COLUMN = "tbl";
 
-const TEXT_TYPE = "text/plain;charset=utf-8";
+export const TEXT_TYPE = "text/plain;charset=utf-8";
 const BYTES_TYPE = "application/octet-stream";
 
 // ------------------------------------------------------------------------------------------------ positions
@@ -226,7 +226,13 @@ export type BlobTx = {
 export const newBlobTx = (): BlobTx => ({ read: new Set(), bytes: 0 });
 
 /** The bytes that wait for their copy, as this shard's engine knows them. Undefined: not counted yet. */
-export type BlobBacklog = { bytes: number | undefined };
+export type BlobBacklog = {
+  bytes: number | undefined;
+  /** A body that has to be copied was written; undefined: not looked at yet. A write that was undone leaves it set, and a look at the table then finds nothing. */
+  waits?: boolean;
+  /** This shard has, or had, a body. */
+  used?: boolean;
+};
 
 const utf8 = new TextEncoder();
 
@@ -338,6 +344,7 @@ export class BlobStore {
     const size = content.bytes.byteLength;
     const kept = size <= BLOB_KEEP_BYTES;
     if (!kept) this.wait(size);
+    this.backlog.used = true;
     this.withTables(() =>
       this.exec(
         `INSERT INTO ${q(FILES_TABLE)} ("id", "size", "content_type", "refcount", "state", "key", "token", "created_at", "updated_at", ${q(TABLE_COLUMN)}) VALUES (?, ?, ?, ?, 'local', ?, ?, ?, ?, ?)`,
@@ -358,6 +365,7 @@ export class BlobStore {
       throw new EmberError("BlobBacklogFull", `This shard has ${this.backlog.bytes} bytes of v.blob() bodies that wait for their copy to R2 (limit ${max}): nothing was written, retry later. Bodies up to ${BLOB_KEEP_BYTES} bytes and all other writes go on`, { bytes: this.backlog.bytes, limit: max });
     }
     this.backlog.bytes += size;
+    this.backlog.waits = true;
   }
 
   /**

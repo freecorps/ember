@@ -859,8 +859,11 @@ function e2eeDocTs(withSystem: ObjectShape, e: E2eeManifest, indent: string): st
   return `${withMembers(withSystem, indent, ["_e2ee?: undefined;", ...blind])} | ${sealed}`;
 }
 
+const namesBlob = (x: unknown): boolean => JSON.stringify(x ?? null).includes('"kind":"blob"');
 /** Whether a type that the generated files print may have a `v.blob()`. */
-const usesBlobs = (m: EmberManifest): boolean => JSON.stringify([m.schema.tables, m.functions, m.routes, m.errors]).includes('"kind":"blob"');
+const usesBlobs = (m: EmberManifest): boolean => namesBlob([m.schema.tables, m.functions, m.routes, m.errors]);
+/** Whether a table, a component's included, has a `v.blob()`: its bodies need the files bucket. */
+export const storesBlobs = (schema: { tables?: Record<string, unknown> } | undefined): boolean => namesBlob(schema?.tables);
 const BLOB_REF_DTS = `/** A \`v.blob()\` in a document: the reference to its body, whose content only the server reads. */
 export type BlobRef = { readonly id: string; readonly size: number; readonly __blob: true };
 `;
