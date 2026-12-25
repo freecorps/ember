@@ -707,16 +707,25 @@ describe("e2ee client plugin: provenance", () => {
     const dek = await unwrapDek({ ...docCtx, scope: "mailbox:mbx_1", epoch: 1, wkm: "scope-aes-gcm" }, row._e2ee as never, { wkm: "scope-aes-gcm", scopeKey });
     const org = w.verify();
     const g = await createGrant({ org: "acme", item: docCtx, kc: (row._e2ee as { kc: Uint8Array }).kc, dek, to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).scopeKey }, grantor: { userId: "ana", signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: org });
-    const out = await e2ee.openShared<Msg>(row, {
+    const input: Parameters<typeof e2ee.openShared>[1] = {
       item: docCtx,
       grantor: verifyUserSigchain(w.ana.chain, { userId: "ana", verificationMode: "tofu-alert" }).state,
       key: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).scopeKey },
       verifiedOrg: org,
       now: Date.now(),
       fetch: async () => ({ doc: docCtx, envelope: row._e2ee, grant: g.grant }),
-    });
-    expect(out.subject).toBe("shared");
+    };
+    const out = await e2ee.openShared<Msg>(row, input);
+    expect(out).toMatchObject({ _id: id, folder: "inbox", subject: "shared" });
     expect(e2eeMeta(out)).toMatchObject({ provenance: "grant", verified: false });
+    // The document's clear part, checked as a normal read's.
+    for (const f of ["attachments", "body"]) await rejectsWith(() => e2ee.openShared({ ...row, [f]: "in clear" }, input), "E2eeInvalidEnvelope", { reason: "shape" });
+    // What is handed out is what was checked, whatever the caller's object becomes meanwhile.
+    const mine: Record<string, unknown> = { ...row };
+    const p = e2ee.openShared<Msg>(mine, input);
+    mine.attachments = ["later"];
+    expect(await p).not.toHaveProperty("attachments");
+    await rejectsWith(() => e2ee.openShared(row, { ...input, item: { ...docCtx, table: "elsewhere" } }), "E2eeInvalidInput", { what: "manifest" });
     c.close();
   });
 });

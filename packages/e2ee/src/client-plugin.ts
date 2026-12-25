@@ -262,6 +262,11 @@ const CACHE_LABEL = "ember-e2ee:v1:client-cache";
 const OMIT: unique symbol = Symbol("omit");
 /** Deeper than any stored value (a cycle, or a hostile result built to overflow the stack). */
 const MAX_WALK_DEPTH = 1024;
+/** A document whose envelope (or whose "required" table) says that `fields` are encrypted never has one of them in clear (§2.2.1): nothing authenticates it. */
+const noneInClear = (x: Record<string, unknown>, fields: readonly string[]): void => {
+  if (fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
+};
+
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !(x instanceof Uint8Array) && !Array.isArray(x);
 
 /** The scope key of `<kind>:<doc[field]>` (the server's `scopeKeyOf`): a string, a finite number (not -0) or a bigint. */
@@ -802,7 +807,7 @@ export class E2eeClient {
     const hit = sealed && t ? this.doc(x, t.name, t.t, w) : undefined;
     if (!sealed && t) {
       // A "required" table never holds an encrypted field in clear: such a document is the server's forgery.
-      if (t.t.mode === "required" && t.t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
+      if (t.t.mode === "required") noneInClear(x, t.t.fields);
       if (!INTERNAL.has(x)) INTERNAL.set(x, { meta: Object.freeze({ encrypted: false, mode: "plaintext", table: t.name, verified: false }) });
       if (this.verify && this.verifyPlain(x, t.name, t.t) === false) return OMIT;
     }
@@ -850,8 +855,7 @@ export class E2eeClient {
     const gen = w.gen;
     if (!s || gen !== this.gen) throw locked(gen !== this.gen ? "cancelled" : "locked");
     const env = parseEnvelope(x._e2ee);
-    // A sealed document never carries an encrypted field in clear (§2.2.1): the envelope would not authenticate it.
-    if (t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
+    noneInClear(x, t.fields);
     const docId = x._id as string;
     const ctx: E2eeDocContext = { shard: w.call.shard, table, docId };
     const scope = this.expectedScope(t, x, s);
@@ -1358,18 +1362,24 @@ export class E2eeClient {
 
   /**
    * Opens a document shared with this user through a grant (`openSharedItem`): handed out like a decoded document,
-   * with `provenance: "grant"` (never `"member"`: a DEK holder can write a payload that opens this way).
+   * with `provenance: "grant"` (never `"member"`: a DEK holder can write a payload that opens this way). Its clear
+   * fields are checked as a normal read's are: an encrypted field of the table among them is refused. So the table
+   * (`input.item.table`) has to be one of the manifest.
    */
   async openShared<T extends Record<string, unknown> = Record<string, unknown>>(doc: Record<string, unknown>, input: OpenSharedItemInput): Promise<T> {
     const gen = this.gen;
     if (!this.session) throw locked("locked");
+    const t = this.o.manifest.tables[input.item?.table];
+    if (!t) throw invalidInput("manifest", "mismatch");
+    // (A copy, taken before the wait: what was checked is what is handed out.)
+    const { _e2ee: _drop, ...rest } = doc;
+    noneInClear(rest, t.fields);
     const opened = await openSharedItem<T>(input);
     // ---- synchronous section.
     if (gen !== this.gen || !this.session) {
       zeroBytes(opened.fields);
       throw locked("cancelled");
     }
-    const { _e2ee: _drop, ...rest } = doc;
     const out = { ...rest, ...opened.fields } as T;
     INTERNAL.set(out, { meta: Object.freeze({ encrypted: true, mode: "e2ee", table: input.item.table, scope: opened.scope, epoch: opened.epoch, provenance: "grant", verified: false }) });
     return out;

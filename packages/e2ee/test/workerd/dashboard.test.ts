@@ -27,7 +27,7 @@ describe("dashboard over an E2EE app", () => {
     const w = await world();
     const schema = await admin("schema");
     const messages = schema.body.tables.find((t: { name: string }) => t.name === "messages");
-    expect(messages.e2ee).toEqual({ mode: "required", scope: "org", fields: ["subject", "body"], wkms: ["scope-aes-gcm"] });
+    expect(messages.e2ee).toEqual({ mode: "required", scope: "org", fields: ["subject", "body", "note"], wkms: ["scope-aes-gcm"] });
 
     const keys = deriveScopeKeys(w.secret, "x25519", { orgId: w.orgId, chainGen: 1, scope: `org:${w.orgId}`, epoch: 1 });
     const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
