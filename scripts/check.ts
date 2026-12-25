@@ -24,7 +24,7 @@ export interface CheckTask {
   label: string;
   cmd: string;
   args: string[];
-  /** Estimated seconds used for LPT scheduling (longest tasks start first). */
+  /** Estimated seconds used for LPT scheduling (longest tasks start first): a whole run of 2026-12-25 on a desktop with 16 threads, 8 slots. */
   weight: number;
   /** Parallel slot cost (2 for multi-core suites/model pools, 1 for single-core suites). */
   slots?: number;
@@ -40,17 +40,17 @@ export interface TaskResult {
 }
 
 const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slots?: number }> = {
-  "@freecorps/ember-expo-updates": { weight: 30, workerd: true },
-  "@freecorps/ember-example-files-auth-jobs": { weight: 37, workerd: true },
-  "@freecorps/ember-example-e2ee": { weight: 40, workerd: true },
-  "@freecorps/ember-example-tanstack-start": { weight: 20, workerd: true },
+  "@freecorps/ember-expo-updates": { weight: 57, workerd: true },
+  "@freecorps/ember-example-files-auth-jobs": { weight: 93, workerd: true },
+  "@freecorps/ember-example-e2ee": { weight: 59, workerd: true },
+  "@freecorps/ember-example-tanstack-start": { weight: 40, workerd: true },
   "@freecorps/ember-offline": { weight: 25, workerd: true },
   "@freecorps/ember-dashboard": { weight: 25, workerd: true },
-  "@freecorps/ember-client": { weight: 20 },
-  "@freecorps/ember-server": { weight: 18 },
-  "@freecorps/ember-agent": { weight: 16, workerd: true },
+  "@freecorps/ember-client": { weight: 40 },
+  "@freecorps/ember-server": { weight: 30 },
+  "@freecorps/ember-agent": { weight: 41, workerd: true },
   "@freecorps/ember-sentry": { weight: 12, workerd: true },
-  "@freecorps/ember-bench-megatenant": { weight: 12 },
+  "@freecorps/ember-bench-megatenant": { weight: 37 },
   "@freecorps/ember-example-todo": { weight: 12, workerd: true },
   "@freecorps/ember-testing": { weight: 10, workerd: true },
   "@freecorps/ember-example-chat": { weight: 8, workerd: true },
@@ -62,9 +62,9 @@ const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slo
   "@freecorps/ember-flags": { weight: 6, workerd: true },
   "@freecorps/ember-example-email-lite": { weight: 6, workerd: true },
   "@freecorps/ember-example-webhooks": { weight: 6 },
-  "@freecorps/ember-audit": { weight: 5, workerd: true },
+  "@freecorps/ember-audit": { weight: 24, workerd: true },
   "@freecorps/ember-analytics": { weight: 5, workerd: true },
-  "@freecorps/ember-xlsx": { weight: 7, workerd: true },
+  "@freecorps/ember-xlsx": { weight: 45, workerd: true },
 };
 
 function spawnTask(task: CheckTask): Promise<TaskResult> {
@@ -162,25 +162,22 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
     if (!ws?.hasTest) continue;
     if (name === "@freecorps/ember-runtime") {
       // Two files at a time in each (its vitest.config.ts), so two slots.
-      for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-runtime ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", `--shard=${shard}`], weight: 300, slots: 2, workerd: true });
+      for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-runtime ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", `--shard=${shard}`], weight: 330, slots: 2, workerd: true });
     } else if (name === "@freecorps/ember-cli") {
-      tasks.push(
-        { label: "test (@freecorps/ember-cli 1/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=1/2"], weight: 600, slots: 2 },
-        { label: "test (@freecorps/ember-cli 2/2)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test", "--shard=2/2"], weight: 600, slots: 2 },
-      );
+      for (const shard of ["1/2", "2/2"]) tasks.push({ label: `test (@freecorps/ember-cli ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test", `--shard=${shard}`], weight: 630, slots: 2 });
     } else if (name === "@freecorps/ember-auth") {
       tasks.push(
-        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 50, workerd: true },
-        { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 35, workerd: true },
-        { label: "test (@freecorps/ember-auth node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 25, slots: 2 },
-        { label: "test (@freecorps/ember-auth node walk)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node:walk"], weight: 25 },
+        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 310, workerd: true },
+        { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 200, workerd: true },
+        { label: "test (@freecorps/ember-auth node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 80, slots: 2 },
+        { label: "test (@freecorps/ember-auth node walk)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node:walk"], weight: 160 },
       );
     } else if (name === "@freecorps/ember-e2ee") {
       tasks.push(
         { label: "test (@freecorps/ember-e2ee node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 50, slots: 2 },
-        { label: "test (@freecorps/ember-e2ee workerd)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd"], weight: 25, workerd: true },
-        { label: "test (@freecorps/ember-e2ee app)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:app"], weight: 32, workerd: true },
-        { label: "test (@freecorps/ember-e2ee migrations)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:migrations"], weight: 12, workerd: true },
+        { label: "test (@freecorps/ember-e2ee workerd)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd"], weight: 40, workerd: true },
+        { label: "test (@freecorps/ember-e2ee app)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:app"], weight: 55, workerd: true },
+        { label: "test (@freecorps/ember-e2ee migrations)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:migrations"], weight: 45, workerd: true },
         { label: "test (@freecorps/ember-e2ee browser)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:browser"], weight: 15 },
       );
     } else {
@@ -236,14 +233,14 @@ if (import.meta.main) {
   const workspaces: WorkspaceInfo[] = readWorkspaces();
   const tasks: CheckTask[] = [
     ...buildTestTasks(workspaces.filter((w) => w.hasTest).map((w) => w.name), workspaces),
-    { label: "test:model (@freecorps/ember-runtime, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:job", "all"], weight: 15, slots: 2 },
+    { label: "test:model (@freecorps/ember-runtime, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:job", "all"], weight: 60, slots: 2 },
     { label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, slots: 2 },
-    { label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 15, slots: 2 },
+    { label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 50, slots: 2 },
     // In parts, as in CI: each is held under 2 minutes.
-    ...["1/2", "2/2"].map((part) => ({ label: `test:model:projections ${part} (@freecorps/ember-runtime, projection model)`, cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:projections", part], weight: 5, slots: 1 })),
-    { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 12, slots: 2 },
-    { label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 18, slots: 2 },
-    { label: "test:model:commands (@freecorps/ember-auth, commands model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:commands"], weight: 15, slots: 2 },
+    ...["1/2", "2/2"].map((part) => ({ label: `test:model:projections ${part} (@freecorps/ember-runtime, projection model)`, cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:projections", part], weight: 75, slots: 1 })),
+    { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 115, slots: 2 },
+    { label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 36, slots: 2 },
+    { label: "test:model:commands (@freecorps/ember-auth, commands model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:commands"], weight: 125, slots: 2 },
   ];
   const testResults = await runScheduled(tasks);
   const ok = printSummary("check summary", [...staticResults, ...testResults], (performance.now() - wall0) / 1000);
