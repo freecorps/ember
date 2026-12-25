@@ -166,13 +166,17 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
     /** `ctx.authAdmin` of an action in `source`. `ended`: a call that answered at its limit is over too. */
     admin(source: string, run: AuthAdminRun | undefined): { host: AuthAdminHost; ended(): Promise<unknown> } {
       let last: Promise<unknown> = Promise.resolve();
-      const noted = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
-        const p = fn(...a);
-        last = p.catch(() => {});
-        return p;
-      };
+      const noted = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> =>
+        adminLimit()(
+          () => {
+            const p = fn(...a);
+            last = p.catch(() => {});
+            return p;
+          },
+          () => new Error(`the Auth shard did not answer within ${runtime.AUTH_ADMIN_DEADLINE_MS} ms`),
+        );
       const hook = { ...commands, apply: noted(commands.apply), read: noted(commands.read) };
-      return { host: runtime.authAdminHost({ env: env as never, hook: hook as never, source, run, spend: () => {}, bounded: adminLimit }), ended: () => last };
+      return { host: runtime.authAdminHost({ env: env as never, hook: hook as never, source, run, spend: () => {}, untimed: true }), ended: () => last };
     },
     /** A function of the component, by its local name (`adapter:create`). One that fails undoes what it wrote, alone. */
     call(kind: "query" | "mutation", fn: string, args: unknown): unknown {

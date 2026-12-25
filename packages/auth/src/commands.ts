@@ -188,8 +188,8 @@ export interface CommandApplierDeps {
     namedBy(model: string): string[];
   };
   now?: () => number;
-  /** How the hooks are held to `COMMAND_DEADLINE_MS`: by a timer, or as a test does (`./test-limits.ts`). */
-  bounded?: Bounded;
+  /** How the hooks are held to `COMMAND_DEADLINE_MS`: by a timer, or as a test does (`./test-limits.ts`): one of these for each command. */
+  bounded?: () => Bounded;
 }
 
 /**
@@ -713,7 +713,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // 2. Commit: `seen` again, the effect, `seen` written, in one transaction. At N > 1 the transaction may roll back and
     // run again (a key to reserve, a user to register): a run starts with what the others left of the hooks' time, and
     // nothing of a run before it counts, nor writes.
-    const bounded = deps.bounded ?? byTimer;
+    const bounded = deps.bounded?.() ?? byTimer;
     let left = commandsTest.deadlineMs ?? COMMAND_DEADLINE_MS;
     let t = newTry(left, bounded);
     const committed = async (): Promise<Stored> => {

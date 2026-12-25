@@ -77,7 +77,7 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
     },
   };
 
-  const bounded = testLimit(COMMAND_DEADLINE_MS, "the command is undone, and tried again,");
+  const limit = testLimit(COMMAND_DEADLINE_MS, "the command is undone, and tried again,");
   const start = (shard: TestShard | undefined) => {
     // Read before any plugin starts, as the Auth DO does.
     const shown = shownFields(config, false);
@@ -105,7 +105,10 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
       hiddenUserFields: hiddenUserFieldsOf(config),
       ember: config.ember,
       now: o.now,
-      bounded,
+      bounded: () => {
+        const its = limit();
+        return (run, _until, late) => its(run, late);
+      },
       ...(shard ? { shards: shard.commands } : {}),
     });
     return { applier, context };
@@ -116,7 +119,7 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
     if (!at) started.set(target, (at = start(shards?.make(target))));
     return at;
   };
-  const shards = n > 1 ? testShards({ n, sql, options: o.options, now: o.now, start: async (k) => (await on(k).context) as unknown as { internalAdapter: object } }) : undefined;
+  const shards = n > 1 ? testShards({ n, sql, options: o.options, start: async (k) => (await on(k).context) as unknown as { internalAdapter: object } }) : undefined;
 
   return {
     shards: n,

@@ -575,8 +575,14 @@ await t.finishAllScheduledFunctions(vi.runAllTimers); // applies the command, th
   its waits pass at once, and it ends as `HookFailed`, as in production after ten tries and ten minutes. `ctx.authAdmin`
   answers `Unavailable` at the first.
 - **The limits of time are production's**: 8 s for each try of a command with its hooks, 2 s for a call of `ctx.authAdmin`.
-  With fake timers (`vi.useFakeTimers()`) they are measured on the test's clock, which a hook's own timers move, and what is
-  late fails as there. With real timers nothing fails, since a slow machine is no failure: the console says so once.
+  With fake timers (`vi.useFakeTimers()`) what is late fails as there. What counts is what your hooks wait for with
+  `setTimeout` and `setInterval`: neither how far the test moves its clock, nor work without a timer. A hook that waits for
+  nothing and does not end within 2 s of real time fails too, once the clock gets to the limit. With real timers nothing
+  fails, since a slow machine is no failure: the console says so once, as it does when a test fakes or restores the timers
+  while a call runs.
+- **After `Unavailable` the hook goes on**, as in production, and the test's next call waits for its end. If it waits for a
+  timer, the test has to move the clock there (`vi.runAllTimers()`, `vi.advanceTimersByTime(ms)`); the console says so
+  after 2 s.
 - A trigger that throws on such a row is printed, since no call is there to reject: the row waits for the next auth write.
 - **`ember.shards`** of your config counts, and `convexTest`'s option `authShards` sets another number. With more than one,
   what a command, a read or a hook of yours may ask of the other shards is decided by the Auth object's own router

@@ -226,8 +226,6 @@ const needsAuth = "this test has no Better Auth: import { register } from \"@fre
 /** As fast as they come, whatever fakes the timers later. */
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
-/** Between two moves of the clock while a hook of the app's Better Auth runs: what it does without a timer takes real time, which counts for nothing. */
-const HOOK_PACE_MS = 25;
 /** convex-test's: turns of the event loop without a function running, before a timer that has not fired is given up. */
 const MAX_IDLE_TURNS = 20;
 
@@ -259,51 +257,24 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   /** Whether something ran since `finishAllScheduledFunctions` last gave the shards the rows of `.replicated()` tables. */
   let unsynced = true;
   let base: EmberTest | undefined;
-  interface Timer {
-    at: number;
-    run(): void;
-    set: ReturnType<typeof setTimeout> | undefined;
-    /** Not set since then (`onBusy`). */
-    held: number;
-  }
-  const timers = new Set<Timer>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
   let closed = false;
-  const unset = (timer: Timer) => {
-    clearTimeout(timer.set);
-    timer.set = undefined;
-    timer.held = Date.now();
-  };
   const close = () => {
     closed = true;
-    timers.forEach(unset);
+    for (const t of timers) clearTimeout(t);
     timers.clear();
     base?.close();
     auth?.close();
   };
   /** `run` at `at`, unless closed. A real timer far ahead never holds the test process open (fake ones have no unref). */
-  const later = (at: number, run: () => void): Timer => {
-    const timer: Timer = { at, run, set: undefined, held: Date.now() };
+  const later = (at: number, run: () => void) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (!closed) run();
+    }, Math.max(0, at - Date.now()));
+    (timer as { unref?: () => void }).unref?.();
     timers.add(timer);
-    if (!auth?.busy) wind(timer);
     return timer;
-  };
-  const wind = (timer: Timer) => {
-    timer.set = setTimeout(() => fire(timer), Math.max(0, timer.at - Date.now()));
-    (timer.set as { unref?: () => void }).unref?.();
-  };
-  const fire = (timer: Timer) => {
-    timers.delete(timer);
-    if (!closed) timer.run();
-  };
-  /**
-   * While a hook of the app's Better Auth runs, no other timer of the test's functions is set: one that is due in an hour would
-   * have `vi.runAllTimers()` move the clock by it, and the hook has a few seconds of that clock.
-   */
-  const onBusy = (busy: boolean) => {
-    if (closed) return;
-    // One whose time the test's clock passed meanwhile has fired.
-    const now = Date.now();
-    for (const timer of [...timers].sort((a, b) => a.at - b.at)) (busy ? unset : timer.held < now && timer.at <= now ? fire : wind)(timer);
   };
   const start = ({ id, fn }: Job) => {
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
@@ -333,7 +304,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     });
   };
   /** The timer of each shard's commands, at the first that is due; null while they are sent. */
-  const sends = new Map<string, Timer | null>();
+  const sends = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> } | null>();
   /** Why commands could not be sent at all: the app's Better Auth did not start. */
   let unsent: { error: unknown } | undefined;
   /** As the alarm of a shard after each of its transactions: its commands are sent when they are due. */
@@ -343,8 +314,8 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const at = auth.commandsAt(shard);
     if (at === (old?.at ?? null)) return;
     if (old) {
-      unset(old);
-      timers.delete(old);
+      clearTimeout(old.timer);
+      timers.delete(old.timer);
       sends.delete(shard);
     }
     if (at === null) return;
@@ -365,7 +336,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
           }),
       );
     };
-    sends.set(shard, later(at, send));
+    sends.set(shard, { at, timer: later(at, send) });
   };
   /** The shards with a transaction, when no Auth is there to send their commands to. */
   const written = new Set<string>();
@@ -422,7 +393,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       const { default: config } = (await authConfig.load()) as { default?: unknown };
       const opened = await all.auth.open({ config, env: opts.env ?? {}, now: () => Date.now(), shards: opts.authShards });
       const profileSync = !!(loaded.users as { sync?: unknown } | undefined)?.sync;
-      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, { track, onBusy }, () => ({ triggers, profileSync }));
+      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, track, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
     }
     else if (opts.authShards !== undefined) throw new Error('convexTest: authShards is how many Auth shards the test\'s Better Auth has, and it has none: import { register } from "@freecorps/ember-auth/test"; register(t)');
@@ -528,12 +499,15 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       finishAllScheduledFunctions: async (advanceTimers, maxIterations = 100) => {
         const t = await load();
         unsynced = true;
-        const faked = globalThis.setTimeout;
+        // (`ctx.authAdmin` and the commands follow the timers of the app's hooks: `test-limits.ts` of ember-auth.)
+        const set = () => (globalThis.setTimeout as unknown as { [k: symbol]: unknown })[Symbol.for("ember.testing.timers")] ?? globalThis.setTimeout;
+        const faked = set();
         const advance = () => {
-          if (globalThis.setTimeout !== faked) throw new Error("finishAllScheduledFunctions: timers were restored or replaced while waiting for scheduled functions.");
+          if (set() !== faked) throw new Error("finishAllScheduledFunctions: timers were restored or replaced while waiting for scheduled functions.");
           advanceTimers();
         };
         let idle = 0;
+        let clock = Date.now();
         for (let i = 0; i < maxIterations; i++) {
           checkCommands();
           advance();
@@ -545,7 +519,15 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
           }
           if (!inProgress.size) {
             // A timer from before the timers were faked fires by itself, within a few turns when it is due.
-            if (!timers.size || idle++ >= MAX_IDLE_TURNS) return;
+            if (!timers.size) return;
+            // A command that is tried again is not given up while the clock moves towards it, nor without a word.
+            const waits = [...sends].find(([, send]) => send);
+            if (!waits || Date.now() === clock) idle++;
+            clock = Date.now();
+            if (idle > MAX_IDLE_TURNS) {
+              if (!waits) return;
+              throw new Error(`finishAllScheduledFunctions: a command of ctx.authCommands in ${waits[0]} waits until ${new Date(waits[1]!.at).toISOString()}, and advanceTimers does not move the test's clock there (it is ${new Date(clock).toISOString()}): vi.runAllTimers does`);
+            }
             await new Promise((r) => realSetTimeout(r, 0));
             continue;
           }
@@ -557,7 +539,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
               const turn = () => {
                 try {
                   advance();
-                  pump = realSetTimeout(turn, auth?.busy ? HOOK_PACE_MS : 0);
+                  pump = realSetTimeout(turn, 0);
                 } catch (e) {
                   reject(e as Error);
                 }
