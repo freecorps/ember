@@ -5,7 +5,7 @@
 //     mailbox's PUBLIC key before anything is stored (the sealer below is code, so it is registered, not configured:
 //     here, at module scope, since the entry `ember dev` / `ember deploy` generates imports this file).
 // The `e2ee-pair:*` ephemeral channel carries device pairing (QR + SAS): nothing of it is written to SQLite.
-import { createFunctionHandle, defineApp } from "@freecorps/ember-server";
+import { defineApp } from "@freecorps/ember-server";
 import { e2eeComponent, e2eeMigrationsDashboard } from "@freecorps/ember-e2ee/component";
 import { pairingChannel } from "@freecorps/ember-e2ee/pairing";
 import { email, setEmailZeroAccess } from "@freecorps/ember-email";
@@ -31,4 +31,4 @@ export default defineApp({
   .use(e2eeComponent)
   .use(workpool, { name: "e2eeMigrations" })
   // requireSealed: a mailbox with no key row is refused, never stored in clear (this app has no plaintext mailboxes).
-  .use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroKey), requireSealed: true } } });
+  .use(email, { config: { zeroAccess: { key: internal.mail.zeroKey, requireSealed: true } } });

@@ -2,7 +2,7 @@
 // screens' filters and action forms.
 
 export type Shape =
-  | { kind: "string" | "number" | "int64" | "boolean" | "null" | "bytes" | "file" | "any" }
+  | { kind: "string" | "number" | "int64" | "boolean" | "null" | "bytes" | "file" | "blob" | "any" }
   | { kind: "id"; table: string }
   | { kind: "literal"; value: unknown }
   | { kind: "array"; item: Shape }

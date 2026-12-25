@@ -106,7 +106,7 @@ import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD } from "./held-run.ts";
+import { APPLY_ROWS, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { thrown } from "./thrown.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
@@ -1079,7 +1079,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
      * `convexTest`'s `t.run` and the functions given to its `t.mutation` and `t.query`: `fn` and what it awaits are one
      * mutation (held-run.ts). A query's ctx has nothing that writes.
      */
-    const runHeld = (kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: Options): Promise<unknown> =>
+    const runHeld = (kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: Options & { end?: HeldEnd }): Promise<unknown> =>
       runs.alone(`t.${kind}`, async () => {
         const shard = opts?.shard ?? defaultShard;
         if (globalIndexes.fills(shard)) await filled(shard);
@@ -1136,18 +1136,39 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           queue(shard, r.scheduled, r.cancelled);
           // As after an action's `ctx.storage.delete`: the shard's GC turn takes the object of a file the run deleted.
           if (r.files) collectFiles(drivers.get(shard)!, shard, bucket, now());
+          opts?.end?.commit();
           return value;
         } catch (e) {
           if (open && !closed) {
             db.exec("ROLLBACK TO ember_run");
             db.exec("RELEASE ember_run");
             for (const key of added) bucket.objects.delete(key);
+            opts?.end?.rollback();
           }
           throw e;
         } finally {
           open = false;
         }
       });
+
+    /** The next rows of `source` for `shard`: one transaction, with the triggers of the tables. */
+    const applyRows: HeldRunner[typeof APPLY_ROWS] = (shard, source, rows) => {
+      const key = `${shard}\u0000${source}`;
+      let s = seeded.get(key) ?? 0;
+      const prev = s;
+      let out;
+      try {
+        out = engineOf(shard).runMutation(applier as never, { source, prev, rows: rows.map((r) => ({ seq: ++s, ...r })) });
+      } catch (e) {
+        return asClientError(e);
+      }
+      // A gap would silently apply nothing: say so instead (the shard's replica state was changed behind the harness).
+      if ((out.value as { resync?: boolean } | null)?.resync) throw new Error(`seedReplica: ${shard} is behind on ${source} (its replica state changed outside seedReplica)`);
+      // Only once applied: a refused seed must not leave the counter ahead of the shard (later seeds would be a gap).
+      seeded.set(key, s);
+      logChanges(shard, out.changes);
+      queue(shard, out.scheduled, out.cancelled);
+    };
 
     /** A function given to `convexTest`'s `t.action`: with an internal action's ctx. */
     const runGivenAction = async (fn: (ctx: never, args: never) => unknown, args: unknown, opts?: Options): Promise<unknown> => {
@@ -1204,6 +1225,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),
       [RUN_ACTION]: (fn, args, opts) => tracked(() => runGivenAction(fn, args, opts)),
+      [HELD_WAIT]: async (what) => {
+        for (let w; (w = runs.wait(what)); ) await w;
+      },
+      [APPLY_ROWS]: (shard, source, rows) => {
+        // The triggers read the `.replicated()` tables: convexTest has no `syncReplicas` for a test to call before it.
+        engineOf(shard);
+        syncReplicated();
+        applyRows(shard, source, rows);
+      },
       scheduled: () => [...jobs],
       async advance(ms) {
         if (external) throw new Error("advance(): this harness reads an outside clock (options.clock): move it, then runScheduled(id)");
@@ -1288,24 +1318,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const t = schema.manifest.tables[table];
         if (!t?.replica) throw new Error(`seedReplica: ${table} is not a replica table (pass emberTest({ replicas }))`);
         const source = t.replica.source;
-        const key = `${shard}\u0000${source}`;
         for (let w; (w = runs.wait("t.seedReplica")); ) await w;
-        let s = seeded.get(key) ?? 0;
-        const prev = s;
-        const batch = rows.map((r) => {
-          const { id, delete: del, ...doc } = r as Record<string, unknown> & { id: string | number; delete?: boolean };
-          return del === true ? { seq: ++s, table, id, op: "delete" as const } : { seq: ++s, table, id, op: "upsert" as const, doc };
-        });
-        let out: { value: unknown };
-        try {
-          out = engineOf(shard).runMutation(applier as never, { source, prev, rows: batch });
-        } catch (e) {
-          return asClientError(e);
-        }
-        // A gap would silently apply nothing: say so instead (the shard's replica state was changed behind the harness).
-        if ((out.value as { resync?: boolean } | null)?.resync) throw new Error(`seedReplica: ${shard} is behind on ${source} (its replica state changed outside seedReplica)`);
-        // Only once applied: a refused seed must not leave the counter ahead of the shard (later seeds would be a gap).
-        seeded.set(key, s);
+        applyRows(
+          shard,
+          source,
+          rows.map((r) => {
+            const { id, delete: del, ...doc } = r as Record<string, unknown> & { id: string | number; delete?: boolean };
+            return del === true ? { table, id, op: "delete" } : { table, id, op: "upsert", doc };
+          }),
+        );
       },
       async measure(fn) {
         if (closed) throw new Error("emberTest: this harness is closed (t.close())");

@@ -22,6 +22,7 @@ import type { ForeignIds } from "./foreignIds.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
+import { blobPlan, mapBlobs, shapeHasBlobs } from "./blobs.ts";
 import { shapeHasFiles } from "./files.ts";
 import { decodeRow, tableLayout } from "./layout.ts";
 import { localIds, OFFLINE_UNSUPPORTED, type LocalReader, type LocalRowChange, type LocalSchema } from "./local.ts";
@@ -123,6 +124,9 @@ export function overlayReader(base: LocalReader, schema: LocalSchema): OverlayRe
     ...(base.pluginQuery ? { pluginQuery: base.pluginQuery.bind(base) } : {}),
   };
 }
+
+/** The id of a body that an optimistic mutation wrote, until the server has it. What follows comes from the seed, as a row's id: the same at each replay. */
+const PENDING_BLOB = "pending:";
 
 export type LocalMutationOptions = {
   schema: LocalSchema;
@@ -239,15 +243,24 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     }
     return out;
   };
+  /** `fields` with a pending reference in place of the content of a `v.blob()`: the body is in the call that waits, and the server names it. */
+  const withPendingBlobs = (name: string, fields: Record<string, unknown>): Record<string, unknown> => {
+    const t = table(name).manifest;
+    if (!shapeHasBlobs(t.document)) return fields;
+    return mapBlobs(blobPlan(t.variants ?? [t.document])!, fields, (x) => {
+      if (typeof x !== "string" && !(x instanceof Uint8Array) && !(x instanceof ArrayBuffer)) return x;
+      return { id: `${PENDING_BLOB}${makeId("blob", now, random)}`, size: typeof x === "string" ? new TextEncoder().encode(x).byteLength : x.byteLength };
+    }) as Record<string, unknown>;
+  };
   const checkDoc = (name: string, fields: Record<string, unknown>) => {
     const plan = (table(name), plans.get(name));
     if (plan) {
-      const bad = checkE2eeDoc(plan, fields, m.schemaValidation ? { tableOfId, acceptId } : null);
+      const bad = checkE2eeDoc(plan, fields, m.schemaValidation ? { tableOfId, acceptId, blobs: "reference" } : null);
       if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       return;
     }
     if (!m.schemaValidation) return;
-    const r = validate(writeShapeOf(table(name).manifest), fields, { tableOfId, acceptId });
+    const r = validate(writeShapeOf(table(name).manifest), fields, { tableOfId, acceptId, blobs: "reference" });
     if (!r.ok) throw new EmberError("ValidationError", `Document for ${name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
   };
   const normalize = (name: string, id: string, ct: number, fields: Record<string, unknown>): Doc => {
@@ -269,7 +282,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const cur = current(id);
     const { _id, _creationTime, ...old } = cur.doc;
     const fields: Record<string, unknown> = { ...old };
-    for (const [k, x] of Object.entries(checkFields(value, cur.doc, cur.table, true))) {
+    for (const [k, x] of Object.entries(withPendingBlobs(cur.table, checkFields(value, cur.doc, cur.table, true)))) {
       if (x === undefined) delete fields[k];
       else fields[k] = x;
     }
@@ -278,7 +291,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   };
   const replace = (id: string, value: unknown): void => {
     const cur = current(id);
-    const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.table)).filter(([, x]) => x !== undefined));
+    const fields = Object.fromEntries(Object.entries(withPendingBlobs(cur.table, checkFields(value, cur.doc, cur.table))).filter(([, x]) => x !== undefined));
     checkDoc(cur.table, fields);
     layer.put(cur.table, normalize(cur.table, cur.doc._id as string, cur.doc._creationTime as number, fields));
   };
@@ -298,7 +311,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     },
     insert: (name: string, value: unknown, options?: { id?: string }): string => {
       const fieldsOf = (x: unknown) => {
-        const f = checkFields(x, undefined, name);
+        const f = withPendingBlobs(name, checkFields(x, undefined, name));
         checkDoc(name, f);
         return f;
       };

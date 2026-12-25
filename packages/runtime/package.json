@@ -35,6 +35,11 @@
       "@freecorps/ember-source": "./src/worker-entry.ts",
       "types": "./dist/worker-entry.d.ts",
       "default": "./dist/worker-entry.js"
+    },
+    "./auth-replicas": {
+      "@freecorps/ember-source": "./src/auth-replicas.ts",
+      "types": "./dist/auth-replicas.d.ts",
+      "default": "./dist/auth-replicas.js"
     }
   },
   "files": [

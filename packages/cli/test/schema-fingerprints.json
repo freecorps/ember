@@ -42,10 +42,10 @@
     "compact3": "1792f160e01ede5f9c5ac795af6c3f7b2df1831c5d66b4ec7299c71433e73f0c"
   },
   "components/agent": {
-    "hash": "3c05491bb21d088898a97a947b812c792621ac5c9e52b031234c3ec1c7e8522a",
-    "classic": "37c5f9ecc01cedac5826d1daddea50b11056e410519cc2ecd9d3b5b1c0ada523",
-    "compact2": "54ea750ec00bd8e97b30a6e20def706815daae9c9c8c84ea31a59be4cc95c7f4",
-    "compact3": "1a8b1d7c8a32b71a02b1de49a6fcd6a4528a81d6b219e9d8eb24b198561ae408"
+    "hash": "008692e530fea42812a1823da6fab4987a2b475f3030aba1b58f811376e0433b",
+    "classic": "2c62f395f4a4a5edbee5c442b378a20d99039c90f86048c7c738faa599a61394",
+    "compact2": "5ebed005f4a7c04bedec82f8ff5bdb76bff02527cd436d0e5697a959e977e274",
+    "compact3": "5c8dcfa203a1d7c7c4ca40ba473945f6d1ba3794914e7707db03fb0f9c70b0a8"
   },
   "components/analytics": {
     "hash": "018f3a1efb2435448587bcd2c3673f5ada74b04c3d7cfd3c00c933b8d7dea906",

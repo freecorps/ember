@@ -138,6 +138,13 @@ export const schema = defineSchema({
        * no index. (`"files"` since 0.12: widening a `_json` field, no migration.)
        */
       unsealable: v.optional(unsealableValidator),
+      /**
+       * Set on a message that has not ended when another reply to the same prompt puts one after it: the next step of its
+       * run goes after the last message of the `order`, which only such a run has to read (`nextStep`).
+       */
+      crowded: v.optional(v.boolean()),
+      /** On a tool message: the step (`_id`) whose calls it answers. Absent on one that the app saved, or from before it (#637). */
+      answers: v.optional(v.string()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -170,6 +177,8 @@ export type AgentInstallConfig = {
   search?: boolean;
 };
 
+/** The error of a message that was not generated, since the thread's `zeroAccessHistory` key could not be had. Its action's next attempt runs it again, or `retry`. */
+export const NO_SEAL_KEY = "agent: no key to seal this turn with, so it was not generated";
 const SEARCH_OFF = "agent: full-text search is off; install the component with { config: { search: true } }";
 const searchOn = (ctx: { component: { config: AgentInstallConfig | undefined } }) => ctx.component.config?.search === true;
 /** The search index, only in an install with `{ search: true }`. */
@@ -307,6 +316,22 @@ const turnOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number):
     .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
     .collect();
 const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] => turnOfOrder(ctx, m.thread, m.order);
+const lastOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number): MessageDoc | null =>
+  ctx.db
+    .query("messages")
+    .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
+    .order("desc")
+    .first();
+/** The `stepOrder` after `last`, for a message of another run: `last` is no longer the last of its order (`crowded`). */
+function stepAfter(ctx: Ctx, last: MessageDoc | null): number {
+  if (last && !last.crowded && (last.status === "pending" || last.status === "streaming")) ctx.db.patch(last._id, { crowded: true });
+  return (last?.stepOrder ?? 0) + 1;
+}
+/**
+ * Where the run of `m` puts its next step: right after `m`, which is the last of its order unless another reply says that
+ * it is not (`crowded`). So a prompt with one reply at a time costs no read, and two replies never share a `stepOrder` (#637).
+ */
+const nextStep = (ctx: Ctx, m: MessageDoc): number => (m.crowded ? stepAfter(ctx, lastOfOrder(ctx, m.thread, m.order)) : m.stepOrder + 1);
 /**
  * A turn no generation step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. A
  * saved message is always step 0 of its own turn (`send` with a prompt opens a new `order`), whatever its role; a
@@ -652,7 +677,30 @@ function recordUsage(ctx: Ctx, m: MessageDoc, usage: Usage | undefined, model: s
   }
 }
 
+const isSealedRow = (x: MessageDoc) => x.sealed !== undefined || x.sealedAt !== undefined;
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const resultsIn = (x: MessageDoc): string[] => x.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
+
+/**
+ * What a model takes of these, where two replies to one prompt took turns (#637): the results of a step (`answers`) right
+ * after it, never without it, and no call of a step (it has an `action`) that has no result, as another reply is still at
+ * it, or it was stopped. Providers reject both. (The app may have saved one since, also after another message of the user:
+ * the call stays then.) All else stays as it is and where it is: which call a result without `answers` is of, that the app
+ * saved or that is from before it, nothing says.
+ */
+function paired(xs: readonly MessageDoc[]): MessageDoc[] {
+  return xs.flatMap((x) => {
+    if (x.answers !== undefined) return []; // with its step
+    if (x.role !== "assistant" || x.action === undefined) return [x];
+    const results = xs.filter((t) => t.answers === x._id);
+    const has = new Set([x, ...results, ...xs.filter((t) => t.role === "tool" && t.answers === undefined && t.order >= x.order)].flatMap(resultsIn));
+    const parts = x.parts.filter((p) => p.type !== "tool-call" || has.has(p.toolCallId));
+    if (parts.length === x.parts.length) return [x, ...results];
+    // (Reasoning alone is no message.)
+    return parts.some((p) => p.type !== "reasoning") ? [{ ...x, parts }, ...results] : [];
+  });
+}
 
 /** The context window for the message at (order, stepOrder): the last `recent` messages before it, plus search hits. */
 function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text: string; limit: number } | undefined): ContextMessage[] {
@@ -675,7 +723,7 @@ function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text:
     }
     earlier.reverse();
   }
-  let window = [...earlier, ...sameTurn].slice(-Math.max(recent, sameTurn.length));
+  let window = paired([...earlier, ...sameTurn]);
   // A window never starts in the middle of a tool exchange (providers reject a tool result without its call).
   while (window.length && (window[0]!.role === "tool" || (window[0]!.role === "assistant" && window[0]!.parts.some((p) => p.type === "tool-call") && window[0]!.order !== m.order))) window = window.slice(1);
   const out: ContextMessage[] = [];
@@ -741,6 +789,12 @@ export function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolea
   writeStep(ctx, m, patch, zeroAccess);
 }
 
+/** Whether a message that failed with `NO_SEAL_KEY` is generated again by itself: its job, which only such a one keeps (`fail`), has an attempt left. */
+function runsAgain(ctx: Ctx, m: MessageDoc): boolean {
+  const job = m.status === "failed" && m.error === NO_SEAL_KEY && m.job !== undefined ? ctx.scheduler.get(m.job) : null;
+  return job?.state.kind === "pending" || job?.state.kind === "inProgress";
+}
+
 /** What a step of a run `expireRuns` found dead says. */
 export const RUN_EXPIRED = "agent: run expired (its action stopped before finishing the step)";
 /** When run `runId` started (`start` writes `<ctx.now in base 36>-<random>`); undefined when it does not say. */
@@ -760,8 +814,8 @@ export const runExpired = (ctx: ReadCtx, m: MessageDoc, maxRunMs: number): boole
  */
 export const PENDING_GRACE_MS = 60 * 60_000;
 /**
- * A `pending` message whose generation can never start: every `pending` row has a job (`send`, `retry`), and `start`
- * clears it when the row leaves `pending`. A job that ended (failed after its last attempt, succeeded without starting
+ * A `pending` message whose generation can never start: every `pending` row has a job (`send`, `retry`), which it loses
+ * when it leaves `pending` (with `zeroAccess`, when its step ends). A job that ended (failed after its last attempt, succeeded without starting
  * the step, cancelled) never will; a job the scheduler does not know (past its retention, or no job reader) only by age.
  */
 function pendingDead(ctx: Ctx, x: MessageDoc, maxRunMs: number): boolean {
@@ -893,15 +947,9 @@ export const functions = {
           // After a prompt inserted here, the turn holds only it (step 0): no read for the next step. A prompt opens
           // order `lastOrder + 1`, which nothing holds yet: only `send` creates orders, and it always moves
           // `lastOrder` to them; a response without a prompt, tool messages and next steps use an existing order.
-          const last = messageId
-            ? undefined
-            : ctx.db
-                .query("messages")
-                .withIndex("by_thread", (q) => q.eq("thread", t._id).eq("order", order))
-                .order("desc")
-                .first();
+          const stepOrder = messageId ? 1 : stepAfter(ctx, lastOfOrder(ctx, t._id, order));
           const action = a.generate.action;
-          const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: t._id, order, stepOrder: (last?.stepOrder ?? 0) + 1, role: "assistant", parts: [], text: "", status: "pending", action };
+          const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: t._id, order, stepOrder, role: "assistant", parts: [], text: "", status: "pending", action };
           if (userId !== undefined) doc.userId = userId;
           if (a.generate.agentName !== undefined) doc.agentName = a.generate.agentName;
           if (a.generate.onUsage !== undefined) doc.onUsage = a.generate.onUsage;
@@ -982,7 +1030,7 @@ export const functions = {
       },
     }),
 
-    /** Aborts the pending/streaming messages of a thread, or one message. Returns how many. */
+    /** Aborts the pending/streaming messages of a thread, or one message; one that failed with `NO_SEAL_KEY` too while its job has an attempt left. Returns how many. */
     abort: mutation({
       /**
        * `seal` (the `Agent` sends it with `zeroAccessHistory`): write-time refusal of the stopped steps (`stop`), and
@@ -998,7 +1046,7 @@ export const functions = {
         const stopped: MessageDoc[] = [];
         if (a.messageId !== undefined) {
           const m = message(ctx, a.messageId);
-          if (!m || (m.status !== "pending" && m.status !== "streaming")) return 0;
+          if (!m || (m.status !== "pending" && m.status !== "streaming" && !runsAgain(ctx, m))) return 0;
           stop(ctx, m, reason, a.seal === true);
           stopped.push(m);
         } else {
@@ -1010,6 +1058,12 @@ export const functions = {
               stop(ctx, m, reason, a.seal === true);
               stopped.push(m);
             }
+          }
+          // (Only the last message of a thread runs again: `start`.)
+          const m = ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t._id).eq("status", "failed")).order("desc").first();
+          if (m && runsAgain(ctx, m)) {
+            stop(ctx, m, reason, a.seal === true);
+            stopped.push(m);
           }
         }
         // One run seals the whole thread (`turnToSeal`): its `start` finds the message aborted and only seals.
@@ -1062,11 +1116,12 @@ export const functions = {
         // A turn already sealed (`zeroAccessHistory`): its prompt is not readable here, so a retry would answer nothing.
         // The client opens it and sends it again (`sendMessage`) instead.
         // A message whose content was dropped (`unsealable`, `sealedAt` without `sealed`) is no different.
-        const sealedRow = (x: MessageDoc) => x.sealed !== undefined || x.sealedAt !== undefined;
-        if (sealedRow(m) || turnOf(ctx, m).some(sealedRow)) return false;
+        if (isSealedRow(m) || turnOf(ctx, m).some(isSealedRow)) return false;
         clearDeltas(ctx, m);
+        // (Another reply may have come after it since, whose sender saw no running message here: `crowded`.)
+        const crowded = lastOfOrder(ctx, m.thread, m.order)!._id !== m._id || undefined;
         // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
-        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
+        ctx.db.patch(m._id, { status: "pending", crowded, parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
     }),
@@ -1076,13 +1131,22 @@ export const functions = {
     /**
      * pending → streaming, owned by a fresh runId; returns the context window. Null: aborted, or a duplicate job.
      * `{ failed: true }`: the step was failed here (a context search on an install without search).
+     *
+     * A message that failed with `NO_SEAL_KEY` starts again when its job does: the runtime runs an action that threw once
+     * more, the model was not called, and the app may have its key by then. Not once the thread went on (its answer would
+     * come before what the user wrote since), nor when a part of the turn is sealed: `noKey` then, and nothing is sealed.
      */
     start: mutation({
-      /** `zeroAccess`: the run's end will be sealed. Nothing to do here; the component of `/convex` refuses it. */
+      /** `zeroAccess`: the run's end will be sealed. Gives the thread's owner (`owner`), whom the key is asked for; the component of `/convex` refuses it. */
       args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })), zeroAccess: v.optional(v.boolean()) },
-      handler: (ctx, a): { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
+      handler: (ctx, a): { runId: string; threadId: string; userId?: string; owner?: string; agentName?: string; context: ContextMessage[] } | { failed: true; noKey?: true } | null => {
         const m = message(ctx, a.messageId);
-        if (!m || m.status !== "pending") return null;
+        const isAgain = m?.status === "failed" && m.error === NO_SEAL_KEY;
+        if (!m || (m.status !== "pending" && !isAgain)) return null;
+        if (isAgain) {
+          const last = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread)).order("desc").first();
+          if (!a.zeroAccess || last?._id !== m._id || turnOf(ctx, m).some(isSealedRow)) return { failed: true, noKey: true };
+        }
         // `contextOptions.searchOtherMessages` on an install without search: checked before the message is touched,
         // and the step fails with the reason (a throw would leave it pending while its job is retried and gives up).
         // `{ failed: true }`: the step failed and is recorded, unlike `null` (nothing to do), so the seal that follows
@@ -1092,11 +1156,12 @@ export const functions = {
           return { failed: true };
         }
         const runId = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}`;
-        ctx.db.patch(m._id, { status: "streaming", runId, job: undefined });
+        ctx.db.patch(m._id, { status: "streaming", runId, job: a.zeroAccess ? m.job : undefined, ...(isAgain ? { error: undefined } : {}) });
         // The prompt of this turn is what the context search looks for.
         const prompt = a.search ? ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).eq("stepOrder", 0)).unique() : null;
         const context = contextFor(ctx, m, a.recentMessages, a.search && prompt ? { text: prompt.text, limit: a.search.limit } : undefined);
-        return { runId, threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), ...(m.agentName !== undefined ? { agentName: m.agentName } : {}), context };
+        const owner = a.zeroAccess ? ctx.db.get(m.thread)?.userId : undefined;
+        return { runId, threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), ...(owner !== undefined ? { owner } : {}), ...(m.agentName !== undefined ? { agentName: m.agentName } : {}), context };
       },
     }),
 
@@ -1310,7 +1375,7 @@ export const functions = {
         const m = owned(ctx, a.messageId, a.runId);
         if (!m) return { ok: false };
         clearDeltas(ctx, m);
-        const patch: MessagePatch = { parts: a.parts, text: textOf(a.parts), status: "success", runId: undefined };
+        const patch: MessagePatch = { parts: a.parts, text: textOf(a.parts), status: "success", runId: undefined, job: undefined };
         if (a.usage) patch.usage = a.usage;
         if (a.finishReason !== undefined) patch.finishReason = a.finishReason;
         if (a.model !== undefined) patch.model = a.model;
@@ -1321,7 +1386,7 @@ export const functions = {
         recordUsage(ctx, m, a.usage, a.model, a.provider, { updatedAt: ctx.now });
         if (refused) return { ok: false, failed: true };
         if (!a.parts.some((p) => p.type === "tool-call")) return { ok: true };
-        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: m.stepOrder + 1, role: "tool", parts: [], text: "", status: "streaming", runId: a.runId };
+        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "tool", parts: [], text: "", status: "streaming", runId: a.runId, answers: m._id };
         if (m.userId !== undefined) tool.userId = m.userId;
         if (m.agentName !== undefined) tool.agentName = m.agentName;
         // Carried for the next assistant step (`toolResults`), so it does not read this step back.
@@ -1344,8 +1409,8 @@ export const functions = {
         if (!a.next) return { ok: true };
         // The step's own action/onUsage (`finishStep` copies them on the tool message); a tool message from before
         // 0.10 has neither: read from the step before it. That step always exists: `finishStep` inserts a tool message
-        // only right after the assistant step it answers (stepOrder + 1, so never step 0), and a turn's messages are
-        // deleted only with the whole thread.
+        // only after the assistant step it answers (so never step 0), and a turn's messages are deleted only with the
+        // whole thread.
         const prev =
           m.action !== undefined
             ? m
@@ -1354,7 +1419,7 @@ export const functions = {
                 .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).lt("stepOrder", m.stepOrder))
                 .order("desc")
                 .first();
-        const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: m.stepOrder + 1, role: "assistant", parts: [], text: "", status: "streaming", runId: a.runId };
+        const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "assistant", parts: [], text: "", status: "streaming", runId: a.runId };
         if (m.userId !== undefined) doc.userId = m.userId;
         if (m.agentName !== undefined) doc.agentName = m.agentName;
         if (prev?.action !== undefined) doc.action = prev.action;
@@ -1372,7 +1437,7 @@ export const functions = {
         if (!m) return false;
         const { text, reasoning } = takeDeltas(ctx, m);
         const parts: MessagePart[] = [...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []), ...(text ? [{ type: "text" as const, text }] : [])];
-        const patch: MessagePatch = { status: "failed", error: a.error, runId: undefined, parts, text };
+        const patch: MessagePatch = { status: "failed", error: a.error, runId: undefined, job: a.error === NO_SEAL_KEY ? m.job : undefined, parts, text };
         if (a.usage) patch.usage = a.usage;
         if (a.model !== undefined) patch.model = a.model;
         if (a.provider !== undefined) patch.provider = a.provider;

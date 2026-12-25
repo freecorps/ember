@@ -4,9 +4,9 @@
 // end, R2 retention and the dashboard's queries.
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { composeApp, defineSchema, unsafeRef } from "@freecorps/ember-server";
+import { anyApi, composeApp, defineApp, defineComponent, defineSchema, internalMutationGeneric, unsafeRef, type ConfigFunction } from "@freecorps/ember-server";
 import { gzip, utf8 } from "../src/envelope.ts";
-import { bumpHourly, consume as consumeBatch, sha256Hex, storageKeys, verifyWebhook, type QueuedEvent, type SentryAlert } from "../src/index.ts";
+import { bumpHourly, consume as consumeBatch, sha256Hex, storageKeys, verifyWebhook, vAlertArgs, type QueuedEvent, type SentryAlert } from "../src/index.ts";
 import { chunkLookups, LOOKUP_LIMITS, type ArtifactLookup } from "../src/consumer.ts";
 import { checkConfig } from "../src/config.ts";
 import { sentry } from "../src/component.ts";
@@ -261,6 +261,26 @@ describe("status, regression and alerts", () => {
     expect(await verifyWebhook("other", signed[0]!.body, signed[0]!.sig)).toBe(false);
     // More events of the same issue: no new alert.
     expect((await consume([errorEvent()])).alerts).toBe(0);
+  });
+
+  it("a component that installs it for itself gives a mutation of its own by a reference; a name in a string is the app's (#641)", () => {
+    const own = (handler: ConfigFunction<"mutation">) => {
+      const none = internalMutationGeneric({ args: vAlertArgs, handler: () => {} });
+      const shop = defineComponent({ name: "shop", functions: { alerts: { notify: none } } }).use(sentry, { config: { projects: [{ id: "web", keys: ["pubkey0123456789"], alerts: { handler } }], alerts: { handler } } });
+      const config = composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app: defineApp().use(shop) }).configs.get("shop/sentry") as { alerts: { handler: string }; projects: Array<{ alerts: { handler: string } }> };
+      return [config.alerts.handler, config.projects[0]!.alerts.handler];
+    };
+    expect(own(anyApi.alerts.notify)).toEqual(["&@shop/alerts:notify", "&@shop/alerts:notify"]);
+    expect(own("alerts:notify")).toEqual(["alerts:notify", "alerts:notify"]);
+    expect(() => own(anyApi.alerts.nobody)).toThrow(/Component shop\/sentry: config\.(projects\[0\]\.)?alerts\.handler: alerts:nobody is not a function of component shop/);
+  });
+
+  it("the app's own mutation, by a reference", async () => {
+    stubFetch();
+    const { t, consume } = harness({ alerts: { handler: anyApi.alerts.notify } });
+    await consume([errorEvent()]);
+    await t.finishScheduled();
+    expect(await t.query(unsafeRef("probe:outbox"), {})).toHaveLength(1);
   });
 
   it("resolve, then an event: a regression (status flips back, one alert); ignore: counted, never alerted; reopen", async () => {

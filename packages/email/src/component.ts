@@ -18,7 +18,7 @@
  * All the component's state lives in ONE shard (`config.shard`, default `global:main`): the queue and email()
  * hooks write there, so app code that calls `send` must run on that shard too.
  */
-import { componentBuilders, cronJobs, defineComponent, EMBED_PAGE_POLICY, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, runQueryAsGiven, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
+import { componentBuilders, configFunction, type ConfigFunction, cronJobs, defineComponent, EMBED_PAGE_POLICY, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, runQueryAsGiven, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
 import { rateLimit } from "@freecorps/ember-rate-limit";
 import {
   bareMessageId,
@@ -67,11 +67,12 @@ export type EmailInstallConfig = {
   /** Inbound messages per sender per hour before a new thread is filed as spam (default 20). */
   spamPerHour?: number;
   /**
-   * Function handles (`createFunctionHandle(internal.x.y)`) of app functions. `onInbound` and `onEvent`: mutations
+   * Functions of whoever writes this config, by a reference (`internal.support.onInbound`; `ConfigFunction`). A handle
+   * (`createFunctionHandle(...)`) names the app's, also when a component installs this one. `onInbound` and `onEvent`: mutations
    * called in the same transaction as the message or event. `onScreen`: an action that judges an inbound message
    * before it is filed (content filters, reputation lookups), see `InboundScreenInput`.
    */
-  hooks?: { onInbound?: string; onEvent?: string; onScreen?: string };
+  hooks?: { onInbound?: ConfigFunction<"mutation">; onEvent?: ConfigFunction<"mutation">; onScreen?: ConfigFunction<"action"> };
   /** How long the email() handler waits for `hooks.onScreen` before it files the message as if there were none (default 5000 ms). */
   screenTimeoutMs?: number;
   /** Default layout for stored templates without one. */
@@ -84,15 +85,16 @@ export type EmailInstallConfig = {
    */
   replyToken?: boolean;
   /**
-   * Zero-access inbound (docs/design/e2ee.md §9.2, `@freecorps/ember-email/e2ee`): `key` is the handle of an app query
-   * (`{ mailbox }` → `{ scope, epoch, wkm, publicKey } | null`) run on the component's shard for every inbound message.
+   * Zero-access inbound (docs/design/e2ee.md §9.2, `@freecorps/ember-email/e2ee`): `key` is a query of whoever writes this config
+   * (a reference, or a handle of the app's; `{ mailbox }` → `{ scope, epoch, wkm, publicKey } | null`) run on the component's shard for every inbound message.
    * A key: the message is sealed to it before anything is stored (needs `setEmailZeroAccess(zeroAccessInbound())`;
    * without the sealer the message is refused, never stored in clear). `{ sealed: false }`: the app's explicit "this
-   * mailbox is in clear", stored as usual. `null`: stored in clear too, unless `requireSealed`, which refuses it
+   * mailbox is in clear", stored as usual (beside a field of a key it is refused: a key's row has a column of that
+   * name). `null`: stored in clear too, unless `requireSealed`, which refuses it
    * (SMTP "Mailbox unavailable"): with it a mailbox the app forgot (or whose key row is missing) never lands in clear.
    * A key query that throws always refuses the message: an error is never read as "in clear".
    */
-  zeroAccess?: { key: string; requireSealed?: boolean };
+  zeroAccess?: { key: ConfigFunction<"query">; requireSealed?: boolean };
 };
 
 /**
@@ -137,11 +139,11 @@ const configV = v.optional(
     rateLimit: v.optional(v.object({ rate: v.number(), period: v.number(), capacity: v.optional(v.number()) })),
     maxAttempts: v.optional(v.number()),
     spamPerHour: v.optional(v.number()),
-    hooks: v.optional(v.object({ onInbound: v.optional(v.string()), onEvent: v.optional(v.string()), onScreen: v.optional(v.string()) })),
+    hooks: v.optional(v.object({ onInbound: v.optional(configFunction("mutation")), onEvent: v.optional(configFunction("mutation")), onScreen: v.optional(configFunction("action")) })),
     screenTimeoutMs: v.optional(v.number()),
     layout: v.optional(v.any()),
     replyToken: v.optional(v.boolean()),
-    zeroAccess: v.optional(v.object({ key: v.string(), requireSealed: v.optional(v.boolean()) })),
+    zeroAccess: v.optional(v.object({ key: configFunction("query"), requireSealed: v.optional(v.boolean()) })),
   }),
 );
 
@@ -159,6 +161,8 @@ type ReadCtx = ComponentCtx<typeof emailSchema, EmailInstallConfig | undefined>[
 type RowFilter = { field(name: string): unknown; eq(l: unknown, r: unknown): unknown; neq(l: unknown, r: unknown): unknown; lt(l: unknown, r: unknown): unknown };
 type EmailDoc = Record<string, any> & { _id: GenericId<"emails"> };
 
+/** A function of the config, as the component has it: a string by now (`ConfigFunction`). */
+const named = (f: ConfigFunction): string => f as string;
 const cfg = (ctx: { component: { config: EmailInstallConfig | undefined } }): EmailInstallConfig => ctx.component.config ?? {};
 /** Throws a system error of the component (a function declaration, so `if (!x) fail(...)` narrows `x`). */
 function fail(code: string, message: string): never {
@@ -578,7 +582,7 @@ function applyToEmail(ctx: Ctx, e: EmailDoc, ev: LinkedEvent): EmailStatus {
   const hook = cfg(ctx).hooks?.onEvent;
   if (hook) {
     try {
-      ctx.runMutation(unsafeRef<"mutation">(hook), { emailId: e._id, project: e.project, type: ev.type, status, recipient: ev.recipient, tags: e.tags ?? {} });
+      ctx.runMutation(unsafeRef<"mutation">(named(hook)), { emailId: e._id, project: e.project, type: ev.type, status, recipient: ev.recipient, tags: e.tags ?? {} });
     } catch (err) {
       console.error(`ember email: onEvent hook failed for ${e._id}: ${(err as Error).message}`);
     }
@@ -1003,7 +1007,7 @@ function ingest(ctx: Ctx, a: IngestArgs) {
   const hook = cfg(ctx).hooks?.onInbound;
   if (hook) {
     try {
-      ctx.runMutation(unsafeRef<"mutation">(hook), event);
+      ctx.runMutation(unsafeRef<"mutation">(named(hook)), event);
     } catch (e) {
       console.error(`ember email: onInbound hook failed for thread ${thread._id}: ${(e as Error).message}`);
     }
@@ -2907,7 +2911,7 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
     return;
   }
   // The app's filter: only for what no rule decided. Its failure or silence files the message as usual.
-  const screened = !verdict && c.hooks?.onScreen ? await runScreen(ctx, c, c.hooks.onScreen, screenInput(route.mailbox, message, from, p)) : null;
+  const screened = !verdict && c.hooks?.onScreen ? await runScreen(ctx, c, named(c.hooks.onScreen), screenInput(route.mailbox, message, from, p)) : null;
   if (screened?.action === "reject") {
     message.setReject("Message rejected");
     return;
@@ -2997,7 +3001,7 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
   let answer: ZeroAccessKey;
   try {
     // (`undefined` when it, or a query that it calls, returned nothing: refused below, not the `null` of "no key", #616.)
-    answer = (await runQueryAsGiven(ctx, unsafeRef<"query">(za.key), { mailbox })) as ZeroAccessKey;
+    answer = (await runQueryAsGiven(ctx, unsafeRef<"query">(named(za.key)), { mailbox })) as ZeroAccessKey;
   } catch (e) {
     console.error(`ember email: the zero-access key query failed for mailbox ${mailbox}: ${(e as Error).message}: message refused`);
     return "refuse";
@@ -3007,7 +3011,8 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
     return "refuse";
   }
   if (answer && typeof answer === "object" && "sealed" in answer) {
-    if (answer.sealed === false) return null;
+    // (A key's row with a column of that name says nothing about the mailbox: never "in clear".)
+    if (answer.sealed === false && !["scope", "epoch", "wkm", "publicKey"].some((f) => f in answer)) return null;
     console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
     return "refuse";
   }

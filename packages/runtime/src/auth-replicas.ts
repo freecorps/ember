@@ -288,3 +288,9 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
 
   return { snapshot, convert, bootstrap, allTargets, journalPending, journalCount };
 }
+
+/**
+ * @internal The entry `@freecorps/ember-runtime/auth-replicas` is for `@freecorps/ember-auth/test` alone, which delivers an
+ * auth write to the shards of a test as the Auth DO does: this file, and the outbox it writes. It loads in plain Node.
+ */
+export { ensureReplicationTables, REPLICATION_TABLE } from "./replication.ts";

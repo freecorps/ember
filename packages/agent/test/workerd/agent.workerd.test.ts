@@ -7,10 +7,11 @@
 import { SELF } from "cloudflare:test";
 import { applyValueDiff, applyRowDiff } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
-import { withStreams } from "../../src/index.ts";
+import { NO_SEAL_KEY, withStreams } from "../../src/index.ts";
 import { ANSWER, REASONING } from "./worker.ts";
 
 const SHARD = "global:main";
+const ANSWER_IN_CLEAR = "answer 7741";
 const call = async (kind: "query" | "mutation", fn: string, args: unknown) => {
   const res = await SELF.fetch(`http://ember/api/${kind}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn, args, shard: SHARD }) });
   const body = (await res.json()) as { ok: boolean; value?: any };
@@ -167,5 +168,38 @@ describe("agent component in workerd", () => {
     expect(msg.text.length).toBeGreaterThan(0);
     expect(msg.text.length).toBeLessThan(ANSWER.length);
     expect(ANSWER.startsWith(msg.text)).toBe(true);
+  });
+});
+
+describe("the key of a zero-access thread, asked over `ctx.runQuery` (#638)", () => {
+  it.each([
+    ["key", true, { status: "success", text: "", zeroAccess: true }],
+    ["clear", true, { status: "success", text: ANSWER_IN_CLEAR }],
+    ["nothing", true, { status: "failed", text: "", error: NO_SEAL_KEY }],
+    ["wrong", false, { status: "failed", text: "", error: NO_SEAL_KEY }],
+    // (A query that returned nothing answers `null` here: "no key", and no `requireSealed`.)
+    ["nothing", false, { status: "success", text: ANSWER_IN_CLEAR }],
+  ])("%s, requireSealed: %s", async (gives, strict, want) => {
+    const threadId = (await call("mutation", "vault:open", { gives })) as string;
+    await call("mutation", "vault:send", { threadId, strict });
+    // (`success` comes before the seal.)
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject(want);
+  });
+  it("a key that is down for a moment: the action's next attempt generates the reply, and seals the turn", async () => {
+    const threadId = (await call("mutation", "vault:open", { gives: "a moment" })) as string;
+    await call("mutation", "vault:send", { threadId, strict: true });
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject({ status: "success", text: "", zeroAccess: true });
+    // (The first attempt had none, or nothing was tested.)
+    expect(await call("query", "vault:failures", { threadId })).toBe(1);
+  });
+  it("`abort` between two attempts stops the next one, which would have its key", async () => {
+    const threadId = (await call("mutation", "vault:open", { gives: "down" })) as string;
+    await call("mutation", "vault:send", { threadId, strict: true });
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject({ status: "failed", error: NO_SEAL_KEY });
+    expect(await call("mutation", "vault:abort", { threadId })).toBe(1);
+    // (Sealed by the run that `abort` schedules.)
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject({ status: "aborted", zeroAccess: true });
+    await new Promise((r) => setTimeout(r, 2_500)); // the next attempt's time
+    expect(await call("query", "vault:reply", { threadId })).toMatchObject({ status: "aborted", text: "" });
   });
 });

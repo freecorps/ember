@@ -350,7 +350,7 @@ export class ActionRunner {
     const { scopes } = lookup(this.config);
     const scope = scopes.scopeOfFunction(fn) ?? scopes.root;
     // The Worker has no shard's table-number map: a foreign id (an import kept it) passes here, the shard checks it.
-    const r = validate(shape, value, { tableOfId: (id) => scopes.tableOfIdIn(scope, id), acceptId: isForeignId });
+    const r = validate(shape, value, { tableOfId: (id) => scopes.tableOfIdIn(scope, id), acceptId: isForeignId, ...(what === "return value" && { blobs: "reference" }) });
     return r.ok ? null : failWith({ code: "ValidationError", message: `Invalid ${what} of ${fn}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
   }
 

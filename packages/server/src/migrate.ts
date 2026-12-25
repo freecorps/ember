@@ -38,6 +38,7 @@ import {
 } from "./ddl.ts";
 import { isCompactV3Sql, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
@@ -468,7 +469,7 @@ function countOutsideVariants(
   write: Shape,
   tableOfId: (id: string) => string | undefined,
 ): number {
-  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId }).ok);
+  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId, blobs: "reference" }).ok);
 }
 
 /** Whether the table has more documents than a row check reads (found by offset, without a scan). */
@@ -707,6 +708,7 @@ function planTable(
   // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).
   const doc = storedDocument(t.document, t.e2ee);
   const prevDoc = prevStored;
+  const countedDoc = countedAs && storedDocument(countedAs.document, countedAs.e2ee);
   // Union tables (docs/design/union-tables.md): fields narrowed in place, left to the variants' check below.
   const union = !!(prev?.variants || t.variants);
   const prevLayout = prev && tableLayout(table, prev);
@@ -715,6 +717,12 @@ function planTable(
     const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
     const actual = have.columns.get(field);
+    // A body is counted and stored apart from its document (blobs.ts), which a schema change cannot do for what is there.
+    const heldAs = countedDoc && Object.hasOwn(countedDoc.fields, field) ? countedDoc.fields[field]! : undefined;
+    if (heldAs && have.hasData && !replica && blobsMayDiffer(heldAs.shape, f.shape)) {
+      refuse.push({ op: "refuse", table, field, reason: `field ${field} gains or loses a v.blob() and the table has data: add another optional field with the new type, write it for each document with a data migration (@freecorps/ember-migrations), and drop this one in a later deploy` });
+      continue;
+    }
     if (!pf && prev) {
       if (!f.optional && have.hasData) {
         if (replica) {
@@ -819,7 +827,6 @@ function planTable(
   // File references (files.ts `collectFiles`) are counted with the document's type as each write commits. A type change
   // that reads other references in the same bytes would leave those counts wrong: a file released while a document
   // points at it, or never released. Checked whatever else is refused: a flag may lift that (`e2eeAllow`, below).
-  const countedDoc = countedAs && storedDocument(countedAs.document, countedAs.e2ee);
   const refsMayDiffer = Object.keys(doc.fields).filter((k) => {
     const [pf, f] = [countedDoc && Object.hasOwn(countedDoc.fields, k) ? countedDoc.fields[k]! : undefined, doc.fields[k]!];
     return pf !== undefined && fileRefsMayDiffer(pf.shape, f.shape);

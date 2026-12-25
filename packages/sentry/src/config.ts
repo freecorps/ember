@@ -1,6 +1,7 @@
 // Install config of the sentry component, its defaults, and the structural types of the bindings it uses (R2, Queue,
 // Analytics Engine, Rate Limiting): no @cloudflare/workers-types in the public surface.
 
+import { configFunction } from "@freecorps/ember-server";
 import { v, type Infer } from "@freecorps/ember-values";
 
 const alertsFields = {
@@ -17,10 +18,11 @@ const alertsFields = {
   /** Signed webhooks (`x-ember-sentry-signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`). */
   webhooks: v.optional(v.array(v.object({ url: v.string(), secretEnv: v.optional(v.string()) }))),
   /**
-   * A mutation of the app (a function handle: `createFunctionHandle(internal.alerts.notify)`) called with
-   * `{ alert }` per alert: send it with the email or push component there (`alertEmail`, `alertPush`).
+   * A mutation of whoever writes this config (a reference: `internal.alerts.notify`), called with `{ alert }` per alert. A
+   * string (`createFunctionHandle(...)`, `"alerts:notify"`) names the app's, also when a component installs this one.
+   * In it, send the alert with the email or push component (`alertEmail`, `alertPush`).
    */
-  handler: v.optional(v.string()),
+  handler: v.optional(configFunction("mutation")),
 };
 
 export const alertsValidator = v.object(alertsFields);

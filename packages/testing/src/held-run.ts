@@ -9,6 +9,8 @@ import type { SystemReader } from "./system-tables.ts";
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
 export const RUN_HELD: unique symbol = Symbol("ember.testing.runHeld");
 export const RUN_ACTION: unique symbol = Symbol("ember.testing.runAction");
+export const HELD_WAIT: unique symbol = Symbol("ember.testing.heldWait");
+export const APPLY_ROWS: unique symbol = Symbol("ember.testing.applyRows");
 
 type WithSystem<C extends { db: unknown }> = Omit<C, "db"> & { db: C["db"] & { /** Convex's system tables. (An app's functions have none on Ember: `ctx.scheduler`, `ctx.storage`.) */ system: SystemReader } };
 export type HeldMutationCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<MutationCtx<DM>>;
@@ -17,9 +19,18 @@ export type HeldQueryCtx<DM extends GenericDataModel = AnyDataModel> = WithSyste
 export type HeldRunCtx<DM extends GenericDataModel = AnyDataModel> = Omit<HeldMutationCtx<DM>, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store" | "get"> };
 /** `run`: `t.run`'s callback. `mutation`, `query`: a function given to `t.mutation`, `t.query`, whose answer is encoded as theirs is. */
 export type HeldKind = "run" | "mutation" | "query";
+/** Told, synchronously and before any other call goes on, that the run committed or rolled back. What `commit` throws, the run rejects with. */
+export interface HeldEnd {
+  commit(): void;
+  rollback(): void;
+}
 export interface HeldRunner {
-  [RUN_HELD](kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
+  [RUN_HELD](kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string; end?: HeldEnd }): Promise<unknown>;
   [RUN_ACTION](fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
+  /** Waits until no run is open (an error inside one: `HeldRuns.wait`). */
+  [HELD_WAIT](what: string): Promise<void>;
+  /** Rows of a source of replica tables, applied to a shard in one transaction, its triggers included. */
+  [APPLY_ROWS](shard: string, source: string, rows: ReadonlyArray<{ table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> }>): void;
 }
 
 type Hold = { open: boolean; done: Promise<void> };

@@ -9,6 +9,7 @@ import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
+import { blobIds, blobPlan, BlobStore, newBlobTx, type BlobBacklog, type BlobPlan } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -81,7 +82,7 @@ import {
 import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
-import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
+import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 import { mintToken, tokenKeys, type MintedToken, type TokenKeys, type TokenMintOptions } from "./tokens.ts";
 import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
 
@@ -170,7 +171,7 @@ export type QueryResult = { value: unknown; readSet: ReadSet; usage?: Usage };
  */
 /**
  * `maxBytes`: no further item starts once the items that ran have used this many bytes together (`Usage.bytesRead` +
- * `bytesWritten` + `scheduledFunctionArgsBytes`, failed ones included). At least one runs; the results are then those of the first
+ * `bytesWritten`, `v.blob()` bodies once more, + `scheduledFunctionArgsBytes`, failed ones included). At least one runs; the results are then those of the first
  * items only, and the rest did not run: the caller's to run again.
  */
 export type MutationBatchLimit = { maxBytes?: number };
@@ -792,6 +793,8 @@ class EngineImpl implements Engine {
       hasFiles: boolean;
       /** What file refcounts walk: the stored document (`_e2ee.files` of an `.e2ee()` table included). */
       filesShape: ObjectShape;
+      /** Where the bodies of `v.blob()` fields are (blobs.ts); undefined: the table has none. */
+      blobs: BlobPlan | undefined;
       aggregates: AggregateSpec[];
       /** External indexes (Vectorize, AI Search): a write changing `fields` goes to the outbox. */
       external: Array<{ name: string; fields: string[]; clearOnly: boolean }>;
@@ -801,6 +804,8 @@ class EngineImpl implements Engine {
     }
   >();
   private readonly storageOpts: FileStoreOptions;
+  /** What waits for its copy to R2 (blobs.ts), put back by `transaction` when a mutation is undone. */
+  private readonly blobBacklog: BlobBacklog = { bytes: undefined };
   private readonly prefixes = new Map<string, string>();
   /** `${table}\0${index}` -> backfill window: rows `(cursor, until]` are not indexed / aggregated yet. */
   private staged = new Map<string, { cursor: number; until: number }>();
@@ -872,6 +877,7 @@ class EngineImpl implements Engine {
         fieldSet: new Set(layout.fieldOrder),
         hasFiles,
         filesShape: layout.document,
+        blobs: blobPlan([layout.document]),
         aggregates,
         external: t.indexes.flatMap((spec) => {
           const kind = this.kinds.get(spec.kind);
@@ -1137,17 +1143,18 @@ class EngineImpl implements Engine {
   }
 
   /** Per scope: the options validating ids as that scope sees them, and its `ctx.db.sql` cache (built once each). */
-  private readonly perScope = new WeakMap<Scope, { validate: ValidateOptions; sql: SqlCache }>();
-  private scoped(scope: Scope): { validate: ValidateOptions; sql: SqlCache } {
+  private readonly perScope = new WeakMap<Scope, { validate: ValidateOptions; returns: ValidateOptions; sql: SqlCache }>();
+  private scoped(scope: Scope): { validate: ValidateOptions; returns: ValidateOptions; sql: SqlCache } {
     let x = this.perScope.get(scope);
     if (!x) {
-      x = { validate: { tableOfId: (id) => this.scopes.tableOfIdIn(scope, id, this.foreignOf) }, sql: new SqlCache(scope.tables.keys()) };
+      const args: ValidateOptions = { tableOfId: (id) => this.scopes.tableOfIdIn(scope, id, this.foreignOf) };
+      x = { validate: args, returns: { ...args, blobs: "reference" }, sql: new SqlCache(scope.tables.keys()) };
       this.perScope.set(scope, x);
     }
     return x;
   }
   /** Document validation (`checkDoc`): ids by physical table. */
-  private readonly docValidation: ValidateOptions = { tableOfId: (id) => this.tableOfId(id) };
+  private readonly docValidation: ValidateOptions = { tableOfId: (id) => this.tableOfId(id), blobs: "reference" };
   /** For the rows of a named target: an imported id was checked in its shard, and `global:main` may not have been part of the import. */
   private readonly copyValidation: ValidateOptions = { ...this.docValidation, acceptId: isForeignId };
 
@@ -1177,7 +1184,7 @@ class EngineImpl implements Engine {
   private checkReturns(name: string, shape: Shape | undefined, value: unknown) {
     if (!shape) return;
     const scope = this.scopeOf(name);
-    const r = validate(shape, value, this.scoped(scope).validate);
+    const r = validate(shape, value, this.scoped(scope).returns);
     if (!r.ok) throw new EmberError("ValidationError", `Invalid return value of ${name}: ${r.path}: ${r.message}`, { path: r.path });
   }
 
@@ -1244,12 +1251,21 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, blobs: newBlobTx() };
     return tx;
   }
 
   private reader(tx: TxState, touched?: Set<string>, scope: Scope = this.scopes.root, profile?: QueryProfile) {
     const cache = tx.rows;
+    // A mutation may write the references of the documents it has read (blobs.ts), so it notes each one it decodes.
+    const saw = (t: ReturnType<EngineImpl["table"]>, doc: Doc): Doc => {
+      if (cache && t.blobs) for (const id of blobIds(t.blobs, doc)) tx.blobs.read.add(id);
+      return doc;
+    };
+    const readable = (name: string): TableRuntime => {
+      const t = this.table(name);
+      return cache && t.blobs ? { ...t, decode: (row) => saw(t, t.decode(row)) } : t;
+    };
     const getRaw = (id: string): { t: ReturnType<EngineImpl["table"]>; row: SqlRow; doc: Doc } | null => {
       const table = this.tableOfId(id);
       if (!table) return null;
@@ -1260,7 +1276,7 @@ class EngineImpl implements Engine {
       if (cached) {
         tx.docs(1);
         readBytes(tx.usage, rowBytes(cached, t.layout.dataColumns));
-        return { t, row: cached, doc: t.decode(cloneBytes(cached, t.layout.bytesColumns)) };
+        return { t, row: cached, doc: saw(t, t.decode(cloneBytes(cached, t.layout.bytesColumns))) };
       }
       // A query keeps no rows (it never writes): only the columns its document needs. A mutation also reads
       // `_rowid` (it writes by it); index keys are compared from the documents (`keyChanged`), not read.
@@ -1269,7 +1285,7 @@ class EngineImpl implements Engine {
       tx.docs(1);
       readBytes(tx.usage, rowBytes(row, t.layout.dataColumns));
       if (cache) remember(cache, id, cloneBytes(row, t.layout.bytesColumns));
-      return { t, row, doc: t.decode(row) };
+      return { t, row, doc: saw(t, t.decode(row)) };
     };
     // A projection's table is empty in every shard but one, where a page of it would read as "no tenant".
     const here = (table: string): string => {
@@ -1329,7 +1345,7 @@ class EngineImpl implements Engine {
       // `bytesRead`: the rows a scan keeps (`QueryEnv.usage`).
       usage: tx.usage,
       readSet: tx.readSet,
-      table: (name) => this.table(name),
+      table: readable,
       isStaged: (table, index) => this.staged.has(`${table}\u0000${index}`),
       kinds: this.kinds,
       getById,
@@ -1351,7 +1367,7 @@ class EngineImpl implements Engine {
         usage.databaseQueries++;
         const table = here(this.phys(scope, logical));
         touched?.add(table);
-        return QueryImpl.of(env, this.table(table));
+        return QueryImpl.of(env, readable(table));
       },
       normalizeId: (table: string, id: string) => (typeof table === "string" && scope.tables.has(table) && this.tableOfId(id) === scope.tables.get(table) ? id : null),
       aggregate: (logical: string, name: string) => {
@@ -1449,6 +1465,11 @@ class EngineImpl implements Engine {
     // Built on first use: only a table with files (or the files API) needs it.
     let fileStore: FileStore | undefined;
     const files = () => (fileStore ??= new FileStore(filesExec, this.storageOpts));
+    let blobStore: BlobStore | undefined;
+    const blobs = () => (blobStore ??= new BlobStore(filesExec, this.storageOpts, tx.blobs, this.blobBacklog, (s, ...p) => this.driver.exec(s, ...p).rows));
+    const preparedBlobs = (plan: BlobPlan, value: unknown): unknown => blobs().prepare(plan, value, now, (n) => wroteBytes(tx.usage, n));
+    /** Whether a write of the table goes in a savepoint: its counts (files, bodies) may refuse it once its row is written. */
+    const counted = (t: ReturnType<EngineImpl["table"]>): boolean => t.hasFiles || t.blobs !== undefined;
     const maintainers = new Map<string, AggregateMaintainer>();
     const maintainer = (t: ReturnType<EngineImpl["table"]>) => {
       let m = maintainers.get(t.name);
@@ -1512,6 +1533,7 @@ class EngineImpl implements Engine {
         if (after) for (const f of collectFiles(t.filesShape, after)) deltas.set(f, (deltas.get(f) ?? 0) + 1);
         files().adjust(deltas, now);
       }
+      if (t?.blobs) blobs().count(table, t.blobs, before, after, now);
       // Triggers see this one write (not the mutation's net change), with their own copies of the documents.
       if (hooks?.has(table)) {
         const oldDoc = before && triggerDoc(before);
@@ -1720,6 +1742,8 @@ class EngineImpl implements Engine {
       // The keys the merge walks: what it can change is exactly these.
       const keys: string[] = [];
       const patch = value as Record<string, unknown>;
+      const plan = cur.t.blobs === "here" ? undefined : cur.t.blobs;
+      const bodies: Record<string, unknown> = {};
       for (const k of Object.keys(patch)) {
         const x = patch[k];
         if (k.startsWith("_")) {
@@ -1739,8 +1763,11 @@ class EngineImpl implements Engine {
         // Never "__proto__" here (it starts with "_", refused above): `fields[k] = x` sets an own field.
         keys.push(k);
         if (x === undefined) delete fields[k];
+        else if (plan?.fields.has(k)) bodies[k] = x;
         else fields[k] = handOver(x);
       }
+      // (A body is not copied by `handOver`: only its reference stays in the document.)
+      if (plan) Object.assign(fields, ownFields(preparedBlobs(plan, bodies) as Record<string, unknown>));
       const size = checkDoc(cur.t, fields);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
@@ -1783,7 +1810,8 @@ class EngineImpl implements Engine {
       }
     };
     const replaceRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
-      const fields = ownFields(Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined)));
+      const given = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined));
+      const fields = ownFields(cur.t.blobs ? (preparedBlobs(cur.t.blobs, given) as Record<string, unknown>) : given);
       const size = checkDoc(cur.t, fields);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
@@ -1797,13 +1825,13 @@ class EngineImpl implements Engine {
     const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      if (cur.t.hasFiles) atomic(() => patchRaw(cur, id, value));
+      if (counted(cur.t)) atomic(() => patchRaw(cur, id, value));
       else patchRaw(cur, id, value);
     });
     const replaceOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      if (cur.t.hasFiles) atomic(() => replaceRaw(cur, id, value));
+      if (counted(cur.t)) atomic(() => replaceRaw(cur, id, value));
       else replaceRaw(cur, id, value);
     });
     const deleteOne = (id: string): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
@@ -1829,7 +1857,8 @@ class EngineImpl implements Engine {
           // The encoded size of the document written (`checkDoc`'s, for `bytesWritten`).
           let size = 0;
           const fieldsOf = (x: unknown) => {
-            const f = ownFields(checkFields(x, undefined, t.e2ee));
+            const given = checkFields(x, undefined, t.e2ee);
+            const f = ownFields(t.blobs ? (preparedBlobs(t.blobs, given) as Record<string, unknown>) : given);
             size = checkDoc(t, f);
             return f;
           };
@@ -1883,7 +1912,8 @@ class EngineImpl implements Engine {
           record(table, id, null, doc, rowid, writtenRow(t, { _rowid: rowid }, values));
           return id;
         });
-        return typeof value === "function" || this.tables.get(table)?.hasFiles ? atomic(op) : op();
+        const known = this.tables.get(table);
+        return typeof value === "function" || (known && counted(known)) ? atomic(op) : op();
       },
       // Tables with file fields: the row and its refcounts in one savepoint (see insert).
       // Each takes the table first too, as in Convex: `patch(table, id, value)`.
@@ -2256,11 +2286,22 @@ class EngineImpl implements Engine {
     return value;
   }
 
+  /** A transaction or savepoint of a mutation; undone, what the engine counts in memory of the shard's rows is undone too. */
+  private transaction<T>(run: () => T): T {
+    const { bytes } = this.blobBacklog;
+    try {
+      return this.driver.transaction(run);
+    } catch (e) {
+      this.blobBacklog.bytes = bytes;
+      throw e;
+    }
+  }
+
   runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON, opts?: { lateCtx?: () => boolean } & MutationAnswer): MutationResult {
     this.ensureMigrated();
     const { name: fnName, fn } = this.resolve(name, "mutation");
     // (`args` as given, not a copy: it runs once, and a member that is `undefined` keeps its meaning. The shard runs batches.)
-    return this.driver.transaction(() => this.answered(fnName, this.mutate(fnName, fn, args, ctx, opts?.lateCtx), 0, opts?.answer));
+    return this.transaction(() => this.answered(fnName, this.mutate(fnName, fn, args, ctx, opts?.lateCtx), 0, opts?.answer));
   }
 
   /** `r` with its value as `answer` gives it (`MutationAnswer`). */
@@ -2292,7 +2333,7 @@ class EngineImpl implements Engine {
 
   runMutationBatch(items: MutationBatchItem[], opts: MutationBatchOptions = {}): MutationBatchResult[] {
     this.ensureMigrated();
-    return this.driver.transaction(() => {
+    return this.transaction(() => {
       // Most batches have no failing item: run them all under one savepoint, not one each (map #6). If one fails,
       // that savepoint undoes the whole batch and it runs again with a savepoint per item, so a failing item is
       // undone alone exactly as before (the first pass leaves nothing behind: its writes and results are dropped).
@@ -2308,15 +2349,15 @@ class EngineImpl implements Engine {
     this.ensureMigrated();
     try {
       // The common case: every item and the commit in the one transaction, no savepoint (no journal either).
-      return this.driver.transaction(() => commit(this.batchPass(items, opts)));
+      return this.transaction(() => commit(this.batchPass(items, opts)));
     } catch (e) {
       if (!(e instanceof BatchItemFailed)) throw e;
       // Rolled back whole. One item: its failure is the result (it ran once, as under its own savepoint before).
       if (items.length === 1) {
         const failed: MutationBatchResult = { ok: false, error: errorInfo(e.failure) };
-        return this.driver.transaction(() => commit([failed]));
+        return this.transaction(() => commit([failed]));
       }
-      return this.driver.transaction(() => commit(this.batchEach(items, opts)));
+      return this.transaction(() => commit(this.batchEach(items, opts)));
     }
   }
 
@@ -2345,7 +2386,7 @@ class EngineImpl implements Engine {
       let r: MutationBatchResult;
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
-        r = { ok: true, ...this.driver.transaction(() => this.answered(name, this.mutate(name, fn, this.argsOf(item), item.ctx), i, opts.answer)) };
+        r = { ok: true, ...this.transaction(() => this.answered(name, this.mutate(name, fn, this.argsOf(item), item.ctx), i, opts.answer)) };
       } catch (e) {
         r = { ok: false, error: errorInfo(e) };
       }
@@ -2369,7 +2410,7 @@ class EngineImpl implements Engine {
   /** Every item of the batch in one savepoint; null (and nothing written) when any item throws. */
   private batchWhole(items: MutationBatchItem[], opts: MutationBatchLimit): MutationBatchResult[] | null {
     try {
-      return this.driver.transaction(() => this.batchPass(items, opts));
+      return this.transaction(() => this.batchPass(items, opts));
     } catch (e) {
       if (e instanceof BatchItemFailed) return null;
       throw e;
@@ -2418,7 +2459,8 @@ class EngineImpl implements Engine {
     } finally {
       this.mutating = false;
       const u = st.tx.usage;
-      this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes;
+      // (Bodies twice: each is also held as the string or bytes it came as, see BLOB_MUTATION_BYTES.)
+      this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes + st.tx.blobs.bytes;
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
       if (!late) st.tx.ended = fnName;
     }
@@ -2492,7 +2534,7 @@ class EngineImpl implements Engine {
     const cmds = st.cmds.n;
     const { gets } = st.txn.clock;
     try {
-      return this.driver.transaction(fn);
+      return this.transaction(fn);
     } catch (e) {
       // The savepoint undid the writes: rows read after writing them are stale.
       st.tx.rows?.clear();
