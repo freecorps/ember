@@ -2,7 +2,7 @@
 // on this package's hooks here, so what differs is the component. README, "Better Auth".
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
-import { Component, Fragment, StrictMode, useEffect, useSyncExternalStore, type FunctionComponent, type ReactNode } from "react";
+import { Component, Fragment, StrictMode, useEffect, useLayoutEffect, useSyncExternalStore, type FunctionComponent, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as theirs from "@convex-dev/better-auth/react";
@@ -225,7 +225,8 @@ describe.each([
   beforeEach(() => void (env.IS_REACT_ACT_ENVIRONMENT = false));
   afterEach(() => void (env.IS_REACT_ACT_ENVIRONMENT = true));
   function Form(): ReactNode {
-    useEffect(() => mounts(), []);
+    // (Counted in the commit that shows the form: a passive effect runs in a later task, after a test may have looked.)
+    useLayoutEffect(() => mounts(), []);
     return (
       <>
         <input data-testid="input" />
@@ -277,6 +278,7 @@ describe.each([
     on.session = { id: "s2", userId: "bo", activeOrganizationId: "o1" };
     on.user = { id: "bo", name: "B" };
     const shown = new Set<unknown>();
+    const before = screen.getByTestId("who");
     const watch = new MutationObserver(() => shown.add(who()));
     watch.observe(document.body, { subtree: true, childList: true, characterData: true });
     changed();
@@ -284,6 +286,8 @@ describe.each([
     watch.disconnect();
     expect([states.includes("loading"), states.includes("out"), kept().slice(0, 2)]).toEqual([true, false, ["", 2]]);
     expect([...shown].filter((x) => x)).toEqual(["bo o1"]);
+    // The form that stood went as it was: never with the next user's data.
+    expect([before.isConnected, before.textContent]).toEqual([false, "ana o1"]);
     await leave(convex);
   });
 
