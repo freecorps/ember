@@ -12,10 +12,10 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isForOver, isNone, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, inType, isAsync, isFnNode, isForOver, isNone, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable, dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
-import { isOwn, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
+import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
 export interface Effects {
@@ -88,6 +88,8 @@ export interface Filled {
   items: readonly ts.Expression[];
 }
 /** A place where a failure is caught and the mutation goes on. */
+/** Whether what a cache holds is gone when a function has run: what comes after that finds nothing of it (`Held.isGoneWith`). `by`: as that call runs it. */
+type Until = (f: FnNode, by?: ts.CallExpression) => boolean;
 interface Catcher {
   node: ts.Node;
   /** It reads the error. */
@@ -101,7 +103,7 @@ interface Catcher {
   /** The `catch` clauses and the handlers that have had the error by then, this one last; `undefined`: one that is not seen. */
   had: ReadonlyArray<ts.CatchClause | FnNode | undefined>;
   /** What the mutation may run from there on; an `undefined` in it: something that is not seen. */
-  after: () => ReadonlyArray<ts.Node | undefined>;
+  after: (until?: Until, isOver?: boolean) => ReadonlyArray<ts.Node | undefined>;
 }
 /** What a key is made of: text, and names of the function that asks (`id`, `args.id`). */
 export type Part = string | { d: ts.Declaration; path: string; e: ts.Expression };
@@ -505,7 +507,7 @@ export class Held {
     }
     return undefined;
   }
-  private readonly askedOf = new Map<Cache, { asked: Asked[]; own: Map<ts.Node, boolean> }>();
+  private readonly askedOf = new Map<Cache, { asked: Asked[]; own: Map<ts.Node, Map<string, boolean>> }>();
   /**
    * Where the failure of `n` may be caught by code that comes to the cache `c` again (`swallowed`, for that cache). It does not
    * where all that is run there asks a cache of its own, made there and gone with it (`isOwn`, one-load.ts), and `n` writes
@@ -516,13 +518,15 @@ export class Held {
   }
   private *met(n: ts.Expression, c: Cache): Generator<ts.Node, undefined> {
     const isAll = !!c.fail || !!c.problem || !!c.resets || c.puts.length > 0 || c.top || this.a.started.touches(n).writes.size > 0;
-    for (const x of this.catchers(n)) {
-      const { node } = x;
-      // (Of what another function is given to run, that is all that it may run of the app's: it finds nothing that is gone with it.)
-      const on = x.runs ?? (x.unseen || x.handed ? undefined : ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined);
-      if (isAll || !on || !this.isOwnIn(on, c)) yield node;
-    }
+    for (const x of this.catchers(n)) if (isAll || !this.isGoneAt(x, c)) yield x.node;
     return undefined;
+  }
+  /** Whether all that runs under the `catch` asks a cache `c` of its own (`isOwnIn`): that has ended by the time the failure is caught. */
+  private isGoneAt(x: Catcher, c: Cache): boolean {
+    const { node } = x;
+    // (Of what another function is given to run, that is all that it may run of the app's: it finds nothing that is gone with it.)
+    const on = x.runs ?? (x.unseen || x.handed ? undefined : ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined);
+    return !!on && this.isOwnIn(on, c);
   }
   /** Where the failure of one of `loads` may be caught, for an item: the first place, and how many more there are. With `c`: those that come to that cache again. */
   placesOf(loads: readonly ts.Expression[], c?: Cache): string {
@@ -531,7 +535,17 @@ export class Held {
     const [first] = all;
     return `${this.a.where(first!)}${all.size > 1 ? `, and in ${all.size - 1} more place${all.size > 2 ? "s" : ""}` : ""}`;
   }
-  private isOwnIn(at: ts.Node, c: Cache): boolean {
+  /**
+   * Whether all that a function runs asks a cache `c` that is made in that run, and is gone with it. A load that still runs in Convex
+   * when its failure is caught may go on for longer: it only reads, and nobody finds what it gives, nor that it failed (its list has
+   * had its failure). So of what is written, only what is written before that function ends counts.
+   */
+  private isGoneWith(c: Cache): Until | undefined {
+    if (c.fail || c.problem || c.resets || c.puts.length || c.top) return undefined;
+    return (f, by) => !!f.body && this.isOwnIn(f.body, c, by);
+  }
+  /** `by`: the call that runs `at`, the body of a function, and what it does not give (`opts.badges ?? badgesOf(ctx)`). */
+  private isOwnIn(at: ts.Node, c: Cache, by?: ts.CallExpression): boolean {
     let of = this.askedOf.get(c);
     if (!of) {
       const slot = c.slot && ts.isIdentifier(c.slot.name) ? c.slot.name.text : undefined;
@@ -545,8 +559,11 @@ export class Held {
       of = { asked: [...all].map((n) => ({ at: n, on: on(n), slot })), own: new Map() };
       this.askedOf.set(c, of);
     }
-    let is = of.own.get(at);
-    if (is === undefined) of.own.set(at, (is = isOwn(this.a, this.keys(), of.asked, { at, runs: new Set() })));
+    const out = by && leftOut(at.parent as FnNode, by);
+    const own = of.own.get(at) ?? new Map<string, boolean>();
+    of.own.set(at, own);
+    let is = own.get(out ?? "?");
+    if (is === undefined) own.set(out ?? "?", (is = isOwn(this.a, this.keys(), of.asked, { at, runs: new Set(), ...(by && out !== undefined ? { by } : {}) })));
     return is;
   }
   /**
@@ -1329,10 +1346,11 @@ export class Held {
    *
    *  - nothing that may run once the failure is caught writes a table that an element reads past its first step: that one may
    *    still be running then. (The first step of each has been made by then, in the order of the list.) That is the code after
-   *    the `catch`, in its function and in those that call it, the triggers of what they write, and each `onSuccess`;
+   *    the `catch`, in its function and in those that call it, the triggers of what they write, and each `onSuccess`, unless the
+   *    cache is gone before (`isGoneWith`);
    *  - nor changes what a load goes by.
    */
-  keptAll(list: ts.Expression, loads: readonly ts.Expression[]): { call: ts.CallExpression; plan: RunAll } | string {
+  keptAll(list: ts.Expression, loads: readonly ts.Expression[], of: Cache): { call: ts.CallExpression; plan: RunAll } | string {
     const { started, callers } = this.a;
     let x: ts.Node = outer(list);
     while (ts.isSpreadElement(x.parent) || ts.isArrayLiteralExpression(x.parent) || (ts.isConditionalExpression(x.parent) && x.parent.condition !== x)) x = outer(ts.isSpreadElement(x.parent) ? x.parent.parent : (x.parent as ts.Expression));
@@ -1344,16 +1362,19 @@ export class Held {
     if (bad) return bad;
     const parts = [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)];
     // (First what needs no word of what the code does: that is asked of all that it calls.)
+    const until = this.isGoneWith(of);
     const hooks = callers.afterHandlers();
     if (!Array.isArray(hooks)) return `what \`${norm(hooks, 40)}\` (${this.a.where(hooks)}) runs after the handler is not seen`;
     const after: Array<[Catcher, FnNode | ts.Node]> = [];
     const caught = [...this.catchers(n)];
     for (const c of caught) {
       if (c.handed || c.unseen) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) may catch the failure where the analysis does not look`;
-      const all = c.after();
+      this.isToEnd = true;
+      const all = c.after(until, !!until && this.isGoneAt(c, of));
+      const isToEnd = this.isToEnd;
       // (Not seen: then all that may have it in it.)
       const wide = all.includes(undefined) ? this.reach(this.lostFrom) : [];
-      for (const y of [...all.filter((x) => x || !wide), ...(wide ?? []), ...hooks]) {
+      for (const y of [...all.filter((x) => x || !wide), ...(wide ?? []), ...(isToEnd ? hooks : [])]) {
         if (!y) return `what runs after the \`catch\` (${this.a.where(c.node)}) is not all seen${this.lostFrom[0] ? `: not every call of \`${this.a.nameOf(this.lostFrom[0])}\` (${this.a.where(this.lostFrom[0])}) is followed` : ""}`;
         after.push([c, y]);
       }
@@ -1373,8 +1394,8 @@ export class Held {
     }
     for (const [c, y] of after) {
       const does = started.touches(isFnNode(y) ? y.body! : y);
-      // (Of a query, which cannot write, whatever it calls.)
-      const table = isFnNode(y) && this.a.candidates.get(y)?.role === "handler" && this.a.candidates.get(y)?.kind === "query" ? undefined : shared(later.reads, does.writes);
+      // (Of a query, which cannot write, whatever it calls, nor what is written in it.)
+      const table = this.isInQuery(y) ? undefined : shared(later.reads, does.writes);
       if (table) return `one that is still running in Convex when the failure is caught (${this.a.where(c.node)}) may read \`${table}\`, which is written after that (${this.a.where(y)})`;
       if (loads.some((e) => started.goesBy(e, y))) return `what is loaded goes by something that is changed after the \`catch\` (${this.a.where(y)})`;
       // (What still runs in Convex and what comes after the `catch` go on by turns: either may be the one that loads.)
@@ -1385,6 +1406,11 @@ export class Held {
     const looks = caught.find((c) => c.looks);
     if (looks) plan.review = looks.node;
     return { call: n, plan };
+  }
+  private isInQuery(n: ts.Node): boolean {
+    const f = isFnNode(n) ? n : fnOf(n);
+    const of = f && this.a.candidates.get(f);
+    return !!f && ((of?.role === "handler" && of.kind === "query") || this.isInQuery(f.parent));
   }
   private planRunAll(n: ts.CallExpression, arg: ts.Expression): RunAll | string {
     const plan: RunAll = { elements: [], callbacks: [], filled: new Set() };
@@ -1944,7 +1970,7 @@ export class Held {
       const had = ran.flatMap((x) => (ts.isCatchClause(x.parent) || (isFnNode(x.parent) && x.parent.body === x) ? [x.parent] : []));
       const runs = [...ran];
       const body = by && ts.isCatchClause(by) ? by.block : undefined;
-      return { node, looks, unseen: false, handed: false, had: [...had, ...(by || !isKnown ? [by] : [])], after: () => [...runs, ...this.afterwards(from, body && this.endsHere(body) ? body : undefined)] };
+      return { node, looks, unseen: false, handed: false, had: [...had, ...(by || !isKnown ? [by] : [])], after: (until, isOver) => (isOver ? this.afterwards(from, undefined, until, true) : [...runs, ...this.afterwards(from, body && this.endsHere(body) ? body : undefined, until)]) };
     };
     const unseen = (node: ts.Node, handed = true, runs?: FnNode): Catcher => ({ node, looks: true, unseen: true, handed, had: [undefined], after: () => [undefined], ...(runs ? { runs } : {}) });
     for (; p.parent && !isFnNode(p); p = p.parent) {
@@ -2042,8 +2068,8 @@ export class Held {
   callsTo(fn: FnNode): ts.CallExpression[] | undefined {
     return this.calledAt(fn)?.map((x) => x.call);
   }
-  /** The same, each with what is the function there: what is called, or an argument. */
-  private calledAt(fn: FnNode): Array<{ at: ts.Expression; call: ts.CallExpression }> | undefined {
+  /** The same, each with what is the function there: what is called, or an argument. `orAction`: what starts an action with it is no call either. */
+  private calledAt(fn: FnNode, orAction = false): Array<{ at: ts.Expression; call: ts.CallExpression }> | undefined {
     const { callers } = this.a;
     const at = ts.isMethodDeclaration(fn) ? fn : outer(fn as ts.Expression).parent;
     if ((at.parent && ts.isClassLike(at.parent)) || this.a.candidates.get(fn)?.role === "trigger") return undefined;
@@ -2052,7 +2078,7 @@ export class Held {
       const at = outer(e.at as ts.Expression);
       const p = at.parent;
       if (!e.call) {
-        if (callers.registers(e.at, fn)) continue;
+        if (callers.registers(e.at, fn) || (orAction && callers.startsAction(e.at, fn))) continue;
         return undefined;
       }
       if (!ts.isCallExpression(p)) return undefined;
@@ -2085,6 +2111,8 @@ export class Held {
   }
   /** Of the last `afterwards`: the functions of which not every call is followed. */
   private lostFrom: FnNode[] = [];
+  /** Of the last `afterwards`: whether a way from there comes to the end of a handler, or to where it is not followed, without a function after which nothing counts. */
+  private isToEnd = true;
   /**
    * The queries and the mutations that may come to one of `fns`, where what comes after a call of it is not seen: all that one of
    * these runs, before and after, has that in it. A function that goes out of sight is there only once the one that it is written
@@ -2107,21 +2135,30 @@ export class Held {
   }
   /**
    * What a mutation may still run once `at` has failed: after it in its function (not the other side of an `if` that it is
-   * in), then in its callers. `last`: the `catch` that gets it, which leaves the function.
+   * in), then in its callers. `last`: the `catch` that gets it, which leaves the function. `until`: what comes after such a function,
+   * or after such a call of it, does not count. One that is run for each element of a list does, whole: another of its runs may be on,
+   * and its loads have not failed. Not one that is waited for before anything else is run (`runsByTurn`). `isOver`: the run after
+   * which nothing counts has ended at `at`.
    */
-  private afterwards(at: ts.Node, last?: ts.Block): Array<ts.Node | undefined> {
+  private afterwards(at: ts.Node, last?: ts.Block, until?: Until, isOver = false): Array<ts.Node | undefined> {
     const out: Array<ts.Node | undefined> = [];
     const seen = new Set<ts.Node>();
     const lostFrom: FnNode[] = (this.lostFrom = []);
+    this.isToEnd = false;
     const lost = (f: FnNode): void => {
+      this.isToEnd = true;
       out.push(undefined);
       lostFrom.push(f);
     };
-    const go = (from: ts.Node): void => {
+    const past = new Set<ts.Node>();
+    const go = (from: ts.Node, isPast = false): void => {
       const f = fnOf(from);
-      if (!f?.body || seen.has(from)) return;
-      seen.add(from);
-      if (last && from === at) {
+      if (!f?.body) this.isToEnd ||= !isPast;
+      if (!f?.body || seen.has(from) || (isPast && past.has(from))) return;
+      (isPast ? past : seen).add(from);
+      if (isPast) {
+        // (Only who runs it beside itself is looked for.)
+      } else if (last && from === at) {
         out.push(last);
         for (let p = from; p !== f && p.parent; p = p.parent) if (ts.isTryStatement(p.parent) && p.parent.finallyBlock && p.parent.finallyBlock !== p) out.push(p.parent.finallyBlock);
       } else {
@@ -2136,12 +2173,15 @@ export class Held {
         };
         visit(f.body);
       }
+      const isGone = isPast || !!until?.(f);
       const uses = this.a.usesOf(f);
       if (this.a.candidates.get(f)?.role === "handler") {
         // (`mutation({ handler: go })`: and where the app calls `go` by its name.)
         const calls = this.callsTo(f);
         if (!calls) lost(f);
-        for (const c of calls ?? []) go(c);
+        // (What a customization runs after it, `onSuccess`, is not among these.)
+        if (!isGone) this.isToEnd = true;
+        for (const c of calls ?? []) go(c, isGone || !!until?.(f, c));
         return;
       }
       const gives = (call: ts.CallExpression, u: ts.Node): FnNode | undefined => (call.expression === u ? undefined : this.a.functionOf(call.expression)); // (`quiet(run)`: what it does after `run()`)
@@ -2149,21 +2189,40 @@ export class Held {
         for (const u of uses) {
           const call = u.parent as ts.CallExpression;
           const g = gives(call, u);
-          if (call.expression !== u) out.push(f, ...(g ? [g] : [])); // (run for the next element too)
-          go(call);
+          if (call.expression !== u && !(isGone && this.runsByTurn(call, u))) out.push(f, ...(g ? [g] : [])); // (run for the next element too)
+          go(call, isGone || (call.expression === u && !!until?.(f, call)));
         }
         return;
       }
       // (`return { shelf: async (s) => …, book: … }`, which goes on in an option, a parameter or a list: as records.ts follows it, or not at all.)
-      const ends = this.a.callers.isRegistered(f) ? undefined : this.calledAt(f);
+      // (Nothing comes after the handler of an action, which has no part in what a mutation reads and writes.)
+      const ends = this.a.callers.isRegistered(f) ? undefined : this.calledAt(f, true);
       if (!ends) return lost(f);
       for (const { at: x, call } of ends) {
-        if (call.expression !== x) out.push(f);
-        go(call);
+        if (call.expression !== x && !(isGone && this.runsByTurn(call, x))) out.push(f);
+        go(call, isGone || (call.expression === x && !!until?.(f, call)));
       }
     };
-    go(at);
+    go(at, isOver);
     return out;
+  }
+  /**
+   * Whether the call gives `x` to a function of the app that only calls it itself, and waits for that there and then, or hands it
+   * on to one that does: `aside(ctx, id, async () => …)`. So no run of `x` is on beside another by this call; who calls that
+   * function, and may do so twice at once, is asked for by itself.
+   */
+  private runsByTurn(call: ts.CallExpression, x: ts.Node, depth = 0): boolean {
+    const f = this.a.functionOf(call.expression);
+    const i = call.arguments.indexOf(outer(x as ts.Expression));
+    const d = f && i >= 0 ? paramsOf(f)[i] : undefined;
+    if (!f || !d || depth > 4 || f.asteriskToken || !ts.isIdentifier(d.name) || d.dotDotDotToken || d.initializer || usesArguments(f) || call.arguments.slice(0, i).some(ts.isSpreadElement) || this.a.reassigned(d) || this.a.references.exposed(d)) return false;
+    return this.a.references.of(d).every((r) => {
+      if (inType(r)) return true;
+      const at = outer(r as ts.Expression);
+      const c = at.parent;
+      if (!ts.isCallExpression(c) || fnOf(r) !== f || !(ts.isAwaitExpression(outer(c).parent) || ts.isReturnStatement(outer(c).parent) || outer(c) === f.body)) return false;
+      return c.expression === at || this.runsByTurn(c, r, depth + 1);
+    });
   }
   /**
    * Whether what a load reads may be other once its failure is caught: something but a table that may change, or a table
@@ -2175,11 +2234,12 @@ export class Held {
    */
   private writtenAfter(start: ts.Expression, ends: readonly ts.Expression[], kept: Kept | undefined, loud: string): string | undefined {
     const { started } = this.a;
+    const until = kept?.of && this.isGoneWith(kept.of);
     const ask = (reads: ts.Node, calls: readonly ts.Expression[]): string | undefined => {
       if (!started.onlyReads(reads)) return loud;
       for (const e of calls)
         for (const c of this.catchers(e))
-          for (const x of c.after()) {
+          for (const x of c.after(until, !!until && this.isGoneAt(c, kept!.of!))) {
             if (!x) return "what else runs with it is not known";
             let by = started.isWrittenBy(reads, x) ? (isFnNode(x) ? x : fnOf(x)) : undefined;
             // (A callback has no name: the function it is written in.)

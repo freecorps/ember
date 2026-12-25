@@ -86,10 +86,9 @@ describe("the gym", () => {
       `${OUTSIDE}:3 review convex-test`,
       `${OUTSIDE}:8 review auth-test`,
       "tests/helpers/gym.ts:4 review convex-test",
-      "tests/helpers/gym.ts:7 review auth-test",
+      "tests/helpers/gym.ts:8 review auth-test",
       "tests/helpers/rows.ts:1 review convex-test",
-      // (The folder of the alias, and which tests are run.)
-      "vitest.config.ts:7 manual config",
+      // (Which tests are run: its alias leads to Ember's folder, and what the project is called is only a name.)
       "vitest.config.ts:11 manual config",
     ]);
     expect(r.report).toContain("t.registerComponent → register(t)");
@@ -112,10 +111,10 @@ describe("the gym", () => {
       "+ registerAuth(t);",
     ]);
     expect(changed(was("tests/helpers/gym.ts"), is("tests/helpers/gym.ts"))).toEqual([
-      '- const modules = import.meta.glob("../../convex/**/*.ts");',
+      '- const modules = import.meta.glob(["../../convex/**/*.ts", "!../../convex/auth.config.ts", "!../../convex/convex.config.ts"]);',
       '- const authModules = import.meta.glob("../../convex/betterAuth/**/*.ts");',
       '- t.registerComponent("betterAuth", authSchema, authModules);',
-      '+ const modules = import.meta.glob("../../ember/**/*.ts");',
+      '+ const modules = import.meta.glob(["../../ember/**/*.ts"]);',
       "+ registerAuth(t);",
     ]);
     for (const f of [ALIASED, "tests/functions/seats.test.ts", "tests/helpers/rows.ts"]) expect(changed(was(f), is(f))).toEqual([]);
@@ -138,8 +137,9 @@ describe("the gym", () => {
   });
 
   it("passes on Ember", async () => {
-    // What the two items of its config ask for.
-    put(dir, { "vitest.config.ts": is("vitest.config.ts").replace('"./convex"', '"./ember"').replace('"convex/**', '"ember/**') });
+    expect(is("vitest.config.ts")).toContain('new URL("./ember", import.meta.url)');
+    // What the item of its config asks for.
+    put(dir, { "vitest.config.ts": is("vitest.config.ts").replace('"convex/**', '"ember/**') });
     expect(await runSuite(dir, "run.config.ts")).toEqual({ passed: 13, failed: [] });
   });
 });
@@ -318,6 +318,17 @@ describe("what a test imports", () => {
   });
 });
 
+describe("the names of convex-test 0.0.76", () => {
+  it("each moves, but the types of what Ember's harness refuses, whose item says what that is", () => {
+    const types = ["TestConvex", "TestConvexForDataModel", "TestConvexForDataModelAndIdentity", "TestConvexRoot", "ComponentRegistration"];
+    const { out, r } = one(`import { convexTest, defineTestApp } from "convex-test";\nimport type { ${types.join(", ")} } from "convex-test";\n`);
+    expect(out).toBe(`import { convexTest, defineTestApp } from "@freecorps/ember-testing/convex-test";\nimport type { ${types.join(", ")} } from "@freecorps/ember-testing/convex-test";\n`);
+    expect(r.findings.filter((f) => f.code === "convex-test" && f.severity === "manual")).toEqual([]);
+    const left = one('import type { DeploymentJwk, DeploymentJwks, TestApp, TestAppDefinition } from "convex-test";\n').r.findings.filter((f) => f.code === "convex-test" && f.severity === "manual");
+    expect(left.map((f) => /`([^`]*)`$/.exec(f.message)?.[1])).toEqual(["t.jwks", "t.jwks", "defineTestApp", "defineTestApp"]);
+  });
+});
+
 describe("globs", () => {
   it("one that leaves out names with two dots gets Ember's configs", () => {
     expect(one("export const modules = import.meta.glob('./**/!(*.*.*)*.*s');\n", {}, "test.setup.ts").out).toBe("export const modules = import.meta.glob(['./**/!(*.*.*)*.*s', './{ember,auth}.config.*']);\n");
@@ -325,6 +336,14 @@ describe("globs", () => {
     expect([out, items]).toEqual([undefined, ["1 manual glob"]]);
   });
   it("one that is put together is for a person", () => {
+    // One that leaves out only the configs, which Convex's harness could not load, goes.
+    for (const not of [["./auth.config.ts", "./convex.config.ts"], ["./{auth,convex}.config.ts"], ["./{auth.config,convex.config}.ts"], ["./**/auth.config.*"], ["./ember.config.ts"]]) {
+      const r = one(`export const modules = import.meta.glob(["./**/*.ts", ${not.map((x) => `"!${x}"`).join(", ")}, "!./**/*.test.ts"]);\n`, {}, "test.setup.ts");
+      expect([r.out, r.items], not.join()).toEqual(['export const modules = import.meta.glob(["./**/*.ts", "!./**/*.test.ts"]);\n', []]);
+    }
+    expect(one('export const modules = import.meta.glob(["./**/*.ts", "!./*.config.ts"]);\n', {}, "test.setup.ts").items).toEqual(["1 manual glob"]);
+    // (Of a component's folder: neither is read there.)
+    expect(one('export const modules = import.meta.glob(["./lockers/**/*.ts", "!./lockers/convex.config.ts"]);\n', {}, "test.setup.ts").out).toBeUndefined();
     expect(one("export const modules = import.meta.glob([...all, './**/*.ts']);\n").items).toEqual(["1 manual glob"]);
   });
 });

@@ -89,7 +89,7 @@ import {
   type TokenVerifyOptions,
   type VerifiedToken,
 } from "@freecorps/ember-server";
-import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
+import { createNodeSqliteDriver, rememberManifestHashes } from "@freecorps/ember-server/testing";
 import {
   FUNCTION_NAME,
   FUNCTION_SHARD,
@@ -111,10 +111,13 @@ import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
 import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
+import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
 
 export type { DueRow } from "./due.ts";
+
+rememberManifestHashes();
 
 /** Which action runs, for `syncValue`: the runtime's scope (singletons.ts there). A query or a mutation it calls is in none. */
 setActionScope(new AsyncLocalStorage<object | undefined>());
@@ -475,6 +478,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     return r.name;
   };
   const drivers = new Map<string, ReturnType<typeof createNodeSqliteDriver>>();
+  /** What the databases weigh, for V8 to see (template.ts). */
+  const weights: ArrayBuffer[] = [];
+  let template: string | undefined;
   /** The R2 bucket of `ctx.storage` (storage.ts). */
   const bucket = new MemoryBucket();
   let closed = false;
@@ -588,6 +594,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       }
     }
     drivers.clear();
+    weights.length = 0;
     globalIndexes.close();
     engines.clear();
     bucket.clear();
@@ -620,7 +627,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...(authHost ? { authShards: authHost.shards } : {}),
         anyOperatorToken: true,
       });
+      // (Migrated already, it only reads what it has.)
+      template ??= templateKey(schema);
+      const copied = fromTemplate(driver.db, template);
       e.migrate();
+      if (!copied) keepTemplate(driver.db, template);
+      weights.push(weightOf(driver.db));
       engines.set(shard, e);
       globalIndexes.opened(shard, driver, e);
       if (!touched.has(shard)) touched.set(shard, now());

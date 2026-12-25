@@ -515,7 +515,8 @@ export function authSessionEvents(config: EmberAuthConfig | EmberAuthFactory | B
 }
 
 /** The replica tables alone (`emberTest({ replicas })`, `createEmberWorker({ replicas })`). */
-export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) => {
-  const spec = authReplicaSpec(config, o);
+export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) => replicaTablesOf(authReplicaSpec(config, o));
+/** `authReplicaTables`, of a spec that is there already. */
+export const replicaTablesOf = (spec: AuthReplicaSpec | null) => {
   return (spec?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, shardKind: spec!.shardKind, idType, fields, indexes }));
 };

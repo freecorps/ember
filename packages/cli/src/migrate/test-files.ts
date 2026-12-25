@@ -19,7 +19,9 @@ const BETTER_AUTH = "@convex-dev/better-auth";
 /** What the `/test` module of a component exports, Convex's and Ember's. */
 const TEST_NAMES = new Set(["default", "register", "schema", "modules"]);
 /** What `convex-test` exports, and Ember's module too. */
-const HARNESS_NAMES = new Set(["convexTest", "defineTestApp", "TestConvex", "TestIdentity"]);
+const HARNESS_NAMES = new Set(["convexTest", "defineTestApp", "TestConvex", "TestConvexForDataModel", "TestConvexForDataModelAndIdentity", "TestConvexRoot", "ComponentRegistration", "TestIdentity"]);
+/** The types that `convex-test` has for what Ember's harness refuses, with an error that says what to do. */
+const OF_REFUSED: Readonly<Record<string, string>> = { TestApp: "defineTestApp", TestAppDefinition: "defineTestApp", DeploymentJwk: "t.jwks", DeploymentJwks: "t.jwks" };
 /** Names that move from the module of `_generated` that Convex has them in to `_generated/server`. */
 const TO_SERVER: Readonly<Record<string, string>> = { "_generated/api": "components", "_generated/dataModel": "DataModel" };
 
@@ -205,6 +207,8 @@ const unwrap = (n: ts.Expression): ts.Expression => (ts.isParenthesizedExpressio
 const patternsOf = (n: ts.Expression | undefined): ts.StringLiteralLike[] => (!n ? [] : ts.isStringLiteralLike(n) ? [n] : ts.isArrayLiteralExpression(n) ? n.elements.filter(ts.isStringLiteralLike) : []);
 /** A pattern that leaves out names with two dots, as Convex's documentation had it: `./**\/!(*.*.*)*.*s`. */
 const NO_DOTS = /!\(\*\.\*\.\*\)/;
+/** `auth.config.ts`, `{auth,convex}.config.ts`, `{auth.config,convex.config}.ts`: the configs of the functions folder and nothing else. */
+const CONFIGS = /^(?:(?:auth|convex|ember)\.config|\{(?:auth|convex|ember)(?:,(?:auth|convex|ember))*\}\.config|\{(?:auth|convex|ember)\.config(?:,(?:auth|convex|ember)\.config)*\})\.[^/]+$/;
 
 export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
   const r: TestResult = { edits: [], findings: [], needs: new Set(), counts: new Map(), components: false, taken: [] };
@@ -372,7 +376,7 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
       what = "imports of the functions folder";
     } else if (from === "convex-test") {
       const other = specs.filter((s) => s.imported !== "*" && !HARNESS_NAMES.has(s.imported));
-      for (const s of other) find(s.node, "manual", "convex-test", `\`${s.imported}\` of convex-test: ${TESTING}/convex-test does not have it`);
+      for (const s of other) find(s.node, "manual", "convex-test", `\`${s.imported}\` of convex-test: ${TESTING}/convex-test does not have it${Object.hasOwn(OF_REFUSED, s.imported) ? `, since it does not support \`${OF_REFUSED[s.imported]}\`` : ""}`);
       for (const s of specs) put(other.includes(s) ? from : `${TESTING}/convex-test`, s);
       bare(`${TESTING}/convex-test`);
       r.needs.add(TESTING);
@@ -461,22 +465,28 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
     if (removed.has(call)) return;
     for (let n: ts.Node = call; n; n = n.parent) if (removed.has(n)) return;
     const [arg] = call.arguments;
-    const patterns = patternsOf(arg);
-    if (!arg || !patterns.length || (ts.isArrayLiteralExpression(arg) && patterns.length !== arg.elements.length)) return find(call, "manual", "glob", "which files this loads cannot be read here: make it load those of the converted folder");
+    const all = patternsOf(arg);
+    if (!arg || !all.length || (ts.isArrayLiteralExpression(arg) && all.length !== arg.elements.length)) return find(call, "manual", "glob", "which files this loads cannot be read here: make it load those of the converted folder");
+    // What Convex's harness could not load, and Ember's reads: the components with their config, and Better Auth's tables.
+    const isConfig = ({ text }: { text: string }) => {
+      const [, dir, name] = /^!(.*)\/([^/]+)$/s.exec(text) ?? [];
+      return dir !== undefined && CONFIGS.test(name!) && place.moduleOf(`${dir.replace(/\/\*\*$/, "")}/_generated/api`) === "_generated/api";
+    };
+    const patterns = all.length > 1 ? all.filter((p) => !isConfig(p)) : all;
     const now = patterns.map((p) => (/^!?(\.|\/|@|~|#)/.test(p.text) ? place.glob(p.text) : p.text));
     for (const [i, p] of patterns.entries()) if (now[i] === undefined) find(p, "manual", "glob", `\`${p.text}\` loads more than the functions folder, or by a name that is not followed here: make it load the converted one`);
     const known = now.map((x, i) => x ?? patterns[i]!.text);
     // (What the app is configured by has two dots, which Convex's own pattern leaves out.)
-    const all = known.find((x) => !x.startsWith("!") && NO_DOTS.test(x) && x.includes("**"));
-    const without = patterns.find((p) => p.text.startsWith("!") && /\*\.\*\.[^/]*$/.test(p.text));
+    const whole = known.find((x) => !x.startsWith("!") && NO_DOTS.test(x) && x.includes("**"));
+    const without = patterns.find((p) => p.text.startsWith("!") && /\*\.(\*|config)\.[^/]*$/.test(p.text));
     if (without) find(without, "manual", "glob", `\`${without.text}\` leaves out ember.config.ts and auth.config.ts, which the harness reads (the components with their config, and Better Auth's tables): name what it is to leave out, as \`!./**/*.test.ts\``);
-    const add = all && [`${all.slice(0, all.search(/[*!({[]/))}{ember,auth}.config.*`];
-    if (add) {
-      const q = patterns[0]!.getText(sf)[0]!;
-      const list = [...known, ...add].map((x) => `${q}${x}${q}`).join(", ");
+    const add = whole && [`${whole.slice(0, whole.search(/[*!({[]/))}{ember,auth}.config.*`];
+    if (add || patterns.length < all.length) {
+      const q = all[0]!.getText(sf)[0]!;
+      const list = [...known, ...(add ?? [])].map((x) => `${q}${x}${q}`).join(", ");
       replace(arg, `[${list}]`);
     } else for (const [i, p] of patterns.entries()) if (known[i] !== p.text) replace(p, quoted(p.getText(sf), known[i]!));
-    if (add || known.some((x, i) => x !== patterns[i]!.text)) count("import.meta.glob");
+    if (add || patterns.length < all.length || known.some((x, i) => x !== patterns[i]!.text)) count("import.meta.glob");
   };
   for (const c of calls) inCall(c);
   for (const n of loops) {

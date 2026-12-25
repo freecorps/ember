@@ -84,6 +84,8 @@ export class AuthTestStore {
     private readonly options: BetterAuthOptions,
     now: string,
     private readonly tagged?: (model: string, row: Row) => string,
+    /** What the errors about a model or a field that is not there say too. */
+    private readonly missing = "",
   ) {
     this.tables = new Map(tableSpecs(options).map((t) => [t.name, t]));
     sql.exec(`CREATE TABLE ${CREATED} (seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, id NOT NULL, at REAL NOT NULL, UNIQUE (tbl, id))`);
@@ -193,6 +195,11 @@ export class AuthTestStore {
     return !!t && !!user && this.docs(t, [{ field: user, value: userId }]).length > 0;
   }
 
+  /** The fields of a model, as Better Auth names them. */
+  fieldsOf(key: string): ReadonlySet<string> {
+    return new Set(this.byKey(key)?.columns.map((c) => c.field));
+  }
+
   private byKey(key: string): TableSpec | undefined {
     return [...this.tables.values()].find((t) => t.key === key);
   }
@@ -205,7 +212,7 @@ export class AuthTestStore {
 
   private table(at: string, model: unknown): TableSpec {
     const t = this.tables.get(String(model));
-    if (!t) throw new Error(`${at}: ember/auth.config.ts has no model ${JSON.stringify(model)} (it has ${[...this.tables.keys()].join(", ")}). A plugin's models come with the plugin`);
+    if (!t) throw new Error(`${at}: ember/auth.config.ts has no model ${JSON.stringify(model)} (it has ${[...this.tables.keys()].join(", ")}). A plugin's models come with the plugin${this.missing}`);
     return t;
   }
 
@@ -213,7 +220,7 @@ export class AuthTestStore {
     const c = field === "id" ? undefined : t.columns.find((x) => x.name === field);
     if (c) return c;
     const own = t.key === "user" || t.key === "session" ? `. A field of the app's own is one of ${t.key}.additionalFields there` : "";
-    throw new Error(`${at}: ${t.name} has no field ${JSON.stringify(field)} in ember/auth.config.ts (it has ${t.columns.map((x) => (x.name === "id" ? "_id" : x.name)).join(", ")})${field === "id" ? ". The id is _id" : own}`);
+    throw new Error(`${at}: ${t.name} has no field ${JSON.stringify(field)} in ember/auth.config.ts (it has ${t.columns.map((x) => (x.name === "id" ? "_id" : x.name)).join(", ")})${field === "id" ? ". The id is _id" : own}${this.missing}`);
   }
 
   /** The fields of a write, checked as Convex's validators do. */

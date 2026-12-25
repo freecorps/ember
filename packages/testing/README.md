@@ -130,7 +130,10 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   a timer itself ends too. A function whose timer it cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left
   out without an error, as in convex-test.
 - `convexTest({ schema, modules })` is the same as `convexTest(schema, modules)`, and takes the options below in the same
-  object. `TestConvex<typeof schema>` is the type of its `t`, for a helper that takes one.
+  object. `TestConvex<typeof schema>` is the type of its `t`, for a helper that takes one. Over a data model, as Convex has
+  them: `TestConvexForDataModelAndIdentity<DataModel>` (or `TestConvexRoot`) is the same `t`, `TestConvexForDataModel<DataModel>`
+  what `t.withIdentity(...)` gives there, and `ComponentRegistration` a component's `register`. In all of them the `auth:*` and
+  `projection:*` tables have rows of type `any`.
 - A function written in the call: `t.query(async (ctx) => ...)`, `t.mutation(async (ctx) => ...)`,
   `t.action(async (ctx) => ...)`. The first two may await, as in Convex, and run alone, as `t.run` does. The arguments and
   the options (`{ shard }`) may follow it.
@@ -176,7 +179,8 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   not have that file or the test wants another; its `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).
   `authShards`: how many Auth shards the Better Auth of `register(t)` has, in place of the app's own `ember.shards`.
 - `t.close()` clears the timers of jobs not run yet and closes the `emberTest` underneath (`afterEach(() =>
-  t.close())`); `using` / `await using` (which first waits for the scheduled functions in progress) work too.
+  t.close())`); `using` / `await using` (which first waits for the scheduled functions in progress) work too. Without it,
+  the databases go when nothing holds `t` any more; under real timers a job a minute or more ahead does not hold it.
 
 ## Synthetic data: `@freecorps/ember-testing/synthetic`
 

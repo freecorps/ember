@@ -9,10 +9,17 @@ type Value = string | { url: string } | undefined;
 const unwrap = (n: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isNonNullExpression(n) ? unwrap(n.expression) : n);
 const nameOf = (n: ts.PropertyName | undefined): string | undefined => (n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : undefined);
 
-/** Alias → the absolute path that it means, as `paths` of a tsconfig: the name itself, and what is below it. */
-export function viteAliases(file: string): Record<string, string[]> {
-  const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+/** What a config says, as far as it is written out. */
+export interface ConfigReader {
+  /** The path that an expression makes (an absolute one, or as it is written). `swap`: literals read as another text. */
+  path(e: ts.Expression, swap?: ReadonlyMap<ts.Node, string>): string | undefined;
+  /** Each entry of an `alias`: its name, and the expression of where it leads. */
+  aliases(): { name: string; to: ts.Expression }[];
+}
+
+export function configReader(sf: ts.SourceFile, file: string): ConfigReader {
   const dir = dirname(file);
+  let swapped: ReadonlyMap<ts.Node, string> | undefined;
   /** The constants and the functions of the file, by name. */
   const names = new Map<string, ts.Expression | ts.FunctionDeclaration>();
   for (const st of sf.statements) {
@@ -26,7 +33,7 @@ export function viteAliases(file: string): Record<string, string[]> {
     const n = unwrap(e);
     if (depth > 20) return undefined;
     const at = (x: ts.Expression | undefined) => (x ? read(x, given, depth + 1) : undefined);
-    if (ts.isStringLiteralLike(n)) return n.text;
+    if (ts.isStringLiteralLike(n)) return swapped?.get(n) ?? n.text;
     if (ts.isTemplateExpression(n)) {
       let text = n.head.text;
       for (const s of n.templateSpans) {
@@ -76,15 +83,8 @@ export function viteAliases(file: string): Record<string, string[]> {
     return undefined;
   };
 
-  const paths: Record<string, string[]> = {};
-  const add = (name: string | undefined, to: ts.Expression): void => {
-    const path = read(to, new Map());
-    // (A relative path is no folder of the config's: Vite takes it from each file that has the import.)
-    if (!name || typeof path !== "string" || !isAbsolute(path) || Object.hasOwn(paths, name)) return;
-    const below = (s: string) => `${s.replace(/\/$/, "")}/*`;
-    if (!name.endsWith("/")) paths[name] = [path];
-    paths[below(name)] = [below(path)];
-  };
+  const found: { name: string; to: ts.Expression }[] = [];
+  const add = (name: string | undefined, to: ts.Expression) => void (name && found.push({ name, to }));
   const alias = (e: ts.Expression, depth = 0): void => {
     const n = unwrap(e);
     const to = ts.isIdentifier(n) ? names.get(n.text) : undefined;
@@ -105,6 +105,32 @@ export function viteAliases(file: string): Record<string, string[]> {
     else if (ts.isShorthandPropertyAssignment(n) && n.name.text === "alias") alias(n.name);
     else ts.forEachChild(n, visit);
   };
-  visit(sf);
+  return {
+    path(e, swap) {
+      swapped = swap;
+      const v = read(e, new Map());
+      swapped = undefined;
+      return typeof v === "object" ? v.url : v;
+    },
+    aliases() {
+      found.length = 0;
+      visit(sf);
+      return [...found];
+    },
+  };
+}
+
+/** Alias → the absolute path that it means, as `paths` of a tsconfig: the name itself, and what is below it. */
+export function viteAliases(file: string): Record<string, string[]> {
+  const config = configReader(ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true), file);
+  const paths: Record<string, string[]> = {};
+  for (const { name, to } of config.aliases()) {
+    const path = config.path(to);
+    // (A relative path is no folder of the config's: Vite takes it from each file that has the import.)
+    if (path === undefined || !isAbsolute(path) || Object.hasOwn(paths, name)) continue;
+    const below = (s: string) => `${s.replace(/\/$/, "")}/*`;
+    if (!name.endsWith("/")) paths[name] = [path];
+    paths[below(name)] = [below(path)];
+  }
   return paths;
 }

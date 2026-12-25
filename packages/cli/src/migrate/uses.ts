@@ -78,7 +78,7 @@ function isPutTo(x: ts.Expression): boolean {
 }
 /** What a name says to every object, or to `await`. */
 const isTaken = (name: string): boolean => COMMON.has(name) || name === "then";
-const isValue = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isValue) : t.isIntersection() ? t.types.some(isValue) : !!(t.flags & VALUE));
+export const isValue = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isValue) : t.isIntersection() ? t.types.some(isValue) : !!(t.flags & VALUE));
 /** The function whose code `n` is in: its body, or a value that a parameter has where it is given none. */
 function functionAround(n: ts.Node): ts.Node | undefined {
   let p = n.parent;

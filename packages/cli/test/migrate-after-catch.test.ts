@@ -288,3 +288,38 @@ describe("an element that goes one of several ways before it is a Promise", () =
     expect(said.join("\n")).toMatch(/an element may throw before it is a Promise/);
   });
 });
+
+/** The gate is made in `over`, and is gone with it, but for who runs that beside a write: the loads of another run have not failed. */
+const OVER = `async function over(ctx: MutationCtx, ids: DockId[]) { const gate = gateOf(ctx, true); const seen: unknown[] = []; for (const id of ids) seen.push(await gate.pass(id)); return seen; }
+async function crewed<T>(ctx: MutationCtx, id: DockId, work: () => Promise<T>): Promise<T> { if (await ctx.db.get(id)) await ctx.db.patch(id, { crew: 5 }); try { return await work(); } finally { if (await ctx.db.get(id)) await ctx.db.patch(id, { crew: 6 }); } }
+async function handed<T>(ctx: MutationCtx, id: DockId, work: () => Promise<T>): Promise<T> { return await crewed(ctx, id, work); }
+async function twice<T>(work: () => Promise<T>): Promise<T[]> { return await Promise.all([work(), work()]); }
+async function twiceOf<T>(work: () => Promise<T>): Promise<T[]> { return await twice(work); }
+`;
+const CREW = "for (const one of [id, ...ids]) if (await ctx.db.get(one)) await ctx.db.patch(one, { crew: 9 });";
+describe("what is written when the function that made the caches is over", () => {
+  it.each([
+    ["after it", `const seen = await over(ctx, ids); ${CREW} return [seen, await over(ctx, [id])];`],
+    ["by the function that runs it, before and after", "return [await crewed(ctx, id, async () => await over(ctx, ids)), await over(ctx, [id])];"],
+    ["by one that a function gives it to", "return [await handed(ctx, id, async () => await over(ctx, ids)), await over(ctx, [id])];"],
+    ["after the `try` that makes them", `let seen: unknown = "none"; try { const bays: Bays = { by: new Map() }; seen = await sides(ctx, bays, id); } catch { seen = "failed"; } ${CREW} return [seen, await over(ctx, [id])];`],
+  ])("does not count: %s", async (_, body) => {
+    const { source, out, said } = run(body, OVER, "mutation");
+    expect(said).toEqual([]);
+    expect(out).toContain("runAll(");
+    for (const args of ASKS) expect(runEmber(load(out, "f"), args, ROWS)).toEqual(await runConvex(load(source, "f"), args, ROWS));
+  });
+  const WRITES = `if (await ctx.db.get(id)) await ctx.db.patch(id, { crew: 9 });`;
+  const RUNS = NOT_LOADED("one that is still running in Convex when the failure is caught .* may read `docks`, which is written after that");
+  const BOTH = /`\[work\(\), work\(\)\]` \(a\.ts:\d+\) has several, which in Convex go on by turns, and one may write what another one loads/;
+  it.each<[what: string, says: RegExp, body: string]>([
+    ["in the callback of a list", RUNS, `return await Promise.all(ids.map(async (id) => { const seen = await over(ctx, ids); ${WRITES} return seen; }));`],
+    ["in the callback of a list, of caches that a `try` makes", RUNS, `return await Promise.all(ids.map(async (id) => { let seen: unknown = "none"; try { const bays: Bays = { by: new Map() }; seen = await sides(ctx, bays, ids[0]!); } catch { seen = "failed"; } ${WRITES} return seen; }));`],
+    ["in one that runs twice at once", BOTH, `return await twice(async () => { const seen = await over(ctx, ids); ${WRITES} return seen; });`],
+    ["in one that is handed on, and runs twice at once", BOTH, `return await twiceOf(async () => { const seen = await over(ctx, ids); ${WRITES} return seen; });`],
+  ])("counts where another run may be on: %s", (_, says, body) => {
+    const { out, said } = run(body, OVER, "mutation");
+    expect(out).not.toContain("runAll(");
+    expect(said.join("\n")).toMatch(says);
+  });
+});
