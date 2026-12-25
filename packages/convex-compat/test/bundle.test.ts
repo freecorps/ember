@@ -40,7 +40,7 @@ const CLASS = "ConvexReactClient, ConvexProvider, useConvex";
 const whole = `${CLASS}, ${HOOKS}`;
 
 test("the client class with its provider", async () => {
-  expect(await over(app({ "./src/react.ts": CLASS }), client)).toBeLessThan(3_400);
+  expect(await over(app({ "./src/react.ts": CLASS }), client)).toBeLessThan(3_276);
 });
 
 test("the hooks and the auth components: under 1 KiB", async () => {
