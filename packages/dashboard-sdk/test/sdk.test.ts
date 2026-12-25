@@ -7,7 +7,7 @@ import { connect, DashboardError, EMBED_PROTOCOL, EMBED_PROTOCOL_VERSION, EMBED_
 const HOST = "https://dash.example";
 type Listener = (e: { data: unknown; origin: string; source: unknown }) => void;
 
-function pair(o: { resizeObserver?: boolean; failOn?: string } = {}) {
+function pair(o: { resizeObserver?: boolean; failOn?: string; origin?: string } = {}) {
   const listeners = new Set<Listener>();
   const sent: Array<{ msg: Record<string, unknown>; target: string }> = [];
   const parent = {
@@ -22,6 +22,7 @@ function pair(o: { resizeObserver?: boolean; failOn?: string } = {}) {
   const root = { style: { setProperty: (k: string, v: string) => void style.set(k, v), removeProperty: (k: string) => style.delete(k), colorScheme: "" }, setAttribute: (k: string, v: string) => void attrs.set(k, v), scrollHeight: 321 };
   let observed: (() => void) | null = null;
   const win: SdkWindow = {
+    origin: o.origin ?? "null", // the dashboard's sandbox
     parent,
     addEventListener: (_t, l) => void listeners.add(l),
     removeEventListener: (_t, l) => void listeners.delete(l),
@@ -75,6 +76,19 @@ describe("connect()", () => {
     expect(after.map((s) => s.target)).toEqual([HOST, HOST, HOST, HOST]);
     expect(after.map((s) => s.msg.type)).toEqual(["request", "ready", "resize", "request"]);
     dash.close();
+  });
+
+  test("outside a sandbox (the page at its own URL, framed by anybody) it says nothing and believes nothing", async () => {
+    const p = pair({ origin: "https://app.example", resizeObserver: true });
+    const dash = connect({ window: p.win });
+    p.welcome({ origin: "https://evil.example" });
+    await expect(dash.query("dashboard:threads")).rejects.toMatchObject({ code: "disconnected", message: expect.stringContaining("sandbox") });
+    await expect(dash.context).rejects.toMatchObject({ code: "disconnected" });
+    dash.ready();
+    dash.resize(10);
+    expect(p.sent).toEqual([]);
+    expect(p.listeners.size).toBe(0);
+    expect([...p.style, ...p.attrs]).toEqual([]);
   });
 
   test("needs structuredClone (the args of a request are copied at the call): without it connect() throws", () => {

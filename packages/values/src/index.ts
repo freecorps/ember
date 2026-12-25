@@ -7,3 +7,4 @@ export * from "./sql.ts";
 export * from "./rowdiff.ts";
 export * from "./valuediff.ts";
 export * from "./refs.ts";
+export { redirected } from "./redirect.ts";

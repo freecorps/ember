@@ -299,7 +299,8 @@ export class Importer {
   /**
    * `_files` rows for imported storage entries, keeping the original storage id: ready, content at the shard's
    * content-addressed key (the bytes are put there by the caller). Refcounts are recounted by `finish()`; a row no
-   * document references is kept (as in the source, until `ctx.storage.delete`), not collected.
+   * document references is kept (as in the source, until `ctx.storage.delete`), not collected. That holds for a row that waited for
+   * the collector, too: its turn may come before `finish()` counts the document that names the file again.
    */
   files(rows: ImportFileRow[]): { written: number } {
     this.d.ensureMigrated();
@@ -323,7 +324,7 @@ export class Importer {
         this.d.driver.exec(
           `INSERT INTO ${q(FILES_TABLE)} ("id", "sha256", "size", "content_type", "refcount", "state", "key", "etag", "token", "multipart", "created_at", "updated_at", "zero_since") ` +
             `VALUES (?, ?, ?, ?, 0, 'ready', ?, NULL, ?, 0, ?, ?, NULL) ON CONFLICT ("id") DO UPDATE SET "sha256" = excluded."sha256", "size" = excluded."size", ` +
-            `"content_type" = excluded."content_type", "state" = 'ready', "key" = excluded."key", "updated_at" = excluded."updated_at"`,
+            `"content_type" = excluded."content_type", "state" = 'ready', "key" = excluded."key", "updated_at" = excluded."updated_at", "zero_since" = NULL`,
           r.id, r.sha256, r.size, r.contentType ?? null, fileKey(shard, r.sha256), token, at, Date.now(),
         );
         written++;

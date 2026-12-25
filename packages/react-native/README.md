@@ -60,6 +60,11 @@ if (r.status === "granted") {
   `EmberAuthClient` as `auth` the client follows its sign-in/sign-out by itself (`bindEmberAuth`, undone by `close()`).
   Until NetInfo's first answer the network is taken as online (the cold start connects at once); after it,
   `isOnline()` is what NetInfo last said.
+- Redirects are not answers, in both clients: `url` has to be the final address (`AuthError` with `code: "REDIRECTED"`
+  and `status: 0`; "Redirects" in `@freecorps/ember-client`'s README). Such an error never signs the user out, whatever
+  the other address answered. So a call of `request()` takes no `callbackURL`, which Better Auth answers with one. React
+  Native's own `fetch` follows a redirect before this package can tell: another address's session is not taken, but a 307
+  or a 308 has brought it the password or the session token. Expo's `fetch` does not follow.
 - `createEmberAuthClient({ url })` / `EmberAuthClient`: `signUpEmail`, `signInEmail`, `signOut`, `getSession`,
   `fetchToken` (short JWTs minted from the stored session), `subscribe` / `getState`; `bindEmberAuth(client, auth)`.
   Concurrent `getSession()` calls share one `/get-session`, and a `fetchToken()` made meanwhile (the app start) waits

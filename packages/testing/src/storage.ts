@@ -4,7 +4,7 @@
 // (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
-import { EmberError, FileStore, fileKey, fileMetadata, proxyGetSignature, proxySigner, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
+import { EmberError, FileStore, fileKey, fileMetadata, proxyGetSignature, proxySigner, STORED_FILE_POLICY, storedFileHeaders, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
 import type { FileId } from "@freecorps/ember-values";
 
 export const STORAGE_ORIGIN = "http://ember.test";
@@ -127,7 +127,7 @@ export function collectFiles(driver: SqlDriver, shard: string, bucket: MemoryBuc
   }
 }
 
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...STORED_FILE_POLICY } });
 const fail = (status: number, code: string, message: string) => json({ ok: false, error: { code, message } }, status);
 
 /**
@@ -164,8 +164,7 @@ export async function serveStorage(
     if (exp * 1000 < o.now()) return fail(403, "expired", "the URL has expired");
     const obj = o.bucket.objects.get(key);
     if (!obj) return fail(404, "not_found", "no such file");
-    const headers = new Headers({ "content-type": ct || obj.contentType, "content-length": String(obj.bytes.byteLength) });
-    if (dl) headers.set("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(dl)}`);
+    const headers = new Headers({ ...storedFileHeaders(ct || obj.contentType, dl), "content-length": String(obj.bytes.byteLength) });
     return new Response(request.method === "HEAD" ? null : (obj.bytes.slice() as Uint8Array<ArrayBuffer>), { headers });
   }
 

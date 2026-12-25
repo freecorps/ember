@@ -233,6 +233,31 @@ describe("engine import", () => {
     expect(engine.runQuery(metaQ, { id: f1 }).value).toMatchObject({ storageId: f1, sha256: sha("a"), size: 10, contentType: "image/png" });
   });
 
+  test("a file that waits for the collector and is imported again stays, also before `finish`", () => {
+    const { driver, engine, sql } = setup();
+    const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
+    const [f, o1] = [fileId(), orgId()];
+    const file = { id: f, sha256: "a".repeat(64), size: 10, contentType: "image/png", createdAt: 1 };
+    const doc = { _id: taskId(), _creationTime: 1, orgId: o1, title: "a", points: 1, done: false, file: f };
+    const imported = () => {
+      engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+      engine.importer.files([file]);
+      engine.importer.documents("tasks", [doc]);
+    };
+    imported();
+    engine.importer.finish();
+    // Its document went a day ago: the next turn of the collector would take it.
+    engine.importer.delete("tasks", [doc._id]);
+    engine.importer.finish();
+    const day = 24 * 3_600_000 + 1;
+    expect(store.nextGcAt()).toBeLessThanOrEqual(Date.now() + day);
+    // The export is imported again, and that turn comes before `finish`.
+    imported();
+    expect([store.nextGcAt(), store.gcBegin(Date.now() + day)]).toEqual([null, []]);
+    expect(engine.importer.finish().refcounts).toBe(1);
+    expect(sql("SELECT id, state, refcount, zero_since FROM _files")).toEqual([{ id: f, state: "ready", refcount: 1, zero_since: null }]);
+  });
+
   test("recount at scale: thousands of files in one chunk, each refcount from its own documents", () => {
     const { engine, sql, driver } = setup();
     engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
