@@ -500,6 +500,80 @@ export class Database {
     const { checker } = this.a;
     return !!isHanded || (!!isLate && this.goesOnIn(checker.getAwaitedType(checker.getTypeAtLocation(x)) ?? checker.getAnyType(), true));
   }
+  /**
+   * Whether all that `n` runs is over once it gave its value. It is, where each function that it calls is found, is not `async`, gives
+   * no Promise by its type, and calls only such ones. What a function does that is only made there, `{ insert }`, counts
+   * where that is called. `over`: what of `n` was waited for before.
+   */
+  isOverWithIt(n: ts.Node, over?: ReadonlySet<ts.Node>): boolean {
+    return this.calledAtOnce(n, over)?.size === 0;
+  }
+  /** The parameters around `n` that it calls, all else that it runs being over with it. Undefined: something may go on. */
+  private calledAtOnce(n: ts.Node, over?: ReadonlySet<ts.Node>): ReadonlySet<ts.Node> | undefined {
+    if (!over?.size && this.atOnce.has(n)) return this.atOnce.get(n);
+    if (!over?.size) this.atOnce.set(n, undefined); // (one that is asked again on the way is not known to be)
+    const out = new Set<ts.Node>();
+    /** `f` is run. `given`: what the call has for a parameter that `f` calls; none, when it is not known. */
+    const runs = (f: Runs, given?: (d: ts.Node) => boolean): boolean => {
+      if (!f.body || isAsync(f as FnNode) || (f as FnNode).asteriskToken) return false;
+      return [f.body, ...f.parameters].every((b) => {
+        const calls = this.calledAtOnce(b);
+        return !!calls && [...calls].every((d) => (this.isOf(d, f) ? !!given?.(d) : !!out.add(d)));
+      });
+    };
+    const isCode = (e: ts.Expression): boolean => this.a.checker.getTypeAtLocation(e).getCallSignatures().length > 0;
+    /** All that `e`, which something may call, has in it. */
+    const gives = (e: ts.Expression): boolean => {
+      const { fs, ds, isOpen: isLost } = this.functionsIn(ts.isSpreadElement(e) ? e.expression : e);
+      for (const d of ds) out.add(d);
+      return !isLost && [...fs].every((f) => runs(f));
+    };
+    const called = (x: Called): boolean => {
+      const callee = skipOuter(ts.isTaggedTemplateExpression(x) ? x.tag : x.expression);
+      if (this.isBind(callee)) return true;
+      const { checker } = this.a;
+      const isLanguage = this.isLibrary(checker.getResolvedSignature(x)?.declaration);
+      const t = checker.getTypeAtLocation(x);
+      if (LATER.has(memberName(callee) ?? (ts.isIdentifier(callee) ? callee.text : "")) || (!(isLanguage && t.flags & ts.TypeFlags.Any) && this.isThenable(x))) return false;
+      const { fs, by, isOpen: isLost, isLate, isHanded } = this.runner(x);
+      if (isLost || isLate || isHanded) return false;
+      for (const e of by) {
+        const d = this.givenFor(e);
+        if (!d) return false;
+        out.add(d);
+      }
+      const own = isFnNode(callee) ? [callee] : fs;
+      const args = ts.isTaggedTemplateExpression(x) ? undefined : (x.arguments ?? []);
+      const isOwn = (ts.isNewExpression(x) && fs.length > 0) || isFnNode(callee) || !!this.targets(callee) || !!this.callbacks(callee);
+      if (!own.every((f) => runs(f, !args || !isOwn ? undefined : (d) => this.argsOf({ f, x: x as Made }, ownerOf(d) as ts.Declaration).every((e) => !!e && ts.isExpression(e) && gives(e))))) return false;
+      // (`ids.map((id) => ...)`: the language runs what it is given, and what a `Proxy` is given wherever that is read.)
+      return isOwn || !args || args.every((e, i) => !(isCode(e) || (i === 1 && ts.isNewExpression(x) && this.isProxy(callee))) || gives(e));
+    };
+    const visit = (x: ts.Node, isAsked: boolean): boolean => {
+      if (ts.isTypeNode(x) || over?.has(x) || isRuns(x)) return true;
+      if (ts.isAwaitExpression(x) || ts.isYieldExpression(x) || ts.isClassLike(x) || (ts.isForOfStatement(x) && x.awaitModifier) || (ts.isVariableDeclarationList(x) && x.flags & ts.NodeFlags.Using)) return false;
+      if ((ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isBindingElement(x)) && this.isAccessor(x)) return false;
+      if (isCalled(x) && !called(x)) return false;
+      // (A getter that a spread reads, a `toString`, what a loop goes over: of what has no function in it that is only made.)
+      const isWhole = !isAsked && !hasFunction(x);
+      if (isWhole && !this.ownOf(x).runs.every((b) => (isRuns(b.parent) ? runs(b.parent, () => true) : !!this.calledAtOnce(b)))) return false;
+      return !ts.forEachChild(x, (y) => !visit(y, isAsked || isWhole) || undefined);
+    };
+    const is = visit(n, false) ? out : undefined;
+    if (!over?.size) this.atOnce.set(n, is);
+    return is;
+  }
+  private readonly atOnce = new Map<ts.Node, ReadonlySet<ts.Node> | undefined>();
+  /** `value.bind(box)`, of an `any`: it only makes a function. Where the app has a `bind` too, of what is asked to be one. */
+  private isBind(callee: ts.Expression): boolean {
+    if (memberName(callee) !== "bind") return false;
+    const on = skipOuter((callee as ts.PropertyAccessExpression).expression);
+    return !!(this.a.checker.getTypeAtLocation(on).flags & ts.TypeFlags.Any) && (!this.written.members.has("bind") || (ts.isIdentifier(on) && isAskedToBeCode(on)));
+  }
+  /** What `new Proxy(db, { get })` is given: any read of what it makes runs it. */
+  trapsOf(x: ts.Node): Iterable<FnNode> {
+    return ts.isNewExpression(x) && this.isProxy(x.expression) && x.arguments?.[1] ? this.functionsIn(x.arguments[1]).fs : [];
+  }
   /** Whether it is a call of the language that is given no function, and gives no Promise: `kept.set(id, row)`, whatever `kept` has. */
   isOfLanguage(x: ts.Expression): boolean {
     if (!ts.isCallExpression(x) && !ts.isNewExpression(x)) return false;
@@ -550,8 +624,7 @@ export class Database {
     const d = a.checker.getResolvedSignature(x)?.declaration;
     const on = ts.isPropertyAccessExpression(callee) ? callee.expression : undefined;
     const name = on && (callee as ts.PropertyAccessExpression).name.text;
-    // (`value.bind(box)`, of an `any`: it only makes a function.)
-    if (name === "bind" && !d && !this.written.members.has(name)) return { fs: [], by: [] };
+    if (this.isBind(callee)) return { fs: [], by: [] };
     const isLanguage = !!on && this.isLibrary(d);
     // (`f.call(box)`: what it is given goes by other places. `Object.prototype.hasOwnProperty.call(box, name)` is one of the language.)
     if (isLanguage && (name === "call" || name === "apply") && !this.isLibrary(a.declOf(skipOuter(on)))) return { fs: [], by: [], isOpen: true };
@@ -2728,6 +2801,23 @@ function fits(k: ts.Type, t: ts.Type): boolean {
   const all = t.getProperties();
   return all.some((q) => !!k.getProperty(q.name)) && all.every((q) => q.flags & ts.SymbolFlags.Optional || !!k.getProperty(q.name));
 }
+/** Whether `e` is used only where it is a function: `typeof value === "function" ? value.bind(box) : value`. */
+function isAskedToBeCode(e: ts.Identifier): boolean {
+  const asks = (y: ts.Expression, is: ts.SyntaxKind): boolean => {
+    const z = skipOuter(y);
+    const of = ts.isBinaryExpression(z) && z.operatorToken.kind === is ? skipOuter(z.left) : undefined;
+    const text = of && skipOuter((z as ts.BinaryExpression).right);
+    return !!of && ts.isTypeOfExpression(of) && skipOuter(of.expression).getText() === e.text && ts.isStringLiteralLike(text!) && text.text === "function";
+  };
+  for (let n: ts.Node = e; !isRuns(n) && !ts.isSourceFile(n); n = n.parent) {
+    const p = n.parent;
+    if (ts.isConditionalExpression(p) ? p.whenTrue === n && asks(p.condition, ts.SyntaxKind.EqualsEqualsEqualsToken) : ts.isIfStatement(p) && p.thenStatement === n && asks(p.expression, ts.SyntaxKind.EqualsEqualsEqualsToken)) return true;
+    // (`if (typeof value !== "function") return value;`, before it.)
+    if (ts.isBlock(p) && p.statements.some((y) => y.end <= n.pos && ts.isIfStatement(y) && asks(y.expression, ts.SyntaxKind.ExclamationEqualsEqualsToken) && ts.isReturnStatement(ts.isBlock(y.thenStatement) ? (y.thenStatement.statements.at(-1) ?? y) : y.thenStatement))) return true;
+  }
+  return false;
+}
+const hasFunction = (n: ts.Node): boolean => isRuns(n) || !!ts.forEachChild(n, hasFunction);
 const memberName = (e: ts.Expression): string | undefined => (ts.isPropertyAccessExpression(e) ? e.name.text : undefined);
 /** The parameter that `e` is the name of. */
 function paramOf(a: Analysis, e: ts.Expression): ts.ParameterDeclaration | undefined {

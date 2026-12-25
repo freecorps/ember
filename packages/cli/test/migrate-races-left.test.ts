@@ -127,6 +127,43 @@ const MADE_NONE: readonly Row[] = [
   ["a tag of the app that makes a text", `${SHELF} const lineOf = (t: TemplateStringsArray, n: number) => t[0]! + n; const s = lineOf\`x\${1}\`; const key = await hash("t"); return [key, shelf.at, s];`],
   ["a tag of a package that makes a text", `${SHELF} const s = line\`x\${shelf.at}\`; const key = await hash("t"); return [key, shelf.at, s];`],
 ];
+/**
+ * `stamped` gives a desk whose `insert` is its own, and is over by then: the closures that it makes run where they are called. (`TOOLS`
+ * has a `bind` that is not found.) `body`: what it does besides; `get`: what each read of its `Proxy` does; `use`: what follows it.
+ */
+const STAMP = ({ body = "", get = "", ret = "{ ...desk, db: wrapped }", type = "Desk", head = "", insert = "return await db.insert({ ...row, by });", last = `return typeof value === "function" ? value.bind(target) : value;`, use = "" } = {}): string => `${SHELF}
+interface Desk { db: { rows: object[]; insert(row: object): Promise<number>; size(): number }; name: string }
+const desk: Desk = { db: { rows: [], insert: async (row: object) => { await null; return desk.db.rows.push(row); }, size: () => desk.db.rows.length }, name: "main" };
+const KINDS = new Map<string, (x: { at: string }) => unknown>([["a", mark]]); const EACH = new Map<string, (f: () => unknown) => unknown>([["a", (f) => f()]]); void KINDS.size; void EACH.size;
+const stamped = ${head}(desk: Desk, by: string): ${type} => {
+  const db = desk.db;
+  const insert = (async (row: object) => { if (!by) return await db.insert(row); ${insert} }) as Desk["db"]["insert"];
+  ${body}
+  const wrapped = new Proxy(db, { get(target, property, receiver) { ${get} if (property === "insert") return insert; const value = Reflect.get(target, property, receiver); ${last} } });
+  return ${ret};
+};
+const marked = stamped(desk, "ana"); ${use} const key = await hash("t"); return key + shelf.at + typeof marked;`;
+const TOOLS = `const MADE_I = new Map<string, () => any>(); export const tools_I: Record<string, any> = { bind: MADE_I.get("a")?.() };`;
+const STAMPED: readonly Row[] = [
+  ["it starts the closure that it made", STAMP({ body: "void insert({});", insert: "await mark(shelf); return 1;" })],
+  ["it starts another", STAMP({ body: "const go = () => { void mark(shelf); }; go();" })],
+  ["it starts one that is written there", STAMP({ body: `(async () => { ${TURNS} shelf.at = "b"; })();` })],
+  ["it gives one to a list", STAMP({ body: `["a"].forEach(() => mark(shelf));` })],
+  ["it gives one to a call that is not found", STAMP({ body: `EACH.get("a")!(() => { void mark(shelf); });` })],
+  ["it leaves one for later", STAMP({ body: `queueMicrotask(() => { queueMicrotask(() => { shelf.at = "b"; }); });` })],
+  ["it calls what is not found", STAMP({ body: `KINDS.get("a")!(shelf);` })],
+  ["it gives anything", STAMP({ type: "any" })],
+  ["it is async", STAMP({ head: "async ", type: "Promise<Desk>" })],
+  ["a read of what it gives starts one", STAMP({ get: "void mark(shelf);", use: "marked.db.size();" })],
+  ["the closure is started after it", STAMP({ insert: "await mark(shelf); return 1;", use: "void marked.db.insert({});" })],
+];
+const STAMPED_NONE: readonly Row[] = [
+  ["it only makes them", STAMP(), TOOLS],
+  ["it asks what the value is before", STAMP({ last: `if (typeof value !== "function") return value; return value.bind(target);` })],
+  ["it is given another's", STAMP().replace(`stamped(desk, "ana")`, `stamped(stamped(desk, "ana"), "bo")`)],
+  ["it calls one that is over with it", STAMP({ body: `const sized = () => ["a", "b"].map((x) => x.length).length; if (sized() > 5) throw new Error("many");` })],
+  ["beside a call that is waited for later", STAMP({ use: "" }).replace(`const marked = stamped(desk, "ana");`, `const card = { at: "x" }; const p = (async () => { await null; return card.at; })(); const marked = stamped(desk, "ana"); await p;`)],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -135,6 +172,7 @@ describe.each([
   ["awaited", [...all("a call whose arguments wait", AWAITED, AWAITED_NONE), ...all("an object by another name", NAMED, NAMED_NONE)]],
   ["made", [...all("a callback that gives a value", CALLBACKS, CALLBACKS_NONE), ...all("a file outside of the app", OUTSIDE, OUTSIDE_NONE), ...all("what is made", MADE, MADE_NONE)]],
   ["members", all("a member that came by another object", MEMBERS, MEMBERS_NONE)],
+  ["stamped", all("a function that makes others", STAMPED, STAMPED_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;

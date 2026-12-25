@@ -656,7 +656,7 @@ export class Races {
     return [...out.filter((x) => this.goesOn(x)), ...(first < 0 ? [] : after.slice(first))];
   }
   /** Whether it does anything after a wait: what it does before that is done by then, in Convex too. */
-  private readonly goesOn = kept((x: ts.Node): boolean => this.mayGoOn(x));
+  private readonly goesOn = kept((x: ts.Node): boolean => !this.db.isOverWithIt(x) && this.mayGoOn(x));
   private mayGoOn(x: ts.Node, left?: Left): boolean {
     const seen = new Set<ts.Node>([x]);
     for (const y of seen) {
@@ -697,12 +697,15 @@ export class Races {
       const isCall = ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isTaggedTemplateExpression(x);
       const isLate = isCall ? this.db.isLate(x) : undefined;
       if (isLate !== undefined) return isLate;
+      // (`const own = stamped(ctx)`, that only makes functions: these are asked where they are called.)
+      if (isCall && this.db.isOverWithIt(x, x === n ? this.leftOf(x).over : undefined)) return false;
       const { runs } = x === n ? this.leftOf(x) : { runs: this.db.runsOf(x) };
       if (runs.open.length || (isCall && this.db.isThenable(x))) return true;
       // (`ids.forEach(mark)`: what each gives is dropped.)
       if (ts.isCallExpression(x) && this.a.functionOf(skipOuter(x.expression)) === undefined && x.arguments.some((y) => !isFnNode(skipOuter(y)) && this.db.runBy(y)?.some(isAsync))) return true;
       for (const b of bodiesOf(runs)) seen.add(b);
       if (ts.isCallExpression(x) || ts.isNewExpression(x)) for (const y of x.arguments ?? []) for (const f of this.db.functionsOf(y) ?? []) if (f.body) seen.add(f.body);
+      for (const f of this.db.trapsOf(x)) if (f.body) seen.add(f.body);
       return false;
     };
     for (const b of seen) {
