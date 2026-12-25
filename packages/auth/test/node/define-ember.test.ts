@@ -2,11 +2,14 @@
  * `defineAuth`'s `ember.passwordRules` / `ember.hiddenUserFields` / `ember.fetchTimeoutMs`: validation, static settings,
  * the hidden rule; and the genericOAuth plugin as `resolveAuthOptions` hands it to Better Auth (`generic-oauth.ts`).
  */
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import type { BetterAuthPlugin } from "better-auth";
+import { organization } from "better-auth/plugins";
 import { authReplicaSpec, authStaticSettings, authTablesManifest, defineAuth, userJournalDDL } from "../../src/index.ts";
 import { sameStaticSettings } from "../../src/settings.ts";
 import { codegenOptions } from "../../src/codegen.ts";
+import { schemaDDL } from "../../src/ddl.ts";
 import { resolveAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions, strictSessionRequest } from "../../src/options.ts";
 
@@ -103,6 +106,24 @@ describe("defineAuth: ember.hiddenUserFields", () => {
     const hidden = userJournalDDL(options, new Set(["vaultSecret"])).join("\n");
     expect(hidden).not.toContain("vaultSecret");
     expect(hidden).toContain("'email'");
+  });
+
+  it("the user journal's delete row has an id it refers to as text, also an integer one (#765)", () => {
+    const deleted = (serial: boolean) => {
+      const options = codegenOptions(defineAuth({
+        ...(serial ? { advanced: { database: { generateId: "serial" as const } } } : {}),
+        user: { additionalFields: { homeOrg: { type: "string", required: false, references: { model: "organization", field: "id" } }, age: { type: "number", required: false } } },
+        plugins: [organization()],
+      }));
+      const db = new DatabaseSync(":memory:");
+      for (const s of [...[schemaDDL(options)].flat(), ...userJournalDDL(options)]) db.exec(s);
+      db.exec(`INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES ('5', 'Synthetic', 's', '2026-01-01T00:00:00.000Z')`);
+      for (const [id, org] of [["7", "'5'"], ["8", "NULL"]]) db.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt", "homeOrg", "age") VALUES ('${id}', 'Synthetic', '${id}@example.test', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ${org}, 40)`);
+      db.exec(`DELETE FROM "user"`);
+      return db.prepare(`SELECT "data" FROM "_ember_user_journal" WHERE "event" = 'delete' ORDER BY "user_id"`).all().map((r) => { const { homeOrg, age } = JSON.parse(String(r.data)) as Record<string, unknown>; return [homeOrg, age]; });
+    };
+    expect(deleted(true)).toEqual([["5", 40], [null, 40]]);
+    expect(deleted(false)).toEqual(deleted(true));
   });
 });
 

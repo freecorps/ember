@@ -32,6 +32,7 @@ declare namespace Cloudflare {
     AUTH_SESSIONS_TWO: DurableObjectNamespace;
     AUTH_SUBS_ONE: DurableObjectNamespace;
     AUTH_SUBS_FOUR: DurableObjectNamespace;
+    AUTH_SUBS_SERIAL: DurableObjectNamespace;
     AUTH_HIDES_SYNC: DurableObjectNamespace;
     AUTH_HIDES_REPLICAS: DurableObjectNamespace;
     AUTH_HIDES_FOUR: DurableObjectNamespace;

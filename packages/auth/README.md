@@ -268,6 +268,8 @@ export const rename = mutation({
   organization's shard (`org:<id>`) writes that organization's rows, and another's answer `NotFound`. A user's shard
   writes that user's, once you name its kind in `ember.commands.userShard`. Every other shard is refused.
 - **Check the caller yourself.** A command has its shard's authority, not the caller's.
+- **An id is text**, here and in the `auth:*` tables, also with Better Auth's integer ids (`generateId: "serial"`): `"5"`,
+  never `5`. With those the database draws the id, so neither this nor `ctx.authAdmin` can `create`: use Better Auth's API.
 - **It is a raw write.** `member.delete` leaves the user's `teamMember` rows, which Better Auth's own endpoint also
   deletes: delete those too, or the user is back in their teams if they are added again.
 

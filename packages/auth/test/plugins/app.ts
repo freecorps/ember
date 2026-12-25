@@ -8,6 +8,8 @@ export const schema = defineSchema({
     profiles: defineTable({ userId: v.string(), event: v.string(), key: v.string(), fields: v.array(v.string()), user: v.any() }).index("by_user", ["userId"]),
     // What the trigger on `auth:subscription` saw (#235, `subscriptions.test.ts`).
     subscriptionLog: defineTable({ reference: v.string(), change: v.any() }),
+    // What the trigger on `auth:member` saw (#765, `serial-ids.test.ts`).
+    memberLog: defineTable({ change: v.any() }),
     // Auth commands (#235, `commands.test.ts`): one row per run of `commandDone`, a command's `onComplete`.
     // Session events (#235, `session-events.test.ts`), as the subscriber got them.
     sessionEvents: defineTable({ userId: v.string(), event: v.any() }).index("by_user", ["userId"]),
@@ -38,6 +40,24 @@ export const sessionEvents = query({
 export const subscriptions = query({
   args: {},
   handler: (ctx) => ({ rows: ctx.db.query("auth:subscription" as never).collect() as unknown[], log: ctx.db.query("subscriptionLog").collect().map((r) => r.change as unknown) }),
+});
+
+/** What an organization's shard holds of its organization's rows, and what the trigger on its members saw (#765, `serial-ids.test.ts`). */
+export const organizationCopies = query({
+  args: {},
+  handler: (ctx) => ({
+    ...Object.fromEntries(["organization", "member", "invitation", "team", "teamMember", "user"].map((m) => [m, ctx.db.query(`auth:${m}` as never).collect() as unknown[]])),
+    log: ctx.db.query("memberLog").collect().map((r) => r.change as unknown),
+  }),
+});
+/** The organization's members as an app looks them up: by the id of another copy. */
+export const membersOf = query({
+  args: { organizationId: v.string(), userId: v.string() },
+  handler: (ctx, { organizationId, userId }) => {
+    type Rows = { withIndex(name: string, of: (q: { eq(f: string, v: string): unknown }) => unknown): { collect(): unknown[] } };
+    const rows = (table: string) => ctx.db.query(table as never) as unknown as Rows;
+    return { members: rows("auth:member").withIndex("by_organizationId", (q) => q.eq("organizationId", organizationId)).collect(), users: rows("auth:user").withIndex("by_source_id", (q) => q.eq("id", userId)).collect() };
+  },
 });
 
 /** `authOutbox()`'s default target (`internal.users.sync`). */
