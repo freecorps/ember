@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../../vitest.shared.mjs";
 import { samlify } from "../vitest.config.ts";
 
 /**
@@ -13,6 +13,7 @@ export default defineConfig({
   plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: { PRUNE_BENCH_RUNS: process.env.PRUNE_BENCH_RUNS ?? "3", ORG_BENCH_RUNS: process.env.ORG_BENCH_RUNS ?? "3" } } })],
   resolve: { ...workerdSourceResolve.resolve, alias: { samlify } },
   test: {
+    ...workerdTest,
     root: new URL("..", import.meta.url).pathname,
     include: [process.env.AUTH_BENCH ?? "bench/refresh-prune.ts"],
     testTimeout: 1_800_000,

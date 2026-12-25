@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { buildSync } from "esbuild";
 import { defineConfig } from "vitest/config";
-import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.shared.mjs";
+import { weightedShardSequencer, workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 // Recorded durations (seconds, including cold-import cost for isolated files) so `--shard=1/2` / `2/2` stay balanced.
 const AUTH_WEIGHTS: Record<string, number> = {
@@ -94,6 +94,7 @@ export const samlify = bundleSamlify();
 export default defineConfig({
   ...workerdSourceResolve,
   test: {
+    ...workerdTest,
     testTimeout: 60_000,
     hookTimeout: 60_000,
     fileParallelism: false,

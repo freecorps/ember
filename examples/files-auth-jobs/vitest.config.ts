@@ -1,6 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
-import { workerdSourceResolve } from "../../vitest.shared.mjs";
+import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 // Files that assert exact empty-DB counts in the Auth DO or `global:main` and therefore require a fresh isolate; and the
 // multi-shard Auth (#217 c5b2), on its own.
@@ -19,6 +19,7 @@ export default defineConfig({
     }),
   ],
   test: {
+    ...workerdTest,
     testTimeout: 30_000,
     hookTimeout: 30_000,
     fileParallelism: false,
