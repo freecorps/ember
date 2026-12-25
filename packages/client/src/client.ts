@@ -757,6 +757,9 @@ const LOADING: QuerySnapshot = snapOf("loading");
 
 const OPEN = 1;
 
+/** A query is never answered as anyone but who asked it. */
+const notSent = () => new EmberError("identity_changed", "the signed-in identity changed before the query was sent");
+
 function randomId(random: () => number, len = 16): string {
   const c = typeof crypto !== "undefined" ? (crypto as Crypto) : undefined;
   if (c?.randomUUID && random === Math.random) return c.randomUUID().replace(/-/g, "").slice(0, len);
@@ -1677,7 +1680,7 @@ export class EmberClient {
     const switched = this.answeredAs !== undefined && this.answeredAs !== owner;
     this.answeredAs = owner;
     // setAuth emits once, at its end (and told plugins of a sign-out itself)
-    if (switched && !this.settingAuth) this.emitIdentityChange(id ? "identityChanged" : "authExpired");
+    const tell = () => switched && !this.settingAuth && this.emitIdentityChange(id ? "identityChanged" : "authExpired");
     if (this.serializedOwner === undefined) this.serializedOwner = owner;
     else if (this.serializedOwner !== owner) this.serializedOwner = null;
     for (const [key, h] of this.hydrated) {
@@ -1689,6 +1692,7 @@ export class EmberClient {
     this.storedCurrent = true;
     const prev = this.storedIdentity;
     if (prev === id || (prev && id && prev.subject === id.subject && prev.issuer === id.issuer)) {
+      tell();
       // A replaced source answered (maybe after a failed fetch) for the same user: local reads were suspended until it
       // said who it is (a failed one read nothing); they start again. A plain refresh did not suspend them: nothing.
       if (suspended) this.rereadLocal();
@@ -1696,9 +1700,11 @@ export class EmberClient {
       return;
     }
     this.storedIdentity = id;
-    this.dropValues((s) => !!s.owner?.identity && s.owner.key !== owner);
     // The same fetcher now answers for someone else (or for nobody): what waits out its grace was not theirs.
     this.identityChanged(!!prev);
+    // (After it: a query asked by a listener is the new identity's.)
+    tell();
+    this.dropValues((s) => !!s.owner?.identity && s.owner.key !== owner);
     // A local value read for the previous identity is not this one's: read again (or nothing) under the new one.
     this.rereadLocal();
     // (Last: it calls the listeners, and nothing of the user before may be left.)
@@ -3153,9 +3159,12 @@ export class EmberClient {
   private async post(kind: "query" | "mutation" | "action", payload: string, path: string = kind, by?: Asker): Promise<HttpAnswer> {
     if (!this.fetchImpl) throw new EmberError("no_fetch", "no fetch implementation available");
     const gen = this.authGen;
+    // Who a query is asked as (null: nobody knows yet).
+    const asked = this.tokenKnown ? this.identityGen : null;
     let token = await this.httpToken(!!by);
     // Whoever the call runs as: a 401 is retried only for them (a renewed JWT), never as someone the fetcher now answers for.
     const idGen = this.identityGen;
+    if (!by && asked !== null && asked !== idGen) throw notSent();
     const url = `${this.httpBase}/api/${path}`;
     // An answer that is not Ember's (a redirect, a proxy's, one cut short) says nothing of what ran.
     const bad = (why: string) => new EmberError("bad_response", why, undefined, kind === "query" ? {} : { outcome: "unknown" });
@@ -3251,7 +3260,7 @@ export class EmberClient {
   private flushQueries(shard: string): void {
     const current = (i: QueuedQuery) => {
       if (i.authGen === this.authGen && (i.identityGen === null || i.identityGen === this.identityGen)) return true;
-      i.reject(new EmberError("identity_changed", "the signed-in identity changed before the query was sent"));
+      i.reject(notSent());
       return false;
     };
     const items = (this.queryQueue.get(shard) ?? []).filter(current);
