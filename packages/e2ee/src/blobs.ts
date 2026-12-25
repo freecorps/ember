@@ -274,6 +274,11 @@ export class E2eeBlobs {
     return stored;
   }
 
+  /** @internal What a call was made of. */
+  open(e2ee: E2eeClient, record: PendingMutationRecord): Promise<E2eeRefusedCall> {
+    return open(e2ee, record);
+  }
+
   /** @internal The mids of the refused calls among the stored ones: the app is told of each, once in a session. */
   kept(e2ee: E2eeClient, at: E2eeKeptCalls, records: readonly PendingMutationRecord[]): Set<string> {
     const marked = records.filter((r) => (r as Marked).e2eeRefused);

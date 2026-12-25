@@ -765,6 +765,10 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   never written): sealed again under a fresh id (`E2eeClient.resealFreshId`, only as the E2EE identity that sealed it,
   always sealed whatever the policy allows now). An exact id that exists (`slot` absent: the mutation may have run) and
   an id the app gave are never retried.
+  A restored call waits on disk until its own org is unlocked, in this session or a later one (never unlocked again: it stays
+  there, and the app is not told). With several tabs on one storage it runs once (Web Locks). Two edits of a document
+  arrive in the order they were made; one that opens only after a later one has gone is not sent, and
+  `onRefused(record, E2eePolicyRefused { superseded }, { args })` gives the app what it was made of.
   One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
   (`E2eePolicyRefused { epoch }`). After a server refusal it did not happen; dropped at LOAD it is an unknown outcome
   (it may have been sent and run, same `mid`, before a crash): reconcile before calling again. A mutation called in this session and refused that way

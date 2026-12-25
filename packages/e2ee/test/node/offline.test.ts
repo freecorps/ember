@@ -463,8 +463,8 @@ describe("e2eeRestoredMutations: identity, a lagging verification, a storage tha
 
   it("the park itself fails: the refused record stays on disk (its removal held), and goes once the new one is sent", async () => {
     const x = await refusedSetup();
-    const inner = x.storage.persistPending;
     const real = (x as { backend: MemoryBackend }).backend;
+    const inner = memoryStorage({ schema, backend: real, queries: {} }).persistPending;
     // A storage whose next put fails (quota): the parked copy is not stored.
     const failing = e2eeOfflineStorage(
       {
