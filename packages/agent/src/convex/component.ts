@@ -186,15 +186,8 @@ function rowOf({ message: given, status, text: _, usage: used, model, provider, 
   };
 }
 type At = { order: number; stepOrder: number };
-type StepOf = { _id: string; calls: readonly string[] };
-/** The last of `steps` that made every call that a tool message has a result of: the main entry gives the model the two together. */
-const answeredBy = (row: { role: string; parts: Row["parts"] }, steps: readonly StepOf[]): string | undefined => {
-  const ids = row.role === "tool" ? resultsOf(row) : [];
-  return ids.length ? steps.findLast((s) => ids.every((id) => s.calls.includes(id)))?._id : undefined;
-};
-/** `steps`: those that the message may have the results of, the last one last. */
-function insertRow(ctx: Ctx, t: Row["thread"], at: At, { row, details }: ReturnType<typeof rowOf>, link: Link, steps: readonly StepOf[] = []): MessageDoc {
-  const saved = ctx.db.get(ctx.db.insert("messages", defined({ thread: t, ...at, ...row, runId: linked(link), answers: answeredBy(row, steps) })))!;
+function insertRow(ctx: Ctx, t: Row["thread"], at: At, { row, details }: ReturnType<typeof rowOf>, link: Link): MessageDoc {
+  const saved = ctx.db.get(ctx.db.insert("messages", defined({ thread: t, ...at, ...row, runId: linked(link) })))!;
   writeDetails(ctx, saved, details, false);
   return docOf(ctx, saved, details);
 }
@@ -211,7 +204,6 @@ function save(ctx: Ctx, a: SaveArgs): { messages: MessageDoc[]; at: At } {
   let order = -1;
   let step = -1;
   let failure: string | undefined;
-  const steps: StepOf[] = [];
   if (a.order === "next") order = ++lastOrder;
   else if (a.order !== undefined) {
     order = a.order;
@@ -222,13 +214,9 @@ function save(ctx: Ctx, a: SaveArgs): { messages: MessageDoc[]; at: At } {
     if (STATUS[prompt.status] === "failed") failure = prompt.error ?? "The prompt message failed";
     order = prompt.order;
     step = lastOf(ctx, t._id, order)!.stepOrder;
-    steps.push({ _id: prompt._id, calls: callsOf(prompt) });
   } else if (a.messages[0]?.message.role !== "user") {
     const last = lastOf(ctx, t._id);
-    if (last) {
-      [order, step] = [last.order, last.stepOrder];
-      steps.push({ _id: last._id, calls: callsOf(last) });
-    }
+    if (last) [order, step] = [last.order, last.stepOrder];
   }
   let usage = t.usage;
   const messages = a.messages.map((given, i) => {
@@ -236,9 +224,7 @@ function save(ctx: Ctx, a: SaveArgs): { messages: MessageDoc[]; at: At } {
     else [order, step] = [Math.max(order, 0), step + 1];
     const x = rowOf(given, who, failure);
     if (x.usage) usage = main.addUsage(usage, x.usage);
-    const saved = insertRow(ctx, t._id, { order, stepOrder: step }, x, { to: a.promptMessageId }, steps);
-    steps.push({ _id: saved._id, calls: callsOf(x.row) });
-    return saved;
+    return insertRow(ctx, t._id, { order, stepOrder: step }, x, { to: a.promptMessageId });
   });
   ctx.db.patch(t._id, { lastOrder: Math.max(lastOrder, order), updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
   return { messages, at: { order, stepOrder: step } };
@@ -261,8 +247,8 @@ function openFirst(ctx: Ctx, t: Row["thread"], at: At, who: Who, link: Link, str
   const runId = linked({ ...link, stream: s?.name })!;
   return { pending: openStep(ctx, t, at, who, runId, s?.id), runId, ...(s ? { streamId: s.id } : {}) };
 }
-const callsOf = (m: Pick<Row, "parts">) => m.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
-const resultsOf = (m: Pick<Row, "parts">) => m.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
+const callsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
+const resultsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
 /** The content of a row, for its parts: no URL of a file. */
 const contentOf = (ctx: ReadCtx, m: Row) => joinContent(m.role, m.parts, detailsOf(ctx, m)?.content, () => null);
 type Decision = { type: string; approvalId: string; approved: boolean };
@@ -882,12 +868,7 @@ const functions = {
           messages.push(docOf(ctx, row, given[0].details));
         }
         let step = given.length > messages.length || a.next ? (lastOf(ctx, t._id, a.order)?.stepOrder ?? -1) : 0;
-        const steps = messages.map((y, i): StepOf => ({ _id: y._id, calls: callsOf(given[i]!.row) }));
-        for (const x of given.slice(messages.length)) {
-          const saved = insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x, a.next ? { ...link, stream: undefined } : link, steps);
-          messages.push(saved);
-          steps.push({ _id: saved._id, calls: callsOf(x.row) });
-        }
+        for (const x of given.slice(messages.length)) messages.push(insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x, a.next ? { ...link, stream: undefined } : link));
         const usage = given.reduce((sum, x) => (x.usage ? main.addUsage(sum, x.usage) : sum), t.usage);
         ctx.db.patch(t._id, { updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
         return { messages, pending: a.next ? openStep(ctx, t._id, { order: a.order, stepOrder: step + 1 }, who, a.runId) : null };
@@ -1046,12 +1027,12 @@ const functions = {
       handler: (ctx, a): string => {
         const m = message(ctx, a.messageId)!;
         const saying = (content: unknown[]) => storedMessage({ role: "tool", content } as unknown as Message);
-        if (a.own) return insertRow(ctx, m.thread, { order: m.order, stepOrder: placeOfResult(ctx, m, a) }, rowOf({ message: saying([a.part]) } as MessageWithMetadata, m), { to: linkOf(m).to || a.requestId }, [{ _id: a.requestId, calls: [a.part.toolCallId] }])._id;
+        if (a.own) return insertRow(ctx, m.thread, { order: m.order, stepOrder: placeOfResult(ctx, m, a) }, rowOf({ message: saying([a.part]) } as MessageWithMetadata, m), { to: linkOf(m).to || a.requestId })._id;
         const content = contentOf(ctx, m) as unknown as ResultPart[];
         const at = content.findIndex((p) => p.type === "tool-result" && p.toolCallId === a.part.toolCallId);
         const { parts, overlay } = splitContent(saying(at < 0 ? [...content, a.part] : content.with(at, a.part as ResultPart)));
         const { fields } = detailsOf(ctx, m) ?? {};
-        ctx.db.patch(m._id, { parts, text: main.textOf(parts), answers: a.requestId });
+        ctx.db.patch(m._id, { parts, text: main.textOf(parts) });
         writeDetails(ctx, ctx.db.get(m._id)!, { ...(overlay ? { content: overlay } : {}), ...(fields ? { fields } : {}) });
         return m._id;
       },

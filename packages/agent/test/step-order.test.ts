@@ -175,44 +175,31 @@ describe("what the model is given of a prompt with two replies", () => {
     ]);
   });
 
-  test("rows from before `answers`: the step right before, never one of two", () => {
+  test("rows from before `answers` are given as they are; a step with no result in either kind of row loses its calls", () => {
     const h = harness({ schema, functions, app });
     const threadId = h.mutate("chat:createThread", {}) as string;
-    // One reply after the other, with the same id in each: nothing is lost.
+    // One reply after the other, with the same id in each.
     for (const name of ["a", "b"]) for (const _ of reply(h, name, () => send(h, threadId, name === "a" ? "hi" : undefined), undefined, [], "lookup:0"));
     h.driver.exec(`UPDATE "agent$messages" SET "answers" = NULL`);
     expect(windows(h, threadId, [20])).toEqual([["user: hi", ...exchange("lookup:0", "a"), "assistant: a", ...exchange("lookup:0", "b"), "assistant: b", "user: and now?"]]);
-    // The bug of #637 put both on one step: nothing says whose the results are.
-    h.driver.exec(`UPDATE "agent$messages" SET "stepOrder" = "stepOrder" - 3 WHERE "stepOrder" > 3 AND "order" = 0`);
+    h.driver.exec(`UPDATE "agent$messages" SET "status" = 'aborted' WHERE "role" = 'tool'`);
     expect(windows(h, threadId, [20])[0]!.filter((x) => !x.startsWith("user"))).toEqual(["assistant: a", "assistant: b"]);
   });
 
-  test("messages the app saved: a call keeps its result, in one message or in the next ones; a call without one goes alone", () => {
+  test("messages the app saved are given as they are, beside two replies that took turns", () => {
     const h = harness({ schema, functions, app });
     const threadId = h.mutate("chat:createThread", {}) as string;
     const call = (toolCallId: string, of: string): Part => ({ type: "tool-call", toolCallId, args: { of } });
     const result = (toolCallId: string, of: string): Part => ({ type: "tool-result", toolCallId, result: `of ${of}` });
     save(h, threadId, "user", [{ type: "text", text: "hi" }]);
     save(h, threadId, "assistant", [call("0", "own"), result("0", "own"), { type: "text", text: "done" }]);
-    save(h, threadId, "assistant", [call("0", "x"), call("1", "y"), call("2", "z")]);
-    save(h, threadId, "tool", [result("0", "x")]);
-    save(h, threadId, "tool", [result("2", "z"), result("3", "nobody")]);
-    save(h, threadId, "assistant", [call("9", "late")]);
+    save(h, threadId, "assistant", [call("0", "x"), call("1", "y")]);
     save(h, threadId, "user", [{ type: "text", text: "wait" }]);
-    save(h, threadId, "tool", [result("9", "late")]);
-    save(h, threadId, "assistant", [call("5", "never")]);
-    save(h, threadId, "tool", [result("6", "nobody")]);
+    save(h, threadId, "tool", [result("0", "x")]);
+    const runs = { a: reply(h, "a", () => send(h, threadId, "go on"), undefined, [], "0"), b: reply(h, "b", () => send(h, threadId), undefined, [], "0") };
+    for (const who of "ababababab") runs[who as "a" | "b"].next();
     expect(windows(h, threadId, [20])).toEqual([
-      [
-        "user: hi",
-        "assistant: call 0 of own, result 0 of own, done",
-        "assistant: call 0 of x, call 2 of z",
-        "tool: result 0 of x",
-        "tool: result 2 of z",
-        ...exchange("9", "late"),
-        "user: wait",
-        "user: and now?",
-      ],
+      ["user: hi", "assistant: call 0 of own, result 0 of own, done", "assistant: call 0 of x, call 1 of y", "user: wait", "tool: result 0 of x", "user: go on", ...exchange("0", "a"), ...exchange("0", "b"), "assistant: a", "assistant: b", "user: and now?"],
     ]);
   });
 });
