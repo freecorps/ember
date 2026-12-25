@@ -165,7 +165,8 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   has the calls and what differs from Convex's). The app's functions then have `ctx.authCommands` and `ctx.authAdmin`: a
   command is applied by `finishAllScheduledFunctions`, or, once a timer has fired, by
   `finishInProgressScheduledFunctions`, as a function scheduled for now is. Without `register(t)`, `ctx.authAdmin` is an
-  error, and so are those two calls while a command waits.
+  error, and so are those two calls while a command waits; what a command may be named by is still what the `ember.shards`
+  of the suite's `ember/auth.config.ts` allows, and with no such file among the modules `ctx.authCommands` is an error too.
 - `finishAllScheduledFunctions` ends with the rows of `.replicated()` tables in every shard of the test.
 - Not supported, each with an error that says what to do: `transactionLimits` other than `false` (Ember's own limits always
   hold: `limits` changes them), `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or

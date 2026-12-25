@@ -127,8 +127,8 @@ export interface CreateEngineOptions {
   shardName?: () => string | null | undefined;
   /** The secrets `ctx.tokens.mint` signs with (`tokenKeys`), read at each use. Without it, `mint` throws `TokenSecretMissing`. */
   tokens?: () => TokenKeys;
-  /** The app's Auth shards (`ember.shards`, default 1): `ctx.authCommands` routes each command at insert (#235, §4.2). */
-  authShards?: number;
+  /** The app's Auth shards (`ember.shards`, default 1): `ctx.authCommands` routes each command at insert (#235, §4.2). A function is asked then. */
+  authShards?: number | (() => number);
   /**
    * The deploy's `--allow-e2ee-*` flags (`EMBER_E2EE_ALLOW`, `parseE2eeAllow`): `.e2ee()` refusals `migrate()` relaxes,
    * only while the schema being migrated to is `version` (the allowance never carries over to another schema).
@@ -820,7 +820,7 @@ class EngineImpl implements Engine {
   private readonly e2eeAllow: CreateEngineOptions["e2eeAllow"];
   private readonly scopes: ComponentScopes;
   private readonly shardName: () => string | null | undefined;
-  private readonly authShards: number;
+  private readonly authShards: () => number;
   private readonly tokenKeys: () => TokenKeys;
   /** Physical table -> its triggers (app tables only). */
   private readonly triggers: ReadonlyMap<string, readonly TriggerFn[]>;
@@ -850,7 +850,8 @@ class EngineImpl implements Engine {
     this.limits = Object.freeze({ ...DEFAULT_LIMITS, ...checkLimits(o.limits, "createEngine") });
     this.storageOpts = { shard: () => null, ...o.storage };
     this.shardName = o.shardName ?? (() => this.storageOpts.shard());
-    this.authShards = o.authShards ?? 1;
+    const authShards = o.authShards ?? 1;
+    this.authShards = typeof authShards === "function" ? authShards : () => authShards;
     this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
     this.jobs = o.scheduledFunctions;
     this.operatorCheck = { occupied: () => this.occupied(), ...(o.anyOperatorToken ? { anyToken: true } : {}) };
@@ -2679,7 +2680,7 @@ class EngineImpl implements Engine {
       // A shard that does not know its name yet refuses a keyed command (`prepareAuthCommand`).
       source: this.shardName() ?? "",
       now: st.now,
-      shards: this.authShards,
+      shards: this.authShards(),
       resolveOnComplete: (ref) => this.onCompleteName(scope, ref),
       insert: (c, onComplete) => this.insertAuthCommand(st, c, onComplete),
       warnNotRoutable: (c, why) => this.warnNotRoutable(c, why),

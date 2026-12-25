@@ -23,8 +23,8 @@ export interface AuthRun {
 }
 /** What `emberTest` asks of the Better Auth of a `convexTest`. */
 export interface AuthHost {
-  /** The app's Auth shards. */
-  shards: number;
+  /** The app's Auth shards. Throws when nobody knows, so that the command of who asks is refused. */
+  shards(): number;
   /** A transaction of this shard committed: it may have written commands (`ctx.authCommands`). */
   committed(shard: string): void;
   /** `ctx.authAdmin` of an action in `shard`. */

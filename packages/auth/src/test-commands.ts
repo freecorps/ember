@@ -1,12 +1,12 @@
 /**
  * The Auth DO of a test (`./test-auth.ts`) as `ctx.authCommands` and `ctx.authAdmin` find it (#242): Better Auth itself over the
  * test's database, with the app's plugins and database hooks, and the Auth DO's own applier (`./commands.ts`). Made at the
- * first command or read, since a suite may have none.
+ * first command or read, since a suite may have none; with several Auth shards, one for each that is called (`./test-shards.ts`).
  */
 import type { DatabaseSync } from "node:sqlite";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { doSqliteAdapter, type SqlExecutor } from "./adapter.ts";
-import { createCommandApplier, type AuthCommandIn, type AuthCommandOut, type AuthReadIn, type AuthReadOut, type CommandContext } from "./commands.ts";
+import { COMMAND_DEADLINE_MS, createCommandApplier, type AuthCommandIn, type AuthCommandOut, type AuthReadIn, type AuthReadOut, type CommandContext } from "./commands.ts";
 import type { SqlLike } from "./ddl.ts";
 import { assertShardable, type EmberAuthConfig } from "./define.ts";
 import { hiddenUserFieldsOf } from "./hidden.ts";
@@ -15,7 +15,8 @@ import { resolveAuthOptions } from "./options.ts";
 import { captureDatabaseHooks } from "./plugin-hooks.ts";
 import { isAuthShardCount } from "./routing.ts";
 import { stringEnv } from "./settings.ts";
-import { testShards } from "./test-shards.ts";
+import { testLimit } from "./test-limits.ts";
+import { type TestShard, testShards } from "./test-shards.ts";
 
 /** What the runtime sends to (`EmberAuthHook.commands`). */
 export interface TestCommands {
@@ -31,7 +32,6 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
   const n = o.shards ?? config.ember?.shards ?? 1;
   if (!isAuthShardCount(n)) throw new Error(`convexTest: authShards must be a power of two from 1 to 64 (got ${String(n)})`);
   if (n > 1) assertShardable(config);
-  const shards = n > 1 ? testShards({ n, sql, options: o.options }) : undefined;
 
   let open = 0;
   /** A transaction of its own, or, inside one, a part of it that rolls back alone. */
@@ -77,7 +77,8 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
     },
   };
 
-  const start = () => {
+  const bounded = testLimit(COMMAND_DEADLINE_MS, "the command is undone, and tried again,");
+  const start = (shard: TestShard | undefined) => {
     // Read before any plugin starts, as the Auth DO does.
     const shown = shownFields(config, false);
     const options = resolveAuthOptions(config, {
@@ -85,8 +86,8 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
       secret: stringEnv(env, "EMBER_AUTH_SECRET") ?? stringEnv(env, "BETTER_AUTH_SECRET") ?? "the secret of a test: nothing here is secret",
       ...(config.baseURL === undefined ? { baseURL: "http://localhost" } : {}),
       local: true,
-      database: doSqliteAdapter(executor, shards ? { placement: shards.placement, router: shards.router } : {}),
-      ...(shards ? { shards: shards.placement } : {}),
+      database: doSqliteAdapter(executor, shard?.adapter),
+      ...(shard ? { shards: shard.placement } : {}),
     });
     const hooks = captureDatabaseHooks(options);
     const auth = hooks.start(() => betterAuth(options));
@@ -96,7 +97,7 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
       return c as unknown as CommandContext;
     });
     context.catch(() => {});
-    return createCommandApplier({
+    const applier = createCommandApplier({
       sql: sql as unknown as SqlStorage,
       transaction,
       context: () => context,
@@ -104,16 +105,18 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
       hiddenUserFields: hiddenUserFieldsOf(config),
       ember: config.ember,
       now: o.now,
-      // Fake timers go far ahead of a hook that waits for nothing of theirs.
-      deadlineMs: Infinity,
-      ...(shards ? { shards: shards.commands } : {}),
+      bounded,
+      ...(shard ? { shards: shard.commands } : {}),
     });
+    return { applier, context };
   };
-  let applier: ReturnType<typeof start> | undefined;
-  const on = <R>(target: number, fn: (a: ReturnType<typeof start>) => Promise<R>): Promise<R> => {
-    const run = async () => fn((applier ??= start()));
-    return shards ? shards.as(target, run) : run();
+  const started = new Map<number, ReturnType<typeof start>>();
+  const on = (target: number) => {
+    let at = started.get(target);
+    if (!at) started.set(target, (at = start(shards?.make(target))));
+    return at;
   };
+  const shards = n > 1 ? testShards({ n, sql, options: o.options, now: o.now, start: async (k) => (await on(k).context) as unknown as { internalAdapter: object } }) : undefined;
 
   return {
     shards: n,
@@ -122,12 +125,12 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
     async apply(_env, target, source, batch) {
       const out: AuthCommandOut[] = [];
       for (const { key, ...command } of batch) {
-        const [answer] = await on((key && shards?.holder(key.kind, key.key)) ?? target, (a) => a.apply(source, [command]));
+        const [answer] = await on((key && shards?.holder(key.kind, key.key)) ?? target).applier.apply(source, [command]);
         out.push(answer!);
         if ("retry" in answer!) break;
       }
       return out;
     },
-    read: (_env, target, source, query) => on(target, (a) => a.read(source, query)),
+    read: async (_env, target, source, query) => on(target).applier.read(source, query),
   };
 }

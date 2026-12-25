@@ -15,6 +15,7 @@ import {
   unsafeRef,
   v,
   type ApiFromModules,
+  type MutationCtx,
 } from "@freecorps/ember-server";
 import { convexTest } from "../src/convex-test.ts";
 import { emberTest } from "../src/index.ts";
@@ -224,6 +225,20 @@ it("finishAllScheduledFunctions gives the shards the `.replicated()` rows, also 
   let calls = 0;
   await t.finishAllScheduledFunctions(() => void (calls++ && vi.runAllTimers()));
   expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly", "yearly", "daily", "weekly"]);
+});
+
+it("a job that a trigger on a `.replicated()` table schedules in the other shards runs", async () => {
+  vi.useFakeTimers();
+  const priced = defineTriggers({ prices: (ctx: MutationCtx, change: { newDoc: { plan: string } | null }) => void ctx.scheduler.runAfter(1000, unsafeRef<"mutation">("gym:add"), { name: `sells ${change.newDoc!.plan}` }) } as never);
+  const t = convexTest(schema, { gym }, { triggers: priced });
+  open.push(t);
+  const at = { shard: "gym:north" };
+  expect(await t.query(api.gym.classes, {}, at)).toEqual([]);
+  for (const plan of ["monthly", "yearly"]) {
+    await t.mutation(api.gym.price, { plan });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+  }
+  expect(await t.query(api.gym.classes, {}, at)).toEqual(["sells monthly", "sells yearly"]);
 });
 
 it("jobs scheduled after an await run, and those of a run that fails never do", async () => {
