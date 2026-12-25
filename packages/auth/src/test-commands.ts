@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { doSqliteAdapter, type SqlExecutor } from "./adapter.ts";
 import { COMMAND_DEADLINE_MS, createCommandApplier, type AuthCommandIn, type AuthCommandOut, type AuthReadIn, type AuthReadOut, type CommandContext } from "./commands.ts";
-import type { SqlLike } from "./ddl.ts";
+import { type SqlLike, usesNumericIds } from "./ddl.ts";
 import { assertShardable, type EmberAuthConfig } from "./define.ts";
 import { hiddenUserFieldsOf } from "./hidden.ts";
 import { hiddenByInit, shownFields } from "./init-fields.ts";
@@ -17,6 +17,7 @@ import { isAuthShardCount } from "./routing.ts";
 import { stringEnv } from "./settings.ts";
 import { testLimit } from "./test-limits.ts";
 import { type TestShard, testShards } from "./test-shards.ts";
+import { highestId } from "./test-store.ts";
 
 /** What the runtime sends to (`EmberAuthHook.commands`). */
 export interface TestCommands {
@@ -86,7 +87,8 @@ export function testCommands(o: { config: EmberAuthConfig; env: Record<string, u
       secret: stringEnv(env, "EMBER_AUTH_SECRET") ?? stringEnv(env, "BETTER_AUTH_SECRET") ?? "the secret of a test: nothing here is secret",
       ...(config.baseURL === undefined ? { baseURL: "http://localhost" } : {}),
       local: true,
-      database: doSqliteAdapter(executor, shard?.adapter),
+      // The rows that hooks write (several shards have no integer ids).
+      database: doSqliteAdapter(executor, shard?.adapter ?? (usesNumericIds(o.options) ? { rowidFloor: (table) => highestId(sql, table) } : undefined)),
       ...(shard ? { shards: shard.placement } : {}),
     });
     const hooks = captureDatabaseHooks(options);
