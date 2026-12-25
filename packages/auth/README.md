@@ -579,7 +579,9 @@ await t.finishAllScheduledFunctions(vi.runAllTimers); // applies the command, th
   `setTimeout` and `setInterval`: neither how far the test moves its clock, nor work without a timer. A hook that waits for
   nothing and does not end within 2 s of real time fails too, once the clock gets to the limit. With real timers nothing
   fails, since a slow machine is no failure: the console says so once, as it does when a test fakes or restores the timers
-  while a call runs.
+  while a call runs. Not followed, so that a hook may be late without a word: what `node:timers`, `timers/promises` and
+  `promisify(setTimeout)` give (they run in real time, where only the 2 s count), timers that a call finds real, then
+  faked, then real again, and an interval or several waits beside a longer timer once `vi.runAllTimers()` passed the limit.
 - **After `Unavailable` the hook goes on**, as in production, and the test's next call waits for its end. If it waits for a
   timer, the test has to move the clock there (`vi.runAllTimers()`, `vi.advanceTimersByTime(ms)`); the console says so
   after 2 s.

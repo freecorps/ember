@@ -197,6 +197,36 @@ describe.each([1, 4])("a hook that takes long, %i Auth shards", (authShards) => 
     expect(warned.mock.calls).toEqual([[expect.stringMatching(/member\.create waits, and is tried again: .*did not finish within its deadline/)]]);
   });
 
+  // What a timer's callback sets is the hook's too, though the test's clock runs it.
+  const poll = (ms: number) => new Promise<undefined>((go) => {
+    const turn = () => void ((ms -= 100) < 0 ? go(undefined) : setTimeout(turn, 100));
+    turn();
+  });
+  const guarded = () => new Promise<undefined>((go) => {
+    const guard = setTimeout(() => {}, 30_000);
+    setTimeout(() => (clearTimeout(guard), setTimeout(() => go(undefined), 300)), 300);
+  });
+  it.each<[string, () => Promise<undefined>, string, string]>([
+    ["a poll past both limits", () => poll(9_000), "failed: HookFailed", "Unavailable"],
+    ["two waits, together past both", () => new Promise((go) => setTimeout(() => setTimeout(() => go(undefined), 5_000), 5_000)), "failed: HookFailed", "Unavailable"],
+    ["a poll within both", () => poll(800), "done", "member"],
+    ["a guard cleared in a callback", guarded, "done", "member"],
+  ])("timers set in another's callback: %s", async (_, hook, command, admin) => {
+    mute("warn");
+    const w = start({}, { authShards });
+    const { id, bia } = await world(w);
+    onMember = hook;
+    await w.send([["member", "create", member(id, bia), told]], id);
+    await w.finish();
+    expect((await w.log(id)).at(-1)).toBe(command);
+    await leave(w, bia);
+    let answered: string | undefined;
+    void (w.admin(id, "member", "create", member(id, bia)) as Promise<{ role: string }>).then((m) => (answered = m.role), (e: { code: string }) => (answered = e.code));
+    for (; answered === undefined; await turn()) vi.advanceTimersByTime(100);
+    expect(answered).toBe(admin);
+    vi.runAllTimers();
+  });
+
   it("a call of ctx.authAdmin has 2 s: then it is Unavailable", async () => {
     const w = start({}, { authShards });
     const { id, bia } = await world(w);
