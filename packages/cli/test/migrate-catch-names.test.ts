@@ -252,12 +252,17 @@ const READS = (read: string, hook: string, more = "", tone = "") =>
     ["({ end: 1, seen: new Set<string>() })", "({ end: 1, last: 2, seen: new Set<string>(), ends: [2, 1] })"],
     ...(tone ? [["arm: string, tone: Tone): Promise<string> {\n  if", `arm: string, tone: ${tone}): Promise<string> {\n  if`] as const, ["measure(ctx, id, arm, tone)", `measure(ctx, id, arm, tone as unknown as ${tone})`] as const] : []),
   ]);
+/** What is changed is another one, which a function gives. */
+const MADE = (type: string, hook: string) =>
+  READS("tone.seen.has(id)", hook, `const madeOf = (): { of: ${type} } => ({ of: ${type.startsWith("Set") ? "new Set()" : "[]"} });`).replace("const tone = toneOf();", "const { of } = madeOf(); const tone = toneOf();");
 describe("the member that is read, and the one that is changed", () => {
   it.each([
     ["another one is changed", READS("tone.end", "tone.last = 1;")],
     ["another one is changed, of a name that says less", READS("tone.end", "(tone as { last: number }).last = 1;")],
     ["a list in it is sorted, and only a number is read", READS("tone.end", "tone.ends.sort();")],
     ["a list is sorted, and a `Set` is read", READS("tone.seen.has(id)", "tone.ends.sort();")],
+    ["a `Set` of numbers is changed, and one of texts is read", MADE("Set<number>", "of.add(1);")],
+    ["a list of texts is sorted, and a `Set` of texts is read", MADE("string[]", "of.sort();")],
     ["the same one is changed, of what has another type for it", READS("tone.end", "row.end = id;", "", "").replace("const tone = toneOf();", 'const id = "a"; const row: { end: string } = { end: "" }; const tone = toneOf();')],
   ])("converts where %s", (_, source) => {
     const { out, said } = migrate(source);
@@ -266,6 +271,7 @@ describe("the member that is read, and the one that is changed", () => {
   });
   it.each([
     ["the same one is changed", READS("tone.end", "tone.end = 1;")],
+    ["the same one is changed, by a name that may have been given another", READS("tone.end", "if (!tone) tone = toneOf(); tone.end = 1;").replace("const tone = toneOf();", "let tone = toneOf();")],
     ["the same one is changed, by a name that is then given another", READS("tone.end", "tone.end = 1; tone = toneOf();").replace("const tone = toneOf();", "let tone = toneOf();")],
     ["neither type is all of the other", READS("tone.end", "(tone as { end: number; last: number }).end = 1;", "", "{ end: number; ends: number[] }")],
     ["the load says that it is another type", READS("(tone as unknown as Tone).end", "tone.end = 1;", "", "{ name: string }")],
@@ -277,12 +283,16 @@ describe("the member that is read, and the one that is changed", () => {
     ["the name of what is read is worked out", READS('(tone as unknown as Record<string, number>)[["end"][0]!]', "tone.end = 1;")],
     ["the name of what is changed is worked out", READS("tone.end", '(tone as unknown as Record<string, number>)[["end"][0]!] = 1;')],
     ["all of it is copied", READS("Object.keys({ ...tone }).length", "tone.last = 1;")],
+    ["all of it is gone over, by a name that does not say which", READS("allOf(tone)", "tone.end = 1;", 'function allOf(of: { name: string }): string { let all = ""; for (const k in of) all += of[k as "name"]; return all; }', "{ name: string }")],
+    ["it is asked whether it has it", READS('String("at" in tone)', "tone.at = { end: 1 };")],
     ["all of it is written as a text", READS("JSON.stringify(tone)", "tone.end = 1;", "", "{ name: string }")],
     ["all of it is changed", READS("tone.end", "Object.assign(tone, { end: 5 });")],
     ["what is in it is changed", READS("tone.at!.end", "at.end = 1;").replace("const tone = toneOf();", "const at = { end: 5 }; const tone = { ...toneOf(), at };")],
     ["a list in it is sorted, and gone over", READS("[...tone.ends].join()", "tone.ends.sort();")],
     ["a list in it is sorted, and one of it is read", READS("tone.ends[0]", "tone.ends.sort();")],
     ["a list in it is sorted, and given to another", READS("new Set(tone.ends).size", "tone.ends.push(3);")],
+    ["a list in it is sorted, and gone over as if it were of another type", READS("joined(tone.ends as unknown as Iterable<string>)", "tone.ends.sort();", 'function joined(of: Iterable<string>): string { let all = ""; for (const x of of) all += x; return all; }')],
+    ["a list in it is longer, and only how long it is is read", READS("sizeOf(tone.ends)", "tone.ends.push(3);", "function sizeOf(of: { length: number }): number { return of.length; }")],
     ["a list in it is another", READS("tone.ends.length", "tone.ends = [];")],
   ])("stays async where %s", (_, source) => {
     const { out, said } = migrate(source);

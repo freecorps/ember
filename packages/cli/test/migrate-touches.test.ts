@@ -865,6 +865,40 @@ export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1,
   ])("where %s: stays not known", (_, files) => {
     expect(isSync(files)).toBe(false);
   });
+  /** The same row, which is read, given on, and changed before the list: no item changes it, and all that is asked is what a read of it runs. */
+  const before = ({ hold = 'const card = await cardOf(ctx, "docs:a");', seen = "", at = "shelfOf(card as unknown as Marks)", more = "" } = {}): Files => {
+    const files = one({ more });
+    const [from] = /export const f = [\s\S]*$/.exec(files["a.ts"]!)!;
+    return { ...files, "a.ts": files["a.ts"]!.replace(from, () => `export const f = query({ args: {}, handler: async (ctx) => { ${hold} ${seen} count(card); return await Promise.all([1, 2].map(async (n) => { ${WAIT} return [n, ${at}]; })); } });\n`) };
+  };
+  // (A `Bell` goes by a type that no row has, and has all that a `Held` says of its member.)
+  const BELL = `type Bell = { shelf: string; ring: number };
+type Held = { _id: string; at?: { shelf: string } };
+const bellOf = (): Bell => new Proxy<Bell>({ shelf: "a", ring: 1 }, ${GET});`;
+  const CARDS = 'const cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; const card = cards[0]!; count(cards);';
+  const FIRST = "cards[0] = bellOf() as unknown as Card;";
+  it.each<[string, Files]>([
+    ["", before()],
+    [", and a `Proxy` goes by a type that no row has", before({ more: BELL })],
+  ])("a row is read before the list%s: no `Proxy` is one", async (_, files) => {
+    expect(isSync(files)).toBe(true);
+    const rows = { docs: [{ _id: "docs:a", _creationTime: 0, body: "a", shelf: "shelf a" }] };
+    const answer = await runConvex(signedIn(load(files["a.ts"]!, "f"), false), {}, rows);
+    expect(answer).toEqual({ value: [[1, "shelf a"], [2, "shelf a"]], rows: expect.anything() });
+    expect(runEmber(signedIn(load(migrateFiles(files).outputs["a.ts"]!, "f"), false), {}, rows)).toEqual(answer);
+  });
+  it.each<[string, Files]>([
+    ["it is given an accessor", before({ seen: 'Object.defineProperty(card, "shelf", { get: () => "x" });' })],
+    ["it is given one by who has it", before({ more: 'const mark = (x: Marks) => { Object.defineProperty(x, "shelf", { get: () => "x" }); };', seen: "mark(card);" })],
+    ["a `Proxy` goes by the type of a row", before({ more: `export const wrap = (x: Card): Card => new Proxy(x, ${GET});` })],
+    ["a member of it is a `Proxy`", before({ more: BELL, seen: "const held = card as Held; held.at = bellOf();", at: "held.at!.shelf" })],
+    ["such a member is taken out of it", before({ more: BELL, seen: "const held = card as Held; held.at = bellOf(); const { at } = held;", at: "at!.shelf" })],
+    ["one of a list is a `Proxy`", before({ more: BELL, hold: CARDS, seen: FIRST, at: "shelfOf(cards[0] as Marks)" })],
+    ["the list is gone over", before({ more: BELL, hold: CARDS, seen: FIRST, at: "(() => { const out: unknown[] = []; for (const one of cards) out.push(shelfOf(one as Marks)); return out; })()" })],
+    ["a callback is given each of the list", before({ more: BELL, hold: CARDS, seen: FIRST, at: "cards.map((one) => shelfOf(one as Marks))" })],
+  ])("a row that is read before the list, where %s: stays not known", (_, files) => {
+    expect(isSync(files)).toBe(false);
+  });
   const given = (body: string, x = "any") => app(DB, { more: `function mark(x: ${x}, k: string) { ${body} }\nmark(mine.of, "a");\n` });
   it.each<[string, Files]>([
     ["what is not in the list", app("Mailer")],
