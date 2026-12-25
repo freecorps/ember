@@ -1478,7 +1478,7 @@ export class EmberClient {
           if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
           this.token = t;
-          if (t && t !== this.lasts?.token) this.lasts = { token: t, end: tokenEnd(t, (this.options.refreshAuthBeforeExpiryMs ?? 30_000) || 0) };
+          if (t && t !== this.lasts?.token) this.lasts = { token: t, end: tokenEnd(t, (this.options.refreshAuthBeforeExpiryMs ?? 30_000) || 0, this.lasts) };
           const emptied = changed ? this.chans.known() : undefined;
           this.tokenKnown = true;
           this.tokenSeen = true;

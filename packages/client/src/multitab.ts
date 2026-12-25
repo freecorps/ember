@@ -908,6 +908,8 @@ class Leader {
   private readonly watching = new Set<string>();
   private readonly abort = new AbortController();
   private stopped = false;
+  /** The token that a tab brought last (`endOf`). */
+  private last: { token: string; end: number | null } | undefined;
 
   constructor(
     private readonly hub: MultiTab,
@@ -970,14 +972,28 @@ class Leader {
     return ended(m.end);
   }
 
+  /** When a token given now ends, on this device's clock, which may be wrong (`tokenEnd`). */
+  private endOf(g: Group | null, token: string | null): number | null {
+    if (token === null) return null;
+    const end = tokenEnd(token, 0, this.last);
+    this.last = { token, end };
+    return g ? this.within(g, token, end) : end;
+  }
+
   /**
-   * When a token given now ends, on this device's clock, which may be wrong (`tokenEnd`). One that ends before the shared
-   * socket's is over that much sooner than it, whatever the clock says.
+   * `end`, of `token`, by what is known of the shared socket's token: one with an earlier `exp` ended that much sooner than
+   * it, whatever the clock says, and so did one with a later `exp` when that moment is past too.
    */
-  private endOf(g: Group, token: string | null): number | null {
-    const end = token === null ? null : tokenEnd(token);
-    const [exp, cur] = [jwtExpOf(token), jwtExpOf(g.token)];
-    return end !== null && g.end !== null && exp! <= cur! ? Math.min(end, g.end - (cur! - exp!) * 1000) : end;
+  private within(g: Group, token: string | null, end: number | null): number | null {
+    if (end === null || g.end === null) return end;
+    const later = (jwtExpOf(token)! - jwtExpOf(g.token)!) * 1000;
+    return later <= 0 || g.end + later <= Date.now() ? Math.min(end, g.end + later) : end;
+  }
+
+  /** The shared socket's token ends at `end`: that says more of the tokens of its members too. */
+  private endsAt(g: Group, end: number | null): void {
+    g.end = end;
+    for (const m of g.members) m.end = this.within(g, m.token, m.end);
   }
 
   /** `authExpired`, once per expired token (the client fetches a fresh one and sends `auth`). */
@@ -1241,7 +1257,7 @@ class Leader {
     const cur = jwtExpOf(g.token);
     if (!g.expired && !(exp !== null && cur !== null && exp > cur)) return false;
     g.token = token;
-    g.end = end;
+    this.endsAt(g, end);
     g.expired = false;
     this.real(g, JSON.stringify({ t: "auth", token }));
     return true;
@@ -1255,7 +1271,7 @@ class Leader {
       hello,
       identity,
       token,
-      end: token === null ? null : tokenEnd(token),
+      end: this.endOf(null, token),
       ws: null as unknown as WebSocketLike,
       ready: null,
       batch: false,
@@ -1490,7 +1506,7 @@ class Leader {
             const cur = jwtExpOf(g.token);
             if (g.expired || (exp !== null && cur !== null && exp > cur)) {
               g.token = token;
-              g.end = end;
+              this.endsAt(g, end);
               g.expired = false;
               out.push({ t: "auth", token });
             }
@@ -1810,7 +1826,7 @@ class Leader {
         case "authExpired":
           g.expired = true;
           // (Not for a revoked one: it had not ended.)
-          if (g.end !== null && msg.revoked !== true) g.end = Math.min(g.end, Date.now());
+          if (g.end !== null && msg.revoked !== true) this.endsAt(g, Math.min(g.end, Date.now()));
           all(msg);
           continue;
         case "colo":
