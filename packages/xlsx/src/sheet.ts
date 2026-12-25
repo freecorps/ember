@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer";
 import { dateOf, isoDate, Shows } from "./dates.ts";
 import { invalid, tooLarge } from "./errors.ts";
 import { append, Text, unescape, type Strings } from "./strings.ts";
-import { own, Xml, type Attr, type Handler } from "./xml.ts";
+import { own, Xml, type Attr, type Handler, type Tags } from "./xml.ts";
 import type { SheetPart } from "./workbook.ts";
 import type { Part } from "./zip.ts";
 
@@ -57,9 +57,9 @@ export class SheetXml implements Handler {
   private formula = false;
   private inline: Text | undefined;
 
-  /** `batch`: absent in the checking pass. */
-  constructor(private readonly sheet: SheetPart & { readonly part: Part }, private readonly book: Book, private readonly batch?: { rows: number; bytes: number; after: number }) {
-    this.xml = new Xml(sheet.part.name, this);
+  /** `batch`: absent in the checking pass, `tags` in the other. */
+  constructor(private readonly sheet: SheetPart & { readonly part: Part }, private readonly book: Book, private readonly batch?: { rows: number; bytes: number; after: number }, private readonly tags?: Tags) {
+    this.xml = new Xml(sheet.part.name, this, tags);
   }
 
   take(): XlsxRow[] {
@@ -134,7 +134,10 @@ export class SheetXml implements Handler {
     WHOLE.lastIndex = at;
     const m = WHOLE.exec(buf);
     if (!m) return 0;
+    // (In the order of the calls above, so that a file with two faults gets the same error.)
+    this.tags?.spend(1);
     this.cell(m[1], m[2], m[3]);
+    this.tags?.spend(1);
     // Only these two are kept as they are.
     this.value = m[3] === "str" || m[3] === "e" ? own(m[4]!) : m[4];
     this.finish();

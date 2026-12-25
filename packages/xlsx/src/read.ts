@@ -1,24 +1,11 @@
 import type { Shows } from "./dates.ts";
 import { invalid, tooLarge } from "./errors.ts";
+import { DEFAULTS, type XlsxLimits } from "./limits.ts";
 import { SheetXml, type Book, type XlsxRow } from "./sheet.ts";
 import { Strings, stringsHandler } from "./strings.ts";
 import { parse, readStyles, readWorkbook, type SheetPart } from "./workbook.ts";
+import { Tags } from "./xml.ts";
 import { ended, Zip, type Part, type XlsxSource } from "./zip.ts";
-
-export interface XlsxLimits {
-  /** The parts that are read, unpacked, together: 300 MiB. */
-  unpackedBytes: number;
-  /** The files in the zip: 5,000. */
-  parts: number;
-  /** The rows with a value: 250,000. */
-  rowsPerSheet: number;
-  /** The place of the last cell with a value: 1,000. */
-  columns: number;
-  /** A row's texts in UTF-8, and 8 bytes for each cell: 2 MiB, as much as a document takes. */
-  rowBytes: number;
-  /** The table of texts that the cells share, as it is held in memory: 64 MiB. */
-  sharedStringsBytes: number;
-}
 
 export interface XlsxOptions {
   limits?: Partial<XlsxLimits>;
@@ -51,8 +38,6 @@ export interface XlsxSheet extends XlsxSheetInfo {
   batches(options?: number | XlsxBatchOptions): AsyncIterable<XlsxRow[]>;
 }
 
-const DEFAULTS: XlsxLimits = { unpackedBytes: 300 << 20, parts: 5_000, rowsPerSheet: 250_000, columns: 1_000, rowBytes: 2 << 20, sharedStringsBytes: 64 << 20 };
-
 function whole(name: string, value: number, least: number): number {
   if (!Number.isInteger(value) || value < least) throw new TypeError(`readXlsx: ${name} is a whole number from ${least}`);
   return value;
@@ -83,7 +68,8 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
       if (unpacked > limits.unpackedBytes) throw tooLarge("unpackedBytes", limits.unpackedBytes);
       return part;
     };
-    const workbook = await readWorkbook(zip, take);
+    const tags = new Tags(limits.tags);
+    const workbook = await readWorkbook(zip, take, tags);
     const info = ({ name, index, hidden }: SheetPart): XlsxSheetInfo => ({ name, index, hidden });
     const chosen = workbook.sheets.flatMap((s) => {
       if (!(options.sheets?.(info(s)) ?? true)) return [];
@@ -92,15 +78,15 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
     });
     if (!chosen.length) return;
     for (const p of [...chosen.map((s) => s.part), workbook.strings, workbook.styles]) if (p) take(p);
-    if (workbook.strings) await parse(zip, workbook.strings, stringsHandler(strings, workbook.strings.name));
-    const formats: readonly Shows[] = workbook.styles ? await readStyles(zip, workbook.styles) : [];
+    if (workbook.strings) await parse(zip, workbook.strings, stringsHandler(strings, workbook.strings.name, tags), tags);
+    const formats: readonly Shows[] = workbook.styles ? await readStyles(zip, workbook.styles, tags, limits.numberFormats) : [];
     const book: Book = { strings, formats, from1904: workbook.from1904, dates: options.dates ?? "text", limits };
 
     // All of them, before the first row of any.
     const counts: number[] = [];
     for (const s of chosen) {
-      const check = new SheetXml(s, book);
-      await parse(zip, s.part, check, check.xml);
+      const check = new SheetXml(s, book, undefined, tags);
+      await parse(zip, s.part, check, tags, check.xml);
       counts.push(check.count);
     }
 

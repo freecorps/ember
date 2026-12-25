@@ -7,7 +7,8 @@ import { read, type XlsxOptions, type XlsxSheet } from "./read.ts";
 import type { XlsxSource } from "./zip.ts";
 
 export { xlsxErrors } from "./errors.ts";
-export type { XlsxBatchOptions, XlsxLimits, XlsxOptions, XlsxSheet, XlsxSheetInfo } from "./read.ts";
+export type { XlsxLimits } from "./limits.ts";
+export type { XlsxBatchOptions, XlsxOptions, XlsxSheet, XlsxSheetInfo } from "./read.ts";
 export type { XlsxCell, XlsxRow } from "./sheet.ts";
 export type { XlsxSource } from "./zip.ts";
 

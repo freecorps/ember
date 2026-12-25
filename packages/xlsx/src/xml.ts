@@ -5,7 +5,7 @@
 // it that keeps all of it alive, and what a token is cut from is up to 5 MiB. So every string that leaves this file is a copy
 // (`own`): a name, a text, an attribute's value. The one exception is `whole`, which gets the piece itself: what it takes out
 // of it is used before it returns, or copied there.
-import { invalid, unsupported } from "./errors.ts";
+import { invalid, tooLarge, unsupported } from "./errors.ts";
 
 /** The value of a tag's attribute, whatever its place and quotes; `prefixed`: with a namespace's prefix, whichever (`r:id`). */
 export type Attr = (name: string, prefixed?: boolean) => string | undefined;
@@ -19,7 +19,7 @@ export interface Handler {
   /**
    * At a `<` inside of the root, before anything else: takes an element that is whole in `buf`, in the form that programs write
    * it, and answers where it ends; 0: not one. It has one level of tags in it, at most. What it does is what the calls above
-   * would have done, for less than half of the time.
+   * would have done, for less than half of the time: it counts what it takes, too (`Tags`).
    */
   whole?(buf: string, at: number): number;
 }
@@ -38,16 +38,31 @@ const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', a
  */
 export const own = (text: string): string => (text.length < 13 ? text : ` ${text}`.slice(1));
 
+/** How many tags, comments and entities a file has left (`XlsxLimits.tags`), over all of its parts. */
+export class Tags {
+  private left: number;
+  constructor(private readonly max: number) {
+    this.left = max;
+  }
+  spend(n: number): void {
+    if ((this.left -= n) < 0) throw tooLarge("tags", this.max);
+  }
+}
+
 /** The five entities and the numbers; what a `&` of anything else means, the file cannot say. */
-export function decode(s: string, part: string): string {
+export function decode(s: string, part: string, tags?: Tags): string {
   if (s.includes("\r")) s = s.replace(/\r\n?/g, "\n");
   if (!s.includes("&")) return s;
-  return s.replace(/&(?:#x([0-9a-f]{1,6})|#([0-9]{1,7})|([a-z]{2,4}));|&/gi, (_, hex?: string, dec?: string, name?: string) => {
+  let n = 0;
+  const text = s.replace(/&(?:#x([0-9a-f]{1,6})|#([0-9]{1,7})|([a-z]{2,4}));|&/gi, (_, hex?: string, dec?: string, name?: string) => {
     const code = hex !== undefined ? Number.parseInt(hex, 16) : dec !== undefined ? Number(dec) : -1;
     const c = code >= 0 ? (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : undefined) : name !== undefined ? NAMED[name] : undefined;
     if (c === undefined) throw invalid("its XML has an entity that is not XML's own", part);
+    n++;
     return c;
   });
+  tags?.spend(n);
+  return text;
 }
 
 /** The attributes of one tag at a time: gone over once, when the first is asked for, and never back. */
@@ -58,7 +73,7 @@ class Attrs {
   /** How much of it is this tag's; -1: they were not looked for yet. */
   private n = -1;
 
-  constructor(private readonly part: string) {}
+  constructor(private readonly part: string, private readonly tags: Tags | undefined) {}
 
   /** `text`: the tag after its name. */
   of(text: string): Attr {
@@ -72,7 +87,7 @@ class Attrs {
     if (this.n < 0) this.look();
     for (let i = 0; i < this.n; i += 4) {
       const [a, at] = [found[i]!, found[i + 1]! - name.length];
-      if ((prefixed ? at - 1 > a && text.charCodeAt(at - 1) === 58 : at === a) && text.startsWith(name, at)) return own(decode(text.slice(found[i + 2], found[i + 3]), this.part));
+      if ((prefixed ? at - 1 > a && text.charCodeAt(at - 1) === 58 : at === a) && text.startsWith(name, at)) return own(decode(text.slice(found[i + 2], found[i + 3]), this.part, this.tags));
     }
     return undefined;
   };
@@ -121,8 +136,9 @@ export class Xml {
   private seen = false;
   private readonly attrs: Attrs;
 
-  constructor(private readonly part: string, private readonly on: Handler) {
-    this.attrs = new Attrs(part);
+  /** `tags`: absent where they were counted before. */
+  constructor(private readonly part: string, private readonly on: Handler, private readonly tags?: Tags) {
+    this.attrs = new Attrs(part, tags);
   }
 
   write(bytes: Uint8Array): void {
@@ -166,7 +182,7 @@ export class Xml {
         return false;
       }
       this.next(lt);
-      if (this.names.length) this.on.text(own(decode(buf.slice(at, lt), this.part)));
+      if (this.names.length) this.on.text(own(decode(buf.slice(at, lt), this.part, this.tags)));
       else if (/\S/.test(buf.slice(at, lt))) throw invalid("its XML has text outside of its root", this.part);
       return true;
     }
@@ -193,6 +209,7 @@ export class Xml {
       return false;
     }
     this.next(i + 1);
+    if (c !== 47) this.tags?.spend(1);
     if (c === 47) this.shut(buf.slice(at + 2, i).trimEnd());
     else {
       const empty = buf.charCodeAt(i - 1) === 47;
@@ -228,6 +245,7 @@ export class Xml {
       return false;
     }
     this.next(end + close.length);
+    this.tags?.spend(1);
     if (instruction) {
       const encoding = /^<\?xml\s/.test(buf.slice(at, at + 6)) ? this.attrs.of(buf.slice(at + 5, end))("encoding") : undefined;
       if (encoding !== undefined && !/^(?:utf-?8|us-ascii)$/i.test(encoding)) throw unsupported("XML that is not UTF-8");

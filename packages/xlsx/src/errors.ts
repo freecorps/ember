@@ -1,12 +1,13 @@
 // The errors of a file that is not read. Their text and data say what is wrong and where, never what a cell holds.
 import { defineErrors, v, type AppError } from "@freecorps/ember-server";
+import { DEFAULTS } from "./limits.ts";
 
 export const xlsxErrors = defineErrors({
   /** The file passes a limit (`XlsxLimits`, or one of the format's own). Nothing of it was delivered. */
   XlsxTooLarge: {
     data: v.object({ limit: v.string(), max: v.number(), sheet: v.optional(v.string()) }),
     status: 413,
-    message: (d: { limit: string; max: number; sheet?: string }) => `The spreadsheet passes the limit ${d.limit} (${d.max})${d.sheet === undefined ? "" : ` in the sheet ${JSON.stringify(d.sheet)}`}.`,
+    message: (d: { limit: string; max: number; sheet?: string }) => `The spreadsheet passes the limit ${d.limit} (${d.max})${d.sheet === undefined ? "" : ` in the sheet ${JSON.stringify(d.sheet)}`}.${Object.hasOwn(DEFAULTS, d.limit) ? ` The option limits.${d.limit} of readXlsx raises it.` : ""}`,
   },
   /** A file of another kind, or a feature of the format that is not read. */
   XlsxUnsupported: {

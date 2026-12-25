@@ -1,7 +1,7 @@
 // The shared strings: the file's table of texts, which its cells name by number. Kept in UTF-8 outside of the heap of
 // JavaScript, and each made a string only when a cell has it.
 import { invalid, tooLarge } from "./errors.ts";
-import { decode, type Handler } from "./xml.ts";
+import { decode, type Handler, type Tags } from "./xml.ts";
 
 /** Excel's own maximum for a cell. */
 export const MAX_TEXT = 32_767;
@@ -101,7 +101,7 @@ export class Text {
 
 const WHOLE = /<si><t(?: xml:space="preserve")?>([^<]*)<\/t><\/si>/y;
 
-export function stringsHandler(strings: Strings, part: string): Handler {
+export function stringsHandler(strings: Strings, part: string, tags?: Tags): Handler {
   let root = false;
   let si: Text | undefined;
   return {
@@ -125,7 +125,8 @@ export function stringsHandler(strings: Strings, part: string): Handler {
       const m = WHOLE.exec(buf);
       // (A longer one may be a token that is refused, or many escapes: that is for the calls above to say.)
       if (!m || m[1]!.length > MAX_RAW) return 0;
-      strings.add(unescape(decode(m[1]!, part)));
+      tags?.spend(2);
+      strings.add(unescape(decode(m[1]!, part, tags)));
       return WHOLE.lastIndex;
     },
   };

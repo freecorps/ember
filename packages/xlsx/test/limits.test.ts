@@ -1,7 +1,8 @@
 // Every limit is held before the first row (docs/design/xlsx.md §5), and a loop that stops frees what it held (§5, "Memory").
 import { describe, expect, it } from "vitest";
-import { read, type Held, type XlsxLimits } from "../src/read.ts";
-import { all, book, changed, zip, type Book } from "./make.ts";
+import type { XlsxLimits } from "../src/limits.ts";
+import { read, type Held } from "../src/read.ts";
+import { all, book, changed, parts, zip, type Book } from "./make.ts";
 
 const one = `<row><c><v>1</v></c></row>`;
 /** What is thrown, and that no sheet was given before it. */
@@ -25,6 +26,7 @@ describe("a limit: at it, and one past it", () => {
     ["columns", { sheets: [one, `<row r="1"><c r="C1"><v>1</v></c><c r="XFD1" s="1"/></row>`] }, 3, "S2"],
     // 8 for each cell, the empty one too, and é is 2.
     ["rowBytes", { sheets: [one, `<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="str"><v>é</v></c><c r="D1" t="inlineStr"><is><t>ab</t></is></c><c r="E1" t="e"><v>#N/A</v></c></row>`], strings: ["<t>héllo</t>"] }, 5 * 8 + 6 + 2 + 2 + 4, "S2"],
+    ["numberFormats", { sheets: [one], formats: ["0", "0.0", "dd"] }, 3],
     ["sharedStringsBytes", { sheets: [one], strings: ["<t>é</t>", "<r><t>abc</t></r>", "<t/>"] }, 2 + 3 + 3 * 4],
   ];
   it.each(cases)("%s", async (limit, b, max, sheet) => {
@@ -40,6 +42,31 @@ describe("a limit: at it, and one past it", () => {
     const file = zip([...files, { name: "xl/media/image1.png", data: new Uint8Array(100_000) }]);
     expect(await refused(file, { unpackedBytes: read })).toEqual({ sheets: 2 });
     expect(await refused(file, { unpackedBytes: read - 1 })).toEqual(tooLarge("unpackedBytes", read - 1));
+  });
+
+  it("tags: with the comments and the entities, over all the parts, however they are read", async () => {
+    // The workbook's own: 2 for the root's relationships; 3 for the workbook, and the declaration; 4 for its relationships; 3 of styles that are asked for by none.
+    const own = parts({ sheets: [""], strings: [], formats: [] }).filter((e) => e.name !== "[Content_Types].xml").reduce((n, e) => n + (e.data as string).split(/<(?!\/)/).length - 1, 0);
+    const cases: Array<[string, string, number]> = [
+      [`<row r="1"><c r="A1" t="s"><v>0</v></c></row>`, "<si><t>a</t></si>", 3 + 2],
+      [`<row r="1"><c  r="A1" t="s"><v>0</v></c></row>`, "<si ><t>a</t></si>", 3 + 2],
+      [`<row r="1"><c r="A1"><v>1</v></c><!-- c --><?p i?></row><![CDATA[x]]>`, "<si><t>a&amp;&#65;</t></si>", 6 + 4],
+      [`<row r="&#49;"><c/><c><f>&lt;</f></c></row>`, "<si><r><t>a</t></r><t/></si><si/>", 6 + 5],
+    ];
+    for (const [rows, si, n] of cases) {
+      const file = zip(changed({ sheets: [rows], stringsXml: `<sst>${si}</sst>`, formats: [] }, {}));
+      // (Of an attribute, the entities count each time that it is asked for: ours are asked for once.)
+      for (const piece of [undefined, 1]) {
+        await expect(all(file, { limits: { tags: own + n } }, piece ? { piece } : {})).resolves.toHaveLength(1);
+        await expect(all(file, { limits: { tags: own + n - 1 } }, piece ? { piece } : {})).rejects.toMatchObject({ code: "XlsxTooLarge", data: { limit: "tags", max: own + n - 1 } });
+      }
+    }
+  });
+
+  it("the error says which option raises it, where one does", async () => {
+    await expect(all(book({ sheets: [one] }), { limits: { tags: 3 } })).rejects.toThrow("The spreadsheet passes the limit tags (3). The option limits.tags of readXlsx raises it.");
+    await expect(all(book({ sheets: [one] }), { limits: { rowsPerSheet: 0 } })).rejects.toThrow('The spreadsheet passes the limit rowsPerSheet (0) in the sheet "S1". The option limits.rowsPerSheet of readXlsx raises it.');
+    await expect(all(book({ sheets: [`<row><c t="str"><v>${"x".repeat(40_000)}</v></c></row>`] }))).rejects.toThrow(/\(32767\)\.$/);
   });
 
   it("the rows of the largest sheet Excel can have, all formatted and one with a value, pass", async () => {
@@ -69,8 +96,8 @@ describe("the ones that cannot be changed", () => {
 
   it("the formats of cells and of numbers", async () => {
     const styles = (formats: number, cells: number) => ({ sheets: [one], stylesXml: `<styleSheet><numFmts>${Array.from({ length: formats }, (_, i) => `<numFmt numFmtId="${i}" formatCode="0"/>`).join("")}</numFmts><cellXfs>${`<xf numFmtId="0"/>`.repeat(cells)}</cellXfs></styleSheet>` });
-    expect(await refused(book(styles(65_536, 65_536)))).toEqual({ sheets: 1 });
-    expect(await refused(book(styles(65_537, 1)))).toEqual(tooLarge("numberFormats", 65_536));
+    expect(await refused(book(styles(4_096, 65_536)))).toEqual({ sheets: 1 });
+    expect(await refused(book(styles(4_097, 1)))).toEqual(tooLarge("numberFormats", 4_096));
     expect(await refused(book(styles(1, 65_537)))).toEqual(tooLarge("cellFormats", 65_536));
     expect(await refused(book({ sheets: [one], formats: ["[".repeat(500_000)] }))).toMatchObject({ code: "XlsxInvalid", sheets: 0 });
   });

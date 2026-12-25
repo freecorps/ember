@@ -1,7 +1,7 @@
 // The parts that say what a workbook has: its relationships, its sheets, and which of its cell formats are dates.
 import { builtIn, Shows, showsOf } from "./dates.ts";
 import { invalid, tooLarge, unsupported } from "./errors.ts";
-import { Xml, type Handler } from "./xml.ts";
+import { Xml, type Handler, type Tags } from "./xml.ts";
 import type { Part, Zip } from "./zip.ts";
 
 /** About as many as Excel takes (65,490 formats of cells). */
@@ -20,7 +20,7 @@ export interface SheetPart {
 }
 
 /** Reads a whole part. */
-export async function parse(zip: Zip, part: Part, on: Handler, xml = new Xml(part.name, on)): Promise<void> {
+export async function parse(zip: Zip, part: Part, on: Handler, tags: Tags, xml = new Xml(part.name, on, tags)): Promise<void> {
   for await (const bytes of zip.content(part)) {
     xml.write(bytes);
     xml.run();
@@ -36,7 +36,7 @@ interface Relation {
 }
 
 /** The relationships of the part `of` (`""`: the file's) that lead to one of `kinds`. */
-async function relations(zip: Zip, of: string, kinds: readonly string[], take: (p: Part) => Part): Promise<Map<string, Relation>> {
+async function relations(zip: Zip, of: string, kinds: readonly string[], take: (p: Part) => Part, tags: Tags): Promise<Map<string, Relation>> {
   const slash = of.lastIndexOf("/") + 1;
   const found = new Map<string, Relation>();
   const part = zip.parts.get(`${of.slice(0, slash)}_rels/${of.slice(slash)}.rels`.toLowerCase());
@@ -56,7 +56,7 @@ async function relations(zip: Zip, of: string, kinds: readonly string[], take: (
     },
     close() {},
     text() {},
-  });
+  }, tags);
   return found;
 }
 
@@ -94,13 +94,13 @@ export interface Workbook {
   readonly styles: Part | undefined;
 }
 
-export async function readWorkbook(zip: Zip, take: (p: Part) => Part): Promise<Workbook> {
-  const [root] = (await relations(zip, "", ["officeDocument"], take)).values();
+export async function readWorkbook(zip: Zip, take: (p: Part) => Part, tags: Tags): Promise<Workbook> {
+  const [root] = (await relations(zip, "", ["officeDocument"], take, tags)).values();
   const target = root?.target ?? "xl/workbook.xml";
   if (/\.bin$/i.test(target)) throw unsupported("xlsb");
   const part = partOf(zip, target);
   if (!part) throw zip.parts.has("mimetype") && zip.parts.has("content.xml") ? unsupported("ods") : invalid("it has no workbook");
-  const rels = await relations(zip, part.name, KINDS, take);
+  const rels = await relations(zip, part.name, KINDS, take, tags);
 
   const sheets: SheetPart[] = [];
   const parts = new Set<Part>();
@@ -124,7 +124,7 @@ export async function readWorkbook(zip: Zip, take: (p: Part) => Part): Promise<W
     },
     close() {},
     text() {},
-  });
+  }, tags);
   const only = (kind: string) => partOf(zip, [...rels.values()].find((r) => r.kind === kind)?.target);
   return { name: part.name, sheets, from1904, strings: only("sharedStrings"), styles: only("styles") };
 }
@@ -133,24 +133,24 @@ export async function readWorkbook(zip: Zip, take: (p: Part) => Part): Promise<W
  * What each cell format (`s="3"`) shows. Only the formats in `<numFmts>` are the cells': those of a `<dxf>` (conditional
  * formatting, tables) have numbers of their own, which some programs start at 164 too.
  */
-export async function readStyles(zip: Zip, part: Part): Promise<Shows[]> {
+export async function readStyles(zip: Zip, part: Part, tags: Tags, max: number): Promise<Shows[]> {
   const formats = new Map<number, Shows>();
   const cells: number[] = [];
-  let inside = "";
+  let [declared, inside] = [0, ""];
   await parse(zip, part, {
     open(name, attr) {
       if (name === "cellXfs" || name === "numFmts") inside = name;
       else if (name === "numFmt" && inside === "numFmts") {
+        if (++declared > max) throw tooLarge("numberFormats", max);
         const code = attr("formatCode") ?? "";
         if (code.length > MAX_CODE) throw invalid("a number format is too long", part.name);
         formats.set(Number(attr("numFmtId") ?? 0), showsOf(code));
-        if (formats.size > MAX_FORMATS) throw tooLarge("numberFormats", MAX_FORMATS);
       } else if (name === "xf" && inside === "cellXfs" && cells.push(Number(attr("numFmtId") ?? 0)) > MAX_FORMATS) throw tooLarge("cellFormats", MAX_FORMATS);
     },
     close(name) {
       if (name === inside) inside = "";
     },
     text() {},
-  });
+  }, tags);
   return cells.map((id) => formats.get(id) ?? builtIn(id));
 }
