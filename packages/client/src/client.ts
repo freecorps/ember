@@ -4679,8 +4679,10 @@ export class EmberClient {
           // A cached value is not shown next to a refusal (expired or revoked access, a failing query).
           if (!sub.confirmed && sub.local) this.forgetCached(sub);
           if (m.code === "auth_expired") {
-            // The server dropped this `sub`: subscribe again once a fresh token is sent.
+            // The server dropped this `sub`: subscribe again once a fresh token is sent. Under another qid: a second refusal
+            // of this one (a tab's subscription can be on the shared socket twice) says nothing of the next.
             conn.qids.delete(sub.qid);
+            sub.qid = this.nextQid();
             this.refusedSince(conn, sub.sentAuthSeq);
             if (!conn.revokedRetry && sub.sentAuthSeq !== undefined && conn.authSeq > sub.sentAuthSeq) {
               // An `auth` already went after it (a renewal sent before this refusal came back): the frames run in
