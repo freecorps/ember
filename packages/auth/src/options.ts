@@ -12,6 +12,7 @@ import { acceptOnce, cleanRefusal, refuseMember } from "./accept-invitation.ts";
 import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
+import { usesNumericIds } from "./ddl.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 import { overlay, sectionOf, viewOf, wrapped } from "./overlay.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
@@ -534,8 +535,8 @@ export const ownDeleteUser = (adapter: object): ((id: string) => Promise<unknown
 
 function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthOptions {
   const advanced = out.advanced as (BetterAuthOptions["advanced"] & { generateId?: unknown }) | undefined;
-  if (advanced?.generateId !== undefined || advanced?.database?.generateId !== undefined) {
-    throw new Error("auth: Auth shards draw tagged ids (docs/design/auth-sharding.md D-c10): remove advanced.database.generateId (and advanced.generateId) from auth.config.ts");
+  if (advanced?.generateId !== undefined || advanced?.database?.generateId !== undefined || usesNumericIds(out)) {
+    throw new Error("auth: Auth shards draw tagged ids (docs/design/auth-sharding.md D-c10): remove advanced.database.generateId, advanced.database.useNumberId and advanced.generateId from auth.config.ts");
   }
   const appHooks = out.databaseHooks;
   const tagging = (app: SessionCreateBefore | undefined): SessionCreateBefore => async (session, ctx) => {

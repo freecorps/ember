@@ -257,6 +257,21 @@ describe("replica tables", () => {
     expect(next.apply({ source: "auth", prev: 1, rows: [up(2, "m1", { userId: "u1", role: "member", createdAt: 5, required: "x" })] }).value).toMatchObject({ resync: true });
   });
 
+  test("a table whose ids were integers and are text now (#765) is rebuilt and resynced, and back again", () => {
+    const driver = createNodeSqliteDriver();
+    const numeric = withReplicas(base, [{ ...member, idType: "number" }, user]);
+    const row = (id: string | number) => ({ table: "auth:member", id, doc: { userId: "u1", role: "member", createdAt: 5 } });
+    const resync = (at: number, id: string | number) => ({ source: "auth", snapshot: { id: `s${at}`, at, first: true as const, rows: [row(id)], end: { cut: at } } });
+    let at = 0;
+    for (const [s, id] of [[numeric, 5], [schema, "5"], [numeric, 5]] as const) {
+      const { engine, apply } = setup(s, driver);
+      expect(engine.runQuery("t:all").value).toEqual([]);
+      if (at) expect(apply({ source: "auth", prev: at, rows: [] }).value).toMatchObject({ resync: true });
+      apply(resync(++at, id));
+      expect(engine.runQuery("t:all").value).toMatchObject([{ id, userId: "u1" }]);
+    }
+  });
+
   test("optional -> required with copies missing the field: rebuilt and resynced, not refused (the app's two-step rule is for app tables)", () => {
     const driver = createNodeSqliteDriver();
     const { apply } = setup(schema, driver);

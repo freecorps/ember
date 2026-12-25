@@ -309,6 +309,27 @@ describe("organization replication (PLAN §22 L3)", () => {
     }
   });
 
+  it("integer ids (#765): text in the manifest and the replica tables, references too, whatever type they declare", () => {
+    const config = (serial: boolean) =>
+      defineAuth({
+        ...(serial ? { advanced: { database: { generateId: "serial" as const } } } : {}),
+        user: { additionalFields: { homeOrg: { type: "number", required: false, references: { model: "organization", field: "id" } }, age: { type: "number", required: false } } },
+        plugins: [organization({ teams: { enabled: true } })],
+        ember: { replicate: { organization: true } },
+      });
+    const [spec, text] = [authReplicaSpec(config(true))!, authReplicaSpec(config(false))!];
+    expect([...authTablesManifest(config(true)), ...spec.tables].map((t) => t.idType).filter((t) => t !== "string")).toEqual([]);
+    const of = (s: typeof spec, model: string, field: string) => { const t = s.tables.find((x) => x.model === model)!; return [t.fields.find((f) => f.name === field)!.type, t.columns[field]!.kind]; };
+    for (const [model, field] of [["member", "organizationId"], ["member", "userId"], ["teamMember", "teamId"], ["invitation", "inviterId"], ["user", "homeOrg"]] as const) expect([model, field, ...of(spec, model, field)]).toEqual([model, field, "string", "string"]);
+    expect(of(spec, "user", "age")).toEqual(["number", "number"]);
+    expect(of(text, "user", "homeOrg")).toEqual(["number", "number"]);
+    expect([spec.numericIds, "numericIds" in text]).toEqual([true, false]);
+    // The version that the release before gave this config, whose tables said `number`: another one now, so every
+    // organization is copied again once.
+    const plain = defineAuth({ advanced: { database: { generateId: "serial" as const } }, plugins: [organization()], ember: { replicate: { organization: true } } });
+    expect(authReplicaSpec(plain)!.version).not.toBe("b56f84d4f1b68713");
+  });
+
   it("ember.replicate refuses indexes of a model this config does not have", () => {
     const noTeams = defineAuth({ plugins: [organization()], ember: { replicate: { organization: true, team: { indexes: { by_a: ["name"] } } } } });
     expect(() => authReplicaSpec(noTeams)).toThrow(/this auth config has no team model/);
@@ -346,7 +367,7 @@ describe("organization replication (PLAN §22 L3)", () => {
       expect(() => authReplicaSpec(billing(true, { enabled: false }))).toThrow(/needs the subscriptions of @better-auth\/stripe/);
       expect(() => authReplicaSpec(withOrgs({ organization: true, subscription: true }))).toThrow(/needs the subscriptions of @better-auth\/stripe/);
       expect(() => authReplicaSpec(billing(true, { serial: true }))).toThrow(/does not work with integer ids/);
-      expect(authReplicaSpec(billing(undefined, { serial: true }))!.tables[0]!.idType).toBe("number");
+      expect(models(billing(undefined, { serial: true }))).toEqual(["organization", "member", "invitation", "user"]);
       expect(() => authReplicaSpec(billing("all"))).toThrow(/ember\.replicate\.subscription must be true, false or an object/);
       expect(() => authReplicaSpec(billing({ fn: "x" }))).toThrow(/subscription\.fn: unknown option \(indexes\)/);
     });

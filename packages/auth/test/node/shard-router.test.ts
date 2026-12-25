@@ -207,7 +207,7 @@ describe("AuthNotRoutable for each clause no rule answers (§4.1)", async () => 
   });
 
   it("serial-id: Auth shards refuse serial ids (D-c10), and a directory key written without its row id is refused", async () => {
-    await expect(cluster(2, { router: {}, config: pluginsConfig({ advanced: { database: { generateId: "serial" } } }) })).rejects.toThrow(/D-c10/);
+    for (const database of [{ generateId: "serial" as const }, { useNumberId: true }]) await expect(cluster(2, { router: {}, config: pluginsConfig({ advanced: { database } }) })).rejects.toThrow(/D-c10/);
     await expect(c.shards[0]!.dir.prepareWrite("user", { email: "serial@example.com" })).rejects.toMatchObject({ name: "AuthNotRoutable", message: expect.stringContaining("without its row id") });
   });
 

@@ -21,7 +21,7 @@ import { subsReplicas, subsTriggers } from "./subscriptions-world.ts";
 
 export { System } from "@freecorps/ember-runtime";
 export { SessionsOneAuth, SessionsTwoAuth } from "./session-events-world.ts";
-export { SubsFourAuth, SubsOneAuth } from "./subscriptions-world.ts";
+export { SubsFourAuth, SubsOneAuth, SubsSerialAuth } from "./subscriptions-world.ts";
 export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
 export { HidesConfigAuth, HidesFourAuth, HidesNeitherAuth, HidesReplicasAuth, HidesSyncAuth } from "./init-hides.ts";
 export { InitWritesFourAuth, InitWritesOneAuth } from "./init-writes.ts";
