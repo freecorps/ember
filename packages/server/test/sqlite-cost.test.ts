@@ -279,7 +279,7 @@ describe("files GC: index use", () => {
     expect(fs.generateUploadUrl({ sha256: sha }, 11)).toMatchObject({ storageId: "r1", exists: true, token: "tok" });
   });
 
-  test("orphans: one statement per chunk of keys (and of t/ ids), not one or two per key", () => {
+  test("orphans: one statement for the keys (and one for the t/ ids), each a seek per value", () => {
     const shas = Array.from({ length: 150 }, (_, i) => i.toString(16).padStart(64, "0"));
     const known = shas.slice(0, 50);
     const tmpRow = "_storage_01J9Z3AAAAAAAAAAAAAAAAAAAB";
@@ -291,9 +291,14 @@ describe("files GC: index use", () => {
     const keys = [...shas.map((sha) => fileKey("org:a", sha)), tmpKey("org:a", tmpRow), tmpKey("org:a", "_storage_01J9Z3AAAAAAAAAAAAAAAAAAAC"), fileKey("org:b", shas[0]!)];
     const r = trace(driver, () => fs.orphans(keys, false, 1));
     expect(r.value.map((x) => x.key)).toEqual([...shas.slice(50).map((sha) => fileKey("org:a", sha)), tmpKey("org:a", "_storage_01J9Z3AAAAAAAAAAAAAAAAAAAC")]);
-    // 152 keys of this shard in two chunks, the 2 t/ ids in one.
-    expect(r.stmts).toHaveLength(3);
-    for (const s of r.stmts) expectIndexed(plan(driver, s.sql, s.params), "_files");
+    // The 152 keys of this shard in one, the 2 t/ ids in another.
+    expect(r.stmts).toHaveLength(2);
+    for (const [i, seek] of [/^SEARCH f (EXISTS )?USING COVERING INDEX \S*key\S* \(key=\?\)$/, /^SEARCH f (EXISTS )?USING (COVERING )?INDEX \S+ \(id=\?\)$/].entries()) {
+      const details = plan(driver, r.stmts[i]!.sql, r.stmts[i]!.params);
+      expect(details.filter((d) => /^(SCAN|SEARCH) f\b/.test(d)), details.join("\n")).toEqual([expect.stringMatching(seek)]);
+      // Nothing is walked but the list itself.
+      expect(details.filter((d) => d.startsWith("SCAN"))).toEqual([expect.stringMatching(/^SCAN json_each /)]);
+    }
     // With claim: the same reads plus one tombstone per orphan.
     const claimed = trace(driver, () => driver.transaction(() => fs.orphans(keys, true, 2)));
     expect(claimed.value).toHaveLength(101);
