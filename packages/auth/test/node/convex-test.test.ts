@@ -2,8 +2,11 @@
 // `convexTest`, over the auth database that the app's auth.config.ts describes, with the rows copied to the organizations'
 // shards and the app's triggers run there. The app is a gym.
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import v8 from "node:v8";
+import vm from "node:vm";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { anyApi, AppError, componentsOf, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineTriggers, fromAuth, internalMutationGeneric as internalMutation, type MutationCtx, mutationGeneric as mutation, queryGeneric as query, unsafeRef, v, type AppDefinition } from "@freecorps/ember-server";
 import { convexTest, type ConvexTestModules, type ConvexTestOptions, type TestConvex } from "@freecorps/ember-testing/convex-test";
 import { organization, twoFactor } from "better-auth/plugins";
@@ -547,3 +550,31 @@ export async function types(t: TestConvex, api: BetterAuthTestApi, app: AppDefin
   // @ts-expect-error a handle is refused
   await t.mutation(api.adapter.create, { input: { model: "user", data: {} }, onCreateHandle: "x" });
 }
+
+// SQLite keeps the functions it is given where the collector does not look: one that holds the test keeps it for ever.
+it("a test that is over is collected, with its auth database", async () => {
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc") as () => void;
+  const over: WeakRef<object>[] = [];
+  // Better Auth's databases, the only ones with a function. Not a spy, which would hold them.
+  const { function: give } = DatabaseSync.prototype;
+  DatabaseSync.prototype.function = function (this: DatabaseSync, ...args: Parameters<typeof give>) {
+    over.push(new WeakRef(this));
+    return give.apply(this, args);
+  } as typeof give;
+  onTestFinished(() => void (DatabaseSync.prototype.function = give));
+  // (In a function of its own: this one, while it waits, would hold the last.)
+  const run = async () => {
+    const t = convexTest(schema, modules);
+    await t.mutation(register(t).adapter.create, { input: user("Ana") });
+    over.push(new WeakRef(await t.ember()));
+  };
+  await run();
+  await run();
+  expect(over.length).toBe(4);
+  await vi.waitFor(() => {
+    gc();
+    // (How many, not which: `waitFor` keeps the error, which would keep them.)
+    expect(over.filter((o) => o.deref() !== undefined).length).toBe(0);
+  });
+});

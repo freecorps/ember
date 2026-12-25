@@ -684,8 +684,15 @@ export type DocValidatorOf<Name extends string, T> = T extends TableDefinition<i
 /** Stable hash of a manifest (keys sorted, `version`/`hash` excluded). */
 export function manifestHash(m: Omit<SchemaManifest, "hash" | "version"> & { hash?: string; version?: string }): string {
   const { hash: _h, version: _v, ...body } = m;
-  return sha256Hex(canonicalJson(toJSONValue(body)));
+  const json = toJSONValue(body);
+  const hash = () => sha256Hex(canonicalJson(json));
+  return knownHash ? knownHash(JSON.stringify(json), hash) : hash();
 }
+/** The hash of the manifest with this text, or `hash()`. */
+export type ManifestHashMemo = (text: string, hash: () => string) => string;
+let knownHash: ManifestHashMemo | undefined;
+/** @internal For a process that composes the same schemas over and over (`testing.ts`). */
+export const memoManifestHash = (memo: ManifestHashMemo | undefined): void => void (knownHash = memo);
 
 export { canonicalJson };
 

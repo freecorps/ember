@@ -250,8 +250,18 @@ async function shardsOf(module: { path: string; load: () => Promise<unknown> } |
 const needsAuth = "this test has no Better Auth: import { register } from \"@freecorps/ember-auth/test\"; register(t), right after convexTest(...), with ember/auth.config.ts among its modules";
 
 /** As fast as they come, whatever fakes the timers later. */
-const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const nativeSetTimeout = globalThis.setTimeout;
+const realSetTimeout = nativeSetTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+/** Of whatever `Date` is at the call. (Out here: made in a test's scope it would hold the test, `openTestAuth`.) */
+const wallClock = () => Date.now();
+/** How far ahead a job is that no test waits for in real time. */
+const FAR_MS = 60_000;
+/** (Out here: made in a test's scope it would hold the test.) */
+const weakly = (run: () => void) => {
+  const ref = new WeakRef(run);
+  return () => ref.deref()?.();
+};
 /** convex-test's: turns of the event loop without a function running, before a timer that has not fired is given up. */
 const MAX_IDLE_TURNS = 20;
 
@@ -283,23 +293,30 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   /** Whether something ran since `finishAllScheduledFunctions` last gave the shards the rows of `.replicated()` tables. */
   let unsynced = true;
   let base: EmberTest | undefined;
-  const timers = new Set<ReturnType<typeof setTimeout>>();
+  /** Those that have not fired, with what they run. */
+  const timers = new Map<ReturnType<typeof setTimeout>, () => void>();
   let closed = false;
   const close = () => {
     closed = true;
-    for (const t of timers) clearTimeout(t);
+    for (const t of timers.keys()) clearTimeout(t);
     timers.clear();
     base?.close();
     auth?.close();
   };
-  /** `run` at `at`, unless closed. A real timer far ahead never holds the test process open (fake ones have no unref). */
+  /**
+   * `run` at `at`, unless closed. A real timer far ahead never holds the test process open (fake ones have no unref), nor the
+   * databases of a test that is over: only `t` holds what it runs. Under fake timers it does hold them, since a test may drop
+   * `t` and move the clock to the job.
+   */
   const later = (at: number, run: () => void) => {
-    const timer = setTimeout(() => {
+    const ms = Math.max(0, at - Date.now());
+    const due = () => {
       timers.delete(timer);
       if (!closed) run();
-    }, Math.max(0, at - Date.now()));
+    };
+    const timer = setTimeout(ms >= FAR_MS && globalThis.setTimeout === nativeSetTimeout ? weakly(due) : due, ms);
     (timer as { unref?: () => void }).unref?.();
-    timers.add(timer);
+    timers.set(timer, due);
     return timer;
   };
   const start = ({ id, fn }: Job) => {
@@ -417,7 +434,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     let replicas = opts.replicas ?? [];
     if (all.auth) {
       if (!authConfig) throw new Error(`t.registerComponent(${JSON.stringify(all.auth.name)}): Better Auth has the tables and the plugins of the app's ember/auth.config.ts, which is not among convexTest's modules`);
-      const opened = await all.auth.open({ config, env: opts.env ?? {}, now: () => Date.now(), shards: opts.authShards });
+      const opened = await all.auth.open({ config, env: opts.env ?? {}, now: wallClock, shards: opts.authShards });
       const profileSync = !!(loaded.users as { sync?: unknown } | undefined)?.sync;
       auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, track, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
@@ -441,7 +458,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       ...{ [AUTH_HOST]: host },
       schema,
       modules: loaded,
-      clock: () => Date.now(),
+      clock: wallClock,
       ...(http ? { http } : {}),
       ...(opts.defaultShard ? { defaultShard: opts.defaultShard } : {}),
       ...(opts.env ? { env: opts.env } : {}),

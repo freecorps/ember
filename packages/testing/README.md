@@ -179,7 +179,8 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   not have that file or the test wants another; its `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).
   `authShards`: how many Auth shards the Better Auth of `register(t)` has, in place of the app's own `ember.shards`.
 - `t.close()` clears the timers of jobs not run yet and closes the `emberTest` underneath (`afterEach(() =>
-  t.close())`); `using` / `await using` (which first waits for the scheduled functions in progress) work too.
+  t.close())`); `using` / `await using` (which first waits for the scheduled functions in progress) work too. Without it,
+  the databases go when nothing holds `t` any more; under real timers a job a minute or more ahead does not hold it.
 
 ## Synthetic data: `@freecorps/ember-testing/synthetic`
 

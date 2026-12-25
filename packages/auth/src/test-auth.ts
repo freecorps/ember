@@ -7,7 +7,7 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { AuthAdminRun, AuthReplicaSpec as RuntimeSpec } from "@freecorps/ember-runtime/auth-replicas";
 import type { AuthAdminHost, SqlDriver } from "@freecorps/ember-server";
-import { authReplicaSpec, authReplicaTables, codegenOptions } from "./codegen.ts";
+import { authReplicaSpec, replicaTablesOf, codegenOptions } from "./codegen.ts";
 import { migrate, replicaJournalDDL, ssoGuardDDL } from "./ddl.ts";
 import { isEmberAuthConfig, resolveAuthConfig, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { organizationGuardDDL } from "./one-member.ts";
@@ -50,6 +50,16 @@ export interface CommandSender {
   onComplete(fn: string, args: unknown): void;
   /** After each call to the Auth shard, before its answer is recorded. */
   deliver(): void;
+}
+
+/**
+ * `now`, never the same twice, as Convex's: rows of one millisecond have an order. Made out here, and `now` must hold nothing
+ * of the test: SQLite keeps the function, which the collector does not see, so one that reaches its own database (a closure
+ * holds all of the scope it is made in) keeps the test's databases for the life of the process.
+ */
+function increasing(now: () => number): () => number {
+  let last = 0;
+  return () => (last = Math.max(now(), last + 0.001));
 }
 
 /** `shards`: how many Auth shards, instead of the config's `ember.shards`. */
@@ -96,9 +106,7 @@ function openOver(config: EmberAuthConfig | EmberAuthFactory, runtime: RuntimeEn
   }
   const resolved = resolveAuthConfig(config, env) as EmberAuthConfig;
   const commands = testCommands({ config: resolved, env, db, sql, options, shards, now });
-  // Never the same twice, as Convex's: rows of one millisecond have an order.
-  let last = 0;
-  db.function("ember_test_now", () => (last = Math.max(now(), last + 0.001)));
+  db.function("ember_test_now", increasing(now));
   const store = new AuthTestStore(sql, options, "ember_test_now", commands.shards > 1 ? taggedId : undefined, missing.length ? `. ${missingOptions(missing)}` : "");
   const appClaims = appClaimsOf(resolved);
   const claimsOf = sessionClaims(resolved, true, appClaims && guardedClaims(appClaims, { user: store.fieldsOf("user"), session: store.fieldsOf("session") }, missing));
@@ -116,8 +124,8 @@ function openOver(config: EmberAuthConfig | EmberAuthFactory, runtime: RuntimeEn
   const waiting = new Set<string>();
 
   return {
-    /** The tables that the shards have of the auth rows (`authReplicaTables`). */
-    replicas: authReplicaTables(config),
+    /** The tables that the shards have of the auth rows (`replicaTablesOf`). */
+    replicas: replicaTablesOf(spec),
     /** The Auth shards of the test. */
     shards: commands.shards,
     /** Whether the app has session events, which a test does not send. */
