@@ -44,7 +44,7 @@ export class LeftUnderWay {
     const has = !!each || [...args, ...this.on(n)].some((x) => this.isGiven(x));
     const by = has && !each && !this.isPromise(n) ? this.within(n) : undefined;
     if (!has || (!each && !by && !this.isPromise(n))) return undefined;
-    return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : by ? `starts \`${norm(by, 60)}\` (${a.where(by)}) with` : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
+    return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : by === n ? "may run a function that is not seen, and has" : by ? `starts \`${norm(by, 60)}\` (${a.where(by)}) with` : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
   }
   /** (What stays as it was, and gives by its type no Promise, has none to leave: `wrap(ctx.db)`.) */
   private isPromise(n: ts.CallExpression | ts.NewExpression): boolean {
@@ -58,8 +58,17 @@ export class LeftUnderWay {
    */
   private within(n: ts.CallExpression | ts.NewExpression): ts.Node | undefined {
     const { a } = this;
-    const f = ts.isCallExpression(n) && this.depth < 6 ? a.writtenFn(skipOuter(n.expression)) : undefined;
-    if (!f?.body || a.candidates.has(f)) return undefined;
+    const fns = ts.isCallExpression(n) && this.depth < 6 ? a.mayRun(n.expression) : [];
+    if (!fns) return n;
+    for (const f of fns) {
+      const hit = this.startsIn(f, n);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  private startsIn(f: FnNode, n: ts.CallExpression | ts.NewExpression): ts.Node | undefined {
+    const { a } = this;
+    if (!f.body || a.candidates.has(f)) return undefined;
     const inner = new LeftUnderWay(a, this.db, new Set(paramsOf(f).filter((_, i) => n.arguments?.[i] && this.isGiven(n.arguments[i]!))), this.depth + 1);
     let hit: ts.Node | undefined;
     forEachDirect(f, (x) => {

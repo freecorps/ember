@@ -3,10 +3,15 @@
 // never writes to them once they are bound, and what a checker finds out is kept in the checker.
 
 import { statSync } from "node:fs";
+import { dirname, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const parsed = new Map<string, { stamp: string; sf: ts.SourceFile }>();
 let registry: ts.DocumentRegistry | undefined;
+/** Ember's own packages where an app has their sources and not their `.d.ts`: in this repository (its tests build hundreds of small apps). */
+const packages = dirname(dirname(dirname(fileURLToPath(import.meta.url)))).split(sep).join("/");
+const isEmbers = (file: string) => file.startsWith(`${packages}/`) && /^[^/]+\/src\/.*\.ts$/.test(file.slice(packages.length + 1));
 
 /** `host`, whose declaration files are shared with the other programs of this process. `own`: a file that is not what the disk has. */
 export function shareDeclarations(host: ts.CompilerHost, options: ts.CompilerOptions, own: (file: string) => boolean = () => false): ts.CompilerHost {
@@ -14,7 +19,7 @@ export function shareDeclarations(host: ts.CompilerHost, options: ts.CompilerOpt
   // What of the options changes how a file is parsed or bound.
   const settings = String((registry ??= ts.createDocumentRegistry()).getKeyForCompilationSettings(options));
   const lib = host.getDefaultLibLocation?.();
-  const shared = (file: string) => /\.d\.[cm]?ts$/.test(file) && (file.includes("/node_modules/") || (lib !== undefined && file.startsWith(`${lib}/`))) && !own(file);
+  const shared = (file: string) => ((/\.d\.[cm]?ts$/.test(file) && (file.includes("/node_modules/") || (lib !== undefined && file.startsWith(`${lib}/`)))) || isEmbers(file)) && !own(file);
   host.getSourceFile = (file, language, onError, anew) => {
     const at = shared(file) ? stampOf(file) : undefined;
     if (at === undefined) return read(file, language, onError, anew);

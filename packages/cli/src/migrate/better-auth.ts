@@ -1035,9 +1035,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         return find(n.catchClause) ?? (n.finallyBlock && find(n.finallyBlock));
       }
       if (ts.isCallExpression(n)) {
-        const callee = this.a.writtenFn(n.expression);
-        const through = callee ?? this.calledBy(n);
-        if (through && !seen.has(through)) {
+        const fns = this.a.mayRun(n.expression);
+        if (!fns) return n; // (not seen: it may)
+        const by = fns.length ? undefined : this.calledBy(n);
+        for (const through of by ? [by] : fns) {
+          if (seen.has(through)) continue;
           seen.add(through);
           const t = find(through);
           if (t) return t;
