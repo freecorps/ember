@@ -473,7 +473,7 @@ const actions = {
   slowRecord: internalAction({
     args: { label: v.string() },
     handler: async (ctx: ActionCtx, { label }: { label: string }) => {
-      await new Promise((r) => setTimeout(r, 2000));
+      await new Promise((r) => setTimeout(r, 4500));
       return ctx.runMutation("jobs:record" as any, { label } as any);
     },
   }),

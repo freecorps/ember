@@ -259,8 +259,8 @@ const wake = async (shard: string) => {
   await rows(shard, "plain");
 };
 
-/** Every alarm invocation of the shards (name, `retryCount`, `isRetry`, what it threw), in order. */
-const alarms: Array<{ id: string; at: number; isRetry: boolean; retryCount: number; threw?: string }> = [];
+/** Every alarm invocation of the shards (name, `retryCount`, `isRetry`, the time it was set for, what it threw), in order. */
+const alarms: Array<{ id: string; at: number; setFor: number; isRetry: boolean; retryCount: number; threw?: string }> = [];
 const fallbacks: number[] = [];
 /** The time each of those alarms was set for. */
 const wakes: number[] = [];
@@ -270,7 +270,7 @@ const realAlarm = Shard.prototype.alarm;
 beforeAll(() => {
   Shard.prototype.alarm = async function (this: Shard, info?: AlarmInvocationInfo): Promise<void> {
     const { ctx } = this as unknown as { ctx: DurableObjectState };
-    const run: (typeof alarms)[number] = { id: ctx.id.toString(), at: Date.now(), isRetry: info?.isRetry ?? false, retryCount: info?.retryCount ?? 0 };
+    const run: (typeof alarms)[number] = { id: ctx.id.toString(), at: Date.now(), setFor: info?.scheduledTime ?? NaN, isRetry: info?.isRetry ?? false, retryCount: info?.retryCount ?? 0 };
     alarms.push(run);
     try {
       await (realAlarm as (this: Shard, info?: AlarmInvocationInfo) => Promise<void>).call(this, info);
@@ -791,8 +791,9 @@ describe("a handler that kills the isolate", () => {
     await until("the redelivery", () => count(id!) === 2);
     expect(armed[0]).not.toBeNull();
     expect(armed[0]!).toBeLessThanOrEqual(armed[1]! + 1); // due now: at the soonest 1 ms on (#561)
-    const [first, second] = of("solo");
-    expect(second!.now - first!.now).toBeLessThan(1500); // not the 2 s fallback
+    // The next turn is of the alarm that the commit left, and not of the 2 s fallback.
+    expect(alarmsOf(shard)[1]!.setFor).toBe(armed[0]);
+    expect(armed[0]).not.toBe(wakes[0]);
     expect(alarmsOf(shard).every((x) => !x.isRetry)).toBe(true);
     expect((await inspectDue(shard, "solo")).next).toBeNull();
   }, 40_000);
@@ -818,13 +819,18 @@ describe("a handler that kills the isolate", () => {
     await rows(shard, "plain");
     await hold(shard);
     const [id] = await put(shard, "solo", [{ at: Date.now() - 1 }]);
+    // The fallback of the turn that dies is 10 s away, not 2: a computer that stands still must not reach it before the request does.
+    const fallback = Date.now() + 10_000;
+    dueTest.duringSync = async () => {
+      delete dueTest.duringSync;
+      await inside(shard, (_i, s) => s.storage.setAlarm(fallback).then(() => s.storage.sync()));
+    };
     killFirst("solo", 1);
     await wakeToDie(shard);
     await until("the crash", () => count(id!) === 1);
     await until("the shard answers again", () => rows(shard, "plain").then(() => true, () => false));
     await until("the redelivery", () => count(id!) === 2);
-    const [first, second] = of("solo");
-    expect(second!.now - first!.now).toBeLessThan(1900); // the boot armed for the marker, before the fallback
+    expect(alarmsOf(shard)[1]!.setFor).toBeLessThan(fallback); // the boot armed for the marker, before the fallback
   }, 40_000);
 });
 
