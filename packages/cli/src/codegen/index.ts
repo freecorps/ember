@@ -15,7 +15,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, returnTables, isTriggersDefinition, resolveTriggers, shapeHasBlobs, splitFunctionName, withProjectionTables, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, returnTables, isTriggersDefinition, resolveTriggers, shapeHasBlobs, schemaInService, splitFunctionName, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type ReplicaTableSpec, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
 import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
@@ -99,6 +99,7 @@ export interface EmberManifest {
 /** A replica table (`ember.replicate` in auth.config.ts, PLAN §22 L3) as codegen types it. */
 export type ReplicaTableManifest = {
   name: string;
+  source: string;
   idType: "string" | "number";
   fields: Array<{ name: string; type: AuthTableDescriptor["fields"][number]["type"]; optional: boolean }>;
   indexes: Array<{ name: string; fields: string[] }>;
@@ -106,6 +107,11 @@ export type ReplicaTableManifest = {
 
 export interface CodegenResult {
   manifest: EmberManifest;
+  /**
+   * The schema the shards run, the one to deploy, plan and compare a version with: `manifest.schema` with the replica tables of
+   * ember/auth.config.ts, which `manifest.auth.replicas` has.
+   */
+  schema: SchemaManifest;
   /** Files whose content changed (none with `check`). */
   written: string[];
   warnings: string[];
@@ -202,6 +208,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const refusing = notMigratedWarning(loaded.modules, loaded.app);
   if (refusing) warnings.push(refusing);
   if (auth) manifest.auth = auth;
+  const schema = auth?.mode === "local" && auth.replicas?.length ? serviceSchema(loaded, composedOf(loaded).schema, auth.replicas) : (manifest.schema as unknown as SchemaManifest);
   const subscriber = auth?.mode === "local" ? await sessionSubscriberWarning(loaded, manifest.functions) : null;
   if (subscriber) warnings.push(subscriber);
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.
@@ -354,7 +361,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
       if (onDisk(name) !== text) stale.push(name);
     } else writeIfChanged(out, name, text, written);
   }
-  return { manifest, written, warnings, errors, stale, contracts: rendered.contracts, loaded, sources };
+  return { manifest, schema, written, warnings, errors, stale, contracts: rendered.contracts, loaded, sources };
 }
 
 /** Warnings for the `.e2ee()` tables without the epoch guard in `ember/triggers.ts` (a `user` scope has no epochs to check). */
@@ -386,6 +393,19 @@ function checkTriggers(loaded: LoadedProject, tables: Record<string, unknown>, r
   }
 }
 
+/** Components (PLAN §12): the composed schema (component tables under `<install>$<table>`) and functions, the same composition the Worker runs. */
+const composedOf = (loaded: LoadedProject) =>
+  composeApp({
+    schema: loaded.schema as SchemaDefinition<any, any>,
+    functions: loaded.modules,
+    app: (loaded.app as Parameters<typeof composeApp>[0]["app"]) ?? null,
+    http: (loaded.http as HttpRouter | undefined) ?? null,
+  });
+
+/** The schema the shards run (`schemaInService`, as the Worker makes it). */
+const serviceSchema = (loaded: LoadedProject, schema: ReturnType<typeof composedOf>["schema"], replicas?: readonly ReplicaTableSpec[]) =>
+  schemaInService(schema, { replicas, projections: (loaded.app as AppDefinition | undefined)?.projections }).manifest;
+
 export function buildManifest(loaded: LoadedProject): EmberManifest {
   const schema = loaded.schema as { manifest?: EmberManifest["schema"] } | undefined;
   if (!schema?.manifest || typeof schema.manifest.version !== "string")
@@ -399,16 +419,8 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   // (The engine refuses the second one a shard uses: which function fails would depend on what ran there before.)
   const twice = loaded.txnStates?.find((name, i, all) => all.indexOf(name) !== i);
   if (twice !== undefined) throw new Error(`Two transaction states are named ${JSON.stringify(twice)}: give each defineTxnState its own name`);
-  // Components (PLAN §12): the manifest carries the composed schema (component tables under `<install>$<table>`)
-  // and every component function (`@<install>/<module>:<fn>`), the same composition the Worker runs.
-  const composed = composeApp({
-    schema: loaded.schema as SchemaDefinition<any, any>,
-    functions: loaded.modules,
-    app: (loaded.app as Parameters<typeof composeApp>[0]["app"]) ?? null,
-    http: (loaded.http as HttpRouter | undefined) ?? null,
-  });
-  // With the tables of projections' named targets, as the Worker's schema has them: a preflight compares the shards with this one.
-  const schemaManifest = withProjectionTables(composed.schema, (loaded.app as AppDefinition | undefined)?.projections ?? []).manifest;
+  const composed = composedOf(loaded);
+  const schemaManifest = serviceSchema(loaded, composed.schema);
   checkTriggers(loaded, schemaManifest.tables, true);
   const functions: FunctionManifest[] = [];
   for (const [name, x] of Object.entries(composed.functions)) {
