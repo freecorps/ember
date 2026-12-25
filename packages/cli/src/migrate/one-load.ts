@@ -99,7 +99,7 @@ export interface Asked {
  * comes later, or is beside it, finds what was kept. Of a `try`: its `catch` never meets that cache again.
  */
 export function isOwn(a: Analysis, keys: Keys, asked: readonly Asked[], x: Actor): boolean {
-  return new OneLoad(a, keys, x).isOwn(asked);
+  return new OneLoad(a, keys, x, true).isOwn(asked);
 }
 /** Whether what `x` and `y` (or the items that both are) get from a cache goes by who asks first; `looks`: where it is asked for what is not loaded there. */
 export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], looks: readonly ts.Node[], x: Actor, y: Actor): Other | undefined {
@@ -119,10 +119,16 @@ class OneLoad {
   private readonly a: Analysis;
   private readonly keys: Keys;
   private readonly by: Actor;
-  constructor(a: Analysis, keys: Keys, by: Actor) {
+  /**
+   * That it does not run what a customization gives a builder: that runs before each handler. (Not where two calls are compared:
+   * each may run one, and both ask a cache of the module.)
+   */
+  private readonly isOneRun: boolean;
+  constructor(a: Analysis, keys: Keys, by: Actor, isOneRun = false) {
     this.a = a;
     this.keys = keys;
     this.by = by;
+    this.isOneRun = isOneRun;
   }
 
   /** Each way on which the calls come to the load, with what it goes by there; a text: why that is not known. */
@@ -197,7 +203,7 @@ class OneLoad {
       return false;
     };
     let is = false;
-    for (const g of all) if ((is = this.a.callers.records.ends(g).some((e) => !e.call || isFrom(e.at)))) break;
+    for (const g of all) if ((is = this.a.callers.records.ends(g).some((e) => (e.call ? isFrom(e.at) : !(this.isOneRun && this.a.callers.isInput(g) && this.a.callers.registers(e.at, g)))))) break;
     if (is) this.called.set(f, true);
     else for (const g of all) this.called.set(g, false);
     return is;
@@ -255,14 +261,18 @@ class OneLoad {
       return !c.arguments[i] || this.isMade(c.arguments[i]!, path, slot);
     });
   }
-  /** Whether `e` makes one with nothing in it: `new Map()`, `{}`, or a function that returns one written there. (Not `{ ...memo }`, `new Map(memo)`.) */
-  private isEmpty(e: ts.Expression, path: string, slot: string | undefined, depth = 0): boolean {
+  /**
+   * Whether `e` makes one with nothing in it: `new Map()`, `{}`, or a function that returns one written there. (Not `{ ...memo }`,
+   * `new Map(memo)`.) `isWaited`: what an `async` one returns is waited for, `await requireDesk(ctx)`.
+   */
+  private isEmpty(e: ts.Expression, path: string, slot: string | undefined, depth = 0, isWaited = false): boolean {
     const x = skipOuter(e);
+    if (ts.isAwaitExpression(x)) return this.isEmpty(x.expression, path, slot, depth, true);
     if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
     if (ts.isCallExpression(x)) {
       const f = depth < 4 ? this.a.functionOf(x.expression) : undefined;
-      const all = f && !f.asteriskToken && !isAsync(f) ? this.a.returnsOf(f) : [];
-      return all.length > 0 && all.every((r) => !!r && this.isEmpty(r, path, slot, depth + 1));
+      const all = f && !f.asteriskToken && (isWaited || !isAsync(f)) ? this.a.returnsOf(f) : [];
+      return all.length > 0 && all.every((r) => !!r && this.isEmpty(r, path, slot, depth + 1, isWaited));
     }
     if (path) {
       const at = ts.isObjectLiteralExpression(x) ? this.memberAt(x, path) : undefined;

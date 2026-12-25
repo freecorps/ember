@@ -497,6 +497,9 @@ export class StartedCalls {
     // `catch` gets that.)
     const next = ts.isArrayLiteralExpression(list) && !this.isSafe(n) ? list.elements.slice(list.elements.findIndex((x) => isIn(at, x)) + 1).find((x) => awaits(x)) : undefined;
     if (next && this.catcher(wait.at)) return this.before(root, n, next);
+    // (`[load(ctx, a), early(ctx, b)]`: nor where a later one throws as it is called, for nobody waits for the first then.)
+    const early = this.isSafe(n) ? undefined : this.throwsAfter(at, list, each);
+    if (early && this.catcher(wait.at)) return this.add(root, n, "calls", `\`${norm(n, 60)}\` in a list of which a later element may throw as it is made (\`${norm(early, 40)}\`, ${this.a.where(early)}), and a failure is caught (${this.a.where(this.catcher(wait.at)!)}): in Convex that leaves the first without who waits for it, and its error ends the whole function. Make the function that throws \`async\``, n);
     if (each?.some((f) => this.amongItems(root, n, f))) return;
     // (`list.flatMap((x) => [first(x), second(x)])`: of all the items, beside those of its own.)
     for (let x: ts.Node = n; !ts.isStatement(x); x = x.parent) {
@@ -505,6 +508,16 @@ export class StartedCalls {
     }
     if (!this.runsAll(wait, n)) this.errors(root, wait.at, wait.list ?? n);
     this.turns(root, n, others);
+  }
+  /** What may throw in an element after the one at `at`, before it is a Promise: in a list that is filled by steps, what is not known not to. */
+  private throwsAfter(at: ts.Node, list: ts.Expression, each: readonly FnNode[] | undefined): ts.Node | undefined {
+    const { held } = this.a;
+    const first = <T>(xs: readonly T[], f: (x: T) => ts.Node | undefined): ts.Node | undefined => xs.reduce<ts.Node | undefined>((e, x) => e ?? f(x), undefined);
+    const own = each && first(each, (f) => (isAsync(f) || !f.body ? undefined : held.throwsAtOnce(f.body)));
+    if (own) return own;
+    const filled = held.filledOf(list)?.items;
+    const items = filled ?? (ts.isArrayLiteralExpression(list) ? list.elements : []);
+    return first(items.slice(items.findIndex((x) => isIn(at, x)) + 1), (x) => (filled ? held.early(x) : held.throwsAtOnce(x)));
   }
   /** The function that is called for each of a list, or each of those that it may be: of `list.map(f)`, of `asyncMap(list, f)`. */
   private eachIn(n: ts.CallExpression): FnNode[] | undefined {

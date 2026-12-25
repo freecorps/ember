@@ -1060,21 +1060,20 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
 
 describe("a list of several loads that cannot be `runAll`, in one of the functions that ask a cache", () => {
   /** `f` asks for the same load again once its failure is caught; `collect` has the list. */
-  const app = (jobs: string, { some = "", list = "all" } = {}) => `type Reach = { a: Item; n: number };
+  const app = (jobs: string, { some = "", list = "all", isOwn = false } = {}) => `type Reach = { a: Item; n: number };
 type Box = { pending?: Promise<Reach> };
 const newBox = (): Box => ({});
 export async function reach(ctx: QueryCtx, id: ItemId, box: Box = newBox()): Promise<Reach> {
   return (box.pending ??= (async () => { const [a, rows] = await Promise.all([sure(ctx, id), ctx.db.query("logs").collect()]); return { a, n: rows.length }; })());
 }
-${some}async function collect(ctx: ${list === "all" ? "QueryCtx" : "MutationCtx"}, id: ItemId, kinds: ReadonlySet<string>) {
+${some}async function collect(ctx: ${list === "all" ? "QueryCtx" : "MutationCtx"}, id: ItemId, kinds: ReadonlySet<string>${isOwn ? "" : ", box: Box"}) {
   const found = { items: [] as string[], isCut: false };
-  const box = newBox();
-  const jobs: Promise<void>[] = [];
+${isOwn ? "  const box = newBox();\n" : ""}  const jobs: Promise<void>[] = [];
   ${jobs}
   await Promise.all(jobs);
   return found;
 }
-export const g = mutation({ args: {}, handler: async (ctx, { id }: { id: ItemId }) => { try { return await collect(ctx, id, new Set(["a", "b"])); } catch { return "no"; } } });
+export const g = mutation({ args: {}, handler: async (ctx, { id }: { id: ItemId }) => { ${isOwn ? "" : "const box = newBox(); "}try { return await collect(ctx, id, new Set(["a", "b"])${isOwn ? "" : ", box"}); } catch { return "no"; } } });
 ${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { try { out.push((await reach(ctx, id, box)).a.name + at); } catch { out.push("no"); } for (const k of [id, ...ids]) await ctx.db.patch(k, { name: "late" }); } return out;')}`;
   const push = (kind: string, more = "") => `if (kinds.has("${kind}")) jobs.push((async () => { const r = await reach(ctx, id, box); ${more}found.isCut ||= r.n > 9; found.items.push(r.a.name + "${kind}"); })());`;
   it("of one element: all of it converts", async () => {
@@ -1119,11 +1118,18 @@ ${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { 
     await same(source, out);
   });
   it("elements that a function of a record makes: all of it converts", async () => {
-    const source = app("await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));", { some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\n" });
+    const source = app("const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { void o; await reach(ctx, id, box); } }; await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));");
     const out = await converts(source, /in Convex `\S+` keeps the failed load/);
     await same(source, out, "g");
     expect(out).toContain("runAll([{ ctx, id }, { ctx, id }].map((x) => () => HOW.one(x)))");
     expect(out).toContain("function collect(ctx: QueryCtx");
+    expect(out).not.toContain("async");
+  });
+  it("elements that a function of a record makes, each with a cache of its own: nobody can ask for the failed load again", async () => {
+    const source = app("await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));", { isOwn: true, some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\n" });
+    const { out } = run(source);
+    await same(source, out, "g");
+    expect(out).not.toContain("runAll(");
     expect(out).not.toContain("async");
   });
   it.each<[string, string]>([

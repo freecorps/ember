@@ -67,6 +67,14 @@ type Ask = { ctx: QueryCtx; kit: Kit; id: KilnId; bad: string; box?: { kit?: Kit
 const RULES: Record<"low" | "high", { open(x: Ask): Promise<string> }> = { low: { open: ${low} }, high: { open: async (x) => "high " + (await fire(x.ctx, x.id, x.bad, x.kit.firing)) } };
 async function open(ctx: QueryCtx, kit: Kit, id: KilnId, bad: string, box: { kit?: Kit } = {}) { return await RULES[id === "kilns:a" ? "low" : "high"].open({ ctx, kit, id, bad, box }); }
 `;
+/** An object with the kit in it, that an `async` function gives. */
+const DESK = (has = "kit: newKit()", more = "", isGiven = (has + more).includes("own")) => `${NEW}type Kit = { firing: Firing };
+const newKit = (): Kit => ({ firing: newFiring() });
+async function deskOf(ctx: QueryCtx, id: KilnId${isGiven ? ", own: Kit" : ""}) { const kiln = await ctx.db.get(id); ${more}return { name: kiln ? "one" : "none", at: 1, ${has} }; }
+async function atDesk(ctx: QueryCtx, id: KilnId, bad: string${isGiven ? ", own: Kit" : ""}) { const desk = await deskOf(ctx, id${isGiven ? ", own" : ""}); return desk.name + (await fire(ctx, id, bad, desk.kit.firing)) + (await fire(ctx, id, bad, desk.kit.firing)); }
+`;
+/** A builder of the app, whose handlers get what `body` returns on the ctx. */
+const BUILDER = (body: string) => `import { customCtx, customQuery } from "convex-helpers/server/customFunctions";\n${NEW}const known = customQuery(query, customCtx(async (ctx: QueryCtx) => { const id = "kilns:a" as KilnId; ${body} }));\nexport const g = known({ args: {}, handler: async (ctx) => (await ctx.db.query("kilns").collect()).length });\n`;
 /** A cache that is given its load, which asks another cache of the same kit. */
 const ONCE = (does = "const made = load();", after = "") => `${NEW}type Kit = { marks: Map<string, Promise<string>>; firing: Firing };
 const newKit = (): Kit => ({ marks: new Map(), firing: newFiring() });
@@ -90,6 +98,9 @@ const OWN: Array<[what: string, body: string, more?: string]> = [
   ["a member that the default has not", `${TRY("open(ctx, id, bad)")}${IN_HOW}return [out, all];`, HOW()],
   ["a member that is not in what is given", `${TRY("open(ctx, id, bad, { at: 1 })")}${IN_HOW}return [out, all];`, HOW()],
   ["a member of what is given by a shorthand, to one of a record", `${TRY("open(ctx, newKit(), id, bad)")}const kit = newKit({ at: 2 }); return [out, await open(ctx, kit, id, "raw"), ids.length > 1 && id === ids[0] ? await open(ctx, kit, id, "") : ""];`, RULES()],
+  // An object that an `async` function gives, with the cache in it.
+  ["a member of what an awaited call makes", `${TRY("atDesk(ctx, id, bad)")}return out;`, DESK()],
+  ["a member of what an awaited call makes, with two ways out", `${TRY("atDesk(ctx, id, bad)")}return out;`, DESK("kit: newKit()", 'if (id === "kilns:b") return { name: "first", at: 0, kit: newKit() }; ')],
   // What a function there has from around it.
   ["a load that is given to a function which only calls it", `${TRY("both(ctx, id, bad)")}return out;`, ONCE()],
   ["a load that is given on to one more", `${TRY("both(ctx, id, bad)")}return out;`, ONCE("const made = run(load);")],
@@ -134,6 +145,10 @@ const MET: Array<[what: string, body: string, says: RegExp, more?: string]> = [
   ["handed in, by a shorthand", `const kit = newKit(); ${TRY("open(ctx, kit, id, bad)")}return out;`, COUNTS, RULES()],
   ["what makes it takes the one that it is given", `const firing = newFiring(); ${TRY("open(ctx, newKit({ firing }), id, bad)")}return out;`, COUNTS, RULES(undefined, "firing: how.firing ?? newFiring()")],
   ["one of the record keeps it", `const box: { kit?: Kit } = {}; ${TRY("open(ctx, newKit(), id, bad, box)")}return [out, box.kit ? await fire(ctx, id, "", box.kit.firing) : ""];`, COUNTS, RULES("async ({ ctx, kit, id, bad, box }) => { if (box) box.kit = kit; return await fire(ctx, id, bad, kit.firing); }")],
+  // An object that an `async` function gives, with a cache that is not made for it.
+  ["a member of what an awaited call makes, which it was given", `const kit = newKit(); ${TRY("atDesk(ctx, id, bad, kit)")}return out;`, COUNTS, DESK("kit: own")],
+  ["a member of what an awaited call makes, of one made before the `try`", `const desk = await deskOf(ctx, id); ${TRY("fire(ctx, id, bad, desk.kit.firing)")}return out;`, COUNTS, DESK()],
+  ["a member of what an awaited call makes, where one way out gives what it was given", `const kit = newKit(); ${TRY("atDesk(ctx, id, bad, kit)")}return out;`, COUNTS, DESK("kit: newKit()", 'if (id === "kilns:b") return { name: "first", at: 0, kit: own }; ')],
   // A load that asks another cache, and is given to who does more than to call it.
   ["a load that is kept by who is given it", `const later: Later = []; ${TRY("mark(ctx, id, bad, newKit(), later)")}return [out, later.length ? await later[0]!() : ""];`, COUNTS, ONCE("const made = load(); later.push(load);")],
   ["a load that who is given it calls in a function that leaves", `const later: Later = []; ${TRY("mark(ctx, id, bad, newKit(), later)")}return [out, later.length ? await later[0]!() : ""];`, /because of once: what calls it cannot be seen/, ONCE("const made = load(); later.push(() => load());")],
@@ -198,6 +213,15 @@ describe("a `catch`, and a cache of loads that is made under it", () => {
     const { out, said } = run(PLAIN, more);
     expect(out, said.join("\n")).toMatch(IS_ASYNC);
     expect(said.join("\n")).toMatch(says);
+  });
+  // What a builder is given to run before a handler is not run by what a handler does.
+  it("does not count: an object of a function that a builder is given, which is for several", async () => {
+    const { source, out, said } = run(`${TRY("batch(ctx, id, bad)")}return out;`, BUILDER("let firing = newFiring(); const one = await batch(ctx, id, \"raw\", firing); if (id === one) firing = newFiring(); return { one, two: await batch(ctx, id, \"\", firing) };"));
+    expect(out, said.join("\n")).toMatch(IS_SYNC);
+    expect(out).not.toContain("keep(");
+    // (The builder itself is an item, and refuses each call.)
+    const alone = (s: string) => load(s.replace(/const known = [^]*?(?=export const f)/, ""), "f");
+    for (const ask of ASKS) expect(runEmber(alone(out), ask, ROWS)).toEqual(await runConvex(alone(source), ask, ROWS));
   });
   it("says how many places there are", () => {
     const { said } = run(`const firing = newFiring(); ${TRY("batch(ctx, id, bad, firing)")} const more = await batch(ctx, id, "", firing).catch(() => ""); const last = await fire(ctx, id, "", firing).catch(() => ""); return [out, more, last];`);
