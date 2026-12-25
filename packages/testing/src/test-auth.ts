@@ -24,7 +24,7 @@ export interface TestAuth {
   written(): { user: boolean; alone: boolean; session: boolean };
   commandsAt(driver: SqlDriver): number | null;
   send(o: { shard: string; driver: SqlDriver; onComplete(fn: string, args: unknown): void; deliver(): void }): Promise<void>;
-  admin(source: string, run: AuthRun | undefined): AuthAdminHost;
+  admin(source: string, run: AuthRun | undefined): { host: AuthAdminHost; ended(): Promise<unknown> };
   call(kind: "query" | "mutation", fn: string, args: unknown): unknown;
   claims(userId: string, sessionId: string): Promise<Record<string, unknown> | null>;
   close(): void;
@@ -39,16 +39,37 @@ export class AuthOfTest {
   private closed = false;
   /** Whether the run that is open wrote. */
   private writing = false;
+  /** The commands and the calls of `ctx.authAdmin` that run now: the app's hooks may be running. */
+  private running = 0;
 
   constructor(
     readonly name: string,
     private readonly auth: TestAuth,
     private readonly harness: () => HeldRunner,
+    private readonly test: { /** What `finishAllScheduledFunctions` waits for. */ track(work: Promise<unknown>): void; onBusy(busy: boolean): void },
     private readonly app: () => { triggers: TriggersDefinition | undefined; /** It has `users:sync`. */ profileSync: boolean },
   ) {}
 
   get shards(): number {
     return this.auth.shards;
+  }
+  get busy(): boolean {
+    return this.running > 0;
+  }
+
+  /** Runs `fn` alone, as a transaction of the test is, with the app's hooks. */
+  private async alone(what: string, fn: () => Promise<void>): Promise<void> {
+    let begun = false;
+    try {
+      await this.harness()[ALONE](what, () => {
+        begun = true;
+        if (!this.running++) this.test.onBusy(true);
+        return fn();
+      });
+    } finally {
+      // Outside the run, or the timers that are set again would fire as its own.
+      if (begun && !--this.running) this.test.onBusy(false);
+    }
   }
 
   /** The component's function that `ref` names (`adapter:create`), or undefined. */
@@ -151,7 +172,7 @@ export class AuthOfTest {
 
   /** Sends the commands of a shard that are due. Rejects when the app's Better Auth does not start. */
   send(shard: string): Promise<void> {
-    return this.harness()[ALONE]("the commands of ctx.authCommands", async () => {
+    return this.alone("the commands of ctx.authCommands", async () => {
       if (this.closed) return;
       const { driver, queue } = this.harness()[SHARD](shard);
       const onComplete = (fn: string, args: unknown) => queue([{ id: makeId("job", Date.now(), Math.random), fn, args, kind: "mutation", runAt: Date.now() }]);
@@ -159,22 +180,28 @@ export class AuthOfTest {
     });
   }
 
-  /** `ctx.authAdmin` of an action in `shard`: each call alone, as a transaction of the test is. */
+  /** `ctx.authAdmin` of an action in `shard`: each call alone. One that answers at its limit of time is not over yet, and what it writes after that stays, as in production. */
   admin(shard: string, run: AuthRun | undefined): AuthAdminHost {
-    const host = this.auth.admin(shard, run);
-    const alone = async (fn: () => Promise<unknown>): Promise<unknown> => {
-      try {
-        return await this.harness()[ALONE]("ctx.authAdmin", async () => {
+    const { host, ended } = this.auth.admin(shard, run);
+    const alone = (fn: () => Promise<unknown>, after?: () => void): Promise<unknown> =>
+      new Promise((resolve, reject) => {
+        const work = this.alone("ctx.authAdmin", async () => {
           if (this.closed) throw closedError();
-          return fn();
+          try {
+            const value = await fn();
+            after?.();
+            resolve(value);
+          } catch (e) {
+            reject(this.closed ? closedError() : (e as Error));
+            await ended();
+            after?.();
+          }
         });
-      } catch (e) {
-        throw this.closed ? closedError() : e;
-      }
-    };
+        this.test.track(work.catch(reject));
+      });
     return {
       read: (...a) => alone(() => host.read(...a)),
-      write: (...a) => alone(() => host.write(...a).finally(this.delivered)),
+      write: (...a) => alone(() => host.write(...a), this.delivered),
     };
   }
 

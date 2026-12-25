@@ -571,13 +571,23 @@ await t.finishAllScheduledFunctions(vi.runAllTimers); // applies the command, th
   `finishInProgressScheduledFunctions` once a timer has fired. The rows are in the organization's shard, and its triggers
   have run, before `onComplete` runs and before a write of `ctx.authAdmin` answers. In production they come a moment later,
   in no fixed order: do not count on it.
-- A command that is tried again (a hook of yours threw) says why on the console, once. With fake timers its waits pass at
-  once, and it ends as `HookFailed`, as in production after ten tries and ten minutes. `ctx.authAdmin` answers `Unavailable`
-  at the first.
+- A command that is tried again (a hook of yours threw, or took too long) says why on the console, once. With fake timers
+  its waits pass at once, and it ends as `HookFailed`, as in production after ten tries and ten minutes. `ctx.authAdmin`
+  answers `Unavailable` at the first.
+- **The limits of time are production's**: 8 s for each try of a command with its hooks, 2 s for a call of `ctx.authAdmin`.
+  With fake timers (`vi.useFakeTimers()`) they are measured on the test's clock, which a hook's own timers move, and what is
+  late fails as there. With real timers nothing fails, since a slow machine is no failure: the console says so once.
 - A trigger that throws on such a row is printed, since no call is there to reject: the row waits for the next auth write.
-- **`ember.shards`** of your config counts: with more than one, what production refuses is refused (`CommandNotRoutable`).
-  `convexTest`'s option `authShards` sets another number. The test has one database for all of them, so two shards never
-  race, and none is ever down.
+- **`ember.shards`** of your config counts, and `convexTest`'s option `authShards` sets another number. With more than one,
+  what a command, a read or a hook of yours may ask of the other shards is decided by the Auth object's own router
+  (`CommandNotRoutable`, and more than 8 answers of other shards for one command is the hook's failure). A hook that needs one
+  of those answers runs again from its start, as there.
+- **What a test does not simulate** of several shards:
+  - a shard that is down, slow or restarts, and two shards that race for one key, one user or one row;
+  - rows that arrive late: a user's copy, a membership and a deleted user are known to every shard at once;
+  - reads of SSO providers by their domain, in a hook or a command: refused here, also where production answers them;
+  - rows of `verification`, `rateLimit` and `jwks` that the test wrote itself: each shard has its own of those, so a hook sees
+    the ones that its own shard's hooks wrote, and the test's only by an id of that shard.
 - **Two things do not run after a write**, and the console says so once: the profile sync (`users.sync`) and session events
   (`ember.replicate.events`). Call their functions yourself in a test that needs them.
 

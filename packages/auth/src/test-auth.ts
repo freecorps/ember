@@ -14,6 +14,7 @@ import { organizationGuardDDL } from "./one-member.ts";
 import { sessionClaims } from "./options.ts";
 import { sessionSubscriptionOf } from "./session-events.ts";
 import { testCommands } from "./test-commands.ts";
+import { testLimit } from "./test-limits.ts";
 import { taggedId } from "./test-shards.ts";
 import { AuthTestStore } from "./test-store.ts";
 
@@ -82,6 +83,7 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
   const store = new AuthTestStore(sql, options, "ember_test_now", commands.shards > 1 ? taggedId : undefined);
   const claimsOf = sessionClaims(resolved, true);
   const events = sessionSubscriptionOf(resolved.ember, "ember/auth.config.ts") !== null;
+  const adminLimit = testLimit(runtime.AUTH_ADMIN_DEADLINE_MS, "the call is `Unavailable`");
   /** The commands told to be waiting: once each. */
   const waiting = new Set<string>();
 
@@ -161,8 +163,17 @@ export async function openTestAuth({ config, env, now, shards }: { config: unkno
         for (const [fn, args] of completed) onComplete(fn, args);
       }
     },
-    /** `ctx.authAdmin` of an action in `source`. */
-    admin: (source: string, run: AuthAdminRun | undefined): AuthAdminHost => runtime.authAdminHost({ env: env as never, hook: commands as never, source, run, spend: () => {}, untimed: true }),
+    /** `ctx.authAdmin` of an action in `source`. `ended`: a call that answered at its limit is over too. */
+    admin(source: string, run: AuthAdminRun | undefined): { host: AuthAdminHost; ended(): Promise<unknown> } {
+      let last: Promise<unknown> = Promise.resolve();
+      const noted = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
+        const p = fn(...a);
+        last = p.catch(() => {});
+        return p;
+      };
+      const hook = { ...commands, apply: noted(commands.apply), read: noted(commands.read) };
+      return { host: runtime.authAdminHost({ env: env as never, hook: hook as never, source, run, spend: () => {}, bounded: adminLimit }), ended: () => last };
+    },
     /** A function of the component, by its local name (`adapter:create`). One that fails undoes what it wrote, alone. */
     call(kind: "query" | "mutation", fn: string, args: unknown): unknown {
       if (kind === "query") return store.call(kind, fn, args);

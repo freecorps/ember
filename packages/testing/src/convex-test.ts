@@ -30,7 +30,7 @@
 
 import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
-import { anyComponents, isAppDefinition } from "@freecorps/ember-server";
+import { anyComponents, EmberError, isAppDefinition } from "@freecorps/ember-server";
 import { AUTH_HOST, type AuthHost, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
@@ -208,11 +208,26 @@ export function defineTestApp(..._: unknown[]): never {
   return unsupported("defineTestApp", "call convexTest in each test: it installs the components of the ember.config.ts among its modules, and of its option `app`");
 }
 
+/** `ember.shards` of an app whose Better Auth the test has not registered, or why nobody can say. */
+async function shardsOf(module: { path: string; load: () => Promise<unknown> } | undefined, env: Record<string, unknown>): Promise<number | string> {
+  if (!module) return "there is no ember/auth.config.ts among convexTest's modules";
+  try {
+    const config = ((await module.load()) as { default?: { __emberAuth?: unknown; factory?: (env: Record<string, unknown>) => unknown } }).default;
+    if (config?.__emberAuth !== true) return `${module.path} has no defineAuth(...) as its default export`;
+    const { ember } = (typeof config.factory === "function" ? config.factory(env) : config) as { ember?: { shards?: number } };
+    return ember?.shards ?? 1;
+  } catch (e) {
+    return `${module.path} could not be read (${e instanceof Error ? e.message : String(e)})`;
+  }
+}
+
 const needsAuth = "this test has no Better Auth: import { register } from \"@freecorps/ember-auth/test\"; register(t), right after convexTest(...), with ember/auth.config.ts among its modules";
 
 /** As fast as they come, whatever fakes the timers later. */
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+/** Between two moves of the clock while a hook of the app's Better Auth runs: what it does without a timer takes real time, which counts for nothing. */
+const HOOK_PACE_MS = 25;
 /** convex-test's: turns of the event loop without a function running, before a timer that has not fired is given up. */
 const MAX_IDLE_TURNS = 20;
 
@@ -244,24 +259,51 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   /** Whether something ran since `finishAllScheduledFunctions` last gave the shards the rows of `.replicated()` tables. */
   let unsynced = true;
   let base: EmberTest | undefined;
-  const timers = new Set<ReturnType<typeof setTimeout>>();
+  interface Timer {
+    at: number;
+    run(): void;
+    set: ReturnType<typeof setTimeout> | undefined;
+    /** Not set since then (`onBusy`). */
+    held: number;
+  }
+  const timers = new Set<Timer>();
   let closed = false;
+  const unset = (timer: Timer) => {
+    clearTimeout(timer.set);
+    timer.set = undefined;
+    timer.held = Date.now();
+  };
   const close = () => {
     closed = true;
-    for (const t of timers) clearTimeout(t);
+    timers.forEach(unset);
     timers.clear();
     base?.close();
     auth?.close();
   };
   /** `run` at `at`, unless closed. A real timer far ahead never holds the test process open (fake ones have no unref). */
-  const later = (at: number, run: () => void) => {
-    const timer = setTimeout(() => {
-      timers.delete(timer);
-      if (!closed) run();
-    }, Math.max(0, at - Date.now()));
-    (timer as { unref?: () => void }).unref?.();
+  const later = (at: number, run: () => void): Timer => {
+    const timer: Timer = { at, run, set: undefined, held: Date.now() };
     timers.add(timer);
+    if (!auth?.busy) wind(timer);
     return timer;
+  };
+  const wind = (timer: Timer) => {
+    timer.set = setTimeout(() => fire(timer), Math.max(0, timer.at - Date.now()));
+    (timer.set as { unref?: () => void }).unref?.();
+  };
+  const fire = (timer: Timer) => {
+    timers.delete(timer);
+    if (!closed) timer.run();
+  };
+  /**
+   * While a hook of the app's Better Auth runs, no other timer of the test's functions is set: one that is due in an hour would
+   * have `vi.runAllTimers()` move the clock by it, and the hook has a few seconds of that clock.
+   */
+  const onBusy = (busy: boolean) => {
+    if (closed) return;
+    // One whose time the test's clock passed meanwhile has fired.
+    const now = Date.now();
+    for (const timer of [...timers].sort((a, b) => a.at - b.at)) (busy ? unset : timer.held < now && timer.at <= now ? fire : wind)(timer);
   };
   const start = ({ id, fn }: Job) => {
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
@@ -291,7 +333,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     });
   };
   /** The timer of each shard's commands, at the first that is due; null while they are sent. */
-  const sends = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> } | null>();
+  const sends = new Map<string, Timer | null>();
   /** Why commands could not be sent at all: the app's Better Auth did not start. */
   let unsent: { error: unknown } | undefined;
   /** As the alarm of a shard after each of its transactions: its commands are sent when they are due. */
@@ -301,8 +343,8 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const at = auth.commandsAt(shard);
     if (at === (old?.at ?? null)) return;
     if (old) {
-      clearTimeout(old.timer);
-      timers.delete(old.timer);
+      unset(old);
+      timers.delete(old);
       sends.delete(shard);
     }
     if (at === null) return;
@@ -323,7 +365,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
           }),
       );
     };
-    sends.set(shard, { at, timer: later(at, send) });
+    sends.set(shard, later(at, send));
   };
   /** The shards with a transaction, when no Auth is there to send their commands to. */
   const written = new Set<string>();
@@ -380,14 +422,19 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       const { default: config } = (await authConfig.load()) as { default?: unknown };
       const opened = await all.auth.open({ config, env: opts.env ?? {}, now: () => Date.now(), shards: opts.authShards });
       const profileSync = !!(loaded.users as { sync?: unknown } | undefined)?.sync;
-      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, () => ({ triggers, profileSync }));
+      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, { track, onBusy }, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
     }
     else if (opts.authShards !== undefined) throw new Error('convexTest: authShards is how many Auth shards the test\'s Better Auth has, and it has none: import { register } from "@freecorps/ember-auth/test"; register(t)');
+    const appShards = auth ? undefined : await shardsOf(authConfig, opts.env ?? {});
     const host: AuthHost = auth
-      ? { shards: auth.shards, committed: armCommands, admin: (shard, run) => auth!.admin(shard, run) }
+      ? { shards: () => auth!.shards, committed: armCommands, admin: (shard, run) => auth!.admin(shard, run) }
       : {
-          shards: 1,
+          // Without them a command that production refuses would be taken.
+          shards: () => {
+            if (typeof appShards === "number") return appShards;
+            throw new EmberError("InvalidFunction", `ctx.authCommands: ${appShards}, whose ember.shards says what a command may be named by. ${needsAuth}`);
+          },
           committed: (shard) => void written.add(shard),
           admin: () => {
             throw new Error(`ctx.authAdmin: ${needsAuth}`);
@@ -510,7 +557,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
               const turn = () => {
                 try {
                   advance();
-                  pump = realSetTimeout(turn, 0);
+                  pump = realSetTimeout(turn, auth?.busy ? HOOK_PACE_MS : 0);
                 } catch (e) {
                   reject(e as Error);
                 }

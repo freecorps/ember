@@ -705,6 +705,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     return n;
   };
 
+  /** After the applier: what the triggers of the replicated tables wrote, scheduled and sent. */
+  const applied = (shard: string, out: { changes: readonly RowChange[]; scheduled: Job[]; cancelled: string[] }): void => {
+    logChanges(shard, out.changes);
+    queue(shard, out.scheduled, out.cancelled);
+  };
   /** The pull layout (`harnessReplicas`): one lineage, the snapshot then coalesced catch-ups through the pull applier. */
   const pullLayout = harnessReplicas.layout === "pull";
   const pullOne = (shard: string, kind: string): number => {
@@ -726,6 +731,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       pull = { tl, g: group.g, prev: held.seq, rows };
     }
     const out = e.runMutation(applier as never, applierArgs(pull));
+    applied(shard, out);
     return (out.value as { applied?: number } | null)?.applied ?? 0;
   };
   const applierArgs = (pull: { tl: [number, string]; g: string; snapshot?: { seq: number; rows: ReturnType<typeof replicatedSnapshot> }; prev: number; rows: ReplicaRow[] }) => ({ source: REPLICATED_SOURCE, pull });
@@ -733,10 +739,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** Delivers global:main's `.replicated()` changes to the other shards (a full copy first). Rows applied. */
   const syncReplicated = (): number => {
     if (!replicated.size) return 0;
-    let applied = 0;
+    let count = 0;
     if (pullLayout) {
-      for (const shard of [...engines.keys()]) if (shard !== REPLICATED_SOURCE) applied += pullOne(shard, shardKindOf(shard));
-      return applied;
+      for (const shard of [...engines.keys()]) if (shard !== REPLICATED_SOURCE) count += pullOne(shard, shardKindOf(shard));
+      return count;
     }
     for (const shard of [...engines.keys()]) {
       if (shard === REPLICATED_SOURCE) continue;
@@ -749,10 +755,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const src = drivers.get(REPLICATED_SOURCE)!;
         const rows = replicatedSnapshot((sql, ...p) => src.exec(sql, ...p).rows, schema.manifest, kind);
         const cut = bcast.length;
-        e.runMutation(applier as never, { source: REPLICATED_SOURCE, snapshot: { id: `test-${shard}-${cut}`, first: true, rows, end: { cut } } });
-        applied += rows.length;
         const at = { scanned: cut, delivered: cut };
+        const out = e.runMutation(applier as never, { source: REPLICATED_SOURCE, snapshot: { id: `test-${shard}-${cut}`, first: true, rows, end: { cut } } });
         bcastAt.set(shard, at);
+        applied(shard, out);
+        count += rows.length;
         return at;
       };
       const at = bcastAt.get(shard) ?? copy();
@@ -765,11 +772,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           continue;
         }
         at.delivered = rows[rows.length - 1]!.seq;
-        applied += rows.length;
+        applied(shard, out);
+        count += rows.length;
       }
       at.scanned = bcast.length;
     }
-    return applied;
+    return count;
   };
 
   const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, internal: boolean, http?: boolean, run?: AuthRun) => Promise<unknown>>();

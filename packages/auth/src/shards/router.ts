@@ -343,39 +343,6 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   return refused("scan", "names no owner, tagged id or directory key: a scan of every shard (§4.1)");
 }
 
-/**
- * #235 (auth-commands.md §4.2): a command, or its hook, never gives a row of this shard an owner on another one: the row would
- * stay here, where nothing that looks for it by its new owner finds it. Why the update is refused, else undefined.
- */
-export function movesRow(n: number, self: number, op: AdapterOp, model: string, args: OpArgs, names: FieldNames): string | undefined {
-  if (LOCAL_MODELS.has(model)) return undefined;
-  const field = Object.hasOwn(ROUTE_FIELDS, model) ? ROUTE_FIELDS[model]![0]! : OTHER_FIELDS.find((f) => names.has(model, f));
-  const owner = field === undefined ? undefined : (args.update as Record<string, unknown> | undefined)?.[physicalOf(names, model, field)];
-  return nonEmpty(owner) && shardOf(owner, n) !== self ? `${op} ${model} sets its ${field} to one of Auth shard ${shardOf(owner, n)}: a row never moves to another shard (auth-commands.md §4.2)` : undefined;
-}
-
-/** §4.4: why a command does not write on another shard: neither deferred nor written first, nothing makes the write durable with its effect and its result. */
-export const commandWritesAway = (what: string): string => `${what}: an Auth command writes its own shard only (auth-commands.md §4.4)`;
-
-/** §6.4: why the membership mirror does not answer a read by `userId`, for the other clauses it has; else undefined. */
-export function mirrorRefuses(op: AdapterOp, modelKey: string, args: OpArgs, names: FieldNames): string | undefined {
-  const where = args.where ?? [];
-  const u = where.find((c) => logicalOf(names, modelKey, c.field) === "userId" && isEq(c));
-  const bad = where.find((c) => c !== u && (c.connector === "OR" || c.mode === "insensitive" || !["eq", "ne", "in", "not_in"].includes(c.operator ?? "eq")));
-  return bad && `${op} ${modelKey} where userId and ${bad.field} ${bad.operator ?? "eq"}: the membership mirror answers AND of eq, ne, in, not_in (§6.4)`;
-}
-
-/**
- * What names the shard of a read of `modelKey` (§4.1), for the message of one that names none: its owner's fields and its id, a
- * membership's user, an invitation's email, and each directory key (its columns, joined by ` + `).
- */
-export function readNamedBy(modelKey: string, names: FieldNames, keys: readonly KeySpec[]): string[] {
-  if (LOCAL_MODELS.has(modelKey)) return ["id"];
-  const own = [...(ROUTE_FIELDS[modelKey] ?? OTHER_FIELDS), ...(MIRROR.has(modelKey) ? ["userId"] : []), ...(modelKey === "invitation" ? ["email"] : [])];
-  const byKey = keys.filter((k) => k.table === names.table?.(modelKey)).map((k) => k.columns.map((c) => logicalOf(names, modelKey, c)).join(" + "));
-  return [...new Set([...own.filter((f) => names.has(modelKey, f)), ...byKey])];
-}
-
 /** The answer of an operation that matches no row. */
 export function emptyAnswer(op: AdapterOp): unknown {
   if (op === "findMany") return [];
@@ -437,6 +404,10 @@ export interface RouterHost {
    * answered from it on the user's home, and routed there from any other shard. Absent: the home's own rows answer.
    */
   mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[]; shown(v: unknown): unknown };
+  /** `convexTest`'s (`../test-shards.ts`), whose one database has no directory: the shard that holds a key, and its owner. */
+  holder?(kind: string, key: string): { home: number; owner: string } | undefined;
+  /** `convexTest`'s too: the shards are in this process, and a test's fake clock says nothing of how long they take. */
+  untimed?: true;
   /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock, a scatter's call or a provider's read for the SSO domain index. */
   deadline?(of: "lock" | "scatter" | "sso"): Promise<unknown> | undefined;
   /** #217 c5b4 (D-99): this shard's SSO domain index (`sso-domains.ts`); absent or null: sso's reads by domain are refused. */
@@ -666,6 +637,7 @@ export type Router = ReturnType<typeof createRouter>;
 export function createRouter(h: RouterHost) {
   const { n, self, sql } = h;
   const classifyOp = h.classify ?? classify;
+  const deadline = h.untimed ? new Promise<never>(() => {}) : DEADLINE_MS;
   const routerId = Symbol("auth-router");
   const getRequest = (): RequestState | undefined => {
     for (let f = requestFrame.getStore(); f; f = f.prev) if (f.owner === routerId) return f.state as RequestState;
@@ -762,7 +734,8 @@ export function createRouter(h: RouterHost) {
     return w.length === 1 && isEq(w[0]!) && (w[0]!.field === id || w[0]!.field === "id") ? w[0]!.value : undefined;
   }
 
-  const bound = (kind: string, key: string) => sql.exec(`SELECT 1 FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray().length > 0;
+  const bound = (kind: string, key: string) => (h.holder ? h.holder(kind, key)?.home === self : sql.exec(`SELECT 1 FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray().length > 0);
+  const ownedHere = (kind: string, key: string, owner: string) => (h.holder ? bound(kind, key) && h.holder(kind, key)?.owner === owner : boundTo(sql, kind, key, owner));
   /**
    * A directory key's holder, as far as this shard knows without a call (§4.1): here when this shard holds its binding;
    * at D, the entry's home (none: no row holds it); elsewhere, ask D.
@@ -771,7 +744,7 @@ export function createRouter(h: RouterHost) {
     if (bound(kind, key)) return "here";
     const d = await dirOf(kind, key);
     if (d !== self) return { dir: d };
-    const e = sql.exec(`SELECT "home" FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0];
+    const e = h.holder ? h.holder(kind, key) : sql.exec(`SELECT "home" FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0];
     if (!e) return "none";
     return Number(e.home) === self ? "here" : { home: Number(e.home) };
   }
@@ -793,7 +766,7 @@ export function createRouter(h: RouterHost) {
     assertNoTx(`a remote ${op.op} of ${op.args.modelKey ?? op.args.model} to Auth shard ${shard}`);
     let a: RemoteAnswer;
     try {
-      a = await within(h.remote(shard, { ...op, from: self }), DEADLINE_MS);
+      a = await within(h.remote(shard, { ...op, from: self }), deadline);
     } catch (e) {
       throw unavailable(`${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -991,7 +964,8 @@ export function createRouter(h: RouterHost) {
     if (!t) throw refuse(`${what}: no transaction scope`);
     // A read: what a need read outside the transaction, else the need (c3a's refusal, lifted by the re-run).
     if (READS.has(op.op)) return kept(t, { kind: "read", id: `${shard}\0${keyOfOp(op)}`, shard, op });
-    if (getRequest()?.command) throw refuse(commandWritesAway(what));
+    // Neither deferred nor written first: nothing makes either durable with the command's effect and its result.
+    if (getRequest()?.command) throw refuse(`${what}: an Auth command writes its own shard only (auth-commands.md §4.4)`);
     const update = (op.args.update as Record<string, unknown> | undefined) ?? {};
     // The row an update leaves, read outside the transaction as a need (once per transaction, then kept).
     let row: Record<string, unknown> | null | undefined;
@@ -1079,6 +1053,17 @@ export function createRouter(h: RouterHost) {
     return a.home === self ? here(op, args, local, false) : value(a.home, { op, args, home: true });
   }
 
+  /**
+   * #235 (auth-commands.md §4.2): a command, or its hook, never gives a row of this shard an owner on another one: the
+   * row would stay here, where nothing that looks for it by its new owner finds it.
+   */
+  function checkPlacement(op: AdapterOp, model: string, args: OpArgs, names: FieldNames): void {
+    if (LOCAL_MODELS.has(model)) return;
+    const field = Object.hasOwn(ROUTE_FIELDS, model) ? ROUTE_FIELDS[model]![0]! : OTHER_FIELDS.find((f) => names.has(model, f));
+    const owner = field === undefined ? undefined : (args.update as Record<string, unknown> | undefined)?.[physicalOf(names, model, field)];
+    if (nonEmpty(owner) && shardOf(owner, n) !== self) throw refuse(`${op} ${model} sets its ${field} to one of Auth shard ${shardOf(owner, n)}: a row never moves to another shard (auth-commands.md §4.2)`);
+  }
+
   /** The routed operation (§4.1): what the router puts in place of the inner adapter's `op`. */
   async function route(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown> {
     const isRead = READS.has(op);
@@ -1089,10 +1074,7 @@ export function createRouter(h: RouterHost) {
     }
     const model = args.modelKey ?? args.model;
     const trace = (to: RouteTrace["to"]) => h.onRoute?.({ op, model, to });
-    if ((op === "update" || op === "updateMany") && getRequest()?.command) {
-      const why = movesRow(n, self, op, model, args, names);
-      if (why !== undefined) throw refuse(why);
-    }
+    if ((op === "update" || op === "updateMany") && getRequest()?.command) checkPlacement(op, model, args, names);
     if (!isRead) {
       const r = getRequest();
       r?.memo?.clear();
@@ -1180,8 +1162,8 @@ export function createRouter(h: RouterHost) {
     const where = args.where ?? [];
     const u = where.find((c) => logicalOf(names, modelKey, c.field) === "userId" && isEq(c))!;
     const rest = where.filter((c) => c !== u);
-    const why = mirrorRefuses(op, modelKey, args, names);
-    if (why !== undefined) throw refuse(why);
+    const bad = rest.find((c) => c.connector === "OR" || c.mode === "insensitive" || !["eq", "ne", "in", "not_in"].includes(c.operator ?? "eq"));
+    if (bad) throw refuse(`${op} ${modelKey} where userId and ${bad.field} ${bad.operator ?? "eq"}: the membership mirror answers AND of eq, ne, in, not_in (§6.4)`);
     const v = (x: unknown) => (typeof x === "boolean" ? Number(x) : x instanceof Date ? x.toISOString() : (x ?? null));
     // SQL's three-valued logic, as the adapter compiles each clause: `eq`/`ne` null are IS (NOT) NULL; otherwise a NULL
     // column or a null in the list never makes a clause true, and an empty list is false for IN, true for NOT IN.
@@ -1412,7 +1394,7 @@ export function createRouter(h: RouterHost) {
     const one = (k: number): Promise<unknown> =>
       k === self
         ? scatterPart(op, each, local, names)
-        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: listing() as true | "users" } : {}) }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
+        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: listing() as true | "users" } : {}) }), h.deadline?.("scatter") ?? deadline).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
     // The user list's own part first: a query the home's SQLite refuses (an unknown field) is refused as at N = 1 (Better
     // Auth's empty list), unrecorded and before any shard is asked: a client's input, never an AUTH_BUSY (review A m2).
     const own = users ? await scatterPart(op, each, local, names) : undefined;
@@ -1491,7 +1473,7 @@ export function createRouter(h: RouterHost) {
     for (const spec of h.keys()) {
       if (spec.table !== model) continue;
       const [key, owner] = [keyOf(spec, row), ownerOf(spec, row)];
-      if (key !== null && (!prev || keyOf(spec, prev) !== key || (!!spec.owner && ownerOf(spec, prev) !== owner)) && owner !== null && !(spec.owner && boundTo(sql, spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
+      if (key !== null && (!prev || keyOf(spec, prev) !== key || (!!spec.owner && ownerOf(spec, prev) !== owner)) && owner !== null && !(spec.owner && ownedHere(spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
     }
     return out;
   }
@@ -1925,8 +1907,17 @@ export function createRouter(h: RouterHost) {
       const t = tx.getStore();
       if (t) need(t, { kind: "probe", id: `probe\0${id}` });
     },
-    /** `readNamedBy`, of this shard's tables. */
-    namedBy: (modelKey: string): string[] => readNamedBy(modelKey, base!.names, h.keys()),
+    /**
+     * What names the shard of a read of `modelKey` (§4.1), for the message of one that names none: its owner's fields and
+     * its id, a membership's user, an invitation's email, and each directory key (its columns, joined by ` + `).
+     */
+    namedBy(modelKey: string): string[] {
+      if (LOCAL_MODELS.has(modelKey)) return ["id"];
+      const names = base!.names;
+      const own = [...(ROUTE_FIELDS[modelKey] ?? OTHER_FIELDS), ...(MIRROR.has(modelKey) ? ["userId"] : []), ...(modelKey === "invitation" ? ["email"] : [])];
+      const keys = h.keys().filter((k) => k.table === names.table?.(modelKey)).map((k) => k.columns.map((c) => logicalOf(names, modelKey, c)).join(" + "));
+      return [...new Set([...own.filter((f) => names.has(modelKey, f)), ...keys])];
+    },
     /** `Auth.remote` (§4.2): runs the operation here, or names the key's home; errors as data. */
     async serve(m: RemoteOp): Promise<RemoteAnswer> {
       const out = await inRequest(() => serving.run(true, () => serveOp(m)));
