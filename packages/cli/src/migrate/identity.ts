@@ -3,7 +3,7 @@
 // `undefined`, and a check that denies on a claim (`if (identity.banned) throw`) lets everyone in, in silence.
 
 import ts from "typescript";
-import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, namesIn, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { classesOf } from "./classes.ts";
 import { isOwn, isTest } from "./references.ts";
 import { argumentAt, isAssigned, isRealAuth, isWritten } from "./real-ctx.ts";
@@ -594,11 +594,5 @@ function usesIn(a: Analysis, name: ts.Identifier): ts.Identifier[] {
   const s = a.symbolOf(name);
   const d = s?.declarations?.[0];
   if (!s || !d) return [];
-  const out: ts.Identifier[] = [];
-  const visit = (n: ts.Node): void => {
-    if (ts.isIdentifier(n) && n.text === name.text && n !== (d as ts.VariableDeclaration).name && a.symbolOf(n) === s && !(ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)) out.push(n);
-    ts.forEachChild(n, visit);
-  };
-  visit(enclosing(d) ?? d.getSourceFile());
-  return out;
+  return namesIn(enclosing(d) ?? d.getSourceFile(), name.text).filter((n) => n !== (d as ts.VariableDeclaration).name && a.symbolOf(n) === s && !(ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken));
 }
