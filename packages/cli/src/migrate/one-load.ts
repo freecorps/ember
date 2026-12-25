@@ -21,6 +21,7 @@ import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, ski
 import { fnOf, isIn, type Part } from "./held.ts";
 import { MOST_HANDED, WORK } from "./records.ts";
 import { fnAt, has } from "./run-by.ts";
+import { isValue } from "./uses.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
 interface Dep {
@@ -425,6 +426,10 @@ class OneLoad {
     const x = outerOf(e);
     const hit = this.lent.get(x);
     if (hit !== undefined) return hit;
+    const t = this.a.checker.getTypeAtLocation(x);
+    // (`sight.mark`: a text, a number or nothing by its type, which has no function in it. Not where a cast says so of what has one.)
+    if (isValue(t)) return e === x && ts.isPropertyAccessExpression(x);
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
     this.lent.set(x, true);
     const is = this.isLetAt(x);
     this.lent.set(x, is);
@@ -454,12 +459,14 @@ class OneLoad {
     if (p.expression === x) return true;
     // (`ids.map(isFree)`: a list calls it for each, there and then, and keeps nothing of it.)
     if (p.arguments[0] === x && this.isMapped(p)) return true;
+    // (`await stream(…).filterWith(isFree).take(3)`)
+    if (this.a.checker.getTypeAtLocation(x).getCallSignatures().length && this.a.handedOut.to(x)?.isDone) return true;
     const i = p.arguments.indexOf(x as ts.Expression);
     const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
     return !!fns?.length && fns.every((f) => {
       const d = paramsOf(f)[i];
       if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
-      return !d || (!d.initializer && this.isLetName(d, d.name));
+      return !d || this.isLetName(d, d.name);
     });
   }
   private readonly here = new Map<FnNode, boolean>();

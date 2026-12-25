@@ -64,7 +64,7 @@ export const STEPS = 50_000;
  * How far all of an app's are, together. A helper is followed once for each parameter and member that it is given (`Frame`), so
  * this grows with the app: one of 600 modules takes a tenth. Past it, what is asked is lost.
  */
-export const WORK = 500_000;
+export const WORK = 1_000_000;
 
 export class Records {
   private readonly a: Analysis;

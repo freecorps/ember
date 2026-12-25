@@ -516,13 +516,15 @@ export class Held {
   }
   private *met(n: ts.Expression, c: Cache): Generator<ts.Node, undefined> {
     const isAll = !!c.fail || !!c.problem || !!c.resets || c.puts.length > 0 || c.top || this.a.started.touches(n).writes.size > 0;
-    for (const x of this.catchers(n)) {
-      const { node } = x;
-      // (Of what another function is given to run, that is all that it may run of the app's: it finds nothing that is gone with it.)
-      const on = x.runs ?? (x.unseen || x.handed ? undefined : ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined);
-      if (isAll || !on || !this.isOwnIn(on, c)) yield node;
-    }
+    for (const x of this.catchers(n)) if (isAll || !this.isGoneAt(x, c)) yield x.node;
     return undefined;
+  }
+  /** Whether all that runs under the `catch` asks a cache `c` of its own (`isOwnIn`): that has ended by the time the failure is caught. */
+  private isGoneAt(x: Catcher, c: Cache): boolean {
+    const { node } = x;
+    // (Of what another function is given to run, that is all that it may run of the app's: it finds nothing that is gone with it.)
+    const on = x.runs ?? (x.unseen || x.handed ? undefined : ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined);
+    return !!on && this.isOwnIn(on, c);
   }
   /** Where the failure of one of `loads` may be caught, for an item: the first place, and how many more there are. With `c`: those that come to that cache again. */
   placesOf(loads: readonly ts.Expression[], c?: Cache): string {
@@ -1273,7 +1275,8 @@ export class Held {
    *
    *  - nothing that may run once the failure is caught writes a table that an element reads past its first step: that one may
    *    still be running then. (The first step of each has been made by then, in the order of the list.) That is the code after
-   *    the `catch`, in its function and in those that call it, the triggers of what they write, and each `onSuccess`;
+   *    the `catch`, in its function and in those that call it, the triggers of what they write, and each `onSuccess`, unless the
+   *    cache is gone before (`isGoneWith`);
    *  - nor changes what a load goes by.
    */
   keptAll(list: ts.Expression, loads: readonly ts.Expression[], of: Cache): { call: ts.CallExpression; plan: RunAll } | string {
@@ -1294,11 +1297,15 @@ export class Held {
     const after: Array<[Catcher, FnNode | ts.Node]> = [];
     const caught = [...this.catchers(n)];
     for (const c of caught) {
+      // (The run that made the cache is over there: nothing that comes after it counts.)
+      if (until && this.isGoneAt(c, of)) continue;
       if (c.handed || c.unseen) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) may catch the failure where the analysis does not look`;
+      this.isToEnd = true;
       const all = c.after(until);
+      const isToEnd = this.isToEnd;
       // (Not seen: then all that may have it in it.)
       const wide = all.includes(undefined) ? this.reach(this.lostFrom) : [];
-      for (const y of [...all.filter((x) => x || !wide), ...(wide ?? []), ...hooks]) {
+      for (const y of [...all.filter((x) => x || !wide), ...(wide ?? []), ...(isToEnd ? hooks : [])]) {
         if (!y) return `what runs after the \`catch\` (${this.a.where(c.node)}) is not all seen${this.lostFrom[0] ? `: not every call of \`${this.a.nameOf(this.lostFrom[0])}\` (${this.a.where(this.lostFrom[0])}) is followed` : ""}`;
         after.push([c, y]);
       }
@@ -1992,8 +1999,8 @@ export class Held {
   callsTo(fn: FnNode): ts.CallExpression[] | undefined {
     return this.calledAt(fn)?.map((x) => x.call);
   }
-  /** The same, each with what is the function there: what is called, or an argument. */
-  private calledAt(fn: FnNode): Array<{ at: ts.Expression; call: ts.CallExpression }> | undefined {
+  /** The same, each with what is the function there: what is called, or an argument. `orAction`: what starts an action with it is no call either. */
+  private calledAt(fn: FnNode, orAction = false): Array<{ at: ts.Expression; call: ts.CallExpression }> | undefined {
     const { callers } = this.a;
     const at = ts.isMethodDeclaration(fn) ? fn : outer(fn as ts.Expression).parent;
     if ((at.parent && ts.isClassLike(at.parent)) || this.a.candidates.get(fn)?.role === "trigger") return undefined;
@@ -2002,7 +2009,7 @@ export class Held {
       const at = outer(e.at as ts.Expression);
       const p = at.parent;
       if (!e.call) {
-        if (callers.registers(e.at, fn)) continue;
+        if (callers.registers(e.at, fn) || (orAction && callers.startsAction(e.at, fn))) continue;
         return undefined;
       }
       if (!ts.isCallExpression(p)) return undefined;
@@ -2035,6 +2042,8 @@ export class Held {
   }
   /** Of the last `afterwards`: the functions of which not every call is followed. */
   private lostFrom: FnNode[] = [];
+  /** Of the last `afterwards`: whether a way from there comes to the end of a handler, or to where it is not followed, without a function after which nothing counts. */
+  private isToEnd = true;
   /**
    * The queries and the mutations that may come to one of `fns`, where what comes after a call of it is not seen: all that one of
    * these runs, before and after, has that in it. A function that goes out of sight is there only once the one that it is written
@@ -2064,13 +2073,16 @@ export class Held {
     const out: Array<ts.Node | undefined> = [];
     const seen = new Set<ts.Node>();
     const lostFrom: FnNode[] = (this.lostFrom = []);
+    this.isToEnd = false;
     const lost = (f: FnNode): void => {
+      this.isToEnd = true;
       out.push(undefined);
       lostFrom.push(f);
     };
     const past = new Set<ts.Node>();
     const go = (from: ts.Node, isPast = false): void => {
       const f = fnOf(from);
+      if (!f?.body) this.isToEnd ||= !isPast;
       if (!f?.body || seen.has(from) || (isPast && past.has(from))) return;
       (isPast ? past : seen).add(from);
       if (isPast) {
@@ -2096,6 +2108,8 @@ export class Held {
         // (`mutation({ handler: go })`: and where the app calls `go` by its name.)
         const calls = this.callsTo(f);
         if (!calls) lost(f);
+        // (What a customization runs after it, `onSuccess`, is not among these.)
+        if (!isGone) this.isToEnd = true;
         for (const c of calls ?? []) go(c, isGone || !!until?.(f, c));
         return;
       }
@@ -2104,16 +2118,17 @@ export class Held {
         for (const u of uses) {
           const call = u.parent as ts.CallExpression;
           const g = gives(call, u);
-          if (call.expression !== u) out.push(f, ...(g ? [g] : [])); // (run for the next element too)
+          if (call.expression !== u && !isGone) out.push(f, ...(g ? [g] : [])); // (run for the next element too)
           go(call, isGone || (call.expression === u && !!until?.(f, call)));
         }
         return;
       }
       // (`return { shelf: async (s) => …, book: … }`, which goes on in an option, a parameter or a list: as records.ts follows it, or not at all.)
-      const ends = this.a.callers.isRegistered(f) ? undefined : this.calledAt(f);
+      // (Nothing comes after the handler of an action, which has no part in what a mutation reads and writes.)
+      const ends = this.a.callers.isRegistered(f) ? undefined : this.calledAt(f, true);
       if (!ends) return lost(f);
       for (const { at: x, call } of ends) {
-        if (call.expression !== x) out.push(f);
+        if (call.expression !== x && !isGone) out.push(f);
         go(call, isGone || (call.expression === x && !!until?.(f, call)));
       }
     };
@@ -2135,7 +2150,7 @@ export class Held {
       if (!started.onlyReads(reads)) return loud;
       for (const e of calls)
         for (const c of this.catchers(e))
-          for (const x of c.after(until)) {
+          for (const x of until && this.isGoneAt(c, kept!.of!) ? [] : c.after(until)) {
             if (!x) return "what else runs with it is not known";
             let by = started.isWrittenBy(reads, x) ? (isFnNode(x) ? x : fnOf(x)) : undefined;
             // (A callback has no name: the function it is written in.)

@@ -19,6 +19,8 @@ interface Package {
 }
 /** It keeps a function only in what it gives back for it: nothing of its modules is written to. (convex-helpers, by its source.) */
 const ONLY_IN_OBJECTS = new Set(["convex-helpers"]);
+/** The methods of a query that give rows, and not another query. */
+const READS_IT = new Set(["collect", "take", "first", "unique", "paginate"]);
 /** The list, the Promise and the database call it there and then, or for that one Promise. */
 export const THERE = "";
 /** What Convex has on a ctx. (One that a package gave is told by `mayBeDb`.) */
@@ -36,8 +38,11 @@ export class HandedOut {
     this.a = a;
   }
 
-  /** The call that is given what is at `at` as an argument, and the package that gets it; `THERE`: it is called there. Undefined: not told. */
-  to(at: ts.Node): { call: ts.CallExpression; name: string } | undefined {
+  /**
+   * The call that is given what is at `at` as an argument, and the package that gets it; `THERE`: it is called there. Undefined: not
+   * told. `isDone`: what the call gives has it, and is waited for there, to the end.
+   */
+  to(at: ts.Node): { call: ts.CallExpression; name: string; isDone?: boolean } | undefined {
     const x = outerOf(at);
     const call = x.parent;
     const i = ts.isCallExpression(call) ? call.arguments.indexOf(x as ts.Expression) : -1;
@@ -45,7 +50,14 @@ export class HandedOut {
     if (this.isLibrary(call.expression) && this.a.callers.records.callsBack(call, i)) return { call, name: THERE };
     const name = this.packageOf(call.expression);
     if (name === undefined || (!this.isStream(call.expression) && (this.mayBeDb(this.lastOf(call)) || this.mayBeDb(skipOuter(call.expression))))) return undefined;
+    if (ONLY_IN_OBJECTS.has(name) && this.isUsedUp(call)) return { call, name: THERE, isDone: true };
     return { call, name: name === "convex" ? THERE : name };
+  }
+  /** `await stream(…).filterWith(f).take(3)`: what the call gives is read there, to the end, and is nowhere else. */
+  private isUsedUp(call: ts.CallExpression): boolean {
+    const last = this.lastOf(call);
+    const callee = last === call || !ts.isCallExpression(last) ? undefined : skipOuter(last.expression);
+    return !!callee && ts.isPropertyAccessExpression(callee) && READS_IT.has(callee.name.text);
   }
   /** `stream(ctx.db, schema)…filterWith(f)`, `mergedStream`: by its source, it gives no database but the one that it was given. */
   private isStream(callee: ts.Expression): boolean {

@@ -82,6 +82,8 @@ export class RunBy {
       else if (callers.registers(at, x)) {
         // (A run of its own, which is given no function and no cache. An `input` runs before one.)
         if (!this.isOneRun || !(callers.isInput(x) || this.a.candidates.get(x)?.role === "handler")) return undefined;
+      } else if (callers.startsAction(at, x)) {
+        // (Of nobody else's, as the handler of a query or a mutation, which has no place at all.)
       } else {
         const by = handedOut.to(at);
         if (!by || !fnOf(by.call)) return undefined;

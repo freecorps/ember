@@ -161,20 +161,22 @@ describe("what a load reads, and what is changed after the `catch`", () => {
   });
 });
 
-// The object is made by the `input` of a builder, and is on the ctx: what may be it is told by what each may hold.
+// The object is made by the `input` of a builder, and is on the ctx: what may be it is told by what each may hold. What a hook changes
+// counts where the cache is not gone when the handler is done: the `input` makes that too.
 const BUILT = (after: string, more = "", hook = "") =>
   change(APP(after, more), [
-    ['import { query, type QueryCtx } from "./_generated/server";', `import { mutation, type QueryCtx } from "./_generated/server";\nimport { customMutation } from "convex-helpers/server/customFunctions";\ntype Own = QueryCtx & { tone: Tone; turn: () => void };`],
+    ['import { query, type QueryCtx } from "./_generated/server";', `import { mutation, type QueryCtx } from "./_generated/server";\nimport { customMutation } from "convex-helpers/server/customFunctions";\ntype Own = QueryCtx & { tone: Tone; turn: () => void${hook && "; kit: Kit"} };`],
     ["export const f = query(", `const known = customMutation(mutation, {
   args: {},
   input: async (ctx: QueryCtx) => {
     const tone = toneOf();
-    return { ctx: { tone, turn: () => { tone.end += 1; } }, args: {}${hook ? `, onSuccess: async () => { ${hook} }` : ""} };
+    ${hook && "const kit: Kit = { cranes: new Map(), arms: new Map() };\n    "}return { ctx: { tone, turn: () => { tone.end += 1; }${hook && ", kit"} }, args: {}${hook ? `, onSuccess: async () => { ${hook} }` : ""} };
   },
 });
 export const f = known(`],
     ["handler: async (ctx: QueryCtx,", "handler: async (ctx: Own,"],
     ["const tone: Tone = toneOf();\n    return", "const tone = ctx.tone;\n    return"],
+    ...(hook ? [["    const kit: Kit = { cranes: new Map(), arms: new Map() };\n    const tone = ctx.tone;", "    const { kit, tone } = ctx;"] as const] : []),
   ]);
 const PLAIN = (source: string) => change(source, [["seen: Set<string> };", "seen: string };"], ["seen: new Set<string>()", 'seen: "no"'], ["tone.seen.has(id)", "tone.seen"]]);
 describe("the same, of an object that a builder has put on the ctx", () => {
