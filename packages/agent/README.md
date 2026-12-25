@@ -138,7 +138,7 @@ fixed at install. Use your own `vectorIndex` in a tool if you need it.
 
 ```ts
 import { zeroAccessHistory } from "@freecorps/ember-agent/e2ee";
-const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId }) => ctx.runQuery(internal.keys.threadKey, { threadId }) }) });
+const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId }) => ctx.runQuery(internal.keys.threadKey, { threadId }), requireSealed: true }) });
 ```
 
 What `key` answers decides:
@@ -146,15 +146,20 @@ What `key` answers decides:
 | `key` | the thread |
 | --- | --- |
 | `{ scope, epoch, wkm, publicKey }` | sealed to that key |
-| `{ sealed: false }` | in clear: the app says so |
-| `null` ("no key") | in clear, or an error with `zeroAccessHistory({ key, requireSealed: true })` |
-| nothing (a forgotten `return`), or anything else | an error |
+| `{ sealed: false }`, with no field of a key beside it | in clear: the app says so |
+| `null` ("no key") | an error with `requireSealed: true`; without it in clear, with one warning in the log per isolate and agent |
+| a throw | an error with `requireSealed: true`; without it the reply is generated, and in clear until a later run seals it |
+| nothing (a forgotten `return`), a key that nothing can be sealed to, or anything else | an error |
+
+**Set `requireSealed`**, above all when `key` asks a query of your app, as above: a query with a forgotten `return`
+answers `null` to `ctx.runQuery`.
 
 It is asked before the model is called. After one of these errors the model is not called and no answer is saved: the
 message fails with `NO_SEAL_KEY`, the action fails, and `onSealError` gets the reason (`"hook"`). `retry` runs it again
 once `key` is right. The **prompt** is in the thread since `sendMessage`, before any `key` is asked: it stays in clear
-until a run that has the key seals it. Set `requireSealed` when `key` asks a query of your app, as above: a query with a
-forgotten `return` answers `null` to `ctx.runQuery`.
+until a run that has the key seals it (one of another prompt, or `sealTurn`, may do so before the `retry`, which is then
+refused as below). The first token waits for `key`: keep its lookup fast. It is asked again when the turn is sealed, and
+`null` then, after a key at the start, is reported and fails the action too.
 
 When a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope **public** key
 (`hpke-*`) into `sealed`: text, parts and `error`; `text` becomes empty, `error` leaves the row and `parts` keeps only

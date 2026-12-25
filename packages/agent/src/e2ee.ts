@@ -4,7 +4,7 @@
  *
  *   const assistant = new Agent(components.agent, {
  *     ...,
- *     zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId, userId }) => ctx.runQuery(internal.keys.threadKey, { threadId }) }),
+ *     zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId, userId }) => ctx.runQuery(internal.keys.threadKey, { threadId }), requireSealed: true }),
  *   });
  *
  * What it is and is not: ZERO-ACCESS, never E2EE. The model provider and the Worker see the prompt and the answer in
@@ -26,7 +26,7 @@ import type { MessagePart, MessageRole, Unsealable } from "./component.ts";
 /** `AgentOptions.zeroAccessHistory`: `key` gives the thread's scope public key, or `{ sealed: false }` for one in clear (`ZeroAccessHistory.key`). */
 export function zeroAccessHistory(o: {
   key: (ctx: ActionCtx, thread: { threadId: string; userId?: string }) => Promise<ZeroAccessKeyAnswer> | ZeroAccessKeyAnswer;
-  /** `ZeroAccessHistory.requireSealed`: `null` from `key` is an error, not "in clear". */
+  /** `ZeroAccessHistory.requireSealed`: `null` from `key`, and a throw of it, fail the message before the model is called. */
   requireSealed?: boolean;
   /** Each sealing failure (`ZeroAccessHistory.onSealError`): a hook error, a component error, messages that could not be sealed. */
   onSealError?: (e: ZeroAccessSealError) => void;
@@ -36,6 +36,8 @@ export function zeroAccessHistory(o: {
   return {
     key: o.key,
     seal: ({ doc, key, fields, files }) => sealToPublicKey({ doc, scope: key.scope, epoch: key.epoch, wkm: key.wkm, publicKey: key.publicKey, fields, files }),
+    // By sealing nothing to it: what refuses a turn (the key's length for its `wkm`, its bytes, the scope) refuses this.
+    check: async (key) => void (await sealToPublicKey({ doc: { shard: "check", table: "check", docId: "check" }, scope: key.scope, epoch: key.epoch, wkm: key.wkm, publicKey: key.publicKey, fields: {} })),
     ...(o.requireSealed ? { requireSealed: true } : {}),
     ...(o.onSealError ? { onSealError: o.onSealError } : {}),
     ...(o.maxRunMs !== undefined ? { maxRunMs: o.maxRunMs } : {}),

@@ -88,7 +88,8 @@ export type EmailInstallConfig = {
    * (`{ mailbox }` → `{ scope, epoch, wkm, publicKey } | null`) run on the component's shard for every inbound message.
    * A key: the message is sealed to it before anything is stored (needs `setEmailZeroAccess(zeroAccessInbound())`;
    * without the sealer the message is refused, never stored in clear). `{ sealed: false }`: the app's explicit "this
-   * mailbox is in clear", stored as usual. `null`: stored in clear too, unless `requireSealed`, which refuses it
+   * mailbox is in clear", stored as usual (beside a field of a key it is refused: a key's row has a column of that
+   * name). `null`: stored in clear too, unless `requireSealed`, which refuses it
    * (SMTP "Mailbox unavailable"): with it a mailbox the app forgot (or whose key row is missing) never lands in clear.
    * A key query that throws always refuses the message: an error is never read as "in clear".
    */
@@ -3007,7 +3008,8 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
     return "refuse";
   }
   if (answer && typeof answer === "object" && "sealed" in answer) {
-    if (answer.sealed === false) return null;
+    // (A key's row with a column of that name says nothing about the mailbox: never "in clear".)
+    if (answer.sealed === false && !["scope", "epoch", "wkm", "publicKey"].some((f) => f in answer)) return null;
     console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
     return "refuse";
   }

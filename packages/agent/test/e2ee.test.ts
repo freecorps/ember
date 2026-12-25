@@ -86,7 +86,7 @@ describe("zeroAccessHistory: the answer of `key`", () => {
   let calls = 0;
   const make = (action: string, requireSealed?: boolean) => {
     const a = new Agent(anyComponents.agent, {
-      name: "vault",
+      name: action,
       model: { provider: "mock", modelId: "mock", stream: (r) => (calls++, mockModel([{ text: "resposta 5521" }]).stream(r)) },
       action,
       retry: false,
@@ -116,6 +116,7 @@ describe("zeroAccessHistory: the answer of `key`", () => {
           generate: plain.a.action(),
           generateStrict: strict.a.action(),
           generateStrictAsked: strictAsked.a.action(),
+          again: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, x: any) => plain.a.sendMessage(ctx, { threadId: x.threadId }) }),
           retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => plain.a.retry(ctx, a.messageId) }),
           keyOf: queryGeneric({ args: { threadId: v.string() }, handler: () => answer() }),
           list: queryGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => plain.a.listMessages(ctx, { threadId: a.threadId, paginationOpts: page }) }),
@@ -124,13 +125,16 @@ describe("zeroAccessHistory: the answer of `key`", () => {
       app: defineApp().use(agent),
     });
     const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
     const threadId = h.mutate("chat:createThread", {}) as string;
     h.mutate(`chat:${which}`, { threadId });
     const error = await h.tick().then(() => undefined, (e: Error) => e);
     const said = logs.mock.calls.map((c) => c.join(" "));
+    const warns = warnings.mock.calls.map((c) => c.join(" "));
     logs.mockRestore();
+    warnings.mockRestore();
     const list = () => (h.query("chat:list", { threadId }) as { page: any[] }).page;
-    return { h, threadId, said, error, list, reply: () => list().find((m) => m.role === "assistant") };
+    return { h, threadId, said, warns, error, list, reply: () => list().find((m) => m.role === "assistant") };
   };
   test.each<[string, "send" | "sendStrict" | "sendStrictAsked", () => unknown, string]>([
     ["nothing", "send", () => undefined, "returned nothing"],
@@ -140,18 +144,79 @@ describe("zeroAccessHistory: the answer of `key`", () => {
     ["a key as text", "send", () => ({ ...good, publicKey: "abc" }), "no key"],
     ["`false`", "send", () => false, "answered no object"],
     ["an empty text", "send", () => "", "answered no object"],
+    ["a key's row that says `sealed: false`", "send", () => ({ ...good, sealed: false }), "beside the fields of a key"],
+    ["the same with `requireSealed`", "sendStrict", () => ({ ...good, sealed: false }), "beside the fields of a key"],
+    ["a key's row that lost its key", "send", () => ({ scope: "user:ana", sealed: false }), "beside the fields of a key"],
+    ["a public key of 16 bytes", "send", () => ({ ...good, publicKey: new Uint8Array(16) }), "nothing can be sealed to"],
+    ["a public key of the other `wkm`", "send", () => ({ ...good, wkm: "hpke-x25519-mlkem768" }), "nothing can be sealed to"],
+    ["a public key that is no point", "send", () => ({ ...good, publicKey: new Uint8Array(32) }), "nothing can be sealed to"],
+    ["a scope with U+0000", "send", () => ({ ...good, scope: "user:\u0000" }), "nothing can be sealed to"],
+    ["a scope of 300 characters", "send", () => ({ ...good, scope: "u".repeat(300) }), "nothing can be sealed to"],
+    ["a throw, with `requireSealed`", "sendStrict", () => (null as unknown as typeof good).scope, "null"],
     ["`null`, with `requireSealed`", "sendStrict", () => null, "requireSealed is set"],
     ["nothing, of a query of the app, with `requireSealed`", "sendStrictAsked", () => undefined, "requireSealed is set"],
   ])("%s: the model is not called, and the message fails", async (_, which, given, what) => {
-    const { reply, said, h } = await run(which, given);
+    const { reply, said, h, error } = await run(which, given);
     expect(calls).toBe(0);
+    expect(error?.message).toContain(what);
     expect(reply()).toMatchObject({ status: "failed", error: NO_SEAL_KEY, text: "" });
     expect(reports.map((r) => [r.reason, (r.error as Error).message.includes(what)])).toEqual([["hook", true]]);
     expect(said.join("\n")).toContain("agent: zero-access seal failed");
     expect(JSON.stringify(h.sql(`SELECT * FROM "agent$messages"`), (_k, x) => (x instanceof Uint8Array ? new TextDecoder().decode(x) : typeof x === "bigint" ? String(x) : x))).not.toContain("resposta 5521");
   });
-  test("a retry runs it once the app is right, and the whole turn is sealed", async () => {
+  test("a throw without `requireSealed` stops only the seal", async () => {
+    const { reply, error } = await run("send", () => (null as unknown as typeof good).scope);
+    expect(reply()).toMatchObject({ status: "success", text: "resposta 5521" });
+    expect(error?.message).toContain("null");
+    expect(reports.map((r) => r.reason)).toEqual(["hook"]);
+  });
+  test("`null` in clear is said once in the log, for each agent", async () => {
+    const { a } = make("chat:quiet");
+    const { a: other } = make("chat:other");
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const h = harness({ schema: defineSchema({ tables: {} }), functions: { chat: { open: mutationGeneric({ args: { other: v.boolean() }, handler: (ctx: any, x: any) => (x.other ? other : a).sendMessage(ctx, { threadId: a.createThread(ctx, {}), text: "oi" }) }), quiet: a.action(), other: other.action() } }, app: defineApp().use(agent) });
+    answer = () => null;
+    for (const x of [false, false, true]) {
+      h.mutate("chat:open", { other: x });
+      await h.tick();
+    }
+    const said = warnings.mock.calls.map((c) => String(c[0]));
+    warnings.mockRestore();
+    expect(said.map((x) => /of (\S+) answered null .*requireSealed/.exec(x)?.[1])).toEqual(["chat:quiet", "chat:other"]);
+  });
+  test.each<[string, () => unknown, boolean]>([
+    ["`null` at the end is an error", () => null, true],
+    ["`{ sealed: false }` at the end is what the app says", () => ({ sealed: false }), false],
+  ])("a key at the start of the run: %s", async (_, then, fails) => {
+    let asked = 0;
+    const { reply, error, warns } = await run("send", () => (asked++ ? then() : good));
+    expect(asked).toBe(2);
+    expect(reply()).toMatchObject({ status: "success", text: "resposta 5521" });
+    expect(reports.map((r) => [r.reason, r.messageIds.includes(reply()._id)])).toEqual(fails ? [["hook", true]] : []);
+    expect(error?.message.includes("null when it ended") ?? false).toBe(fails);
+    if (!fails) expect(warns).toEqual([]);
+  });
+  test("two replies to one prompt, and no key: each is reported, though the other still runs", async () => {
     const r = await run("send", () => undefined);
+    reports.length = 0;
+    // (The second is queued beside the first when that one runs again.)
+    r.h.mutate("chat:retry", { messageId: r.reply()._id });
+    r.h.mutate("chat:again", { threadId: r.threadId });
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    await r.h.tick().catch(() => {});
+    await r.h.tick().catch(() => {});
+    logs.mockRestore();
+    const replies = r.list().filter((m) => m.role === "assistant");
+    expect(replies.map((m) => m.error)).toEqual([NO_SEAL_KEY, NO_SEAL_KEY]);
+    expect(reports.flatMap((x) => x.messageIds).sort()).toEqual(replies.map((m) => m._id).sort());
+  });
+  test.each<[string, "send" | "sendStrict", () => unknown]>([
+    ["nothing", "send", () => undefined],
+    // The key is there again when the run ends: the turn is not sealed under the user's hands.
+    ["a throw that lasted a moment", "sendStrict", (() => { let n = 0; return () => { if (!n++) throw new Error("down"); return good; }; })()],
+  ])("%s: a retry runs it once the app is right, and the whole turn is sealed", async (_, which, given) => {
+    const r = await run(which, given);
+    expect(r.reply()).toMatchObject({ status: "failed", error: NO_SEAL_KEY });
     answer = () => good;
     expect(r.h.mutate("chat:retry", { messageId: r.reply()._id })).toBe(true);
     await r.h.tick();

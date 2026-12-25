@@ -226,8 +226,8 @@ export const NO_SEAL_KEY = "agent: no key to seal this turn with, so it was not 
 
 /** What `key` answered is no key, and does not say that the thread stays in clear. */
 class NoSealKey extends Error {}
-/** The key to seal the thread to, null for a thread in clear. Throws the app's own error, or `NoSealKey`. */
-const sealKeyOf = (za: ZeroAccessHistory, ctx: ActionCtx, t: { threadId: string; userId?: string }): Promise<ZeroAccessKey | null> =>
+/** The key to seal the thread to, "clear" when the app says that it has none to have, null for "no key". Throws the app's own error, or `NoSealKey`. */
+const sealKeyOf = (za: ZeroAccessHistory, ctx: ActionCtx, t: { threadId: string; userId?: string }): Promise<ZeroAccessKey | "clear" | null> =>
   fromHook(async () => {
     const answer: unknown = await za.key(ctx, { threadId: t.threadId, ...(t.userId !== undefined ? { userId: t.userId } : {}) });
     const wrong = (what: string) => new NoSealKey(`agent: zeroAccessHistory.key ${what} (thread ${t.threadId}). Return a key, \`{ sealed: false }\` (in clear) or \`null\` (no key)`);
@@ -238,7 +238,9 @@ const sealKeyOf = (za: ZeroAccessHistory, ctx: ActionCtx, t: { threadId: string;
     }
     if (typeof answer !== "object") throw wrong("answered no object");
     if ("sealed" in answer) {
-      if (answer.sealed === false) return null;
+      // A key's row with a column of that name says nothing about the thread: never "in clear".
+      if (["scope", "epoch", "wkm", "publicKey"].some((f) => f in answer)) throw wrong("answered `sealed` beside the fields of a key");
+      if (answer.sealed === false) return "clear";
       throw wrong("answered `sealed` with something else than `false`");
     }
     const k = answer as { [K in keyof ZeroAccessKey]?: unknown };
@@ -253,14 +255,18 @@ export interface ZeroAccessHistory {
    * The thread's scope public key, or `{ sealed: false }`: this thread stays in clear. `null` ("no key") stays in clear
    * too, unless `requireSealed`. Nothing (a forgotten `return`), or any other answer, is an error: the answer is not
    * generated, the message fails (`NO_SEAL_KEY`) and the action with it. So it is asked before the model is called, and
-   * again when the turn is sealed. A throw stops only the seal: the turn is in clear until a later run seals it.
+   * again when the turn is sealed (`null` there, after a key before the model, is an error too). A throw stops only the
+   * seal, and the turn is in clear until a later run seals it, unless `requireSealed`: then it is as a wrong answer.
    */
   key(ctx: ActionCtx, thread: { threadId: string; userId?: string }): Promise<ZeroAccessKeyAnswer> | ZeroAccessKeyAnswer;
   /**
-   * `null` from `key` is an error too: a thread that the app forgot, or whose key row is missing, never stays in clear.
-   * Set it when `key` asks a query of the app: one with a forgotten `return` answers `null` there.
+   * `null` from `key`, and a throw of it, are errors as a wrong answer is: no reply is generated for a thread that the
+   * app forgot, or whose key row is missing. Set it: a query of the app with a forgotten `return` answers `null` to
+   * `key`, and without this only one warning in the log tells you (once per isolate and agent).
    */
   requireSealed?: boolean;
+  /** Throws for a key that `seal` can never seal to: such a key is a wrong answer. `zeroAccessHistory()` gives it. */
+  check?(key: ZeroAccessKey): Promise<void> | void;
   /** Seals one message's fields to `key` for `doc` (`sealToPublicKey`), binding `files` in the AAD. */
   seal(o: { doc: { shard: string; table: string; docId: string }; key: ZeroAccessKey; fields: Record<string, unknown>; files: string[] }): Promise<unknown>;
   /**
@@ -283,6 +289,9 @@ export type ZeroAccessSealError = { reason: "hook" | "component" | Unsealable; e
 /** What `ZeroAccessHistory.key` may answer: a key, "this thread is in clear", or "no key". */
 export type ZeroAccessKeyAnswer = ZeroAccessKey | { sealed: false } | null;
 export type ZeroAccessKey = { scope: string; epoch: number; wkm: "hpke-x25519" | "hpke-x25519-mlkem768"; publicKey: Uint8Array };
+
+/** The agents (by name) that were warned in this isolate of a `null` from `key` without `requireSealed`. */
+const warned = new Set<string>();
 
 export class Agent {
   readonly model: AgentModel;
@@ -446,10 +455,11 @@ export class Agent {
   /** Generates the response for a pending assistant message (what `action()` runs); with `zeroAccessHistory`, then seals the turn. */
   async run(ctx: ActionCtx, messageId: string): Promise<void> {
     let failed = false;
+    const run: { key?: "had" | "wrong" } = {};
     try {
       // "failed": the step failed and `generate` recorded it (`lib.fail`, a refusal) without throwing: the seal that
       // follows is best effort as after a throw (CodeRabbit r4733881527).
-      failed = (await this.generate(ctx, messageId)) === "failed";
+      failed = (await this.generate(ctx, messageId, run)) === "failed";
     } catch (e) {
       failed = true;
       throw e;
@@ -457,8 +467,9 @@ export class Agent {
       // After a failed generation the seal is best effort: its own error (the key lookup, the mutation) is logged and
       // never replaces the generation's. After a successful one only the app's hooks' errors (`hookErrors`) fail the
       // action; the component's are logged. Either way the next run of the thread seals what this one left.
-      if (this.options.zeroAccessHistory) {
-        await this.sealTurn(ctx, messageId).catch((e: unknown) => {
+      // After `NO_SEAL_KEY` (reported by `generate`) nothing is sealed: a sealed turn could not be run again.
+      if (this.options.zeroAccessHistory && run.key !== "wrong") {
+        await this.seal(ctx, messageId, run.key === "had").catch((e: unknown) => {
           if (!failed && typeof e === "object" && e !== null && hookErrors.has(e)) throw e;
           console.error(`${SEAL_LOG} after a ${failed ? "failed" : "successful"} generation: ${errorText(e)}`);
         });
@@ -472,19 +483,33 @@ export class Agent {
    * thread's public key: text, parts and `error`. A message being streamed, or changed meanwhile, is left for the
    * next call. Returns how many were sealed. Call it from your own action (a cron) to seal a thread with no next turn.
    */
-  async sealTurn(ctx: ActionCtx, messageId: string): Promise<number> {
+  sealTurn(ctx: ActionCtx, messageId: string): Promise<number> {
+    return this.seal(ctx, messageId, false);
+  }
+
+  private reportSeal(reason: ZeroAccessSealError["reason"], error: unknown, messageIds: string[], threadId: string | undefined): void {
+    try {
+      this.options.zeroAccessHistory?.onSealError?.({ reason, error, messageIds, ...(threadId !== undefined ? { threadId } : {}) });
+    } catch (e) {
+      console.error(`agent: zeroAccessHistory.onSealError threw: ${errorText(e)}`);
+    }
+  }
+
+  /** `null` from `key` without `requireSealed` leaves the thread in clear: said once, for it may be a forgotten `return`. */
+  private warnInClear(threadId: string): void {
+    const name = this.options.name;
+    if (warned.has(name)) return;
+    warned.add(name);
+    console.warn(`agent: zeroAccessHistory.key of ${name} answered null (thread ${threadId}): threads without a key stay in clear. Set requireSealed to make that an error, or answer { sealed: false } for a thread that is in clear on purpose`);
+  }
+
+  /** `sealTurn`. `hadKey`: `key` gave one before this run called the model. */
+  private async seal(ctx: ActionCtx, messageId: string, hadKey: boolean): Promise<number> {
     const za = this.options.zeroAccessHistory;
     if (!za) return 0;
     let n = 0;
     let threadId: string | undefined;
-    const report = (reason: ZeroAccessSealError["reason"], error: unknown, messageIds: string[]) => {
-      if (!za.onSealError) return;
-      try {
-        za.onSealError({ reason, error, messageIds, ...(threadId !== undefined ? { threadId } : {}) });
-      } catch (e) {
-        console.error(`agent: zeroAccessHistory.onSealError threw: ${errorText(e)}`);
-      }
-    };
+    const report = (reason: ZeroAccessSealError["reason"], error: unknown, messageIds: string[]) => this.reportSeal(reason, error, messageIds, threadId);
     // Messages the seal hook could not seal in this call: reported once, passed by the cursor below (N2), and the
     // first one's error thrown at the end, once the rest of the thread is written.
     let hookFailure: { error: unknown } | null = null;
@@ -561,7 +586,12 @@ export class Agent {
       const turn = t;
       const ids = turn.messages.map((m) => m._id);
       const key = await sealKeyOf(za, ctx, turn).catch((e: unknown) => stop("hook", e, ids));
-      if (!key) return end();
+      if (key === null) {
+        // (`hookErrors`: the action's error, as the hook's others.)
+        if (hadKey) await fromHook(() => Promise.reject(new NoSealKey(`agent: zeroAccessHistory.key gave a key when the run began and null when it ended (thread ${turn.threadId}): the turn stays in clear until a later run has the key`))).catch((e: unknown) => stop("hook", e, ids));
+        this.warnInClear(turn.threadId);
+      }
+      if (key === null || key === "clear") return end();
       // Each message on its own (B3): one the hook cannot seal leaves only itself in clear, the others are written.
       // A message `turnToSeal` found too large to seal is sent as `unsealable` (no content: the mutation drops it).
       const settled = await Promise.allSettled(
@@ -649,7 +679,7 @@ export class Agent {
   }
 
   /** "failed": a step failed and was recorded (`lib.fail`, or refused as too large to seal); "done" otherwise. */
-  private async generate(ctx: ActionCtx, messageId: string): Promise<"done" | "failed"> {
+  private async generate(ctx: ActionCtx, messageId: string, run: { key?: "had" | "wrong" }): Promise<"done" | "failed"> {
     const lib = this.component.lib;
     const ctxOpts = this.options.contextOptions ?? {};
     // `zeroAccessHistory`: a step whose sealed form would not fit fails (`SEAL_TOO_LARGE`), nothing of it kept in clear.
@@ -666,13 +696,27 @@ export class Agent {
     const model = this.streamModel;
     const meta = { model: model.modelId, provider: model.provider };
     // No key, no answer: it would be saved in clear. (The prompt is in the thread since `sendMessage`: a later run seals it.)
-    if (this.options.zeroAccessHistory) {
+    const zah = this.options.zeroAccessHistory;
+    if (zah) {
       try {
         // (The thread's owner, never a message's own `userId`.)
-        await sealKeyOf(this.options.zeroAccessHistory, ctx, { threadId: started.threadId, ...(started.owner !== undefined ? { userId: started.owner } : {}) });
+        const key = await sealKeyOf(zah, ctx, { threadId: started.threadId, ...(started.owner !== undefined ? { userId: started.owner } : {}) });
+        if (key === null) this.warnInClear(started.threadId);
+        else if (key !== "clear") {
+          try {
+            await zah.check?.(key);
+          } catch (e) {
+            throw new NoSealKey(`agent: zeroAccessHistory.key answered a key that nothing can be sealed to (thread ${started.threadId}): ${errorText(e)}`);
+          }
+          run.key = "had";
+        }
       } catch (e) {
-        // (A key service that is down for a moment costs no answer: the turn is sealed when it ends, or by a later run.)
-        if (e instanceof NoSealKey) {
+        // (Without `requireSealed`, a key service that is down for a moment costs no answer: the turn is sealed when it
+        // ends, or by a later run.)
+        if (e instanceof NoSealKey || zah.requireSealed) {
+          run.key = "wrong";
+          console.error(`${SEAL_LOG}: ${errorText(e)}`);
+          this.reportSeal("hook", e, [messageId], started.threadId);
           await ctx.runMutation(lib.fail, { messageId, runId, error: NO_SEAL_KEY, ...meta, ...za });
           throw e;
         }
