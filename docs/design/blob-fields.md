@@ -508,11 +508,13 @@ says what is given up ("When a body is gone" has the rest): a restore to before 
 two days ago finds the document as it was, and the object of its old key gone. If the restored body was still `local`, the shard copies its bytes again, but a delete that lands late may take that copy. So with less than 31
 days, no restore over the grace back is sure of any body that was deleted or imported again.
 
-Two more things go with it:
+Three more things go with it:
 
 - **A restore that is undone.** With a grace of an hour, a body is written, and the shard is restored to a time before that. No row has the body's key any more. The sweep takes objects that are a day old, so 25 h after the write it
   deletes this one. Undoing the restore then finds the document without its body, although nobody ever deleted, replaced or imported it. With 31 days the sweep waits until no undo can reach that far.
 - **A longer grace helps only 31 days after it was set.** Until then a restore can go back to a time when the short one held, and what that one let go is not in R2.
+- **Point-in-time recovery keeps some bytes 30 days longer.** A body up to 16 KB is in the shard's database until it is collected, so a restore can bring its bytes back for 30 days after that: about 61 days
+  after the delete in all. A larger body is in the database only until its copy to R2, soon after it was written. `EMBER_BLOB_GRACE_MS` shortens the first part and not the 30 days. Whoever erases a tenant has to count with that.
 
 **Files keep their 24 h.** A restore over a day back can miss a file. That is so today and is not changed here.
 

@@ -149,7 +149,10 @@ export const archive = mutation({
 - **Deleting.** A body goes 31 days after the last document that held it, and not within 31 days of a restore, so that `ember restore`
   finds it. An app that must erase sooner sets the Worker variable `EMBER_BLOB_GRACE_MS`, in milliseconds (`environments.<env>.vars` in `ember.json`), or
   `createEmberWorker({ files: { blobGraceMs } })` in a Worker of its own. **With less than 31 days a restore to before the delete finds the
-  document without its body:** `ctx.blobs.get` then gives `null`, and its URL a 404.
+  document without its body:** `ctx.blobs.get` then gives `null`, and its URL a 404. The same can happen when a restore is undone, and a
+  longer time helps only 31 days after it was set.
+- **Erasing for good.** A body up to 16 KB is in the shard's database until it goes, and point-in-time recovery keeps the database's
+  past for 30 days more: about 61 days in all. `EMBER_BLOB_GRACE_MS` shortens the first part only.
 
 | | `v.file()` | `v.blob()` |
 |---|---|---|

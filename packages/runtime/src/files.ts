@@ -85,6 +85,7 @@ export interface FilesConfig {
    * - one that was written after that time, when the restore is undone later than this (and a day after the body was written).
    *
    * A longer one helps only 31 days after it was set: until then a restore can reach what the short one let go. An import has to end within this time, too.
+   * A shorter one does not shorten point-in-time recovery: it keeps the bytes of a body up to 16 KB for 30 days after they went.
    */
   blobGraceMs?: number;
   /** Images binding override (default `env.EMBER_IMAGES`); tests pass a mock. */

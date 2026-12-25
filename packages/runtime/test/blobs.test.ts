@@ -986,5 +986,37 @@ describe("how long a body stays", () => {
         delete vars.EMBER_BLOB_GRACE_MS;
       }
     });
+
+    it(`a write and an import take a body for gone after ${name}`, async () => {
+      createEmberWorker(plain);
+      const vars = env as unknown as Record<string, unknown>;
+      if (ms !== undefined) vars.EMBER_BLOB_GRACE_MS = ms;
+      try {
+        // The document is back without its body, which lost it `ago` ms before: a copy of it, then the import's end.
+        const back = async (ago: number) => {
+          const shard = fresh();
+          const { id, blob } = await save(shard);
+          await copied(shard);
+          return inside(shard, async (i, s) => {
+            const { importer } = (i as unknown as { engine: { importer: any } }).engine;
+            const [doc] = importer.page("pages", 0).docs;
+            importer.begin({ tables: ["pages"] });
+            importer.delete("pages", [id]);
+            s.storage.sql.exec("UPDATE _files SET refcount = 0, zero_since = ?", Date.now() - ago);
+            importer.documents("pages", [doc]);
+            return { shard, id, blob };
+          });
+        };
+        const end = (shard: string) => inside(shard, (i) => (i as unknown as { engine: { importer: any } }).engine.importer.finish().missingFiles);
+        const gone = await back(Math.min(grace, 30.5 * 24 * HOUR) + HOUR);
+        await expect(call("mutation", gone.shard, "copy", { id: gone.id })).rejects.toMatchObject({ code: "BlobRefUnknown" });
+        expect(await end(gone.shard)).toEqual({ count: 1, ids: [gone.blob.id] });
+        const there = await back(Math.min(grace, 30.5 * 24 * HOUR) - HOUR);
+        await call("mutation", there.shard, "copy", { id: there.id });
+        expect(await end(there.shard)).toBeUndefined();
+      } finally {
+        delete vars.EMBER_BLOB_GRACE_MS;
+      }
+    });
   }
 });
