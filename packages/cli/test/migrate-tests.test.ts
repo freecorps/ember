@@ -34,9 +34,9 @@ const PROJECT = {
   "vitest.config.ts": `import { defineConfig } from "vitest/config";\nimport { sourceResolve } from ${JSON.stringify(join(REPO, "vitest.shared.mjs"))};\nexport default defineConfig({ ...sourceResolve, test: { include: ["ember/**/*.test.ts", "tests/**/*.test.ts"], maxWorkers: 1 } });\n`,
 };
 /** Runs a project's own tests; how many passed. */
-async function runSuite(dir: string): Promise<{ passed: number; failed: string[] }> {
+async function runSuite(dir: string, config = "vitest.config.ts"): Promise<{ passed: number; failed: string[] }> {
   const bin = join(REPO, "node_modules/vitest/vitest.mjs");
-  const { stdout } = await promisify(execFile)(process.execPath, [bin, "run", "--root", dir, "--reporter=json"], { cwd: dir, maxBuffer: 2 ** 26, env: { ...process.env, VITEST: undefined, VITEST_POOL_ID: undefined, VITEST_WORKER_ID: undefined } }).catch((e: { stdout: string }) => e);
+  const { stdout } = await promisify(execFile)(process.execPath, [bin, "run", "--root", dir, "--config", config, "--reporter=json"], { cwd: dir, maxBuffer: 2 ** 26, env: { ...process.env, VITEST: undefined, VITEST_POOL_ID: undefined, VITEST_WORKER_ID: undefined } }).catch((e: { stdout: string }) => e);
   const r = JSON.parse(stdout.slice(stdout.indexOf("{"))) as { numPassedTests: number; testResults: Array<{ name: string; message: string; status: string; assertionResults: Array<{ status: string; fullName: string; failureMessages: string[] }> }> };
   return {
     passed: r.numPassedTests,
@@ -58,18 +58,22 @@ describe("the gym", () => {
   const FIXTURE = fileURLToPath(new URL("./fixtures/convex-gym", import.meta.url));
   const dir = join(root, "gym");
   const OUTSIDE = "tests/functions/members.test.ts";
+  /** Its harness is a helper beside it, which it knows by an alias of `vitest.config.ts`; `seats.test.ts` has the helper by its path. */
+  const ALIASED = "tests/functions/passes.test.ts";
+  const HELPERS = ["tests/helpers/gym.ts", "tests/helpers/rows.ts"];
   let r: MigrateResult;
   let client: ReturnType<typeof migrateClient>;
   let diagnostics: string[];
   beforeAll(async () => {
     cpSync(FIXTURE, dir, { recursive: true });
-    put(dir, PROJECT);
+    // (With the packages of this repository from their sources. `vitest.config.ts` is the gym's own, with an alias that no tsconfig has.)
+    put(dir, { ...PROJECT, "vitest.config.ts": was("vitest.config.ts"), "run.config.ts": `import { mergeConfig } from "vitest/config";\nimport { sourceResolve } from ${JSON.stringify(join(REPO, "vitest.shared.mjs"))};\nimport own from "./vitest.config";\nexport default mergeConfig(own, { ...sourceResolve, test: { maxWorkers: 1 } });\n` });
     // (The files below TMP are ignored by the repository's git, and the client's command asks git which there are.)
     execFileSync("git", ["init", "-q"], { cwd: dir });
     r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
     const v = await verifyMigration(join(dir, "ember"), { root: dir, compilerOptions: { ...COMPILER, noUnusedLocals: true } });
     diagnostics = [v.codegenError ?? [], v.codegenWarnings, v.diagnostics].flat();
-    client = migrateClient({ cwd: dir, src: ["tests"], force: true });
+    client = migrateClient({ cwd: dir, src: ["tests", "vitest.config.ts"], force: true });
   });
   const was = (f: string) => readFileSync(join(FIXTURE, f), "utf8");
   const is = (f: string) => readFileSync(join(dir, f), "utf8");
@@ -81,6 +85,12 @@ describe("the gym", () => {
       "test.setup.ts:8 review auth-test",
       `${OUTSIDE}:3 review convex-test`,
       `${OUTSIDE}:8 review auth-test`,
+      "tests/helpers/gym.ts:4 review convex-test",
+      "tests/helpers/gym.ts:7 review auth-test",
+      "tests/helpers/rows.ts:1 review convex-test",
+      // (The folder of the alias, and which tests are run.)
+      "vitest.config.ts:7 manual config",
+      "vitest.config.ts:11 manual config",
     ]);
     expect(r.report).toContain("t.registerComponent → register(t)");
   });
@@ -101,20 +111,36 @@ describe("the gym", () => {
       '+ const modules = import.meta.glob("../../ember/**/*.ts");',
       "+ registerAuth(t);",
     ]);
-    for (const f of ["ember/classes.test.ts", "ember/test.setup.ts", OUTSIDE]) expect(is(f)).not.toMatch(/["'](convex|@convex-dev)|convex\//);
+    expect(changed(was("tests/helpers/gym.ts"), is("tests/helpers/gym.ts"))).toEqual([
+      '- const modules = import.meta.glob("../../convex/**/*.ts");',
+      '- const authModules = import.meta.glob("../../convex/betterAuth/**/*.ts");',
+      '- t.registerComponent("betterAuth", authSchema, authModules);',
+      '+ const modules = import.meta.glob("../../ember/**/*.ts");',
+      "+ registerAuth(t);",
+    ]);
+    for (const f of [ALIASED, "tests/functions/seats.test.ts", "tests/helpers/rows.ts"]) expect(changed(was(f), is(f))).toEqual([]);
+    expect(is(ALIASED).split("\n").slice(0, 4)).toEqual([
+      'import { api } from "../../ember/_generated/api";',
+      'import { isFull } from "../../ember/lib/seats";',
+      'import { openGym } from "@helpers/gym";',
+      'import { AppError as ConvexError } from "@freecorps/ember-server";',
+    ]);
+    for (const f of ["ember/classes.test.ts", "ember/test.setup.ts", OUTSIDE, ALIASED, ...HELPERS]) expect(is(f)).not.toMatch(/["'](convex|@convex-dev)|convex\//);
   });
 
   it("the packages that the tests import are added", () => {
-    expect(client.packages).toEqual([{ file: "package.json", added: ["auth", "runtime", "testing", "workpool"].map((p) => `@freecorps/ember-${p}`) }]);
+    expect(client.packages).toEqual([{ file: "package.json", added: ["auth", "rate-limit", "runtime", "server", "testing", "workpool"].map((p) => `@freecorps/ember-${p}`) }]);
   });
 
   it("type-checks", () => {
     expect(diagnostics).toEqual([]);
-    expect(typeErrors(dir, [OUTSIDE])).toEqual([]);
+    expect(typeErrors(dir, [OUTSIDE, "tests/functions/seats.test.ts", ...HELPERS])).toEqual([]);
   });
 
   it("passes on Ember", async () => {
-    expect(await runSuite(dir)).toEqual({ passed: 11, failed: [] });
+    // What the two items of its config ask for.
+    put(dir, { "vitest.config.ts": is("vitest.config.ts").replace('"./convex"', '"./ember"').replace('"convex/**', '"ember/**') });
+    expect(await runSuite(dir, "run.config.ts")).toEqual({ passed: 13, failed: [] });
   });
 });
 

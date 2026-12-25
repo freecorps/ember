@@ -405,6 +405,65 @@ describe("leaves to a person", () => {
       }
     });
 
+    describe("an alias that only the config of the tests, or of the bundler, has", () => {
+      const NODE = 'import { join, resolve } from "node:path";\nimport { fileURLToPath } from "node:url";\n';
+      const source = 'import { convexTest } from "convex-test";\nimport { api } from "@functions/_generated/api";\nimport { format } from "@functions/lib/format";\nvi.mock("@functions/lib");\n';
+      const now = 'import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { api } from "../ember/_generated/api";\nimport { format } from "../ember/lib/format";\nvi.mock("../ember/lib");\n';
+      const convert = (config: string, file = "vitest.config.ts", more: Files = {}) => {
+        const r = run({ "tests/a.test.ts": source, [file]: NODE + config, ...more });
+        return { out: r.text("tests/a.test.ts"), items: r.items.filter((i) => i.startsWith("tests/a.")) };
+      };
+      const known = (config: string, file?: string, more?: Files) => expect(convert(config, file, more), config).toEqual({ out: now, items: ["tests/a.test.ts:1 review convex-test"] });
+      const alias = (value: string) => `export default { resolve: { alias: { "@functions": ${value} } } };\n`;
+
+      test("in each form that is read", () => {
+        for (const value of [
+          'fileURLToPath(new URL("./convex", import.meta.url))',
+          'fileURLToPath(new URL("./convex/", import.meta.url))',
+          'new URL("./convex", import.meta.url).pathname',
+          'resolve(__dirname, "convex")',
+          'resolve(__dirname, "./convex")',
+          'join(import.meta.dirname, "convex")',
+          'resolve("convex")',
+          "`${__dirname}/convex`",
+          '__dirname + "/convex"',
+        ]) known(alias(value));
+        known('const root = fileURLToPath(new URL(".", import.meta.url));\nconst at = (path: string) => join(root, path);\nexport default { resolve: { alias: { "@functions": at("convex") } } };\n');
+        known('function at(path: string) { return resolve(__dirname, path); }\nconst alias = { "@functions": at("convex") };\nexport default { test: { alias } };\n');
+        known('const shared = { "@functions": resolve(__dirname, "convex") };\nexport default { test: { projects: [{ resolve: { alias: { ...shared, x: "y" } } }] } };\n');
+        known('export default { resolve: { alias: [{ find: /^x$/, replacement: "y" }, { find: "@functions", replacement: resolve(__dirname, "convex") }] } };\n');
+        known('export default { resolve: { alias: { "@functions/": resolve(__dirname, "convex") + "/" } } };\n');
+        known(alias('resolve(__dirname, "convex")'), "vite.config.mts");
+        known(alias('resolve(__dirname, "../convex")'), "tests/vitest.config.ts");
+      });
+
+      test("Vitest's own comes before Vite's, the nearest first, and a tsconfig before both", () => {
+        known(alias('resolve(__dirname, "convex")'), "vitest.config.ts", { "vite.config.ts": NODE + alias('resolve(__dirname, "convex/lib")') });
+        known(alias('resolve(__dirname, "../convex")'), "tests/vitest.config.ts", { "vitest.config.ts": NODE + alias('resolve(__dirname, "convex/lib")') });
+        known(alias('resolve(__dirname, "convex/lib")'), "vitest.config.ts", { "tsconfig.json": '{ "compilerOptions": { "paths": { "@functions/*": ["./convex/*"] } } }' });
+      });
+
+      test("one that is not read: what it leads to of `_generated` has an item, also in a test of the functions", () => {
+        for (const value of ["process.env.BACKEND", 'where("convex")', '"./convex"', 'resolve(root, "convex")'])
+          expect(convert(alias(value)), value).toEqual({ out: source.replace('"convex-test"', '"@freecorps/ember-testing/convex-test"'), items: ["tests/a.test.ts:1 review convex-test", "tests/a.test.ts:2 manual unresolved"] });
+      });
+
+      test("a helper that a test knows by it makes a test of the functions of that one too", () => {
+        const r = run({
+          "vitest.config.ts": `${NODE}export default { resolve: { alias: { "@helpers": resolve(__dirname, "tests/helpers") } } };\n`,
+          "tests/helpers/app.ts": 'import { convexTest } from "convex-test";\nexport const open = () => convexTest();\n',
+          "tests/a.test.ts": 'import { ConvexError } from "convex/values";\nimport { open } from "@helpers/app";\nvoid [open, ConvexError];\n',
+        });
+        expect(r.text("tests/a.test.ts")).toBe('import { AppError as ConvexError } from "@freecorps/ember-server";\nimport { open } from "@helpers/app";\nvoid [open, ConvexError];\n');
+        expect(r.packages).toEqual([{ file: "package.json", added: ["@freecorps/ember-server", "@freecorps/ember-testing"] }]);
+      });
+
+      test("a stand-in of the tests for a package of Convex's is not the package: the client moves", () => {
+        const r = run({ "src/a.tsx": 'import { useQuery } from "convex/react";\n', "tests/fake.ts": "export const useQuery = 1;\n", "vitest.config.ts": `${NODE}export default { test: { alias: { "convex/react": resolve(__dirname, "tests/fake.ts") } } };\n` });
+        expect(r.text("src/a.tsx")).toBe(`import { useQuery } from "${COMPAT}/react";\n`);
+      });
+    });
+
     test("a name that the converted module does not export", () => {
       const r = run({ "tests/a.test.ts": 'import "convex-test";\nimport { format, gone } from "../convex/lib/format";\nimport x from "../convex/away";\n', "convex/away.ts": "export default 1;\n" });
       expect(r.items).toEqual(["tests/a.test.ts:1 review convex-test", "tests/a.test.ts:2 manual test-import", "tests/a.test.ts:3 manual unresolved"]);
@@ -422,6 +481,22 @@ describe("leaves to a person", () => {
       });
       expect(r.items).toEqual(["src/a.test.ts:1 review convex-test"]);
       expect(r.files.map((f) => f.file)).toEqual(["lib/away.ts", "src/Board.tsx", "src/a.test.ts", "src/deep.ts", "src/shared.ts"]);
+    });
+
+    test("a helper in another folder of `tests/` is one, also of a helper, and not what the app or a client's test uses too", () => {
+      const values = 'import { ConvexError } from "convex/values";\n';
+      const r = run({
+        "tests/functions/a.test.ts": 'import { convexTest } from "convex-test";\nimport "../helpers/rows";\nimport "../helpers/both";\n',
+        "tests/helpers/rows.ts": `import "../shared/more";\nimport { components } from "../../convex/_generated/api";\n${values}`,
+        "tests/shared/more.ts": values,
+        "tests/helpers/both.ts": values,
+        "tests/ui/b.test.tsx": 'import "../helpers/both";\n',
+      });
+      const server = 'import { AppError as ConvexError } from "@freecorps/ember-server";\n';
+      expect(r.text("tests/helpers/rows.ts")).toBe(`import "../shared/more";\nimport { components } from "../../ember/_generated/server";\n${server}`);
+      expect(r.text("tests/shared/more.ts")).toBe(server);
+      expect(r.text("tests/helpers/both.ts")).toBe(`import { ConvexError } from "${COMPAT}/values";\n`);
+      expect(r.items).toEqual(["tests/functions/a.test.ts:1 review convex-test"]);
     });
 
     test("also when the test comes to it before the file that makes it the app's", () => {
