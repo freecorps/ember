@@ -230,7 +230,7 @@ export class Database {
   constructor(a: Analysis) {
     this.a = a;
     this.changedParts = new ChangedParts(a, (n, p) => [...this.outline(n).changes.keys()].some((d) => ownerOf(d) === p), (e) => this.targets(e), (e) => isValue(a.checker.getTypeAtLocation(e)));
-    this.uses = new Uses(a, { targetsOf: (x) => (a.promiseStatic(x) ? undefined : this.targets(x.expression)), isProxy: (e) => this.isProxy(e) });
+    this.uses = new Uses(a, { targetsOf: (x) => (a.promiseStatic(x) ? undefined : this.targets(x.expression)), isProxy: (e) => this.isProxy(e), membersOf: (e, isSpread) => this.membersOf(e, isSpread) });
   }
 
   /** What `n` does as it runs, with the functions it calls, and the triggers of what it writes. */
@@ -388,6 +388,41 @@ export class Database {
     }
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
     return init ? to(init) : this.addMembers(x, out) ? out : lost();
+  }
+  /** `Calls.membersOf` (uses.ts). None, of what Convex or the language gives. */
+  private membersOf(given: ts.Expression, isSpread: boolean): readonly ts.Node[] | undefined {
+    const { checker } = this.a;
+    const e = skipOuter(given);
+    const t = checker.getTypeAtLocation(e);
+    const mayBeCode = (x: ts.Type): boolean => !isValue(x) && partsOf(x).some((y) => isOpen(y) || y.getCallSignatures().length > 0 || y.getConstructSignatures().length > 0);
+    if (this.a.ctxPath(e) || (!isSpread && !mayBeCode(t))) return [];
+    if (!isSpread) {
+      const { fs, ds, isOpen: isLost } = this.functionsIn(e);
+      if (!isLost && !ds.size) return [...fs];
+      const d = ts.isPropertyAccessExpression(e) ? this.a.declOf(e.name) : undefined; // (`Date.now`)
+      return d && this.isLibrary(d) && this.isLibrary(this.a.declOf((e as ts.PropertyAccessExpression).expression)) ? [] : undefined;
+    }
+    const out: ts.Node[] = [];
+    for (const y of partsOf(t).filter((x) => !isValue(x))) {
+      const of = checker.getApparentType(y);
+      // (Of a type that a caller gives, it has more than this says: only `C extends MutationCtx`.)
+      if ((y.flags & ts.TypeFlags.Instantiable && !of.symbol?.declarations?.every((d) => this.isOfConvex(d))) || (isOpen(of) && !this.isBare(of)) || checker.getIndexInfosOfType(of).length || checker.getPropertyOfType(of, "then")) return undefined;
+      for (const p of checker.getPropertiesOfType(of)) {
+        if (!mayBeCode(checker.getTypeOfSymbolAtLocation(p, e))) continue;
+        const all = this.isKeyed() ? undefined : this.writtenAs(p.name, of, false, undefined, (x) => !!this.a.ctxPath(x));
+        if (!all || (!all.length && !p.declarations?.every((d) => this.isOfConvex(d)))) return undefined;
+        out.push(...all);
+      }
+    }
+    return out;
+  }
+  /** `{}`, that is written so. */
+  private isBare(t: ts.Type): boolean {
+    return !!t.symbol?.declarations?.some(ts.isObjectLiteralExpression);
+  }
+  /** A member that Convex declares: `runQuery` of its `ctx`, or `runQuery: QueryCtx["runQuery"]`. */
+  private isOfConvex(d: ts.Declaration): boolean {
+    return /\/node_modules\/convex\/|\/_generated\//.test(d.getSourceFile().fileName) || (ts.isPropertySignature(d) && !!d.type && this.isConvexs(d.type));
   }
   /** `filter(Boolean)`; `map(String)` and `map(Number)`, where what is turned is of no type with a method of its own. They run nothing of the app. */
   private isTurning(x: ts.Expression): boolean {
