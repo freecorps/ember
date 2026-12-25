@@ -49,6 +49,8 @@ export const TOOLS = [lendTool("lend", { about: "lends", input: { to: "a" }, acc
 const USE = ({ use }: Parts) => `${use} const n = (await ctx.db.query("docs").collect()).length; return [n, TOOLS.filter((t) => !t.access.stopped).reduce((all, t) => all + t.size(), 0), TOOLS.map((t) => t.build({ dirty: true, who: { id: "a" } })({ to: "keep" })), TOOLS.map((t) => t.size())];`;
 
 const JSON_OF = `const LABELS: Record<string, string> = { a: "A" }; const jsonOf = (of: unknown, brief: Record<string, string>): unknown => { const out: Record<string, unknown> = {}; for (const [k, x] of Object.entries(brief)) out[k] = [LABELS[k] ?? k, x.trim()]; return { of: typeof of, out }; };`;
+/** The same function, that does `does` before it gives what it made; `more`: what is beside it. */
+const DOES = (does: string, more = "") => `${JSON_OF.replace("return {", `${does} return {`)}${more}`;
 /** A size of what a function of the app makes, of what a package made. */
 const PACKED = { json: JSON_OF, first: 'const fields = keep(spec.input); const brief = (spec.input ?? {}) as unknown as Record<string, string>;', size: "() => (size ??= JSON.stringify({ name: spec.name, about: spec.about, fields: jsonOf(fields, brief) }).length)" };
 const CONVERTED: Record<string, Partial<Parts>> = {
@@ -66,6 +68,9 @@ const CONVERTED: Record<string, Partial<Parts>> = {
   "a size of what a function of the app makes of a package's": PACKED,
   "a size of a part of what it is given, beside a package's": { ...PACKED, find: '({ name: "find", about: "finds", input: { to: "x" }, fields: { to: 1 }, brief: { to: "to whom " }, access: {} })', first: "const fields = keep(spec.fields); const brief = (spec.brief ?? {}) as Record<string, string>;" },
   "a size that is the text of it": { ...PACKED, size: "() => (size ??= String(jsonOf(fields, brief)).length + (spec.about ? 1 : 0))" },
+  "a size of a function that sets members of what it makes, by their names": { ...PACKED, json: DOES('out.kind = "text"; out.all = Object.keys(brief).map((k) => k.length); out.n = 1; (out.n as number) += 2;') },
+  "a size of a function that takes members out of what it makes": { ...PACKED, json: DOES('out.kind = "text"; delete out.kind; for (const k of Object.keys(out)) if (k === "to") delete out[k];') },
+  "a size of a function that asks a set and a map of the module, which nobody changes": { ...PACKED, json: DOES('for (const k of Object.keys(brief)) if (COPIED.has(k)) out[k] = NAMES.get(k) ?? k; out.n = [...COPIED].length + NAMES.size; for (const k of COPIED) out[k + k] = 1;', ' const COPIED = new Set(["to", "by"]); const NAMES = new Map([["to", "To whom"]]); export const isCopied = (k: string) => COPIED.has(k);') },
   "a size of a list of texts": { size: '() => (size ??= [spec.name, spec.about, "end"].join(" ").length * 2)' },
 };
 /** A row goes through two helpers with its options, and the last one makes a desk when it is given none. */
@@ -151,6 +156,17 @@ const STAYS: Record<string, Partial<Parts> & { of: string }> = {
   "a size of a function that draws": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "Math.random()") },
   "a size of a function that calls one that draws": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "drawn()") + " const drawn = () => Math.random();" },
   "a size of a function that writes to what it is given": { ...PACKED, of: "size", json: JSON_OF.replace("return {", "brief.more = \"x\"; return {") },
+  "a size of a function that takes a member out of what it is given": { ...PACKED, of: "size", json: DOES("delete brief.to;") },
+  "a size of a function that writes to what it is given, by what it makes": { ...PACKED, of: "size", json: DOES('const own = { brief }; own.brief.more = "x";') },
+  "a size of a function that sets what it makes to who asked last": { ...PACKED, of: "size", json: DOES("out.who = last;", ' let last = ""; export const asks = (who: string) => { last = who; };') },
+  "a size of a function that gives what it makes another prototype": { ...PACKED, of: "size", json: DOES("(out as any).__proto__ = brief;") },
+  "a size of a function that asks a set that a call adds to": { ...PACKED, of: "size", json: DOES("out.is = SEEN.has(String(brief.to));", ' const SEEN = new Set(["to"]); export const see = (k: string) => { SEEN.add(k); };') },
+  "a size of a function that asks a set that a call takes out of": { ...PACKED, of: "size", json: DOES("out.is = SEEN.has(String(brief.to));", ' const SEEN = new Set(["to"]); export const drop = (k: string) => (SEEN as any).delete(k);') },
+  "a size of a function that asks a set with another name": { ...PACKED, of: "size", json: DOES("out.is = SEEN.has(String(brief.to));", ' const SEEN = new Set(["to"]); const other = SEEN; export const see = (k: string) => { other.add(k); };') },
+  "a size of a function that asks a set that a package has": { ...PACKED, of: "size", json: DOES("out.is = SEEN.has(String(brief.to));", ' const SEEN = new Set(["to"]); keep(SEEN);') },
+  "a size of a function that asks a set of the time": { ...PACKED, of: "size", json: DOES("out.is = SEEN.has(String(brief.to));", " const SEEN = new Set([String(Date.now())]);") },
+  "a size of a function that asks a map of objects": { ...PACKED, of: "size", json: DOES('out.is = SEEN.get("to")?.n;', ' const SEEN = new Map([["to", { n: 1 }]]); export const count = () => { SEEN.get("to")!.n++; };') },
+  "a size of a function that writes further in, to what a package gave": { ...PACKED, of: "size", json: DOES('const full = keep(of) as { parts?: Record<string, unknown> }; for (const [k, about] of Object.entries(brief)) if (full.parts?.[k]) full.parts[k] = { kind: "object", about };') },
   "a size of a function that calls what it is given": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "(of as { go: () => number }).go()") },
   "a size of a function that takes a function out of it": { ...PACKED, of: "size", json: JSON_OF.replace("const out", "const { go } = of as { go: () => number }; const n = go(); void n; const out") },
   "a size of a factory that a call calls too": { ...PACKED, of: "size", use: 'const own = defineTool({ name: "own", about: String(ctx.db), input: { to: "x" }, access: {} }); void own.size();' },

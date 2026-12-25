@@ -37,7 +37,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-callback-names.test.ts": 45,
   "test/migrate-helper-modules.test.ts": 22.5,
   "test/migrate-package-functions.test.ts": 20,
-  "test/migrate-specs.test.ts": 34,
+  "test/migrate-specs.test.ts": 40,
   "test/migrate-may-run.test.ts": 20,
   "test/migrate-once.test.ts": 33,
   "test/migrate-rule-records.test.ts": 22,

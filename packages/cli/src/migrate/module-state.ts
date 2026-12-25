@@ -431,11 +431,12 @@ export class ModuleState {
     };
     const isOk = (n: ts.Node): boolean => {
       if (ts.isTypeNode(n)) return true;
-      if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || ts.isClassLike(n) || ts.isAwaitExpression(n) || ts.isYieldExpression(n) || ts.isTaggedTemplateExpression(n) || ts.isDeleteExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier)) return false;
+      if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || ts.isClassLike(n) || ts.isAwaitExpression(n) || ts.isYieldExpression(n) || ts.isTaggedTemplateExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier)) return false;
       if (ts.isExpression(n) && isTarget(n)) {
         const x = skipOuter(n);
         const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
-        return isMember(x) ? isMine(x.expression) && isAll(x) : !!d && isIn(d);
+        // (`out.kind = "text"`, `delete out[key]`: the name of a member is none of a variable.)
+        return isMember(x) ? isMine(x.expression) && (ts.isElementAccessExpression(x) ? isOk(x.argumentExpression) : x.name.text !== "__proto__") : !!d && isIn(d);
       }
       if (ts.isRegularExpressionLiteral(n)) return true; // (made anew each time)
       if (ts.isPropertyAccessExpression(n)) return this.isGlobal(n) ? SAME_AGAIN.test(n.getText()) && n.getText() !== "Math.random" : !this.a.references.isGetter(n) && isOk(n.expression);
@@ -475,7 +476,25 @@ export class ModuleState {
   private isSteadyOther(n: ts.Identifier, d: ts.Declaration | undefined, by: ts.Node): boolean {
     const f = this.a.functionOf(n);
     if (f && this.a.inProject(f)) return !!d && !this.a.references.isWritten(d as ts.NamedDeclaration) && this.isSteadyFn(f, by);
-    return this.isSteadyMade(n) || this.isSteadyName(n, by);
+    return this.isSteadyMade(n) || this.isSteadyName(n, by) || (!!d && this.isSteadyList(d));
+  }
+  /**
+   * `const COPIED = new Set(["a", "b"]);` of a module, or a `Map`: of texts that are steady, and all that the app does with it is to ask
+   * (`COPIED.has(kind)`, `.get`, `.size`) and to go over it (`for (const x of COPIED)`, `[...COPIED]`).
+   */
+  private isSteadyList(d: ts.Declaration): boolean {
+    if (!ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || fnOf(d) || !isConstant(d) || !d.initializer || this.a.references.exposed(d)) return false;
+    const made = skipOuter(d.initializer);
+    if (!ts.isNewExpression(made) || !this.isGlobal(made.expression) || !/^(Set|Map)$/.test(made.expression.getText())) return false;
+    const { checker } = this.a;
+    const [of, ...more] = made.arguments ?? [];
+    if (more.length || (of && !this.isSteady(of, d)) || !checker.getTypeArguments(checker.getTypeAtLocation(made) as ts.TypeReference).every((t) => this.isText(t))) return false;
+    return this.refsTo(d).every((r) => {
+      const x = outer(r);
+      const p = x.parent;
+      if (ts.isPropertyAccessExpression(p) && p.expression === x) return p.name.text === "size" ? !isTarget(p) : /^(has|get)$/.test(p.name.text) && isCalled(p);
+      return ts.isSpreadElement(p) || (ts.isForOfStatement(p) && p.expression === x);
+    });
   }
   /**
    * What a package exports, or gave as the module loaded, in a name that has nothing else: `const fields = strictObject(spec.fields);`.
