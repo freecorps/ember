@@ -253,6 +253,120 @@ describe(".replicated() source (global:main)", () => {
     });
   });
 
+  describe("a target parked for an id of a table number it did not know (#803)", () => {
+    const HOUR = 60 * 60_000;
+    /** Parks `org:b`, which refuses with `why`, beside a healthy `org:a`. */
+    const parked = async (state: DurableObjectState, why: () => string | null) => {
+      const t = fakeTargets();
+      const { driver, run } = source(state.storage);
+      const id = run("w:put", { table: "fxRates", doc: { base: "USD", rate: 5 } });
+      for (const x of ["org:a", "org:b"]) registerShard(driver, schema.manifest, x);
+      const deliver: BroadcastOptions["deliver"] = async (target, args) => {
+        const error = target === "org:b" ? why() : null;
+        if (!error) return t.deliver(target, args);
+        t.calls.push({ target, args });
+        throw new Error(error);
+      };
+      const drain = (o: Partial<BroadcastOptions> = {}) => drainBroadcast(driver, schema.manifest, opts(t, { deliver, ...o }));
+      const due = () => state.storage.sql.exec(`UPDATE _ember_bcast_targets SET next_at = 0 WHERE target = 'org:b'`);
+      const b = () => broadcastStatus(driver, { target: "org:b" }).targets[0]!;
+      for (let i = 0; i < 2; i++) {
+        due();
+        await drain();
+      }
+      expect(b()).toMatchObject({ dead: 1, attempts: 2, snapshot: 1 });
+      t.calls.length = 0;
+      const tries = () => t.calls.filter((c) => c.target === "org:b").length;
+      return { t, driver, run, id, drain, due, b, tries };
+    };
+    const REFUSED = "replicaApply: x is not an id of fxRates";
+
+    for (const why of [REFUSED, `Document for plans is invalid: owner: Expected Id<"customers">, got an id of no table`]) {
+      it(`gets one more try an hour, and is well again once it passes: ${why.slice(0, 40)}…`, async () => {
+        await runInDurableObject(box(), async (_i, state) => {
+          let error: string | null = why;
+          const w = await parked(state, () => error);
+          // Visible where parked targets are, with its next try. Until then, nothing to do.
+          expect(broadcastStatus(w.driver)).toMatchObject({ outbox: { parked: 1 }, next: w.b().next_at });
+          expect(w.b().next_at - Date.now()).toBeGreaterThan(HOUR - 60_000);
+          expect(w.b().next_at - Date.now()).toBeLessThanOrEqual(HOUR);
+          await w.drain();
+          expect(w.tries()).toBe(0);
+          // The hour is over: one try, and parked again for another, however often the drain runs.
+          w.due();
+          for (let i = 0; i < 3; i++) await w.drain();
+          expect(w.tries()).toBe(1);
+          expect(w.b()).toMatchObject({ dead: 1, last_error: why });
+          expect(w.b().next_at - Date.now()).toBeGreaterThan(HOUR - 60_000);
+          // The target runs the new version.
+          error = null;
+          w.run("w:put", { table: "fxRates", doc: { base: "EUR", rate: 6 } });
+          w.due();
+          await w.drain();
+          expect(w.b()).toMatchObject({ dead: 0, snapshot: 0, attempts: 0, last_error: null, pending: 0 });
+          expect(w.t.state.get("org:b")!.rows.size).toBe(2);
+          expect(nextBroadcastAt(w.driver)).toBeNull();
+          // And it receives what comes next.
+          w.run("w:patch", { id: w.id, doc: { rate: 9 } });
+          await w.drain();
+          expect(w.t.state.get("org:b")!.rows.get(w.id)).toMatchObject({ rate: 9 });
+        });
+      });
+    }
+
+    it("parked before this version (no time of its own): tried at the next turn", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        let error: string | null = REFUSED;
+        const w = await parked(state, () => error);
+        state.storage.sql.exec(`UPDATE _ember_bcast_targets SET next_at = ? WHERE target = 'org:b'`, Date.now() - 1);
+        error = null;
+        expect(nextBroadcastAt(w.driver)).toBeLessThan(Date.now());
+        await w.drain();
+        expect(w.b()).toMatchObject({ dead: 0, snapshot: 0 });
+      });
+    });
+
+    it("a try that fails for another reason does not end the tries, and says both", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        let error: string | null = REFUSED;
+        const w = await parked(state, () => error);
+        error = "org:b is down";
+        for (let i = 0; i < 2; i++) {
+          w.due();
+          await w.drain();
+          expect(w.b()).toMatchObject({ dead: 1, last_error: `${REFUSED}; last try: org:b is down` });
+        }
+        error = null;
+        w.due();
+        await w.drain();
+        expect(w.b()).toMatchObject({ dead: 0, last_error: null });
+      });
+    });
+
+    it("a target parked for any other reason waits for a resync, as before: no try, no alarm", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await parked(state, () => "org:b is down");
+        w.due();
+        expect(nextBroadcastAt(w.driver)).toBeNull();
+        await w.drain();
+        expect(w.tries()).toBe(0);
+        expect(w.b()).toMatchObject({ dead: 1, last_error: "org:b is down" });
+      });
+    });
+
+    it("the others go first: a turn's places are not taken by parked ones", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await parked(state, () => REFUSED);
+        w.run("w:patch", { id: w.id, doc: { rate: 9 } });
+        w.due();
+        await w.drain({ targetsPerTurn: 1 });
+        expect(w.t.calls.map((c) => c.target)).toEqual(["org:a"]);
+        await w.drain({ targetsPerTurn: 1 });
+        expect(w.tries()).toBe(1);
+      });
+    });
+  });
+
   it("delivers with bounded concurrency; a schema change resyncs every target once", async () => {
     const t = fakeTargets();
     await runInDurableObject(box(), async (_i, state) => {

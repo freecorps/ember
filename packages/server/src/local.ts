@@ -108,8 +108,8 @@ export function localTableOfId(m: SchemaManifest, id: unknown, foreign?: Foreign
 
 /**
  * Id resolution for a local run. A foreign id (an import kept it) resolves through `foreign` when the caller has the
- * shard's map; without it, through the replica (the table that holds the document), and validation accepts it for any
- * `v.id(...)` (the server checks it again).
+ * shard's map; without it, through the replica (the table that holds the document). One that neither knows is accepted for any
+ * `v.id(...)`, as in the shard (foreignIds.ts "Unknown numbers"), which checks it again.
  */
 export function localIds(m: SchemaManifest, foreign: ForeignIds | undefined, get: (table: string, id: string) => Doc | null) {
   const found = new Map<string, string | undefined>();
@@ -119,7 +119,9 @@ export function localIds(m: SchemaManifest, foreign: ForeignIds | undefined, get
     if (!found.has(id)) found.set(id, Object.keys(m.tables).find((name) => get(name, id) !== null));
     return found.get(id);
   };
-  return { tableOfId, acceptId: (id: string) => !foreign?.convex && isForeignId(id) };
+  // (`mayBeOf`: whether it can be an id of `table`: `db.normalizeId`, and the forms that name their table.)
+  const mayBeOf = (id: string, table: string): boolean => (tableOfId(id) ?? (isForeignId(id) ? table : undefined)) === table;
+  return { tableOfId, acceptId: isForeignId, mayBeOf };
 }
 
 /**
@@ -150,7 +152,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
   assertLocalQuery("(local)", fn);
   const m = o.schema.manifest;
   const { tables } = runtimesOf(m);
-  const { tableOfId, acceptId } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
+  const { tableOfId, acceptId, mayBeOf } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
   // (A copy: a watched query runs again with the same arguments.)
   const a = withDefaults(fn.args, handOver(args ?? {}));
   const ra = validate(fn.args, a, { tableOfId, acceptId });
@@ -170,13 +172,16 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
     return t;
   };
   const readSet: ReadSet = [];
+  /** A foreign id no table of the replica holds (yet): watched in every table, so its arrival re-runs the query. */
+  const watchEverywhere = (id: string, k: Uint8Array): void => {
+    if (isForeignId(id)) for (const name of Object.keys(m.tables)) readSet.push({ table: name, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
+  };
   const getById = (id: string): Doc | null => {
     if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
     const t = tableOfId(id);
     const k = docKey({ _id: id } as Doc, ["_id"]);
     if (!t) {
-      // A foreign id no table of the replica holds (yet): watched in every table, so its arrival re-runs the query.
-      if (acceptId(id)) for (const name of Object.keys(m.tables)) readSet.push({ table: name, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
+      watchEverywhere(id, k);
       return null;
     }
     // A point read, recorded as the engine does, so a watched local result re-runs when this row changes.
@@ -207,10 +212,14 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
   const db = {
     // `get(id)` or `get(table, id)`, as the engine's (an id of the shard's that no table here holds yet reads as `get(id)`).
     get(id: string): Doc | null {
-      return getById(isTableFirst(arguments, 2, (t) => tables.has(t)) ? idOfTable("get", arguments, 2, table, (x, t) => (tableOfId(x) ?? (acceptId(x) ? t : undefined)) === t) : id);
+      return getById(isTableFirst(arguments, 2, (t) => tables.has(t)) ? idOfTable("get", arguments, 2, table, mayBeOf) : id);
     },
     query: (name: string) => QueryImpl.of(env, table(name)),
-    normalizeId: (name: string, id: string) => (tableOfId(id) === name ? id : null),
+    normalizeId: (name: string, id: string) => {
+      if (!Object.hasOwn(m.tables, name) || typeof id !== "string" || !mayBeOf(id, name)) return null;
+      if (tableOfId(id) === undefined) watchEverywhere(id, docKey({ _id: id } as Doc, ["_id"]));
+      return id;
+    },
     aggregate: () => {
       throw unsupported("ctx.db.aggregate");
     },

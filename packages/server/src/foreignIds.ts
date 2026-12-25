@@ -6,8 +6,15 @@
 //   varint(table number) ++ 14 random bytes ++ 2 timestamp bytes ++ 2 bytes of version and checksum
 // The varint is LEB128 (7 bits per byte, low bits first), 1–5 bytes, so an id is 31–37 characters. The table number
 // is what tells the table: the shard keeps `table number → table` from the snapshot (`_ember_meta.foreign_ids`).
-// The checksum is not verified (its exact algorithm is not documented): an id is recognized by its structure, and a
-// table number that no imported table has is "no table", like a malformed id.
+// The checksum is not verified (its exact algorithm is not documented): an id is recognized by its structure.
+//
+// Unknown numbers (#803). A shard learns numbers from the imports that write to it, and from the rows of `.replicated()`
+// tables that reach it (replica.ts). Those are the only two ways a document with a foreign id gets in, so a number that
+// a shard does not know has no document there. It may still be a good id: of a document in another shard. So:
+// - Where an id only has to be a possible one (`v.id()` of arguments, documents and results), it is accepted, for any
+//   table (`ValidateOptions.acceptId`); a known number is checked as ever.
+// - A read of it finds nothing, and a write to it is `NotFound`.
+// - A component's tables are never imported: there it stays an id of no table.
 
 /** Convex's base32 alphabet (Crockford, lowercase: no i, l, o, u). */
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";

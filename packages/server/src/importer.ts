@@ -5,7 +5,7 @@
 // fills them), `_files` refcounts are recounted from the documents. Search (FTS5) follows each write through its
 // SQLite triggers. Also: an order-independent hash of a table's documents (`ember import verify`).
 
-import { encodeJsonStable, validate, valueSize, type ObjectShape } from "@freecorps/ember-values";
+import { encodeJsonStable, validate, valueSize, type ObjectShape, type ValidateOptions } from "@freecorps/ember-values";
 import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
 import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobIds, blobPlan, BLOBS_KEPT, BLOBS_NEW, BYTES_TYPE, goneUpTo, makeBlobTables, refsOf, shapeHasBlobs, shapeHasRefs, TABLE_COLUMN, TEXT_TYPE, type BlobPlan } from "./blobs.ts";
 import { writeShapeOf } from "./variants.ts";
@@ -68,6 +68,8 @@ export interface ImporterDeps {
   shard: () => string | null | undefined;
   /** The engine's `tableOfId` (Ember prefixes, then the foreign map). */
   tableOfId: (id: string) => string | undefined;
+  /** Of an id inside a document that `tableOfId` does not know: whether it may name a table that this shard has not heard of. */
+  acceptId: (id: string) => boolean;
   ensureMigrated: () => void;
   /** Re-reads storage, staged windows and the foreign map after a call changed them. */
   refresh: () => void;
@@ -124,12 +126,15 @@ export const storageDigestDoc = (r: { id: string; sha256: string | null; size: n
  * imported, with the engine's checks) and a union table's `variants` (the document must match one,
  * docs/design/union-tables.md). Taking the entry rather than its parts keeps a caller from checking a document
  * against part of the table (Gitar, #472).
+ *
+ * `acceptId`: the shard's, for the ids inside a document: its map may lack the number of a table it never had a row of (foreignIds.ts). The
+ * check of a whole snapshot has every number, and gives none. The document's own `_id` always needs its table.
  */
 export function checkImportDoc(
   table: string,
   t: Pick<TableManifest, "document" | "variants" | "e2ee">,
   raw: unknown,
-  o: { tableOfId: (id: string) => string | undefined; documentSize: number },
+  o: { tableOfId: (id: string) => string | undefined; acceptId?: (id: string) => boolean; documentSize: number },
 ): Doc | string {
   const { document: shape, e2ee } = t;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected a document object";
@@ -142,10 +147,11 @@ export function checkImportDoc(
       : `_id ${id} is not an Ember id nor a foreign id of an imported table (missing from the table-number map?)`;
   }
   if (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0) return "_creationTime must be a finite number of ms";
+  const ids: ValidateOptions = { tableOfId: o.tableOfId, ...(o.acceptId ? { acceptId: o.acceptId } : {}), blobs: "reference" };
   let fields = shape.fields;
   if (e2ee) {
     // The engine's own checks (e2ee.ts): an imported document mixes no field in clear with `_e2ee` either.
-    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, { tableOfId: o.tableOfId, blobs: "reference" });
+    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, ids);
     if (bad) return `${bad.path}: ${bad.message}`;
     // Of the checks of sealed bodies, the one that a document alone can have (docs/design/blob-fields.md §10).
     const odd = namedBodies(importPlan(table, shape, e2ee), rest);
@@ -153,7 +159,7 @@ export function checkImportDoc(
     fields = storedDocument(shape, e2ee).fields;
   } else {
     for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
-    const r = validate(writeShapeOf(t), rest, { tableOfId: o.tableOfId, blobs: "reference" });
+    const r = validate(writeShapeOf(t), rest, ids);
     if (!r.ok) return `${r.path}: ${r.message}`;
   }
   const blobs = blobPlanOf(shape);
