@@ -19,6 +19,7 @@
 // A hash may be far below many callers. So the sets that touches.ts keeps are asked first, and where a variable is used only of one
 // that both have; what is known of a function or of a call is kept; and a call that nothing was found above is not gone up from again.
 import ts from "typescript";
+import { ActionCalls } from "./action-calls.ts";
 import { type Analysis, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, outerOf, paramsOf, skipOuter, writeOf } from "./analyze.ts";
 import type { Database, Left } from "./touches.ts";
 
@@ -147,9 +148,11 @@ interface LeftIn {
 export class Races {
   private readonly a: Analysis;
   private readonly db: Database;
+  private readonly actionCalls: ActionCalls;
   constructor(a: Analysis, db: Database) {
     this.a = a;
     this.db = db;
+    this.actionCalls = new ActionCalls(a);
   }
 
   /** The first thing that the call `n`, which gives its value at once now, may make another: undefined when there is none. */
@@ -833,6 +836,8 @@ export class Races {
         return ends((skipOuter(each.expression) as ts.PropertyAccessExpression).expression, false);
       }
       if (on && isSettle(x)) return ends(on, true), x.arguments.forEach((e) => given(e, true));
+      // (Convex runs it elsewhere: only what makes its arguments may go on here.)
+      if (this.actionCalls.is(x)) return x.arguments.forEach((e) => ends(e, false));
       const runs = this.db.runsOf(x);
       if (runs.open.length || this.db.goesOnAfter(x)) {
         isUnsure = true;
