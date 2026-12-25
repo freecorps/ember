@@ -35,6 +35,7 @@
  */
 import type { EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes, redirected } from "@freecorps/ember-values";
+import { tokenEnd } from "@freecorps/ember-values/token-end";
 import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
 import { defaultTokenStore, type TokenStore } from "./storage.ts";
 
@@ -154,24 +155,19 @@ export class AuthError extends Error {
 const isRevoked = (e: unknown): boolean => e instanceof AuthError && e.status === 401 && e.code !== "REDIRECTED";
 
 /**
- * The `exp` of a JWT, in ms. Its payload is base64url (`base64ToBytes` reads either alphabet, padding optional): no
- * `atob`, which not every React Native runtime has and which takes neither `-`/`_` nor a missing `=`.
+ * The payload of a JWT (null: not one), not verified. It is base64url (`base64ToBytes` reads either alphabet, padding
+ * optional): no `atob`, which not every React Native runtime has and which takes neither `-`/`_` nor a missing `=`.
  */
-export function jwtExpMs(token: string): number | null {
-  const exp = jwtPayload(token)?.exp;
-  return typeof exp === "number" ? exp * 1000 : null;
-}
-
-function jwtPayload(token: string): { exp?: unknown; sub?: unknown } | null {
+export function jwtPayload(token: string): { exp?: unknown; iat?: unknown; sub?: unknown } | null {
   const part = token.split(".")[1];
   if (!part) return null;
   try {
     const bytes = base64ToBytes(part);
     // Without a TextDecoder (older Hermes) the bytes are read as Latin-1: a non-ASCII claim would come out garbled,
-    // but only `exp` (a number) and `sub` (compared to the user id, ASCII in Better Auth) are ever read.
+    // but only `exp`, `iat` (numbers) and `sub` (compared to the user id, ASCII in Better Auth) are ever read.
     const text = typeof TextDecoder === "function" ? new TextDecoder().decode(bytes) : latin1(bytes);
     const p = JSON.parse(text) as unknown;
-    return p && typeof p === "object" ? (p as { exp?: unknown; sub?: unknown }) : null;
+    return p && typeof p === "object" ? (p as { exp?: unknown; iat?: unknown; sub?: unknown }) : null;
   } catch {
     return null;
   }
@@ -189,8 +185,10 @@ export class EmberAuthClient {
   private readonly store: TokenStore;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly margin: number;
   private sessionToken: string | null = null;
-  private jwt: { token: string; exp: number | null } | null = null;
+  /** `end`: when it ends on this device's clock, which may be wrong (`tokenEnd`). */
+  private jwt: { token: string; end: number | null } | null = null;
   /** Requests numbered as sent, and the number of the one whose JWT is cached: an older answer never replaces a newer one. */
   private jwtSeq = 0;
   private jwtApplied = 0;
@@ -223,6 +221,7 @@ export class EmberAuthClient {
     const f = opts.fetch ?? globalThis.fetch;
     this.fetchImpl = (input, init) => f(input, init);
     this.now = opts.now ?? Date.now;
+    this.margin = opts.jwtRefreshMarginMs ?? 30_000;
     this.grants = opts.grantStore === false ? null : (opts.grantStore ?? memoryGrantStore());
     const page = (globalThis as { location?: { origin?: unknown } }).location?.origin;
     const web = typeof page === "string" && page !== "null";
@@ -293,7 +292,7 @@ export class EmberAuthClient {
     if (token) await this.store.set(token);
     else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
-    if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = { token: jwt, exp: jwtExpMs(jwt) };
+    if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = this.arrived(jwt);
     this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null });
     if (changed) for (const l of [...this.identityListeners]) l();
   }
@@ -398,7 +397,7 @@ export class EmberAuthClient {
     this.sessionToken = token;
     // Unconditionally, whatever `jwtApplied`: a JWT cached meanwhile came from a request sent with the old token (none
     // can be sent with the new one before this), so it names the old session.
-    this.jwt = jwt ? { token: jwt, exp: jwtExpMs(jwt) } : null;
+    this.jwt = jwt ? this.arrived(jwt) : null;
     this.jwtApplied = Math.max(this.jwtApplied, seq);
     this.jwtInFlight = null;
     this.sessionInFlight = null;
@@ -422,11 +421,16 @@ export class EmberAuthClient {
     return (body === undefined || body === known) && (sub === undefined || sub === known);
   }
 
+  /** `token` as it is kept, its life counted from now (#819). */
+  private arrived(token: string): { token: string; end: number | null } {
+    return { token, end: tokenEnd(jwtPayload(token), this.margin, this.jwt ? { token: jwtPayload(this.jwt.token), end: this.jwt.end } : undefined, this.now()) };
+  }
+
   /** Caches `token` unless a request sent after `seq` already cached its own (a fresh mint that overtook a plain one). */
   private cacheJwt(token: string, seq: number): boolean {
     if (seq < this.jwtApplied) return false;
     this.jwtApplied = seq;
-    this.jwt = { token, exp: jwtExpMs(token) };
+    this.jwt = this.arrived(token);
     return true;
   }
 
@@ -526,8 +530,7 @@ export class EmberAuthClient {
     await this.loaded;
     if (!this.sessionToken) return null;
     const wantFresh = opts?.fresh === true;
-    const margin = this.opts.jwtRefreshMarginMs ?? 30_000;
-    const cached = () => (!wantFresh && this.jwt && (this.jwt.exp === null ? false : this.jwt.exp - margin > this.now()) ? this.jwt.token : null);
+    const cached = () => (!wantFresh && this.jwt && this.jwt.end !== null && this.jwt.end - this.margin > this.now() ? this.jwt.token : null);
     const joinable = () => (this.jwtInFlight && (!wantFresh || this.jwtInFlightFresh) ? this.jwtInFlight : null);
     if (cached()) return cached();
     if (joinable()) return joinable();
