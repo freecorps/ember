@@ -1,0 +1,171 @@
+// What goes on beside a hash that becomes synchronous, though the call that started it is over, or does not say so (#722): what an
+// awaited call leaves behind, an object that has another name, a callback that gives a value, a member that came by a spread, a file
+// outside of the app, a constructor, a tag.
+import { beforeAll, describe, expect, it } from "vitest";
+import { app, compare, HEAD } from "./migrate-app.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
+
+const FILES = {
+  "../node_modules/bells/package.json": '{ "name": "bells", "version": "0.0.0", "type": "module", "main": "index.js", "types": "index.d.ts" }',
+  "../node_modules/bells/index.js": `const turns = async () => { for (let i = 0; i < 4; i++) await null; };
+export const later = (x, f) => (void turns().then(f), 1);
+export const laterWith = (x, o) => (void turns().then(o.done), 1);
+export class Bell { constructor(f) { this.size = 1; void turns().then(f); } }
+export class Count { constructor(n) { this.size = n; } }
+export const line = (texts, ...xs) => texts.join("-") + xs.join();
+export const ring = (_texts, f) => (void turns().then(f), 1);
+`,
+  "../node_modules/bells/index.d.ts": `export declare function later(x: object, f: () => unknown): number;
+export declare function laterWith(x: object, o: { by?: string; done: () => unknown }): number;
+export declare class Bell { constructor(f: () => void); size: number }
+export declare class Count { constructor(n: number); size: number }
+export declare function line(texts: TemplateStringsArray, ...xs: string[]): string;
+export declare function ring(texts: TemplateStringsArray, f: () => unknown): number;
+export interface Desk { name: string; go(): void }
+`,
+  // (Read by its path, and no file of the app: its body is there.)
+  "../lib/print.ts": `async function go(x: { at: string }) { for (let i = 0; i < 4; i++) await null; x.at = "b"; }
+export function kick(x: { at: string }): number { void go(x); return 1; }
+export function wait(x: { at: string }): number { queueMicrotask(() => { x.at = "b"; }); return 1; }
+const WIDE = new Map<string, (s: string) => string>([["a", (s) => s + s]]);
+export function sizeOf(x: { at: string }): number { return (WIDE.get(x.at)?.(x.at) ?? "").length; }
+`,
+};
+const TURNS = `for (let i = 0; i < 4; i++) await null;`;
+const SHELF = `const shelf = { at: "a" }; const mark = async (x: { at: string }) => { ${TURNS} x.at = "b"; };`;
+const READ = `const key = await hash("t"); return key + shelf.at;`;
+const NAMES = `const names = ["a"];`;
+const READ_NAMES = `const key = await hash("t"); return key + names.join();`;
+type Row = readonly [what: string, body: string, top?: string];
+
+/** `nameOf` gave its text, and `post` goes on. */
+const NOTE = `const card = { at: "desk" }; const post = async () => { ${TURNS} card.at = "loan"; return "x"; }; const note = async (_by: string) => { await null; };`;
+const NOTED = `const key = await hash("t"); return key + card.at;`;
+const AWAITED: readonly Row[] = [
+  ["what it waited for left a call behind", `${NOTE} const nameOf = async () => { void post(); return "ana"; }; const sent = note(await nameOf()); const key = await hash("t"); await sent; return key + card.at;`],
+  ["that is not waited for either", `${NOTE} const nameOf = async () => { void post(); return "ana"; }; void note(await nameOf()); ${NOTED}`],
+  ["left one of a race", `${NOTE} const nameOf = async () => await Promise.race([post(), Promise.resolve("ana")]); void note(await nameOf()); ${NOTED}`],
+  ["left those of a list", `${NOTE} const nameOf = async () => { ["a"].forEach(() => post()); return "ana"; }; void note(await nameOf()); ${NOTED}`],
+  ["left those of a list, by its name", `${NOTE} const nameOf = async () => { ["a"].forEach(post); return "ana"; }; void note(await nameOf()); ${NOTED}`],
+  ["left one of a helper", `${NOTE} const start = () => { void post(); }; const nameOf = async () => { await null; start(); return "ana"; }; void note(await nameOf()); ${NOTED}`],
+  ["left one that it was given", `${NOTE} const named = async (f: () => unknown) => { f(); return "ana"; }; void note(await named(() => post())); ${NOTED}`],
+  ["gives an object with it", `${NOTE} const nameOf = async () => ({ by: "ana", done: post() }); const tell = async (_x: unknown) => { await null; }; void tell(await nameOf()); ${NOTED}`],
+];
+const AWAITED_NONE: readonly Row[] = [
+  ["what it waited for is over", `${NOTE} const nameOf = async () => { await post(); return "ana"; }; void note(await nameOf()); ${NOTED}`],
+  ["gave what it started", `${NOTE} const nameOf = async () => post(); void note(await nameOf()); ${NOTED}`],
+  ["waited for all of a list", `${NOTE} const nameOf = async () => { const all = await Promise.all(["a", "b"].map(() => post())); return all.join(); }; void note(await nameOf()); ${NOTED}`],
+  ["waited for two together", `${NOTE} const nameOf = async () => { const [x] = await Promise.all([post(), post()]); return x; }; void note(await nameOf()); ${NOTED}`],
+];
+/** `lend` has a loan of its own, that `close` comes to by another name. */
+const LEND = (put: string, close: string, run = `return await timed(async () => { const key = await hash("t"); return key + loan.at; });`): string =>
+  `const timed = async (f: () => Promise<string>) => await f(); const loans: Array<{ at: string }> = []; const by = new Map<string, { at: string }>(); const kept: { loan?: { at: string } } = {}; class Box { loan?: { at: string }; } const box = new Box(); const lend = async () => { const loan = { at: "desk" }; ${put} ${run} }; const close = async () => { ${TURNS} ${close} return ""; }; return (await Promise.all([lend(), close()]))[0];`;
+const EACH = `loans.forEach((l) => { l.at = "closed"; });`;
+const NAMED: readonly Row[] = [
+  ["in a list", LEND("loans.push(loan);", EACH)],
+  ["in a map", LEND(`by.set("a", loan);`, `for (const l of by.values()) l.at = "closed";`)],
+  ["in a field", LEND("kept.loan = loan;", `kept.loan!.at = "closed";`)],
+  ["in an instance", LEND("box.loan = loan;", `box.loan!.at = "closed";`)],
+  ["read by a function that is in it", LEND("loans.push(loan);", EACH, `const mine = async () => { const key = await hash("t"); return key + loan.at; }; return await mine();`)],
+  ["taken out of a list", `const timed = async (f: () => Promise<string>) => await f(); const loans = [{ at: "desk" }]; const lend = async () => { const loan = loans[0]!; return await timed(async () => { const key = await hash("t"); return key + loan.at; }); }; const close = async () => { ${TURNS} ${EACH} return ""; }; return (await Promise.all([lend(), close()]))[0];`],
+  ["changed after the hash, and read by the other", LEND("loans.push(loan);", `await null; return loans.map((l) => l.at).join();`, `return await timed(async () => { const key = await hash("t"); loan.at = "closed"; return key; });`).replace("]))[0];", "]));")],
+];
+const NAMED_NONE: readonly Row[] = [
+  ["of its own", LEND("", `loans.push({ at: "x" }); ${EACH}`)],
+  ["a text of it in a list", LEND("kept.loan = { at: loan.at };", `kept.loan!.at = "closed";`)],
+];
+const CALLBACKS: readonly Row[] = [
+  ["push", `${NAMES} later({}, () => names.push("b")); ${READ_NAMES}`],
+  ["push, in an object", `${NAMES} laterWith({}, { done: () => names.push("b") }); ${READ_NAMES}`],
+  ["push, returned", `${NAMES} laterWith({}, { done: () => { return names.push("b"); } }); ${READ_NAMES}`],
+  ["add", `const names = new Set(["a"]); later({}, () => names.add("b")); const key = await hash("t"); return key + [...names].join();`],
+  ["a helper", `${SHELF} const bump = () => { shelf.at = "b"; return 1; }; laterWith({}, { done: () => bump() }); ${READ}`],
+  ["Object.assign", `${SHELF} laterWith({}, { done: () => Object.assign(shelf, { at: "b" }) }); ${READ}`],
+];
+const CALLBACKS_NONE: readonly Row[] = [
+  ["a read", `${SHELF} laterWith({}, { done: () => shelf.at }); ${READ}`],
+  ["a list of its own", `${NAMES} later({}, () => names.map((n) => n.length)); ${READ_NAMES}`],
+];
+const DESKS = (one: string, pre = "", type = "Shop"): string => `${SHELF} interface Shop { name: string; go(): void } ${pre} const desks = new Map<string, ${type}>([["a", ${one}], ["q", { name: "q", go: () => {} }]]); desks.get("a")!.go(); ${READ}`;
+const PART = `const part = { go: () => { void mark(shelf); } };`;
+const MEMBERS: readonly Row[] = [
+  ["a spread", DESKS(`{ name: "a", ...part }`, PART)],
+  ["a spread of a spread", DESKS(`{ name: "a", ...more }`, `${PART} const more = { kind: "x", ...part };`)],
+  ["Object.assign", DESKS(`Object.assign({ name: "a" }, { go: () => { void mark(shelf); } })`)],
+  ["the class above", DESKS(`new Own()`, `class Base { go() { void mark(shelf); } } class Own extends Base { name = "a"; }`)],
+  ["a spread, by an interface of a package", DESKS(`{ name: "a", ...part }`, PART, "Desk")],
+];
+const MEMBERS_NONE: readonly Row[] = [
+  ["a spread of what does nothing", DESKS(`{ name: "a", ...part }`, `const part = { go: () => {} };`)],
+  ["a spread that goes elsewhere", DESKS(`{ name: "a", go: () => {} }`, `${PART} const other = { kind: 1, ...part }; void other.kind;`)],
+];
+const OUTSIDE: readonly Row[] = [
+  ["starts a call", `${SHELF} kick(shelf); ${READ}`],
+  ["starts it beside", `${SHELF} const tag = async () => { ${READ} }; return (await Promise.all([tag(), (async () => { await null; kick(shelf); return ""; })()]))[0];`],
+  ["leaves it for later", `${SHELF} wait(shelf); ${READ}`],
+];
+const OUTSIDE_NONE: readonly Row[] = [["only reads, with a function that is not found", `${SHELF} const n = sizeOf(shelf); const key = await hash("t"); return [key, shelf.at, n];`]];
+const MARKS = `class Marks { constructor() { void mark(shelf); } }`;
+const MADE: readonly Row[] = [
+  ["a class of a package, given a function", `${SHELF} new Bell(() => { shelf.at = "b"; }); ${READ}`],
+  ["a class of the app, given a function", `${SHELF} class Own { constructor(f: () => void) { void (async () => { ${TURNS} f(); })(); } } new Own(() => { shelf.at = "b"; }); ${READ}`],
+  ["a class above it, of a package", `${SHELF} class Own extends Bell { constructor() { super(() => { shelf.at = "b"; }); } } new Own(); ${READ}`],
+  ["a class of a record", `${SHELF} const ALL: Record<string, new () => object> = { a: class { constructor() { void mark(shelf); } } }; new ALL["a"]!(); ${READ}`],
+  ["a class that is given", `${SHELF} ${MARKS} const make = (K: new () => object) => new K(); make(Marks); ${READ}`],
+  ["a class of any type", `${SHELF} ${MARKS} const K: any = Marks; new K(); ${READ}`],
+  ["one of two classes", `${SHELF} ${MARKS} class Still {} const K = shelf.at === "a" ? Marks : Still; new K(); ${READ}`],
+  ["a tag of the app", `${SHELF} const kick = (_: TemplateStringsArray) => { void mark(shelf); return 1; }; kick\`x\`; ${READ}`],
+  ["a tag of the app, given a function", `${SHELF} const kick = (_: TemplateStringsArray, f: () => void) => { void (async () => { ${TURNS} f(); })(); return 1; }; kick\`x\${() => { shelf.at = "b"; }}\`; ${READ}`],
+  ["a tag of a package, given a function", `${SHELF} ring\`x\${() => { shelf.at = "b"; }}\`; ${READ}`],
+  ["a getter, by a text", `const { shelf } = DESK_I; void DESK_I["go"]; ${READ}`, `const DESK_I = { shelf: { at: "a" }, get go() { void (async () => { ${TURNS} DESK_I.shelf.at = "b"; })(); return 1; } };`],
+  ["a getter, taken out", `const { shelf } = DESK_I; const { go } = DESK_I; void go; ${READ}`, `const DESK_I = { shelf: { at: "a" }, get go() { void (async () => { ${TURNS} DESK_I.shelf.at = "b"; })(); return 1; } };`],
+];
+const MADE_NONE: readonly Row[] = [
+  ["those of the language", `${SHELF} const s = new Set(["a"]); const e = new Error("x"); const key = await hash("t"); return [key, shelf.at, s.size, e.message, new Date(0).getTime(), new Map().size, new Uint8Array(2).length];`],
+  ["a class of a package, given a number", `${SHELF} const s = new Count(3); const key = await hash("t"); return [key, shelf.at, s.size];`],
+  ["a class of the app that keeps what it is given", `${SHELF} class Own { n = 1; constructor(public x: string) {} } const s = new Own(shelf.at); const key = await hash("t"); return [key, shelf.at, s.x];`],
+  ["a tag of the app that makes a text", `${SHELF} const lineOf = (t: TemplateStringsArray, n: number) => t[0]! + n; const s = lineOf\`x\${1}\`; const key = await hash("t"); return [key, shelf.at, s];`],
+  ["a tag of a package that makes a text", `${SHELF} const s = line\`x\${shelf.at}\`; const key = await hash("t"); return [key, shelf.at, s];`],
+];
+const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
+export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
+
+const all = (what: string, on: readonly Row[], none: readonly Row[]) => [...on.map((r) => [`${what}: ${r[0]}`, r, true] as const), ...none.map((r) => [`${what}, no item: ${r[0]}`, r, false] as const)];
+describe.each([
+  ["awaited", [...all("a call whose arguments wait", AWAITED, AWAITED_NONE), ...all("an object by another name", NAMED, NAMED_NONE)]],
+  ["made", [...all("a callback that gives a value", CALLBACKS, CALLBACKS_NONE), ...all("a file outside of the app", OUTSIDE, OUTSIDE_NONE), ...all("what is made", MADE, MADE_NONE)]],
+  ["members", all("a member that came by another object", MEMBERS, MEMBERS_NONE)],
+] as const)("what goes on beside a hash (%s)", (which, cases) => {
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; ${HEAD}`;
+    a = await app(`races-left-${which}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
+    out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
+  });
+  it.each(cases.map(([what, , isItem], i) => [what, i, isItem] as const))("%s", (_, i, isItem) => {
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    const items = a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`mutation add${i} `)).map((f) => f.message);
+    expect(items).toEqual(isItem ? [expect.stringMatching(/is awaited \(b\.ts:\d+\) before .* is (read|changed), which /)] : []);
+  });
+});
+
+/** What is found to change it changes it; what is not found may. */
+it.each([
+  ["a function that is found", `mark(s);`, /`mark\(s\)` \(a\.ts:\d+\), beside it, changes: /],
+  ["one out of a map", `F.get("a")!(s);`, /`F\.get\("a"\)!\(s\)` \(a\.ts:\d+\), beside it, may change \(not all that runs there is found\): /],
+  ["one of a package, that gives anything", `parse(s);`, /`parse\(s\)` \(a\.ts:\d+\), beside it, may change \(not all that runs there is found\): /],
+])("the item says what is known: %s", (_, call, says) => {
+  const { findings } = migrateFiles({
+    "../node_modules/bells/package.json": FILES["../node_modules/bells/package.json"],
+    "../node_modules/bells/index.d.ts": "export declare function parse(raw: object): any;\n",
+    "a.ts": `import { parse } from "bells"; import { action, mutation } from "./_generated/server";
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+const mark = async (x: { at: string }) => { await null; x.at = "b"; };
+export const ask = action({ args: {}, handler: async () => { const F = new Map<string, (x: { at: string }) => string>([["a", (x) => x.at]]); const s = { at: "a" }; ${call} const key = await hash("t"); return [key, s.at, F.size, typeof parse]; } });`,
+  });
+  expect(findings.filter((f) => f.message.startsWith("mutation add ")).map((f) => f.message)).toEqual([expect.stringMatching(says)]);
+});
