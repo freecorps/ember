@@ -9,17 +9,20 @@ it.each<[string, Shows]>([
   ["hh:mm", Shows.Time], ["h:mm AM/PM", Shows.Time], ["mm:ss.0", Shows.Time], ["h A/P", Shows.Time],
   ["[h]:mm", Shows.Elapsed], ["[mm]:ss", Shows.Elapsed], ["[ss].00", Shows.Elapsed],
   ["General", Shows.Number], ["0.00E+00", Shows.Number], ["#,##0.00", Shows.Number], ['0 "days"', Shows.Number], ["0\\h", Shows.Number], ["[Red]0;[Blue]-0", Shows.Number], ["[$€-407] 0", Shows.Number], ["_-* #,##0_-", Shows.Number], ["0_d", Shows.Number], ["0;dd", Shows.Number], ["@", Shows.Number], ["", Shows.Number], ["# ?/?", Shows.Number], ['0" unclosed d', Shows.Number],
+  // Letters that are not a date's, or beside a digit's place.
+  ["G/通用格式", Shows.Number], ["0 ppm", Shows.Number], ["0 m", Shows.Number], ["#,##0 days", Shows.Number], ["Standard", Shows.Number], ["General m", Shows.Number], ["#,##0.00 USD", Shows.Number], ["[m", Shows.Number], ["0[h", Shows.Number],
+  ["yyyy年m月d日", Shows.Date], ["yyyy-mm-ddThh:mm:ssZ", Shows.DateTime], ["yyyymmdd", Shows.Date], ["d mmm yyyy г.", Shows.Date], ["hh:mm Uhr", Shows.Time], ["ss\\.000", Shows.Time], ["hhAM/PM", Shows.Time], ["ge.m.d", Shows.Date], ["上午/下午h時mm分", Shows.Time], ["aaaa", Shows.Date], ["aa", Shows.Number],
 ])("the format %s", (format, shows) => {
   expect(showsOf(format)).toBe(shows);
 });
 
 it("the formats known by number", () => {
-  const by = (shows: Shows) => Array.from({ length: 60 }, (_, i) => i).filter((i) => builtIn(i) === shows);
-  expect({ date: by(Shows.Date), time: by(Shows.Time), both: by(Shows.DateTime), elapsed: by(Shows.Elapsed) }).toEqual({ date: [14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58], time: [18, 19, 20, 21, 32, 33, 34, 35, 45, 47], both: [22], elapsed: [46] });
+  const by = (shows: Shows) => Array.from({ length: 200 }, (_, i) => i).filter((i) => builtIn(i) === shows);
+  expect({ date: by(Shows.Date), time: by(Shows.Time), both: by(Shows.DateTime), elapsed: by(Shows.Elapsed), either: by(Shows.Either) }).toEqual({ date: [14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58, 71, 72, 73, 74, 81], time: [18, 19, 20, 21, 32, 33, 45, 47, 75, 76, 78, 80], both: [22, 77], elapsed: [46, 79], either: [34, 35, 52, 53, 55, 56] });
 });
 
 describe("the text of a number", () => {
-  const { Date: D, DateTime: DT, Time: T, Elapsed: E } = Shows;
+  const { Date: D, DateTime: DT, Time: T, Elapsed: E, Either: X } = Shows;
   it.each<[string, number, Shows, boolean, string | number]>([
     ["a day", 46_381, D, false, "2026-12-25"],
     ["a day and a time", 46_381.4375, DT, false, "2026-12-25T10:30:00"],
@@ -28,6 +31,11 @@ describe("the text of a number", () => {
     ["a time of the day", 0.4375, T, false, "10:30:00"],
     ["with a day that the format does not show", 46_381.4375, T, false, "2026-12-25T10:30:00"],
     ["elapsed", 1.5, E, false, 1.5],
+    ["a day, by a format that is a date or a time", 46_381, X, false, "2026-12-25"],
+    ["a time by the same one", 0.4375, X, false, "10:30:00"],
+    ["both by it", 46_381.4375, X, false, "2026-12-25T10:30:00"],
+    ["midnight by it", 0, X, false, "00:00:00"],
+    ["a time by it, from 1904", 0.4375, X, true, "10:30:00"],
     ["the first day of 1900", 1, D, false, "1900-01-01"],
     ["28 February 1900", 59, D, false, "1900-02-28"],
     ["Excel's 29 February 1900, which was not", 60, D, false, 60],
@@ -78,7 +86,35 @@ describe("in a file", () => {
     const iso = texts.map((t, i) => `<c r="${String.fromCharCode(65 + i)}1" t="d"><v>${t}</v></c>`).join("");
     expect(await row(iso)).toEqual(["2026-12-25", "2026-12-25T10:30:00", "2026-12-25T10:30:00", "2026-12-25T10:30:00", "10:30:00", "1850-02-03", "1900-02-28", "1900-03-01"]);
     expect((await row(iso, {}, { dates: "number" }))!.toSpliced(5, 1)).toEqual([46_381, 46_381.4375, 46_381.4375, 46_381.4375, 0.4375, 59, 61]);
-    expect(isoDate("1904-01-02", true, true)).toBe(1);
+    expect(isoDate("1904-01-02", Shows.Number, true, "number")).toBe(1);
     for (const t of ["2026-02-30", "2026-13-01", "25/12/2026", "2026-12-25T25:00", "x"]) await expect(row(`<c r="A1" t="d"><v>${t}</v></c>`), t).rejects.toMatchObject({ code: "XlsxInvalid" });
+  });
+
+  it.each<[string, Shows, string | number]>([
+    ["2026-12-25T00:00:00", Shows.Date, "2026-12-25"],
+    ["2026-12-25", Shows.DateTime, "2026-12-25T00:00:00"],
+    ["2026-12-25T10:30", Shows.Date, "2026-12-25T10:30:00"],
+    ["1899-12-31T10:30:00", Shows.Time, "10:30:00"],
+    ["10:30", Shows.Time, "10:30:00"],
+    ["2026-12-25T00:00:00", Shows.Either, "2026-12-25"],
+    ["1900-01-01T12:00:00", Shows.Elapsed, 1.5],
+    // No number is one of these days, or shows it: the text stays.
+    ["1850-02-03", Shows.DateTime, "1850-02-03"],
+    ["10:30", Shows.Date, "10:30:00"],
+    ["2026-12-25T00:00:00", Shows.Number, "2026-12-25T00:00:00"],
+    // The last second there is.
+    ["9999-12-31T23:59:59.7", Shows.Number, "9999-12-31T23:59:59"],
+    ["9999-12-31T23:59:59.7", Shows.DateTime, "9999-12-31T23:59:59"],
+  ])("%s by the cell's format (%s) as the same date in a number", (text, shows, is) => {
+    expect(isoDate(text, shows, false, "text")).toBe(is);
+  });
+
+  it("the formats of cells are those in `<numFmts>`, not those of conditional formatting", async () => {
+    const book = (own: string, id: number, dxf: string) => ({ stylesXml: `<styleSheet><numFmts>${own}</numFmts><cellXfs><xf numFmtId="${id}"/></cellXfs><dxfs><dxf><numFmt numFmtId="${id}" formatCode="${dxf}"/></dxf></dxfs></styleSheet>` });
+    const of = async (value: number, ...b: Parameters<typeof book>) => (await row(`<c r="A1" s="0"><v>${value}</v></c>`, book(...b)))![0];
+    // Both number theirs from 164.
+    expect(await of(46_381, `<numFmt numFmtId="164" formatCode="dd/mm/yyyy"/>`, 164, "0.00%")).toBe("2026-12-25");
+    expect(await of(12.5, `<numFmt numFmtId="164" formatCode="0.00"/>`, 164, "dd/mm/yyyy")).toBe(12.5);
+    expect([await of(46_381, "", 14, "0.00"), await of(0.4375, "", 20, "0.00"), await of(0.4375, "", 19, "0.00")]).toEqual(["2026-12-25", "10:30:00", "10:30:00"]);
   });
 });

@@ -185,7 +185,7 @@ export class SheetXml implements Handler {
       cell = { error: own(unescape(value)) };
       size += Buffer.byteLength(cell.error);
     } else if (type === "d") {
-      const date = isoDate(value, this.book.dates === "number", this.book.from1904);
+      const date = isoDate(value, this.shows, this.book.from1904, this.book.dates);
       if (date === undefined) throw this.bad("a date is not one");
       cell = date;
     } else throw this.bad("a cell's type is unknown");

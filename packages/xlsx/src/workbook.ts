@@ -124,23 +124,26 @@ export async function readWorkbook(zip: Zip, take: (p: Part) => Part): Promise<W
   return { sheets, from1904, strings: only("sharedStrings"), styles: only("styles") };
 }
 
-/** What each cell format (`s="3"`) shows. */
+/**
+ * What each cell format (`s="3"`) shows. Only the formats in `<numFmts>` are the cells': those of a `<dxf>` (conditional
+ * formatting, tables) have numbers of their own, which some programs start at 164 too.
+ */
 export async function readStyles(zip: Zip, part: Part): Promise<Shows[]> {
   const formats = new Map<number, Shows>();
   const cells: number[] = [];
-  let inside = false;
+  let inside = "";
   await parse(zip, part, {
     open(name, attrs) {
-      if (name === "cellXfs") inside = true;
-      else if (name === "numFmt") {
+      if (name === "cellXfs" || name === "numFmts") inside = name;
+      else if (name === "numFmt" && inside === "numFmts") {
         const code = attr(attrs, "formatCode") ?? "";
         if (code.length > MAX_CODE) throw invalid("a number format is too long", part.name);
         formats.set(Number(attr(attrs, "numFmtId") ?? 0), showsOf(code));
         if (formats.size > MAX_FORMATS) throw tooLarge("numberFormats", MAX_FORMATS);
-      } else if (name === "xf" && inside && cells.push(Number(attr(attrs, "numFmtId") ?? 0)) > MAX_FORMATS) throw tooLarge("cellFormats", MAX_FORMATS);
+      } else if (name === "xf" && inside === "cellXfs" && cells.push(Number(attr(attrs, "numFmtId") ?? 0)) > MAX_FORMATS) throw tooLarge("cellFormats", MAX_FORMATS);
     },
     close(name) {
-      if (name === "cellXfs") inside = false;
+      if (name === inside) inside = "";
     },
     text() {},
   });
