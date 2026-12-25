@@ -4,7 +4,7 @@
 // (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
-import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
+import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, parseFileKey, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
 import type { FileId } from "@freecorps/ember-values";
 
 export const STORAGE_ORIGIN = "http://ember.test";
@@ -259,17 +259,21 @@ export async function serveStorage(
     const obj = o.bucket.objects.get(t.row.key);
     if (!obj) return fail(409, "not_uploaded", "the object has not been uploaded yet");
     const sha = await sha256Hex(obj.bytes);
-    if (t.row.sha256 && sha !== t.row.sha256) {
-      o.bucket.objects.delete(t.row.key);
-      t.driver.transaction(() => t.files.markFailed(id, o.now()));
-      return fail(400, "checksum_mismatch", "the uploaded content does not match its sha256");
-    }
     const key = fileKey(shard, sha);
+    const refused = (code: string, message: string) => {
+      // As the runtime: an object at its content-addressed key may be another file's, so it is for the shard's GC.
+      if (parseFileKey(t.row.key)?.kind !== "f") o.bucket.objects.delete(t.row.key);
+      t.driver.transaction(() => t.files.markFailed(id, o.now()));
+      collectFiles(t.driver, shard, o.bucket, o.now());
+      return fail(400, code, message);
+    };
+    if (t.row.size !== null && obj.bytes.byteLength !== t.row.size) return refused("size_mismatch", `uploaded ${obj.bytes.byteLength} bytes, expected ${t.row.size}`);
+    if (t.row.sha256 && sha !== t.row.sha256) return refused("checksum_mismatch", "the uploaded content does not match its sha256");
     if (key !== t.row.key) {
       if (!o.bucket.objects.has(key)) o.bucket.objects.set(key, obj);
       o.bucket.objects.delete(t.row.key);
     }
-    const ready = t.driver.transaction(() => t.files.markReady(id, { size: obj.bytes.byteLength, etag: null, sha256: sha, key }, o.now()));
+    const ready = t.driver.transaction(() => t.files.markReady(id, { size: obj.bytes.byteLength, etag: null, sha256: sha, key, contentType: obj.contentType }, o.now()));
     return json({ ok: true, file: fileMetadata(ready) });
   }
 

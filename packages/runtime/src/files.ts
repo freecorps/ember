@@ -97,7 +97,7 @@ export type FileResult<T> = { ok: true; value: T } | { ok: false; code: string; 
 /** The Shard DO's file RPCs (runtime/src/shard.ts). */
 export interface FileRpc {
   fileUploadTarget(shard: string, id: string, token: string | null): Promise<FileResult<FileRow>>;
-  fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string }): Promise<FileResult<FileRow>>;
+  fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }): Promise<FileResult<FileRow>>;
   fileFail(shard: string, id: string): Promise<void>;
   filesByKey(shard: string, key: string): Promise<FileRow[]>;
   fileMeta(shard: string, id: string): Promise<FileRow | null>;
@@ -278,17 +278,20 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   if (row.state !== "pending") return { ok: false, status: 409, code: "upload_failed", message: `upload ${id} is ${row.state}` };
   const head = await bucket.head(row.key);
   if (!head) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
+  const kind = parseFileKey(row.key)?.kind;
   const reject = async (code: string, message: string): Promise<ConfirmResult> => {
-    await bucket.delete(row.key);
+    // A `t/` object is this upload's alone. An `f/` one is of every file with that content: only the shard can tell that no
+    // row names it, so its GC deletes it (`gcBegin`; `fileFail` makes this row due at once).
+    if (kind !== "f") await bucket.delete(row.key);
     await rpc.fileFail(shard, id);
     return { ok: false, status: 400, code, message };
   };
   if (row.size !== null && head.size !== row.size) return reject("size_mismatch", `uploaded ${head.size} bytes, expected ${row.size}`);
-  const kind = parseFileKey(row.key)?.kind;
+  const contentType = head.httpMetadata?.contentType ? { contentType: head.httpMetadata.contentType } : {};
   if (kind === "f") {
     const sha = checksumHex(head) ?? (await hashObject(bucket, row.key));
     if (sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
-    const r = await rpc.fileReady(shard, id, { size: head.size, etag: head.etag });
+    const r = await rpc.fileReady(shard, id, { size: head.size, etag: head.etag, ...contentType });
     return r.ok ? { ok: true, file: metaOf(r.value) } : { ok: false, status: 503, code: r.code, message: r.message };
   }
   // R2's own checksum when the upload carried one; else a small object is read once (hashed and copied from memory).
@@ -317,7 +320,7 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
       target = await bucket.put(final, src.body, { httpMetadata: head.httpMetadata ?? {}, sha256: sha });
     }
   }
-  const r = await rpc.fileReady(shard, id, { size: head.size, etag: target?.etag ?? head.etag, sha256: sha, key: final });
+  const r = await rpc.fileReady(shard, id, { size: head.size, etag: target?.etag ?? head.etag, sha256: sha, key: final, ...contentType });
   if (!r.ok) return { ok: false, status: 503, code: r.code, message: r.message };
   // The `final` object seen above may have been an orphan that a GC turn or the orphan sweep deleted before the row
   // existed (`fileReady` is refused only while their tombstone is there). The row protects it from now on: copy again.

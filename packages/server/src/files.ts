@@ -274,6 +274,7 @@ const MEDIA_TYPE = /^([\w!#$&^.+-]+\/[\w!#$&^.+-]+)(?:[ \t]*;[ \t]*[\w!#$&^.+-]+
 const SCRIPT_TYPE = /^(?:text|application)\/(?:x-)?(?:java|ecma|j|live)script[\d.]*$/;
 /** What a header's value cannot carry. */
 const NOT_IN_A_HEADER = /[^\t\x20-\x7e\x80-\xff]/;
+const isType = (x: unknown): x is string => typeof x === "string" && x.length <= 255 && !NOT_IN_A_HEADER.test(x);
 
 /** For every answer of a route that serves stored files, errors included. `media-src`: a video or a sound opened by its URL. */
 export const STORED_FILE_POLICY: Readonly<Record<string, string>> = Object.freeze({
@@ -756,15 +757,16 @@ export class FileStore {
       throw err("StorageError", "the object is being garbage collected; retry shortly");
   }
 
-  markReady(id: string, info: { size: number; etag: string | null; sha256?: string; key?: string }, now: number): FileRow {
+  /** `info.contentType`: the type that the upload was sent with, for a ticket that has none (the object is shared by content, and has one type). */
+  markReady(id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }, now: number): FileRow {
     const cur = this.get(id);
     if (!cur) throw err("FileNotFound", `File ${id} not found`);
     if (cur.state !== "pending") return cur;
     this.notBeingDeleted(info.key ?? cur.key);
     const updated = this.write(
-      `UPDATE ${q(FILES_TABLE)} SET "state" = 'ready', "size" = ?, "etag" = ?, "sha256" = coalesce(?, "sha256"), "key" = coalesce(?, "key"), "updated_at" = ?, "zero_since" = CASE WHEN "refcount" = 0 AND "zero_since" > 0 THEN ? ELSE "zero_since" END WHERE "id" = ? AND "state" = 'pending' RETURNING *`,
+      `UPDATE ${q(FILES_TABLE)} SET "state" = 'ready', "size" = ?, "etag" = ?, "sha256" = coalesce(?, "sha256"), "key" = coalesce(?, "key"), "content_type" = coalesce("content_type", ?), "updated_at" = ?, "zero_since" = CASE WHEN "refcount" = 0 AND "zero_since" > 0 THEN ? ELSE "zero_since" END WHERE "id" = ? AND "state" = 'pending' RETURNING *`,
       // The grace period of an unreferenced upload starts when it is confirmed, so the client has time to reference it.
-      info.size, info.etag, info.sha256 ?? null, info.key ?? null, now, now, id,
+      info.size, info.etag, info.sha256 ?? null, info.key ?? null, isType(info.contentType) ? info.contentType : null, now, now, id,
     )[0];
     return updated ? toRow(updated) : this.get(id)!;
   }
@@ -1021,7 +1023,7 @@ function checkUploadOptions(o: UploadOptions): UploadOptions {
   if (typeof o !== "object" || o === null) throw err("ValidationError", "generateUploadUrl: options must be an object");
   const out: UploadOptions = {};
   if (o.contentType !== undefined) {
-    if (typeof o.contentType !== "string" || o.contentType.length > 255 || NOT_IN_A_HEADER.test(o.contentType)) throw err("ValidationError", "generateUploadUrl: bad contentType");
+    if (!isType(o.contentType)) throw err("ValidationError", "generateUploadUrl: bad contentType");
     out.contentType = o.contentType;
   }
   if (o.size !== undefined) {
