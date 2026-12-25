@@ -192,6 +192,17 @@ describe("useBetterAuthToken", () => {
     expect(await last().fetchToken()).toBe("h.e30.s");
   });
 
+  it("a page's token that does not say its session takes the next one, whatever session that names", async () => {
+    const payload = btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=/g, "");
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: `h.${payload}.s` }));
+    expect([last().isAuthenticated, last().sessionId]).toEqual([true, undefined]);
+    const next = jwt("s1");
+    auth.answers.push(() => ({ data: { token: next } }));
+    expect(await last().fetchToken({ fresh: true })).toBe(next);
+    expect(auth.notify).not.toHaveBeenCalled();
+  });
+
   it("a session does not wait for the token that another one asked for", async () => {
     const auth = fake(session("s1"));
     render(createElement(Probe, { auth: auth.client }));
