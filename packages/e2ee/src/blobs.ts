@@ -31,7 +31,7 @@
  */
 import { EmberError, type PendingMutationRecord, type PendingStorage } from "@freecorps/ember-client";
 import { sealedBodyId } from "@freecorps/ember-server";
-import { bodyBytes, bodyDescriptor as descriptor, bodyId as idOf, fitsRef, isBodyRef, openSealedBody, sealBody, type E2eeBodyDescriptor, type E2eeBodySealed } from "./body-core.ts";
+import { bodyBytes, bodyDescriptor as descriptor, bodyId as idOf, believed, fitsRef, isBodyRef, isContent, openSealedBody, sealBody, type E2eeBodyDescriptor, type E2eeBodySealed } from "./body-core.ts";
 import type { E2eeClient } from "./client-plugin.ts";
 import { copy, zeroize } from "./crypto/bytes.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
@@ -116,17 +116,18 @@ export class E2eeBlobs {
     return args;
   };
 
-  /** @internal The value of each body in a document just opened (`doc`, changed in place; `x`: the document as it came). */
-  merge(doc: Obj, x: Obj, fields: Obj, named: Record<string, string> | undefined, bodies: Bodies): void {
+  /** @internal The value of each body in a document just opened (`doc`, changed in place; `x`: the document as it came; `env`: under what it was sealed). */
+  merge(doc: Obj, x: Obj, fields: Obj, named: Record<string, string> | undefined, bodies: Bodies, env: E2eeBodySealed): void {
     for (const k of Object.keys(bodies)) {
       const ref = x[k];
       const inside = own(fields, k);
-      if ((inside === undefined || inside === null) && ref === undefined) continue;
+      // (Content: sealed while the field was a `v.string()` or `v.bytes()`. It is shown as it is.)
+      if ((inside === undefined || inside === null || isContent(inside)) && ref === undefined) continue;
       const d = descriptor(inside);
       // A reference without a descriptor, a descriptor without its reference (never shown as "no body"), or another shape.
       if (!d || !fitsRef(d, ref)) throw invalidEnvelope("shape");
       const { v: _v, ...rest } = d;
-      const body: E2eeBody = { id: ref.id, ...rest, ...(own(named, k) === idOf(d.fid) ? {} : { resend: true }) };
+      const body: E2eeBody = { id: ref.id, ...rest, sealed: believed(d.sealed, env), ...(own(named, k) === idOf(d.fid) ? {} : { resend: true }) };
       doc[k] = Object.freeze(body);
     }
   }
@@ -154,7 +155,7 @@ export class E2eeBlobs {
       let part: Promise<Part>;
       let fresh: { size: number; text: boolean } | undefined;
       const known = isObj(x) && typeof x.pending === "string" ? this.pending.get(x.pending) : undefined;
-      if (typeof x === "string" || x instanceof Uint8Array) {
+      if (isContent(x)) {
         const plain = bodyBytes(x);
         fresh = { size: plain.length, text: typeof x === "string" };
         part = sealBody(plain, fresh.text, as, provider);
@@ -334,10 +335,15 @@ export type OpenBodyOptions = { fetch?: typeof fetch; signal?: AbortSignal; prov
  * (`ctx.blobs.url`, from a query that takes the document's id). `body`: the document's field (`doc.body`), which has the key;
  * a value without one (a document in clear, a pending body) is refused before anything is fetched. The whole body is read and
  * checked: anything else than what was sealed is `E2eeDecryptFailed { stage: "file" }`.
+ *
+ * A document that was sealed before its field became a `v.blob()` has the content itself in `doc.body`, and no body to fetch: it is
+ * given back, whatever `source` is (`null`: the document has no body, and any other `doc.body` is refused).
  */
-export async function openBody(source: Uint8Array | string | URL, body: unknown, o: OpenBodyOptions = {}): Promise<string | Uint8Array> {
+export async function openBody(source: Uint8Array | string | URL | null, body: unknown, o: OpenBodyOptions = {}): Promise<string | Uint8Array> {
+  if (isContent(body)) return body;
   const given = descriptor(body);
   if (!given) throw invalidInput("file", "format");
+  if (source === null) throw invalidInput("url", "type");
   // (A lock while it is fetched zeroizes the document's.)
   const d = copyOf(given);
   try {

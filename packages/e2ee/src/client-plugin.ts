@@ -984,7 +984,7 @@ export class E2eeClient {
     const chainGen = e.historical ?? this.session?.chainGen;
     if (this.verify && this.verify({ table: e.table, doc: rest, fields: e.fields, encrypted: true, scope: e.scope, epoch: e.epoch, ...(chainGen !== undefined ? { chainGen } : {}), currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf(chainGen) }) === false) return OMIT;
     const out = { ...rest, ...e.fields };
-    if (bodies) this.blobs!.merge(out, x, e.fields, env.bodies, bodies);
+    if (bodies) this.blobs!.merge(out, x, e.fields, env.bodies, bodies, { ...e, chainGen: chainGen! });
     const provenance = this.provenance(e);
     INTERNAL.set(out, {
       meta: Object.freeze({ encrypted: true, mode: e.wkm === "scope-aes-gcm" ? "e2ee" : "zero-access", table: e.table, scope: e.scope, epoch: e.epoch, wkm: e.wkm, provenance, verified: provenance === "member" }),
@@ -1422,7 +1422,7 @@ export class E2eeClient {
       throw invalidEnvelope("scope");
     }
     const out = { ...rest, ...opened.fields } as T;
-    if (t.bodies) this.blobs!.merge(out, rest, opened.fields, (_e2ee as Partial<E2eeEnvelope> | undefined)?.bodies, t.bodies);
+    if (t.bodies) this.blobs!.merge(out, rest, opened.fields, (_e2ee as Partial<E2eeEnvelope> | undefined)?.bodies, t.bodies, { ...opened, chainGen: this.session.chainGen, wkm: "scope-aes-gcm" });
     INTERNAL.set(out, { meta: Object.freeze({ encrypted: true, mode: "e2ee", table: input.item.table, scope: opened.scope, epoch: opened.epoch, provenance: "grant", verified: false }) });
     return out;
   }

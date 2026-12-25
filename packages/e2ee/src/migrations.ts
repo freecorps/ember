@@ -95,7 +95,7 @@ import { waitForKtCoverage } from "./kt/monitor.ts";
 import type { KtResult } from "./kt/verify.ts";
 import type { CryptoProvider } from "./crypto/provider.ts";
 import type { E2ee, E2eeComponentApi, E2eeGrantRow } from "./component.ts";
-import { bodyBytes, bodyDescriptor, bodyId, fitsRef, isBodyRef, openSealedBody, sealBody, type E2eeBodyDescriptor, type E2eeBodySealed } from "./body-core.ts";
+import { bodyBytes, bodyDescriptor, bodyId, believed, fitsRef, isBodyRef, isContent, openSealedBody, sealBody, type E2eeBodyDescriptor, type E2eeBodySealed } from "./body-core.ts";
 import { e2eeFileRefValidator, fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "./files.ts";
 
 // ------------------------------------------------------------------------------------------------ the contract
@@ -132,10 +132,11 @@ export type E2eeMigrationStatus = {
    * (a member removed, a rotation), so it started over from the start of the table as this pass.
    */
   forcedPass?: number;
-  /** The old bodies (`v.blob()`) that no document uses any more since this job wrote others: when they go, `ember e2ee status` says. */
+  /** The old bodies (`v.blob()`) that no document uses any more since this job, or an earlier one of its name, wrote others: when they go, `ember e2ee status` says. */
   bodiesReplaced?: number;
   /** The old bodies that another document still refers to: they stay, and with them their key, until that one is migrated as well. */
   bodiesHeld?: number;
+  /** Why it failed. Of a running job: what it waits for, or a document whose write was refused. */
   lastError?: string;
   createdAt: number;
   updatedAt: number;
@@ -153,6 +154,8 @@ export const E2EE_MIGRATION_LEASE_MS = 15 * 60_000;
 export const FILE_CHUNK_BYTES = 1 << 20;
 /** The bodies of `v.blob()` fields that one mutation writes (the engine's own limit): a batch is cut to it. */
 const BATCH_BODY_BYTES = 8 << 20;
+/** How long a batch waits when too many bodies are not copied to R2 yet: the Worker's, which seals it again, and at most the client's. */
+const BACKLOG_WAIT_MS = 30_000;
 /** The largest body that the engine takes (`BLOB_MAX_BYTES`), sealed or not. */
 const MAX_BODY_BYTES = 2 << 20;
 /**
@@ -744,6 +747,10 @@ function pageFit(page: readonly { doc: Record<string, unknown>; json: number }[]
   return page.length;
 }
 
+/** The bytes of a body that is written (`null`: it goes), or -1 when `x` is none. */
+const bytesOf = (x: unknown): number => (x === null ? 0 : typeof x === "string" ? utf8(x).length : x instanceof Uint8Array ? x.length : -1);
+const bodyBytesOf = (item: Pick<MigrationItem, "bodies">): number => Object.values(item.bodies ?? {}).reduce((n, x) => n + bytesOf(x), 0);
+
 /** The bodies of one document that a step writes: what the envelope names and holds of them, and what goes beside it. */
 class BodyWork {
   /** `_e2ee.bodies` of the new envelope. */
@@ -761,10 +768,13 @@ class BodyWork {
   ) {}
 
   /** The content of the clear body at `ref`, or the one that `d` opens. */
-  async content(k: string, ref: { id: string }, d?: E2eeBodyDescriptor): Promise<string | Uint8Array> {
+  async content(k: string, ref: { id: string; size: number }, d?: E2eeBodyDescriptor): Promise<string | Uint8Array> {
     const x = await this.read(ref.id);
     if (x === null) throw this.stop(k, "is missing");
-    if (!d) return x;
+    if (!d) {
+      if (bytesOf(x) !== ref.size) throw this.stop(k, "is not what readBody gave: it has another length, or is neither text nor bytes");
+      return x;
+    }
     if (d.key.length) this.keys.push(d.key);
     try {
       return await openSealedBody(x as Uint8Array, d, this.provider);
@@ -792,7 +802,7 @@ class BodyWork {
   }
 
   put(k: string, x: Uint8Array | string | null): void {
-    this.bytes += x === null ? 0 : typeof x === "string" ? utf8(x).length : x.length;
+    this.bytes += bytesOf(x);
     if (this.bytes > BATCH_BODY_BYTES) throw this.stop(k, `and the document's other ones have more than the ${BATCH_BODY_BYTES} bytes that one mutation writes`);
     this.wire[k] = x;
   }
@@ -816,8 +826,6 @@ async function sealClearBodies(t: E2eeClientTable, doc: Record<string, unknown>,
     if (isBodyRef(ref)) fields[k] = await bodies.seal(k, await bodies.content(k, ref), as);
   }
 }
-/** A body's content where its descriptor is expected: a payload from before the field was a `v.blob()`, or what a `reshape` made. */
-const isContent = (x: unknown): x is string | Uint8Array => typeof x === "string" || x instanceof Uint8Array;
 /** `lastError` for a body that stops a run (its field and document, no content). */
 const bodyError = (field: string, docId: string, why: string): string => `E2eeMigrationFailed: bodies: the body in ${field} of document ${docId} ${why}`;
 
@@ -850,7 +858,7 @@ export type E2eeMigrationsOptions = {
   audit?: { redactTable: unknown; scrubArchives: unknown; settlePending: unknown };
 };
 
-type Ctx = { db: unknown; blobs: { references(ref: unknown): number }; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
+type Ctx = { db: unknown; blobs: { references(ref: unknown): number; backlog(): { bytes: number; limit: number } }; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
 type ActionCtxLike = {
   shard: string;
   runQuery(fn: unknown, args?: unknown): Promise<unknown>;
@@ -935,11 +943,11 @@ export class E2eeMigrations {
   }
 
   /** The step of batch `seq` of `run`: only the step its predecessor's commit enqueued writes (one chain per job). */
-  private enqueue(ctx: Ctx, name: string, run: number, seq: number): void {
+  private enqueue(ctx: Ctx, name: string, run: number, seq: number, runAfter = 0): void {
     const fn = this.ref("step");
     const pool = this.options.pool as unknown as { enqueueAction(c: unknown, f: unknown, a: unknown, o?: unknown): unknown } | undefined;
-    if (pool) pool.enqueueAction(ctx, fn, { name, run, seq }, { retry: false });
-    else if (ctx.scheduler) ctx.scheduler.runAfter(0, fn, { name, run, seq });
+    if (pool) pool.enqueueAction(ctx, fn, { name, run, seq }, { retry: false, runAfter });
+    else if (ctx.scheduler) ctx.scheduler.runAfter(runAfter, fn, { name, run, seq });
     else throw migrationFailed("state");
   }
 
@@ -1355,18 +1363,32 @@ export class E2eeMigrations {
     const stale = side === "client" && (!a.head || !h || h.chainGen !== a.head.chainGen || h.seq !== a.head.seq || !same(a.head.hash, h.hash));
     // The runner (none: no `legacy_import` is taken as its own by the component's head check).
     const runner = side === "client" ? ctx.auth.getUserIdentity()?.subject : undefined;
+    // The bodies wait in the shard for their copy to R2, and past a limit every write of one is refused, the app's too: half of it is the
+    // app's. Nothing is written then, and the same batch comes again.
+    const size = stale ? 0 : (a.items as readonly MigrationItem[]).reduce((n, x) => n + bodyBytesOf(x), 0);
+    const { bytes, limit } = size ? ctx.blobs.backlog() : { bytes: 0, limit: 0 };
+    if (bytes && bytes + size > limit / 2) {
+      const waits = `${bytes} bytes of v.blob() bodies are not copied to R2 yet, and a migration adds none past ${limit / 2}, so that the app's own writes go on. It goes on by itself; if this stays, look for errors of the R2 bucket in the logs`;
+      const cp = ctx.runMutation(this.component.migrations.checkpoint, { name: a.name, run: a.run, processed: 0, changed: 0, conflicts: 0, waits }) as { ok: boolean; state: string };
+      if (side === "server") this.enqueue(ctx, a.name, a.run, st.batches, BACKLOG_WAIT_MS);
+      return { ...cp, results: [] as MigrationItemResult[], waits };
+    }
     const old = { replaced: 0, held: 0 };
+    let refused: string | undefined;
     const results = (a.items as readonly MigrationItem[]).map((item): MigrationItemResult => {
       if (stale) return "conflict";
       try {
         const r = ctx.runMutation(this.ref("applyOne"), { table: st.table, direction, item }) as Applied;
         old.replaced += r.replaced;
         old.held += r.held;
+        if (r.result === "refused") refused ??= `document ${item.id}`;
         return r.result;
       } catch (e) {
         // A CAS lost inside the grants' half; any other refusal (a stale epoch, PR 6; a document the engine no
         // longer accepts) is read again on the next pass.
-        if ((e as { code?: unknown }).code === "E2eeConflict") return "conflict";
+        const code = (e as { code?: unknown }).code;
+        if (code === "E2eeConflict") return "conflict";
+        refused ??= `document ${item.id}, ${typeof code === "string" ? code : "an error"}`;
         return "refused";
       }
     });
@@ -1385,6 +1407,7 @@ export class E2eeMigrations {
       processed: a.processed,
       changed,
       conflicts: retried,
+      ...(refused ? { refused } : {}),
       ...(old.replaced ? { bodiesReplaced: old.replaced } : {}),
       ...(old.held ? { bodiesHeld: old.held } : {}),
       dirty: changed + retried > 0 || stale,
@@ -1645,7 +1668,8 @@ export type ClientMigrationOptions = {
    * manifest's (`E2eeClientTable.blindIndexes`, PR 6); a table with none has every `_bi_*` cleared.
    */
   blindIndexes?: Readonly<Record<string, { field: string; normalize?: BlindIndexNormalization }>>;
-  onBatch?: (s: E2eeMigrationStatus & { written: number; retried: number; droppedGrants: number }) => void;
+  /** After each batch. `waits`: this one waits, and for what (then it comes again, without counting as a pass). */
+  onBatch?: (s: E2eeMigrationStatus & { written: number; retried: number; droppedGrants: number; waits?: string }) => void;
   provider?: CryptoProvider;
   now?: () => number;
 };
@@ -1927,10 +1951,13 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const scope = scopeOfDoc(t, d.doc, orgId, o.userScope);
     /** An envelope (or chunk) only an older generation's key opened: its provenance is that generation's. */
     let olderGen = false;
+    /** The generation whose key opened the last one. */
+    let openedAt = org.state.chainGen;
     const open = (doc: E2eeDocContext, envelope: unknown) =>
       anyGen(async (gen) => {
         const r = await openEnvelope({ doc, envelope, key: resolver(gen), expect: { scope, wkm: [...t.wkms] }, ...(o.provider ? { provider: o.provider } : {}) });
         if (gen !== org.state.chainGen) olderGen = true;
+        openedAt = gen;
         return r;
       });
     /** A file chunk under `hpke-*` (anyone with the public key seals one): the document's content is the server's. */
@@ -1994,14 +2021,14 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       o.provider,
     );
     /** The sealed bodies of an opened payload, by field, each with the row's reference to it. One without the other stops the run. */
-    const sealedBodies = (fields: Record<string, unknown>): Map<string, { d: E2eeBodyDescriptor; ref: { id: string } }> => {
-      const out = new Map<string, { d: E2eeBodyDescriptor; ref: { id: string } }>();
+    const sealedBodies = (fields: Record<string, unknown>): Map<string, { d: E2eeBodyDescriptor; ref: { id: string; size: number } }> => {
+      const out = new Map<string, { d: E2eeBodyDescriptor; ref: { id: string; size: number } }>();
       for (const k of Object.keys(t.bodies ?? {})) {
         const [x, ref] = [fields[k], d.doc[k]];
         if ((x === undefined || x === null || isContent(x)) && ref === undefined) continue;
         const it = bodyDescriptor(x);
         if (!it || !fitsRef(it, ref)) throw ((stopped ??= bodyError(k, d.id, "is not the one that the document's envelope opens")), migrationFailed("bodies"));
-        out.set(k, { d: it, ref });
+        out.set(k, { d: { ...it, sealed: believed(it.sealed, { chainGen: openedAt, scope, epoch: env!.epoch, wkm: env!.wkm }) }, ref });
       }
       return out;
     };
@@ -2056,7 +2083,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (o.direction === "rekey" && !forced && !servesRevoked(d) && env.epoch === currentEpoch && (await boundToCurrent(docCtx, env)) && !(await old((s) => s.epoch !== currentEpoch || (isPublicWkm(s.wkm) && !isPublicWkm(curWkm))))) return null;
     // The KEM of the key that sealed it: the current generation's only when that key is the one it is bound to (after
     // a reset an older generation's X25519 epoch can share its number with the current X-Wing one).
-    if (o.direction === "upgrade-pq" && !(curWkm === "hpke-x25519" || (curWkm === "scope-aes-gcm" && (epochKem(env.scope, env.epoch) === "x25519" || !(await boundToCurrent(docCtx, env))))) && !(await old((s) => s.wkm === "hpke-x25519" || (s.wkm === "scope-aes-gcm" && epochKem(s.scope, s.epoch) === "x25519")))) return null;
+    if (o.direction === "upgrade-pq" && !(curWkm === "hpke-x25519" || (curWkm === "scope-aes-gcm" && (epochKem(env.scope, env.epoch) === "x25519" || !(await boundToCurrent(docCtx, env))))) && !(await old((s) => s.wkm === "hpke-x25519" || (s.wkm === "scope-aes-gcm" && epochKem(s.scope, s.epoch) !== "x-wing")))) return null;
     // Already under this field list: done, unless a file in it no longer fits its position (same names, a `v.file()`
     // that became an `E2eeFileRef`): then only the files are converted (the app's `reshape` already ran on it).
     const sameFields = o.direction === "reshape-fields" && env.fv === fv;
@@ -2489,7 +2516,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       const w = works[i];
       if (!w) continue;
       bytes += utf8(encodeJson(w.item)).length;
-      for (const x of Object.values(w.item.bodies ?? {})) bodies += x === null ? 0 : typeof x === "string" ? utf8(x).length : x.length;
+      bodies += bodyBytesOf(w.item);
       if (bytes <= sendMax && bodies <= BATCH_BODY_BYTES) continue;
       if (works.slice(0, i).some((x) => x)) return i;
       // One document alone.
@@ -2561,9 +2588,15 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // the component compares with the head earlier batches were judged under: this batch's own imports (each one
     // extended the runner's head, so no other link sits among them) never count as the chain moving. `seq`: the batch
     // the job is at (a duplicate or delayed submission of this run writes nothing, `commitBatch`).
-    let r: { ok: boolean; state: string; results: MigrationItemResult[] };
+    let r: { ok: boolean; state: string; results: MigrationItemResult[]; waits?: string };
     try {
-      r = (await o.transport.mutation(fn("apply"), { name: st.name, run, seq: st.batches, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, head, judgedHead: judged, ...(all && o.direction === "rekey" ? { forced: true } : {}) })) as typeof r;
+      for (let ms = 250; ; ms = Math.min(ms * 2, BACKLOG_WAIT_MS)) {
+        r = (await o.transport.mutation(fn("apply"), { name: st.name, run, seq: st.batches, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, head, judgedHead: judged, ...(all && o.direction === "rekey" ? { forced: true } : {}) })) as typeof r;
+        // Too many bodies wait for their copy to R2: the same batch again (its `legacy_import`s are in the chain already).
+        if (!r.waits || o.signal?.aborted) break;
+        if (ms === 250) o.onBatch?.({ ...(await statusNow()), written: 0, retried: 0, droppedGrants: 0, waits: r.waits });
+        await sleep(ms);
+      }
     } catch (e) {
       // No answer: what was committed keeps its files (the store refuses to delete a referenced one).
       await discard(made.keys());
@@ -2574,6 +2607,11 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
         continue;
       }
       throw e;
+    }
+    if (r.waits) {
+      // (Aborted.)
+      await discard(made.keys());
+      continue;
     }
     // Only the documents written keep the files written for them.
     await discard(todo.flatMap((w, i) => (r.results[i] === "ok" ? [] : [w.item.id])));

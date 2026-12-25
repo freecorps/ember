@@ -2658,7 +2658,7 @@ class EngineImpl implements Engine {
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
       storage: this.mutationStorage(st, filesExec),
-      blobs: { ...this.blobReader(st), references: (ref) => (alive(st.tx), new BlobBodies(st.tx.exec, this.storageOpts).references(ref)) } satisfies MutationBlobs,
+      blobs: { ...this.blobReader(st), references: (ref) => (alive(st.tx), new BlobBodies(st.tx.exec, this.storageOpts).references(ref)), backlog: () => new BlobBodies((s, ...p) => this.driver.exec(s, ...p).rows, this.storageOpts, this.blobBacklog).backlogSize() } satisfies MutationBlobs,
       tokens: { mint: (options: TokenMintOptions) => this.mintToken(scope, st, options) },
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);

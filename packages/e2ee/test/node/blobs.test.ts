@@ -1,13 +1,14 @@
 // Sealed bodies on the client (docs/design/blob-fields.md §10): what is sent, what a document gives, what an edit keeps, and
 // what a server that changes its rows gets for it. The engine's half: packages/server/test/blobs-e2ee.test.ts.
 import { describe, expect, it } from "vitest";
+import { makeIdMicros } from "@freecorps/ember-server";
 import { encodeJsonStable } from "@freecorps/ember-values";
 import { unsafeRef } from "@freecorps/ember-client";
 import { openBody, type E2eeBody } from "../../src/blobs.ts";
 import { e2eeClient, e2eeMeta } from "../../src/client-plugin.ts";
 import { aesGcmEncrypt, encodeAad, hkdfExpand, hkdfExtract, randomBytes } from "../../src/crypto/index.ts";
 import { utf8 } from "../../src/crypto/bytes.ts";
-import { unwrapDek } from "../../src/envelope-crypto.ts";
+import { sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
 import { sealFileBytes } from "../../src/files.ts";
 import { createBackup, memoryBackupSink, resealRow, restoreBackup, type BackupOpenBody, type BackupRow } from "../../src/backup.ts";
 import { createGrant } from "../../src/grants.ts";
@@ -298,6 +299,34 @@ describe("a server that changes its rows", () => {
     c.close();
   });
 
+  it("a document from before the field was a `v.blob()`: the list opens, `openBody` gives its text, and an edit makes it a body", async () => {
+    const t = blobWorld();
+    const { c, list, get } = t.user();
+    await c.mutation(api.pages.add, { title: "new", body: HTML });
+    const key = { wkm: "scope-aes-gcm" as const, scopeKey: deriveScopeKeys(t.w.secrets.get("org:acme")!, "x25519", t.w.ref("org:acme", 1)).scopeKey };
+    const old = async (id: string, fields: Record<string, unknown>) => {
+      t.engine.runMutation("pages:add", { id, _e2ee: await sealEnvelope({ doc: { shard: SHARD, table: "pages", docId: id }, scope: "org:acme", epoch: 1, key, fields }) });
+      return id;
+    };
+    const [text, bytes, other] = [1, 2, 3].map((n) => makeIdMicros("pages", Date.now() * 1000 + n, Math.random)) as [string, string, string];
+    await old(text, { title: "old", body: "text", maybe: "" });
+    await old(bytes, { title: "older", body: utf8("bytes") });
+    expect((await list()).map((p) => p.title).sort()).toEqual(["new", "old", "older"]);
+    const doc = await get(text);
+    expect([doc.body, doc.maybe, t.raw(text).body]).toEqual(["text", "", undefined]);
+    expect([await openBody(null, doc.body), await openBody("https://x.test/none", (await get(bytes)).body)]).toEqual(["text", utf8("bytes")]);
+    // Without a body, and with the one of another document, `null` for the URL is an error.
+    for (const body of [undefined, (await list()).find((p) => p.title === "new")!.body]) expect(await codeOf(openBody(null, body))).toBe("E2eeInvalidInput");
+    await c.mutation(api.pages.edit, { id: text, title: "edited", body: doc.body });
+    const now = await get(text);
+    expect([now.title, await openBody(t.bytes(now.body.id), now.body), now.maybe]).toEqual(["edited", "text", undefined]);
+    // A server that puts a reference beside such a text, and a value that never was a content, are still errors.
+    expect(await codeOf(t.open(t.user().e2ee, { ...t.raw(bytes), body: t.raw(text).body }))).toBe("E2eeInvalidEnvelope");
+    await old(other, { title: "x", body: 5 });
+    expect(await codeOf(list())).toBe("E2eeInvalidEnvelope");
+    c.close();
+  });
+
   it("another id opens nothing else: the bytes of another body are an error", async () => {
     const t = blobWorld();
     const { c, e2ee } = t.user();
@@ -503,6 +532,29 @@ describe("`.ember-backup`", () => {
     // `bodies` that names no content; a value that only looks like a reference stays as it is.
     for (const bodies of [["title"], ["body"], ["none"], ["body", "body"], "body"]) await expect(add({ id: one._id, fields: { title: 1, body: null }, bodies } as never)).rejects.toMatchObject({ code: "E2eeInvalidInput", data: { what: "entry", reason: "format" } });
     await add({ id: one._id, fields: { title: "a", body: { id: "shoe", size: 42 } } });
+    c.close();
+  });
+
+  it("a `v.blob()` in an array, an object or a record is refused with its path; a `v.file()` with its size is none", async () => {
+    const t = blobWorld();
+    const { c, get } = t.user();
+    const one = await get(await c.mutation(api.pages.add, { title: "a", body: HTML }));
+    const add = async (fields: Record<string, unknown>, o: Partial<BackupRow> = {}) => (await create(t)).addRows("mails", [{ id: "m1", fields, ...o }], { openBody: () => HTML });
+    const clear = { id: `_storage_${"0".repeat(26)}`, size: 3 };
+    const values = { sealed: one.body, clear, pending: { pending: "p1", size: 3, text: true } };
+    for (const x of Object.values(values)) {
+      for (const [fields, path] of [
+        [{ parts: [{ name: "text", data: "in the row" }, { name: "html", data: x }] }, "parts[1].data"],
+        [{ by: { a: x } }, "by.a"],
+        [{ list: [null, x] }, "list[1]"],
+        [{ deep: { a: [{ b: { c: x } }] } }, "deep.a[0].b.c"],
+      ] as const)
+        await expect(add(fields)).rejects.toMatchObject({ code: "ValidationError", message: expect.stringMatching(`e2ee: ${path} of m1 is a v.blob() inside another value`.replace(/[[\]().]/g, "\\$&")) });
+    }
+    // The file's bytes are in the backup under its id, or the reader refuses the backup.
+    await add({ attachments: [{ id: clear.id, size: 3 }], cover: clear }, { files: [clear.id] });
+    await expect(add({ attachments: [{ id: clear.id, size: 3 }] }, { files: [`_storage_${"1".repeat(26)}`] })).rejects.toMatchObject({ code: "ValidationError" });
+    await add({ bytes: [new Uint8Array(3)], more: { id: "shoe", size: 1 } });
     c.close();
   });
 });

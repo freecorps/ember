@@ -1,9 +1,11 @@
 // `ember e2ee migrate` on a table with encrypted `v.blob()` fields (docs/design/blob-fields.md §10.8): each direction seals or opens
 // the bodies with their envelopes, on the real engine, whose checks decide what is written.
 import { createHash } from "node:crypto";
-import { makeIdMicros } from "@freecorps/ember-server";
+import { BlobBodies, e2eeClientManifest, makeIdMicros } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { e2eeBlobs, type E2eeBody } from "../../src/blobs.ts";
+import { e2eeClient } from "../../src/client-plugin.ts";
 import { bodyDescriptor, bodyId, openSealedBody, sealBody, type E2eeBodyDescriptor, type E2eeBodySealed } from "../../src/body-core.ts";
 import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
@@ -162,6 +164,12 @@ describe("encrypt and decrypt", () => {
     const t = w.transport();
     await expect(migrate(w, "encrypt", { transport: { ...t, action: async (fn, a) => (fn === "mig:readBody" ? null : t.action(fn, a)) } })).rejects.toMatchObject({ data: { reason: "bodies" } });
     expect((await status(w, "encrypt")).lastError).toBe(`E2eeMigrationFailed: bodies: the body in body of document ${id} is missing`);
+    // An app's own `readBody` that gives something else: the content is not replaced by it.
+    for (const other of [5, undefined, "xy", "", new Uint8Array(2), { size: 1 }, ["x"]]) {
+      await expect(migrate(w, "encrypt", { transport: { ...t, action: async (fn, a) => (fn === "mig:readBody" ? other : t.action(fn, a)) } })).rejects.toMatchObject({ data: { reason: "bodies" } });
+      expect((await status(w, "encrypt")).lastError).toBe(`E2eeMigrationFailed: bodies: the body in body of document ${id} is not what readBody gave: it has another length, or is neither text nor bytes`);
+    }
+    expect(await read(w, (await get(w, id)).body!.id)).toBe("x");
   });
 
   it("a connection that takes 1 MiB: smaller batches, and a document too large for it is named with the way to go on", async () => {
@@ -213,8 +221,48 @@ describe("rekey, upgrade-pq and reseal-scope go by the body, not only by the env
     const sealed = (await read(w, after.body!.id)) as Uint8Array;
     await expect(openSealedBody(sealed, old)).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
     expect(await openSealedBody((await read(w, before.body!.id)) as Uint8Array, old)).toBe("secret");
-    // Nothing is left to do.
-    expect(await migrate(w, "rekey")).toMatchObject({ state: "done", changed: 0 });
+    // Nothing is left to do. The job still has the old bodies of the run before: they are there, and `status` says when they go.
+    expect(await migrate(w, "rekey")).toMatchObject({ state: "done", changed: 0, bodiesReplaced: 2 });
+    expect((await status(w, "rekey")).bodiesReplaced).toBe(2);
+  });
+
+  it("a member wrote a later epoch in the body's descriptor: an edit does not pass it on, and `rekey` gives the body a new key", async () => {
+    const w = await world();
+    const c = e2eeClient({ manifest: e2eeClientManifest(w.schema.manifest.tables as never, [{ name: "pages:patch", e2ee: { table: "pages", fields: ["title", "body", "maybe"], id: "id" } }] as never), blobs: e2eeBlobs() });
+    const read1 = async (id: string) => ((await c.decode(await get(w, id), { kind: "query", fn: "pages:get", shard: "org:acme" })) as { title: string; body: E2eeBody }).body;
+    // Under epoch 1: a seal that claims epoch 2, another scope of the org (where a page could move to), and generation 2.
+    const ids: string[] = [];
+    for (const lie of [{ epoch: 2 }, { scope: "project:x", epoch: 2 }, { chainGen: 2 }]) {
+      const id = newId();
+      const { d, bytes } = await sealBody(new TextEncoder().encode("secret") as never, true, { chainGen: 1, scope: "org:acme", epoch: 1, wkm: "scope-aes-gcm", ...lie });
+      ids.push(await insert(w, { body: bytes, _e2ee: await seal(w, id, { title: "one" }, { body: d }) }, id));
+    }
+    await w.appendOrg({ type: "remove_member", userId: "bob" } as never);
+    await w.rotate();
+    // Somebody else edits the titles: the envelopes are of epoch 2 now.
+    const ring = w.keyring();
+    for (const [epoch, s] of w.secrets) c.keyring.addScope(w.ref(epoch), s, "x25519");
+    ring.clear();
+    c.unlock({ userId: "ana", org: await w.serverOrg() });
+    const old = new Map<string, E2eeBodyDescriptor>();
+    for (const id of ids) {
+      const body = await read1(id);
+      expect(body.sealed).toEqual({ chainGen: 1, scope: "org:acme", epoch: 0, wkm: "scope-aes-gcm" });
+      const { wireArgs } = await c.plugin.mutationArgs!({ id, title: "two", body }, { kind: "mutation", fn: "pages:patch", shard: "org:acme" });
+      const { id: _, ...doc } = await wireArgs;
+      await run(w, "patch", { id, doc });
+      const now = await get(w, id);
+      const d = await descriptorOf(w, now);
+      expect([now._e2ee!.epoch, d.sealed.epoch]).toEqual([2, 0]);
+      old.set(id, { ...d, key: d.key.slice() });
+    }
+    expect(await migrate(w, "rekey")).toMatchObject({ state: "done", changed: 3, bodiesReplaced: 3 });
+    for (const id of ids) {
+      const p = await get(w, id);
+      expect([await view(w, id), (await descriptorOf(w, p)).sealed.epoch]).toEqual([{ title: "two", body: "secret" }, 2]);
+      await expect(openSealedBody((await read(w, p.body!.id)) as Uint8Array, old.get(id)!)).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+    }
+    expect(await migrate(w, "rekey")).toMatchObject({ changed: 0 });
   });
 
   it("upgrade-pq: a body sealed under an X25519 epoch, though its envelope is under the X-Wing one", async () => {
@@ -409,5 +457,75 @@ describe("reshape-fields", () => {
     const id = await sealedPage(w, "one", "secret");
     await expect(migrate(w, "reshape-fields", { reshape: (f) => ({ title: f.title, maybe: f.body }), restart: true })).rejects.toMatchObject({ data: { reason: "bodies" } });
     expect(await view(w, id)).toEqual({ title: "one", body: "secret" });
+  });
+
+  it("a body that is kept does not keep the epoch that its writer made up", async () => {
+    const w = await world();
+    const id = newId();
+    const { d, bytes } = await sealBody(new TextEncoder().encode("secret") as never, true, { chainGen: 1, scope: "org:acme", epoch: 2, wkm: "scope-aes-gcm" });
+    await insert(w, { body: bytes, _e2ee: await seal(w, id, { title: "one" }, { body: d }, { fv: "old" }) }, id);
+    await w.rotate();
+    expect(await migrate(w, "reshape-fields")).toMatchObject({ state: "done", changed: 1 });
+    expect([(await get(w, id))._e2ee!.epoch, (await descriptorOf(w, await get(w, id))).sealed.epoch]).toEqual([2, 0]);
+    expect(await migrate(w, "rekey")).toMatchObject({ state: "done", changed: 1 });
+  });
+
+  it("a document that is refused in every pass is named, with the reason", async () => {
+    const w = await world();
+    const [id] = [await sealedPage(w, "one", "secret"), await sealedPage(w, "two", "other")];
+    await w.rotate();
+    const t = w.transport();
+    const wrong: E2eeMigrationTransport = {
+      ...t,
+      mutation: (fn, args) => {
+        for (const x of fn === "mig:apply" ? (args.items as { id: string; envelope: { bodies: object } }[]) : []) if (x.id === id) x.envelope.bodies = { body: "A".repeat(22) };
+        return t.mutation(fn, args);
+      },
+    };
+    const notes: unknown[] = [];
+    const job = await migrate(w, "rekey", { transport: wrong, onBatch: (s) => notes.push([s.state, s.lastError]) });
+    const why = `refused: document ${id}, ValidationError`;
+    expect(job).toMatchObject({ state: "failed", lastError: `E2eeMigrationFailed: documents still changed (or were refused) after 5 passes over the table (${why}); resume to try again` });
+    expect(notes[0]).toEqual(["running", why]);
+    const done = await migrate(w, "rekey");
+    expect([done.state, done.lastError]).toEqual(["done", undefined]);
+  });
+});
+
+describe("more bodies wait for their copy to R2 than a migration may add to", () => {
+  afterEach(() => void vi.restoreAllMocks());
+  for (const side of ["server", "client"] as const) {
+    it(`${side} side: the batch waits, in the same pass, and says for what`, async () => {
+      const w = await world();
+      const ids = await Promise.all(Array.from({ length: 4 }, (_, i) => insert(w, { title: `t${i}`, body: fill(20_000, i) })));
+      // Half of the limit is for the app. (A first body goes in whatever the limit is.)
+      let asked = 0;
+      const seen: unknown[] = [];
+      vi.spyOn(BlobBodies.prototype, "backlogSize").mockImplementation(() => ({ bytes: ++asked === 2 || asked === 3 ? 81_000 : 1, limit: 200_000 }));
+      const waits = { state: "running", pass: 1, batches: 1, changed: 2, conflicts: 0, lastError: expect.stringMatching(/^waiting: 81000 bytes of v\.blob\(\) bodies are not copied to R2 yet, and a migration adds none past 100000/) };
+      if (side === "server") {
+        await w.as("ana").mutation(w.api.mig("start"), { table: "pages", direction: "encrypt", batchSize: 2 } as never, ORG as never);
+        while (asked < 2) await w.t.finishScheduled(1).catch(() => undefined); // (it throws when more is left)
+        expect(await status(w, "encrypt")).toMatchObject(waits);
+        await w.t.finishScheduled();
+      } else {
+        await migrate(w, "encrypt", { batchSize: 2, onBatch: (s) => s.waits && seen.push(s) });
+        // Told once, though it was sent again twice.
+        expect(seen).toMatchObject([waits]);
+      }
+      expect(asked).toBe(4);
+      const done = await status(w, "encrypt");
+      expect(done).toMatchObject({ state: "done", pass: 2, changed: 4, conflicts: 0 });
+      expect(done.lastError).toBeUndefined();
+      for (const [i, id] of ids.entries()) expect(await view(w, id)).toEqual({ title: `t${i}`, body: hash(fill(20_000, i)) });
+    });
+  }
+
+  it("a runner that is aborted while it waits pauses the job", async () => {
+    const w = await world();
+    await insert(w, { title: "t", body: fill(20_000) });
+    vi.spyOn(BlobBodies.prototype, "backlogSize").mockImplementation(() => ({ bytes: 90_000, limit: 200_000 }));
+    const stop = new AbortController();
+    expect(await migrate(w, "encrypt", { signal: stop.signal, onBatch: () => stop.abort() })).toMatchObject({ state: "paused", changed: 0 });
   });
 });

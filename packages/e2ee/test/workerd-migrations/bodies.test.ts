@@ -4,7 +4,7 @@
  * batches full at the 8 MiB that one mutation writes, a batch that fails after it wrote its documents, and a connection
  * with the 1 MiB of the app's API.
  */
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { encodeJson } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import { bodyDescriptor, openSealedBody } from "../../src/body-core.ts";
@@ -13,7 +13,7 @@ import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { deriveScopeKeys } from "../../src/keys.ts";
 import { runClientMigration, type ClientMigrationOptions, type E2eeMigrationTransport } from "../../src/migrations.ts";
 import { signer } from "../chains.ts";
-import { ana, BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, sql, status, transport } from "./world.ts";
+import { ana, BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, shardStub, sql, status, transport } from "./world.ts";
 import { manifest } from "./worker.ts";
 
 type Page = { _id: string; title?: string; body: { id: string; size: number }; _e2ee?: E2eeEnvelope };
@@ -107,7 +107,7 @@ describe("bodies near 2 MiB, batches full at 8 MiB", () => {
 
     await run("mig:start", { table: "pages", direction: "encrypt", restart: true });
     await poll(async () => (await status("encrypt", "pages")).state !== "running");
-    expect(await status("encrypt", "pages")).toMatchObject({ side: "server", state: "done", changed: 9, bodiesReplaced: 9 });
+    expect(await status("encrypt", "pages")).toMatchObject({ side: "server", state: "done", changed: 9, bodiesReplaced: 18 }); // (with the nine of the first `encrypt`)
     expect((await pages()).every((p) => p._e2ee?.wkm === "hpke-x25519")).toBe(true);
     expect(await opened()).toEqual(want);
     expect(await usage()).toEqual({ bodies: 9, goneBodies: 27 });
@@ -131,5 +131,36 @@ describe("bodies near 2 MiB, batches full at 8 MiB", () => {
     expect(codes).toEqual([[413, "too_large"]]);
     expect((await status("encrypt", "pages")).lastError).toMatch(new RegExp(`document ${big} is \\d+ bytes to send, and this connection takes 1 MiB.*ember e2ee migrate`));
     expect(await migrate("encrypt")).toMatchObject({ state: "done" });
+  });
+
+  it("R2 takes no bodies: the migration stops at half of what may wait, the app still writes, and it goes on by itself", async () => {
+    await setup();
+    type Inside = { env: Record<string, unknown>; engine: { storageOpts: { blobBacklogBytes?: number } } };
+    const inside = <T>(f: (i: Inside) => T) => runInDurableObject(shardStub(), (i) => f(i as unknown as Inside)) as Promise<T>;
+    const waiting = async () => Number((await sql<{ n: number }>(`SELECT count(*) AS n FROM "_ember_blobs_new"`))[0]!.n);
+    for (let i = 0; i < 8; i++) await run("pages:insert", { doc: { title: `w${i}`, body: content(i, 1_000_000) } });
+    await poll(async () => (await waiting()) === 0);
+    const real = await inside((i) => i.env);
+    await inside((i) => {
+      i.env = { ...real, EMBER_FILES: { get: (k: string) => (real.EMBER_FILES as R2Bucket).get(k), put: () => Promise.reject(new Error("R2 failed (test)")) } };
+      i.engine.storageOpts.blobBacklogBytes = 13_000_000;
+    });
+    const seen: unknown[] = [];
+    const done = await migrate("encrypt", {
+      batchSize: 4,
+      onBatch: async (s) => {
+        if (!s.waits) return;
+        seen.push([s.state, s.pass, s.lastError === `waiting: ${s.waits}`]);
+        // The app's own body goes in, and then R2 is back.
+        const id = await run("pages:insert", { doc: { title: "the app's", body: content(50, 1_000_000) } }).catch((e: Error) => e.message);
+        seen.push(typeof id === "string" && id.startsWith("pages_"), [4, 6].includes((await waiting()) - 1));
+        await inside((i) => void (i.env = real));
+      },
+    });
+    // (4 or 6 MB of 6.5, by how the pages before cut the batches, and the app's one.)
+    expect(seen).toEqual([["running", 1, true], true, true]);
+    expect(done).toMatchObject({ state: "done", changed: 9, conflicts: 0 });
+    expect(done.lastError).toBeUndefined();
+    await inside((i) => void delete i.engine.storageOpts.blobBacklogBytes);
   });
 });

@@ -604,6 +604,11 @@ The Shard never seals and never opens. What the envelope holds as the value of t
 `key` and `fid` are random for each seal, and neither is used again for other content. `sealed` says under what the body was
 sealed. It does not change when only the envelope is sealed again, and `rekey` works from it (§10.8).
 
+**`sealed` is what the writer claims,** and a member could claim an epoch that comes only after their removal. A body is as old as its envelope or older. So
+who opens an envelope (the client, the migrations) does not believe a later epoch or generation, nor another scope: it reads such a claim as epoch 0, which no
+scope has. `doc.body` then has that, an edit writes it down, and `rekey` seals the body again. The check has to be there, because after an edit under the
+claimed epoch the two are equal. In an envelope that the server made (`hpke-*`), the body counts as the server's.
+
 ### 10.4 What the server sees
 
 - Which field of which document has a body, the blob's id (and so when it was made), when it is replaced, and **which edits
@@ -732,6 +737,8 @@ sealed body, and the operator notes say it. Envelopes without bodies keep their 
 - **Write:** `mutation({ args: { body: v.blob() }, e2ee: { table } })`. On the wire: `{ _e2ee, body: <sealed bytes> }`.
 - **Edit that keeps the body:** the app passes back the `doc.body` it read. Its descriptor goes in the new envelope and nothing
   else is sent.
+- **A document from before the field was a `v.blob()`** has the text (or bytes) itself in its payload. `doc.body` is that text, `openBody` gives it back
+  without fetching anything, and an edit that passes it back makes it a body. So a list opens while `reshape-fields` has not run yet, or when an old client writes one more.
 - **Read:** `openBody(bytes or URL, doc.body)` gives the string or bytes. The app gets the URL as in the clear case: from a query that
   takes the document's id.
 - **Size.** Two limits, and the docs give both:
@@ -851,6 +858,11 @@ hold**. The engine knows that in the same transaction: a replaced body whose cou
 - **Path B, over `/api/mutation` or a WebSocket** (an app that calls `runClientMigration` itself): a request has 1 MiB. The runner learns it from the
   first refusal and cuts smaller. A document that does not fit alone, with a body of more than about 750 KB, stops the job: the error names the document and the
   command that can do it, `ember e2ee migrate`.
+- **R2 is behind.** Bodies wait in the shard until they are copied, and past 1 GiB every write of one is refused, the app's too (`BlobBacklogFull`). A
+  migration stops at half of that. The batch writes nothing, is sent again after 250 ms and then up to 30 s (in the Worker: sealed again after 30 s), and
+  counts as no pass. The job's `lastError` says what it waits for while it runs.
+- **What `readBody` gives** for a clear body has to be a string or bytes as long as the reference says. Anything else stops the job, by name: it would replace the content.
+- **A document that is refused in every pass** is named in `lastError`, with the code of the refusal.
 - **A batch that fails halfway wrote nothing.** The bodies, the envelopes and the checkpoint are one transaction. The next run goes on at the checkpoint.
 
 **Why there are no pieces.** An earlier version of this section sent a body in pieces of 512 KiB through `writeFile`, with a new action to put
@@ -891,7 +903,8 @@ The command says the dates for each shard when its job is done, and `ember e2ee 
       3 more were still in another document when they were replaced: they stay until that one is migrated as well, or deleted.
 ```
 
-- **The dates come from the job and the shard.** The job has its end and how many bodies it replaced. `GET /api/_ember/blobs` has the shard's grace, its last
+- **The dates come from the job and the shard.** The job has its end and how many bodies it replaced, with those of the runs before it, so a second run that
+  found nothing to do still says when they go. The number that is shown is at most what the shard still has. `GET /api/_ember/blobs` has the shard's grace, its last
   restore, when the table's last body lost its last document, and whether one of the old bodies is small enough to be in the database.
   - Deleted from: the grace after the last one was replaced, or after the last restore if that is later.
   - Can come back until: 30 days more when a small one is among them. Otherwise 30 days after the replacement, or the deletion if that is later.
@@ -920,6 +933,8 @@ The command says the dates for each shard when its job is done, and `ember e2ee 
   asks the app for it, and `bodies` in the row says which fields they are. The writer refuses a row, by name:
   - without `openBody`, or when what it gives is not as long as the document says, or not text where text was written;
   - with a body that is not sent yet;
+  - with a `v.blob()` inside an array, an object or a record, with its path: a clear one may stand there, and a row has no place for its content. A value `{ id, size }`
+    with the id of a `v.file()` that is in the row's `files` is none;
   - that is more than 16 MiB as JSON.
 
   A clear `v.blob()` goes the same way. On the way back `resealRow` seals each body under a new key and gives the bytes to write beside

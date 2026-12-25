@@ -9,6 +9,17 @@ import { openFileBytes, sealedFileSize, sealFileBytes } from "./files.ts";
 /** Under what a body was sealed. It stays when only the envelope is sealed again (`rekey` goes by it). */
 export type E2eeBodySealed = { readonly chainGen: number; readonly scope: string; readonly epoch: number; readonly wkm: E2eeWkm };
 
+/**
+ * What `s`, which its writer claims, can be believed of a body that came in an envelope of `env`. A body is as old as its envelope or
+ * older. So a claim of a later epoch or generation, or of another scope (where the document may move to) becomes epoch 0, which no
+ * scope has: `rekey` then seals the body again, also after an edit has brought the envelope to the epoch that was claimed. In an
+ * envelope that the server made, the body is the server's too.
+ */
+export const believed = (s: E2eeBodySealed, { chainGen, scope, epoch, wkm }: E2eeBodySealed): E2eeBodySealed => ({
+  ...(s.chainGen < chainGen || (s.chainGen === chainGen && s.scope === scope && s.epoch <= epoch) ? s : { chainGen, scope, epoch: 0 }),
+  wkm: s.wkm === "hpke-x25519" || s.wkm === "hpke-x25519-mlkem768" ? s.wkm : wkm,
+});
+
 /** What opens one body, as the envelope holds it in the place of the field's value. */
 export type E2eeBodyDescriptor = {
   readonly v: 1;
@@ -49,6 +60,9 @@ export function bodyDescriptor(x: unknown): E2eeBodyDescriptor | undefined {
 
 /** Whether the row's reference `ref` is to a body as long as the one that `d` opens. */
 export const fitsRef = (d: E2eeBodyDescriptor, ref: unknown): ref is { id: string; size: number } => isBodyRef(ref) && ref.size === sealedFileSize(d.size, d.chunk);
+
+/** A body's content. */
+export const isContent = (x: unknown): x is string | Uint8Array => typeof x === "string" || x instanceof Uint8Array;
 
 /** The bytes of a content, in a copy of its own. */
 export const bodyBytes = (x: string | Uint8Array): Bytes => (typeof x === "string" ? utf8(x) : copy(x));

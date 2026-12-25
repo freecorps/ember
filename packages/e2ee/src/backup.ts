@@ -52,7 +52,7 @@ import { hkdf, sha256 } from "./crypto/hkdf.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import { checkScryptLimits, decodeScryptParams, encodeScryptParams, newScryptParams, SCRYPT_DEFAULTS, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
-import { bodyBytes, bodyId, isBodyRef, sealBody } from "./body-core.ts";
+import { bodyBytes, bodyId, isBodyRef, isContent, sealBody } from "./body-core.ts";
 import { sealEnvelope, type E2eeSealKey } from "./envelope-crypto.ts";
 import type { E2eeEnvelope } from "./envelope.ts";
 import { assertBytes, backupInvalid, cryptoFailed, decryptFailed, guardAsync, invalidInput, isOwnErrorCode } from "./errors.ts";
@@ -105,7 +105,6 @@ export type BackupManifest = {
 /** The event a plaintext export records (the app writes it to `audit.log` in `onPlaintextExport`). */
 export type PlaintextExportEvent = { type: "e2ee.backup.plaintext_export"; backupId: string; userId: string; createdAt: number; schemaVersion: string };
 
-const isContent = (x: unknown): x is string | Uint8Array => typeof x === "string" || x instanceof Uint8Array;
 /** `bodies` of a row, undefined when it has none, null when it is not what a backup has. */
 const namesIn = ({ bodies, fields }: Partial<BackupRow>): string[] | undefined | null =>
   bodies === undefined || (Array.isArray(bodies) && new Set(bodies).size === bodies.length && bodies.every((f) => typeof f === "string" && Object.hasOwn(Object(fields), f) && isContent(fields![f]))) ? bodies : null;
@@ -116,6 +115,18 @@ const blobIn = (x: unknown): "sealed" | "pending" | "clear" | undefined => {
   if ("sealed" in x && "fid" in x) return "sealed";
   if ("pending" in x && "text" in x && "size" in x) return "pending";
   return isBodyRef(x) && STORAGE_ID.test(x.id) ? "clear" : undefined;
+};
+
+/** The path of a `v.blob()` anywhere in `x`: an array, an object or a record may have one in clear. `files`: ids that are a `v.file()`. */
+const blobBelow = (x: unknown, path: string, files: readonly string[]): string | undefined => {
+  if (typeof x !== "object" || x === null || ArrayBuffer.isView(x)) return undefined;
+  const what = blobIn(x);
+  if (what) return what === "clear" && files.includes((x as { id: string }).id) ? undefined : path;
+  for (const [k, y] of Object.entries(x)) {
+    const at = blobBelow(y, Array.isArray(x) ? `${path}[${k}]` : `${path}.${k}`, files);
+    if (at) return at;
+  }
+  return undefined;
 };
 
 type Header = { mode: BackupMode; backupId: Bytes; kdf: string; chunkSize: number; createdAt: number; kc?: Bytes };
@@ -207,7 +218,9 @@ export interface BackupWriter {
   /**
    * A table's rows (each `{ id, fields, files? }`; `files`: the `FileId`s the fields reference). A `v.blob()` field is written with
    * its content, which `openBody` gives. Without it, or when what it gives is not as long as the document says, the row is refused
-   * (`ValidationError` with its id and field): a backup never leaves a body out in silence.
+   * (`ValidationError` with its id and field): a backup never leaves a body out in silence. A `v.blob()` inside an array, an object or
+   * a record is refused with its path: a backup has no place for its content. (`{ id, size }` with the id of a `v.file()` that is in
+   * the row's `files` is none.)
    */
   addRows(table: string, rows: Iterable<BackupRow> | AsyncIterable<BackupRow>, o?: { openBody?: BackupOpenBody }): Promise<void>;
   /** A file's bytes under its `FileId`. */
@@ -415,9 +428,13 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
             const no = (field: string, why: string): never => {
               throw (refused = { e: new EmberError("ValidationError", `e2ee: ${field} of ${r.id} ${why}`) }).e;
             };
+            if (r.files !== undefined && (!Array.isArray(r.files) || r.files.some((f) => typeof f !== "string"))) throw invalidInput("entry", "format");
+            const files = r.files ?? [];
             for (const [f, x] of Object.entries(r.fields)) {
               if (bodies.has(f)) continue;
-              const what = blobIn(x);
+              const at = blobBelow(x, f, files);
+              if (at && at !== f) no(at, "is a v.blob() inside another value, whose content a backup does not take: leave it out of the row, or move it to a field of the document");
+              const what = at && blobIn(x);
               // (Its key, or its id, without its bytes would be a backup that cannot give it back.)
               if (what === "pending") no(f, "is a v.blob() that is not sent yet: back the document up once it is");
               if (!what) continue;
@@ -431,8 +448,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
               fields[f] = content;
               bodies.add(f);
             }
-            if (r.files !== undefined && (!Array.isArray(r.files) || r.files.some((f) => typeof f !== "string"))) throw invalidInput("entry", "format");
-            const line = encodeJsonStable({ id: r.id, fields, ...(r.files && r.files.length ? { files: [...new Set(r.files)].sort() } : {}), ...(bodies.size ? { bodies: [...bodies].sort() } : {}) });
+            const line = encodeJsonStable({ id: r.id, fields, ...(files.length ? { files: [...new Set(files)].sort() } : {}), ...(bodies.size ? { bodies: [...bodies].sort() } : {}) });
             const b = utf8(line + "\n");
             // What the importer accepts (a row's bytes, newline excluded): never a backup it would refuse.
             if (b.length - 1 > BACKUP_LIMITS.rowLine) {

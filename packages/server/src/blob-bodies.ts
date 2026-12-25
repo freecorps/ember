@@ -18,9 +18,10 @@ export interface BlobReader {
    */
   url(ref: BlobRef, opts?: GetUrlOptions): string | null;
 }
-/** @internal `ctx.blobs` of mutations: also how many documents refer to a body now, for the e2ee migrations (which old bodies others still hold). */
+/** @internal `ctx.blobs` of mutations: also how many documents refer to a body now, for the e2ee migrations (which old bodies others still hold), and how much waits for its copy to R2. */
 export interface MutationBlobs extends BlobReader {
   references(ref: BlobRef): number;
+  backlog(): { bytes: number; limit: number };
 }
 /** `ctx.blobs` of actions. */
 export interface ActionBlobs {
@@ -186,6 +187,11 @@ export class BlobBodies {
     // Ids are in the order of their writes.
     const [first] = Number(r.n) ? this.rows(`SELECT f."created_at" AS at FROM ${WAITING} ORDER BY n."id" LIMIT 1`, "[]") : [];
     return { bodies: Number(r.n), bytes: Number(r.bytes), oldestAt: first ? Number(first.at) : null, limit: this.options.blobBacklogBytes ?? BLOB_BACKLOG_BYTES };
+  }
+
+  /** The bytes that wait, as the writes of bodies count them (`BlobBacklogFull` past `limit`): read from the table once, then kept. */
+  backlogSize(): { bytes: number; limit: number } {
+    return { bytes: (this.backlog.bytes ??= this.backlogNow()?.bytes ?? 0), limit: this.options.blobBacklogBytes ?? BLOB_BACKLOG_BYTES };
   }
 
   /** The bodies of each table, from the first `rows` rows of `_files`. */

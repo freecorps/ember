@@ -858,6 +858,7 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
 - **Bodies (`v.blob()`).** Every direction takes them with their document. Export `readBody` beside the others: the CLI does not start without it on a
   table that has such a field. A batch has 8 MiB of bodies at most. With the CLI a body may have the full 2 MiB. An app that calls
   `runClientMigration` over `/api/mutation` has 1 MiB for each call, and a document that does not fit stops the job, whose error names it and the CLI.
+  When R2 is behind with its copies the job waits, at half of the 1 GiB past which a shard refuses new bodies, and `ember e2ee status` says so. It goes on by itself.
 - **"Done" is not "gone".** The old bodies stay for the shard's grace (31 days, or `EMBER_BLOB_GRACE_MS`) and in point-in-time recovery after that. When a job is done,
   the CLI says until when for each shard, and `ember e2ee status` asks again (`--json`: `oldBodies`). A shard that does not answer gives "not known".
 - **A current org view.** With `--witness` the run acts only once the witness covers every link the server served
@@ -1071,8 +1072,11 @@ const html = await openBody(await client.query(api.pages.bodyUrl, { id }), doc.b
   key came late.
 - **Upgrade every client before the first sealed body.** An older one refuses an envelope with a body in it, and with it the whole result
   of that query.
+- **A `v.string()` that becomes a `v.blob()`.** Until `reshape-fields` has run, a document from before has its text in `doc.body` instead of an `E2eeBody`, and no URL.
+  `openBody(url, doc.body)` takes both, with `null` for the URL. An edit that passes such a `doc.body` back makes it a body. (The table's other documents open as always.)
 - **Backups.** `addRows("pages", rows, { openBody: async (body, { id }) => openBody(await urlOf(id), body) })` puts the content in the backup, and
   `resealRow(row, { …, chainGen })` gives the new sealed bytes: write `{ ...clear, _e2ee, ...bodies }`.
+  A clear `v.blob()` inside an array, an object or a record is refused, with its path.
 - **Not found by search:** neither the server nor the local index reads a body's text. Keep what should be found in an encrypted text field.
 
 ### Components (PR 8)

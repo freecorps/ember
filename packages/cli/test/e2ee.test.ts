@@ -128,7 +128,7 @@ describe("ember e2ee", () => {
   describe("the old bodies of v.blob() fields: a job that is done says until when they stay", () => {
     const DAY = 24 * 3_600_000;
     const T = Date.parse("2026-12-25T10:00:00.000Z");
-    const usage = (x: object = {}, t: object = {}) => ({ ok: true, tables: [{ table: "other", goneAt: T + 9 * DAY, goneHere: true }, { table: "pages", goneAt: T, goneHere: true, ...t }], atLeast: false, graceMs: 31 * DAY, restoredAt: null, ...x });
+    const usage = (x: object = {}, t: object = {}) => ({ ok: true, tables: [{ table: "other", goneBodies: 1, goneAt: T + 9 * DAY, goneHere: true }, { table: "pages", goneBodies: 5000, goneAt: T, goneHere: true, ...t }], atLeast: false, graceMs: 31 * DAY, restoredAt: null, ...x });
     const days = (b: object) => {
       const d = oldBodyDates("pages", T, b as never);
       return [d.deletedFrom, d.restorableUntil, d.urlsUntil].map((x) => (Date.parse(x!) - T) / DAY);
@@ -181,6 +181,12 @@ describe("ember e2ee", () => {
       expect([others.asked, others.lines.length]).toEqual([[], 3]);
       const rekey = await status([job({ direction: "rekey", bodiesReplaced: 2 })], () => Response.json(usage()));
       expect(rekey.lines[1]).toMatch(/^ +2 old bodies are no longer used\. /);
+      // The number is also that of the jobs before it: what is deleted by now is not said to be there.
+      const later = async (t: object, x: object = {}) => (await status([job({ bodiesReplaced: 9 })], () => Response.json(usage(x, t)))).outs[0]!.oldBodies!.replaced;
+      expect([await later({ goneBodies: 4 }), await later({ goneBodies: 0, goneAt: null }), await later({ goneBodies: 4 }, { atLeast: true })]).toEqual([4, 0, 9]);
+      expect((await status([job({ bodiesReplaced: 9 })], () => Response.json(usage({ tables: [] })))).lines).toHaveLength(1);
+      // Of a job that runs, `lastError` is a note.
+      expect((await status([job({ state: "running", lastError: "waiting: x" })], () => Response.json(usage()))).lines[0]).toMatch(/  note: waiting: x$/);
     });
 
     it("a shard that does not say them: \"not known\", never \"done\" alone; --json has the dates, or null and why", async () => {

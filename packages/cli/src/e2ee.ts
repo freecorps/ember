@@ -256,7 +256,7 @@ const RESTORE_MS = 30 * DAY_MS;
 const URL_MS = 7 * DAY_MS;
 
 /** What `GET /api/_ember/blobs` says that the dates need. */
-type BlobDates = { tables: { table: string; goneAt: number | null; goneHere: boolean }[]; atLeast: boolean; graceMs: number; restoredAt: number | null };
+type BlobDates = { tables: { table: string; goneBodies: number; goneAt: number | null; goneHere: boolean }[]; atLeast: boolean; graceMs: number; restoredAt: number | null };
 
 /** The dates of `E2eeOldBodies` from what the shard says. `finishedAt`: when the job ended. */
 export function oldBodyDates(table: string, finishedAt: number, b: BlobDates): Pick<E2eeOldBodies, "deletedFrom" | "restorableUntil" | "urlsUntil"> {
@@ -284,7 +284,9 @@ async function withOldBodies(o: E2eeCliOptions, outs: E2eeShardOutcome[]): Promi
       const b = (await res.json().catch(() => null)) as (BlobDates & { error?: { message?: string } }) | null;
       if (!res.ok || !Array.isArray(b?.tables)) throw new Error(b?.error?.message ?? `HTTP ${res.status}`);
       if (typeof b.graceMs !== "number") throw new Error("the deployed runtime does not say them: deploy again");
-      return { ...x, oldBodies: { replaced, held, ...oldBodyDates(job.table, job.finishedAt ?? Date.now(), b) } };
+      // (Some of them, or all, may be deleted by now: a job's number is also that of the jobs before it.)
+      const there = b.atLeast ? replaced : Math.min(replaced, b.tables.find((t) => t.table === job.table)?.goneBodies ?? 0);
+      return { ...x, oldBodies: { replaced: there, held, ...oldBodyDates(job.table, job.finishedAt ?? Date.now(), b) } };
     } catch (e) {
       return { ...x, oldBodies: { replaced, held, deletedFrom: null, restorableUntil: null, urlsUntil: null, unknown: (e as Error).message } };
     }
@@ -316,7 +318,7 @@ const line = (x: E2eeShardOutcome, width: number) => {
   if (x.error) return `  ${x.shard.padEnd(width)}  FAILED: ${x.error}`;
   const j = x.job;
   if (!j) return `  ${x.shard.padEnd(width)}  never ran here`;
-  return `  ${x.shard.padEnd(width)}  ${j.table} ${j.direction} (${j.side})  ${j.state.padEnd(8)}  read ${j.processed}, written ${j.changed}, CAS retries ${j.conflicts}, batches ${j.batches}${j.lastError ? `  error: ${j.lastError}` : ""}`;
+  return `  ${x.shard.padEnd(width)}  ${j.table} ${j.direction} (${j.side})  ${j.state.padEnd(8)}  read ${j.processed}, written ${j.changed}, CAS retries ${j.conflicts}, batches ${j.batches}${j.lastError ? `  ${j.state === "running" ? "note" : "error"}: ${j.lastError}` : ""}`;
 };
 
 function print(o: E2eeCliOptions, outs: E2eeShardOutcome[]) {
@@ -577,8 +579,8 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
               : {}),
           },
           legacy: witness ? { signer, verifyKt: verify } : { signer, kt: false },
-          onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number }) =>
-            !o.json && log(`  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)${s.droppedGrants ? `, ${s.droppedGrants} grant(s) dropped (revoked, expired, a #k= link, or proving nothing: re-share)` : ""}`),
+          onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number; waits?: string }) =>
+            !o.json && log(s.waits ? `  ${shard}: waiting: ${s.waits}` : `  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)${s.droppedGrants ? `, ${s.droppedGrants} grant(s) dropped (revoked, expired, a #k= link, or proving nothing: re-share)` : ""}`),
         });
         outs.push({ shard, job });
       } catch (e) {
