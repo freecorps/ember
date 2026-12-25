@@ -13,6 +13,7 @@ import {
   type FunctionReference,
 } from "./functions.ts";
 import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, unencodable, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
+import { readOnly } from "./frozen.ts";
 import { jwtPayload, tokenEnd } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
@@ -2238,6 +2239,8 @@ export class EmberClient {
    */
   private view(s: Sub): { value: unknown } | null {
     const b = baseOf(s);
+    // The client's own value: what a plugin makes of it is the plugin's.
+    if (b) readOnly(b.value);
     const px = this.px;
     if (!px?.result || !b) return b;
     const d = s.dec;

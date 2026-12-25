@@ -87,6 +87,38 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   protocol, for testing client SDKs (it is not a database; app tests belong in `@freecorps/ember-testing`); and
   `FakeBrowser`, fake tabs (BroadcastChannel + Web Locks, with crash and freeze) for testing `multiTab`.
 
+## Results are read-only
+
+The value of a live query is shared: every component that reads the query gets the same object, optimistic updates
+build on it, and the server's changes are applied to it. Changing it in place would show up later, somewhere else, as a
+wrong list. In development (`NODE_ENV` is anything but `"production"`, so in tests too) the client freezes it, and
+the change throws where it is made:
+
+- `TypeError: Cannot assign to read only property '0' of object '[object Array]'`
+- `TypeError: Cannot add property 3, object is not extensible`
+- in Firefox `0 is read-only`, in Safari `Attempted to assign to readonly property.`
+
+Make a new value instead:
+
+```ts
+rows.sort(byDate); // throws
+[...rows].sort(byDate);
+
+row.done = true; // throws
+const mine = { ...row, done: true };
+
+store.updateQuery(api.todos.list, args, (xs) => (xs.push(row), xs)); // reported as `optimistic_update_failed`
+store.updateQuery(api.todos.list, args, (xs) => [...xs, row]);
+```
+
+`structuredClone(rows)` gives a copy that is yours all the way down. Lists and plain objects are frozen, at every depth;
+bytes (`Uint8Array`, `ArrayBuffer`) cannot be, and are shared all the same. The `results` of a paginated query are
+frozen too: write `[...results].reverse()`, not `results.reverse()`. What you give to `setQuery`, what a plugin
+returns, and the results of `query()`, `mutation()` and `action()` are not frozen. A state you hand to `hydrate()` is,
+once a subscription shows it: copy it before `hydrate` if your code goes on to change it. A production build freezes
+nothing. A plain `<script type="module">` page with no build has no `NODE_ENV`, and counts as
+production.
+
 ## Redirects
 
 No request of the client over HTTP follows a redirect: the token and the arguments (or a file) go to the `url` that the
