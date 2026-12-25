@@ -265,7 +265,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
     throw new EmberError("AsyncHandler", "query handlers must be synchronous");
   }
   if (fn.returns) {
-    const rr = validate(fn.returns, value, { tableOfId, acceptId });
+    const rr = validate(fn.returns, value, { tableOfId, acceptId, blobs: "reference" });
     if (!rr.ok) throw new EmberError("ValidationError", `Invalid return value: ${rr.path}: ${rr.message}`, { path: rr.path });
   }
   return { value, readSet };
@@ -347,7 +347,7 @@ export function documentsIn(m: SchemaManifest, value: unknown, max = 100_000, fo
 
 function isDocumentOf(shape: Shape, x: Record<string, unknown>): boolean {
   const { _id, _creationTime, ...fields } = x;
-  return validate(shape, fields).ok;
+  return validate(shape, fields, { blobs: "reference" }).ok;
 }
 
 // ------------------------------------------------------------------------------------------------ local SQLite

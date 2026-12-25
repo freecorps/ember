@@ -12,6 +12,7 @@ import {
   toJSONValue,
   v,
   type Expand,
+  type HasBlob,
   type FunctionReference,
   type GenericId,
   type GenericValidator,
@@ -27,6 +28,7 @@ import {
   hasDefaults,
 } from "@freecorps/ember-values";
 import { aggregateKind } from "./aggregate.ts";
+import { checkTableBlobs, shapeHasBlobs } from "./blobs.ts";
 import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocument, type E2eeManifest, type E2eeTableConfig } from "./e2ee.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import { textReadAsFile } from "./files.ts";
@@ -539,6 +541,9 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       if (prefixes.has(idPrefix)) throw new Error(`Tables ${prefixes.get(idPrefix)} and ${name} share the id prefix ${idPrefix}`);
       prefixes.set(idPrefix, name);
 
+      if (shapeHasBlobs(document) && options.unfinishedBlobs !== true) {
+        throw new Error(`Table ${name}: v.blob() is not ready yet (issue #244): its bodies would never leave the shard, and an export would leave them out. Use a v.file() field and ctx.storage.store`);
+      }
       // `.e2ee()` (e2ee.ts): checked first, so the index rules below know the encrypted fields.
       let e2ee: E2eeManifest | undefined;
       if (def.e2eeConfig !== undefined) {
@@ -571,6 +576,8 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         if (spec.kind !== kind.kind || spec.name !== p.name) throw new Error(`Index kind ${kind.kind}: parse() returned a mismatched spec`);
         add(spec);
       }
+
+      checkTableBlobs(name, { document, ...(variants ? { variants } : {}), indexes, ...(def.shardRef ? { shard: def.shardRef.field } : {}), replicated: def.replicatedRef !== undefined, encrypted: e2ee?.fields ?? [] });
 
       let shard: TableManifest["shard"];
       if (def.shardRef) {
@@ -688,7 +695,13 @@ export { canonicalJson };
  */
 export type PrivateSql = { tables: readonly string[]; ddl: readonly string[] };
 
-export type SchemaOptions = { indexKinds?: IndexKind[]; schemaValidation?: boolean; privateSql?: PrivateSql };
+export type SchemaOptions = {
+  indexKinds?: IndexKind[];
+  schemaValidation?: boolean;
+  privateSql?: PrivateSql;
+  /** @internal For Ember's own tests, until `v.blob()` is finished (#244). An app that sets it loses its bodies at the next export. */
+  unfinishedBlobs?: boolean;
+};
 
 /**
  * `defineSchema({ tables: {...}, shards?: {...}, indexKinds?, schemaValidation? })` (PLAN §2), or the Convex form
@@ -716,6 +729,8 @@ export type TableInfo = {
   fieldPaths: string;
   indexes: GenericIndexes;
   ext: GenericExt;
+  /** The table has a `v.blob()` field: a write takes its content where the document has the reference. */
+  blobs?: true;
 };
 export type GenericDataModel = Record<string, TableInfo>;
 /** The data model of untyped (generic) builders. */
@@ -736,7 +751,7 @@ export type DataModelFromSchema<SD> =
               fieldPaths: FieldPathsOf<V> | "_id" | BlindIndexPathsOf<E>;
               indexes: Expand<I & SystemIndexes>;
               ext: E;
-            }
+            } & (HasBlob<V> extends true ? { blobs: true } : unknown)
           : never;
       }
     : never;

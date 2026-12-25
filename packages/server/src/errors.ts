@@ -31,6 +31,12 @@ export type EmberErrorCode =
   | "FileNotFound"
   | "FileInUse"
   | "StorageError"
+  /** More than 2 MiB in one `v.blob()` field. */
+  | "BlobTooLarge"
+  /** An object written to a `v.blob()` field that is no reference this mutation has read from a document of the shard. */
+  | "BlobRefUnknown"
+  /** The shard holds as many bytes of `v.blob()` bodies as may wait for their copy to R2. Nothing was written: retry later. */
+  | "BlobBacklogFull"
   /** `ctx.tokens` without `EMBER_TOKEN_SECRET`, or with one shorter than 32 bytes (#248). */
   | "TokenSecretMissing"
   /** `ctx.directory` in a public action, also when a cron or the scheduler runs it (#248). */
@@ -319,6 +325,8 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "TooManyBytesRead",
   "TooManyBytesWritten",
   "DocumentTooLarge",
+  "BlobTooLarge",
+  "BlobRefUnknown",
   "LimitExceeded",
   "IndexNotReady",
   "MigrationRefused",

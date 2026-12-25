@@ -70,7 +70,7 @@ export function openApi(manifest: EmberManifest, info: { title: string; version?
         : "Default: global:main",
       schema: { type: "string", ...(f.shard ? { pattern: `^${f.shard.kind}:` } : {}) },
     };
-    const okSchema = { type: "object", properties: { ok: { const: true }, value: f.returns ? toJsonSchema(f.returns) : {} }, required: ["ok", "value"] };
+    const okSchema = { type: "object", properties: { ok: { const: true }, value: f.returns ? toJsonSchema(f.returns, "reference") : {} }, required: ["ok", "value"] };
     const refused = { type: "object", properties: { ok: { const: false }, error: errorsOf(f.errors) }, required: ["ok", "error"] };
     paths[`/api/${f.type}/${f.name}`] = {
       // `query({ cache })`: GET with the args in `?args=` (URL-encoded JSON); anonymous answers are edge-cached.
@@ -121,7 +121,7 @@ export function openApi(manifest: EmberManifest, info: { title: string; version?
       ],
       ...(r.body ? { requestBody: { required: true, content: { "application/json": { schema: toJsonSchema(r.body) } } } } : {}),
       responses: {
-        "200": { description: "OK", content: { "application/json": { schema: r.returns ? toJsonSchema(r.returns) : {} } } },
+        "200": { description: "OK", content: { "application/json": { schema: r.returns ? toJsonSchema(r.returns, "reference") : {} } } },
         default: { description: "Error", content: { "application/json": { schema: { type: "object", properties: { error: errorsOf(r.errors) }, required: ["error"] } } } },
       },
     };

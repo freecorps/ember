@@ -5,7 +5,8 @@ import { AGGREGATE_KIND } from "./aggregate.ts";
 import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { EmberError } from "./errors.ts";
-import { collectFiles, FILES_TABLE, shapeHasFiles } from "./files.ts";
+import { refsOf, shapeHasRefs } from "./blobs.ts";
+import { FILES_TABLE } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
@@ -87,7 +88,7 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
   if (gone.length) {
     throw new EmberError("PartialWrite", `The transaction saved halfway was replacing ${gone.map((t) => JSON.stringify(t)).join(", ")}, which is gone. The table may have been empty, which nothing left in the shard can tell: if it was not, accepting the data would lose every document of it. Only a restore brings the shard back.`, { tables: gone });
   }
-  const files = Object.values(m.tables).some((t) => shapeHasFiles(t.document));
+  const files = Object.values(m.tables).some((t) => shapeHasRefs(t.document));
   if (files) assertCountable(driver, m, cur, o.maxRows ?? RECOUNT_MAX_ROWS);
   for (const s of SYSTEM_DDL) driver.exec(s);
   for (const [table, t] of Object.entries(m.tables)) {
@@ -138,7 +139,7 @@ const keptTables = (m: SchemaManifest, cur: Introspection): string[] => [...cur.
 
 function assertCountable(driver: SqlDriver, m: SchemaManifest, cur: Introspection, max: number): void {
   let left = max;
-  for (const t of [...Object.keys(m.tables).filter((t) => cur.tables.has(t) && shapeHasFiles(m.tables[t]!.document)), ...keptTables(m, cur), FILES_TABLE]) {
+  for (const t of [...Object.keys(m.tables).filter((t) => cur.tables.has(t) && shapeHasRefs(m.tables[t]!.document)), ...keptTables(m, cur), FILES_TABLE]) {
     left -= rowsUpTo(driver, t, left + 1);
     if (left < 0) {
       throw new EmberError("PartialWrite", `Accepting the data counts the file references again in one transaction, and this shard has more than ${max} documents and files to read for it, which may not end within the object's CPU limit. Nothing was changed. Only a restore brings the shard back.`);
@@ -155,7 +156,7 @@ const PAGE_UNITS = 4_000_000;
 const COUNTED = 10_000;
 
 /**
- * Every `_files` refcount from the documents: those of the schema's tables with file fields, and those of the tables it
+ * Every `_files` refcount (files, and bodies of `v.blob()` fields) from the documents: those of the schema's tables with such fields, and those of the tables it
  * no longer has (`cur`), whose data is kept. Of those the shape is unknown, so every string equal to a file's id counts: a
  * count too high keeps a file, one too low deletes it. In the caller's transaction.
  */
@@ -175,13 +176,14 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspe
   };
   for (const [table, t] of Object.entries(m.tables)) {
     const have = cur.tables.get(table);
-    if (!have || !shapeHasFiles(t.document)) continue;
+    if (!have || !shapeHasRefs(t.document)) continue;
     const full = tableLayout(table, t);
     // A deploy cut after it removed a field's column: it does so only when no document has the field.
-    const named = Object.entries(full.document.fields).filter(([k, f]) => shapeHasFiles(f.shape) && (!full.column(k) || have.columns.has(k))).map(([k]) => k);
+    const named = Object.entries(full.document.fields).filter(([k, f]) => shapeHasRefs(f.shape) && (!full.column(k) || have.columns.has(k))).map(([k]) => k);
     const { layout, select } = projectLayout(full, named);
+    const refs = refsOf(layout.document);
     for (const page of pages(rows, table, layout.dataColumns, select)) {
-      for (const r of page) for (const id of collectFiles(layout.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
+      for (const r of page) for (const id of refs(decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
       if (counts.size >= COUNTED) flush();
     }
   }

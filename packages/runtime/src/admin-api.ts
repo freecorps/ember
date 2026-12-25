@@ -485,7 +485,7 @@ const IMPORT_HEAD_CONCURRENCY = 16;
 function statusOf(code: string): number {
   if (code === "NotFound" || code === "FunctionNotFound") return 404;
   if (code === "Forbidden" || code === "ReadOnlyTable") return 403;
-  if (code === "ValidationError" || code === "QueryError" || code === "InvalidCursor" || code === "SchemaError" || code === "DocumentTooLarge") return 400;
+  if (code === "ValidationError" || code === "QueryError" || code === "InvalidCursor" || code === "SchemaError" || code === "DocumentTooLarge" || code === "BlobTooLarge" || code === "BlobRefUnknown") return 400;
   if (code === "IndexNotReady" || code === "DocumentExists" || REFUSED_CODES.includes(code)) return 409;
   return 500;
 }

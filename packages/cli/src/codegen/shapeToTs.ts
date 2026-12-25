@@ -5,7 +5,11 @@ import type { Checks, FieldShape, Shape } from "@freecorps/ember-values";
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 export const propKey = (k: string) => (IDENT.test(k) ? k : JSON.stringify(k));
 
-export function shapeToTs(shape: Shape, indent = ""): string {
+/** What a caller sends for a `v.blob()` (arguments): the body, where a document or a result has the reference (`BlobRef`). */
+export const BLOB_CONTENT = "string | Uint8Array";
+
+/** `blob`: the type of a `v.blob()` there. */
+export function shapeToTs(shape: Shape, indent = "", blob: "BlobRef" | typeof BLOB_CONTENT = "BlobRef"): string {
   switch (shape.kind) {
     case "string":
       return "string";
@@ -21,6 +25,8 @@ export function shapeToTs(shape: Shape, indent = ""): string {
       return "Uint8Array";
     case "file":
       return "FileId";
+    case "blob":
+      return blob;
     case "any":
       return "any";
     case "id":
@@ -30,18 +36,18 @@ export function shapeToTs(shape: Shape, indent = ""): string {
       return typeof x === "object" ? `${x.$int64}n` : JSON.stringify(x);
     }
     case "array": {
-      const item = shapeToTs(shape.item, indent);
-      return shape.item.kind === "union" ? `Array<${item}>` : `${item}[]`;
+      const item = shapeToTs(shape.item, indent, blob);
+      return shape.item.kind === "union" || item === BLOB_CONTENT ? `Array<${item}>` : `${item}[]`;
     }
     case "record":
-      return `Record<string, ${shapeToTs(shape.value, indent)}>`;
+      return `Record<string, ${shapeToTs(shape.value, indent, blob)}>`;
     case "union":
-      return shape.members.map((m) => shapeToTs(m, indent)).join(" | ");
+      return shape.members.map((m) => shapeToTs(m, indent, blob)).join(" | ");
     case "object": {
       const entries = Object.entries(shape.fields);
       if (!entries.length) return "{}";
       const inner = indent + "  ";
-      return `{\n${entries.map(([k, f]) => `${fieldDoc(f, inner)}${inner}${propKey(k)}${f.optional ? "?" : ""}: ${shapeToTs(f.shape, inner)};`).join("\n")}\n${indent}}`;
+      return `{\n${entries.map(([k, f]) => `${fieldDoc(f, inner)}${inner}${propKey(k)}${f.optional ? "?" : ""}: ${shapeToTs(f.shape, inner, blob)};`).join("\n")}\n${indent}}`;
     }
   }
 }
