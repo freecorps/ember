@@ -957,7 +957,81 @@ describe("#597: an answer that comes after the pass went on without its send (N 
     expect(owed.raw).toEqual({ epoch: owed.epoch, after: "", cursor: null });
   });
 
-  it("a newer epoch replaces an announcement: nobody is left of the one before it", async () => {
+  it("a mint replaces an announcement: nobody is left of the one before it", async () => {
+    const w = await many(3, async () => OK);
+    const before = (await lineageOf(w.a))!.epoch;
+    await w.inside(async (_i, st) => {
+      const { sql } = st.storage;
+      sql.exec(`INSERT INTO _ember_replication_meta (key, value) VALUES ('outbox_announce', ?)`, JSON.stringify({ epoch: before, after: "", cursor: null }));
+      sql.exec(`INSERT INTO _ember_auth_untold ("queue", "target", "tries", "at") VALUES ('outbox_announce', 'org:nobody', 1, ?1), ('session_announce', 'org:other', 1, ?1)`, Date.now() + 3_600_000);
+      sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.gen', 'before') WHERE key = 'outbox_epoch'`);
+    });
+    await evictDurableObject(w.a);
+    await w.inside(async (i, st) => {
+      await i.alarm();
+      expect(st.storage.sql.exec(`SELECT "queue", "target" FROM _ember_auth_untold`).toArray()).toEqual([{ queue: "session_announce", target: "org:other" }]);
+      expect(owedIn(st)).toBeNull();
+    });
+    expect(await lineageOf(w.a)).toMatchObject({ why: "generation", epoch: expect.not.stringMatching(before) as string });
+  });
+
+  /** The announcement of the epoch that the Auth shard has, as far as `cursor`, with these app shards tried once in vain. */
+  const owe = (st: DurableObjectState, cursor: string | null, untold: Record<string, number>) => {
+    const { epoch } = JSON.parse(String(st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_epoch'`).one().value)) as { epoch: string };
+    st.storage.sql.exec(`INSERT INTO _ember_replication_meta (key, value) VALUES ('outbox_announce', ?)`, JSON.stringify({ epoch, after: "", cursor }));
+    for (const [t, at] of Object.entries(untold)) st.storage.sql.exec(`INSERT INTO _ember_auth_untold ("queue", "target", "tries", "at") VALUES ('outbox_announce', ?, 1, ?)`, t, at);
+  };
+
+  it("a pass with nobody due writes nothing for the announcement, and comes back when somebody is", async () => {
+    const calls: string[] = [];
+    const w = await many(2, async (t) => (calls.push(t), OK));
+    await w.inside(async (i, st) => {
+      const at = Date.now() + 3_600_000;
+      owe(st, null, { [w.target(0)]: at });
+      for (const t of ["_ember_replication_meta", "_ember_auth_untold"]) for (const e of ["INSERT", "UPDATE", "DELETE"]) st.storage.sql.exec(`CREATE TRIGGER "no_${e}_${t}" BEFORE ${e} ON "${t}" BEGIN SELECT RAISE(ABORT, 'a write'); END`);
+      await i.alarm();
+      expect([calls, await st.storage.getAlarm()]).toEqual([[], at]);
+    });
+  });
+
+  it("an app shard that answers while its pass waits for the next page was told: it is called once", async () => {
+    const calls: string[] = [];
+    const w = await many(2, async (t) => {
+      calls.push(t);
+      // The pass goes on after a second without the first, and waits for the second until 1.9 s.
+      await sleep(t.endsWith("0") ? 1_300 : 900);
+      return OK;
+    });
+    await w.inside(async (i, st) => {
+      owe(st, w.target(0), { [w.target(0)]: 0 });
+      await i.alarm();
+      expect(owedIn(st)).toBeNull();
+      expect(st.storage.sql.exec(`SELECT * FROM _ember_auth_untold`).toArray()).toEqual([]);
+      await i.alarm();
+    });
+    expect(calls).toEqual([w.target(0), w.target(1)]);
+  });
+
+  it("a refused announcement: the newer epoch is minted before anybody is marked told", async () => {
+    const w = await many(1, async (_t, epoch) => (epoch === first ? { refused: "rewound", epoch } : OK));
+    const first = (await lineageOf(w.a))!.epoch;
+    await w.inside(async (i, st) => {
+      owe(st, "", {});
+      const storage = st.storage as unknown as { getCurrentBookmark(): Promise<string> };
+      const real = storage.getCurrentBookmark.bind(storage);
+      const seen: unknown[] = [];
+      // What an object finds at its next start if it dies here.
+      storage.getCurrentBookmark = async () => (seen.push(owedIn(st)), real());
+      await i.alarm();
+      expect(seen).toEqual([{ epoch: first, cursor: "", untold: {} }]);
+      const owed = owedIn(st);
+      expect([owed?.cursor, owed!.epoch > first]).toEqual(["", true]);
+      await i.alarm();
+      expect(owedIn(st)).toBeNull();
+    });
+  });
+
+  it("an announcement of another epoch than the queue's is dropped, with its app shards", async () => {
     let down = true;
     const w = await many(3, async () => (down ? Promise.reject(new Error("down")) : OK));
     await w.inside(async (i, st) => {
@@ -973,6 +1047,9 @@ describe("#597: an answer that comes after the pass went on without its send (N 
   });
 
   it("120 app shards that never answer the announcement: 100 calls are out, no more", async () => {
+    // A send lets go of its place after 10 s, which a slow machine takes for the passes below: here none ends before the test.
+    const real = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void, ms?: number, ...p: unknown[]) => real(f, ms !== undefined && ms > 5_000 ? 60_000 : ms, ...p)) as typeof setTimeout);
     const w = await start(() => new Promise(() => {}));
     await inDO(w.a, (_i, st) => {
       for (let i = 0; i < 117; i++) st.storage.sql.exec(`INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") VALUES (?, ?, 'profile', NULL, 1, 1)`, `u${i}`, `org:${w.world}-silent${i}`);

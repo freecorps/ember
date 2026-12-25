@@ -752,7 +752,15 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         for (const t of page.failed) again(t, 1, page.out);
       }
       if (!current()) return over();
-      const left = transaction(() => {
+      // An answer proved this lineage over: the newer one before anything here is marked told, or an object that dies between
+      // the two would have lost the refusal.
+      if (ends.length) {
+        await endLineage(lane, storage, env, self, epoch, ends.splice(0));
+        return over();
+      }
+      // Nothing was due and no page went: nothing is written, unless a late answer was the last one.
+      const idle = !due.length && !failed.size && cursor === owed.cursor && !(cursor === null && noneLeft());
+      const left = idle || transaction(() => {
         for (const { t } of due) if (!failed.has(t)) sql.exec(`DELETE FROM ${UNTOLD} WHERE "queue" = ? AND "target" = ?`, lane.announceKey, t);
         for (const [t, f] of failed) if (!answered.has(t)) putUntold(sql, lane, t, f);
         const end = cursor === null && noneLeft();
