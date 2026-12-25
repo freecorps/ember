@@ -158,7 +158,8 @@ try {
 
 It runs as who called it, or not at all: a `setAuth` or `clearAuth` between the call and the request, or a token source
 that now answers for someone else, rejects it with `identity_changed`, and a source that fails, with no token still good,
-with `auth_failed`. Nothing was sent in either case. `client.action` keeps the same rule.
+with `auth_failed`. Nothing was sent in either case. `client.action` keeps the same rule, and so does a one-shot
+`client.query` for who asked it: it rejects with `identity_changed` (a source that fails does not stop it).
 
 The only case it is sent again by itself is a token that the server refused before anything ran, with a newer token of
 the same user, where the tokens say who that is (JWTs). With session tokens or API keys it rejects with
