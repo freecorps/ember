@@ -4001,7 +4001,7 @@ export class Analysis {
   reportCaches(): void {
     for (const { s, c } of this.caches.ofCaches) {
       const what = this.caches.what(c);
-      if (this.findings.some((f) => f.severity !== "info" && f.message.includes(what)) || !this.caches.isReached(s.refs)) continue;
+      if (this.findings.some((f) => f.severity === "manual" && f.message.includes(what)) || !this.caches.isReached(s.refs)) continue;
       this.moduleState(s);
     }
   }

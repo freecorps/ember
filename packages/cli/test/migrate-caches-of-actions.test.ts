@@ -46,6 +46,7 @@ describe("a cache of a module that an action fills has one item", () => {
     ["an action and a mutation", app(ROWS + does("mutation", "put", IN_ROW) + does("action", "act", ASK)), ["manual async-handler a.ts:5"]],
     ["an action, beside a mutation that has its item for something else", app(CACHE + does("mutation", "put", 'return (await fetch("x")).status;') + does("action", "act", ASK)), own],
     ["one of two caches, where the mutation has the other", app(CACHE + does("action", "act", ASK) + ROWS.replace("plans", "rows") + does("mutation", "put", IN_ROW.replaceAll("plans", "rows"))), own],
+    ["one that only an item to review names", app(ROWS + does("query", "rows", `const rowOf = async (shelf: string) => { ${IN_ROW} }; const all = [rowOf]; return all.length;`)), [...own, "review async-callback a.ts:5"]],
     ["one that is kept by something else that is an object", app(`const plans = new WeakMap<object, Promise<string>>();\nconst KEY = {};\n${does("action", "act", "let plan = plans.get(KEY); if (!plan) { plan = load(shelf); plans.set(KEY, plan); } return await plan;")}`), own],
   ])("%s", (_name, files, items) => expect(named(files)).toEqual(items));
 });
