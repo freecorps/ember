@@ -1,5 +1,5 @@
 // `DataModelFromSchema` gives what it did when it was a conditional type (#725). Checked by `tsc -b`.
-import { defineSchema, defineTable, v, type DataModelFromSchema, type SchemaDefinition, type TableDefinition } from "../src/index.ts";
+import { defineSchema, defineTable, v, type DatabaseReader, type DataModelFromSchema, type GenericDataModel, type QueryBuilder, type QueryCtx, type SchemaDefinition, type TableDefinition } from "../src/index.ts";
 import type { BlindIndexPathsOf, DocWithE2ee, FieldPathsOf, SystemIndexes } from "../src/schema.ts";
 import type { Expand } from "@freecorps/ember-values";
 
@@ -33,7 +33,36 @@ assert<Equal<DM["pages"]["blobs"], true>>();
 // @ts-expect-error a table without a v.blob() says nothing about them
 type _NoBlobs = DM["users"]["blobs"];
 
-// No tables, any table, and what is no schema: nothing of the last one can be read.
+// Code without a schema of its own: `any`, a schema of any tables, one passed as a type parameter, and no tables.
+type Loose = DataModelFromSchema<any>;
+type LooseWas = Before<any>;
+assert<Equal<keyof Loose, keyof LooseWas>>();
+assert<Equal<Loose[string]["document"], LooseWas[string]["document"]>>();
+assert<Equal<Loose[string]["fieldPaths"], LooseWas[string]["fieldPaths"]>>();
+assert<Equal<Loose[string]["indexes"], LooseWas[string]["indexes"]>>();
+assert<Equal<Loose[string]["ext"], LooseWas[string]["ext"]>>();
+type Base = DataModelFromSchema<SchemaDefinition>;
+type BaseWas = Before<SchemaDefinition>;
+assert<Equal<keyof Base, keyof BaseWas>>();
+assert<Equal<Base[string]["document"], BaseWas[string]["document"]>>();
+assert<Equal<Base[string]["fieldPaths"], BaseWas[string]["fieldPaths"]>>();
+assert<Equal<Base[string]["indexes"], BaseWas[string]["indexes"]>>();
+assert<Equal<Base[string]["ext"], BaseWas[string]["ext"]>>();
+type OfAny = DataModelFromSchema<SchemaDefinition<any, any>>;
+type OfAnyWas = Before<SchemaDefinition<any, any>>;
+assert<Equal<keyof OfAny, keyof OfAnyWas>>();
+assert<Equal<OfAny[string]["document"], OfAnyWas[string]["document"]>>();
+assert<Equal<OfAny[string]["indexes"], OfAnyWas[string]["indexes"]>>();
+/** A builder and a ctx over each of them, as a library writes them. */
+type Usable<DM extends GenericDataModel> = [QueryBuilder<DM, "public">, QueryCtx<DM>, DatabaseReader<DM>];
+type _Usable = [Usable<Loose>, Usable<Base>, Usable<OfAny>];
+export const generic = <S extends SchemaDefinition>(ctx: QueryCtx<DataModelFromSchema<S>>): QueryCtx<DataModelFromSchema<S>>["db"] => ctx.db;
 assert<Equal<DataModelFromSchema<SchemaDefinition<{}, {}>>, {}>>();
-assert<Equal<DataModelFromSchema<SchemaDefinition>[string]["document"], Before<SchemaDefinition>[string]["document"]>>();
-assert<Equal<DataModelFromSchema<{ users: string }>[string], never>>();
+
+// What is not one schema differs from before (#725). No schema at all: nothing can be read, as nothing could of `never`.
+assert<Equal<DataModelFromSchema<{ users: string }>, { [table: string]: never }>>();
+// A union of schemas: the tables that all of them have, not a union of data models.
+const other = defineSchema({ users: defineTable({ nick: v.string() }), logs: defineTable({ line: v.string() }) });
+type Either = DataModelFromSchema<typeof schema | typeof other>;
+assert<Equal<keyof Either, "users">>();
+assert<Equal<keyof Before<typeof schema | typeof other>, "users">>();
