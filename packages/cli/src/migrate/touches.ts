@@ -252,6 +252,8 @@ const PUTS = new Set(["set", "add", "push", "unshift"]);
 const TAKES = new Set(["get", "has", "delete", "clear", "values", "keys", "entries", "size", "length"]);
 const ANY_NAME = "*";
 /** The methods of a list that give each of its elements to a callback, first. */
+/** What `Object` makes of what is in an object or a list. */
+const OF_PARTS = new Set(["entries", "fromEntries", "keys", "values"]);
 const EACH = new Set("map filter find some every forEach flatMap".split(" "));
 /** What gives some of the elements of a list, or all of them, in some order. */
 const KEEPS_EACH = new Set("filter slice sort toSorted reverse toReversed values".split(" "));
@@ -2265,8 +2267,11 @@ export class Database {
     }
     return [...all];
   }
-  /** Every call of the function that has the parameter, and what is given for it there. Undefined when one may not be seen. */
-  private callsOf(d: ts.ParameterDeclaration): Array<{ call: ts.CallExpression; x: ts.Expression | undefined }> | undefined {
+  /**
+   * Every call of the function that has the parameter, and what is given for it there. Undefined when one may not be seen. `lists`: gets
+   * those that a method of the language goes over with the function by its name (`xs.map(print)`), which gives it each element first.
+   */
+  private callsOf(d: ts.ParameterDeclaration, lists?: ts.Expression[]): Array<{ call: ts.CallExpression; x: ts.Expression | undefined }> | undefined {
     const { a } = this;
     if (d.dotDotDotToken || a.reassigned(d) || !isFnNode(d.parent)) return undefined;
     const f = a.declName(d.parent)?.parent as ts.Declaration | undefined;
@@ -2276,6 +2281,11 @@ export class Database {
     for (const r of a.references.of(f)) {
       const callee = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
       const call = callee.parent;
+      const list = lists && !i ? this.listOver(callee) : undefined;
+      if (list) {
+        lists!.push(list);
+        continue;
+      }
       if (!ts.isCallExpression(call) || call.expression !== callee || call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return undefined;
       out.push({ call, x: call.arguments[i] });
     }
@@ -2426,7 +2436,7 @@ export class Database {
       x = skipOuter(x.expression);
     }
     if (ts.isAwaitExpression(x) && this.isDbRead(x.expression)) return (to.read = true);
-    if (ts.isAwaitExpression(x) || ts.isCallExpression(x)) return this.isGivenMade(x, to, seen, part);
+    if (ts.isAwaitExpression(x) || ts.isCallExpression(x)) return (ts.isCallExpression(x) && this.isMadeOfParts(x, to, seen, part)) || this.isGivenMade(x, to, seen, part);
     if (ts.isArrayLiteralExpression(x)) return (to.made = true) && x.elements.every(part);
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && part(x.left) && part(x.right);
     if (ts.isConditionalExpression(x)) return part(x.whenTrue) && part(x.whenFalse);
@@ -2455,8 +2465,29 @@ export class Database {
     const isTold = a.callers.triggers.some((c) => c.arguments[1] && a.functionOf(c.arguments[1]) === d!.parent) && paramsOf(d.parent)[1] === d;
     if (isTold) to.told = true;
     else if (usesArguments(d.parent)) return false;
-    const calls = isTold ? this.callsBesides(d) : this.callsOf(d);
-    return !!calls && (isTold || calls.length > 0) && calls.every((y) => part(y.x));
+    const lists: ts.Expression[] = [];
+    const calls = isTold ? this.callsBesides(d) : this.callsOf(d, lists);
+    // (`x.map(print)`: each element of `x`.)
+    if (lists.length) to.part = true;
+    return !!calls && (isTold || calls.length + lists.length > 0) && calls.every((y) => part(y.x)) && lists.every((y) => !!to.names.add(y) && part(y));
+  }
+  /**
+   * A list or an object that the language makes of what is in another, and that has nothing else: `Object.entries(x)`,
+   * `Object.fromEntries(all)`, `x.filter(f)`, and `x.map(f)`, of what `f` gives.
+   */
+  private isMadeOfParts(x: ts.CallExpression, to: Origin, seen: Set<ts.Node>, part: (y: ts.Expression) => boolean): boolean {
+    const m = skipOuter(x.expression);
+    if (!ts.isPropertyAccessExpression(m) || x.arguments.some(ts.isSpreadElement) || !this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration)) return false;
+    const on = skipOuter(m.expression);
+    const of = ts.isIdentifier(on) && on.text === "Object" && this.isLibrary(this.a.declOf(on)) ? (OF_PARTS.has(m.name.text) && x.arguments.length === 1 ? x.arguments[0] : undefined) : KEEPS_EACH.has(m.name.text) ? m.expression : undefined;
+    const f = m.name.text === "map" && x.arguments.length === 1 ? this.callback(x.arguments[0]!) : undefined;
+    if (!of && (!f?.body || isAsync(f) || f.asteriskToken)) return false;
+    to.made = true;
+    if (of) return part(of);
+    if (seen.has(f!)) return true;
+    seen.add(f!);
+    const all = this.a.returnsOf(f!);
+    return all.length > 0 && all.every((y) => !!y && part(y));
   }
   /** `load(ctx)`, `await load(ctx)`: a function of the app, each `return` of which is one. */
   private isGivenMade(x: ts.AwaitExpression | ts.CallExpression, to: Origin, seen: Set<ts.Node>, part: (y: ts.Expression) => boolean): boolean {
@@ -2498,8 +2529,8 @@ export class Database {
     seen.add(d);
     return !!this.valuesIn(d)?.length && this.valuesIn(d)!.every((v) => this.isDbQuery(v, seen));
   }
-  /** The list that a callback written there goes over: `rows` of `rows.map((row) => ...)`. */
-  private listOver(f: FnNode): ts.Expression | undefined {
+  /** The list that a callback goes over, written there or by its name: `rows` of `rows.map((row) => ...)`, of `rows.map(print)`. */
+  private listOver(f: ts.Node): ts.Expression | undefined {
     const at = outerOf(f);
     const call = at.parent;
     const m = ts.isCallExpression(call) && call.arguments[0] === at ? skipOuter(call.expression) : undefined;
@@ -2637,7 +2668,7 @@ export class Database {
       const at = outerOf(f).parent;
       if (ts.isCallExpression(at) && at.expression !== outerOf(f) && this.isLibrary(a.checker.getResolvedSignature(at)?.declaration)) return !!all.add(at);
       if (a.candidates.get(f)?.role === "handler" || a.callers.isRegistered(f)) return true; // (Convex has it, as a text.)
-      const calls = f.asteriskToken ? undefined : this.callsTo(f);
+      const calls = f.asteriskToken ? undefined : this.callsTo(f, true);
       return !!calls?.every((x) => {
         if (isText(a.checker.getAwaitedType(a.checker.getTypeAtLocation(x)))) return true;
         const up = outerOf(x).parent;
@@ -2673,22 +2704,22 @@ export class Database {
     return ok;
   }
   private readonly staying = new Map<ts.Node, boolean>();
-  /** Every call of a function of the app, by its name. Undefined when one may not be seen. */
-  private callsTo(fn: FnNode): ts.CallExpression[] | undefined {
+  /** Every call of a function of the app, by its name. Undefined when one may not be seen. `isByList`: with `xs.map(f)`, which has what `f` gives. */
+  private callsTo(fn: FnNode, isByList = false): ts.CallExpression[] | undefined {
     const { a } = this;
     const f = a.declName(fn)?.parent as ts.Declaration | undefined;
     if (!f || a.reassigned(f) || a.references.exposed(f)) return undefined;
     const out: ts.CallExpression[] = [];
     for (const r of a.references.of(f)) {
       const callee = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
-      if (!ts.isCallExpression(callee.parent) || callee.parent.expression !== callee) return undefined;
+      if (!ts.isCallExpression(callee.parent) || (callee.parent.expression !== callee && !(isByList && this.listOver(callee)))) return undefined;
       out.push(callee.parent);
     }
     return out;
   }
   /** Whether a read of `e` (of one of the members `names`; undefined: of any) runs code that is not seen. */
   private isTrap(e: ts.Expression, names?: readonly (string | undefined)[]): boolean {
-    return this.written.trapped.length > 0 && this.sources(e).some((x) => this.isTrapped(x.t, names, x.made, x.isRow));
+    return this.written.trapped.length > 0 && this.sources(e).some((x) => this.isTrapped(x.t, names, x.made, x.isRow)) && !this.isHere(e);
   }
   /** The same of `e` and of all that is in it, for what reads all of that: `JSON.stringify({ client })`. */
   private isTrapIn(e: ts.Expression, seen = new Set<ts.Node>()): boolean {

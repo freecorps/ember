@@ -670,6 +670,14 @@ function textOf(doc: object | null) {
 function put(all: Map<string, Due>, d: Due) { all.set(d.shelf, d); }
 async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.insert("logs", { name: d.shelf + now }); }
 `;
+  // The two rows are compared as texts, without the members that a table leaves out; the table may leave none out.
+  const PRINTS = {
+    "a function that calls itself for each member": 'function print(x: unknown): string { if (x === null || typeof x !== "object") return JSON.stringify(x) ?? ""; if (Array.isArray(x)) return `[${x.map(print).join()}]`; return Object.keys(x).sort().map((k) => `${k}:${print((x as Record<string, unknown>)[k])}`).join(); }',
+    "one that goes over the entries": 'function print(x: unknown): string { if (x === null || typeof x !== "object") return JSON.stringify(x) ?? ""; if (Array.isArray(x)) return `[${x.map(print).join()}]`; return Object.entries(x).map(([k, y]) => `${k}:${print(y)}`).join(); }',
+    "one that puts the members in order first": "function sorted(x: unknown): unknown { if (Array.isArray(x)) return x.map(sorted); if (x && typeof x === \"object\") return Object.fromEntries(Object.keys(x).sort().map((k) => [k, sorted((x as Record<string, unknown>)[k])])); return x; }\nconst print = (x: unknown) => JSON.stringify(sorted(x));",
+  };
+  const shown = (print: string, part = "const copy: Record<string, unknown> = { ...doc }; for (const k of out) delete copy[k]; return copy;", more = "") =>
+    made('if (change.oldDoc && change.newDoc && print(shown(table, change.oldDoc)) === print(shown(table, change.newDoc))) return; await note(ctx, { shelf: d.shelf, of: change.id });', `${NOTE}const LEFT_OUT: Partial<Record<string, readonly string[]>> = { books: ["seen"] };\nfunction shown(table: string, doc: object) { const out = LEFT_OUT[table]; if (!out) return doc; ${part} }\n${print}\n${more}`);
   const EACH = 'for (const x of all.values()) if (x.shelf) await apply(ctx.innerDb, x, Date.now());';
   const SAME = 'if (textOf(change.oldDoc) === textOf(change.newDoc)) return; await ctx.db.insert("logs", { name: d.shelf });';
   const MAP = "const all = new Map<string, Due>();";
@@ -685,6 +693,7 @@ async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.inse
     ["is put in a `Map` as an object of its members", made(`${MAP} put(all, { shelf: d.shelf }); ${EACH}`, DUE)],
     ["is put in a list", made("const all: Due[] = []; all.push(d); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
     ["is scheduled", made('await ctx.scheduler.runAfter(0, "a:m" as any, { id: change.id, shelf: d.shelf }); await ctx.db.insert("logs", { name: d.shelf });')],
+    ...Object.entries(PRINTS).map(([by, print]): [string, Record<string, string>] => [`is compared as a text, by ${by}`, shown(print)]),
   ])("of such a table, which %s: it is a row, too", (_, files) => {
     const { why, out } = mark(files);
     expect(why).not.toMatch(/not known/);
@@ -712,6 +721,14 @@ async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.inse
     ["is taken out of a `Map` by its key, and given a `Proxy`", made(`${MAP} put(all, d); (all.get(d.shelf) as any).meta = card; await ctx.db.patch(d.shelf, { name: "t" });`, DUE)],
     ["is taken out of a `Map` by a helper, and given a `Proxy`", made(`${MAP} put(all, d); spoil(all); ${EACH}`, `${DUE}function spoil(all: Map<string, Due>) { all.forEach((x) => { (x as any).meta = card; }); }\n`)],
     ["is put in a list that another one is spread in", made("const all: Due[] = []; all.push(d); all.push(...[card]); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
+    ...Object.entries(PRINTS).flatMap(([by, print]): Array<[string, Record<string, string>]> => [
+      [`is compared as a text, where the copy has a \`Proxy\`, by ${by}`, shown(print, "const copy: Record<string, unknown> = { ...doc }; copy.more = card; return copy;")],
+      [`is compared as a text, where a list with a \`Proxy\` is printed too, by ${by}`, shown(print, undefined, "export const all = [card].map(print);")],
+      [`is compared as a text, where the function goes where its calls are not seen, by ${by}`, shown(print, undefined, 'import { install } from "watch-rows";\ninstall(print);')],
+    ]),
+    ["is compared as a text, by one that puts a `Proxy` in the lists that it goes over", shown(PRINTS["one that goes over the entries"].replace("return `[", "(x as any).at = card; return `["))],
+    ["is compared as a text, by one that puts a `Proxy` in what it makes of it", shown(PRINTS["one that puts the members in order first"].replace("[k, sorted(", '[k, k === "a" ? card : sorted('))],
+    ["is compared as a text, by one that puts it in what is made of its members", shown(PRINTS["one that puts the members in order first"].replace("JSON.stringify(sorted(x))", "{ const y: any = sorted(x); y.more = card; return JSON.stringify(y); }"))],
   ])("of such a table, which %s: stays not known", (_, files) => {
     const { why, out } = mark(files);
     expect(why).toMatch(/what an element changes is not known, by `|but an element changes `put\(all, d\)`/);
