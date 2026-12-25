@@ -382,7 +382,7 @@ day between is for clocks.) In that chain:
 - **The sweep's key** is in no row now. A row loses its key in two ways only. The collector deletes the row, after 31 days without a reference. An import gives the row another key, and then the old
   key is in a row of its own in the same transaction, which again only the collector deletes. So at every state since A − 30 days the key was in no row, or in one without a reference for 31 days or since an import.
 
-So a restored state may have a row with the key, but none with a reference. From such a state on nothing gives it one: its `zero_since` is 31 days ago by then, so the body is gone ("When a body is gone"), and an import uses another key. Wherever the delete lands, nobody can miss the object.
+So a restored state may have a row with the key, but none with a reference. From such a state on nothing gives it one: its `zero_since` is 31 days ago by then, or a little less by another clock, so the body is gone ("When a body is gone"), and an import uses another key. Wherever the delete lands, nobody can miss the object.
 Two rules in the code carry this, and each has its test: only the collector deletes a row with a body, and an import never drops a key.
 
 ### When a body is gone
@@ -404,14 +404,15 @@ may copy the reference, `finish` counts it, and so does the rebuild after half-s
 
 1. **What the shard wrote down.** Before each request to R2, in a transaction of its own, the collector stores the latest `zero_since` among the bodies that it is about to delete (`blobs_gone` in `_ember_meta`; it only grows). The output gate
    holds the request until that is stored.
-2. **The clock:** 31 days ago, or the grace if that is shorter.
+2. **The clock:** 30.5 days ago, or the grace if that is shorter. A delete is sent at 31 days, and a restore reaches back 30: with 31 here, a start whose clock is a moment behind the last one's would call a body alive
+   that a delete is under way for. So from 30.5 days on, a body is gone although the collector takes it only at 31.
 
 **Why the first: the grace may change between the delete and the write.** With a grace of an hour, a delete is sent for a body that lost its document two hours ago. The next deploy says 31 days. By the clock alone the grace
 would not be over, and a write would take back a body whose object is about to go. The same with a clock that goes back. The alternative was a mark in each row, one more row written for each collected body. This is one row for each turn that
 deletes, up to 100 bodies. Its price: a body that lost its document before the latest of a turn, and was not in that turn, is gone as well, and the collector takes it as due, whatever the new grace is. These are bodies whose old grace was over.
 
 **Why the second: a restore takes the note back too.** In every state that a restore can reach, a body whose delete was sent has the `zero_since` that it had then, and that is at least 31 days ago by the time anybody writes (the argument above). So the clock says of it what
-the note said. A grace over 31 days does not move this limit: it may have been shorter when the delete was sent. So with a grace of 60 days a body can be 40 days old, still there, and gone all the same. It stays for a restore, and
+the note said. A longer grace does not move this limit: it may have been shorter when the delete was sent. So with a grace of 60 days a body can be 40 days old, still there, and gone all the same. It stays for a restore, and
 not for a document without its body.
 
 **The exceptions:**
@@ -506,6 +507,12 @@ says what is given up ("When a body is gone" has the rest): a restore to before 
 `null` and the URL 404. The same happens when an object is deleted by hand. It holds for the row of an old key as well: with a grace of a day, a restore to before an import that was
 two days ago finds the document as it was, and the object of its old key gone. If the restored body was still `local`, the shard copies its bytes again, but a delete that lands late may take that copy. So with less than 31
 days, no restore over the grace back is sure of any body that was deleted or imported again.
+
+Two more things go with it:
+
+- **A restore that is undone.** With a grace of an hour, a body is written, and the shard is restored to a time before that. No row has the body's key any more. The sweep takes objects that are a day old, so 25 h after the write it
+  deletes this one. Undoing the restore then finds the document without its body, although nobody ever deleted, replaced or imported it. With 31 days the sweep waits until no undo can reach that far.
+- **A longer grace helps only 31 days after it was set.** Until then a restore can go back to a time when the short one held, and what that one let go is not in R2.
 
 **Files keep their 24 h.** A restore over a day back can miss a file. That is so today and is not changed here.
 

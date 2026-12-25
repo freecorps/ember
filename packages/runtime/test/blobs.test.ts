@@ -425,6 +425,19 @@ describe("the sweep, and a restore", () => {
     expect([asked, known]).toEqual([3, ["blob_restored:n1", "blob_restored:n2", "blob_restored:n3"]]);
   });
 
+  it("R2 never answers with the marks: the sweep of that shard is refused in time, and nothing goes", async () => {
+    let asked = 0;
+    const shard = await withBucket({ list: () => (asked++, new Promise<never>(() => undefined)) });
+    const { timeoutMs } = BLOB_MOVER;
+    BLOB_MOVER.timeoutMs = 50;
+    try {
+      const answer = await Promise.race([shardStub(shard).blobOrphans(shard, [blobKey(shard, "_storage_01J00000000000000000000000")]), sleep(5000).then(() => "no answer")]);
+      expect([asked, answer]).toEqual([1, { ok: false, code: expect.any(String), message: expect.stringMatching(/list of this shard's restores/) }]);
+    } finally {
+      BLOB_MOVER.timeoutMs = timeoutMs;
+    }
+  });
+
   it("a key of another shard is no orphan of this one", async () => {
     const shard = await withBucket({});
     const [mine, other] = [shard, "org:other"].map((x) => blobKey(x, "_storage_01J00000000000000000000000"));

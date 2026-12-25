@@ -80,16 +80,20 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         entry.tables[t.name] = n;
       }
       if (meta.projections?.length) log(`${shard}: ${meta.projections.join(", ")} left out: a projection's rows are other shards', and come back by themselves`);
-      if (meta.files) {
+      // (Also when it had none at first: a document that came since may name one.)
+      if (meta.files || named.size) {
         let n = 0;
         const rows = pages(shard, "_storage", (k) => (n += k));
         const seen: string[] = [];
-        await zip.add(`shards/${b64url(shard)}/_storage/documents.jsonl`, (async function* () {
-          for await (const line of rows) {
-            seen.push(line);
-            yield line;
-          }
-        })());
+        const first = await rows.next();
+        if (!first.done) {
+          await zip.add(`shards/${b64url(shard)}/_storage/documents.jsonl`, (async function* () {
+            for (let r: IteratorResult<string, void> = first; !r.done; r = await rows.next()) {
+              seen.push(r.value);
+              yield r.value;
+            }
+          })());
+        }
         for (const line of seen) {
           const r = decodeJson(line) as ImportFileRow;
           named.delete(r.id);

@@ -267,6 +267,25 @@ describe("ember export and ember import ember", () => {
     }
   });
 
+  it.each([0, 1])("a file that comes with its document while the export reads is in it, with %i files in the shard before", async (before) => {
+    const add = (d: ReturnType<typeof deployment>, n: number, text: string) => {
+      const [id, sha256] = [newStorageId(n), createHash("sha256").update(text).digest("hex")];
+      d.shard("org:a").engine.importer.files([{ id, sha256, size: text.length, contentType: null, createdAt: 1 }]);
+      d.bucket.set(fileKey("org:a", sha256), new TextEncoder().encode(text));
+      d.insert("org:a", { org: "a", file: id }, "plain");
+    };
+    let came = false;
+    const from = deployment({ on: (call, d) => {
+      if (call !== "GET export" || came) return;
+      came = true;
+      add(d, 1, "a file");
+    } });
+    from.insert("org:a", { org: "a" }, "plain");
+    if (before) add(from, 2, "other");
+    const m = await exportEmber({ project, target: from.target, shards: ["org:a"], out: out("f.zip"), log });
+    expect([came, m.shards[0]!.files, m.shards[0]!.missing, warned()]).toEqual([true, before + 1, undefined, []]);
+  });
+
   it("a runtime that was rolled back to one without bodies: each one is said", async () => {
     const from = source();
     const older = answering(from, (path, value) => {

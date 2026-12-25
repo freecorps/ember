@@ -157,7 +157,7 @@ class World {
   }
   /** Whether nothing may refer to this body again. */
   private gone(r: Row | undefined): boolean {
-    return !r || (r.refcount === 0 && r.zero_since !== null && (this.sent.has(r.key) || r.zero_since <= Math.max(this.noted(), Date.now() - Math.min(this.grace, GRACE))));
+    return !r || (r.refcount === 0 && r.zero_since !== null && (this.sent.has(r.key) || r.zero_since <= Math.max(this.noted(), Date.now() - Math.min(this.grace, 30.5 * DAY))));
   }
   /** Refused only when the body is gone. */
   copy(doc: string): void {

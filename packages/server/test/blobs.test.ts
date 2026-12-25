@@ -2,7 +2,7 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { recountFiles } from "../src/rebuild.ts";
-import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES } from "../src/blobs.ts";
+import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES, deletedUpTo } from "../src/blobs.ts";
 import {
   createEngine,
   defineComponent,
@@ -942,6 +942,33 @@ describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
     expect(bodies(90 * DAY).due(t.now.t, 10)).toEqual([]);
     expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
     expect(t.engine.importer.finish().missingFiles).toMatchObject({ count: 1 });
+  });
+
+  test("a delete sent the moment the grace is over, a restore that takes its note, and a next start whose clock is behind", () => {
+    const { t, id, bodies } = back(31 * DAY);
+    const due = bodies().due(t.now.t, 10);
+    expect(due).toHaveLength(1);
+    bodies().deleting(due);
+    t.sql(`DELETE FROM "_ember_meta" WHERE "key" = 'blobs_gone'`);
+    t.now.t -= 6 * 3_600_000;
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
+  });
+
+  test("a gone body does not come back by deleting its document and writing another in one mutation", () => {
+    const { t, id, row } = back(31 * DAY);
+    const was = row();
+    expect(codeOf(() => t.run("t:move", { id }))).toBe("BlobRefUnknown");
+    expect([row(), t.get(id) !== null]).toEqual([was, true]);
+  });
+
+  test("the note only grows: a later turn with bodies that are older takes nothing back", () => {
+    const { t, id, bodies } = back(2 * 3_600_000);
+    const short = bodies(3_600_000);
+    const [body] = short.due(t.now.t, 10);
+    short.deleting([body!]);
+    short.deleting([{ ...body!, id: "older", zeroSince: body!.zeroSince - DAY }]);
+    expect(deletedUpTo((s, ...p) => t.driver.exec(s, ...p).rows)).toBe(body!.zeroSince);
+    expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
   });
 
   test("a move in one mutation is one, whatever the grace; undone, it lets nothing go", () => {

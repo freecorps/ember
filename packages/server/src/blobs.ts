@@ -256,6 +256,11 @@ type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
 const DAY = 24 * 3_600_000;
 /** How long a body stays once no document holds it: one day more than a point-in-time restore can reach back. */
 export const BLOB_GRACE_MS = 31 * DAY;
+/**
+ * How old the loss of the last document is, by the clock alone, when the body is gone. A delete is sent at 31 days at the earliest, and a
+ * restore that takes the note of it back reaches 30: half a day for the clock of the next start to be behind on either side.
+ */
+const BLOB_GONE_MS = 30.5 * DAY;
 const GONE_META = "blobs_gone";
 
 /** The latest `zero_since` of the bodies whose objects were ever sent for deletion, written before each request; -1: none was. */
@@ -268,9 +273,9 @@ export const setDeletedUpTo = (exec: Exec, at: number): void => void exec(`INSER
  * another key (docs/design/blob-fields.md §7, "When a body is gone").
  *
  * Two answers, and the later one counts. What this database wrote down before it asked R2 (`deletedUpTo`): right whatever the grace was then.
- * And the clock, for a database that a restore took back to before it wrote that. No grace over the default makes this one later: it may have been shorter when the delete was sent.
+ * And the clock, for a database that a restore took back to before it wrote that. No longer grace makes this one later: it may have been shorter when the delete was sent.
  */
-export const goneUpTo = (exec: Exec, now: number, graceMs: number = BLOB_GRACE_MS): number => Math.max(deletedUpTo(exec), now - Math.min(graceMs, BLOB_GRACE_MS));
+export const goneUpTo = (exec: Exec, now: number, graceMs: number = BLOB_GRACE_MS): number => Math.max(deletedUpTo(exec), now - Math.min(graceMs, BLOB_GONE_MS));
 
 /** Makes what a shard without bodies does not have: the two tables, and the column of `_files`. Whether something was not there. */
 export function makeBlobTables(exec: Exec): boolean {
