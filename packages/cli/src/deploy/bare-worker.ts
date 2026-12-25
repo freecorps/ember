@@ -29,6 +29,6 @@ export async function bareWorker(o: { current: CurrentState; worker: string; pro
   } catch (e) {
     return { bare: false, doubt: (e as Error).message };
   }
-  if (current.namespacesCut) return { bare: false, doubt: "the account's list of Durable Object namespaces is longer than one answer" };
+  if (current.unlisted) return { bare: false, doubt: current.unlisted };
   return { bare: true };
 }

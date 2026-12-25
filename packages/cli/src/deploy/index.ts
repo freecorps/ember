@@ -318,6 +318,8 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   if (!d.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/deployments`, d.status, d.errors);
   if (!ns.success) throw new CloudflareApiError("GET /workers/durable_objects/namespaces?per_page=1000", ns.status, ns.errors);
   if (!secrets.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/secrets`, secrets.status, secrets.errors);
+  // A list that is missing from its answer, or may go on after it, shows what the Worker has, not what it has not.
+  const unlisted = !Array.isArray(ns.result) || !Array.isArray(secrets.result) ? "an answer of the Cloudflare API came without its list" : ns.result.length >= NAMESPACES_PAGE ? "the account's list of Durable Object namespaces is longer than one answer" : null;
   const provisionedClasses = (ns.result ?? []).filter((n) => n.script === worker && n.class).map((n) => n.class!);
   const shardNs = shardNamespaceOf(ns.result ?? [], worker);
   const s = sub?.success ? sub.result : null;
@@ -328,7 +330,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     activeVersions: d.result?.deployments?.[0]?.versions ?? [],
     secrets: (secrets.result ?? []).map((x) => x.name),
     shardNamespace: shardNs,
-    ...((ns.result ?? []).length >= NAMESPACES_PAGE ? { namespacesCut: true as const } : {}),
+    ...(unlisted ? { unlisted } : {}),
     ...(s && typeof s.enabled === "boolean" ? { subdomain: { enabled: s.enabled, previews_enabled: s.previews_enabled === true } } : {}),
     ...(st ? { settings: { cpuMs: typeof st.limits?.cpu_ms === "number" ? st.limits.cpu_ms : null, placement: typeof st.placement?.mode === "string" ? st.placement.mode : null } } : {}),
   };
