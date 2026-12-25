@@ -11,14 +11,17 @@ import { outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
 /** Written by the app, in its functions directory or beside it: not a declaration file, nor a package. */
 export const isOwn = (sf: ts.SourceFile): boolean => !sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName);
 
-const deployed = new WeakMap<ts.Program, Set<ts.SourceFile>>();
+const TEST = /\.(test|spec)\.[cm]?[jt]sx?$/;
+/** The same, and `test.setup.ts`, which only tests have run for them. */
+const TEST_OR_SETUP = /(\.(test|spec)|(^|\/)test\.setup)\.[cm]?[jt]sx?$/;
+const deployed = new Map([TEST, TEST_OR_SETUP].map((names) => [names, new WeakMap<ts.Program, Set<ts.SourceFile>>()]));
 /** A test is not deployed: what it calls is no caller. One that the app imports is no test, whatever its name. */
-export function isTest(program: ts.Program, sf: ts.SourceFile): boolean {
-  const isNamedSo = (f: ts.SourceFile) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(f.fileName);
+export function isTest(program: ts.Program, sf: ts.SourceFile, names = TEST): boolean {
+  const isNamedSo = (f: ts.SourceFile) => names.test(f.fileName);
   if (!isNamedSo(sf)) return false;
-  let app = deployed.get(program);
+  let app = deployed.get(names)!.get(program);
   if (!app) {
-    deployed.set(program, (app = new Set(program.getSourceFiles().filter((f) => isOwn(f) && !isNamedSo(f)))));
+    deployed.get(names)!.set(program, (app = new Set(program.getSourceFiles().filter((f) => isOwn(f) && !isNamedSo(f)))));
     const checker = program.getTypeChecker();
     for (const f of app) {
       const visit = (n: ts.Node): void => {
@@ -154,6 +157,33 @@ export class References {
     if (hit === undefined) this.writes.set(d, (hit = this.of(d).some((r) => writeOf(r) !== undefined)));
     return hit;
   }
+  /**
+   * Whether nothing that is deployed names `d`, which its module exports by its own name: only tests, and `test.setup.ts`, do. Not one
+   * that another module has a name for, by an import that it does not use or by `export * from` too: that is no use of it, and what
+   * is behind it may be.
+   */
+  isForTests(d: ts.Node): boolean {
+    const isLeft = (n: ts.Node): boolean => isTest(this.a.program, n.getSourceFile(), TEST_OR_SETUP);
+    if (this.exposed(d) || this.of(d).some((r) => !isLeft(r))) return false;
+    if (!this.passed) {
+      const passed = (this.passed = new Set());
+      const add = (s: ts.Symbol | undefined): void => (s ? this.target(s).declarations : undefined)?.forEach((x) => passed.add(x));
+      for (const sf of this.a.program.getSourceFiles()) {
+        if (!isOwn(sf) || isLeft(sf)) continue;
+        for (const st of sf.statements) {
+          const names = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : ts.isExportDeclaration(st) ? st.exportClause : undefined;
+          if (ts.isImportDeclaration(st) && st.importClause?.name) add(this.checker.getSymbolAtLocation(st.importClause.name));
+          if (names && (ts.isNamedImports(names) || ts.isNamedExports(names))) for (const x of names.elements) add(this.checker.getSymbolAtLocation(x.name));
+          if (ts.isExportDeclaration(st) && !st.exportClause && st.moduleSpecifier) {
+            const m = this.checker.getSymbolAtLocation(st.moduleSpecifier);
+            if (m) this.checker.getExportsOfModule(m).forEach(add);
+          }
+        }
+      }
+    }
+    return !this.passed.has(d);
+  }
+  private passed: Set<ts.Node> | undefined;
   /** Where the module that exports `d` is taken whole, if one is: uses of it may not be in `of`. */
   exposed(d: ts.Node): ts.Node | undefined {
     return this.exposures.get(d);

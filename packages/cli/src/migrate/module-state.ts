@@ -202,7 +202,8 @@ export class ModuleState {
   private ofDeclared(d: ts.NamedDeclaration, f: FnNode | undefined): State | undefined {
     const name = d.name!.getText();
     if (ts.isFunctionDeclaration(d) && !d.body) return undefined;
-    const refs = this.refsTo(d);
+    const named = this.refsTo(d);
+    const refs = named.filter((r) => !this.isForTests(r));
     const home: Home = { load: f };
     // (A local variable: it outlives the call that made it only in a function that is made there.)
     if (f && refs.every((r) => this.homeOf(r) === this.homeOf(d))) return undefined;
@@ -233,12 +234,26 @@ export class ModuleState {
     if (this.isPlain(d.name as ts.Expression, "") || (from && this.isVar(from))) return undefined;
     const q = this.firstOf(once ?? refs, home, d);
     const use = q.write ?? q.use ?? (whole.length ? whole[0]!.parent : undefined);
-    if (!use || q.write || f || once || !isConstant(d) || ![...q.loads].every((n) => this.isBeforeEnd(n, d.getSourceFile()) && this.isPutData(n))) return at(use);
+    // (Frozen, it would throw where the tests change it.)
+    if (!use || q.write || f || once || named.length > refs.length || !isConstant(d) || ![...q.loads].every((n) => this.isBeforeEnd(n, d.getSourceFile()) && this.isPutData(n))) return at(use);
     // (What is in a map can be frozen, and the map cannot: nothing else may have it.)
     const isMap = init && ts.isNewExpression(init) && /^(Map|Set)$/.test(init.expression.getText()) && this.isGlobal(init.expression);
     const freeze = isMap ? !whole.length && !this.a.references.exposed(d) && refs.every((r) => this.isReadThere(r, q.loads)) && (init.arguments ?? []).every((y) => this.isData(y)) && `${name}: [...${name}]` : this.isDataOf(d as Declared) && name;
     if (!freeze) return at(use);
     return refs.some((r) => this.isFrozenAt(r)) ? undefined : at(use, { freeze, caught: q.caught });
+  }
+  /**
+   * Whether `n` is in a function that nothing deployed calls: `export function setClockForTests(f) { clock = f; }`, named by tests
+   * alone. (One that is a Convex function is made by a call, `mutation(…)`, and is no such declaration.)
+   */
+  private isForTests(n: ts.Node): boolean {
+    let f = fnOf(n);
+    for (let up = f && fnOf(f); up; up = fnOf(up)) f = up;
+    const v = f && !ts.isFunctionDeclaration(f) ? outer(f as ts.Expression).parent : f;
+    const d = v && (ts.isFunctionDeclaration(v) || (ts.isVariableDeclaration(v) && ts.isIdentifier(v.name) && isConstant(v))) ? v : undefined;
+    if (!d) return false;
+    const flags = ts.getCombinedModifierFlags(d);
+    return !!(flags & ts.ModifierFlags.Export) && !(flags & ts.ModifierFlags.Default) && (!ts.isFunctionDeclaration(d) || ts.isSourceFile(d.parent)) && this.a.references.isForTests(d);
   }
   /** Where a class is used other than to make one, to extend it, or to name a member: its static fields go with it. */
   private takenWhole(c: ts.ClassLikeDeclaration, seen = new Set<ts.Node>()): ts.Node[] {
@@ -427,18 +442,30 @@ export class ModuleState {
     return (!init || this.isSteady(init, d)) && this.isSteady(made, d);
   }
   /** Whether `e` makes a text, a number, `true` or `false`, by how it is written: `{ … } as unknown as number` has that type too. */
-  private isOneValue(e: ts.Expression): boolean {
+  private isOneValue(e: ts.Expression, seen: readonly ts.Node[] = []): boolean {
     const x = skipOuter(e);
     if (ts.isStringLiteralLike(x) || ts.isNumericLiteral(x) || ts.isTemplateExpression(x) || ts.isPrefixUnaryExpression(x) || ts.isTypeOfExpression(x)) return true;
     if (x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return true;
-    if (ts.isConditionalExpression(x)) return this.isOneValue(x.whenTrue) && this.isOneValue(x.whenFalse);
-    if (ts.isBinaryExpression(x)) return x.operatorToken.kind !== ts.SyntaxKind.CommaToken && (!LOGICAL.has(x.operatorToken.kind) || (this.isOneValue(x.left) && this.isOneValue(x.right)));
+    if (ts.isConditionalExpression(x)) return this.isOneValue(x.whenTrue, seen) && this.isOneValue(x.whenFalse, seen);
+    if (ts.isBinaryExpression(x)) return x.operatorToken.kind !== ts.SyntaxKind.CommaToken && (!LOGICAL.has(x.operatorToken.kind) || (this.isOneValue(x.left, seen) && this.isOneValue(x.right, seen)));
     if (ts.isPropertyAccessExpression(x)) return (x.name.text === "length" || x.name.text === "size") && this.isOf(x.expression, "language");
     if (!ts.isCallExpression(x)) return false;
     const callee = skipOuter(x.expression);
     if (this.isGlobal(callee)) return /^(JSON\.stringify|String|Number|Boolean|Math\.\w+)$/.test(callee.getText());
+    /** Of all that `f` gives, by a `return` or as its body. */
+    const isAllOf = (f: FnNode | undefined): boolean => {
+      if (!f?.body || seen.includes(f) || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
+      const all = ts.isBlock(f.body) ? this.a.returnsOf(f) : [f.body];
+      return all.length > 0 && all.every((y) => !!y && this.isOneValue(y, [...seen, f]));
+    };
+    if (ts.isIdentifier(callee)) return isAllOf(this.a.functionOf(callee));
+    // (`rows.reduce((sum, row) => sum + row.size(), 0)`)
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "reduce" && x.arguments.length === 2 && this.isOf(callee.expression, "language")) {
+      const by = skipOuter(x.arguments[0]!);
+      return isFnNode(by) && isAllOf(by) && this.isOneValue(x.arguments[1]!, seen);
+    }
     // (`slice` of a list is a list.)
-    return ts.isPropertyAccessExpression(callee) && this.isOf(callee.expression, "language") && (TEXTS.has(callee.name.text) || (STEADY.has(callee.name.text) && this.isOneValue(callee.expression)));
+    return ts.isPropertyAccessExpression(callee) && this.isOf(callee.expression, "language") && (TEXTS.has(callee.name.text) || (STEADY.has(callee.name.text) && this.isOneValue(callee.expression, seen)));
   }
   /**
    * Whether a call of `f`, a function of the app that is given what is steady, gives the same each time, and does nothing else: it
@@ -491,7 +518,10 @@ export class ModuleState {
       if (this.isGlobal(callee)) return callee.getText() === "Object.assign" ? !!n.arguments[0] && (this.isFresh(n.arguments[0]) || isMine(n.arguments[0])) : !/^(Object\.(define\w+|setPrototypeOf|freeze|seal|preventExtensions)|Reflect\.(?!ownKeys|has|get)\w+)$/.test(callee.getText());
       const m = callee.name.text;
       if (this.isOf(callee.expression, "language")) return ((PUTS.has(m) || SELF.has(m) || TAKES.has(m)) && isMine(callee.expression)) || ((LOOKS.has(m) || ONE.has(m) || LIST.has(m) || (BY_CALLBACK.has(m) && !["then", "catch", "finally"].includes(m)) || STEADY.has(m)) && !OF_FUNCTION.has(m) || m === "toString");
-      return this.isPackages(callee) || this.isOf(callee.expression, "package");
+      if (this.isPackages(callee) || this.isOf(callee.expression, "package")) return true;
+      // (`RULES.reduce((sum, r) => sum + r.size(), 0)`: each that may be there. What it names is there as long as it is.)
+      const all = this.a.callers.records.calledAt(callee) ?? this.a.callers.records.calledInReduce(callee);
+      return !!all && all.every((g) => this.isSteadyFn(g, g));
     };
     const isName = (n: ts.Identifier): boolean => {
       if (n.text === "undefined") return true;
@@ -500,12 +530,22 @@ export class ModuleState {
       if (d && isIn(d)) return true;
       return this.isGlobal(n) ? SAME_AGAIN.test(n.text) || n.text === "structuredClone" : this.isSteadyOther(n, d, by);
     };
-    const is = isAll(f);
+    const is = isAll(f) || this.isFilling(f);
     // (What was asked meanwhile may have gone by this one.)
     if (!is) for (const g of [...this.steadyFns.keys()].slice([...this.steadyFns.keys()].indexOf(f))) this.steadyFns.delete(g);
     this.steadyFns.set(f, is);
     if (!is) this.intoPackagesOf.set(f, this.intoPackages);
     return is;
+  }
+  /** `() => (size ??= …)`, where the text or the number that it keeps is the same whoever asks first (`isMemo`). */
+  private isFilling(f: FnNode): boolean {
+    let d: ts.Declaration | undefined;
+    const visit = (n: ts.Node): void => {
+      if (!d && ts.isIdentifier(n) && isTarget(n)) d = this.a.declOf(n);
+      if (!d) ts.forEachChild(n, visit);
+    };
+    if (f.body) visit(f.body);
+    return !!d && ts.isVariableDeclaration(d) && this.isMemo(d, d.initializer && skipOuter(d.initializer), this.refsTo(d));
   }
   /**
    * `structuredClone(x)`, `JSON.parse(JSON.stringify(x))`, by the language's own functions: what they answer, and all that is in it, was
@@ -551,7 +591,20 @@ export class ModuleState {
   private isSteadyOther(n: ts.Identifier, d: ts.Declaration | undefined, by: ts.Node): boolean {
     const f = this.a.functionOf(n);
     if (f && this.a.inProject(f)) return !!d && !this.a.references.isWritten(d as ts.NamedDeclaration) && this.isSteadyFn(f, by);
-    return this.isSteadyMade(n) || this.isSteadyName(n, by) || (!!d && this.isSteadyList(d));
+    return this.isSteadyMade(n) || this.isSteadyName(n, by) || (!!d && (this.isSteadyList(d) || this.isRegistry(d)));
+  }
+  /**
+   * `const RULES = [defineRule({ … }), defineRule({ … })];` of a module, a list that nothing is seen to change, nor what is in it. (What
+   * a member of one gives when it is called is asked there.)
+   */
+  private isRegistry(d: ts.Declaration): boolean {
+    if (!ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !isConstant(d) || !d.initializer || !ts.isArrayLiteralExpression(skipOuter(d.initializer)) || this.a.references.exposed(d)) return false;
+    const seen = this.steady.get(d);
+    if (seen !== undefined) return seen;
+    this.steady.set(d, false);
+    const is = !this.ofDeclared(d, undefined);
+    this.steady.set(d, is);
+    return is;
   }
   /**
    * `const COPIED = new Set(["a", "b"]);` of a module, or a `Map`: of texts that are steady, and all that the app does with it is to ask
