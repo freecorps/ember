@@ -5,17 +5,22 @@ Routing (receiving). It runs in your own Cloudflare account.
 
 ```ts
 // ember/ember.config.ts
-import { defineApp, createFunctionHandle } from "@freecorps/ember-server";
+import { defineApp } from "@freecorps/ember-server";
 import { email } from "@freecorps/ember-email";
+import { internal } from "./_generated/api";
 
 export default defineApp().use(email, {
   config: {
     domains: ["acme.com"],                                 // inbound domains routed to this Worker
     rateLimit: { rate: 100, period: 60_000 },              // per project
-    hooks: { onInbound: createFunctionHandle("support:onInbound") },
+    hooks: { onInbound: internal.support.onInbound },
   },
 });
 ```
+
+`hooks` and `zeroAccess.key` take a function reference: it is a function of whoever writes the config, the app or a
+component that installs this one for itself, and one that does not exist, or is of another type, is an error of `ember codegen` and
+`ember deploy`. A handle (`createFunctionHandle(...)`) names the **app's** function, also inside a component.
 
 ```ts
 // ember/users.ts
@@ -218,7 +223,7 @@ answer within `screenTimeoutMs` (default 5000, at least 100) files the message a
 
 ```ts
 defineApp().use(email, {
-  config: { hooks: { onInbound: createFunctionHandle("support:onInbound"), onScreen: createFunctionHandle("spam:screen") } },
+  config: { hooks: { onInbound: internal.support.onInbound, onScreen: internal.spam.screen } },
 });
 ```
 
@@ -278,7 +283,7 @@ a mailbox that is plaintext, write `return null` in `find` too, or answer `{ sea
 import { setEmailZeroAccess } from "@freecorps/ember-email";
 import { zeroAccessInbound } from "@freecorps/ember-email/e2ee";
 setEmailZeroAccess(zeroAccessInbound());
-defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroAccessKey), requireSealed: true } } });
+defineApp().use(email, { config: { zeroAccess: { key: internal.mail.zeroAccessKey, requireSealed: true } } });
 ```
 
 - The `.eml` and each attachment become encrypted files (`@freecorps/ember-e2ee/files`, a File DEK each); subject, text,
