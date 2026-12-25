@@ -71,6 +71,7 @@
  * (`stage: "payload"`) after the same work (a payload decryption is attempted even when the wrap fails), so none of
  * them is an oracle for the others.
  */
+import { base64ToBytes, bytesToBase64 } from "@freecorps/ember-values";
 import { codecGuard, decodeLabeled, encodeLabeled, HASH_LENGTH, idFits, KEM_NAMES, SUITES, type KemKey, type KemName, type Kind } from "./codec.ts";
 import { GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
@@ -779,40 +780,13 @@ export async function openLink<T extends Record<string, unknown> = Record<string
 // --------------------------------------------------------------------------------------------- link URLs
 
 /** base64url without padding. */
-export function base64url(b: Uint8Array): string {
-  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  let out = "";
-  let i = 0;
-  for (; i + 2 < b.length; i += 3) {
-    const n = (b[i]! << 16) | (b[i + 1]! << 8) | b[i + 2]!;
-    out += A[(n >> 18) & 63]! + A[(n >> 12) & 63]! + A[(n >> 6) & 63]! + A[n & 63]!;
-  }
-  if (i < b.length) {
-    const n = (b[i]! << 16) | ((b[i + 1] ?? 0) << 8);
-    out += A[(n >> 18) & 63]! + A[(n >> 12) & 63]!;
-    if (i + 1 < b.length) out += A[(n >> 6) & 63]!;
-  }
-  return out;
-}
+export const base64url = (b: Uint8Array): string => bytesToBase64(b, true);
 
 export function fromBase64url(s: string): Bytes {
   if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw invalidInput("url", "format");
-  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  const out = new Uint8Array(Math.floor((s.length * 3) / 4));
-  let bits = 0;
-  let acc = 0;
-  let j = 0;
-  for (const ch of s) {
-    acc = (acc << 6) | A.indexOf(ch);
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out[j++] = (acc >> bits) & 0xff;
-    }
-  }
-  // Canonical: the leftover bits must be zero (one string per byte sequence). For such a string `j` is exactly the
-  // allocated length (`floor(6·len / 8)`), so the whole buffer is returned.
-  if ((acc & ((1 << bits) - 1)) !== 0 || j !== out.length) throw invalidInput("url", "format");
+  const out = base64ToBytes(s) as Bytes;
+  // Canonical: the leftover bits must be zero (one string per byte sequence).
+  if (base64url(out) !== s) throw invalidInput("url", "format");
   return out;
 }
 
