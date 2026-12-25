@@ -1168,7 +1168,9 @@ export class EmberClient {
     }
     const fresh: Pending[] = [];
     for (const record of restored) {
-      if (this.pendingByMid.has(record.mid)) continue;
+      // One called since this client started is still pending, or was dropped while this was read: its caller knows, and
+      // it must not go out as whoever is signed in now.
+      if (record.mid.startsWith(`${this.sessionId}-`) || this.pendingByMid.has(record.mid)) continue;
       const why = unencodable(record.args, "args");
       if (why) {
         // Queued by a version that sent `{}` for a `Date`, which IndexedDB kept as one. It is not sent again, and may have
