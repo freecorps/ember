@@ -81,6 +81,7 @@ export interface Touches {
 type Runs = FnNode | ts.ConstructorDeclaration | ts.AccessorDeclaration;
 /** The functions that are made and given back, each once, with all that is known of how it is given. */
 type Makes = ReadonlyMap<Runs, Given>;
+const WITH_MADE: Given = { isDeep: true, names: new Set() };
 const NONE_MADE: Makes = new Map();
 const putMade = (to: Map<Runs, Given>, f: Runs, given: Given): unknown => to.set(f, allGiven([to.get(f), given])!);
 type Made = ts.CallExpression | ts.NewExpression;
@@ -825,11 +826,15 @@ export class Database {
     const out = new Set<ts.Node>();
     // (`ids.map(async (id) => ...)`: whether what an async one gives is waited for is asked of the call.)
     const add = (f: Runs): unknown => f.body && !(isFnNode(f) && isAsync(f) && isRun(f)) && out.add(f.body);
-    // (`{ get: () => () => mark(shelf) }`: who runs the one that is not known has what it gives, too. Of one that a call is given: `madeByCall`.)
+    // (`{ get: () => () => mark(shelf) }`: who runs the one that is not known has what it gives, too.)
     const addMade = (f: Runs): void => f.body && this.madeIn(f.body).forEach((_, g) => void (g.body && !out.has(g.body) && (add(g), addMade(g))));
     const visit = (x: ts.Node): void => {
       if (ts.isTypeNode(x) || over.has(x)) return;
-      if (isRuns(x)) return void ((this.uses.of(x) && !isCallee(x)) || (add(x), ts.isCallExpression(outerOf(x).parent) || addMade(x)));
+      if (isRuns(x)) {
+        if (isCallee(x) || !this.uses.of(x)) return add(x), addMade(x);
+        // (`on(() => () => mark(shelf))`: `on` calls it, and may give what that gives to another.)
+        return void (x.body && this.madeIn(x.body).size && !this.uses.of(x, WITH_MADE) && addMade(x));
+      }
       if (ts.isPropertyDeclaration(x) && x.initializer) out.add(x.initializer);
       for (const b of this.unnamedAt(x)) out.add(b);
       const made = ts.isCallExpression(x) ? this.madeByCall(x) : NONE_MADE;
