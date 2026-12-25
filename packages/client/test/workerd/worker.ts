@@ -1,5 +1,5 @@
 import { createEmberWorker } from "@freecorps/ember-runtime";
-import { defineApp } from "@freecorps/ember-server";
+import { defineApp, paginationOptsValidator, query, type QueryCtx } from "@freecorps/ember-server";
 import { functionsV1, schemaV1 } from "../../../runtime/test/app.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
@@ -12,9 +12,28 @@ export const auth = {
   asked: 0,
 };
 
+/** What `lists:page` reads by: a deploy that changes the code of a paginated query (cursors.workerd.test.ts). */
+export const lists = { by: "by_a" as "by_a" | "by_b", order: "asc" as "asc" | "desc" };
+
 export default createEmberWorker({
   schema: schemaV1,
-  functions: functionsV1,
+  functions: {
+    ...functionsV1,
+    lists: {
+      page: query({
+        args: { paginationOpts: paginationOptsValidator },
+        handler: (ctx: QueryCtx, { paginationOpts }: { paginationOpts: any }) => ctx.db.query("wide").withIndex(lists.by).order(lists.order).paginate(paginationOpts),
+      }),
+      /** The rows of the room that the `config` note names. */
+      room: query({
+        args: { paginationOpts: paginationOptsValidator },
+        handler: (ctx: QueryCtx, { paginationOpts }: { paginationOpts: any }) => {
+          const room = (ctx.db.query("notes").withIndex("by_room", (q: any) => q.eq("room", "config")).order("desc").first() as { body: string } | null)?.body ?? "none";
+          return ctx.db.query("notes").withIndex("by_room", (q: any) => q.eq("room", room)).paginate(paginationOpts);
+        },
+      }),
+    },
+  },
   auth: {
     renews: () => true,
     verify: (token) => {

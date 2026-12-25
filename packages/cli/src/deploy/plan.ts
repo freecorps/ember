@@ -73,6 +73,8 @@ export interface CurrentState {
   secrets?: string[];
   /** The id of the Worker's `Shard` Durable Object namespace (catalog §7.3, m4); null when not listed. */
   shardNamespace?: string | null;
+  /** Why the lists above may be short (more namespaces than one answer holds, an answer without its list): what they lack proves nothing. */
+  unlisted?: string;
   /**
    * The Worker's workers.dev route (`GET .../subdomain`); absent when not read (no Worker, a read that failed): the
    * deploy then sets it as always.
