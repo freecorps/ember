@@ -1207,7 +1207,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       [HELD_WAIT]: async (what) => {
         for (let w; (w = runs.wait(what)); ) await w;
       },
-      [APPLY_ROWS]: applyRows,
+      [APPLY_ROWS]: (shard, source, rows) => {
+        // The triggers read the `.replicated()` tables: convexTest has no `syncReplicas` for a test to call before it.
+        engineOf(shard);
+        syncReplicated();
+        applyRows(shard, source, rows);
+      },
       scheduled: () => [...jobs],
       async advance(ms) {
         if (external) throw new Error("advance(): this harness reads an outside clock (options.clock): move it, then runScheduled(id)");

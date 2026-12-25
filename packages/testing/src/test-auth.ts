@@ -25,10 +25,12 @@ export interface TestAuth {
 }
 export type OpenTestAuth = (o: { config: unknown; env: Record<string, unknown>; now: () => number }) => Promise<TestAuth>;
 
+const closedError = () => new Error("emberTest: this harness is closed (t.close())");
 type AnyCtx = { runQuery?(ref: unknown, args?: unknown): unknown; runMutation?(ref: unknown, args?: unknown): unknown };
 
 export class AuthOfTest {
   private told = false;
+  private closed = false;
   /** Whether the run that is open wrote. */
   private writing = false;
 
@@ -61,6 +63,7 @@ export class AuthOfTest {
   private run(kind: "query" | "mutation", ref: unknown, args: unknown): Promise<unknown> | undefined {
     const fn = this.functionOf(ref);
     if (fn === undefined) return undefined;
+    if (this.closed) return Promise.reject(closedError());
     // At once, and not in the Promise: two calls of one `Promise.all` go one after the other.
     try {
       if (kind === "mutation" && !this.writing) {
@@ -110,12 +113,15 @@ export class AuthOfTest {
 
   /** `withIdentity({ subject, sessionId })` of a session that the test wrote: with the claims of Ember's token, under the given ones. */
   async identity(i: Identity): Promise<Identity> {
+    if (this.closed) throw closedError();
     const session = i.claims?.sessionId;
     const claims = typeof session === "string" ? await this.auth.claims(i.subject, session) : null;
     return claims ? { ...i, claims: { ...claims, ...i.claims } } : i;
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.auth.close();
   }
 }
