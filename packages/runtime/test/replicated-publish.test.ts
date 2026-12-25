@@ -731,6 +731,68 @@ describe("a group above the cap after a deploy (review m4)", () => {
   });
 });
 
+describe("resync all (#811)", () => {
+  const written = async (w: World, p: Publisher) => {
+    for (const name of ["a", "b"]) w.put("plans", { name });
+    await turn(p);
+    return w.bucket.head_();
+  };
+
+  it("starts one new lineage with every group whole, also when the object stops before its turn; the next writes chain from it", async () => {
+    await inBox(async (w) => {
+      const h1 = await written(w, w.publisher());
+      expect(w.publisher().resyncAll()).toEqual([]);
+      const p = w.publisher(); // another instance: only what is on disk
+      await turn(p);
+      const h2 = w.bucket.head_();
+      expect(h2.tl[0]).toBe(h1.tl[0] + 1);
+      expect([h2.seq, Object.keys(h2.groups).sort()]).toEqual([h1.seq, Object.keys(h1.groups).sort()]);
+      for (const g of Object.keys(h2.groups)) expect((await replay(w, g)).rows).toEqual(truth(w, g));
+      w.put("plans", { name: "c" });
+      await turn(p);
+      await turn(w.publisher());
+      expect(w.bucket.head_().tl).toEqual(h2.tl);
+      expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+    });
+  });
+
+  it("one that comes while a turn waits for R2, in the boot check or before its head, is done by the next turn", async () => {
+    // The first head a turn of a new instance writes is the boot check's, the second its publish's.
+    for (const nth of [1, 2])
+      await inBox(async (w) => {
+        const h1 = await written(w, w.publisher());
+        const p = w.publisher();
+        let heads = 0;
+        const put = w.bucket.put.bind(w.bucket);
+        w.bucket.put = async (...a: Parameters<typeof put>) => {
+          if (a[0] === HEAD_KEY && ++heads === nth) p.resyncAll();
+          return put(...a);
+        };
+        w.put("plans", { name: "c" });
+        await turn(p);
+        expect(heads).toBe(2);
+        expect(w.bucket.head_().tl).toEqual(h1.tl);
+        expect(p.nextAt()).toBeLessThanOrEqual(w.now());
+        await turn(p);
+        expect(w.bucket.head_().tl[0]).toBe(h1.tl[0] + 1);
+        expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+        await turn(p);
+        expect(w.bucket.head_().tl[0]).toBe(h1.tl[0] + 1);
+      });
+  });
+
+  it("does nothing while a group is above the cap, and names its tables: its shards would get no news after it", async () => {
+    await inBox(async (w) => {
+      const h1 = await written(w, w.publisher());
+      const p = w.publisher({ maxRows: 1 });
+      expect(p.resyncAll()).toEqual([["rates", "plans"]]);
+      await turn(p);
+      expect(w.bucket.head_().tl).toEqual(h1.tl);
+      expect(Object.keys(w.bucket.head_().groups)).toEqual(Object.keys(h1.groups));
+    });
+  });
+});
+
 describe("a group over half the cap (#809)", () => {
   it("is published, with one warning per instance that names its tables and size", async () => {
     await inBox(async (w) => {

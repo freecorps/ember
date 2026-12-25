@@ -4156,8 +4156,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * RPC (admin `POST /api/_ember/replicas/resync`, source `global:main`): resync one target, or all (`null`). In the pull
-   * layout (§8.4) `{ all }` snapshots every group at the next publish (`targets: null`: not enumerable) and `{ shard }`
-   * is not supported (F6).
+   * layout (§8.4) with `{ all }` every target loads the next publish's snapshot whole, once (`targets: null`: not enumerable), and
+   * `{ shard }` is not supported (F6).
    */
   async replicaResync(shard: string | null): Promise<{ ok: true; targets: number | null } | { ok: false; error: string }> {
     this.setShardName(REPLICATED_SOURCE);
@@ -4165,8 +4165,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.replicated.size) return { ok: false, error: "the schema has no .replicated() tables" };
     const pub = this.publisher;
     if (pub?.committed) {
-      if (shard !== null) return { ok: false, error: "NotSupported: in the pull layout targets are not enumerable; resync { all: true } republishes every group, and each target switches at its next check" };
-      pub.resyncAll();
+      if (shard !== null) return { ok: false, error: "NotSupported: in the pull layout targets are not enumerable; resync { all: true } has each one load the whole snapshot at its next check" };
+      const large = pub.resyncAll();
+      if (large.length) return { ok: false, error: `above the pull layout's cap: the group${large.length > 1 ? "s" : ""} of ${large.map((t) => t.join(", ")).join("; of ")}. Nothing was done, since the shards could not load it: reduce it, or split its tables by \`to\`, and resync then` };
       this.armAlarm();
       return { ok: true, targets: null };
     }

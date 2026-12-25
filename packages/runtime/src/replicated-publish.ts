@@ -338,6 +338,15 @@ export function layoutCommitted(db: Db): boolean {
 
 // ------------------------------------------------------------------------------------------------ the cap
 
+function sizeOf(db: Db, m: Manifest, t: string): { rows: number; bytes: number } {
+  const tot = { rows: 0, bytes: 0 };
+  for (const r of tableRows(db, m, t)) {
+    tot.rows++;
+    tot.bytes += utf8Length(stringify(r.doc));
+  }
+  return tot;
+}
+
 /**
  * Rows and bytes (UTF-8 of the wire JSON) per replicated table, for the cap (D-r11, Q6). Counted once by a scan (the
  * first replicated commit of an incarnation), then moved by each commit's changes. A commit's totals count only once the
@@ -384,12 +393,7 @@ export class CapCounter {
       // The scan sees this commit's writes already (it runs inside its transaction).
       after = new Map();
       for (const t of replicatedTablesOf(m)) {
-        const tot = { rows: 0, bytes: 0 };
-        for (const r of tableRows(db, m, t)) {
-          tot.rows++;
-          tot.bytes += utf8Length(stringify(r.doc));
-        }
-        after.set(t, tot);
+        after.set(t, sizeOf(db, m, t));
       }
     }
     for (const g of groups) {
@@ -495,6 +499,8 @@ export class Publisher {
   private stamps = 0;
   private snaps = 0;
   private booted = false;
+  /** `resyncAll` was called since the last boot check began. */
+  private anew = false;
   /** The head as last read or written, and its etag (the CAS's). */
   private view: { head: Head; etag: string } | null = null;
   /** `intent` at the last successful fence: a later boot check compares the head with it (§5.1). */
@@ -600,10 +606,21 @@ export class Publisher {
     return this.view?.head ?? null;
   }
 
-  /** Admin `{ all: true }` in the pull layout (§8.4): a snapshot of every group at the next turn, in the same lineage. */
-  resyncAll(): void {
-    for (const g of this.groups()) this.repair.add(g.g);
+  /**
+   * Admin `{ all: true }` in the pull layout (§8.4): the next turn starts a new lineage, so every target puts the snapshot in place of its copy,
+   * once, at its next check (#811). On disk when this returns. What it answers: the tables of the groups above the cap. Then nothing
+   * is done: the new lineage would be without those groups, and their targets without news.
+   */
+  resyncAll(): string[][] {
+    const m = this.manifest();
+    const sizes = new Map(replicatedTablesOf(m).map((t) => [t, sizeOf(this.db, m, t)]));
+    const sum = (g: GroupDef, k: "rows" | "bytes") => g.tables.reduce((n, t) => n + sizes.get(t)![k], 0);
+    const large = this.groups().filter((g) => sum(g, "rows") > this.cap.maxRows || sum(g, "bytes") > GROUP_MAX_BYTES);
+    if (large.length) return large.map((g) => g.tables);
+    this.db.transaction(() => forgetLineage(this.db));
+    this.anew = true;
     this.schedule(this.now());
+    return [];
   }
 
   /** The log, the meta and the publisher's tables (at `global:main`'s boot: its first commit logs). */
@@ -630,7 +647,7 @@ export class Publisher {
    */
   async bootCheck(): Promise<void> {
     this.ensureTables();
-    this.booted = false;
+    this.booted = this.anew = false;
     this.boot = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
     this.stamps = 0;
     for (let attempt = 0; attempt < FENCE_ATTEMPTS; attempt++) {
@@ -695,7 +712,7 @@ export class Publisher {
     const out: TurnResult = { puts: 0, snapshots: 0, deltas: 0, merged: 0, collected: 0, published: false, tableReads: 0, heldBytes: 0, deferred: 0 };
     this.dueAt = null;
     try {
-      if (!this.booted) await this.bootCheck();
+      if (!this.booted || this.anew) await this.bootCheck();
       if (this.repairAt <= this.now()) await this.checkObjects();
       await this.publish(out);
       await this.collect(out);
