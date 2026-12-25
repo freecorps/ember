@@ -153,10 +153,18 @@ export interface State {
   recorded: number[];
 }
 
-const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+// State is a tree of plain records, dense arrays and JSON scalars. Copy each occurrence
+// independently, as a JSON round trip would, without serializing every transition.
+function clone<T>(v: T): T {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(clone) as T;
+  const copy = { ...v };
+  for (const key in copy) copy[key] = clone(copy[key]);
+  return copy;
+}
 /** T's held epoch for a mark its own restore brought back without one (`UNKNOWN_LINEAGE`): below every epoch and the clock. */
 const UNKNOWN = -1;
-/** A marker's `uver` until its answer: above every real one (a number, so states clone and key as JSON). */
+/** A marker's `uver` until its answer: above every real one and exactly representable in a JSON key. */
 const PENDING = Number.MAX_SAFE_INTEGER;
 /** O's users: homed on another Auth shard, applied on T before sources were recorded, never changed here. */
 const OTHER: Record<string, User> = { X: { live: true, val: 1, uver: 1 } };
@@ -559,8 +567,12 @@ export function finish(st0: State, o: ModelOptions, seed: Seed, probe: boolean):
   for (let round = 0; round < 200; round++) {
     const steps = enabled(st, done, seed).filter((s) => !s.fault);
     if (!steps.length) break;
-    const next = ORDER.map((k) => steps.find((s) => s.name.startsWith(k))).find((s) => s !== undefined) ?? steps[0]!;
-    next.run(st, out, c);
+    let next: Step | undefined;
+    for (const prefix of ORDER) {
+      next = steps.find((s) => s.name.startsWith(prefix));
+      if (next) break;
+    }
+    (next ?? steps[0]!).run(st, out, c);
     if (out.length) return out.map((v) => `${v} (${name}'s completion)`);
   }
   if (st.s.outbox.length || st.msgs.length || st.t.inbox.length || st.reads.length || st.t.sweep || st.audit) return [`${name}: no convergence within 200 steps (outbox ${st.s.outbox.length}, in flight ${st.msgs.length}, inbox ${st.t.inbox.length})`];
@@ -625,7 +637,7 @@ function keyOf(st0: State): string {
       }
   for (const r of st.reads) r.marker = mr.get(r.marker)!;
   st.nextMarker = mr.get(st.nextMarker)!;
-  return JSON.stringify(st, (_k, v: unknown) => (v === PENDING ? "inf" : v));
+  return JSON.stringify(st);
 }
 const sorted = (c: Counts): Counts => Object.fromEntries(Object.entries(c).sort(([a], [b]) => a.localeCompare(b)));
 
