@@ -26,6 +26,8 @@ describe("a limit: at it, and one past it", () => {
     ["columns", { sheets: [one, `<row r="1"><c r="C1"><v>1</v></c><c r="XFD1" s="1"/></row>`] }, 3, "S2"],
     // 8 for each cell, the empty one too, and é is 2.
     ["rowBytes", { sheets: [one, `<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="str"><v>é</v></c><c r="D1" t="inlineStr"><is><t>ab</t></is></c><c r="E1" t="e"><v>#N/A</v></c></row>`], strings: ["<t>héllo</t>"] }, 5 * 8 + 6 + 2 + 2 + 4, "S2"],
+    // Of both sheets: 8 and 5 * 8 + 7.
+    ["totalRowBytes", { sheets: [one, `<row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="D2" t="s"><v>0</v></c></row>`], strings: ["<t>é</t>"] }, 8 + 8 + 2 + 3 * 8 + 8 + 2],
     ["numberFormats", { sheets: [one], formats: ["0", "0.0", "dd"] }, 3],
     ["sharedStringsBytes", { sheets: [one], strings: ["<t>é</t>", "<r><t>abc</t></r>", "<t/>"] }, 2 + 3 + 3 * 4],
   ];
@@ -67,6 +69,21 @@ describe("a limit: at it, and one past it", () => {
     await expect(all(book({ sheets: [one] }), { limits: { tags: 3 } })).rejects.toThrow("The spreadsheet passes the limit tags (3). The option limits.tags of readXlsx raises it.");
     await expect(all(book({ sheets: [one] }), { limits: { rowsPerSheet: 0 } })).rejects.toThrow('The spreadsheet passes the limit rowsPerSheet (0) in the sheet "S1". The option limits.rowsPerSheet of readXlsx raises it.');
     await expect(all(book({ sheets: [`<row><c t="str"><v>${"x".repeat(40_000)}</v></c></row>`] }))).rejects.toThrow(/\(32767\)\.$/);
+  });
+
+  it("one text in every cell, and rows that are all empty but for their last cell: refused by their sum, before any is made", async () => {
+    const text = Array.from({ length: 5_000 }, () => `<row>${`<c t="s"><v>0</v></c>`.repeat(30)}</row>`).join("");
+    const shared = book({ sheets: [text], strings: [`<t>${"x".repeat(32_767)}</t>`] });
+    expect(shared.length).toBeLessThan(20_000);
+    expect(await refused(shared)).toEqual(tooLarge("totalRowBytes", 1 << 30));
+    const wide = book({ sheets: [Array.from({ length: 140_000 }, (_, i) => `<row><c r="ALL${i + 1}"><v>1</v></c></row>`).join("")] });
+    expect(await refused(wide)).toEqual(tooLarge("totalRowBytes", 1 << 30));
+  });
+
+  it("a sheet that is left out counts for no sum", async () => {
+    const file = book({ sheets: [one, one, one] });
+    expect(await all(file, { sheets: (s) => s.index !== 1, limits: { totalRowBytes: 16 } })).toHaveLength(2);
+    await expect(all(file, { limits: { totalRowBytes: 16 } })).rejects.toMatchObject({ data: { limit: "totalRowBytes" } });
   });
 
   it("the rows of the largest sheet Excel can have, all formatted and one with a value, pass", async () => {

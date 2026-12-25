@@ -154,10 +154,11 @@ with any other letter (`Standard`, `Uhr`) is only a word.
 | `unpackedBytes`: the XML parts that will be read | 300 MiB | by the declared sizes first, then by counting |
 | `tags`: their tags that open, comments, `CDATA`s and entities (`&amp;`) | 25,000,000 | while they are read, before the first row |
 | `numberFormats`: those that the file declares | 4,096 | while they are read |
-| `parts`: files in the zip | 5,000 | in the zip's index |
+| `parts`: files in the zip; also tabs, and relationships of a part | 5,000 | in the zip's index; while they are read |
 | `rowsPerSheet` | 250,000 | counted in the checking pass |
 | `columns` | 1,000 | checking pass, by the cell's reference |
 | `rowBytes`: a row's texts in UTF-8, and 8 bytes for each cell | 2 MiB | checking pass, by the strings' lengths |
+| `totalRowBytes`: the same, over all rows of all chosen sheets | 1 GiB | checking pass, so before the first row |
 | `sharedStringsBytes`: as held in memory, 4 bytes per string included | 64 MiB | while they are read |
 
 - **Order:** the zip's index, then the shared strings and styles, then the checking pass over each chosen sheet, then the
@@ -166,20 +167,23 @@ with any other letter (`Standard`, `Uhr`) is only a word.
 - **`rowBytes` is there because a string can be named many times:** 1,000 cells that point at one text of 32,767 characters are
   32 MB in one row, from a file of a few KB. The default is as much as a document takes. A row that passes it could not be
   written as one.
+- **`totalRowBytes` is there for the same reason, for the file as a whole:** each row can be within `rowBytes` and the rows together
+  still be 250,000 times 2 MiB. The file of 200,000 rows of 20 columns is about 88 MiB of it. At 1 GiB, texts of 32,767 characters that
+  are named again and again cost 0.4 s, far below the worst of "CPU", so no text that repeats is kept decoded.
 - **`rowsPerSheet` counts rows with a value.** A sheet formatted to its last row has a million that are empty; they cost CPU, and
   count toward `unpackedBytes`.
 - **`columns` is there because of one trick:** a single cell in column XFD makes a row of 16,384 values.
 - **Fixed and not configurable:** a text of more than 32,767 characters (Excel's own maximum); an XML tag, or a text between
   two, of more than 1 MiB; a tag's name of more than 255 characters, and tags nested deeper than 256; the zip's index, 8 MiB;
-  65,536 formats of cells (Excel: about 65,490); a number format of more than 1,024 characters (Excel: 255). There are never more
-  tabs than `parts`; the name of one has at most 255 characters.
+  65,536 formats of cells (Excel: about 65,490); a number format of more than 1,024 characters (Excel: 255). The name of a tab has at
+  most 255 characters.
 - **No limit on merged cells, unlike the issue.** They cost memory in ExcelJS because it builds them. This reader never
   does, so the limit would protect nothing.
 - **The error of a limit names the option that raises it**, where there is one.
 
 ### CPU
 
-An action has 30 s by default. 200,000 rows of 20 columns took 3 to 4 s of it, before what the app does with the rows. Nothing can
+An action has 30 s by default. 200,000 rows of 20 columns took 3 to 5 s of it, before what the app does with the rows. Nothing can
 stop the reader after so many seconds (a Worker's clock does not advance while it computes), so the limits on what it reads hold
 the CPU too: `unpackedBytes`, and `tags`, because a byte of a small tag costs several times one of a long text.
 
@@ -193,17 +197,69 @@ the CPU too: `unpackedBytes`, and `tags`, because a byte of a small tag costs se
 A file with 17 bytes for each reaches `unpackedBytes` at 18 M. Only one with less than 12.6 meets `tags` first. For large files this
 rests on the ones made here.
 
-What a hostile file costs, of 50 to 800 KB, filled up to the limits, in both passes. **Node, on a laptop with much other work on it:**
+**What a hostile file costs, by kind of cell** (`bun run bench:cells` in the package): a sheet of nothing but one kind, filled up to the
+first limit that it meets, in both passes. A file of 50 to 800 KB is enough. An element is read whole when it has the usual form and
+lies in one piece of the file, and by its tags otherwise; the file chooses which. No number means that the kind is always read by
+its tags. **Node, on a laptop with other work on it:** 1/32 of each file was read, and the time is for all of it.
 
-| Filled with | `unpackedBytes` 300 MiB, without `tags` | The defaults | `unpackedBytes` 50 MiB |
-|---|---|---|---|
-| `<c/>` | 28 s | 14 s | 5 s |
-| entities | 30 s | 13 s | 5 s |
-| `<c a='' b=''/>`, the worst that was found | 17 s | 17 s | 3 s |
+| Cell | Read whole: ns | At the defaults | At 50 MiB | By tags: ns | At the defaults | At 50 MiB |
+|---|---|---|---|---|---|---|
+| an ISO date | 1385 | 10.9 s | 1.8 s | 2148 | 22.5 s | 3.8 s |
+| a number shown as a date and a time | 1021 | 8.0 s | 1.3 s | 2076 | 21.8 s | 3.6 s |
+| an ISO time | 1098 | 9.9 s | 1.6 s | 1639 | 20.5 s | 3.4 s |
+| an ISO date with a format | 1456 | 10.0 s | 1.7 s | 2310 | 20.2 s | 3.4 s |
+| an ISO date with time, zone and format | 2325 | 12.2 s | 2.0 s | 3113 | 19.6 s | 3.3 s |
+| a number shown as a date | 972 | 8.7 s | 1.5 s | 1488 | 18.6 s | 3.1 s |
+| a number shown as either (format 34) | 843 | 7.6 s | 1.3 s | 1479 | 18.5 s | 3.1 s |
+| a number shown as an elapsed time | 740 | 7.0 s | 1.2 s | 1451 | 18.1 s | 3.3 s |
+| a number shown as a time | 872 | 7.6 s | 1.3 s | 1481 | 17.9 s | 3.0 s |
+| an error | 677 | 6.3 s | 1.0 s | 1364 | 17.0 s | 3.0 s |
+| a shared text of two bytes | 634 | 6.4 s | 1.1 s | 1326 | 16.6 s | 3.3 s |
+| a shared text, short | 724 | 7.3 s | 1.2 s | 1244 | 15.5 s | 3.1 s |
+| a shared text of 77 | 622 | 6.3 s | 1.1 s | 1222 | 15.3 s | 3.1 s |
+| a shared text, empty | 491 | 5.0 s | 0.8 s | 1206 | 15.1 s | 3.0 s |
+| a formula's text | 583 | 5.6 s | 0.9 s | 1196 | 15.0 s | 2.7 s |
+| true or false | 539 | 5.5 s | 0.9 s | 1191 | 14.9 s | 3.0 s |
+| a formula's text of two bytes | 563 | 5.2 s | 0.9 s | 1163 | 14.5 s | 2.5 s |
+| a formula with its value | 1709 | 14.2 s | 2.6 s | 935 | 7.8 s | 2.6 s |
+| a formula's text, an escape | 651 | 5.3 s | 0.9 s | 1252 | 13.6 s | 2.3 s |
+| a number, a row for each | | | | 1078 | 13.5 s | 3.8 s |
+| a formula's text, an entity | | | | 1590 | 13.2 s | 3.2 s |
+| an error, an escape | 578 | 4.9 s | 0.8 s | 1124 | 13.1 s | 2.2 s |
+| a number | 565 | 7.1 s | 1.2 s | 1019 | 12.7 s | 3.6 s |
+| a number of 17 digits | 799 | 5.8 s | 1.0 s | 1317 | 12.6 s | 2.1 s |
+| an empty cell | 751 | 11.8 s | 2.0 s | 221 | 5.5 s | 2.9 s |
+| a formula's text of 16 | 809 | 5.3 s | 0.9 s | 1391 | 11.5 s | 1.9 s |
+| an inline text | 1633 | 10.7 s | 1.8 s | 1028 | 8.6 s | 2.2 s |
+| a number, tags with a prefix | | | | 837 | 10.5 s | 1.9 s |
+| an inline text, an escape | | | | 1177 | 9.8 s | 2.1 s |
+| an empty cell of two attributes | | | | 425 | 9.5 s | 1.6 s |
+| a number of 46 digits | 1093 | 4.9 s | 0.8 s | 1738 | 9.1 s | 1.5 s |
+| a formula's text and a comment | | | | 1034 | 8.6 s | 1.8 s |
+| a formula's text in `CDATA` | | | | 987 | 8.2 s | 1.5 s |
+| an inline text with `xml:space` | | | | 1219 | 8.2 s | 1.4 s |
+| an inline text, rich | | | | 2423 | 7.6 s | 2.1 s |
+| a formula's text of 1,000 entities | | | | 284368 | 7.1 s | 3.7 s |
+| a row with nothing | | | | 283 | 7.1 s | 2.5 s |
+| an inline text of nothing | | | | 534 | 6.7 s | 2.3 s |
+| a formula without one | | | | 524 | 6.6 s | 2.5 s |
+| a text of the table, rich | | | | 766 | 6.4 s | 1.7 s |
+| a formula's text of 1,000 escapes | | | | 127118 | 5.7 s | 0.9 s |
+| a text of the table | | | | 454 | 5.7 s | 1.4 s |
+| a text of the table, an escape | | | | 442 | 5.5 s | 1.0 s |
+| a text of the table, an entity | | | | 609 | 5.1 s | 1.6 s |
+| a text of the table, empty | | | | 148 | 2.5 s | 1.5 s |
+| a number in column 1,000, a row for each | | | | 10884 | 1.5 s | 1.5 s |
+| a shared text of 32,767, two bytes each | 22535 | 0.4 s | 0.4 s | 20565 | 0.3 s | 0.3 s |
+| a shared text of 32,767 | 4399 | 0.1 s | 0.1 s | 4948 | 0.2 s | 0.2 s |
 
-So the defaults are for files that people make, and a hostile one may take 15 to 20 s. An app that takes files from strangers
-lowers `unpackedBytes`, not `tags`: 50 MiB are still about 70,000 rows of 20 columns. **Open:** how fast production's CPU is next to
-that laptop. At half of its speed the worst file passes 30 s at the defaults.
+**The worst is an ISO date read by its tags: 22.5 s at the defaults and 3.8 s at 50 MiB.** The same table on that laptop with twice the
+load gave 28 s and 6 s. No kind costs many times what a number does (`test/work.test.ts` holds it to 5 times), since most of it is
+the tags. What an ISO date or a number with a date's format shows is worked out in integers, without a `Date`.
+
+So the defaults are for files that people make, and a hostile one may take 20 to 30 s, which is all that an action has. An app that takes
+files from strangers lowers `unpackedBytes`, not `tags`: 50 MiB are still about 70,000 rows of 20 columns. **Open:** how fast
+production's CPU is next to that laptop. If it is slower, the worst file passes 30 s at the defaults.
 
 A limit on the packing ratio would not do: a hostile file of a few MB, at a ratio of 100, costs the same.
 
@@ -233,9 +289,9 @@ package):
 
 | File | Limits | Shared strings | CPU | The process grew by |
 |---|---|---|---|---|
-| 21.2 MB, 20,000 texts that repeat | the defaults | 0.7 MiB | 2.7 s | 125 MB |
-| 26.1 MB, 2,000,000 texts, none twice | the defaults | refused, `sharedStringsBytes` | 1.8 s | 96 MB |
-| the same | `sharedStringsBytes: 128 MiB` | 69.5 MiB | 4.3 s | 148 MB |
+| 21.2 MB, 20,000 texts that repeat | the defaults | 0.7 MiB | 2.6 s | 94 MB |
+| 26.1 MB, 2,000,000 texts, none twice | the defaults | refused, `sharedStringsBytes` | 1.6 s | 96 MB |
+| the same | `sharedStringsBytes: 128 MiB` | 69.5 MiB | 5.2 s | 167 MB |
 
 - **What this proves:** V8's heap stays under 128 MB. Its limit does not count what is outside of the heap: the strings' blocks
   and zlib's buffers.
@@ -271,15 +327,15 @@ follows what it reads. `test/work.test.ts` has a hostile form for each that has 
 | `decode`: `\r\n?`, entities | a text or a value | an entity is 10 characters at most, and one that is none ends it |
 | `/^<\?xml\s/`, the encoding | 6 characters; one value | anchored, with one way to match |
 | `strings.ts`, `WHOLE` | from a `<si>` to the next `<` | `[^<]*` cannot pass that `<`, and gives up one character at a time without another scan |
-| `unescape`: `_x0041_` | a text | 7 characters at most from each `_` |
+| `unescape`: `_x0041_` | a text | one loop from `_x` to `_x`, 7 characters at most from each. Half of a pair that is escaped has the text checked once more, at its end |
 | `append`: joins the pieces of a text | nothing | V8 joins them once, when the text is read; 229,369 characters at most |
 | `sheet.ts`, `WHOLE` | about 110 characters | each part has a maximum |
 | `NUMBER` | a value | one way to match each text: a run of digits can only be all of one part. (`\d+\.?\d*` had as many ways as digits) |
 | `at`: a cell's place; `true` and `false` | 11 characters; anchored words | fixed |
-| `finish`: fills a row up to the cell | the columns between | `columns`, for each row that has a value |
+| `finish`: fills a row up to the cell | the columns between | `columns`, for each row that has a value. The checking pass only counts |
 | `dates.ts`, `PIECES` | a number format, 1,024 characters at most | each character is in one piece; no piece starts again inside of another |
 | `CODES`, and the codes of a word | a word of it | a run of `a` has one way to match (`(?!a)`) |
-| `isoDate` | a value | anchored, and each part has a maximum |
+| `parseIso` | a value | anchored, and each part has a maximum. What it shows is worked out from the numbers it found |
 | `workbook.ts`, `relations`: the kind's end, `resolve`, `.bin` | an attribute; a target of 1,024 characters | 7 kinds are compared; one pass each |
 | `only`: the strings' and the styles' relationship | the relationships | twice in all, and there are no more than `parts` |
 | `zip.ts`, `index`: the end record | the last 64 KiB | each place is looked at once, in 6 bytes |
@@ -314,7 +370,10 @@ still a container (PLAN L13), which does not exist yet.
   the root, too deep), give the same rows or the same error in pieces of 1 byte, of 60 and in one. In pieces of 1 byte nothing is
   ever read whole.
 - **Hostile forms** (`work`): the CPU of 40 of them grows with their size, and eight in which a hundred short texts could each keep a
-  piece of 1 MB are read in a heap of 48 MB. No test holds a number of seconds.
+  piece of 1 MB are read in a heap of 48 MB. No kind of cell costs more than 5 times what a number does. No test holds a number of
+  seconds.
+- **In workerd with a heap of 64 MB** (`heap`): short texts of one and of two bytes a character, each beside 1 MB that is not kept.
+- **Dates against `Date`:** each day from 1896 to 2110, and each seventh of the years 0 to 9999.
 - **Files of real programs** (`files/`): Excel, LibreOffice and Google Sheets, from the tests of ExcelJS and openpyxl, with their
   source and licence.
 - **In workerd over a real local R2**, through `ctx.storage.open`, and the same action in an `emberTest`.

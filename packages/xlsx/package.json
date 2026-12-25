@@ -45,7 +45,8 @@
   },
   "scripts": {
     "test": "vitest run && vitest run -c vitest.workerd.config.ts",
-    "bench": "bun --conditions=@freecorps/ember-source bench/run.ts"
+    "bench": "bun --conditions=@freecorps/ember-source bench/run.ts",
+    "bench:cells": "sh -c 'esbuild bench/cells.ts --bundle --platform=node --format=esm --conditions=@freecorps/ember-source --log-level=error | node --input-type=module - \"$@\"' --"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*"

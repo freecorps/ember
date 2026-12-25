@@ -84,12 +84,13 @@ readXlsx(source, { limits: { rowsPerSheet: 30_000 } });
 | `rowsPerSheet` | 250,000 | rows with a value |
 | `columns` | 1,000 | |
 | `rowBytes` | 2 MiB | a row's texts in UTF-8, and 8 bytes for each cell |
+| `totalRowBytes` | 1 GiB | the same, over all rows of the sheets that are read |
 | `sharedStringsBytes` | 64 MiB | the table of texts, as held in memory |
 | `numberFormats` | 4,096 | those that the file declares (Excel has about 250) |
-| `parts` | 5,000 | files in the zip |
+| `parts` | 5,000 | files in the zip, and tabs of the workbook |
 
-**Files from strangers.** The defaults are for files that people make. A hostile file of less than 1 MB may take 15 to 20 s of CPU at the
-defaults (measured in Node on a loaded laptop; how fast production is next to it is not known). So read such files in an action or a
+**Files from strangers.** The defaults are for files that people make. A hostile file of less than 1 MB may take 20 to 30 s of CPU at the
+defaults (the worst that was found, a sheet of ISO dates, measured in Node on a loaded laptop; how fast production is next to it is not known). So read such files in an action or a
 job of a queue, never in the request, and lower `unpackedBytes`, not `tags`: at 50 MiB, which is still about 70,000 rows of 20 columns,
 the same files took 6 s or less.
 
@@ -102,8 +103,8 @@ has the content of a cell:
 | `XlsxUnsupported` (415) | `format` | another format, or a password |
 | `XlsxInvalid` (422) | `part`, `reason` | not a spreadsheet, or a damaged one |
 
-**How large a file fits.** 200,000 rows of 20 columns were read in workerd with a heap of 128 MB: 2.7 s of CPU with 20,000 texts
-that repeat, and 4.3 s with 2,000,000 texts, none twice. The second needs `sharedStringsBytes` raised, since its table takes
+**How large a file fits.** 200,000 rows of 20 columns were read in workerd with a heap of 128 MB: 2.6 s of CPU with 20,000 texts
+that repeat, and 5.2 s with 2,000,000 texts, none twice. The second needs `sharedStringsBytes` raised, since its table takes
 70 MiB. That table is outside of the JavaScript heap, and whether Cloudflare counts it toward the 128 MB of an isolate is not
 known, so raise the limit with care. An action has 30 s of CPU by default.
 

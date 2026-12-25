@@ -19,7 +19,7 @@ export interface Handler {
   /**
    * At a `<` inside of the root, before anything else: takes an element that is whole in `buf`, in the form that programs write
    * it, and answers where it ends; 0: not one. It has one level of tags in it, at most. What it does is what the calls above
-   * would have done, for less than half of the time: it counts what it takes, too (`Tags`).
+   * would have done, for less than half of the time: it counts what it takes, too (`tags`).
    */
   whole?(buf: string, at: number): number;
 }
@@ -38,19 +38,19 @@ const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', a
  */
 export const own = (text: string): string => (text.length < 13 ? text : ` ${text}`.slice(1));
 
-/** How many tags, comments and entities a file has left (`XlsxLimits.tags`), over all of its parts. */
-export class Tags {
+/** What a file has left of a limit on a sum over its parts: `tags` (its tags, comments and entities), `totalRowBytes`. */
+export class Budget {
   private left: number;
-  constructor(private readonly max: number) {
+  constructor(private readonly limit: string, private readonly max: number) {
     this.left = max;
   }
   spend(n: number): void {
-    if ((this.left -= n) < 0) throw tooLarge("tags", this.max);
+    if ((this.left -= n) < 0) throw tooLarge(this.limit, this.max);
   }
 }
 
 /** The five entities and the numbers; what a `&` of anything else means, the file cannot say. */
-export function decode(s: string, part: string, tags?: Tags): string {
+export function decode(s: string, part: string, tags?: Budget): string {
   if (s.includes("\r")) s = s.replace(/\r\n?/g, "\n");
   if (!s.includes("&")) return s;
   let n = 0;
@@ -73,7 +73,7 @@ class Attrs {
   /** How much of it is this tag's; -1: they were not looked for yet. */
   private n = -1;
 
-  constructor(private readonly part: string, private readonly tags: Tags | undefined) {}
+  constructor(private readonly part: string, private readonly tags: Budget | undefined) {}
 
   /** `text`: the tag after its name. */
   of(text: string): Attr {
@@ -137,7 +137,7 @@ export class Xml {
   private readonly attrs: Attrs;
 
   /** `tags`: absent where they were counted before. */
-  constructor(private readonly part: string, private readonly on: Handler, private readonly tags?: Tags) {
+  constructor(private readonly part: string, private readonly on: Handler, private readonly tags?: Budget) {
     this.attrs = new Attrs(part, tags);
   }
 

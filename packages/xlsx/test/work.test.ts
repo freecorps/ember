@@ -69,6 +69,25 @@ describe("CPU follows the size", () => {
   }, 60_000);
 });
 
+/** All kinds: `bun run bench:cells`. These are the ones that went through `Date` or an encoder, at 3 to 9 times a number. */
+describe("no kind of cell costs many times a number", () => {
+  const formats = [0, 22];
+  const of = (cell: string) => {
+    const at = (r: number) => `<row r="${r}">${Array.from({ length: 26 }, (_, i) => cell.replace("@", String.fromCharCode(65 + i) + r)).join("")}</row>`;
+    return zip(changed({ sheets: [Array.from({ length: 2_000 }, (_, r) => at(r + 1)).join("")], formats }, {}));
+  };
+  it.each([
+    ["an ISO date", `<c r="@" t="d"><v>2026-12-25</v></c>`],
+    ["an ISO time", `<c r="@" t="d"><v>10:30</v></c>`],
+    ["a date with its time", `<c r="@" s="1"><v>46381.4375</v></c>`],
+    ["an escape", `<c r="@" t="str"><v>_x0041_</v></c>`],
+  ])("%s", async (_, cell) => {
+    const [number, other] = [of(`<c r="@"><v>1</v></c>`), of(cell)];
+    await cost(other);
+    expect((await cost(other)) / (await cost(number))).toBeLessThan(5);
+  }, 60_000);
+});
+
 describe("memory does not follow the file", () => {
   /** A heap that holds a token or two, and not a hundred. */
   const HEAP = 48;

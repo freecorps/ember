@@ -61,6 +61,35 @@ export function showsOf(format: string): Shows {
 /** Seconds since 1970 of the day 0. */
 const epoch = (from1904: boolean) => (from1904 ? -24_107 : -25_569) * DAY;
 
+// Of the calendar, in whole numbers: a cell's date costs more than the cell when it goes through `Date` and `toISOString`.
+// Both count years from March, so that a leap day is a year's last, in the 400 years after which the calendar repeats.
+/** Days since 1970. */
+function dayOf(year: number, month: number, day: number): number {
+  const y = month < 3 ? year - 1 : year;
+  const era = Math.floor(y / 400);
+  const of = y - era * 400;
+  return era * 146_097 + of * 365 + Math.floor(of / 4) - Math.floor(of / 100) + Math.floor((153 * (month < 3 ? month + 9 : month - 3) + 2) / 5) + day - 1 - 719_468;
+}
+const TWO = Array.from({ length: 100 }, (_, i) => String(i).padStart(2, "0"));
+/** `2026-12-25`, of the years 0 to 9999. */
+function dayText(days: number): string {
+  const z = days + 719_468;
+  const era = Math.floor(z / 146_097);
+  const of = z - era * 146_097;
+  const y = Math.floor((of - Math.floor(of / 1_460) + Math.floor(of / 36_524) - Math.floor(of / 146_096)) / 365);
+  const d = of - (365 * y + Math.floor(y / 4) - Math.floor(y / 100));
+  const m = Math.floor((5 * d + 2) / 153);
+  const year = y + era * 400 + (m > 9 ? 1 : 0);
+  return `${TWO[Math.floor(year / 100)]}${TWO[year % 100]}-${TWO[m > 9 ? m - 9 : m + 3]}-${TWO[d - Math.floor((153 * m + 2) / 5) + 1]}`;
+}
+/** `10:30:00`, of the seconds of a day. */
+const timeText = (s: number) => `${TWO[Math.floor(s / 3600)]}:${TWO[Math.floor(s / 60) % 60]}:${TWO[s % 60]}`;
+/** `at`: seconds since 1970. */
+function textOf(at: number, withTime: boolean): string {
+  const day = Math.floor(at / DAY);
+  return withTime ? `${dayText(day)}T${timeText(at - day * DAY)}` : dayText(day);
+}
+
 /**
  * The text of a cell's number, or the number itself where there is no such date: a negative one, one after the year 9999,
  * and with the dates from 1900 the day 0 and the day 60, Excel's 29 February 1900. To the nearest second, once, for the
@@ -71,32 +100,56 @@ export function dateOf(n: number, shows: Shows, from1904: boolean): string | num
   if (shows === Shows.Either) shows = n < 1 ? Shows.Time : Shows.Date;
   const seconds = Math.round(n * DAY);
   // A time of the day alone, or on no day.
-  if (n < 1 && shows !== Shows.Date && (shows === Shows.Time || !from1904)) return new Date((seconds % DAY) * 1000).toISOString().slice(11, 19);
+  if (n < 1 && shows !== Shows.Date && (shows === Shows.Time || !from1904)) return timeText(seconds % DAY);
   const day = Math.floor(seconds / DAY);
   if (!from1904 && (day === 0 || day === 60)) return n;
   // Excel's 1900 is a leap year, which it was not: the days before its 29 February are one off.
   const at = seconds + epoch(from1904) + (!from1904 && day < 60 ? DAY : 0);
   if (!(at < LAST + DAY)) return n;
-  return new Date(at * 1000).toISOString().slice(0, shows === Shows.Date && seconds % DAY === 0 ? 10 : 19);
+  return textOf(at, shows !== Shows.Date || seconds % DAY !== 0);
+}
+
+const ISO = /^(?:(\d{4})-(\d\d)-(\d\d))?(?:(?:^|T)(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?)?(?:Z|[+-]\d\d:\d\d)?$/;
+const MONTHS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** A date that the file has as text. */
+export interface IsoDate {
+  /** To the nearest second since 1970; of a time alone, since midnight. */
+  readonly at: number;
+  readonly day: boolean;
+  readonly time: boolean;
+}
+/** Of `t="d"`, ISO 8601; undefined: it is none. A zone in it is left out. */
+export function parseIso(text: string): IsoDate | undefined {
+  const m = ISO.exec(text.trim());
+  if (!m) return undefined;
+  const [day, time] = [m[1] !== undefined, m[4] !== undefined];
+  if (!day && !time) return undefined;
+  let at = 0;
+  if (day) {
+    const [year, month, date] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    const leap = month === 2 && year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 1 : 0;
+    if (month < 1 || month > 12 || date < 1 || date > MONTHS[month - 1]! + leap) return undefined;
+    at = dayOf(year, month, date) * DAY;
+  }
+  if (time) {
+    const [hour, minute, second] = [Number(m[4]), Number(m[5]), Number(m[6] ?? 0)];
+    // (24:00 is the end of the day, and there is nothing after it.)
+    if (hour > 24 || minute > 59 || second > 59 || (hour === 24 && (minute || second || Number(m[7] ?? 0)))) return undefined;
+    at += hour * 3600 + minute * 60 + second + (m[7] !== undefined && m[7].charCodeAt(0) >= 53 ? 1 : 0);
+  }
+  // (Nothing is rounded to after the last day.)
+  return { at: Math.min(at, LAST + DAY - 1), day, time };
 }
 
 /**
- * A date that the file has as text (`t="d"`, ISO 8601), as the same date in a number would be, by the cell's format; undefined:
- * it is none. Where that has no date for it (before 1900), or the cell has no format of one, the text itself, in the same form.
- * A zone in it is left out.
+ * As the same date in a number would be, by the cell's format. Where that has no date for it (before 1900), or the cell has no
+ * format of one, the text itself, in the same form.
  */
-export function isoDate(text: string, shows: Shows, from1904: boolean, dates: "text" | "number"): string | number | undefined {
-  const [, day, time] = /^(\d{4}-\d\d-\d\d)?(?:(?:^|T)(\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?))?(?:Z|[+-]\d\d:\d\d)?$/.exec(text.trim()) ?? [];
-  if (day === undefined && time === undefined) return undefined;
-  const ms = Date.parse(`${day ?? "1970-01-01"}T${time ?? "00:00"}Z`);
-  // (`Date.parse` takes 30 February for 2 March.)
-  if (Number.isNaN(ms) || (day !== undefined && new Date(Date.parse(`${day}T00:00Z`)).toISOString().slice(0, 10) !== day)) return undefined;
-  // (Nothing is rounded to after the last day.)
-  const at = Math.min(Math.round(ms / 1000), LAST + DAY - 1);
-  const n = day === undefined ? at / DAY : (at - epoch(from1904)) / DAY - (!from1904 && at < epoch(false) + 61 * DAY ? 1 : 0);
+export function isoDate({ at, day, time }: IsoDate, shows: Shows, from1904: boolean, dates: "text" | "number"): string | number {
+  const n = day ? (at - epoch(from1904)) / DAY - (!from1904 && at < epoch(false) + 61 * DAY ? 1 : 0) : at / DAY;
   if (dates === "number" || shows === Shows.Elapsed) return n;
   const shown = shows === Shows.Number ? n : dateOf(n, shows, from1904);
   if (typeof shown === "string") return shown;
-  const iso = new Date(at * 1000).toISOString();
-  return day === undefined ? iso.slice(11, 19) : iso.slice(0, time === undefined ? 10 : 19);
+  return day ? textOf(at, time) : timeText(at % DAY);
 }

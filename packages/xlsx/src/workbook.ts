@@ -1,7 +1,7 @@
 // The parts that say what a workbook has: its relationships, its sheets, and which of its cell formats are dates.
 import { builtIn, Shows, showsOf } from "./dates.ts";
 import { invalid, tooLarge, unsupported } from "./errors.ts";
-import { Xml, type Handler, type Tags } from "./xml.ts";
+import { Xml, type Handler, type Budget } from "./xml.ts";
 import type { Part, Zip } from "./zip.ts";
 
 /** About as many as Excel takes (65,490 formats of cells). */
@@ -20,7 +20,7 @@ export interface SheetPart {
 }
 
 /** Reads a whole part. */
-export async function parse(zip: Zip, part: Part, on: Handler, tags: Tags, xml = new Xml(part.name, on, tags)): Promise<void> {
+export async function parse(zip: Zip, part: Part, on: Handler, tags: Budget, xml = new Xml(part.name, on, tags)): Promise<void> {
   for await (const bytes of zip.content(part)) {
     xml.write(bytes);
     xml.run();
@@ -36,7 +36,7 @@ interface Relation {
 }
 
 /** The relationships of the part `of` (`""`: the file's) that lead to one of `kinds`. */
-async function relations(zip: Zip, of: string, kinds: readonly string[], take: (p: Part) => Part, tags: Tags): Promise<Map<string, Relation>> {
+async function relations(zip: Zip, of: string, kinds: readonly string[], take: (p: Part) => Part, tags: Budget, max: number): Promise<Map<string, Relation>> {
   const slash = of.lastIndexOf("/") + 1;
   const found = new Map<string, Relation>();
   const part = zip.parts.get(`${of.slice(0, slash)}_rels/${of.slice(slash)}.rels`.toLowerCase());
@@ -52,7 +52,7 @@ async function relations(zip: Zip, of: string, kinds: readonly string[], take: (
       const target = attr("Target") ?? "";
       if (target.length > 1024) throw invalid("a relationship leads nowhere", part.name);
       found.set(id, { kind, ...(attr("TargetMode") === "External" ? {} : { target: resolve(of.slice(0, slash), target) }) });
-      if (found.size > zip.parts.size) throw invalid("it has more relationships than parts", part.name);
+      if (found.size > max) throw tooLarge("parts", max);
     },
     close() {},
     text() {},
@@ -94,13 +94,13 @@ export interface Workbook {
   readonly styles: Part | undefined;
 }
 
-export async function readWorkbook(zip: Zip, take: (p: Part) => Part, tags: Tags): Promise<Workbook> {
-  const [root] = (await relations(zip, "", ["officeDocument"], take, tags)).values();
+export async function readWorkbook(zip: Zip, take: (p: Part) => Part, tags: Budget, max: number): Promise<Workbook> {
+  const [root] = (await relations(zip, "", ["officeDocument"], take, tags, max)).values();
   const target = root?.target ?? "xl/workbook.xml";
   if (/\.bin$/i.test(target)) throw unsupported("xlsb");
   const part = partOf(zip, target);
   if (!part) throw zip.parts.has("mimetype") && zip.parts.has("content.xml") ? unsupported("ods") : invalid("it has no workbook");
-  const rels = await relations(zip, part.name, KINDS, take, tags);
+  const rels = await relations(zip, part.name, KINDS, take, tags, max);
 
   const sheets: SheetPart[] = [];
   const parts = new Set<Part>();
@@ -115,7 +115,8 @@ export async function readWorkbook(zip: Zip, take: (p: Part) => Part, tags: Tags
       if (title.length > MAX_NAME) throw invalid("a sheet's name is too long", part.name);
       const rel = rels.get(attr("id", true) ?? "");
       const at = index++;
-      if (index > zip.parts.size) throw invalid("it has more sheets than parts", part.name);
+      // (Not the parts that are there: some tabs have none, such as those of macros.)
+      if (index > max) throw tooLarge("parts", max);
       if (rel && OTHER.has(rel.kind)) return;
       const there = rel?.kind === SHEET ? partOf(zip, rel.target) : undefined;
       const its = there && !parts.has(there) ? there : undefined;
@@ -133,7 +134,7 @@ export async function readWorkbook(zip: Zip, take: (p: Part) => Part, tags: Tags
  * What each cell format (`s="3"`) shows. Only the formats in `<numFmts>` are the cells': those of a `<dxf>` (conditional
  * formatting, tables) have numbers of their own, which some programs start at 164 too.
  */
-export async function readStyles(zip: Zip, part: Part, tags: Tags, max: number): Promise<Shows[]> {
+export async function readStyles(zip: Zip, part: Part, tags: Budget, max: number): Promise<Shows[]> {
   const formats = new Map<number, Shows>();
   const cells: number[] = [];
   let [declared, inside] = [0, ""];

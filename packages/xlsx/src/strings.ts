@@ -1,7 +1,7 @@
 // The shared strings: the file's table of texts, which its cells name by number. Kept in UTF-8 outside of the heap of
 // JavaScript, and each made a string only when a cell has it.
 import { invalid, tooLarge } from "./errors.ts";
-import { decode, type Handler, type Tags } from "./xml.ts";
+import { decode, type Handler, type Budget } from "./xml.ts";
 
 /** Excel's own maximum for a cell. */
 export const MAX_TEXT = 32_767;
@@ -13,10 +13,35 @@ const encoder = new TextEncoder();
 const NOTHING = new Uint8Array(0);
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
+/** The four digits of `_x000D_` from `i`; NaN: they are not. */
+function hex(s: string, i: number): number {
+  let n = 0;
+  for (const end = i + 4; i < end; i++) {
+    const c = s.charCodeAt(i);
+    n = n * 16 + (c >= 48 && c <= 57 ? c - 48 : (c | 32) >= 97 && (c | 32) <= 102 ? (c | 32) - 87 : Number.NaN);
+  }
+  return n;
+}
 /** A text of a cell from what its XML holds: `_x000D_` is a character that XML cannot have, `_x005F_` the `_` of one that is text. */
 export function unescape(raw: string): string {
-  // (A half of a pair alone, which no text has, is U+FFFD.)
-  const text = raw.includes("_x") ? decoder.decode(encoder.encode(raw.replace(/_x([0-9a-f]{4})_/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))))) : raw;
+  let text = raw;
+  let i = raw.indexOf("_x");
+  if (i >= 0) {
+    let [from, half] = [0, false];
+    text = "";
+    while (i >= 0) {
+      const c = raw.charCodeAt(i + 6) === 95 ? hex(raw, i + 2) : Number.NaN;
+      if (c >= 0) {
+        text += raw.slice(from, i) + String.fromCharCode(c);
+        half ||= c >= 0xd800 && c <= 0xdfff;
+        from = i + 7;
+      }
+      i = raw.indexOf("_x", c >= 0 ? from : i + 1);
+    }
+    text += raw.slice(from);
+    // (A half of a pair alone, which no text has, is U+FFFD.)
+    if (half) text = decoder.decode(encoder.encode(text));
+  }
   if (text.length > MAX_TEXT) throw tooLarge("text", MAX_TEXT);
   return text;
 }
@@ -101,7 +126,7 @@ export class Text {
 
 const WHOLE = /<si><t(?: xml:space="preserve")?>([^<]*)<\/t><\/si>/y;
 
-export function stringsHandler(strings: Strings, part: string, tags?: Tags): Handler {
+export function stringsHandler(strings: Strings, part: string, tags?: Budget): Handler {
   let root = false;
   let si: Text | undefined;
   return {

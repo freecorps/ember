@@ -163,9 +163,14 @@ describe("the sheets", () => {
     }
   });
 
-  it("refused: more of them than the file has parts", async () => {
-    const list = (n: number) => zip(changed({ sheets: [A] }, { "xl/workbook.xml": { data: `<workbook><sheets>${`<sheet name="a"/>`.repeat(n)}</sheets></workbook>` } }));
-    expect(await all(list(5), { sheets: () => false })).toEqual([]);
-    await expect(all(list(6), { sheets: () => false })).rejects.toMatchObject({ code: "XlsxInvalid", data: { reason: "it has more sheets than parts" } });
+  it("tabs that have no part, such as those of macros: read without them, up to the limit `parts`", async () => {
+    // One sheet and more of them than the file has parts.
+    const list = (n: number) => zip(changed({ sheets: [A] }, { "xl/workbook.xml": { data: `<workbook><sheets><sheet name="S1" r:id="s1"/>${`<sheet name="Module" r:id=""/>`.repeat(n)}</sheets></workbook>` } }));
+    const only = (n: number) => all(list(n), { sheets: (s) => s.name === "S1", limits: { parts: 20 } });
+    for (const n of [5, 19]) expect((await only(n)).map((s) => [s.name, s.rows.length])).toEqual([["S1", 1]]);
+    await expect(only(20)).rejects.toMatchObject({ code: "XlsxTooLarge", data: { limit: "parts", max: 20 } });
+    const rels = (n: number) => zip(changed({ sheets: [A] }, { "xl/_rels/workbook.xml.rels": { data: `<Relationships>${Array.from({ length: n }, (_, i) => `<Relationship Id="s${i + 1}" Type="x/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}</Relationships>` } }));
+    expect(await all(rels(20), { limits: { parts: 20 } })).toHaveLength(1);
+    await expect(all(rels(21), { limits: { parts: 20 } })).rejects.toMatchObject({ code: "XlsxTooLarge", data: { limit: "parts", max: 20 } });
   });
 });

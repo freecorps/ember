@@ -15,8 +15,10 @@ export interface XlsxLimits {
   columns: number;
   /** A row's texts in UTF-8, and 8 bytes for each cell: 2 MiB, as much as a document takes. */
   rowBytes: number;
+  /** The bytes of all rows that are given, counted as `rowBytes` does: 1 GiB. One text can be the value of every cell. */
+  totalRowBytes: number;
   /** The table of texts that the cells share, as it is held in memory: 64 MiB. */
   sharedStringsBytes: number;
 }
 
-export const DEFAULTS: XlsxLimits = { unpackedBytes: 300 << 20, tags: 25_000_000, numberFormats: 4_096, parts: 5_000, rowsPerSheet: 250_000, columns: 1_000, rowBytes: 2 << 20, sharedStringsBytes: 64 << 20 };
+export const DEFAULTS: XlsxLimits = { unpackedBytes: 300 << 20, tags: 25_000_000, numberFormats: 4_096, parts: 5_000, rowsPerSheet: 250_000, columns: 1_000, rowBytes: 2 << 20, totalRowBytes: 1 << 30, sharedStringsBytes: 64 << 20 };

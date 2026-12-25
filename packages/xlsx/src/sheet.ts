@@ -1,9 +1,9 @@
 // A sheet's rows out of its XML. The same code makes the checking pass, which makes no value, and the one that delivers.
 import { Buffer } from "node:buffer";
-import { dateOf, isoDate, Shows } from "./dates.ts";
+import { dateOf, isoDate, parseIso, Shows } from "./dates.ts";
 import { invalid, tooLarge } from "./errors.ts";
 import { append, Text, unescape, type Strings } from "./strings.ts";
-import { own, Xml, type Attr, type Handler, type Tags } from "./xml.ts";
+import { own, Xml, type Attr, type Handler, type Budget } from "./xml.ts";
 import type { SheetPart } from "./workbook.ts";
 import type { Part } from "./zip.ts";
 
@@ -44,7 +44,11 @@ export class SheetXml implements Handler {
   private done = false;
   private row = 0;
   private inRow = false;
+  /** Its cells are made: not in the checking pass, nor in a row that nobody asked for. */
+  private make = false;
   private cells: XlsxCell[] = [];
+  /** How many it has so far, made or not. */
+  private filled = 0;
   private rowBytes = 0;
 
   private column = 0;
@@ -57,9 +61,9 @@ export class SheetXml implements Handler {
   private formula = false;
   private inline: Text | undefined;
 
-  /** `batch`: absent in the checking pass, `tags` in the other. */
-  constructor(private readonly sheet: SheetPart & { readonly part: Part }, private readonly book: Book, private readonly batch?: { rows: number; bytes: number; after: number }, private readonly tags?: Tags) {
-    this.xml = new Xml(sheet.part.name, this, tags);
+  /** One of the two: `check` in the checking pass, `batch` in the one that delivers. */
+  constructor(private readonly sheet: SheetPart & { readonly part: Part }, private readonly book: Book, private readonly check: { tags: Budget; total: Budget } | undefined, private readonly batch?: { rows: number; bytes: number; after: number }) {
+    this.xml = new Xml(sheet.part.name, this, check?.tags);
   }
 
   take(): XlsxRow[] {
@@ -117,7 +121,8 @@ export class SheetXml implements Handler {
     this.row = row;
     this.inRow = true;
     this.cells = [];
-    this.column = this.rowBytes = 0;
+    this.make = this.batch !== undefined && row > this.batch.after;
+    this.column = this.rowBytes = this.filled = 0;
   }
 
   /** `BC17`: the column 55, in the row that is open. */
@@ -135,9 +140,9 @@ export class SheetXml implements Handler {
     const m = WHOLE.exec(buf);
     if (!m) return 0;
     // (In the order of the calls above, so that a file with two faults gets the same error.)
-    this.tags?.spend(1);
+    this.check?.tags.spend(1);
     this.cell(m[1], m[2], m[3]);
-    this.tags?.spend(1);
+    this.check?.tags.spend(1);
     // Only these two are kept as they are.
     this.value = m[3] === "str" || m[3] === "e" ? own(m[4]!) : m[4];
     this.finish();
@@ -173,13 +178,13 @@ export class SheetXml implements Handler {
     } else if (type === undefined || type === "n") {
       cell = Number(value);
       if (!NUMBER.test(value) || !Number.isFinite(cell)) throw this.bad("a number is not one");
-      if (this.shows !== Shows.Number && this.book.dates === "text" && this.batch) cell = dateOf(cell, this.shows, this.book.from1904);
+      if (this.shows !== Shows.Number && this.book.dates === "text" && this.make) cell = dateOf(cell, this.shows, this.book.from1904);
     } else if (type === "s") {
       const i = Number(value);
       if (!Number.isInteger(i) || i < 0 || i >= strings.count) throw this.bad("a cell names a text that is not there");
       size += strings.size(i);
-      // Its size alone counts in the checking pass, which refuses a row that is too long before any of its texts is made.
-      cell = this.batch ? strings.get(i) : "";
+      // Its size alone counts in the checking pass, which refuses too much of it before any of the texts is made.
+      cell = this.make ? strings.get(i) : "";
     } else if (type === "str") {
       cell = unescape(value);
       size += Buffer.byteLength(cell);
@@ -190,24 +195,28 @@ export class SheetXml implements Handler {
       cell = { error: unescape(value) };
       size += Buffer.byteLength(cell.error);
     } else if (type === "d") {
-      const date = isoDate(value, this.shows, this.book.from1904, this.book.dates);
-      if (date === undefined) throw this.bad("a date is not one");
-      cell = date;
+      const date = parseIso(value);
+      if (!date) throw this.bad("a date is not one");
+      cell = this.make ? isoDate(date, this.shows, this.book.from1904, this.book.dates) : null;
     } else throw this.bad("a cell's type is unknown");
 
     const { limits } = this.book;
     if (this.column > limits.columns) throw tooLarge("columns", limits.columns, this.sheet.name);
-    this.rowBytes += size + (this.column - 1 - this.cells.length) * 8;
+    size += (this.column - 1 - this.filled) * 8;
+    this.filled = this.column;
+    this.rowBytes += size;
     if (this.rowBytes > limits.rowBytes) throw tooLarge("rowBytes", limits.rowBytes, this.sheet.name);
+    this.check?.total.spend(size);
+    if (!this.make) return;
     while (this.cells.length < this.column - 1) this.cells.push(null);
-    this.cells.push(this.batch ? cell : null);
+    this.cells.push(cell);
   }
 
   private end(): void {
     this.inRow = false;
-    if (!this.cells.length) return;
+    if (!this.filled) return;
     if (++this.count > this.book.limits.rowsPerSheet) throw tooLarge("rowsPerSheet", this.book.limits.rowsPerSheet, this.sheet.name);
-    if (!this.batch || this.row <= this.batch.after) return;
+    if (!this.batch || !this.make) return;
     if (this.rows.length && (this.rows.length >= this.batch.rows || this.bytes + this.rowBytes > this.batch.bytes)) {
       this.ready = this.rows;
       this.rows = [];

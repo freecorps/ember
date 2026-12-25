@@ -4,7 +4,7 @@ import { DEFAULTS, type XlsxLimits } from "./limits.ts";
 import { SheetXml, type Book, type XlsxRow } from "./sheet.ts";
 import { Strings, stringsHandler } from "./strings.ts";
 import { parse, readStyles, readWorkbook, type SheetPart } from "./workbook.ts";
-import { Tags } from "./xml.ts";
+import { Budget } from "./xml.ts";
 import { ended, Zip, type Part, type XlsxSource } from "./zip.ts";
 
 export interface XlsxOptions {
@@ -68,8 +68,8 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
       if (unpacked > limits.unpackedBytes) throw tooLarge("unpackedBytes", limits.unpackedBytes);
       return part;
     };
-    const tags = new Tags(limits.tags);
-    const workbook = await readWorkbook(zip, take, tags);
+    const tags = new Budget("tags", limits.tags);
+    const workbook = await readWorkbook(zip, take, tags, limits.parts);
     const info = ({ name, index, hidden }: SheetPart): XlsxSheetInfo => ({ name, index, hidden });
     const chosen = workbook.sheets.flatMap((s) => {
       if (!(options.sheets?.(info(s)) ?? true)) return [];
@@ -84,8 +84,9 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
 
     // All of them, before the first row of any.
     const counts: number[] = [];
+    const total = new Budget("totalRowBytes", limits.totalRowBytes);
     for (const s of chosen) {
-      const check = new SheetXml(s, book, undefined, tags);
+      const check = new SheetXml(s, book, { tags, total });
       await parse(zip, s.part, check, tags, check.xml);
       counts.push(check.count);
     }
@@ -100,7 +101,7 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
         rowCount: counts[i]!,
         async *batches(o = {}) {
           const { rows = 500, bytes = 1 << 20, after = 0 } = typeof o === "number" ? { rows: o } : o;
-          const xml = new SheetXml(s, book, { rows: whole("rows", rows, 1), bytes: whole("bytes", bytes, 1), after: whole("after", after, 0) });
+          const xml = new SheetXml(s, book, undefined, { rows: whole("rows", rows, 1), bytes: whole("bytes", bytes, 1), after: whole("after", after, 0) });
           open();
           for await (const b of zip.content(s.part)) {
             // The loop may have ended while these were read, and its strings with it.
