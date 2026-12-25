@@ -29,6 +29,8 @@ export type SealToPublicKeyOptions = {
   publicKey: Uint8Array;
   fields: Record<string, unknown>;
   files?: readonly string[];
+  /** The sealed bodies whose descriptors are in `fields` (`sealEnvelope`). */
+  bodies?: Readonly<Record<string, string>>;
   gid?: string;
   fv?: string;
   provider?: CryptoProvider;
@@ -44,7 +46,7 @@ export async function sealToPublicKey(options: SealToPublicKeyOptions): Promise<
   // `sealEnvelope` then reads this plain copy, never the caller's object again.
   // Each declared option by name (not a spread: an inherited or non-enumerable accessor is still read).
   const o = guardRead(
-    () => ({ doc: options.doc, scope: options.scope, epoch: options.epoch, wkm: options.wkm, publicKey: options.publicKey, fields: options.fields, files: options.files, gid: options.gid, fv: options.fv, provider: options.provider }),
+    () => ({ doc: options.doc, scope: options.scope, epoch: options.epoch, wkm: options.wkm, publicKey: options.publicKey, fields: options.fields, files: options.files, bodies: options.bodies, gid: options.gid, fv: options.fv, provider: options.provider }),
     () => invalidInput("envelope", "type"),
   );
   const { wkm, publicKey } = o;
@@ -58,6 +60,7 @@ export async function sealToPublicKey(options: SealToPublicKeyOptions): Promise<
     key: { wkm, publicKey },
     fields: o.fields,
     ...(o.files !== undefined ? { files: o.files } : {}),
+    ...(o.bodies !== undefined ? { bodies: o.bodies } : {}),
     ...(o.gid !== undefined ? { gid: o.gid } : {}),
     ...(o.fv !== undefined ? { fv: o.fv } : {}),
     ...(o.provider !== undefined ? { provider: o.provider } : {}),

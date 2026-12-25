@@ -196,6 +196,9 @@ const schema = defineSchema({
       processed: v.optional(v.number()),
       changed: v.optional(v.number()),
       conflicts: v.optional(v.number()),
+      /** The old bodies of `v.blob()` fields that no document uses any more, and those that another document still refers to. */
+      bodiesReplaced: v.optional(v.number()),
+      bodiesHeld: v.optional(v.number()),
       batches: v.optional(v.number()),
       lastError: v.optional(v.string()),
       finishedAt: v.optional(v.number()),
@@ -989,6 +992,8 @@ const vMigrationStatus = v.object({
   pending: v.optional(v.array(v.string())),
   forced: v.optional(v.boolean()),
   forcedPass: v.optional(v.number()),
+  bodiesReplaced: v.optional(v.number()),
+  bodiesHeld: v.optional(v.number()),
   lastError: v.optional(v.string()),
   createdAt: v.number(),
   updatedAt: v.number(),
@@ -1088,6 +1093,8 @@ function jobStatus(r: Row): Record<string, unknown> {
     ...(r.forced === true && typeof r.forcedPass === "number" ? { forcedPass: r.forcedPass } : {}),
     updatedAt: r.updatedAt,
   };
+  if (r.bodiesReplaced !== undefined) out.bodiesReplaced = r.bodiesReplaced;
+  if (r.bodiesHeld !== undefined) out.bodiesHeld = r.bodiesHeld;
   if (r.lastError !== undefined) out.lastError = r.lastError;
   if (r.finishedAt !== undefined) out.finishedAt = r.finishedAt;
   return out;
@@ -1203,6 +1210,8 @@ function rekeyAndMigrationFunctions() {
             batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
+            ...(fresh || r!.bodiesReplaced === undefined ? {} : { bodiesReplaced: r!.bodiesReplaced }),
+            ...(fresh || r!.bodiesHeld === undefined ? {} : { bodiesHeld: r!.bodiesHeld }),
             ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
             // A resume or a takeover keeps the head the documents behind the cursor were judged under: its first batch
             // is compared with it (a rotation while paused dirties the pass).
@@ -1295,6 +1304,8 @@ function rekeyAndMigrationFunctions() {
           processed: v.number(),
           changed: v.number(),
           conflicts: v.number(),
+          bodiesReplaced: v.optional(v.number()),
+          bodiesHeld: v.optional(v.number()),
           dirty: v.optional(v.boolean()),
           end: v.optional(v.boolean()),
           error: v.optional(v.string()),
@@ -1367,6 +1378,8 @@ function rekeyAndMigrationFunctions() {
             processed: ((r.processed as number | undefined) ?? 0) + a.processed,
             changed: ((r.changed as number | undefined) ?? 0) + a.changed,
             conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
+            ...(a.bodiesReplaced ? { bodiesReplaced: ((r.bodiesReplaced as number | undefined) ?? 0) + a.bodiesReplaced } : {}),
+            ...(a.bodiesHeld ? { bodiesHeld: ((r.bodiesHeld as number | undefined) ?? 0) + a.bodiesHeld } : {}),
             batches: ((r.batches as number | undefined) ?? 0) + 1,
             state,
             updatedAt: c.now,
@@ -1691,7 +1704,7 @@ export const functions = {
      */
     scopePublicKey: query({
       args: { orgId: v.string(), scope: v.string(), epoch: v.optional(v.number()) },
-      returns: v.nullable(v.object({ scope: v.string(), epoch: v.number(), kem: v.string(), publicKey: v.bytes() })),
+      returns: v.nullable(v.object({ scope: v.string(), chainGen: v.number(), epoch: v.number(), kem: v.string(), publicKey: v.bytes() })),
       handler: (ctx, a) => {
         const db = dbOf(ctx as unknown as AnyCtx);
         const gen = currentGen(db, a.orgId);
@@ -1701,7 +1714,7 @@ export const functions = {
           .withIndex("by_scope", (q) => (a.epoch === undefined ? q.eq("orgId", a.orgId).eq("chainGen", gen).eq("scope", a.scope) : q.eq("orgId", a.orgId).eq("chainGen", gen).eq("scope", a.scope).eq("epoch", a.epoch)))
           .order("desc")
           .first();
-        return row ? { scope: row.scope as string, epoch: row.epoch as number, kem: row.kem as string, publicKey: row.publicKey as Bytes } : null;
+        return row ? { scope: row.scope as string, chainGen: gen, epoch: row.epoch as number, kem: row.kem as string, publicKey: row.publicKey as Bytes } : null;
       },
     }),
   },

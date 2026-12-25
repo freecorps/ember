@@ -17,4 +17,4 @@ const migrations = new E2eeMigrations(components.e2ee as unknown as E2eeComponen
   pool: new Workpool(components.e2eeMigrations as never, { maxParallelism: 1 }) as never,
 });
 
-export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile } = migrations.functions();
+export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile, readBody } = migrations.functions();
