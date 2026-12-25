@@ -62,7 +62,7 @@ const columnOf = (t: TableSpec, field: string) => t.columns.find((c) => c.field 
  * false`, as `teamMember.membershipKey` or an app's field) and `team.memberCount`, which it strips. What the mirror
  * carries, stores and answers.
  */
-function outputs(options: BetterAuthOptions) {
+export function outputs(options: BetterAuthOptions) {
   const specs = tableSpecs(options);
   const fields = getAuthTables(options);
   const get = (key: string) => specs.find((t) => t.key === key);

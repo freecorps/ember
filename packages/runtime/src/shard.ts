@@ -178,7 +178,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
+import { CMD_KEYS_PAIR, cmdBackoff, cmdCallFailed, cmdFailedLine, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdResolveKeys, cmdSendPair, cmdStuck, cmdTablesExist } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditAlso, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBehind, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionForget, sessionHead, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
@@ -6562,9 +6562,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** #235 (§4.3): the backoff of a failed call or a `retry`: 1 s, doubling, capped at 5 minutes. */
   private cmdBackoff(attempts: number): number {
-    const base = this.cfg.authCommands?.backoffBaseMs ?? AUTH_COMMANDS_BACKOFF_BASE_MS;
-    const max = this.cfg.authCommands?.backoffMaxMs ?? AUTH_COMMANDS_BACKOFF_MAX_MS;
-    return Math.min(base * 2 ** Math.max(0, attempts - 1), max);
+    return cmdBackoff(attempts, this.cfg.authCommands?.backoffBaseMs, this.cfg.authCommands?.backoffMaxMs);
   }
 
   /**
@@ -6622,58 +6620,32 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
-  /**
-   * #235 (§4.3): one pair's call. Its first rows go to the Auth shard as one `applyCommands(source, rows)` (`source`:
-   * this shard's own name); the answer is recorded in one transaction (`cmdRecord`). A call that throws, times out or
-   * answers what the rows cannot be matched with is a failed call: nothing is recorded, the pair backs off, and the
-   * same rows go again (the Auth shard answers the ones it applied from `seen`, §5). An answer that comes after the
-   * timeout is dropped.
-   */
+  /** #235 (§4.3): one pair's call, sent by this shard's own name, and its answer recorded (`cmdSendPair`). */
   private async sendAuthCommands(target: number): Promise<void> {
-    const rows = cmdBatch(this.driver, target, this.cfg.authCommands?.batch ?? AUTH_COMMANDS_BATCH);
-    if (!rows.length) return;
     const hook = this.cfg.auth?.commands;
-    const source = this.shardName;
-    const timeoutMs = this.cfg.authCommands?.timeoutMs ?? AUTH_COMMANDS_TIMEOUT_MS;
-    let answers: unknown;
-    let failure: string | null = null;
-    if (!hook) failure = "no Auth commands sender: the app has no @freecorps/ember-auth Auth DO (or one before #235), so its commands wait";
-    else if (!source) failure = "this shard does not know its name yet";
-    // Auth takes the source's authority from this name (§7.1), and what is stored is what callers said it is: only the
-    // name of this very object is stated.
-    else if (!isShardId(this.env, this.ctx.id, source)) failure = `this shard is not ${source}, the name it holds`;
-    else {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const call = hook.apply(this.env, target, source, rows.map(cmdSend));
-        // The call may still answer after the timeout: dropped, never unhandled.
-        call.catch(() => {});
-        answers = await Promise.race([call, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`applyCommands: no answer within ${timeoutMs} ms`)), timeoutMs)))]);
-        failure = cmdCheckAnswer(rows, answers, hook.shards);
-      } catch (e) {
-        failure = e instanceof Error ? e.message : String(e);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    }
-    if (failure !== null) {
-      const why = failure;
-      this.driver.transaction(() => cmdCallFailed(this.driver, target, why, Date.now(), (a) => this.cmdBackoff(a)));
-      return;
-    }
-    this.driver.transaction(() =>
-      cmdRecord(this.driver, target, rows, answers as AuthCommandAnswer[], Date.now(), {
-        shards: hook?.shards ?? 1,
-        backoff: (a) => this.cmdBackoff(a),
-        onComplete: (fn, args) => {
-          this.insertJob({ fn, args, kind: "mutation", runAt: Date.now() });
-        },
-        failed: (row, e) => {
-          this.setMeta(AUTH_CMD_FAILED_META, String(Number(this.getMeta(AUTH_CMD_FAILED_META) ?? 0) + 1));
-          console.warn(`ember: AuthCommandFailed: ${e.code}: ${e.message} (command ${row.id}, authCommands.${row.model}.${row.op}, no onComplete)`);
-        },
-      }),
-    );
+    const { batch, timeoutMs } = this.cfg.authCommands ?? {};
+    await cmdSendPair(this.driver, target, {
+      shards: hook?.shards ?? 1,
+      ...(batch !== undefined ? { batch } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      apply: async (at, rows) => {
+        const source = this.shardName;
+        if (!hook) throw new Error("no Auth commands sender: the app has no @freecorps/ember-auth Auth DO (or one before #235), so its commands wait");
+        if (!source) throw new Error("this shard does not know its name yet");
+        // Auth takes the source's authority from this name (§7.1), and what is stored is what callers said it is: only the
+        // name of this very object is stated.
+        if (!isShardId(this.env, this.ctx.id, source)) throw new Error(`this shard is not ${source}, the name it holds`);
+        return hook.apply(this.env, at, source, rows);
+      },
+      backoff: (a) => this.cmdBackoff(a),
+      onComplete: (fn, args) => {
+        this.insertJob({ fn, args, kind: "mutation", runAt: Date.now() });
+      },
+      failed: (row, e) => {
+        this.setMeta(AUTH_CMD_FAILED_META, String(Number(this.getMeta(AUTH_CMD_FAILED_META) ?? 0) + 1));
+        console.warn(cmdFailedLine(row, e));
+      },
+    });
   }
 
   /** #235: `status().authCommands`. */

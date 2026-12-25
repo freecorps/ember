@@ -31,7 +31,7 @@ const sleep = (ms: number) => new Promise<void>((go) => setTimeout(go, ms));
 async function answered<T>(p: Promise<T>, until: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const late = new Promise<never>((_, no) => {
-    timer = setTimeout(() => no(new Error(`the Auth shard did not answer within ${AUTH_ADMIN_DEADLINE_MS} ms`)), Math.max(0, until - Date.now()));
+    if (until !== Infinity) timer = setTimeout(() => no(new Error(`the Auth shard did not answer within ${AUTH_ADMIN_DEADLINE_MS} ms`)), Math.max(0, until - Date.now()));
   });
   try {
     return await Promise.race([p, late]);
@@ -51,9 +51,14 @@ function named<T>(fn: () => T): T {
   }
 }
 
-/** `source`: the action's shard. `spend`: one RPC of the invocation's budget. `run`: the job's, when a job runs the action. */
-export function authAdminHost(o: { env: EmberEnv; hook: EmberAuthHook["commands"]; source: string; run?: AuthAdminRun | undefined; spend: () => void }): AuthAdminHost {
+/**
+ * `source`: the action's shard. `spend`: one RPC of the invocation's budget. `run`: the job's, when a job runs the action.
+ * `untimed`: a test's, whose fake timers go far ahead of its calls: no deadline, and what answers `retry` is `Unavailable` at
+ * once.
+ */
+export function authAdminHost(o: { env: EmberEnv; hook: EmberAuthHook["commands"]; source: string; run?: AuthAdminRun | undefined; spend: () => void; untimed?: boolean }): AuthAdminHost {
   const { env, source, run, spend } = o;
+  const deadline = () => (o.untimed ? Infinity : Date.now() + AUTH_ADMIN_DEADLINE_MS);
   const read = o.hook?.read;
   if (!o.hook || !read) throw new EmberError("InvalidFunction", "ctx.authAdmin needs the app's own Auth Durable Object (ember/auth.config.ts), of an @freecorps/ember-auth that serves it");
   const hook = o.hook;
@@ -62,7 +67,7 @@ export function authAdminHost(o: { env: EmberEnv; hook: EmberAuthHook["commands"
 
   return {
     async read(model, op, where, opts) {
-      const until = Date.now() + AUTH_ADMIN_DEADLINE_MS;
+      const until = deadline();
       const { query, target } = prepareAuthRead(source, model, op, where, opts, shards);
       const shard = "shard" in target ? target.shard : await dirOf(target.kind, target.key, until);
       spend();
@@ -73,7 +78,7 @@ export function authAdminHost(o: { env: EmberEnv; hook: EmberAuthHook["commands"
     },
 
     async write(model, op: AuthCommandOp, where, data, opts) {
-      const until = Date.now() + AUTH_ADMIN_DEADLINE_MS;
+      const until = deadline();
       const given: unknown = opts ?? {};
       const extra = typeof given === "object" && given !== null ? Object.keys(given).find((k) => k !== "key") : undefined;
       if (extra !== undefined) throw new EmberError("ValidationError", `authAdmin: a write takes only { key }, not ${extra}: it answers its result itself`);
@@ -106,7 +111,7 @@ export function authAdminHost(o: { env: EmberEnv; hook: EmberAuthHook["commands"
           continue;
         }
         if ("notHeld" in a) [target, under] = [directory, { notHeld: a.notHeld }];
-        if (Date.now() + wait >= until) throw unavailable("retry" in a ? a.retry : `the ${key!.kind} is changing hands`);
+        if (o.untimed || Date.now() + wait >= until) throw unavailable("retry" in a ? a.retry : `the ${key!.kind} is changing hands`);
         await sleep(wait);
         wait *= 2;
       }

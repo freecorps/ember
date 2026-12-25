@@ -18,6 +18,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import {
+  authAdminCtx,
   actionRun,
   checkAccess,
   checkShard,
@@ -106,7 +107,7 @@ import { collectFiles, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, S
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { APPLY_ROWS, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { thrown } from "./thrown.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
@@ -614,6 +615,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
+        ...(authHost ? { authShards: authHost.shards } : {}),
         anyOperatorToken: true,
       });
       e.migrate();
@@ -652,6 +654,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** As in a shard: a mutation whose answer has no wire form fails and stores nothing (`ResultNotEncodable`), and a copy is answered. */
   const answer = (value: unknown): unknown => answerCopy(value).value;
 
+  const authHost = (options as { [AUTH_HOST]?: AuthHost })[AUTH_HOST];
+  /** After each commit: the jobs it scheduled and cancelled. */
   const queue = (shard: string, scheduled: Job[], cancelled: string[]) => {
     for (const id of cancelled) {
       const i = jobs.findIndex((j) => j.id === id);
@@ -667,6 +671,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     }
     if (options.onSchedule) for (const j of scheduled) options.onSchedule({ ...j, shard });
     jobs.sort((a, b) => a.runAt - b.runAt);
+    authHost?.committed(shard);
   };
 
   const due = new HarnessDue(schema.manifest, {
@@ -712,6 +717,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     return n;
   };
 
+  /** After the applier: what the triggers of the replicated tables wrote, scheduled and sent. */
+  const applied = (shard: string, out: { changes: readonly RowChange[]; scheduled: Job[]; cancelled: string[] }): void => {
+    logChanges(shard, out.changes);
+    queue(shard, out.scheduled, out.cancelled);
+  };
   /** The pull layout (`harnessReplicas`): one lineage, the snapshot then coalesced catch-ups through the pull applier. */
   const pullLayout = harnessReplicas.layout === "pull";
   const pullOne = (shard: string, kind: string): number => {
@@ -733,6 +743,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       pull = { tl, g: group.g, prev: held.seq, rows };
     }
     const out = e.runMutation(applier as never, applierArgs(pull));
+    applied(shard, out);
     return (out.value as { applied?: number } | null)?.applied ?? 0;
   };
   const applierArgs = (pull: { tl: [number, string]; g: string; snapshot?: { seq: number; rows: ReturnType<typeof replicatedSnapshot> }; prev: number; rows: ReplicaRow[] }) => ({ source: REPLICATED_SOURCE, pull });
@@ -741,10 +752,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const syncReplicated = (): number => {
     logLate();
     if (!replicated.size) return 0;
-    let applied = 0;
+    let count = 0;
     if (pullLayout) {
-      for (const shard of [...engines.keys()]) if (shard !== REPLICATED_SOURCE) applied += pullOne(shard, shardKindOf(shard));
-      return applied;
+      for (const shard of [...engines.keys()]) if (shard !== REPLICATED_SOURCE) count += pullOne(shard, shardKindOf(shard));
+      return count;
     }
     for (const shard of [...engines.keys()]) {
       if (shard === REPLICATED_SOURCE) continue;
@@ -757,10 +768,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const src = drivers.get(REPLICATED_SOURCE)!;
         const rows = replicatedSnapshot((sql, ...p) => src.exec(sql, ...p).rows, schema.manifest, kind);
         const cut = bcast.length;
-        e.runMutation(applier as never, { source: REPLICATED_SOURCE, snapshot: { id: `test-${shard}-${cut}`, first: true, rows, end: { cut } } });
-        applied += rows.length;
         const at = { scanned: cut, delivered: cut };
+        const out = e.runMutation(applier as never, { source: REPLICATED_SOURCE, snapshot: { id: `test-${shard}-${cut}`, first: true, rows, end: { cut } } });
         bcastAt.set(shard, at);
+        applied(shard, out);
+        count += rows.length;
         return at;
       };
       const at = bcastAt.get(shard) ?? copy();
@@ -773,14 +785,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           continue;
         }
         at.delivered = rows[rows.length - 1]!.seq;
-        applied += rows.length;
+        applied(shard, out);
+        count += rows.length;
       }
       at.scanned = bcast.length;
     }
-    return applied;
+    return count;
   };
 
-  const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, internal: boolean, http?: boolean) => Promise<unknown>>();
+  const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, internal: boolean, http?: boolean, run?: AuthRun) => Promise<unknown>>();
   /** `system`: the harness's scheduled jobs (no identity, no `fromAuth` claim check, as in the runtime). */
   const make = (identity: Identity | null, system = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
@@ -811,8 +824,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       engineOf(shard);
       await globalIndexes.deliver();
     };
-    /** `http`: an HTTP action called it (the runtime's `RunActionOptions.http`): it mints no token. */
-    const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false): Promise<unknown> => {
+    /** `http`: an HTTP action called it (the runtime's `RunActionOptions.http`): it mints no token. `run`: the job's, when one runs it. */
+    const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false, run?: AuthRun): Promise<unknown> => {
       const f = fns.get(name) as AnyRegisteredFunction | undefined;
       if (!f || f.type !== "action" || (!internal && f.visibility !== "public")) throw errorFromWire({ code: "FunctionNotFound", message: `Function ${name} not found` });
       const a = withDefaults(f.args, sent(args));
@@ -821,8 +834,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       try {
         const as = checkShard(name, f.shard, shard, a, auth, { anyToken: true, occupied: () => engineOf(shard).occupied() });
         // An operator: the action and all that it calls run in operator mode.
-        if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, internal, http);
-        return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a)));
+        if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, internal, http, run);
+        return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null, run)), fail: failApi(f) }, a)));
       } catch (e) {
         return asClientError(e);
       }
@@ -842,7 +855,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       throw errorFromWire({ code: "Unavailable", message: `ember: ${what} (t.directory.failNext); retry`, data: { reason: failReason } });
     };
     /** `publicFn`: the public action it is for (the runtime's `ActionRunner.ctx`): it has no `ctx.directory`. */
-    const actionCtx = (shard: string, scope: readonly string[] = [], http = false, publicFn: string | null = null): Record<string, unknown> => {
+    const actionCtx = (shard: string, scope: readonly string[] = [], http = false, publicFn: string | null = null, run?: AuthRun): Record<string, unknown> => {
       const handle = (s: string) => ({
         shard: s,
         runQuery: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => {
@@ -917,7 +930,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...handle(shard),
         onShard: (s: string) => handle(s),
         shards: { list, fanOut },
-        runAction: async (ref: AnyFunctionReference, args?: unknown) => runAction(resolve(scope, ref), args, shard, true, http),
+        runAction: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) =>
+          runAction(resolve(scope, ref), args, shard, true, http, scope.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope, o.runKey]), writes: new Map() } : run),
         ...(scope.length ? { component: { name: scope.join("/"), config: scopesOf(schema).scope(scope)?.config } } : {}),
         auth: {
           operator: identity?.operator ?? null,
@@ -970,7 +984,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         }),
         images: unsupported("ctx.images"),
         browser: unsupported("ctx.browser"),
-        authAdmin: new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
+        authAdmin: authHost
+          ? authAdminCtx(() => {
+              if (scope.length) throw errorFromWire({ code: "InvalidFunction", message: "ctx.authAdmin is not available in component functions (v1, docs/design/auth-commands.md §11)" });
+              return authHost.admin(shard, run);
+            })
+          : new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
         vectorSearch: () => Promise.reject(new Error("ctx.vectorSearch is not emulated by @freecorps/ember-testing")),
         aiSearch: () => Promise.reject(new Error("ctx.aiSearch is not emulated by @freecorps/ember-testing")),
       };
@@ -988,7 +1007,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         // A job is a call of its own for `lastStats` (inside `measure`, it counts there too).
         await tracked(async () => {
           if (j.kind === "mutation") await system.mutation(namedRef<"mutation">(j.fn), j.args as Record<string, unknown>, { shard: j.shard });
-          else await (system as unknown as { _action(name: string, args: unknown, shard: string): Promise<unknown> })._action(j.fn, j.args, j.shard);
+          else await (system as unknown as { _action(name: string, args: unknown, shard: string, run: AuthRun): Promise<unknown> })._action(j.fn, j.args, j.shard, { job: j.id, writes: new Map() });
         }, true);
       } catch (e) {
         if (e instanceof Deferred) {
@@ -1205,7 +1224,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       return res;
     };
 
-    const t: EmberTest & HeldRunner & { _action(name: string, args: unknown, shard: string): Promise<unknown> } = {
+    const t: EmberTest & HeldRunner & { _action(name: string, args: unknown, shard: string, run: AuthRun): Promise<unknown> } = {
       query: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
@@ -1228,13 +1247,18 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           for (let w; (w = runs.wait("t.action")); ) await w;
           return runAction(getFunctionName(ref), args, shardOf(ref, args, opts?.shard, identity), false);
         }),
-      _action: (name, args, shard) => runAction(name, args, shard, true),
+      _action: (name, args, shard, run) => runAction(name, args, shard, true, false, run),
       withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),
       [RUN_ACTION]: (fn, args, opts) => tracked(() => runGivenAction(fn, args, opts)),
       [HELD_WAIT]: async (what) => {
         for (let w; (w = runs.wait(what)); ) await w;
+      },
+      [ALONE]: (what, fn) => runs.alone(what, fn),
+      [SHARD]: (shard) => {
+        engineOf(shard);
+        return { driver: drivers.get(shard)!, queue: (added) => queue(shard, added, []) };
       },
       [APPLY_ROWS]: (shard, source, rows) => {
         // The triggers read the `.replicated()` tables: convexTest has no `syncReplicas` for a test to call before it.

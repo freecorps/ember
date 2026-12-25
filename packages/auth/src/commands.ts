@@ -188,6 +188,8 @@ export interface CommandApplierDeps {
     namedBy(model: string): string[];
   };
   now?: () => number;
+  /** How the hooks are held to `COMMAND_DEADLINE_MS`: by a timer, or as a test does (`./test-limits.ts`): one of these for each command. */
+  bounded?: () => Bounded;
 }
 
 /**
@@ -225,9 +227,24 @@ interface Try {
    * rolling the run back for another shard's answer, which is asked for between two runs. Never the hook's failure.
    */
   storageFailed: boolean;
+  bounded: Bounded;
 }
 
-const newTry = (budget: number): Try => ({ deadline: Date.now() + budget, dead: false, hookFailure: null, storageFailed: false });
+/** `run()`, or `late()` when it is not done at `until`. */
+type Bounded = <T>(run: () => Promise<T>, until: number, late: () => Error) => Promise<T>;
+const byTimer: Bounded = async (run, until, late) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const passed = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(late()), Math.max(0, until - Date.now()));
+  });
+  try {
+    return await Promise.race([run(), passed]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const newTry = (budget: number, bounded: Bounded): Try => ({ deadline: Date.now() + budget, dead: false, hookFailure: null, storageFailed: false, bounded });
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -235,17 +252,8 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
  * `run()`, or a rejection once the try's deadline passed (`run` is started even past it: an `after` hook always runs).
  * The timer is made here, inside the transaction for a `before` hook, so it fires while the input gate is held.
  */
-async function withinDeadline(t: Try, by: string, run: () => Promise<unknown>): Promise<unknown> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new DOMException(`the command's hooks did not finish within its deadline (${by} was running)`, "TimeoutError")), Math.max(0, t.deadline - Date.now()));
-  });
-  try {
-    return await Promise.race([run(), late]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const withinDeadline = (t: Try, by: string, run: () => Promise<unknown>): Promise<unknown> =>
+  t.bounded(run, t.deadline, () => new DOMException(`the command's hooks did not finish within its deadline (${by} was running)`, "TimeoutError"));
 
 /** The hooks of `model`, each `before` noting how it fails, all bounded by the try's deadline. */
 function watchHooks(entries: readonly DatabaseHooksEntry[], model: string, t: Try): DatabaseHooksEntry[] {
@@ -704,11 +712,12 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // 2. Commit: `seen` again, the effect, `seen` written, in one transaction. At N > 1 the transaction may roll back and
     // run again (a key to reserve, a user to register): a run starts with what the others left of the hooks' time, and
     // nothing of a run before it counts, nor writes.
-    let t = newTry(commandsTest.deadlineMs ?? COMMAND_DEADLINE_MS);
+    const bounded = deps.bounded?.() ?? byTimer;
     let left = commandsTest.deadlineMs ?? COMMAND_DEADLINE_MS;
+    let t = newTry(left, bounded);
     const committed = async (): Promise<Stored> => {
       t.dead = true;
-      const run = (t = newTry(left));
+      const run = (t = newTry(left, bounded));
       try {
         const again = answered(source, c);
         if (again) return again;

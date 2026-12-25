@@ -79,6 +79,8 @@ const REFUSAL = "AuthRefs";
  * the `refAdd` answer, not the feed (`userRow`).
  */
 export const COPY_FIELDS = ["id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt"] as const;
+/** What a trigger refuses a change of a row's user reference with (`refusalOf`). */
+export const REF_CHANGED = `${REFUSAL}: changed`;
 /** A trigger's refusal, as SQLite reports it with or without a prefix and a result code after it. */
 const REFUSAL_RE = new RegExp(`(?:^|: )${REFUSAL}: (deleted|unregistered|changed)(?=$|:)`);
 
@@ -165,7 +167,7 @@ export function refsDDL(specs: readonly TableSpec[], self: number, rep: readonly
       `${name}_c`,
       `AFTER INSERT ON ${t} WHEN NEW.${c} IS NOT NULL BEGIN INSERT INTO "${COPY}" ("id", "home", "row", "uver", "rep") SELECT "userId", "home", "row", "uver", "rep" FROM "${PENDING}" WHERE "userId" = NEW.${c} ON CONFLICT ("id") DO UPDATE SET "row" = excluded."row", "uver" = excluded."uver", "rep" = excluded."rep" WHERE excluded."uver" > "${COPY}"."uver"; DELETE FROM "${PENDING}" WHERE "userId" = NEW.${c}; END`,
     );
-    trigger(`${name}_u`, `BEFORE UPDATE OF ${c} ON ${t} WHEN NEW.${c} IS NOT OLD.${c} BEGIN SELECT RAISE(ABORT, '${REFUSAL}: changed'); END`);
+    trigger(`${name}_u`, `BEFORE UPDATE OF ${c} ON ${t} WHEN NEW.${c} IS NOT OLD.${c} BEGIN SELECT RAISE(ABORT, '${REF_CHANGED}'); END`);
     trigger(
       `${name}_d`,
       `AFTER DELETE ON ${t} WHEN OLD.${c} IS NOT NULL AND ${noneLeft(`OLD.${c}`)} BEGIN ` +
@@ -194,7 +196,7 @@ export function refsDDL(specs: readonly TableSpec[], self: number, rep: readonly
     `INSERT INTO "${META}" ("userId", "uver", "deleted", "deletedAt") VALUES (${id(r)}, 1, ${deleted}, NULL) ON CONFLICT ("userId") DO UPDATE SET "uver" = "uver" + 1, "deleted" = ${deleted}, "deletedAt" = NULL; `;
   trigger("_ember_auth_refs_user_i", `AFTER INSERT ON ${q(user.name)} BEGIN ${bump("NEW", 0)}END`);
   // An id is never changed (nor reused): `uver`, the refs and the copies are keyed by it.
-  trigger("_ember_auth_refs_user_id", `BEFORE UPDATE OF ${q(uid)} ON ${q(user.name)} WHEN NEW.${q(uid)} IS NOT OLD.${q(uid)} BEGIN SELECT RAISE(ABORT, '${REFUSAL}: changed'); END`);
+  trigger("_ember_auth_refs_user_id", `BEFORE UPDATE OF ${q(uid)} ON ${q(user.name)} WHEN NEW.${q(uid)} IS NOT OLD.${q(uid)} BEGIN SELECT RAISE(ABORT, '${REF_CHANGED}'); END`);
   trigger(
     "_ember_auth_refs_user_u",
     `AFTER UPDATE ON ${q(user.name)} BEGIN ${bump("NEW", 0)}` +
@@ -265,7 +267,7 @@ export interface RefsHost {
 export const userGone = (): APIError => new APIError("BAD_REQUEST", { code: "USER_NOT_FOUND", message: "User not found" });
 const unknown = new WeakMap<object, string>();
 /** `userGone()` for a user its home has no trace of: never created, or not yet (`unknownUserOf`). */
-const userUnknown = (userId: string): APIError => {
+export const userUnknown = (userId: string): APIError => {
   const e = userGone();
   unknown.set(e, userId);
   return e;

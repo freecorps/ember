@@ -404,6 +404,10 @@ export interface RouterHost {
    * answered from it on the user's home, and routed there from any other shard. Absent: the home's own rows answer.
    */
   mirror?: { rows(kind: "m" | "t", userId: string): Mirrored[]; shown(v: unknown): unknown };
+  /** `convexTest`'s (`../test-shards.ts`), whose one database has no directory: the shard that holds a key, and its owner. */
+  holder?(kind: string, key: string): { home: number; owner: string } | undefined;
+  /** `convexTest`'s too: the shards are in this process, and a test's fake clock says nothing of how long they take. */
+  untimed?: true;
   /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock, a scatter's call or a provider's read for the SSO domain index. */
   deadline?(of: "lock" | "scatter" | "sso"): Promise<unknown> | undefined;
   /** #217 c5b4 (D-99): this shard's SSO domain index (`sso-domains.ts`); absent or null: sso's reads by domain are refused. */
@@ -633,6 +637,7 @@ export type Router = ReturnType<typeof createRouter>;
 export function createRouter(h: RouterHost) {
   const { n, self, sql } = h;
   const classifyOp = h.classify ?? classify;
+  const deadline = h.untimed ? new Promise<never>(() => {}) : DEADLINE_MS;
   const routerId = Symbol("auth-router");
   const getRequest = (): RequestState | undefined => {
     for (let f = requestFrame.getStore(); f; f = f.prev) if (f.owner === routerId) return f.state as RequestState;
@@ -729,7 +734,8 @@ export function createRouter(h: RouterHost) {
     return w.length === 1 && isEq(w[0]!) && (w[0]!.field === id || w[0]!.field === "id") ? w[0]!.value : undefined;
   }
 
-  const bound = (kind: string, key: string) => sql.exec(`SELECT 1 FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray().length > 0;
+  const bound = (kind: string, key: string) => (h.holder ? h.holder(kind, key)?.home === self : sql.exec(`SELECT 1 FROM "_ember_auth_bindings" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray().length > 0);
+  const ownedHere = (kind: string, key: string, owner: string) => (h.holder ? bound(kind, key) && h.holder(kind, key)?.owner === owner : boundTo(sql, kind, key, owner));
   /**
    * A directory key's holder, as far as this shard knows without a call (§4.1): here when this shard holds its binding;
    * at D, the entry's home (none: no row holds it); elsewhere, ask D.
@@ -738,7 +744,7 @@ export function createRouter(h: RouterHost) {
     if (bound(kind, key)) return "here";
     const d = await dirOf(kind, key);
     if (d !== self) return { dir: d };
-    const e = sql.exec(`SELECT "home" FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0];
+    const e = h.holder ? h.holder(kind, key) : sql.exec(`SELECT "home" FROM "_ember_auth_dir" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0];
     if (!e) return "none";
     return Number(e.home) === self ? "here" : { home: Number(e.home) };
   }
@@ -760,7 +766,7 @@ export function createRouter(h: RouterHost) {
     assertNoTx(`a remote ${op.op} of ${op.args.modelKey ?? op.args.model} to Auth shard ${shard}`);
     let a: RemoteAnswer;
     try {
-      a = await within(h.remote(shard, { ...op, from: self }), DEADLINE_MS);
+      a = await within(h.remote(shard, { ...op, from: self }), deadline);
     } catch (e) {
       throw unavailable(`${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1388,7 +1394,7 @@ export function createRouter(h: RouterHost) {
     const one = (k: number): Promise<unknown> =>
       k === self
         ? scatterPart(op, each, local, names)
-        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: listing() as true | "users" } : {}) }), h.deadline?.("scatter") ?? DEADLINE_MS).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
+        : within(h.remote(k, { op, args: each, from: self, ...(listing() ? { listing: listing() as true | "users" } : {}) }), h.deadline?.("scatter") ?? deadline).then((a) => (a.ok && "value" in a ? a.value : Promise.reject(new Error(a.ok ? "a redirect" : JSON.stringify(a.error)))));
     // The user list's own part first: a query the home's SQLite refuses (an unknown field) is refused as at N = 1 (Better
     // Auth's empty list), unrecorded and before any shard is asked: a client's input, never an AUTH_BUSY (review A m2).
     const own = users ? await scatterPart(op, each, local, names) : undefined;
@@ -1467,7 +1473,7 @@ export function createRouter(h: RouterHost) {
     for (const spec of h.keys()) {
       if (spec.table !== model) continue;
       const [key, owner] = [keyOf(spec, row), ownerOf(spec, row)];
-      if (key !== null && (!prev || keyOf(spec, prev) !== key || (!!spec.owner && ownerOf(spec, prev) !== owner)) && owner !== null && !(spec.owner && boundTo(sql, spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
+      if (key !== null && (!prev || keyOf(spec, prev) !== key || (!!spec.owner && ownerOf(spec, prev) !== owner)) && owner !== null && !(spec.owner && ownedHere(spec.kind, key, owner))) out.push({ kind: spec.kind, key, owner });
     }
     return out;
   }
