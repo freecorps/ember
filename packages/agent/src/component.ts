@@ -744,6 +744,12 @@ export function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolea
   writeStep(ctx, m, patch, zeroAccess);
 }
 
+/** Whether a message that failed with `NO_SEAL_KEY` is generated again by itself: its job, which only such a one keeps (`fail`), has an attempt left. */
+function runsAgain(ctx: Ctx, m: MessageDoc): boolean {
+  const job = m.status === "failed" && m.error === NO_SEAL_KEY && m.job !== undefined ? ctx.scheduler.get(m.job) : null;
+  return job?.state.kind === "pending" || job?.state.kind === "inProgress";
+}
+
 /** What a step of a run `expireRuns` found dead says. */
 export const RUN_EXPIRED = "agent: run expired (its action stopped before finishing the step)";
 /** When run `runId` started (`start` writes `<ctx.now in base 36>-<random>`); undefined when it does not say. */
@@ -763,8 +769,8 @@ export const runExpired = (ctx: ReadCtx, m: MessageDoc, maxRunMs: number): boole
  */
 export const PENDING_GRACE_MS = 60 * 60_000;
 /**
- * A `pending` message whose generation can never start: every `pending` row has a job (`send`, `retry`), and `start`
- * clears it when the row leaves `pending`. A job that ended (failed after its last attempt, succeeded without starting
+ * A `pending` message whose generation can never start: every `pending` row has a job (`send`, `retry`), which it loses
+ * when it leaves `pending` (with `zeroAccess`, when its step ends). A job that ended (failed after its last attempt, succeeded without starting
  * the step, cancelled) never will; a job the scheduler does not know (past its retention, or no job reader) only by age.
  */
 function pendingDead(ctx: Ctx, x: MessageDoc, maxRunMs: number): boolean {
@@ -985,7 +991,7 @@ export const functions = {
       },
     }),
 
-    /** Aborts the pending/streaming messages of a thread, or one message. Returns how many. */
+    /** Aborts the pending/streaming messages of a thread, or one message; one that failed with `NO_SEAL_KEY` too while its job has an attempt left. Returns how many. */
     abort: mutation({
       /**
        * `seal` (the `Agent` sends it with `zeroAccessHistory`): write-time refusal of the stopped steps (`stop`), and
@@ -1001,7 +1007,7 @@ export const functions = {
         const stopped: MessageDoc[] = [];
         if (a.messageId !== undefined) {
           const m = message(ctx, a.messageId);
-          if (!m || (m.status !== "pending" && m.status !== "streaming")) return 0;
+          if (!m || (m.status !== "pending" && m.status !== "streaming" && !runsAgain(ctx, m))) return 0;
           stop(ctx, m, reason, a.seal === true);
           stopped.push(m);
         } else {
@@ -1013,6 +1019,12 @@ export const functions = {
               stop(ctx, m, reason, a.seal === true);
               stopped.push(m);
             }
+          }
+          // (Only the last message of a thread runs again: `start`.)
+          const m = ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t._id).eq("status", "failed")).order("desc").first();
+          if (m && runsAgain(ctx, m)) {
+            stop(ctx, m, reason, a.seal === true);
+            stopped.push(m);
           }
         }
         // One run seals the whole thread (`turnToSeal`): its `start` finds the message aborted and only seals.
@@ -1103,7 +1115,7 @@ export const functions = {
           return { failed: true };
         }
         const runId = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}`;
-        ctx.db.patch(m._id, { status: "streaming", runId, job: undefined, ...(isAgain ? { error: undefined } : {}) });
+        ctx.db.patch(m._id, { status: "streaming", runId, job: a.zeroAccess ? m.job : undefined, ...(isAgain ? { error: undefined } : {}) });
         // The prompt of this turn is what the context search looks for.
         const prompt = a.search ? ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).eq("stepOrder", 0)).unique() : null;
         const context = contextFor(ctx, m, a.recentMessages, a.search && prompt ? { text: prompt.text, limit: a.search.limit } : undefined);
@@ -1322,7 +1334,7 @@ export const functions = {
         const m = owned(ctx, a.messageId, a.runId);
         if (!m) return { ok: false };
         clearDeltas(ctx, m);
-        const patch: MessagePatch = { parts: a.parts, text: textOf(a.parts), status: "success", runId: undefined };
+        const patch: MessagePatch = { parts: a.parts, text: textOf(a.parts), status: "success", runId: undefined, job: undefined };
         if (a.usage) patch.usage = a.usage;
         if (a.finishReason !== undefined) patch.finishReason = a.finishReason;
         if (a.model !== undefined) patch.model = a.model;
@@ -1384,7 +1396,7 @@ export const functions = {
         if (!m) return false;
         const { text, reasoning } = takeDeltas(ctx, m);
         const parts: MessagePart[] = [...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []), ...(text ? [{ type: "text" as const, text }] : [])];
-        const patch: MessagePatch = { status: "failed", error: a.error, runId: undefined, parts, text };
+        const patch: MessagePatch = { status: "failed", error: a.error, runId: undefined, job: a.error === NO_SEAL_KEY ? m.job : undefined, parts, text };
         if (a.usage) patch.usage = a.usage;
         if (a.model !== undefined) patch.model = a.model;
         if (a.provider !== undefined) patch.provider = a.provider;

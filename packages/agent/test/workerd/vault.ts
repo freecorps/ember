@@ -20,6 +20,8 @@ const make = (action: string, requireSealed: boolean) =>
   });
 /** How often `keyOf` threw, by thread: one that is down for a moment answers the second time. */
 const failures = new Map<string, number>();
+/** The threads whose key service is up again (`gives: "down"`). */
+const up = new Set<string>();
 const loose = make("vault:generate", false);
 const strict = make("vault:generateStrict", true);
 
@@ -35,6 +37,8 @@ export const vault = {
       if (gives === "key") return { scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey };
       if (gives === "clear") return { sealed: false };
       if (gives === "wrong") return { scope: "user:ana" };
+      if (gives === "down" && !up.has(threadId)) throw new Error("the key service is down");
+      if (gives === "down") return { scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey };
       if (gives === "a moment") {
         if (!failures.has(threadId)) {
           failures.set(threadId, 1);
@@ -45,6 +49,8 @@ export const vault = {
       // (No `return`: what #638 is about.)
     },
   }),
+  /** Stops the reply, and brings the key back. */
+  abort: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, { threadId }: any) => (up.add(threadId), strict.abort(ctx, { threadId })) }),
   failures: queryGeneric({ args: { threadId: v.string() }, handler: (_ctx, { threadId }: any) => failures.get(threadId) ?? 0 }),
   reply: queryGeneric({
     args: { threadId: v.string() },

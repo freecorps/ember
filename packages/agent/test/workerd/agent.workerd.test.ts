@@ -192,4 +192,14 @@ describe("the key of a zero-access thread, asked over `ctx.runQuery` (#638)", ()
     // (The first attempt had none, or nothing was tested.)
     expect(await call("query", "vault:failures", { threadId })).toBe(1);
   });
+  it("`abort` between two attempts stops the next one, which would have its key", async () => {
+    const threadId = (await call("mutation", "vault:open", { gives: "down" })) as string;
+    await call("mutation", "vault:send", { threadId, strict: true });
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject({ status: "failed", error: NO_SEAL_KEY });
+    expect(await call("mutation", "vault:abort", { threadId })).toBe(1);
+    // (Sealed by the run that `abort` schedules.)
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject({ status: "aborted", zeroAccess: true });
+    await new Promise((r) => setTimeout(r, 2_500)); // the next attempt's time
+    expect(await call("query", "vault:reply", { threadId })).toMatchObject({ status: "aborted", text: "" });
+  });
 });

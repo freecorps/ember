@@ -119,11 +119,13 @@ describe("zeroAccessHistory: the answer of `key`", () => {
           again: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, x: any) => plain.a.sendMessage(ctx, { threadId: x.threadId }) }),
           save: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, x: any) => plain.a.saveMessage(ctx, { threadId: x.threadId, text: "outra" }) }),
           retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => plain.a.retry(ctx, a.messageId) }),
+          abort: mutationGeneric({ args: { threadId: v.optional(v.string()), messageId: v.optional(v.string()) }, handler: (ctx: any, x: any) => strict.a.abort(ctx, x) }),
           keyOf: queryGeneric({ args: { threadId: v.string() }, handler: () => answer() }),
           list: queryGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => plain.a.listMessages(ctx, { threadId: a.threadId, paginationOpts: page }) }),
         },
       },
       app: defineApp().use(agent),
+      jobStates: true,
     });
     const logs = vi.spyOn(console, "error").mockImplementation(() => {});
     const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -265,6 +267,26 @@ describe("zeroAccessHistory: the answer of `key`", () => {
       expect(await again(r, _id)).toBeUndefined();
       expect(calls).toBe(0);
       expect(r.list().map((m) => [m.status, m.zeroAccess])).toEqual([["success", undefined], ["failed", undefined], ["success", undefined]]);
+      expect(r.h.mutate("chat:retry", { messageId: _id })).toBe(true);
+    });
+    test.each(["threadId", "messageId"] as const)("`abort({ %s })` before it: nothing is generated, and the turn is sealed", async (by) => {
+      const r = await run("sendStrict", down);
+      const { _id } = r.reply();
+      const job = r.h.sql(`SELECT "job" FROM "agent$messages" WHERE "role" = 'assistant'`)[0]!.job as string;
+      r.h.waitJob(job);
+      expect(r.h.mutate("chat:abort", { [by]: by === "threadId" ? r.threadId : _id })).toBe(1);
+      expect(r.reply()).toMatchObject({ status: "aborted", error: "aborted" });
+      answer = () => good;
+      expect(await again(r, _id)).toBeUndefined();
+      await r.h.tick();
+      expect(calls).toBe(0);
+      expect(r.list().map((m) => [m.status, m.zeroAccess])).toEqual([["aborted", true], ["success", true]]);
+    });
+    test("`abort` after the last one: there is nothing to stop, and `retry` runs it", async () => {
+      const r = await run("sendStrict", down);
+      const { _id } = r.reply();
+      expect([{ threadId: r.threadId }, { messageId: _id }].map((x) => r.h.mutate("chat:abort", x))).toEqual([0, 0]);
+      expect(r.reply()).toMatchObject({ status: "failed", error: NO_SEAL_KEY });
       expect(r.h.mutate("chat:retry", { messageId: _id })).toBe(true);
     });
     test("a part of the turn is sealed: it stays failed", async () => {

@@ -158,7 +158,7 @@ It is asked before the model is called. After one of these errors the model is n
 message fails with `NO_SEAL_KEY`, the action fails, and `onSealError` gets the reason (`"hook"`). The runtime runs an
 action that failed again (after about a second, 5 attempts by default): each attempt asks `key` anew, and one that gets a
 key generates the reply, so the message goes from `failed` to `streaming`. Not when another message was saved in the
-thread since: that reply stays failed, and `retry` runs it once `key` is right. A run that ends with `NO_SEAL_KEY` seals
+thread since: that reply stays failed, and `retry` runs it once `key` is right. `abort` stops it between two attempts too. A run that ends with `NO_SEAL_KEY` seals
 nothing: the refused **prompt**, which is in the thread since `sendMessage`, before any `key` is asked, and the other
 finished messages of the thread that are not sealed yet wait in clear for the next run that has the key, or `sealTurn`
 (either may seal the prompt before the `retry`, which is then refused as below). The first token waits for `key`: keep its lookup fast. It is asked again when the turn is sealed, and
