@@ -2284,7 +2284,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (x[1].told && this.driver.depth > 0) continue;
       due.push(x);
     }
-    // One run for all who would share it: a fault that lasts costs one per result at each write, not one per subscription.
+    // One run for all with the same query, arguments and identity: at each write, a fault that lasts costs one for each of
+    // these, not one for each subscription.
     const failed = new Map<string, unknown>();
     let waiting = 0;
     for (const [k, d] of due) {

@@ -540,7 +540,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
     });
   });
 
-  it("while a fault lasts: one run at each write for all who share a result, and who subscribes then waits with them", async () => {
+  it("while a fault lasts: one run at each write for all with the same query, arguments and identity, and who subscribes then waits with them", async () => {
     const shard = "answers:lasts";
     const lines = await quiet(async () => {
       const [a, b] = [await sub(shard, "count"), await sub(shard, "other")];
