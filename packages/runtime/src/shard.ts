@@ -2631,7 +2631,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               console.error("ember: replicated tables: a pull failed (keeping the copy, retrying with backoff)", e);
               if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) });
             },
-            now: t.pullNow ? () => t.pullNow!() : undefined,
+            now: t.pullNow, // (the test clock of when it was made: its alarms still run after a test took the clock away)
             staleness: t.staleness,
             headTtl: t.headTtl,
             waitMs: t.waitMs,

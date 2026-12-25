@@ -3,7 +3,8 @@
 //
 // Usage:
 //   node scripts/run-rest-tests.mjs [--shard=1/2] [--concurrency=2] [--packages "pkgA pkgB"]
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEDICATED_TEST_PACKAGES, readWorkspaces, ROOT } from "./ci-changes.mjs";
@@ -62,6 +63,23 @@ export function shardWorkspaces(workspaces, index, count) {
     if (lightest === index - 1) picked.push(ws);
   }
   return picked;
+}
+
+/**
+ * The projects that the tests of two or more of these workspaces build with `tsgo -b` (the references of their
+ * tsconfig.json). Built at the same time by two of them, one reads a declaration file while the other writes it: an empty
+ * file, which `skipLibCheck` hides, so that what it declares is `any`.
+ */
+export function sharedReferences(workspaces, root = ROOT) {
+  const builds = workspaces.filter((ws) => {
+    const { scripts } = JSON.parse(readFileSync(path.join(root, ws.dir, "package.json"), "utf8"));
+    return /\btsgo -b\b/.test(scripts?.test ?? "") && existsSync(path.join(root, ws.dir, "tsconfig.json"));
+  });
+  if (builds.length < 2) return [];
+  const references = builds.flatMap((ws) =>
+    (JSON.parse(readFileSync(path.join(root, ws.dir, "tsconfig.json"), "utf8")).references ?? []).map((r) => path.posix.join(ws.dir, r.path)),
+  );
+  return [...new Set(references)].sort();
 }
 
 function parseArgs(argv) {
@@ -141,6 +159,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   console.log(
     `rest shard ${index}/${count} (concurrency=${concurrency}): running ${assigned.length} workspace(s): ${assigned.map((w) => w.name).join(", ")}`,
   );
+
+  const shared = concurrency > 1 ? sharedReferences(assigned) : [];
+  if (shared.length > 0) {
+    const start = performance.now();
+    const built = spawnSync("bun", ["x", "tsgo", "-b", ...shared], { cwd: ROOT, stdio: "inherit" });
+    console.log(`shared projects built once (${((performance.now() - start) / 1000).toFixed(1)}s): ${shared.join(", ")}`);
+    if (built.status !== 0) process.exit(1);
+  }
 
   let next = 0;
   const results = [];
