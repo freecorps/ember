@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBody, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -337,12 +337,12 @@ export interface AdminShardRpc {
   authSessionSkip(shard: string, userId: string, force?: boolean): Promise<SessionSkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
   importFiles(shard: string, rows: ImportFileRow[]): Promise<ImportOutcome<{ written: number }>>;
-  importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>): Promise<ImportOutcome<ImportBodiesResult>>;
+  importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<ImportOutcome<ImportBodiesTurn>>;
   blobRead: FileRpc["blobRead"];
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
   importHash(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportHashPage>>;
   importMeta(shard: string, o?: { blobs?: boolean }): Promise<ImportOutcome<ImportMeta>>;
-  importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; since?: number }): Promise<ImportOutcome<ImportExportPage>>;
+  importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[] }): Promise<ImportOutcome<ImportExportPage>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
   shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<LegacyDirectoryPage>;
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
@@ -1668,8 +1668,8 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     if (p === "meta") return done(await stub.importMeta(shard, { blobs }));
     const [table, after, limit] = [q.get("table") ?? "", Number(q.get("after") ?? 0) || 0, Number(q.get("limit") ?? 1000) || 1000];
     if (p === "hash") return done(await stub.importHash(shard, table, after, limit));
-    const since = Number(q.get("since") ?? "");
-    return done(await stub.importExport(shard, table, after, limit, { blobs, ...(q.has("since") && Number.isFinite(since) ? { since } : {}) }));
+    const ids = q.get("ids");
+    return done(await stub.importExport(shard, table, after, limit, { blobs, ...(ids === null ? {} : { ids: ids.split(",").filter(Boolean) }) }));
   }
   if (p === "body") return importBody(request, url, deps, done);
   if (p === "blob") {
@@ -1694,7 +1694,7 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     try {
       await bucket.put(key, bytes, { sha256: sha, ...(type ? { httpMetadata: { contentType: type } } : {}) });
     } catch (e) {
-      return deps.json({ ok: false, error: { code: "ChecksumMismatch", message: `the body does not hash to ${sha}: ${(e as Error).message}` } }, 400);
+      return putFailed(deps, bytes, sha, e);
     }
     return deps.json({ ok: true, value: { key, exists: false, size: bytes.byteLength } });
   }
@@ -1765,7 +1765,17 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
       const h = await bucket.head(key);
       if (h) objects.set(key, { size: h.size, uploaded: h.uploaded.getTime() });
     });
-    return done(await stub.importBodies(shard, rows, objects));
+    const answer = ({ written, need }: ImportBodiesResult) => done({ ok: true, value: { written, need } });
+    const out = await stub.importBodies(shard, rows, objects);
+    if (!out.ok || !out.value.inR2.length) return out.ok ? answer(out.value) : done(out);
+    // Those that the shard has already (the call came before): a body whose object is gone is taken again, under a new key.
+    const lost = new Map<string, string>();
+    await eachLimited(out.value.inR2, IMPORT_HEAD_CONCURRENCY, async ({ id, key }) => {
+      if (!(await bucket.head(key))) lost.set(id, key);
+    });
+    if (!lost.size) return answer(out.value);
+    const again = await stub.importBodies(shard, rows.filter((r) => lost.has(r.id)), objects, new Set(lost.values()));
+    return again.ok ? answer({ written: out.value.written + again.value.written, need: [...out.value.need, ...again.value.need] }) : done(again);
   }
   if (p === "finish") return done(await stub.importFinish(shard));
   return deps.error(404, "not_found", "not found");
@@ -1796,9 +1806,16 @@ async function importBody(request: Request, url: URL, deps: AdminDeps, done: (r:
   try {
     await bucket.put(key, bytes, { sha256: sha });
   } catch (e) {
-    return deps.json({ ok: false, error: { code: "ChecksumMismatch", message: `the body does not hash to ${sha}: ${(e as Error).message}` } }, 400);
+    return putFailed(deps, bytes, sha, e);
   }
   return deps.json({ ok: true, value: { key } });
+}
+
+/** R2 did not take `bytes`: the caller's mistake when they have another hash than it said, else R2's, and a client that repeats a 5xx tries again. */
+async function putFailed(deps: AdminDeps, bytes: Uint8Array, sha256: string, e: unknown): Promise<Response> {
+  const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>))].map((x) => x.toString(16).padStart(2, "0")).join("");
+  if (hash !== sha256) return deps.json({ ok: false, error: { code: "ChecksumMismatch", message: `the body does not hash to ${sha256}` } }, 400);
+  return deps.json({ ok: false, error: { code: "StorageError", message: `the files bucket did not take the body, retry (${e instanceof Error ? e.message : String(e)})` } }, 503);
 }
 
 /** Environment variable names, and users / sessions of the Auth DO. */

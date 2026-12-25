@@ -39,7 +39,7 @@ import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection 
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
-import { exportEmber, importEmber } from "./export.ts";
+import { exportEmber, exportLacks, importEmber } from "./export.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { emberCommand } from "./ember-command.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
@@ -301,8 +301,10 @@ Commands:
                                           until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP
   import ember <export.zip> [--env name | --url URL] [--strict] [--fresh]
                                           Load an \`ember export\` (refresh staging without Convex)
-  export --out <file.zip> (--shard kind:key ... | --all) [--env name | --url URL]
-                                          Every document and file of the shards, in Ember's export format
+  export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]
+                                          Every document, file and v.blob() body of the shards, in Ember's export
+                                          format. Exits 1, with the ZIP written, when a shard does not have the bytes
+                                          of a file or body that its documents name; --allow-missing accepts that
   import verify convex <snapshot.zip> [--env name | --url URL] [--only t1,t2]
                                           Count and hash (order-independent) the documents per table and shard, and
                                           compare with what the shards hold; exits 1 on a difference
@@ -1802,9 +1804,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case "export": {
       const { values } = parseArgs({
         args: rest,
-        options: { out: { type: "string" }, shard: { type: "string", multiple: true }, all: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
+        options: { out: { type: "string" }, shard: { type: "string", multiple: true }, all: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, "allow-missing": { type: "boolean" } },
       });
-      if (!values.out) throw new Error("usage: ember export --out <file.zip> (--shard kind:key ... | --all) [--env name | --url URL]");
+      if (!values.out) throw new Error("usage: ember export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]");
       const project = loadProject();
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("ember export needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
@@ -1817,7 +1819,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       const m = await exportEmber({ project, target: { url, adminToken }, shards, out: values.out, log: (l) => console.error(l) });
       console.log(`${values.out}: ${m.shards.length} shard(s)`);
-      return 0;
+      const lacks = exportLacks(m);
+      if (!lacks) return 0;
+      console.error(`${values["allow-missing"] ? "warning" : "error"}: ${lacks}${values["allow-missing"] ? "" : "; --allow-missing accepts it"}`);
+      return values["allow-missing"] ? 0 : 1;
     }
     case "env": {
       const { values, positionals } = parseArgs({

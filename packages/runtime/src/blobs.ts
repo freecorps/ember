@@ -1,7 +1,7 @@
 // Where the bodies of `v.blob()` fields go after their write (docs/design/blob-fields.md §5): the copy to R2, and the collection
 // of those that no document holds any more. Two rules keep a body from being lost. Its bytes leave the shard only in the
 // transaction that says R2 has them, after R2 said so. Its object is deleted only while its row says that nothing refers to it,
-// and has said so for the whole grace; no write can take such a body back (§2). The statements are server `blob-bodies.ts`'s.
+// and has said so for the whole grace; no write can take back a body whose grace is over (§7, "When a body is gone"). The statements are server `blob-bodies.ts`'s.
 //
 // A restore brings rows back and no objects. So nothing is deleted, here or by the sweep of objects without a row, before the shard
 // has gone the whole grace without one: then no state that a restore can still bring back has a document with such a body (§7,
@@ -127,8 +127,11 @@ export class BlobMover {
    */
   async markRestore(nonce: string): Promise<void> {
     const bucket = this.host.bucket();
-    if (!bucket) return;
     const { restores } = this.host;
+    if (!bucket) {
+      if (!restores.mayHaveBlobs()) return;
+      throw new EmberError("StorageError", "this shard has, or had, bodies of v.blob() fields and this deployment has no files bucket (resources.files in ember.json) to leave the mark of this restore in, without which bodies could be deleted after it; nothing was scheduled");
+    }
     try {
       await withTimeout(bucket.put(restores.prefix() + nonce, new Uint8Array(0)), BLOB_MOVER.timeoutMs, "R2 (put of a restore's mark)");
     } catch (e) {
@@ -365,6 +368,8 @@ export class BlobMover {
     let held = false;
     try {
       if (keys.length) {
+        // Before R2 is asked (the output gate holds the request until this is stored): nothing refers to them again, whatever the next deploy's grace.
+        this.host.transaction(() => bodies.deleting(mine));
         const deleted = Promise.resolve(bucket.delete(keys));
         const ended = deleted.then(() => true, () => true);
         try {

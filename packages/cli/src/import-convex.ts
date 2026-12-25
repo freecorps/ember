@@ -20,6 +20,7 @@ import {
   DocSetHash,
   isImportConfig,
   parseId,
+  shapeHasBlobs,
   storageDigestDoc,
   storedDocument,
   writeShapeOf,
@@ -462,20 +463,12 @@ export class AdminClient {
 
   async call<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
     const url = this.resolve(path);
-    let last: Error | null = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (attempt) await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
-      let res: Response;
-      try {
-        res = await (this.t.fetch ?? fetch)(url, {
-          method,
-          headers: { authorization: `Bearer ${this.t.adminToken}`, ...(body !== undefined && !(body instanceof Uint8Array) ? { "content-type": "application/json" } : {}), ...headers },
-          ...(body === undefined ? {} : { body: body instanceof Uint8Array ? (body as Uint8Array<ArrayBuffer>) : encodeJson(body) }),
-        });
-      } catch (e) {
-        last = e as Error;
-        continue;
-      }
+    const init = {
+      method,
+      headers: { ...(body !== undefined && !(body instanceof Uint8Array) ? { "content-type": "application/json" } : {}), ...headers },
+      ...(body === undefined ? {} : { body: body instanceof Uint8Array ? (body as Uint8Array<ArrayBuffer>) : encodeJson(body) }),
+    };
+    return this.repeated(url, init, async (res) => {
       const text = await res.text();
       let json: { ok?: boolean; value?: T; error?: { code: string; message: string } } = {};
       try {
@@ -485,17 +478,30 @@ export class AdminClient {
       }
       if (res.ok && json.ok) return json.value as T;
       const err = Object.assign(new Error(`${method} ${url.pathname}: ${res.status} ${json.error?.code ?? ""} ${json.error?.message ?? text.slice(0, 300)}`.trim()), { status: res.status, code: json.error?.code });
-      if (res.status < 500) throw err;
-      last = err;
+      throw err;
+    });
+  }
+
+  /** `read` of the answer, asked up to four times: again when there was none, or a 5xx. */
+  private async repeated<T>(url: URL, init: RequestInit, read: (res: Response) => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await (this.t.fetch ?? fetch)(url, { ...init, headers: { authorization: `Bearer ${this.t.adminToken}`, ...init.headers } });
+        return await read(res);
+      } catch (e) {
+        const { status } = e as { status?: number };
+        if (attempt === 4 || (status !== undefined && status < 500)) throw e;
+      }
+      await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
     }
-    throw last!;
   }
 
   /** A GET whose body is bytes (`files/content`). */
   async bytes(path: string): Promise<Uint8Array> {
-    const res = await (this.t.fetch ?? fetch)(this.resolve(path), { headers: { authorization: `Bearer ${this.t.adminToken}` } });
-    if (!res.ok) throw Object.assign(new Error(`GET ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`), { status: res.status });
-    return new Uint8Array(await res.arrayBuffer());
+    return this.repeated(this.resolve(path), {}, async (res) => {
+      if (!res.ok) throw Object.assign(new Error(`GET ${path}: ${res.status} ${(await res.text()).slice(0, 300)}`), { status: res.status });
+      return new Uint8Array(await res.arrayBuffer());
+    });
   }
 }
 
@@ -523,6 +529,8 @@ type ImportState = {
   /** `${shard} ${table}` pairs begun (pinned classic): only tables that get documents in that shard. */
   prepared?: string[];
   finished: string[];
+  /** Shards whose documents name files or bodies that they do not have: the next run sends those again, and no document that it has sent. */
+  again?: string[];
 };
 
 function stateFiles(project: Project, zip: string, url: string) {
@@ -586,6 +594,8 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     const begun = new Set<string>(state?.begun ?? []);
     const prepared = new Set<string>(state?.prepared ?? []);
     const refs = new Map<string, Set<string>>();
+    /** (As the run began: a shard that gets its first documents now gets their bodies with them.) */
+    const again = new Set<string>(o.dryRun ? [] : state?.again);
     const upload = new Set(p.tables.filter((t) => !only || only.has(t)));
     let batches = 0;
     const stop = () => o.stopAfterBatches !== undefined && batches >= o.stopAfterBatches;
@@ -620,9 +630,10 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       const sending = upload.has(table) && !o.dryRun;
       // Lines up to the last checkpoint were sent by an earlier run: read again (routes, file references), not sent.
       const resumeAt = ts?.line ?? 0;
+      const resend = sending && again.size > 0 && shapeHasBlobs(tm.document);
       tr.imported = ts?.imported ?? 0;
       tr.invalid = ts?.invalid ?? 0;
-      if (ts?.done && !pipe.parents.has(table) && !shapeHasFileFields(tm.document)) {
+      if (ts?.done && !resend && !pipe.parents.has(table) && !shapeHasFileFields(tm.document)) {
         log(`${table}: already imported (${ts.imported} documents)`);
         continue;
       }
@@ -642,8 +653,20 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         for (const x of res.invalid) recordInvalid(table, shard, x.id, x.message);
         batches++;
       };
+      const redo = new Map<string, { bodies: OutBody[]; bytes: number }>();
+      /** (None: those that wait go.) */
+      const resending = async (shard: string, bodies: OutBody[]) => {
+        const b = redo.get(shard) ?? { bodies: [], bytes: 0 };
+        redo.set(shard, b);
+        for (const x of bodies) b.bodies.push(x), (b.bytes += x.size);
+        if (!b.bodies.length || (bodies.length && b.bodies.length < 200 && b.bytes < BODY_BUFFER)) return;
+        redo.delete(shard);
+        await begin(shard);
+        await sendBodies(admin!, shard, b.bodies);
+      };
       const flushAll = async () => {
         for (const s of [...buffers.keys()]) await flush(s);
+        for (const s of [...redo.keys()]) await resending(s, []);
       };
       const checkpoint = (line: number, done: boolean) => {
         if (!ts) return;
@@ -668,8 +691,14 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
           if (!s) refs.set(id, (s = new Set()));
           s.add(r.shard);
         }
-        if (!o.dryRun && (!sending || line <= resumeAt)) continue;
+        const sent = !o.dryRun && (!sending || line <= resumeAt);
+        if (sent && !(resend && again.has(r.shard))) continue;
         const taken = takeBodies(manifest, table, r.doc);
+        if (sent) {
+          // Its bodies alone: the app may have changed the document since.
+          if (typeof taken !== "string") await resending(r.shard, taken.bodies);
+          continue;
+        }
         if (typeof taken === "string") {
           if (o.strict && !o.dryRun) throw new Error(`invalid document ${String(r.doc._id)} for ${table}: ${taken}`);
           tr.invalid++;
@@ -724,17 +753,22 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       log(`${table}: ${tr.read} read, ${tr.imported} ${o.dryRun ? "valid" : "imported"}, ${tr.invalid} invalid, ${tr.skipped} skipped${tr.orphans ? `, ${tr.orphans} without a parent` : ""}, ${Object.keys(tr.shards).length} shard(s)`);
     }
 
-    await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log);
+    await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
     report.shards = [...shards].sort();
     if (!o.dryRun && admin && state) {
+      const lacking = new Set(state.again);
       for (const shard of [...begun].sort()) {
         if (state.finished.includes(shard)) continue;
         const missing = await finishImport(admin, shard);
         if (missing) {
           report.warnings.push(missing);
           log(`warning: ${missing}`);
+          lacking.add(shard);
+        } else {
+          lacking.delete(shard);
+          state.finished.push(shard);
         }
-        state.finished.push(shard);
+        state.again = [...lacking].sort();
         save();
       }
     }
@@ -786,10 +820,13 @@ async function importFiles(
   admin: AdminClient | null,
   begin: (shard: string) => Promise<void>,
   log: (l: string) => void,
+  again: ReadonlySet<string>,
 ): Promise<void> {
   if (!snap.storage || (o.only?.length && !o.only.includes("_storage"))) return;
   const f = report.files;
-  if (state?.files.done) {
+  // The lines of an earlier run, whose files go again to the shards that lack some.
+  const sentTo = state?.files.line ?? 0;
+  if (state?.files.done && !again.size) {
     f.imported = state.files.imported;
     log(`_storage: already imported (${f.imported} files)`);
     return;
@@ -808,8 +845,10 @@ async function importFiles(
     line++;
     const doc = JSON.parse(text) as ImportDoc & { sha256?: unknown; size?: unknown; contentType?: unknown };
     f.entries++;
-    const targets = storageTargets(config, refs, doc);
-    if (!targets.length) {
+    const all = storageTargets(config, refs, doc);
+    const sent = state !== null && line <= sentTo;
+    const targets = sent ? all.filter((t) => again.has(t)) : all;
+    if (!all.length) {
       f.skipped++;
       continue;
     }
@@ -818,12 +857,12 @@ async function importFiles(
       f.missingBytes++;
       continue;
     }
-    for (const t of targets) shards.add(t);
+    for (const t of all) shards.add(t);
     if (o.dryRun || !admin || bucketless) {
       f.imported++;
       continue;
     }
-    if (state && line <= state.files.line) {
+    if (sent && !targets.length) {
       f.imported++;
       continue;
     }
@@ -856,8 +895,9 @@ async function importFiles(
     if (!bucketless) f.imported++;
     if (state && line % 200 === 0) {
       for (const s of [...rows.keys()]) await flush(s);
-      state.files.line = line;
-      state.files.imported = f.imported;
+      // (Never back: what is sent again is sent to some shards only.)
+      state.files.line = Math.max(state.files.line, line);
+      state.files.imported = Math.max(state.files.imported, f.imported);
       save();
     }
   }

@@ -80,7 +80,8 @@ export interface FilesConfig {
   urlTtlSeconds?: number;
   /**
    * A body of a `v.blob()` field goes this long after no document holds it any more (default 31 days, one more than a restore
-   * can reach back). With less, a restore to before the delete finds the document without its body.
+   * can reach back), and nothing goes for that long after a restore of the shard. With less, a body is not safe that was deleted,
+   * replaced or imported again within the last 31 days: a restore to before that finds the document without it. An import has to end within this time, too.
    */
   blobGraceMs?: number;
   /** Images binding override (default `env.EMBER_IMAGES`); tests pass a mock. */

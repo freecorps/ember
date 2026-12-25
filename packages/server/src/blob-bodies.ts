@@ -3,15 +3,12 @@
 // `emberTest` reads them. The writes are in blobs.ts.
 
 import type { BlobRef } from "@freecorps/ember-values";
-import { BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, TEXT_TYPE, type BlobBacklog } from "./blobs.ts";
+import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, setDeletedUpTo, TEXT_TYPE, type BlobBacklog } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
 import { hex, hmacSha256 } from "./sigv4.ts";
-
-const DAY = 24 * 3_600_000;
-/** How long a body stays once no document holds it: one day more than a point-in-time restore can reach back. */
-export const BLOB_GRACE_MS = 31 * DAY;
+import { OLD_BODY } from "./storage-ids.ts";
 
 /** `ctx.blobs` of queries and mutations. */
 export interface BlobReader {
@@ -191,18 +188,27 @@ export class BlobBodies {
     // A seek for each state (`_files_gc_due`), and none for the files': their grace is another one.
     const [r] = this.exec(`SELECT ${STATES.map((s, i) => `(SELECT "zero_since" FROM ${UNREFERENCED(s)} ORDER BY "zero_since" LIMIT 1) AS z${i}`).join(", ")}`);
     const at = STATES.map((_, i) => r?.[`z${i}`]).filter((x) => x !== null && x !== undefined).map(Number);
-    return at.length ? Math.min(...at) + this.graceMs : null;
+    if (!at.length) return null;
+    const first = Math.min(...at);
+    return first <= deletedUpTo(this.exec) ? first : first + this.graceMs;
   }
 
-  /** Up to `limit` bodies that no document has held for the grace. */
+  /** Up to `limit` bodies that no document has held for the grace, or that no document can hold again after a longer one was configured. */
   due(now: number, limit: number): DueBody[] {
     const out: DueBody[] = [];
+    const upTo = Math.max(now - this.graceMs, deletedUpTo(this.exec));
     for (const s of STATES) {
       if (out.length >= limit) break;
-      const rows = this.exec(`SELECT "id", "key", "size", "zero_since" FROM ${UNREFERENCED(s)} AND "zero_since" <= ? ORDER BY "zero_since" LIMIT ?`, now - this.graceMs, limit - out.length);
+      const rows = this.exec(`SELECT "id", "key", "size", "zero_since" FROM ${UNREFERENCED(s)} AND "zero_since" <= ? ORDER BY "zero_since" LIMIT ?`, upTo, limit - out.length);
       for (const r of rows) out.push({ id: String(r.id), key: String(r.key), zeroSince: Number(r.zero_since), object: s === "stored" || Number(r.size) > BLOB_KEEP_BYTES });
     }
     return out;
+  }
+
+  /** The objects of these are about to be deleted. In a transaction of its own, before R2 is asked: from now on nothing refers to them again. */
+  deleting(bodies: readonly DueBody[]): void {
+    const at = Math.max(...bodies.map((b) => b.zeroSince));
+    if (at > deletedUpTo(this.exec)) setDeletedUpTo(this.exec, at);
   }
 
   /** The objects of these are gone: so go their rows, and the bytes this shard has, unless one has changed since `due`. How many did. */
@@ -233,8 +239,9 @@ export class BlobBodies {
     return out;
   }
 
-  /** The body `id`; null for one that is not here any more, and for a file's id. */
+  /** The body `id`; null for one that is not here any more, for a file's id, and for the row of an old key (`Importer.bodies`). */
   read(id: string): StoredBody | null {
+    if (id.startsWith(OLD_BODY)) return null;
     const r = this.exec(`SELECT "key", "size", "content_type", "state" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, id)[0];
     if (!r) return null;
     // One table after the other: the same data may have only one of them.
@@ -245,6 +252,7 @@ export class BlobBodies {
 
   url(ref: unknown, opts: GetUrlOptions = {}, now: number): string | null {
     const id = blobIdOf(ref, "ctx.blobs.url");
+    if (id.startsWith(OLD_BODY)) return null;
     const r = this.exec(`SELECT "key", "size", "content_type" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, id)[0];
     if (!r) return null;
     if (!this.options.blobUrls) throw new EmberError("StorageError", "storage is not configured (no EMBER_FILES bucket binding)");

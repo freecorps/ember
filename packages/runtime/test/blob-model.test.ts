@@ -4,7 +4,9 @@
 // After each step every body that a document holds, or held within the grace, is there with its content. The shard is restored too, to any
 // state of the last 30 days, undone ones included, and the sweep of objects without a row (src/files.ts) goes over the bucket: after
 // each step every such state has the object of each body that a document holds in it (§7). Bodies are imported again under their ids, too,
-// alive, on their way out or long gone.
+// alive, on their way out or long gone; documents come back without them; and mutations run between an import's documents and its end. What
+// has no body may only be a document whose body the import did not bring, once the body's grace was over, and `finish` says each one (§7,
+// "When a body is gone"). The grace itself changes from one start to the next, in histories of their own (a restore needs the 31 days).
 import { runInDurableObject } from "cloudflare:test";
 import { BLOB_GRACE_MS, BlobBodies, createEngine, defineSchema, defineTable, makeId, mutationGeneric as mutation, newImportKey, restoresPrefix, seededRandom, v, type BlobBacklog, type Engine, type ImportBody } from "@freecorps/ember-server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +17,7 @@ import { shardStub } from "./helpers.ts";
 
 const DAY = 24 * 3_600_000;
 const GRACE = BLOB_GRACE_MS;
+const GRACES = [0, 3_600_000, 10 * DAY, GRACE, 45 * DAY];
 /** How far back a restore goes. */
 const REACH = 30 * DAY;
 const schema = defineSchema({ tables: { notes: defineTable({ body: v.optional(v.blob()), more: v.optional(v.blob()) }) } });
@@ -63,7 +66,15 @@ class World {
   driver!: DoSqlDriver;
   engine!: Engine;
   mover!: BlobMover;
-  stats = { blobsCopied: 0, blobsCollected: 0, imported: 0, replaced: 0 };
+  stats = { blobsCopied: 0, blobsCollected: 0, imported: 0, replaced: 0, bare: 0, missing: 0, refused: 0, revived: 0 };
+  /** What the deploy that runs says. */
+  grace = GRACE;
+  /** Keys whose delete a shard has asked R2 for, whatever became of it: nothing may name them again. */
+  private readonly sent = new Set<string>();
+  /** Bodies whose documents came without them, or whose import did not end within the grace: these may be missing. */
+  private readonly bare = new Set<string>();
+  /** Since when a body that an import brought waits for its end. */
+  private readonly waits = new Map<string, number>();
   alarmAt: number | null = null;
   private turn: symbol | null = null;
   /** R2 owes an answer, an alarm is set, or its turn goes on. */
@@ -89,7 +100,7 @@ class World {
   slowLists = false;
   readonly sweeps: Array<OrphanSweepPage | "failed"> = [];
 
-  constructor(private readonly state: DurableObjectState, readonly random: () => number) {
+  constructor(private readonly state: DurableObjectState, readonly random: () => number, private readonly graces = false) {
     const { sql } = state.storage;
     // The object is a real shard of the test's app: its tables are not wanted (a virtual one takes its own with it).
     const theirs = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND ${OURS} ORDER BY sql LIKE 'CREATE VIRTUAL%' DESC`).toArray();
@@ -120,7 +131,7 @@ class World {
     });
     const objects = new Map(rows.flatMap((r) => (r.key !== undefined && this.objects.has(r.key) ? [[r.key, { size: this.objects.get(r.key)!.byteLength, uploaded: this.uploaded.get(r.key)! }] as const] : [])));
     const old = this.rows().filter(isOld).length;
-    const { need } = this.engine.importer.bodies(rows, { objects, maxAgeMs: Math.min(IMPORT_OBJECT_MS, GRACE) });
+    const { need } = this.engine.importer.bodies(rows, { objects, maxAgeMs: IMPORT_OBJECT_MS });
     this.stats.replaced += this.rows().filter(isOld).length - old;
     this.stats.imported += bodies.size - need.length;
     this.mover.imported();
@@ -128,13 +139,72 @@ class World {
     this.keep();
     return need;
   }
-  /** A document for each body, and the end of the import. */
-  importDocs(ids: Iterable<string>): void {
+  /** A document for each body; `without`: whose body the import does not bring. */
+  batch(ids: Iterable<string>, without = false): void {
+    for (const id of ids) {
+      if (without) this.bare.add(id);
+      else this.waits.set(id, Date.now());
+    }
     const docs = [...ids].map((id) => ({ _id: makeId("notes", Date.now(), this.random), _creationTime: Date.now(), body: { id, size: new TextEncoder().encode(this.written.get(id)!).byteLength } }));
     expect(this.engine.importer.documents("notes", docs)).toEqual({ written: docs.length, invalid: [] });
     this.docs.push(...docs.map((d) => d._id));
-    expect(this.engine.importer.finish().missingFiles).toBeUndefined();
+    if (without) this.stats.bare += docs.length;
+    this.keep();
+  }
+  /** What the shard wrote down of the deletes it asked for. */
+  private noted(): number {
+    return Number(this.driver.exec(`SELECT "value" FROM "_ember_meta" WHERE "key" = 'blobs_gone'`).rows[0]?.value ?? -1);
+  }
+  /** Whether nothing may refer to this body again. */
+  private gone(r: Row | undefined): boolean {
+    return !r || (r.refcount === 0 && r.zero_since !== null && (this.sent.has(r.key) || r.zero_since <= Math.max(this.noted(), Date.now() - Math.min(this.grace, GRACE))));
+  }
+  /** Refused only when the body is gone. */
+  copy(doc: string): void {
+    const { body } = this.read(doc);
+    const row = body && this.rows().find((r) => r.id === body.id);
+    const gone = body !== undefined && this.gone(row);
+    let refused = false;
+    try {
+      this.docs.push(this.run("copy", { id: doc }));
+    } catch (e) {
+      if ((e as { code?: string }).code !== "BlobRefUnknown") throw e;
+      refused = true;
+      this.stats.refused++;
+    }
+    expect(refused, "whether a copy is refused").toBe(gone);
+    if (!refused && row && row.zero_since !== null) this.stats.revived++;
+  }
+  /** The end of an import: every body that a document names has its references, or is gone, and then it is said. */
+  endImport(): void {
+    const before = new Map(this.rows().map((r) => [r.id, r]));
+    const named = new Map<string, number>();
+    for (const id of this.all()) named.set(id, (named.get(id) ?? 0) + 1);
+    const { missingFiles } = this.engine.importer.finish();
+    const missing = [...named.keys()].filter((id) => this.gone(before.get(id)));
+    if (missingFiles || this.waits.size || missing.length) {
+      expect(missingFiles?.count ?? 0, "what finish says is missing").toBe(missing.length);
+      const after = new Map(this.rows().map((r) => [r.id, r]));
+      for (const [id, n] of named) {
+        if (missing.includes(id)) expect(after.get(id), "what is gone stays as it is").toEqual(before.get(id));
+        else expect(after.get(id)).toMatchObject({ refcount: n, zero_since: null });
+        if (before.get(id)?.zero_since != null && after.get(id)!.refcount) this.stats.revived++;
+      }
+    }
+    for (const id of missing) {
+      const since = this.waits.get(id);
+      if (!this.bare.has(id) && !(since !== undefined && since + this.grace <= Date.now())) expect.fail(`finish: ${id} is missing, and the import brought it`);
+      this.bare.add(id);
+    }
+    this.stats.missing += missing.length;
+    this.waits.clear();
     this.mover.changed();
+    this.arm();
+    this.keep();
+  }
+  importDocs(ids: Iterable<string>): void {
+    this.batch(ids);
+    this.endImport();
     this.arm();
     this.keep();
   }
@@ -157,6 +227,9 @@ class World {
     return this.past;
   }
   private load(p: Past): void {
+    // (Its imports may have been under way for as long as it is old.)
+    const files = (p.tables.find((t) => t.name === "_files")?.rows ?? []) as unknown as Row[];
+    for (const f of files) if (f.refcount === 0 && f.zero_since === null) this.waits.set(f.id, 0);
     const { sql } = this.state.storage;
     this.state.storage.transactionSync(() => {
       for (const t of this.past.at(-1)!.tables) sql.exec(`DROP TABLE "${t.name}"`);
@@ -221,7 +294,10 @@ class World {
   private bucket(alive: () => boolean): BlobBucket {
     return {
       put: (key, bytes) => this.op("put", [key], bytes.slice()),
-      delete: (keys) => this.op("delete", [...keys]),
+      delete: (keys) => {
+        for (const key of keys) this.sent.add(key);
+        return this.op("delete", [...keys]);
+      },
       list: async ({ prefix }) => {
         if (this.slowLists) await this.op("list", [prefix]);
         if (!alive()) throw new Error("dead");
@@ -232,11 +308,12 @@ class World {
 
   boot(): void {
     const life = ++this.life;
+    if (this.graces) this.grace = GRACES[Math.floor(this.random() * GRACES.length)]!;
     this.driver = new DoSqlDriver(this.state.storage);
     const { driver } = this;
     const alive = () => this.life === life;
     const blobBacklog: BlobBacklog = { bytes: undefined };
-    const options = { shard: () => "org:a", signer: null, blobGraceMs: GRACE, blobBacklog, onWrite: () => mover.changed() };
+    const options = { shard: () => "org:a", signer: null, blobGraceMs: this.grace, blobBacklog, onWrite: () => mover.changed() };
     const mover = new BlobMover({
       bodies: BlobBodies.ofDriver(this.driver, options),
       backlog: blobBacklog,
@@ -394,17 +471,20 @@ class World {
   check(where: string): void {
     const rows = this.rows();
     const byId = new Map(rows.map((r) => [r.id, r]));
-    for (const x of this.all()) if (!byId.has(x)) expect.fail(`${where}: the body ${x} of a document has no row`);
+    const late = (id: string) => (this.waits.get(id) ?? Number.POSITIVE_INFINITY) + this.grace <= Date.now();
+    for (const x of this.all()) if (!byId.has(x) && !this.bare.has(x) && !late(x)) expect.fail(`${where}: the body ${x} of a document has no row`);
     let left = false;
+    const noted = this.noted();
     for (const r of rows) {
-      const old = r.refcount === 0 && r.zero_since !== null && r.zero_since + GRACE <= Date.now();
+      const old = r.refcount === 0 && r.zero_since !== null && r.zero_since <= Math.max(noted, Date.now() - this.grace);
+      if (r.refcount > 0 && this.sent.has(r.key)) expect.fail(`${where}: ${r.id} has a reference, and the delete of its object was asked for`);
       left ||= old || (r.state === "local" && r.size > 16_384);
       // (The object of an old key may never have been written.)
       if (old || isOld(r)) continue;
       const bytes = this.bodies().read(r.id)?.bytes ?? this.objects.get(r.key);
       if (!bytes || new TextDecoder().decode(bytes) !== this.written.get(r.id)) expect.fail(`${where}: the body ${r.id} is ${bytes ? "another one" : "gone"} (${r.state}, ${r.refcount} references)`);
     }
-    for (const p of [...this.reachable(), ...(this.scheduled ? [this.scheduled] : [])])
+    if (!this.graces) for (const p of [...this.reachable(), ...(this.scheduled ? [this.scheduled] : [])])
       for (const key of p.needs) if (!this.objects.has(key)) expect.fail(`${where}: a state that can be restored has the body of ${key} in a document, and its object is gone`);
     // Whoever restored it finishes that, and arms.
     if (left && !this.unfinished.length) expect(this.alarmAt !== null || this.turn !== null, `${where}: work is left, so an alarm is set`).toBe(true);
@@ -413,10 +493,10 @@ class World {
 
 const HOW: How[] = ["done", "done", "done", "refused", "done, answered with an error"];
 
-async function play(state: DurableObjectState, seed: number, steps: number) {
+async function play(state: DurableObjectState, seed: number, steps: number, graces = false) {
   const random = seededRandom(seed);
   const pick = (n: number) => Math.floor(random() * n);
-  const w = new World(state, random);
+  const w = new World(state, random, graces);
   w.slowLists = true;
   let kills = 0;
   for (let i = 0; i < steps; i++) {
@@ -424,7 +504,10 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
     const doc = () => w.docs[pick(w.docs.length)]!;
     let did: string;
     const y = random();
-    if (y < 0.07) {
+    if (y < 0.07 && graces) {
+      w.kill();
+      did = `a deploy with a grace of ${w.grace} ms`;
+    } else if (y < 0.07) {
       await w.askRestore(() => w.reachable()[pick(w.past.length)]!);
       const mark = w.ops.findIndex((o) => o.keys[0]!.includes("/_restored/"));
       if (mark >= 0 && random() < 0.7) await w.end(mark, "done");
@@ -442,9 +525,30 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
       if (random() < 0.8) {
         expect(w.importRows(bodies)).toEqual([]);
         if (random() < 0.3) await w.end(pick(w.ops.length + 1), "done");
-        w.importDocs(bodies.keys());
+        w.batch(bodies.keys());
         did = "import";
+        if (random() < 0.5) w.endImport();
       }
+    } else if (y < 0.26 && !w.refused && w.written.size) {
+      // Most of them of a body that is leaving.
+      const leaving = w.rows().filter((r) => r.zero_since !== null && !isOld(r)).map((r) => r.id);
+      const known = leaving.length && random() < 0.8 ? leaving : [...w.written.keys()];
+      const id = known[pick(known.length)]!;
+      w.batch([id], true);
+      did = "a document without its body";
+      if (random() < 0.3) {
+        w.run("remove", { id: w.docs.pop() });
+        w.batch([id], true);
+        did += ", deleted, and once more";
+      }
+      if (random() < 0.4) {
+        w.copy(w.docs.at(-1)!);
+        did += ", copied";
+      }
+      if (random() < 0.4) w.endImport();
+    } else if (y < 0.3 && !w.refused) {
+      w.endImport();
+      did = "the end of an import";
     } else if (y < 0.42 && w.unfinished.length) {
       w.finish();
       did = "a restore is finished";
@@ -471,8 +575,8 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
       w.wrote(id, d);
       did = "replace";
     } else if (x < 0.32) {
-      w.docs.push(w.run("copy", { id: doc() }));
       did = "copy";
+      w.copy(doc());
     } else if (x < 0.42) {
       const [id] = w.docs.splice(pick(w.docs.length), 1);
       w.run("remove", { id });
@@ -511,6 +615,7 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
     while (w.unfinished.length) w.finish();
   };
   await answer();
+  w.endImport();
   let turns = 0;
   for (; turns < 60 && w.busy; turns++) {
     await answer();
@@ -523,9 +628,14 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
   expect(rows.filter((r) => r.refcount === 0 || (r.state === "local" && r.size > 16_384)), `seed ${seed}: nothing is left`).toEqual([]);
   expect(w.driver.exec(`SELECT count(*) AS n FROM "_ember_blobs_new"`).rows[0]!.n).toBe(0);
   // What no row names any more is the sweep's.
-  await w.pass(GRACE + DAY);
-  await w.sweep();
-  await answer();
+  for (let i = 0; i < 2; i++) {
+    await w.pass(Math.max(...GRACES) + DAY);
+    await w.sweep();
+    await answer();
+    // The shard may hear only now of a restore that came to nothing, by a mark that landed late: it waits once more.
+    const last = w.sweeps.at(-1)!;
+    if (last === "failed" || !last.skipped.length) break;
+  }
   expect([...w.objects.keys()].filter((k) => !k.startsWith(restoresPrefix("org:a"))).sort(), `seed ${seed}: the objects are those of the rows`).toEqual(w.rows().filter((r) => r.state === "stored").map((r) => r.key).sort());
   w.check(`seed ${seed}, after the last sweep`);
   const pages = w.sweeps.flatMap((p) => (p === "failed" ? [] : [p]));
@@ -1052,7 +1162,7 @@ describe("a body is never lost", () => {
   // (In three parts: each is some seconds here, and CI is slower.)
   for (const part of [0, 1, 2])
     it(`in random histories of writes, answers of R2, kills, restores, imports, sweeps and waits (${part + 1}/3)`, async () => {
-      const sum = { blobsCopied: 0, blobsCollected: 0, imported: 0, replaced: 0, kills: 0, late: 0, restored: 0, swept: 0, held: 0 };
+      const sum = { blobsCopied: 0, blobsCollected: 0, imported: 0, replaced: 0, bare: 0, missing: 0, refused: 0, revived: 0, kills: 0, late: 0, restored: 0, swept: 0, held: 0 };
       for (let seed = 20 * part + 1; seed <= 20 * part + 20; seed++) {
         await runInDurableObject(shardStub(`blob-model-${seed}-${crypto.randomUUID()}`), async (_i, state) => {
           const r = await play(state, seed, 100);
@@ -1060,7 +1170,19 @@ describe("a body is never lost", () => {
         });
       }
       // It went everywhere.
-      const least = { blobsCopied: 250, blobsCollected: 100, imported: 100, replaced: 10, kills: 80, late: 20, restored: 15, swept: 5, held: 10 };
+      const least = { blobsCopied: 250, blobsCollected: 100, imported: 60, replaced: 5, bare: 40, missing: 10, refused: 5, revived: 5, kills: 80, late: 20, restored: 15, swept: 5, held: 10 };
       expect(Object.entries(least).filter(([k, n]) => sum[k as keyof typeof sum] < n), JSON.stringify(sum)).toEqual([]);
     }, 60_000);
+
+  it("in random histories where each start may have another grace", async () => {
+    const sum = { blobsCollected: 0, bare: 0, missing: 0, refused: 0, revived: 0 };
+    for (let seed = 101; seed <= 125; seed++) {
+      await runInDurableObject(shardStub(`blob-model-${seed}-${crypto.randomUUID()}`), async (_i, state) => {
+        const r = await play(state, seed, 100, true);
+        for (const k of Object.keys(sum) as Array<keyof typeof sum>) sum[k] += r[k];
+      });
+    }
+    const least = { blobsCollected: 100, bare: 40, missing: 10, refused: 5, revived: 5 };
+    expect(Object.entries(least).filter(([k, n]) => sum[k as keyof typeof sum] < n), JSON.stringify(sum)).toEqual([]);
+  }, 60_000);
 });

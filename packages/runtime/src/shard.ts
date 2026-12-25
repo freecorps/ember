@@ -41,7 +41,7 @@ import {
   type StuckPage,
   type ForeignIds,
   type ImportBatchResult,
-  type ImportBodiesResult,
+  type ImportBodiesTurn,
   type ImportBody,
   type ImportFileRow,
   type ImportFinishResult,
@@ -9976,14 +9976,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  /** The bodies of `v.blob()` fields. `objects`: what the bucket has under their keys. */
-  async importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>): Promise<FileResult<ImportBodiesResult>> {
+  /** The bodies of `v.blob()` fields. `objects`: what the bucket has under their keys; `lost`: keys of bodies that are here, which it does not have. */
+  async importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<FileResult<ImportBodiesTurn>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
     this.holdForImport();
-    const maxAgeMs = Math.min(IMPORT_OBJECT_MS, this.bodies.graceMs);
     const r = this.importOp(shard, true, () => {
-      const out = this.engine.importer.bodies(rows, { objects, maxAgeMs });
+      const out = this.engine.importer.bodies(rows, { objects, maxAgeMs: IMPORT_OBJECT_MS, ...(lost ? { lost } : {}) });
       this.blobs.imported();
       return out;
     }, () => true);
@@ -10031,8 +10030,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.describe()));
   }
 
-  async importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; since?: number }): Promise<FileResult<ImportExportPage>> {
-    return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.page(table, after, limit, o?.since)));
+  async importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[] }): Promise<FileResult<ImportExportPage>> {
+    return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.page(table, after, limit, o?.ids)));
   }
 
   /**

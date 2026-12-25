@@ -1,16 +1,17 @@
 // The bodies of `v.blob()` fields through `ember export`, `ember import ember` and `ember import convex` (#244, docs/design/blob-fields.md
 // §7): the CLI's own client against the engine's importer, with a bucket in memory. The endpoints themselves are in runtime test/blobs.test.ts.
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { BLOB_MAX_BYTES, BlobBodies, createEngine, defineSchema, defineTable, EmberError, makeConvexId, mutationGeneric as mutation, newImportKey, seededRandom, v, type Engine, type ImportBody, type ImportExportPage, type SqlDriver } from "@freecorps/ember-server";
+import { BLOB_MAX_BYTES, BlobBodies, createEngine, defineSchema, defineTable, EmberError, makeConvexId, mutationGeneric as mutation, fileKey, newImportKey, newStorageId, seededRandom, v, type Engine, type ImportBody, type ImportFileRow, type ImportExportPage, type SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { loadProject, type Project } from "../src/config.ts";
-import { exportEmber, importEmber } from "../src/export.ts";
+import { exportEmber, exportLacks, importEmber } from "../src/export.ts";
 import { importConvexDeltas } from "../src/import-convex-delta.ts";
 import { importConvex, verifyConvex, type ImportTarget } from "../src/import-convex.ts";
+import { main } from "../src/main.ts";
 import { ZipReader, ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -18,8 +19,8 @@ const root = join(TMP, `import-bodies-${process.pid}`);
 const PAGES = 10031;
 const rnd = seededRandom(12);
 const BIG = "é".repeat(20_000);
-const SCHEMA = `defineSchema({ tables: { pages: defineTable({ org: v.string(), html: v.blob(), raw: v.optional(v.blob()) }), plain: defineTable({ org: v.string() }) } })`;
-const schema = defineSchema({ tables: { pages: defineTable({ org: v.string(), html: v.blob(), raw: v.optional(v.blob()) }), plain: defineTable({ org: v.string() }) } });
+const SCHEMA = `defineSchema({ tables: { pages: defineTable({ org: v.string(), html: v.blob(), raw: v.optional(v.blob()) }), plain: defineTable({ org: v.string(), file: v.optional(v.file()) }) } })`;
+const schema = defineSchema({ tables: { pages: defineTable({ org: v.string(), html: v.blob(), raw: v.optional(v.blob()) }), plain: defineTable({ org: v.string(), file: v.optional(v.file()) }) } });
 const any = v.unsafeAny;
 const functions = { t: {
   insert: mutation({ args: { table: any(), doc: any() }, handler: ((ctx: any, a: any) => ctx.db.insert(a.table, a.doc)) as never }),
@@ -55,7 +56,7 @@ function deployment(o: { on?: (call: string, d: ReturnType<typeof deployment>) =
     const { importer } = shard(name).engine;
     if (path === "meta" || path === "export" ? q.get("blobs") !== "1" : path === "begin" && b.blobs !== true) throw new EmberError("BlobsNotUnderstood", "update the CLI");
     if (path === "meta") return importer.describe();
-    if (path === "export") return importer.page(q.get("table")!, Number(q.get("after")), Number(q.get("limit")), q.has("since") ? Number(q.get("since")) : undefined);
+    if (path === "export") return importer.page(q.get("table")!, Number(q.get("after")), Number(q.get("limit")), q.get("ids")?.split(","));
     if (path === "hash") return importer.hash(q.get("table")!, Number(q.get("after")), Number(q.get("limit")));
     if (path === "begin") return importer.begin(b as never);
     if (path === "batch") return b.deletes?.length ? (importer.documents(b.table, b.docs), importer.delete(b.table, b.deletes), { written: b.docs.length, invalid: [] }) : importer.documents(b.table, b.docs, { strict: b.strict === true });
@@ -65,7 +66,16 @@ function deployment(o: { on?: (call: string, d: ReturnType<typeof deployment>) =
       bucket.set(key, raw.slice());
       return { key };
     }
-    if (path === "bodies") return importer.bodies(b.rows as ImportBody[], { objects: new Map([...bucket].map(([k, x]) => [k, { size: x.byteLength, uploaded: Date.now() }])), maxAgeMs: 1e6 });
+    if (path === "bodies") {
+      const o = { objects: new Map([...bucket].map(([k, x]) => [k, { size: x.byteLength, uploaded: Date.now() }])), maxAgeMs: 1e6 };
+      const { inR2, ...r } = importer.bodies(b.rows as ImportBody[], o);
+      const lost = new Map(inR2.filter((x) => !bucket.has(x.key)).map((x) => [x.id, x.key]));
+      if (!lost.size) return r;
+      const more = importer.bodies((b.rows as ImportBody[]).filter((x) => lost.has(x.id)), { ...o, lost: new Set(lost.values()) });
+      return { written: r.written + more.written, need: [...r.need, ...more.need] };
+    }
+    if (path === "blob") return bucket.set(fileKey(name, q.get("sha256")!), raw.slice()), {};
+    if (path === "files") return importer.files(b.rows as ImportFileRow[]);
     if (path === "finish") return importer.finish();
     throw new Error(`no ${method} ${path}`);
   };
@@ -79,8 +89,9 @@ function deployment(o: { on?: (call: string, d: ReturnType<typeof deployment>) =
       const raw = init?.body === undefined ? new Uint8Array() : typeof init.body === "string" ? new TextEncoder().encode(init.body) : (init.body as Uint8Array);
       calls.push(`${method} ${path}`);
       o.on?.(`${method} ${path}`, d);
-      if (method === "GET" && path === "body") {
-        const r = bodies(url.searchParams.get("shard")!).read(url.searchParams.get("id")!);
+      if (method === "GET" && (path === "body" || path === "content")) {
+        const [name, id] = [url.searchParams.get("shard")!, url.searchParams.get("id")!];
+        const r = path === "body" ? bodies(name).read(id) : { key: String(shard(name).driver.exec(`SELECT "key" FROM "_files" WHERE "id" = ?`, id).rows[0]?.key), bytes: null };
         const bytes = r && (r.bytes ?? bucket.get(r.key));
         return bytes ? new Response(bytes as Uint8Array<ArrayBuffer>) : new Response("{}", { status: 404 });
       }
@@ -178,11 +189,148 @@ describe("ember export and ember import ember", () => {
     const doc = from.docs("org:a").find((x) => x.html.size === 40_000)!;
     from.shard("org:a").driver.exec(`UPDATE "_files" SET "state" = 'stored' WHERE "id" = ?`, doc.html.id);
     const m = await exportEmber({ project, target: from.target, shards: ["org:a"], out: out("d.zip"), log });
-    expect(m.shards[0]!.missingBlobs).toEqual([doc.html.id]);
+    expect(m.shards[0]!.missing).toEqual([doc.html.id]);
     expect(lines.splice(0).filter((l) => l.startsWith("warning"))).toEqual([expect.stringContaining(doc.html.id)]);
     const to = deployment();
     await importEmber({ project, target: to.target, zip: out("d.zip"), log });
     expect(lines.filter((l) => l.startsWith("warning"))).toEqual([expect.stringMatching(/no bytes in the export/), expect.stringMatching(new RegExp(`name 1 file\\(s\\) or v\\.blob\\(\\) bodies .*${doc.html.id}`))]);
+  });
+
+  const warned = () => lines.splice(0).filter((l) => l.startsWith("warning"));
+  /** A runtime whose answers `f` changes. */
+  const answering = (d: ReturnType<typeof deployment>, f: (path: string, value: any) => void): ImportTarget => ({
+    ...d.target,
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await d.target.fetch!(input, init);
+      if (!r.ok || /\/(body|content)$/.test(new URL(String(input)).pathname)) return r;
+      const b = decodeJson(await r.text()) as any;
+      f(new URL(String(input)).pathname.split("/").pop()!, b.value);
+      return new Response(encodeJson(b));
+    }) as typeof fetch,
+  });
+
+  it("a body that the collector takes while the documents are read: the export says that it lacks it", async () => {
+    let done = false;
+    const from = deployment({ on: (call, d) => {
+      if (call !== "GET export" || d.calls.filter((c) => c === call).length !== 2 || done) return;
+      done = true;
+      d.shard("org:a").engine.runMutation("t:patch", { id: d.docs("org:a")[0]!._id, doc: { html: "new" } });
+      d.shard("org:a").driver.exec(`DELETE FROM "_files" WHERE "refcount" = 0`);
+    } });
+    from.insert("org:a", { org: "a", html: BIG });
+    const { id } = from.docs("org:a")[0]!.html;
+    const m = await exportEmber({ project, target: from.target, shards: ["org:a"], out: out("m.zip"), log });
+    expect([done, m.shards[0]!.missing, warned()]).toEqual([true, [id], [expect.stringContaining(id)]]);
+    expect(exportLacks(m)).toMatch(/not whole: it lacks 1 file\(s\) or v\.blob\(\) bodies of org:a/);
+  });
+
+  it("a document that names a body which the shard still has, without a reference: the body is in the export", async () => {
+    const from = deployment();
+    const id = from.insert("org:a", { org: "a", html: BIG });
+    const doc = from.docs("org:a")[0]!;
+    const { importer } = from.shard("org:a").engine;
+    for (const again of [false, true]) {
+      importer.begin({ tables: ["pages"] });
+      if (again) importer.documents("pages", [doc]);
+      else importer.delete("pages", [id]);
+      // Its grace is over: `finish` says that it is missing.
+      expect(importer.finish().missingFiles?.count).toBe(again ? 1 : undefined);
+      from.shard("org:a").driver.exec(`UPDATE "_files" SET "zero_since" = 1`);
+    }
+    const m = await exportEmber({ project, target: from.target, shards: ["org:a"], out: out("n.zip"), log });
+    expect([m.version, m.shards[0]!.blobs, exportLacks(m), warned()]).toEqual([2, 1, null, []]);
+    const to = deployment();
+    await importEmber({ project, target: to.target, zip: out("n.zip"), log });
+    expect([to.texts("org:a")[0]![0] === BIG, warned()]).toEqual([true, []]);
+  });
+
+  it("files: one that is not there and one whose object is gone are said, and the ZIP has the rest", async () => {
+    const from = deployment();
+    const { importer } = from.shard("org:a").engine;
+    const [kept, gone, never] = [1, 2, 3].map(newStorageId) as [string, string, string];
+    const bytes = new TextEncoder().encode("a file");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    importer.files([{ id: kept, sha256, size: 6, contentType: null, createdAt: 1 }, { id: gone, sha256: "a".repeat(64), size: 6, contentType: null, createdAt: 1 }]);
+    from.bucket.set(fileKey("org:a", sha256), bytes);
+    importer.begin({ tables: ["plain"] });
+    const docs = [kept, gone, never].map((file) => ({ _id: from.insert("org:a", { org: "a" }, "plain"), _creationTime: 1, org: "a", file }));
+    importer.documents("plain", docs);
+    const whole = { ...from.target };
+    // An older runtime does not say what the documents name: the project's schema does.
+    const older = answering(from, (path, value) => void (path === "export" && delete value.refs));
+    for (const target of [whole, older]) {
+      const m = await exportEmber({ project, target, shards: ["org:a"], out: out("o.zip"), log });
+      expect([m.version, [...m.shards[0]!.missing!].sort(), warned().length]).toEqual([1, [gone, never].sort(), 2]);
+      const zip = await ZipReader.open(out("o.zip"));
+      expect(zip.entries.map((e) => e.name).filter((x) => x.startsWith("files/"))).toEqual([`files/${sha256}`]);
+      await zip.close();
+    }
+  });
+
+  it("a runtime that was rolled back to one without bodies: each one is said", async () => {
+    const from = source();
+    const older = answering(from, (path, value) => {
+      if (path === "meta") delete value.blobs;
+      if (path === "export") delete value.refs;
+    });
+    const m = await exportEmber({ project, target: older, shards: ["org:a"], out: out("p.zip"), log });
+    expect([m.version, m.shards[0]!.missing!.length, warned().length]).toEqual([1, 3, 3]);
+  });
+
+  it("the command writes the ZIP, says what is missing and exits 1; --allow-missing accepts it", async () => {
+    const from = source();
+    const [cwd, real] = [process.cwd(), globalThis.fetch];
+    const said: string[] = [];
+    const [error, print] = ["error", "log"].map((k) => vi.spyOn(console, k as "error").mockImplementation((l) => void said.push(String(l))));
+    globalThis.fetch = from.target.fetch!;
+    process.chdir(root);
+    try {
+      const run = (...more: string[]) => main(["export", "--out", out("q.zip"), "--shard", "org:a", "--url", from.target.url, "--admin-token", "t", ...more]);
+      expect(await run()).toBe(0);
+      from.shard("org:a").driver.exec(`UPDATE "_files" SET "state" = 'stored' WHERE "size" > 16384`);
+      rmSync(out("q.zip"));
+      expect([await run(), existsSync(out("q.zip")), said.at(-1)]).toEqual([1, true, expect.stringMatching(/^error: the export is not whole.*--allow-missing/)]);
+      expect([await run("--allow-missing"), said.at(-1)]).toEqual([0, expect.stringMatching(/^warning: the export is not whole/)]);
+    } finally {
+      process.chdir(cwd);
+      globalThis.fetch = real;
+      error!.mockRestore();
+      print!.mockRestore();
+    }
+  });
+
+  /** The bodies and files of `d`, but those that the import has not brought. */
+  const lose = (d: ReturnType<typeof deployment>, ids: readonly string[]) => {
+    for (const id of ids) d.shard("org:a").driver.exec(`DELETE FROM "_files" WHERE "id" = ?`, id);
+  };
+
+  it("what an import did not end with, the same command sends again, and no document; then the shard is finished", async () => {
+    const from = source();
+    const file = newStorageId(1);
+    const bytes = new TextEncoder().encode("a file");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    from.shard("org:a").engine.importer.files([{ id: file, sha256, size: 6, contentType: null, createdAt: 1 }]);
+    from.bucket.set(fileKey("org:a", sha256), bytes);
+    from.insert("org:a", { org: "a", file }, "plain");
+    await exportEmber({ project, target: from.target, shards: ["org:a", "org:b"], out: out("r.zip"), log });
+    const large = from.docs("org:a").map((x) => x.html).find((x) => x.size === 40_000)!;
+    let losing = true;
+    // Something takes them after they came, and before the import ends.
+    const to = deployment({ on: (call, d) => void (losing && call === "POST finish" && lose(d, [large.id, file])) });
+    const go = () => importEmber({ project, target: to.target, zip: out("r.zip"), log });
+    expect((await go()).shards.map((s) => s.missing)).toEqual([true, undefined]);
+    expect(warned()).toEqual([expect.stringMatching(/name 2 file\(s\) or v\.blob\(\) bodies/)]);
+    // The app goes on with the document.
+    const [doc] = to.docs("org:a");
+    to.shard("org:a").engine.runMutation("t:patch", { id: doc!._id, doc: { org: "changed" } });
+    losing = false;
+    to.calls.length = 0;
+    expect((await go()).shards[0]).toMatchObject({ documents: 0, blobs: 1 });
+    expect([warned(), to.calls.includes("POST batch")]).toEqual([[], false]);
+    expect([to.docs("org:a")[0]!.org, to.texts("org:a")[0]]).toEqual(["changed", [BIG, "small"]]);
+    to.calls.length = 0;
+    await go();
+    expect(to.calls).toEqual([]);
   });
 
   it("an upload that is gone when its row comes is sent again; when it always is, the import says so", async () => {
@@ -249,6 +397,37 @@ describe("ember import convex", () => {
     expect(to.texts("org:a")[0]).toEqual(["changed", "bytes"]);
     expect(to.blobs("org:a").map((x) => [x.n, x.lives]).sort()).toEqual([[0, 0], [1, 1], [1, 1], [1, 1], [1, 1]]);
     expect((await verifyConvex({ project, zip: other, target: to.target })).ok).toBe(true);
+  });
+
+  it("what an import did not end with, the same command sends again, to that shard alone, and no document", async () => {
+    const [file, bytes] = [foreign(), "a file"];
+    const w = new ZipWriter(out("s.zip"));
+    await w.add("_tables/documents.jsonl", `${JSON.stringify({ name: "pages", id: PAGES })}\n${JSON.stringify({ name: "plain", id: PAGES + 1 })}\n${JSON.stringify({ name: "_storage", id: PAGES + 2 })}\n`);
+    const docs = [page({ html: BIG }), page({ html: "small" }), page({ html: "of b", org: "b" })];
+    await w.add("pages/documents.jsonl", docs.map((d) => `${JSON.stringify(d)}\n`).join(""));
+    await w.add("plain/documents.jsonl", ["a", "b"].map((org) => `${JSON.stringify({ _id: makeConvexId(PAGES + 1, rnd), _creationTime: 1, org, file })}\n`).join(""));
+    await w.add("_storage/documents.jsonl", `${JSON.stringify({ _id: file, _creationTime: 1, size: 6 })}\n`);
+    await w.add(`_storage/${file}`, bytes);
+    await w.close();
+    let losing = true;
+    const to = deployment({ on: (call, d) => {
+      if (losing && call === "POST finish") for (const { id } of d.shard("org:a").driver.exec(`SELECT "id" FROM "_files" WHERE "size" > 5`).rows) d.shard("org:a").driver.exec(`DELETE FROM "_files" WHERE "id" = ?`, id!);
+    } });
+    const go = () => importConvex({ project, zip: out("s.zip"), target: to.target });
+    expect((await go()).warnings).toEqual([expect.stringMatching(/org:a: its documents name 2 file/)]);
+    to.shard("org:a").engine.runMutation("t:patch", { id: docs[1]!._id, doc: { html: "new" } });
+    // Still without them: it says so again.
+    expect((await go()).warnings).toHaveLength(1);
+    losing = false;
+    to.calls.length = 0;
+    const b = to.blobs("org:b");
+    expect((await go()).warnings).toEqual([]);
+    expect([to.calls.filter((c) => c === "POST batch"), to.calls.filter((c) => c === "POST finish"), to.calls.filter((c) => c === "PUT blob")]).toEqual([[], ["POST finish"], ["PUT blob"]]);
+    expect([to.texts("org:a").map((x) => x[0]), to.blobs("org:b")]).toEqual([[BIG, "new"], b]);
+    expect(to.shard("org:a").driver.exec(`SELECT "refcount" AS n FROM "_files" WHERE "id" = ?`, file).rows).toEqual([{ n: 1 }]);
+    to.calls.length = 0;
+    await go();
+    expect(to.calls).toEqual([]);
   });
 
   it("what no body can hold is an invalid document, in a dry run too", async () => {
