@@ -1150,10 +1150,12 @@ class Leader {
   private follow(s: Shared, c: Record<string, unknown>, version: number): void {
     s.version = version;
     s.since = version;
+    const failed = s.error;
     s.error = null;
     if (c.diff !== undefined || c.vdiff !== undefined) {
       const apply = this.hub.config.applyDiff;
-      if (!s.value || !apply) {
+      // (After an error it is from a value that never came: the tabs ask again, as below.)
+      if (!s.value || !apply || failed) {
         s.value = null;
         return;
       }

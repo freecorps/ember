@@ -884,7 +884,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const report = await preflightDeploy({
           url,
           adminToken,
-          schema: gen.manifest.schema,
+          schema: gen.schema,
           localRuntime: runtimeVersion(project.dir),
           ...(values.shard?.length ? { shards: values.shard } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),

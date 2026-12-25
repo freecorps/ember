@@ -108,6 +108,7 @@ const reads: Record<string, Late> = {
   "scheduler.get": (ctx) => ctx.scheduler.get("job_1"),
   "scheduler.list": (ctx) => ctx.scheduler.list(),
   runQuery: (ctx) => ctx.runQuery("t:texts", {}),
+  "blobs.url": (ctx) => ctx.blobs.url({ id: "blob_01J9Z3ABCDEFGHJKMNPQRSTVWX", size: 1 }),
 };
 const writes: Record<string, Late> = {
   "db.insert": (ctx) => insert(ctx, "late"),
@@ -124,6 +125,7 @@ const writes: Record<string, Late> = {
   "sql.transaction": (ctx) => ctx.sql.transaction(() => null),
   authCommands: (ctx) => ctx.authCommands.organization.create({ name: "late", slug: "late" }),
   runMutation: (ctx) => ctx.runMutation("t:job", {}),
+  "tokens.mint": (ctx) => ctx.tokens.mint({ purpose: "late", ttlMs: 60_000 }),
 };
 
 describe("a mutation's ctx after it ended", () => {
