@@ -1,11 +1,13 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
+  actionGeneric,
   anyApi,
   anyComponents,
   compileSchema,
   componentBuilders,
   composeApp,
+  configFunction,
   createEngine,
   createFunctionHandle,
   defineApp,
@@ -652,5 +654,138 @@ describe("defineApp({ onError })", () => {
     // The replicated tables' cap (#220) is a refusal: the write would cross a limit, nothing is written.
     expect(isReportableError({ code: "LimitExceeded" })).toBe(false);
     expect(isReportableError({ code: "OutOfStock", kind: "app" })).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------ functions in an install's config (#641)
+
+describe("a function reference in a component's config is a function of whoever wrote the config", () => {
+  const { internal } = { internal: anyApi };
+  const said: string[] = [];
+  const says = (who: string) => internalMutationGeneric({ args: { text: v.string() }, handler: (_ctx: MutationCtx, { text }: { text: string }) => void said.push(`${who}: ${text}`) });
+  const bellSchema = defineSchema({ tables: { rings: defineTable({ text: v.string() }) } });
+  type BellConfig = { on: { ring?: unknown; all?: unknown[] }; note?: string };
+  /** Calls what its config names; `reach` calls any name that it is given, in its own scope. */
+  const bellFns = {
+    ring: mutationGeneric({
+      args: { text: v.string() },
+      handler: (ctx: MutationCtx, { text }: { text: string }) => {
+        const { on } = (ctx as unknown as { component: { config: BellConfig } }).component.config;
+        for (const f of [on.ring, ...(on.all ?? [])]) if (f !== undefined) ctx.runMutation(unsafeRef<"mutation">(f as string), { text });
+      },
+    }),
+    reach: mutationGeneric({ args: { name: v.string() }, handler: (ctx: MutationCtx, { name }: { name: string }) => ctx.runMutation(unsafeRef<"mutation">(name), { text: "reached" }) }),
+    hidden: internalMutationGeneric({ args: { text: v.string() }, handler: () => {} }),
+  };
+  const bell = defineComponent({
+    name: "bell",
+    schema: bellSchema,
+    functions: { lib: bellFns },
+    config: v.object({ on: v.object({ ring: v.optional(configFunction("mutation")), all: v.optional(v.array(configFunction("mutation"))) }), note: v.optional(v.string()) }),
+  });
+  /** A component with functions of its own, one of them under a name that the app has too. */
+  const desk = (config: BellConfig, more = {}) =>
+    defineComponent({ name: "desk", functions: { support: { onRing: says("desk"), secret: says("desk secret") }, lib: { ring: mutationGeneric({ args: { text: v.string() }, handler: (ctx: MutationCtx, a: { text: string }) => ctx.runMutation(unsafeRef<"mutation">("@bell/lib:ring"), a) }), reach: mutationGeneric({ args: { name: v.string() }, handler: (ctx: MutationCtx, a: { name: string }) => ctx.runMutation(unsafeRef<"mutation">("@bell/lib:reach"), a) }) }, ...more } }).use(bell, { config: config as never });
+  const functions = { support: { onRing: says("app") }, pages: { show: httpActionGeneric(async () => new Response("")) } };
+  const run = (app: AppDefinition<any>, fn: string, args: Record<string, unknown>) => {
+    const { schema, functions: all } = composeApp({ schema: appSchema, functions, app });
+    said.length = 0;
+    createEngine({ driver: createNodeSqliteDriver(), schema, functions: all }).runMutation(fn, args);
+    return [...said];
+  };
+  const composed = (app: AppDefinition<any>) => () => composeApp({ schema: appSchema, functions, app });
+
+  test("in the app's config, the app's; in a component's, the component's, wherever it is installed", () => {
+    expect(run(defineApp().use(bell, { config: { on: { ring: internal.support.onRing } } }), "@bell/lib:ring", { text: "a" })).toEqual(["app: a"]);
+    const own = desk({ on: { ring: internal.support.onRing } });
+    expect(run(defineApp().use(own), "@desk/lib:ring", { text: "b" })).toEqual(["desk: b"]);
+    expect(run(defineApp().use(own, { name: "one" }).use(own, { name: "two" }), "@two/lib:ring", { text: "c" })).toEqual(["desk: c"]);
+    const outer = defineComponent({ name: "outer", functions: { support: { onRing: says("outer") } } }).use(own);
+    const { configs } = composed(defineApp().use(outer))();
+    expect(configs.get("outer/desk/bell")).toEqual({ on: { ring: "&@outer/@desk/support:onRing" } });
+  });
+
+  test("an internal one may be given, in a list too, and one of a direct child if it is public", () => {
+    const { configs } = composed(defineApp().use(desk({ on: { all: [internal.support.secret, internal.support.onRing] }, note: "x" })))();
+    expect(configs.get("desk/bell")).toEqual({ on: { all: ["&@desk/support:secret", "&@desk/support:onRing"] }, note: "x" });
+    // (`c` is installed after the bell that names it.)
+    const app = defineApp().use(bell, { config: { on: { ring: components.c.lib.ring } } }).use(desk({ on: {} }), { name: "c" });
+    expect(composed(app)().configs.get("bell")).toEqual({ on: { ring: "&@c/lib:ring" } });
+    expect(composed(defineApp().use(bell, { config: { on: { ring: components.c.support.secret } } }).use(desk({ on: {} }), { name: "c" }))).toThrow("Component bell: config.on.ring: @c/support:secret is internal to the component that the app installs");
+  });
+
+  test("a handle and a bare name stay what they were", () => {
+    const handle = createFunctionHandle(internal.support.onRing);
+    expect(run(defineApp().use(desk({ on: { ring: handle } })), "@desk/lib:ring", { text: "a" })).toEqual(["app: a"]);
+    const { configs } = composed(defineApp().use(desk({ on: { all: [handle, "support:onRing", "&nowhere:at"] } })))();
+    expect(configs.get("desk/bell")).toEqual({ on: { all: ["&support:onRing", "support:onRing", "&nowhere:at"] } });
+    // (A config with no reference is given as it was written.)
+    const plain = { on: {}, note: "x" };
+    expect(composed(defineApp().use(bell, { config: plain }))().configs.get("bell")).toBe(plain);
+  });
+
+  test("one that does not exist there is an error of the composition, that names the field", () => {
+    // `support:secret` is the desk's: the app has none, and `billing:paid` is nobody's.
+    expect(composed(defineApp().use(bell, { config: { on: { ring: internal.support.secret } } }))).toThrow("Component bell: config.on.ring: support:secret is not a function of the app");
+    expect(composed(defineApp().use(desk({ on: { all: [internal.support.onRing, internal.billing.paid] } })))).toThrow("Component desk/bell: config.on.all[1]: billing:paid is not a function of component desk");
+    // Never in another component: not the bell's own, nor one below a child.
+    expect(composed(defineApp().use(desk({ on: { ring: internal.lib.hidden } })))).toThrow("Component desk/bell: config.on.ring: lib:hidden is not a function of component desk");
+    expect(composed(defineApp().use(desk({ on: {} })).use(bell, { config: { on: { ring: unsafeRef("@desk/@bell/lib:ring") } } }))).toThrow(/config\.on\.ring: @desk\/@bell\/lib:ring is not reachable/);
+    expect(() => defineApp().use(bell, { config: { on: { ring: internal.support } } })).toThrow(/Component bell: config\.on\.ring: Expected api\.module\.function/);
+    // Where a text is asked for that is no function, or an object, the validator says so as before.
+    expect(() => defineApp().use(bell, { config: { on: internal.support.onRing } as never })).toThrow(/invalid config: .*on/);
+  });
+
+  test("a child reaches no function of its parent that its config did not name", () => {
+    const app = defineApp().use(desk({ on: { ring: internal.support.onRing } }));
+    expect(run(app, "@desk/lib:ring", { text: "a" })).toEqual(["desk: a"]);
+    for (const name of ["support:secret", "support:onRing", "@desk/support:secret", "desk/support:secret"]) expect(() => run(app, "@desk/lib:reach", { name })).toThrow(/not found/);
+    expect(said).toEqual([]);
+  });
+
+  test("one of another type than the component asks for is an error of the composition, by a reference or a handle", () => {
+    const all = { support: { ...functions.support, find: queryGeneric({ handler: () => 1 }), act: actionGeneric({ handler: async () => 1 }) }, pages: functions.pages };
+    const compose = (app: AppDefinition<any>) => () => composeApp({ schema: appSchema, functions: all, app });
+    const ring = (f: unknown) => compose(defineApp().use(bell, { config: { on: { ring: f } } as never }));
+    expect(ring(internal.support.find)).toThrow("Component bell: config.on.ring: support:find is a query, and a mutation goes there");
+    expect(ring(createFunctionHandle(internal.support.act))).toThrow("Component bell: config.on.ring: support:act is an action, and a mutation goes there");
+    expect(ring("&pages:show")).toThrow("Component bell: config.on.ring: pages:show is an HTTP action, and a mutation goes there");
+    expect(compose(defineApp().use(desk({ on: { all: [internal.support.onRing, createFunctionHandle(internal.support.find)] } })))).toThrow("Component desk/bell: config.on.all[1]: support:find is a query");
+    expect(ring(internal.support.onRing)).not.toThrow();
+    // A choice of two, in a record; beside a plain text nothing is known; without a type any function is good.
+    const any = defineComponent({ name: "any", functions: {}, config: v.object({ by: v.record(v.union(configFunction("query"), configFunction("mutation"))), text: v.optional(v.union(v.string(), configFunction("mutation"))), free: v.optional(configFunction()) }) });
+    const give = (config: unknown) => compose(defineApp().use(any, { config: config as never }));
+    expect(give({ by: { a: internal.support.find, b: internal.support.onRing }, text: "&support:find", free: internal.support.act })).not.toThrow();
+    expect(give({ by: { a: internal.support.find, c: internal.support.act } })).toThrow("Component any: config.by.c: support:act is an action, and a query or a mutation goes there");
+  });
+
+  test("a reference that is a handle is looked for too; a text is not", () => {
+    expect(composed(defineApp().use(desk({ on: { ring: unsafeRef("&gone:x") } })))).toThrow("Component desk/bell: config.on.ring: &gone:x is not a function of the app");
+    expect(run(defineApp().use(desk({ on: { ring: unsafeRef("&support:onRing") } })), "@desk/lib:ring", { text: "a" })).toEqual(["app: a"]);
+    expect(composed(defineApp().use(desk({ on: { ring: "&gone:x" } })))).not.toThrow();
+  });
+
+  test("two versions of this package: one from before references composes with this one, and this one's config names nothing there", () => {
+    const app = defineApp().use(bell, { config: { on: { ring: internal.support.onRing } } });
+    // Installed by the older one: no `references`.
+    const plain = defineApp().use(bell, { config: { on: { ring: "&support:onRing" } } });
+    const { references: _, ...older } = plain.components[0]!;
+    expect(run({ ...plain, components: [older] } as unknown as AppDefinition<any>, "@bell/lib:ring", { text: "a" })).toEqual(["app: a"]);
+    // Composed by the older one: it takes the config as it is.
+    const unresolved = defineApp().use(bell, { config: app.components[0]!.config as never });
+    expect(() => run(unresolved, "@bell/lib:ring", { text: "a" })).toThrow(/unresolved reference: another version of ember-server.*support:onRing/);
+    expect(said).toEqual([]);
+  });
+
+  test("what else a config has stays, a symbol too", () => {
+    const mark = Symbol("mark");
+    const loose = defineComponent({ name: "loose", functions: {}, config: v.any() });
+    const config = { [mark]: 1, f: internal.support.onRing, deep: { [mark]: 2, g: internal.support.onRing } };
+    expect(composed(defineApp().use(loose, { config }))().configs.get("loose")).toEqual({ [mark]: 1, f: "&support:onRing", deep: { [mark]: 2, g: "&support:onRing" } });
+    expect(typeof config.f).not.toBe("string");
+  });
+
+  test("an HTTP action is none", () => {
+    expect(composed(defineApp().use(bell, { config: { on: { ring: internal.pages.show } } }))).toThrow("pages:show is an HTTP action of the app");
   });
 });

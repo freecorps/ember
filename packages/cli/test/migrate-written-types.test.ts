@@ -188,9 +188,12 @@ const shelf = (ctx: QueryCtx) => (ctx.db as unknown as GenericDatabaseReaderWith
 export const one = query({ args: { id: v.id("books") }, handler: (ctx, a) => shelf(ctx).get(a.id) });
 export const two = query({ args: {}, handler: async (ctx) => { const db = ctx.db as unknown as GenericDatabaseReaderWithTable<DataModel>; return await db.table("loans").query().collect(); } });
 export const three = query({ args: {}, handler: async (ctx) => { const { table } = ctx.db as unknown as GenericDatabaseReaderWithTable<DataModel>; return await table("loans").query().collect(); } });
+export const four = query({ args: {}, handler: (ctx) => (ctx.db as any)["table"]("loans").query().collect() });
+export const five = query({ args: {}, handler: (ctx) => (ctx.db as any).system.table("_storage").query().collect() });
 `,
     });
-    expect(r.findings.filter((f) => f.code === "db-table").map((f) => f.line)).toEqual([6, 8, 9]);
+    expect(r.findings.filter((f) => f.code === "db-table").map((f) => f.line)).toEqual([6, 8, 9, 10]);
+    expect(r.findings.filter((f) => f.code === "system-table").map((f) => f.line)).toEqual([11]);
   });
 
   it("a trigger that refuses still narrows its change", async () => {

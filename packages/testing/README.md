@@ -102,7 +102,7 @@ await using t2 = emberTest({ schema, modules });  // waits for calls still runni
 
 ## Porting a convex-test suite: `@freecorps/ember-testing/convex-test`
 
-The `convex-test` API over `emberTest`, so a Convex suite ports almost line by line:
+The `convex-test` API (0.0.76) over `emberTest`, so a Convex suite ports almost line by line:
 
 ```ts
 import { convexTest } from "@freecorps/ember-testing/convex-test";
@@ -124,11 +124,23 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
 ```
 
 - The clock is `Date.now()` and each scheduled job gets a `setTimeout` at its time, as in convex-test: fake timers
-  (`vi.useFakeTimers()`, `vi.advanceTimersByTime`, `vi.runAllTimers`) drive the scheduler. A failed scheduled
-  function is marked `failed` (`ctx.scheduler.get`) and does not throw into the test.
+  (`vi.useFakeTimers()`, `vi.advanceTimersByTime`, `vi.runAllTimers`) drive the scheduler. A scheduled function that
+  fails is printed with what it threw, marked `failed` (`ctx.scheduler.get`), and does not throw into the test.
+  `finishAllScheduledFunctions(advanceTimers)` goes on calling `advanceTimers` while a function runs, so one that waits for
+  a timer itself ends too. A function whose timer it cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left
+  out without an error, as in convex-test.
+- `convexTest({ schema, modules })` is the same as `convexTest(schema, modules)`, and takes the options below in the same
+  object. `TestConvex<typeof schema>` is the type of its `t`, for a helper that takes one.
+- A function written in the call: `t.query(async (ctx) => ...)`, `t.mutation(async (ctx) => ...)`,
+  `t.action(async (ctx) => ...)`. The first two may await, as in Convex, and run alone, as `t.run` does. The arguments and
+  the options (`{ shard }`) may follow it.
+- `ctx.db.system`, for the test's own code: in `t.run` and in a function given to `t.query` or `t.mutation`, with `get`,
+  `normalizeId`, and `query` with `order`, `filter`, `collect`, `take`, `first` and `unique`. It gives Convex's documents of
+  `_scheduled_functions` and `_storage`, but for `sha256`, which is hex. The app's functions have none, as in production
+  (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`).
 - `modules`: `import.meta.glob(...)` loaders or loaded modules by path. Paths lose their extension and the folder
-  holding `_generated/`; `schema`, `crons`, `*.test` and `_generated/*` are skipped, and `http`'s default export
-  serves `t.fetch`.
+  holding `_generated/`; `schema`, `crons`, `*.test` and `_generated/*` are skipped, `http`'s default export
+  serves `t.fetch`, and `ember.config`'s is the app. They load at the first call of `t`.
 - `t.run(async (ctx) => ...)` is one transaction, as in convex-test: every write, scheduled job and file of the callback
   is kept when its Promise resolves and undone when it rejects, whatever it awaits. The harness's other calls (`t.query`,
   `t.mutation`, `t.action`, `t.fetch`, another `t.run`, a job whose timer fires) wait for it; inside the callback use its
@@ -137,11 +149,22 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
 - Differences: the db API is synchronous (`await ctx.db.get(id)` still works, handlers must be synchronous);
   `withIdentity({ name, email, ...claims })` becomes `{ subject, issuer, claims: { tokenIdentifier,
   name, email, ...claims } }` (issuer `https://convex.test`, a subject derived from the fields, as convex-test);
-  a stored file's id is its content's, so the same bytes stored twice are one file;
-  `ctx.db.system` is `ctx.scheduler.get/list` and `ctx.storage.getMetadata`; Convex components
-  (`t.registerComponent`) are not emulated: Ember components come in through `convexTest(schema, modules, { app })`.
-- Options: `defaultShard`, `env`, and as `emberTest`: `app` (the `ember.config.ts` default export; its
-  `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).
+  a stored file's id is its content's, so the same bytes stored twice are one file.
+- Components: the `ember.config.ts` among the modules is the app, so what it installs is there, with its config, as in the
+  Worker (its `limits` and declared `env` too). The option `app` wins over it. A suite may go on registering them, before
+  the first call of `t` (later is an error): `register(t, name?)` of
+  `@freecorps/ember-{workpool,rate-limit,migrations,agent}/test`, with the default names of the `@convex-dev` packages'.
+  It is the component of the package's `/convex` entry: one that `ember.config.ts` installs under that name from the main
+  entry of rate-limit, migrations or agent is another, and an error.
+  `t.registerComponent(name, schema, glob)` takes an Ember component: a module of the glob has to export the
+  `defineComponent({ schema })` of that schema. A Convex component does not run, and says so. A nested name
+  (`"parent/child"`) is refused: a child comes with its parent. A call into a component that is not installed says how to
+  install it.
+- Not supported, each with an error that says what to do: `transactionLimits` other than `false` (Ember's own limits always
+  hold: `limits` changes them), `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or
+  without modules when a function of the app is called (Convex's finds the `convex/` folder by itself).
+- Options: `defaultShard`, `env`, and as `emberTest`: `app` (the `ember.config.ts` default export, when the modules do
+  not have that file or the test wants another; its `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).
 - `t.close()` clears the timers of jobs not run yet and closes the `emberTest` underneath (`afterEach(() =>
   t.close())`); `using` / `await using` (which first waits for the scheduled functions in progress) work too.
 

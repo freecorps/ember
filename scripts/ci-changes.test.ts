@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { ROOT, detectChanges, readWorkspaces } from "./ci-changes.mjs";
-import { shardWorkspaces } from "./run-rest-tests.mjs";
+import { sharedReferences, shardWorkspaces } from "./run-rest-tests.mjs";
 
 const workspaces = readWorkspaces();
 
@@ -51,7 +51,7 @@ describe("ci-changes", () => {
   });
 
   test("the global indexes' model check runs on its own paths (#248)", () => {
-    for (const f of ["packages/runtime/test/gidx-model/job.ts", "packages/runtime/test/projection-model/model.ts", "packages/server/src/projection-rules.ts", "packages/server/src/projection-hop.ts", "packages/runtime/test/directory-model/checker.ts", "packages/runtime/package.json", "packages/server/src/gidx.ts", ".github/workflows/ci.yml"]) {
+    for (const f of ["packages/runtime/test/gidx-model/job.ts", "packages/runtime/src/index-sender.ts", "packages/runtime/test/projection-model/model.ts", "packages/server/src/projection-rules.ts", "packages/server/src/projection-hop.ts", "packages/runtime/test/directory-model/checker.ts", "packages/runtime/package.json", "packages/server/src/gidx.ts", ".github/workflows/ci.yml"]) {
       expect(detectChanges([f], workspaces).test_gidx_model, f).toBe(true);
     }
     for (const f of ["packages/server/src/global-index.ts", "packages/server/src/projection.ts", "packages/runtime/test/directory-model/g.ts", "docs/design/routing.md"]) expect(detectChanges([f], workspaces).test_gidx_model, f).toBe(false);
@@ -391,5 +391,13 @@ describe("cross-workspace path imports", () => {
       }
     }
     expect(missing).toEqual([]);
+  });
+
+  test("the projects that several rest workspaces build with tsgo -b are found, to be built once before them", () => {
+    const of = (...names: string[]) => sharedReferences(workspaces.filter((w) => names.includes(w.name)));
+    const refs = of("@freecorps/ember-example-chat", "@freecorps/ember-example-todo", "@freecorps/ember-values");
+    expect(refs).toEqual(["packages/client", "packages/offline", "packages/runtime", "packages/server"]);
+    // One of them alone has nobody to run into.
+    expect(of("@freecorps/ember-example-chat", "@freecorps/ember-values")).toEqual([]);
   });
 });

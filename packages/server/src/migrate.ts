@@ -1021,14 +1021,17 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       // half filled, it would list only some documents. Staged only after a turn saved halfway (partial-writes.md §5): a
       // table gets it with its first row.
       if (index === CREATION_INDEX.name) driver.exec(`DROP INDEX IF EXISTS ${q(`${table}__${index}`)}`);
-      return { done: stagedIndexes(driver).length === 0, table, index, processed: 0, indexReady: true };
+      return { done: !anyStaged(driver), table, index, processed: 0, indexReady: true };
     }
-    return fillIndex(driver, t, kinds, job, limit);
+    const r = fillIndex(driver, t, kinds, job, limit);
+    return { done: r.indexReady && !anyStaged(driver), ...r };
   });
 }
 
+const anyStaged = (driver: SqlDriver): boolean => rows(driver, `SELECT 1 AS x FROM "_ember_indexes" LIMIT 1`).length > 0;
+
 /** The index's work for the next `limit` rows of a staged index (`job`, its `_ember_indexes` row), and the cursor's move. In a transaction. */
-function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number): BackfillProgress {
+function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number) {
   const table = String(job.tbl);
   const index = String(job.name);
   const cursor = Number(job.cursor);
@@ -1088,7 +1091,7 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
   const ready = end >= until || processed < limit;
   if (ready) driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
   else driver.exec(`UPDATE "_ember_indexes" SET "cursor" = ? WHERE "tbl" = ? AND "name" = ?`, end, table, index);
-  return { done: ready && stagedIndexes(driver).length === 0, table, index, processed, indexReady: ready };
+  return { table, index, processed, indexReady: ready };
 }
 
 /** How much a migration may index in its own transaction: rows and stored bytes, over all its indexes together. */

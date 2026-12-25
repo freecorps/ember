@@ -3,15 +3,23 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, MutationCtx } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, GenericDataModel, MutationCtx, QueryCtx } from "@freecorps/ember-server";
+import type { SystemReader } from "./system-tables.ts";
 
-/** The method of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
+/** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
 export const RUN_HELD: unique symbol = Symbol("ember.testing.runHeld");
+export const RUN_ACTION: unique symbol = Symbol("ember.testing.runAction");
 
-/** The callback's ctx: a mutation's, and what an action does to files as Convex's `t.run` has it. */
-export type HeldRunCtx = Omit<MutationCtx, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store" | "get"> };
+type WithSystem<C extends { db: unknown }> = Omit<C, "db"> & { db: C["db"] & { /** Convex's system tables. (An app's functions have none on Ember: `ctx.scheduler`, `ctx.storage`.) */ system: SystemReader } };
+export type HeldMutationCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<MutationCtx<DM>>;
+export type HeldQueryCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<QueryCtx<DM>>;
+/** The ctx of `t.run`'s callback: a mutation's, and what an action does to files as Convex's `t.run` has it. */
+export type HeldRunCtx<DM extends GenericDataModel = AnyDataModel> = Omit<HeldMutationCtx<DM>, "storage"> & { storage: MutationCtx["storage"] & Pick<ActionStorage, "store" | "get"> };
+/** `run`: `t.run`'s callback. `mutation`, `query`: a function given to `t.mutation`, `t.query`, whose answer is encoded as theirs is. */
+export type HeldKind = "run" | "mutation" | "query";
 export interface HeldRunner {
-  [RUN_HELD](fn: (ctx: HeldRunCtx) => unknown, opts?: { shard?: string }): Promise<unknown>;
+  [RUN_HELD](kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
+  [RUN_ACTION](fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
 }
 
 type Hold = { open: boolean; done: Promise<void> };
@@ -32,7 +40,7 @@ export class HeldRuns {
   wait(what: string): Promise<void> | undefined {
     if (!this.current) return undefined;
     if (this.isInside) {
-      throw new Error(`${what} inside t.run's callback: the run is one transaction, which would wait for itself. Use its ctx (ctx.runMutation, ctx.runQuery), or make the call after t.run`);
+      throw new Error(`${what} inside t.run's callback (or a function given to t.mutation or t.query): it is one transaction, which would wait for itself. Use its ctx (ctx.runMutation, ctx.runQuery), or make the call after it`);
     }
     return this.current.done;
   }

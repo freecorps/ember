@@ -63,7 +63,12 @@ beforeAll(() => {
   const { crons: _c, triggers: _t, ...base } = config;
   setEmberConfig({
     ...base,
-    app: defineApp({ channels: { "room:*": { authorize: (identity) => identity?.claims?.org !== "out" } } }),
+    app: defineApp({
+      channels: {
+        "room:*": { authorize: (identity) => identity?.claims?.org !== "out" },
+        "short:*": { authorize: (identity, { param }) => (identity?.exp ?? Infinity) < Number(param) },
+      },
+    }),
     schema: defineSchema({ tables: { notes: defineTable({ body: v.string() }) } }),
     functions,
     auth: { verify, renews: () => renews === true },
@@ -188,6 +193,23 @@ describe("before the end of the identity", () => {
     await c.waitFor((m) => m.t === "left");
     add(c, "m2");
     expect(await answer(c, "m2")).toMatchObject({ value: "out" });
+  });
+
+  it("the same claims until a later time: a channel that reads the time asks again, the others say nothing", async () => {
+    const shard = newShard();
+    const token = session({ org: "a" }, 600);
+    const c = await open(shard, token);
+    const short = `short:${Math.floor(Date.now() / 1000) + 1_800}`;
+    for (const ch of ["room:1", short]) {
+      c.send({ t: "join", ch } as ClientMessage);
+      await c.waitFor((m) => m.t === "joined");
+    }
+    sessions.get(token)!.ttl = HOUR;
+    await pass(shard, "due");
+    add(c, "m1");
+    expect(await c.waitFor((m) => m.t === "left")).toMatchObject({ ch: short, code: "channel_denied" });
+    expect(await answer(c, "m1")).toMatchObject({ ok: true });
+    expect(c.frames).toEqual([]);
   });
 
   it("a session revoked between two checks ends at the next one, before the identity's end", async () => {

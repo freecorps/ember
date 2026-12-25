@@ -87,6 +87,9 @@ limiter.limit(ctx, `ai:${model}`, { key: userId, config: { kind: "fixed window",
 own `lib.rateLimit`, `checkRateLimit`, `creditRateLimit`, `resetRateLimit` and `getValue`. It is another component than
 the main entry's `rateLimit` (another table, `rateLimiter$rateLimits`): the two do not share buckets.
 
+In a test, `import rateLimiter from "@freecorps/ember-rate-limit/test"` is `@convex-dev/rate-limiter/test`: `rateLimiter.register(t, name?)`,
+for the `convexTest` of [`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme).
+
 These are as in Convex, and **not** as in the main entry:
 
 - **`throws: true`** throws whenever there is a `retryAfter`, so also for a `reserve` that succeeded but has to wait, and
