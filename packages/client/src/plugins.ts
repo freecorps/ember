@@ -22,6 +22,8 @@
 //   `identity_changed`, `closed`, a plugin's own failure): new app args queue it again, as a new mutation after those
 //   queued meanwhile, on the refused call's shard (the E2EE plugin answers a `DocumentExists` on an id it generated with the same fields under a
 //   fresh id).
+// - `refused` (sync): told of every refusal by the server of a call of this session, before `retry`, also of a call that
+//   was sent again (`retry` is not asked about that one).
 // - `result`: every value the server hands over: a subscription's snapshot after each `snap`, `patch`, `rowdiff`,
 //   `vdiff` (applied to the wire value first, then given here whole), a local/cached value, `query()`, a mutation's
 //   and an action's result. May be async: until it resolves the subscription keeps showing what it showed (or
@@ -90,6 +92,8 @@ export interface ClientPlugin {
    * queued while it was refused.
    */
   retry?(mutation: { readonly fn: string; readonly shard: string; readonly args: Record<string, unknown> }, error: Error): Promise<Record<string, unknown>> | undefined;
+  /** The server refused a call of this session, on its only send or on a later one (`retry` is not asked about the latter). Told before `retry`. */
+  refused?(mutation: { readonly fn: string; readonly shard: string; readonly args: Record<string, unknown> }, error: Error): void;
   /**
    * Whether the plugin made `args` (the object `mutation()` was called with) and knows something of that very object.
    * The client queues it as it is; of any other object it queues a copy, since the caller may change it later. (What
@@ -162,6 +166,13 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
       const t = ps.filter((p) => p.mutationArgs);
       return t.length === 1 ? t[0]!.retry?.(m, e) : undefined;
     },
+    // (One that throws hides it from no other.)
+    refused: (m, e) =>
+      ps.forEach((p) => {
+        try {
+          p.refused?.(m, e);
+        } catch {}
+      }),
     ownsArgs: (a) => ps.some((p) => p.ownsArgs?.(a)),
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),
     result: (v, c) => pipe(v, rev.map((p) => (x: unknown) => (p.result ? p.result(x, c) : x))),
