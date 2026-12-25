@@ -226,6 +226,19 @@ describe("a token's renewal and the device's clock (#699)", () => {
     }
   });
 
+  it.each([["the session's start", 1_799_000_000], ["0", 0]])("`iat` is %s, and the clock an hour ahead: renewed by the server's refusals, not without end", async (_, iat) => {
+    ahead = HOUR;
+    const x = start(() => `h.${btoa(JSON.stringify({ sub: "ana", jti: ++minted, iat, exp: Math.floor(serverNow() / S) + 600 })).replace(/=+$/, "")}.sig`);
+    await until(() => x.values.at(-1) === "ana");
+    for (let i = 1; i <= 3; i++) {
+      await pass(10 * MIN);
+      x.server.expireAuth(SHARD);
+      await until(() => authsOf(x.server) === i);
+    }
+    expect(x.asked.length).toBeLessThanOrEqual(5);
+    expect(x.now().status).toBe("authenticated");
+  });
+
   it("the token ends while its renewal hangs: `watchAuth` says so, by the token's own life", async () => {
     ahead = HOUR;
     const token = mint(10 * MIN);
@@ -247,7 +260,8 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
     return x;
   }
 
-  it.each([["right", 0], ["an hour ahead", HOUR], ["an hour behind", -HOUR]])("clock %s: each tab gets its values and its writes run, over one socket, through the renewals", async (_, off) => {
+  // (Almost a lifetime ahead: one renewal more, as the first token goes by the clock.)
+  it.each([["right", 0, 5], ["an hour ahead", HOUR, 5], ["an hour behind", -HOUR, 5], ["almost a lifetime ahead", 9.9 * MIN, 6]])("clock %s: each tab gets its values and its writes run, over one socket, through the renewals", async (_, off, most) => {
     ahead = off;
     const browser = new FakeBrowser();
     const server = serverOf();
@@ -258,7 +272,7 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
     await pass(30 * MIN);
     for (const x of [a, b]) {
       await expect(settled(x.c.mutation(send, { channel: "g", body: "1" }))).resolves.toBeTypeOf("string");
-      expect(x.asked.length).toBeLessThanOrEqual(5);
+      expect(x.asked.length).toBeLessThanOrEqual(most);
       expect(x.now()).toEqual({ status: "authenticated", refreshing: false });
     }
     expect(server.open(SHARD)).toHaveLength(1);
@@ -283,9 +297,12 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
   it("the shard says that the shared token ended: another tab's that ended before it is not sent", async () => {
     const browser = new FakeBrowser();
     const server = serverOf();
+    // (The first token that a leader sees goes by the clock: this one is another user's.)
+    const z = tab(browser, server, () => mint(10 * MIN, { sub: "zoe" }));
+    await until(() => z.c.tabRole === "leader" && z.values.at(-1) === "zoe");
     const [old, older] = [mint(10 * MIN, { age: 9 * MIN }), mint(10 * MIN, { age: 9.5 * MIN })];
-    const a = tab(browser, server, () => old);
-    await until(() => a.c.tabRole === "leader" && a.values.at(-1) === "ana");
+    const a = tab(browser, server, () => old, { onError: () => {} });
+    await until(() => a.values.at(-1) === "ana");
     await pass(MIN + S);
     server.expireAuth(SHARD);
     await pass(S);
