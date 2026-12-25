@@ -190,26 +190,36 @@ export class TypeOracle {
   private nextVersion = 0;
   /** The modules of the last `infer` and the dependency key of each. */
   private last: Array<{ file: string; key: string }> = [];
+  /**
+   * The program that inferred each module since the last `diagnostics`, with the module's dependency key then: its checker
+   * has the module's types already, and those of the schema. A later pass has a new checker, which knows none of them.
+   */
+  private readonly inferredBy = new Map<string, { key: string; program: ts.Program }>();
   private claimsProgram: ts.Program | undefined;
   private claimsCache: ClaimsCache | undefined;
 
   /**
    * Syntax and type errors of the user's modules in the program of the last `infer` (codegen asks once, after the pass
    * that converged; codegen still succeeds with them, printed as warnings). A module nothing it depends on changed
-   * keeps the diagnostics of an earlier run.
+   * keeps the diagnostics of an earlier run, and one that an earlier pass inferred is checked in the program of that pass:
+   * the same sources, by the same key.
    */
   diagnostics(): string[] {
     const program = this.builder?.getProgram();
     if (!program) return [];
     for (const f of this.checked.keys()) if (!this.last.some((m) => m.file === f)) this.checked.delete(f);
-    return this.last.flatMap(({ file, key }) => {
+    const found = this.last.flatMap(({ file, key }) => {
       const hit = this.checked.get(file);
       if (hit && hit.key === key) return hit.diagnostics;
-      const sf = program.getSourceFile(file);
-      const diagnostics = sf ? diagnosticsOf(program, sf) : [];
+      const by = this.inferredBy.get(file);
+      const from = by?.key === key ? by.program : program;
+      const sf = from.getSourceFile(file);
+      const diagnostics = sf ? diagnosticsOf(from, sf) : [];
       this.checked.set(file, { key, diagnostics });
       return diagnostics;
     });
+    this.inferredBy.clear();
+    return found;
   }
 
   /** The files of the last `infer`'s program (absolute). */
@@ -329,7 +339,12 @@ export class TypeOracle {
       // A checker that threw half way through a question may answer the next ones wrongly (it keeps what it was
       // resolving): the pass runs again on a new one, without the questions that crashed. Files are not parsed again.
       // The last one stops at its first crash instead: what it was not asked is told as a crash is, function by function.
-      if (!inference.crashed) return result;
+      if (!inference.crashed) {
+        const fresh = new Set(result.inferred);
+        const pathOf = new Map(o.modules.map((m) => [m.file, m.path]));
+        for (const { file, key } of inference.keys) if (fresh.has(pathOf.get(file)!)) this.inferredBy.set(file, { key, program: builder.getProgram() });
+        return result;
+      }
       if (restarts === MAX_RESTARTS) {
         // `diagnostics()` checks the files with this builder's checker: not with one that crashed.
         this.builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
