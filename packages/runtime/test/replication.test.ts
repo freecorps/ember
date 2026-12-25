@@ -379,6 +379,20 @@ describe("auth replication: subscriptions (#235)", () => {
   });
 });
 
+describe("auth replication: integer ids (#765)", () => {
+  it("a shard's organization is the one its key is the integer of, as it is written", async () => {
+    await runInDurableObject(replicaBox(), (_box, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`CREATE TABLE organization (id INTEGER PRIMARY KEY, name TEXT)`);
+      sql.exec(`CREATE TABLE member (id INTEGER PRIMARY KEY, organizationId INTEGER, role TEXT)`);
+      sql.exec(`INSERT INTO organization VALUES (5, 'Acme'), (9007199254740991, 'Last'), (9007199254740992, 'Past')`);
+      const found = (org: string) => (authReplicaReader({ ...replicaSpec, numericIds: true }).snapshot(sql, `org:${org}`) as unknown[]).length;
+      // Past 2^53 - 1 a JavaScript number stands for more than one integer.
+      expect(["5", "05", "5.0", " 5", "9007199254740991", "9007199254740992"].map((org) => [org, found(org)])).toEqual([["5", 1], ["05", 0], ["5.0", 0], [" 5", 0], ["9007199254740991", 1], ["9007199254740992", 0]]);
+    });
+  });
+});
+
 describe("auth replication: what a write leaves is sent now, not at the next alarm (#584)", () => {
   /** The journal and the tables the reader needs, one organization per id. */
   const tables = (sql: SqlStorage, ...orgs: string[]) => {

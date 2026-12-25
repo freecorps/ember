@@ -12,6 +12,7 @@
  */
 import type { BetterAuthOptions } from "better-auth";
 import { commandClassesOf, type EmberAuthCommands } from "./command-classes.ts";
+import { usesNumericIds } from "./ddl.ts";
 import { installFetchTimeout } from "./fetch-timeout.ts";
 import { prewarmOf } from "./minted.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
@@ -298,6 +299,7 @@ function assertShardable(options: DefineAuthInput): void {
     if (p.id === "anonymous" && typeof (p as { options?: { generateRandomEmail?: unknown } }).options?.generateRandomEmail === "function") throw refuse('plugin "anonymous" with a custom generateRandomEmail', "a custom email generator is not audited across Auth shards");
   }
   if ((options as { advanced?: { database?: { generateId?: unknown } } }).advanced?.database?.generateId !== undefined) throw refuse("advanced.database.generateId", "ids carry their Auth shard's tag");
+  if (usesNumericIds(options)) throw refuse("advanced.database.useNumberId", "ids carry their Auth shard's tag");
 }
 
 /** A valid `ember.fetchTimeoutMs` as milliseconds (0: no bound); anything else throws, so a typo never turns it off. */

@@ -440,8 +440,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     if (deps.hooks.missed.length) {
       return new Permanent("CommandUnsupported", `the database hooks of ${deps.hooks.missed.join(", ")} are unknown (a frozen plugin object): a command would skip them`);
     }
-    const generateId = options.advanced?.database?.generateId;
-    if (c.op === "create" && generateId === "serial") return new Permanent("CommandUnsupported", "a command's create carries the row id it drew: not with generateId \"serial\"");
+    if (c.op === "create" && usesNumericIds(options)) return new Permanent("CommandUnsupported", "a command's create carries the row id it drew: not with integer ids (generateId \"serial\" or useNumberId)");
     return null;
   };
 

@@ -324,8 +324,10 @@ describe("organization replication (PLAN §22 L3)", () => {
     expect(of(spec, "user", "age")).toEqual(["number", "number"]);
     expect(of(text, "user", "homeOrg")).toEqual(["number", "number"]);
     expect([spec.numericIds, "numericIds" in text]).toEqual([true, false]);
-    // The tables of an earlier release said `number`: another version, so every organization is resynced once.
-    expect(spec.version).not.toBe(text.version);
+    // The version that the release before gave this config, whose tables said `number`: another one now, so every
+    // organization is copied again once.
+    const plain = defineAuth({ advanced: { database: { generateId: "serial" as const } }, plugins: [organization()], ember: { replicate: { organization: true } } });
+    expect(authReplicaSpec(plain)!.version).not.toBe("b56f84d4f1b68713");
   });
 
   it("ember.replicate refuses indexes of a model this config does not have", () => {

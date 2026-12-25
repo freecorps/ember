@@ -16,7 +16,7 @@
 // are not in the spec, so they never leave the Auth DO. The spec is computed by `@freecorps/ember-auth`
 // (`authReplicaSpec`, at codegen/build) so the runtime never loads Better Auth.
 
-import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
+import { canonicalInteger, type ReplicaFieldSpec, type ReplicaSnapshotRow, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 import { enqueueReplica, REPLICATION_TARGETS, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
 import type { AppSyncShard } from "./auth-sync-out.ts";
@@ -169,7 +169,7 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     if (!shard.startsWith(prefix)) return [];
     const org = shard.slice(prefix.length);
     // SQLite would find organization 5 for `org:05` too: that shard is nobody's, and an empty snapshot clears it.
-    if (spec.numericIds && String(Number(org)) !== org) return [];
+    if (spec.numericIds && !canonicalInteger(org)) return [];
     // D-95: an org homed elsewhere has no rows here, and an empty snapshot would delete its shard's replicas.
     const s = sharded(sql);
     const home = s?.homeOf(org);
