@@ -290,6 +290,24 @@ export function outerOf(n: ts.Node): ts.Node {
 }
 /** Whether `p` is a `for` that begins with `d`, and its part `n` comes after that: one value of `d` for all the turns. (`for…of` and `for…in` make one for each.) */
 export const isForOver = (p: ts.Node, n: ts.Node, d: ts.Node): boolean => ts.isForStatement(p) && !!p.initializer && n !== p.initializer && p.initializer.pos <= d.pos && d.end <= p.initializer.end;
+const namesOf = new WeakMap<ts.SourceFile, Map<string, ts.Identifier[]>>();
+/** Every identifier `name` in `root`, in the order of the file. A file is gone through once, for all its names. */
+export function namesIn(root: ts.Node, name: string): ts.Identifier[] {
+  const sf = root.getSourceFile();
+  let all = namesOf.get(sf);
+  if (!all) {
+    const found = (all = new Map<string, ts.Identifier[]>());
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n)) found.get(n.text)?.push(n) ?? found.set(n.text, [n]);
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    namesOf.set(sf, all);
+  }
+  const names = all.get(name) ?? [];
+  return root === sf ? names.slice() : names.filter((n) => n.pos >= root.pos && n.end <= root.end);
+}
+
 /** The outermost parenthesized expression around `n` (`n` itself without parentheses). */
 function upParens(n: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(n.parent)) n = n.parent;
