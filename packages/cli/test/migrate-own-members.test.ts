@@ -125,3 +125,57 @@ describe("a member of a ctx that the app puts there", () => {
     expect(ember).toEqual(convex);
   });
 });
+
+// A class that keeps the `db` that it was given looks like a ctx by its members, and is none: `rack.db.insert` is Convex's own. Where
+// one is handed on as what it is, there is nothing to say of it. Where its `db` may be another, there is.
+describe("an object of a class that has a `db`", () => {
+  const WRITER = 'type Db = MutationCtx["db"];\n';
+  const BASE = "abstract class Rows { abstract db: Db; seen: string[] = []; constructor(names: string[]) { for (const n of names) this.seen.push(n); } async add(who: string) { const id = await this.db.insert(\"bookings\", { who }); this.seen.push(who); return id; } }\n";
+  const STALLS = "class Stalls extends Rows { static async open(db: Db): Promise<Stalls> { const all = await db.query(\"bookings\").collect(); return new Stalls(db, all.map((b) => b.who)); } constructor(public db: Db, names: string[]) { super(names); } }\n";
+  const FAIR = "class Fair { constructor(public stalls: Stalls, public name: string) {} static async of(db: Db): Promise<Fair> { const stalls = await Stalls.open(db); return new Fair(stalls, \"spring\"); } }\n";
+  const USE = "async function fill(stalls: Stalls, whos: string[]) { for (const w of whos) await stalls.add(w); return stalls.seen.length; }\n";
+  const ONE = "const stalls = await Stalls.open(ctx.db); const n = await fill(stalls, [\"ana\", \"rui\"]); return [n, stalls.seen, await said(ctx)];";
+  const OTHER = `{ ...ctx.db, ${INSERT} } as Db`;
+  const own = (fields: string, more = ""): string => `${WRITER}class Stalls { ${fields} seen: string[] = []; async add(who: string) { await this.db.insert("bookings", { who }); this.seen.push(who); } }\n${USE}${more}`;
+  const GIVEN = "constructor(public db: Db) {}";
+  const NEW = "const stalls = new Stalls(ctx.db); return [await fill(stalls, [\"ana\"]), await said(ctx)];";
+
+  it.each<[what: string, body: string, more: string]>([
+    ["below one that asks for a `db`, made by a static function and kept by another class", `const fair = await Fair.of(ctx.db); await fair.stalls.add("eva"); ${ONE}`, WRITER + BASE + STALLS + FAIR + USE],
+    ["that has it from its constructor", NEW, own(GIVEN)],
+    ["that puts it there in its constructor", NEW, own("readonly db: Db; constructor(from: Db) { this.db = from; }")],
+    ["of which another is one too", NEW.replace("new Stalls", "new Big"), own(GIVEN, "class Big extends Stalls { size = 2; constructor(db: Db) { super(db); } }\n")],
+  ])("%s: no item of it", (_, body, more) => {
+    const r = run(body, more);
+    expect(r.why).toBe("");
+    // (Who waits for a method of a class stays async, and says so.)
+    expect(r.items.map((x) => x.code)).toEqual(["async-handler"]);
+  });
+
+  const OF_CLASS = /`ctx`.*an object of a class of the app/;
+  it.each<[what: string, body: string, more: string]>([
+    ["that makes its `db`", NEW.replace("ctx.db)", "ctx)"), own(`db: Db; constructor(ctx: MutationCtx) { this.db = ${OTHER}; }`)],
+    ["that gives its `db` by a getter", NEW.replace("ctx.db)", "ctx)"), own(`constructor(private ctx: MutationCtx) {} get db(): Db { const { ctx } = this; return ${OTHER}; }`)],
+    ["that takes its `db` from what it is given, which is not followed", NEW.replace("ctx.db)", "ctx)"), own("readonly db: Db; constructor(ctx: MutationCtx) { this.db = ctx.db; }")],
+    ["whose `db` has a value of its own", NEW, own("db: Db = undefined as unknown as Db; constructor(from: Db) { this.db = from; }")],
+    ["whose `db` is written by another function of it", NEW.replace("return", `stalls.swap(${OTHER}); return`), own(`${GIVEN} swap(db: Db) { this.db = db; }`)],
+    ["whose `db` is written under a name that is worked out", NEW.replace("return", `stalls.put("db", ${OTHER}); return`), own(`${GIVEN} put(key: "db", value: Db) { this[key] = value; }`)],
+    ["whose `db` is written from outside", NEW.replace("return", `stalls.db = ${OTHER}; return`), own(GIVEN)],
+    ["whose `db` is written from outside, by a name in quotes", NEW.replace("return", `stalls["db"] = ${OTHER}; return`), own(GIVEN)],
+    ["whose `db` is written through what it fits", NEW.replace("return", `swap(stalls, ${OTHER}); return`), own(GIVEN, "function swap(on: { db: Db }, db: Db) { on.db = db; }\n")],
+    ["whose `db` is written through any key", NEW.replace("return", `put(stalls, "db", ${OTHER}); return`), own(GIVEN, "function put<T, K extends keyof T>(on: T, key: K, value: T[K]) { on[key] = value; }\n")],
+    ["whose `db` is written by `Object.assign`", NEW.replace("return", `Object.assign(stalls, { db: ${OTHER} }); return`), own(GIVEN)],
+    ["whose parameter is given another first", NEW, own("db: Db; constructor(from: Db) { from = { ...from }; this.db = from; }")],
+    ["that is given what has no type", NEW.replace("ctx.db)", "kit)").replace("const stalls", `const kit: any = ${OTHER}; const stalls`), own(GIVEN)],
+    ["that may be of another class, which replaces it", NEW.replace("new Stalls(ctx.db)", "id ? new Big(ctx) : new Stalls(ctx.db)"), own(GIVEN, `class Big extends Stalls { constructor(ctx: MutationCtx) { super(ctx.db); this.db = ${OTHER}; } }\n`)],
+    ["that may be of another class, with a getter", NEW.replace("new Stalls(ctx.db)", "id ? new Big(ctx.db) : new Stalls(ctx.db)"), own("db!: Db; constructor(from: Db) { Object.defineProperty(this, \"db\", { value: from }); }", "class Big extends Stalls { size = 1; }\n")],
+    ["whose constructor gives another object", NEW, own(`constructor(public db: Db) { const other: any = Object.create(this); other["db"] = ${OTHER}; return other; }`)],
+    ["below which one hands on what it is given", NEW.replace("new Stalls", "new Big"), own(GIVEN, "class Big extends Stalls { size = 1; }\n")],
+    ["that extends one of a package", NEW, `import { Shelf } from "shelves";\n${own(GIVEN.replace("{}", "{ super(); }")).replace("class Stalls", "class Stalls extends Shelf")}`],
+    ["that a function is given, to make one", NEW.replace("new Stalls(ctx.db)", `make(Stalls, ${OTHER})`), own(GIVEN, "function make(of: typeof Stalls, db: any): Stalls { return new of(db); }\n")],
+    ["that is given for a ctx", `const stalls = new Stalls(ctx.db); return await said(stalls as unknown as MutationCtx);`, own(GIVEN)],
+    ["that is given for what a ctx fits", `const stalls = new Stalls(ctx.db); const put = async (c: Pick<MutationCtx, "db">) => await c.db.insert("bookings", { who: "ana" }); await put(stalls); return await said(ctx);`, own(GIVEN)],
+  ])("%s: an item", (_, body, more) => {
+    expect(run(body, more).why).toMatch(OF_CLASS);
+  });
+});

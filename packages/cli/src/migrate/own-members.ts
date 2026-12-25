@@ -9,6 +9,7 @@
 // where a parameter has it.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
+import { Carriers } from "./carriers.ts";
 import { type CtxWrapper, onlyPasses, type Own } from "./given-ctx.ts";
 import { writes } from "./own-ctx.ts";
 
@@ -252,7 +253,20 @@ export function ownMembers(a: Analysis, wrappers: ReadonlyMap<FnNode, CtxWrapper
     const asked = byType(checker.getContextualType(e)) ?? castPath(e);
     if (asked === undefined) return;
     const c = ofClass(checker.getTypeAtLocation(x), OPS.get(asked)!);
+    // (`tell(tanks)`, of `tell(tanks: Tanks)`: no ctx is asked for, and what it has of one is Convex's own.)
+    if (c && asked === "" && isAskedAsClass(e) && (carriers ??= new Carriers(a, OPS.get("")!, byType)).has(c)) return;
     if (c && classes.has(c)) say(e, asked, `: \`${norm(x, 60)}\`, an object of a class of the app (${a.where(c)})`);
+  };
+  let carriers: Carriers | undefined;
+  /** Whether what is asked for at `e` is an object of a class of the app, and not only what such an object fits. */
+  const isAskedAsClass = (e: ts.Expression): boolean => {
+    const t = checker.getContextualType(e);
+    // (`return new Tanks(db)` of an async function: the class, or a Promise of it.)
+    const isClass = (x: ts.Type): boolean =>
+      !!(x.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) ||
+      (!!x.symbol?.declarations?.length && x.symbol.declarations.every((d) => ts.isClassLike(d) && a.inProject(d))) ||
+      (x.symbol?.name === "PromiseLike" && !x.symbol.declarations?.some(a.inProject.bind(a)) && checker.getTypeArguments(x as ts.TypeReference).every((y) => partsOf(y).every(isClass)));
+    return !!t && castPath(e) === undefined && partsOf(t).every(isClass);
   };
   const castPath = (e: ts.Expression): string | undefined => {
     for (let x: ts.Node = e; ts.isAsExpression(x) || ts.isParenthesizedExpression(x) || ts.isNonNullExpression(x); x = x.expression) {
