@@ -170,6 +170,8 @@ interface Written {
   mixed: Array<ts.CallExpression | ts.ObjectLiteralExpression>;
   /** The classes that are made of another. */
   derived: ts.ClassLikeDeclaration[];
+  /** What an object of a class is cast to. */
+  cast: Map<ts.Node, ts.Type[]>;
 }
 /** The variables that some code reads, and those that it changes. */
 export interface Outline {
@@ -1019,11 +1021,13 @@ export class Database {
     };
     for (const e of this.proxiedAs(name, t)) add(e);
     for (const m of this.written.members.get(name) ?? []) {
-      if (isWrittenTo(m) ? t && !this.isAlike(this.a.checker.getTypeAtLocation(m.expression), t) : !ts.isObjectLiteralExpression(m.parent) || (t && !this.mayBe(m.parent, t))) continue;
+      const o = m.parent;
+      if (isWrittenTo(m) ? t && !this.isAlike(this.a.checker.getTypeAtLocation(m.expression), t) : ts.isClassLike(o) ? !t || !this.mayBe(o, t) : !ts.isObjectLiteralExpression(o) || (t && !this.mayBe(o, t))) continue;
       const f = this.codeOf(m);
       if (f) fs.add(f);
-      // (One that is a `ctx` or a `db` but for this.)
-      else if (!ts.isObjectLiteralExpression(m.parent) || !m.parent.properties.some(ts.isSpreadAssignment)) continue;
+      else if (ts.isClassLike(o)) isOpen ||= this.mayBeCode(m);
+      // (One that is a `ctx` or a `db` but for this, or that is said to be one.)
+      else if (!ts.isObjectLiteralExpression(o) || !(o.properties.some(ts.isSpreadAssignment) || (t && this.isAlike(this.a.checker.getTypeAtLocation(outerOf(o)), t)))) continue;
       else if (ts.isPropertyAssignment(m) || ts.isShorthandPropertyAssignment(m)) add(ts.isPropertyAssignment(m) ? m.initializer : m.name);
       else isOpen = true; // (an accessor)
     }
@@ -1999,7 +2003,7 @@ export class Database {
   private index: Written | undefined;
   private get written(): Written {
     if (this.index) return this.index;
-    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, handlers: [], everywhere: false, trapped: [], proxied: new Map(), defined: new Map(), patched: new Set(), mixed: [], derived: [] };
+    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, handlers: [], everywhere: false, trapped: [], proxied: new Map(), defined: new Map(), patched: new Set(), mixed: [], derived: [], cast: new Map() };
     this.index = all;
     /** The `Proxy` that `n` is in the handler of. */
     const proxyOf = (n: ts.Node): ts.NewExpression | undefined => {
@@ -2028,6 +2032,10 @@ export class Database {
       if (ts.isObjectLiteralExpression(n) ? n.properties.some(ts.isSpreadAssignment) : ts.isCallExpression(n) && memberName(n.expression) === "assign") all.mixed.push(n as ts.CallExpression | ts.ObjectLiteralExpression);
       if (ts.isClassLike(n) && baseOf(n)) all.derived.push(n);
       if (ts.isCallExpression(n)) this.puts(n, all);
+      if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) {
+        const c = this.a.checker.getTypeAtLocation(skipOuter(n)).symbol?.valueDeclaration;
+        if (c && ts.isClassLike(c)) push(all.cast, c, this.a.checker.getTypeAtLocation(n));
+      }
       if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set(), true, this.handlerOf(n));
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set(), true);
       if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined, true);
@@ -3070,7 +3078,11 @@ export class Database {
   private mayBe(o: ts.Node, t: ts.Type): boolean {
     const { checker } = this.a;
     // (`{ ... } as unknown as Quiet`: it has what it has.)
-    if (ts.isObjectLiteralExpression(o) && ts.isAsExpression(o.parent)) return true;
+    let at = o.parent;
+    while (ts.isParenthesizedExpression(at)) at = at.parent;
+    if (ts.isObjectLiteralExpression(o) && ts.isAsExpression(at)) return true;
+    // (`new Own() as unknown as ActionCtx`)
+    if (this.written.cast.get(o)?.some((y) => this.isAlike(y, t))) return true;
     const own = checker.getTypeAtLocation(o);
     const made = ts.isClassExpression(o) ? own.getConstructSignatures().map((s) => s.getReturnType()) : [];
     const has = new Set([own, ...made, ...(ts.isClassLike(o) && o.name ? [checker.getTypeOfSymbolAtLocation(checker.getSymbolAtLocation(o.name)!, o)] : [])].flatMap((x) => x.getProperties().map((p) => p.name)));
