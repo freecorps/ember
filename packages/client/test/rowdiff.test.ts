@@ -127,6 +127,31 @@ describe("rowdiff (client)", () => {
     client.close();
   });
 
+  it("a diff for a subscription in error is not applied to the value from before it: the whole one is asked for", async () => {
+    const s = server();
+    s.mutateDirect(SHARD, "messages:send", { channel: "r", body: "one" });
+    const errors: EmberError[] = [];
+    const client = makeClient(s, { onError: (e) => errors.push(e) });
+    const c = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "r" }, {}, c.cb);
+    await until(() => c.last()?.status === "success");
+    const sock = s.open()[0]!;
+    // The shard failed it on this write, and has forgotten that since (a hibernation): it diffs from the current value.
+    sock.hold();
+    s.mutateDirect(SHARD, "messages:send", { channel: "r", body: "two" });
+    const qid = (sock.sent.find((f) => f !== "ping" && f.t === "sub") as any).qid;
+    sock.held!.splice(0, sock.held!.length, encodeJson({ t: "err", code: "internal", message: "internal error", qid }));
+    sock.release();
+    await until(() => c.last()?.status === "error");
+    s.mutateDirect(SHARD, "messages:send", { channel: "r", body: "three" });
+    const patch = sock.received.findLast((f): f is any => f !== "pong" && f.t === "patch") as any;
+    expect(patch.changes[0].diff).toBeDefined();
+    await until(() => c.last()?.status === "success");
+    expect(c.last()!.value!.map((m) => m.body)).toEqual(["one", "two", "three"]);
+    expect(errors).toEqual([]);
+    client.close();
+  });
+
   it("vdiff: a list inside an object is patched by a value diff; rows and fields that did not change keep their identity", async () => {
     for (const vdiff of [true, false]) {
       const s = server({ vdiff });

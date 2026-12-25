@@ -4501,7 +4501,8 @@ export class EmberClient {
           const sub = conn.qids.get(String(c.qid));
           if (!sub) continue;
           // (What is on the screen stays until the new source answers, and is kept up to date.)
-          if (this.foreign(conn) && (!sub.confirmed || sub.error)) {
+          // (A diff after an error is from a value that this client never got: the whole one, again.)
+          if (sub.error ? c.diff || c.vdiff || this.foreign(conn) : !sub.confirmed && this.foreign(conn)) {
             this.subAgain(conn, sub);
             continue;
           }

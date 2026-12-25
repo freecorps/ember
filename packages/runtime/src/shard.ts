@@ -2268,8 +2268,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * socket marked `tok` does run its own: one of them may hold a value of the token before.
    *
    * `told`: one that the runtime itself failed (`close`). Its client holds an error, so it gets the value once it has run. A
-   * hibernation forgets it (nothing is stored for so rare a state): that client then waits for a write that changes the
-   * result, or subscribes anew (another qid, another socket).
+   * hibernation forgets it (nothing is stored for so rare a state): that client then keeps its error until a write changes
+   * the result, or until it subscribes anew (another qid, another socket). A diff that comes then is from a value that it
+   * does not hold: it asks for the whole one.
    */
   private readonly dormant = new Map<string, Dormant>();
 
@@ -2283,22 +2284,28 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (x[1].told && this.driver.depth > 0) continue;
       due.push(x);
     }
-    const again: Array<{ fn: string; e: unknown }> = [];
+    // One run for all who would share it: a fault that lasts costs one per result at each write, not one per subscription.
+    const failed = new Map<string, unknown>();
+    let waiting = 0;
     for (const [k, d] of due) {
+      const args = parse(d.args);
+      const identity = this.attachments.get(d.sid)?.identity ?? null;
+      const as = () => `${this.entryBase(d.fn, args)}${tokenId(identity)}`;
       this.dormant.delete(k);
       try {
-        const { entry, gate } = this.bind(d.sid, d.qid, d.fn, parse(d.args), this.attachments.get(d.sid)?.identity ?? null);
+        if (failed.size && failed.has(as())) throw failed.get(as());
+        const { entry, gate } = this.bind(d.sid, d.qid, d.fn, args, identity);
         this.stats.warmed++;
         const ws = d.told && !this.expiredSocket(d.sid) && this.sockets.get(d.sid);
         if (ws) this.sendSnap(ws, this.attachmentOf(ws), d.qid, entry, gate);
       } catch (e) {
-        if (!d.told) throw e;
-        again.push({ fn: d.fn, e });
-        this.dormant.set(k, d);
+        failed.set(as(), e);
+        waiting++;
+        this.shelve(d.sid, d.qid, d.fn, args, d.told);
       }
     }
-    // (One line per write, however many there are.)
-    if (again[0]) console.error(`ember: ${again[0].fn} failed again (${again.length} subscriptions wait for the next write)`, again[0].e);
+    // (One line, however many there are.)
+    if (waiting) console.error(`ember: ${due.length === waiting ? "" : `${waiting} of `}${due.length} subscriptions failed to run, and wait for the next write`, [...failed.values()][0]);
     this.markTokenSids();
   }
 
@@ -4570,8 +4577,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private bind(sid: string, qid: Id, fn: string, args: unknown, identity: Identity | null): { entry: QueryEntry; gate: GateEntry | undefined } {
     const ctx: AuthCtx = { identity };
-    const gate = this.hasAuthorize(fn) ? this.gateFor(fn, args, ctx) : undefined;
-    const entry = this.entryFor(fn, args, ctx);
+    let gate = this.hasAuthorize(fn) ? this.gateFor(fn, args, ctx) : undefined;
+    let entry = this.entryFor(fn, args, ctx);
+    // A run that passes tells those who had an error, and a fault there closes them (`close`): with the last of them went
+    // the entry, or the gate.
+    if (this.queries.get(entry.key) !== entry) entry = this.entryFor(fn, args, ctx);
+    if (gate && this.gates.get(gate.key) !== gate) gate = this.gateFor(fn, args, ctx);
     let m = this.subs.get(sid);
     if (!m) this.subs.set(sid, (m = new Map()));
     const qk = qidKey(qid);
@@ -5275,15 +5286,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const held of [...subs]) {
       const sub = this.liveSub(held);
       const s = `${held.sid}\n${held.qk}`;
-      if (!sub || this.dormant.has(s) || placed?.(s, sub)) continue;
-      const { sid, qid, qk, qidJson } = sub;
-      this.detach(sid, qid);
-      let m = this.subs.get(sid);
-      if (!m) this.subs.set(sid, (m = new Map()));
-      m.set(qk, { sid, qid, qk, qidJson, key: "" });
-      this.dormant.set(s, { sid, qid, fn, args: stringify(args), told: true });
-      this.deliverError(sub, BROKE);
+      if (sub && !this.dormant.has(s) && !placed?.(s, sub)) this.shelve(sub.sid, sub.qid, fn, args);
     }
+  }
+
+  /** The subscription waits, in no entry, to run again before the next write (`dormant`). It is told once (`told`: it was). */
+  private shelve(sid: string, qid: Id, fn: string, args: unknown, told?: true): void {
+    this.detach(sid, qid);
+    const qk = qidKey(qid);
+    let m = this.subs.get(sid);
+    if (!m) this.subs.set(sid, (m = new Map()));
+    const sub: Sub = { sid, qid, qk, qidJson: stringify(qid), key: "" };
+    m.set(qk, sub);
+    this.dormant.set(`${sid}\n${qk}`, { sid, qid, fn, args: stringify(args), told: true });
+    if (!told) this.deliverError(sub, BROKE);
   }
 
   // Delivery of one pass (a commit, a new subscriber's run): changes per socket, sent as one patch each at the end.
@@ -8506,10 +8522,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.warmDormant(Infinity, sid);
     for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) {
       if (this.dormant.has(`${sid}\n${sub.qk}`)) continue; // (it failed again: it runs as who the socket is by then)
-      const old = this.queries.get(sub.key);
-      this.detach(sid, sub.qid);
-      const { entry, gate } = this.bind(sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);
-      this.sendSnap(ws, att, sub.qid, entry, gate);
+      const { fn, args } = this.queries.get(sub.key) ?? { fn: "", args: {} };
+      // Each on its own: whatever becomes of one, those after it are not left with the identity before.
+      try {
+        this.detach(sid, sub.qid);
+        const { entry, gate } = this.bind(sid, sub.qid, fn, args, identity);
+        this.sendSnap(ws, att, sub.qid, entry, gate);
+      } catch (e) {
+        console.error(`ember: ${fn} failed as its socket's identity changed`, e);
+        this.shelve(sid, sub.qid, fn, args);
+      }
     }
     this.markTokenSids();
   }
@@ -8667,8 +8689,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (reads(entry.who, identity) && (!gate || reads(gate.who, identity))) continue;
       const held = [entry.json, stringify(gate?.error ?? null)];
       const { fn, args } = entry;
-      this.detach(sid, sub.qid);
-      ({ entry, gate } = this.bind(sid, sub.qid, fn, args, identity));
+      try {
+        this.detach(sid, sub.qid);
+        ({ entry, gate } = this.bind(sid, sub.qid, fn, args, identity));
+      } catch (e) {
+        console.error(`ember: ${fn} failed as its socket's token was renewed`, e);
+        this.shelve(sid, sub.qid, fn, args);
+        continue;
+      }
       if (entry.json !== held[0] || stringify(gate?.error ?? null) !== held[1]) this.sendSnap(ws, this.attachmentOf(ws), sub.qid, entry, gate);
     }
     this.markTokenSids();
@@ -8861,7 +8889,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return;
     }
     // A failing query stays subscribed (errored) and is re-run after matching commits or on re-sub.
-    const { entry, gate } = this.bind(att.sid, msg.qid, msg.fn, msg.args, att.identity);
+    let bound: ReturnType<Shard["bind"]>;
+    try {
+      bound = this.bind(att.sid, msg.qid, msg.fn, msg.args, att.identity);
+    } catch (e) {
+      console.error(`ember: ${msg.fn} failed as it was subscribed to`, e);
+      this.shelve(att.sid, msg.qid, msg.fn, msg.args);
+      this.persistSub(ws, att, qidKey(msg.qid), msg.fn, stringify(msg.args));
+      return;
+    }
+    const { entry, gate } = bound;
     if (this.tokenSids.size) {
       this.markTokenSids();
       if (this.cut.has(ws)) return;
