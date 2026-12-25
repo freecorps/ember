@@ -117,6 +117,7 @@ describe("zeroAccessHistory: the answer of `key`", () => {
           generateStrict: strict.a.action(),
           generateStrictAsked: strictAsked.a.action(),
           again: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, x: any) => plain.a.sendMessage(ctx, { threadId: x.threadId }) }),
+          save: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, x: any) => plain.a.saveMessage(ctx, { threadId: x.threadId, text: "outra" }) }),
           retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => plain.a.retry(ctx, a.messageId) }),
           keyOf: queryGeneric({ args: { threadId: v.string() }, handler: () => answer() }),
           list: queryGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => plain.a.listMessages(ctx, { threadId: a.threadId, paginationOpts: page }) }),
@@ -222,6 +223,59 @@ describe("zeroAccessHistory: the answer of `key`", () => {
     await r.h.tick();
     expect(calls).toBe(1);
     expect(r.list().map((m) => [m.status, m.zeroAccess, m.text])).toEqual([["success", true, ""], ["success", true, ""]]);
+  });
+  // The runtime runs an action that threw again after about a second (the harness does not).
+  describe("the second attempt of its action", () => {
+    const again = async (r: Awaited<ReturnType<typeof run>>, id: string) => {
+      const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+      const error = await r.h.runAction("chat:generateStrict", { messageId: id }).then(() => undefined, (e: Error) => e);
+      logs.mockRestore();
+      return error?.message;
+    };
+    const down = () => {
+      throw new Error("down");
+    };
+    test("the key is there by then: the reply is generated, and the turn sealed", async () => {
+      const r = await run("sendStrict", down);
+      const { _id } = r.reply();
+      answer = () => good;
+      expect(await again(r, _id)).toBeUndefined();
+      expect(calls).toBe(1);
+      expect(r.list().map((m) => [m.status, m.error, m.zeroAccess, m.text])).toEqual([["success", undefined, true, ""], ["success", undefined, true, ""]]);
+      // A third one, of a job that was delivered twice, finds it done.
+      expect(await again(r, _id)).toBeUndefined();
+      expect(calls).toBe(1);
+    });
+    test("there is still none: it fails as before, in clear, and `retry` runs it", async () => {
+      const r = await run("sendStrict", down);
+      const { _id } = r.reply();
+      expect(await again(r, _id)).toContain("down");
+      expect(calls).toBe(0);
+      expect(r.list().map((m) => [m.status, m.error, m.zeroAccess])).toEqual([["failed", NO_SEAL_KEY, undefined], ["success", undefined, undefined]]);
+      answer = () => good;
+      expect(r.h.mutate("chat:retry", { messageId: _id })).toBe(true);
+      await r.h.tick();
+      expect(r.reply()).toMatchObject({ status: "success", zeroAccess: true });
+    });
+    test("the thread went on: the old reply stays failed, and is not sealed under the user's hands", async () => {
+      const r = await run("sendStrict", down);
+      const { _id } = r.reply();
+      r.h.mutate("chat:save", { threadId: r.threadId });
+      answer = () => good;
+      expect(await again(r, _id)).toBeUndefined();
+      expect(calls).toBe(0);
+      expect(r.list().map((m) => [m.status, m.zeroAccess])).toEqual([["success", undefined], ["failed", undefined], ["success", undefined]]);
+      expect(r.h.mutate("chat:retry", { messageId: _id })).toBe(true);
+    });
+    test("a part of the turn is sealed: it stays failed", async () => {
+      const r = await run("sendStrict", down);
+      const { _id } = r.reply();
+      r.h.driver.exec(`UPDATE "agent$messages" SET "sealedAt" = 1 WHERE "role" = 'user'`);
+      answer = () => good;
+      expect(await again(r, _id)).toBeUndefined();
+      expect(calls).toBe(0);
+      expect(r.reply()).toMatchObject({ status: "failed", error: NO_SEAL_KEY });
+    });
   });
   test.each<[string, "send" | "sendStrict", () => unknown]>([
     ["`{ sealed: false }`", "send", () => ({ sealed: false })],

@@ -185,4 +185,11 @@ describe("the key of a zero-access thread, asked over `ctx.runQuery` (#638)", ()
     // (`success` comes before the seal.)
     await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject(want);
   });
+  it("a key that is down for a moment: the action's next attempt generates the reply, and seals the turn", async () => {
+    const threadId = (await call("mutation", "vault:open", { gives: "a moment" })) as string;
+    await call("mutation", "vault:send", { threadId, strict: true });
+    await expect.poll(() => call("query", "vault:reply", { threadId }), { timeout: 15_000 }).toMatchObject({ status: "success", text: "", zeroAccess: true });
+    // (The first attempt had none, or nothing was tested.)
+    expect(await call("query", "vault:failures", { threadId })).toBe(1);
+  });
 });

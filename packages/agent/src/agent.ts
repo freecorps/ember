@@ -5,7 +5,7 @@
 import { functionHandleFrom, internalActionGeneric, isE2eeEnvelope, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
 import { isValidator, toJsonSchema, withDefaults, type GenericValidator, type Visibility } from "@freecorps/ember-values";
 import { aiSdk, isLanguageModel, type LanguageModelLike } from "./ai-sdk.ts";
-import { SEAL_FILES, SEAL_TOO_LARGE, type AgentMessage, type AgentThread, type ContextMessage, type MessagePart, type MessageRole, type StreamDelta, type Unsealable, type Usage } from "./component.ts";
+import { NO_SEAL_KEY, SEAL_FILES, SEAL_TOO_LARGE, type AgentMessage, type AgentThread, type ContextMessage, type MessagePart, type MessageRole, type StreamDelta, type Unsealable, type Usage } from "./component.ts";
 import { withRetry, type AgentModel, type ModelMessage, type ModelPart, type ModelToolSpec, type RetryOptions } from "./model.ts";
 import { generateObject, type GenerateObjectOptions, type GenerateObjectResult, type ObjectSchema, type SchemaType } from "./object.ts";
 
@@ -33,7 +33,7 @@ export interface AgentComponentApi {
     searchMessages: Ref<"query", { text: string; threadId?: string; userId?: string; limit?: number }, AgentMessage[]>;
     abort: Ref<"mutation", { threadId?: string; messageId?: string; reason?: string; seal?: boolean; action?: string }, number>;
     retry: Ref<"mutation", { messageId: string }, boolean>;
-    start: Ref<"mutation", { messageId: string; recentMessages: number; search?: { limit: number } }, Started | { failed: true } | null>;
+    start: Ref<"mutation", { messageId: string; recentMessages: number; search?: { limit: number } }, Started | { failed: true; noKey?: true } | null>;
     appendDelta: Ref<"mutation", { messageId: string; runId: string; seq: number; text: string }, boolean>;
     finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string; zeroAccess?: boolean }, { ok: boolean; toolMessageId?: string; failed?: true }>;
     toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string; zeroAccess?: boolean }, { ok: boolean; nextMessageId?: string; failed?: true }>;
@@ -221,8 +221,7 @@ const errorText = (e: unknown): string => {
 
 type PreparedTool = { name: string; spec: ModelToolSpec; validator: GenericValidator; def: AgentTool<unknown, unknown> };
 
-/** The error of a message that was not generated, since the thread's `zeroAccessHistory` key could not be had (`retry` runs it again). */
-export const NO_SEAL_KEY = "agent: no key to seal this turn with, so it was not generated";
+export { NO_SEAL_KEY };
 
 /** What `key` answered is no key, and does not say that the thread stays in clear. */
 class NoSealKey extends Error {}
@@ -691,7 +690,11 @@ export class Agent {
       ...(ctxOpts.searchOtherMessages ? { search: { limit: ctxOpts.searchOtherMessages.limit } } : {}),
     });
     if (!started) return "done"; // aborted before it ran, or a duplicate delivery
-    if ("failed" in started) return "failed"; // `start` failed the step (a context search with search off)
+    if ("failed" in started) {
+      // `start` failed the step (a context search with search off), or it failed for want of a key in an earlier attempt.
+      if (started.noKey) run.key = "wrong";
+      return "failed";
+    }
     const { runId } = started;
     const model = this.streamModel;
     const meta = { model: model.modelId, provider: model.provider };

@@ -18,6 +18,8 @@ const make = (action: string, requireSealed: boolean) =>
     retry: false,
     zeroAccessHistory: zeroAccessHistory({ requireSealed, key: (ctx, { threadId }) => ctx.runQuery(unsafeRef<"query">("vault:keyOf"), { threadId }) as Promise<ZeroAccessKeyAnswer> }),
   });
+/** How often `keyOf` threw, by thread: one that is down for a moment answers the second time. */
+const failures = new Map<string, number>();
 const loose = make("vault:generate", false);
 const strict = make("vault:generateStrict", true);
 
@@ -33,9 +35,17 @@ export const vault = {
       if (gives === "key") return { scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey };
       if (gives === "clear") return { sealed: false };
       if (gives === "wrong") return { scope: "user:ana" };
+      if (gives === "a moment") {
+        if (!failures.has(threadId)) {
+          failures.set(threadId, 1);
+          throw new Error("the key service is down");
+        }
+        return { scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey };
+      }
       // (No `return`: what #638 is about.)
     },
   }),
+  failures: queryGeneric({ args: { threadId: v.string() }, handler: (_ctx, { threadId }: any) => failures.get(threadId) ?? 0 }),
   reply: queryGeneric({
     args: { threadId: v.string() },
     handler: (ctx: any, { threadId }: any) => loose.listMessages(ctx, { threadId, paginationOpts: { numItems: 5, cursor: null } }).page.find((m) => m.role === "assistant") ?? null,

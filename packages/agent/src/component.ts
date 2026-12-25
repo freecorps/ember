@@ -170,6 +170,8 @@ export type AgentInstallConfig = {
   search?: boolean;
 };
 
+/** The error of a message that was not generated, since the thread's `zeroAccessHistory` key could not be had. Its action's next attempt runs it again, or `retry`. */
+export const NO_SEAL_KEY = "agent: no key to seal this turn with, so it was not generated";
 const SEARCH_OFF = "agent: full-text search is off; install the component with { config: { search: true } }";
 const searchOn = (ctx: { component: { config: AgentInstallConfig | undefined } }) => ctx.component.config?.search === true;
 /** The search index, only in an install with `{ search: true }`. */
@@ -652,6 +654,7 @@ function recordUsage(ctx: Ctx, m: MessageDoc, usage: Usage | undefined, model: s
   }
 }
 
+const isSealedRow = (x: MessageDoc) => x.sealed !== undefined || x.sealedAt !== undefined;
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The context window for the message at (order, stepOrder): the last `recent` messages before it, plus search hits. */
@@ -1062,8 +1065,7 @@ export const functions = {
         // A turn already sealed (`zeroAccessHistory`): its prompt is not readable here, so a retry would answer nothing.
         // The client opens it and sends it again (`sendMessage`) instead.
         // A message whose content was dropped (`unsealable`, `sealedAt` without `sealed`) is no different.
-        const sealedRow = (x: MessageDoc) => x.sealed !== undefined || x.sealedAt !== undefined;
-        if (sealedRow(m) || turnOf(ctx, m).some(sealedRow)) return false;
+        if (isSealedRow(m) || turnOf(ctx, m).some(isSealedRow)) return false;
         clearDeltas(ctx, m);
         // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
         ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
@@ -1076,13 +1078,22 @@ export const functions = {
     /**
      * pending → streaming, owned by a fresh runId; returns the context window. Null: aborted, or a duplicate job.
      * `{ failed: true }`: the step was failed here (a context search on an install without search).
+     *
+     * A message that failed with `NO_SEAL_KEY` starts again when its job does: the runtime runs an action that threw once
+     * more, the model was not called, and the app may have its key by then. Not once the thread went on (its answer would
+     * come before what the user wrote since), nor when a part of the turn is sealed: `noKey` then, and nothing is sealed.
      */
     start: mutation({
       /** `zeroAccess`: the run's end will be sealed. Gives the thread's owner (`owner`), whom the key is asked for; the component of `/convex` refuses it. */
       args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })), zeroAccess: v.optional(v.boolean()) },
-      handler: (ctx, a): { runId: string; threadId: string; userId?: string; owner?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
+      handler: (ctx, a): { runId: string; threadId: string; userId?: string; owner?: string; agentName?: string; context: ContextMessage[] } | { failed: true; noKey?: true } | null => {
         const m = message(ctx, a.messageId);
-        if (!m || m.status !== "pending") return null;
+        const isAgain = m?.status === "failed" && m.error === NO_SEAL_KEY;
+        if (!m || (m.status !== "pending" && !isAgain)) return null;
+        if (isAgain) {
+          const last = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread)).order("desc").first();
+          if (!a.zeroAccess || last?._id !== m._id || turnOf(ctx, m).some(isSealedRow)) return { failed: true, noKey: true };
+        }
         // `contextOptions.searchOtherMessages` on an install without search: checked before the message is touched,
         // and the step fails with the reason (a throw would leave it pending while its job is retried and gives up).
         // `{ failed: true }`: the step failed and is recorded, unlike `null` (nothing to do), so the seal that follows
@@ -1092,7 +1103,7 @@ export const functions = {
           return { failed: true };
         }
         const runId = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}`;
-        ctx.db.patch(m._id, { status: "streaming", runId, job: undefined });
+        ctx.db.patch(m._id, { status: "streaming", runId, job: undefined, ...(isAgain ? { error: undefined } : {}) });
         // The prompt of this turn is what the context search looks for.
         const prompt = a.search ? ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).eq("stepOrder", 0)).unique() : null;
         const context = contextFor(ctx, m, a.recentMessages, a.search && prompt ? { text: prompt.text, limit: a.search.limit } : undefined);
