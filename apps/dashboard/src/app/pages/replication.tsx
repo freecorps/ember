@@ -187,7 +187,7 @@ function Failing({ of, filter }: { of: NonNullable<SourceStatus["failing"]>; fil
           {fmtNum(of.count)}
           {of.more ? " or more shards" : of.count === 1 ? " shard" : " shards"} cannot apply the replicated changes
         </strong>
-        <p>Each keeps the rows it has and tries again. Another version of the app, or a new snapshot, is tried at once.</p>
+        <p>Each keeps the rows it has and tries again, up to an hour apart. A resync of all shards, or another version of the app, is tried at once.</p>
       </div>
       <Table
         label="Shards that cannot apply"

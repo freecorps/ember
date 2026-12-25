@@ -14,7 +14,7 @@
 // - **Failures** (§6.5): the copy is kept; the next check comes after `min(staleness, backoff)`, backoff 1 s → 60 s. A switch that the applier
 //   refused, or in which the object was killed, is not tried again by every check, and an operator sees the shard (`pull-failures.ts`, #812).
 
-import { coalesceReplicaRows, readReplicaPull, REPLICATED_SOURCE, type ReplicaApplyResult, type ReplicaPull, type ReplicaRow, type ReplicaSnapshotRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
+import { coalesceReplicaRows, EmberError, readReplicaPull, REPLICATED_SOURCE, sha256Hex, type ReplicaApplyResult, type ReplicaPull, type ReplicaRow, type ReplicaSnapshotRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
 import type { PullContext, PullFailures } from "./pull-failures.ts";
 import { chainFrom, decodeObjectSized, HEAD_KEY, parseHead, type DeltaRef, type Head, type HeadGroup, type Lineage, type ObjectLine, type ObjectRef, type ReplicaBucket } from "./replicated-publish.ts";
 
@@ -365,7 +365,7 @@ export function decide(read: HeadRead, held: Held | null, g: string): PullPlan {
 
 // ------------------------------------------------------------------------------------------------ the puller
 
-export type PullApplyOutcome = { ok: true; value?: unknown } | { ok: false; error: { code: string; message?: string } };
+export type PullApplyOutcome = { ok: true; value?: unknown } | { ok: false; error: { code: string; message?: string; kind?: "app" } };
 
 export interface PullerOptions {
   /** The isolate's head source, looked up at each check (tests replace it). */
@@ -410,7 +410,9 @@ export class Puller {
   private readonly waitMs: number;
   /** When the last check completed (null: none since the object started, so the next request begins one). */
   checkedAt: number | null = null;
-  private failures = 0;
+  /** Refusals of the applier in a row, and checks in a row that ended without a verdict of it (a read failed, or the shard could not commit): each backs off by its own number. */
+  private refusals = 0;
+  private unread = 0;
   private retryAt = 0;
   /** The next check reads the head from R2 (after a missing or corrupt object, §6.5). */
   private uncachedNext = false;
@@ -435,7 +437,7 @@ export class Puller {
 
   /** When the next check is due: at once before the first, after `staleness`, or after a failure's backoff. */
   dueAt(): number {
-    if (this.failures) return this.retryAt;
+    if (this.refusals || this.unread) return this.retryAt;
     return this.checkedAt === null ? Number.NEGATIVE_INFINITY : this.checkedAt + this.staleness;
   }
 
@@ -537,16 +539,17 @@ export class Puller {
         this.brokenLogged = true;
         console.error(`ember: replicated tables: R2's head of this shard's group has no delta chain from its snapshot at ${plan.snapshot.seq}`);
       }
-      const key = plan.kind === "apply" && plan.snapshot ? snapshotKey(plan) : null;
+      const sw = plan.kind === "apply" && plan.snapshot ? { key: switchKey(plan), to: plan.to } : null;
       if (kept && plan.kind === "apply") {
         wants = { tl: plan.tl, seq: plan.to };
         // Before the apply: this one may end with the object killed too.
-        await kept.tell(this.now(), context());
-        const until = key === null ? null : kept.waits(key, this.now());
+        await kept.still(this.now(), context());
+        const until = sw && kept.waits(sw, this.now());
         if (until !== null) {
-          // The head is read as often as before: a new snapshot does not wait.
+          // The head is read as often as before: something new does not wait.
+          this.unread = 0;
           this.checkedAt = null;
-          this.failures = Math.max(1, this.failures);
+          this.refusals = Math.max(1, this.refusals);
           this.retryAt = Math.min(this.now() + this.staleness, until);
           return;
         }
@@ -555,23 +558,24 @@ export class Puller {
       // A switch waits for the isolate's other switches (review A3); the applier re-validates the plan when it runs.
       const caught =
         plan.kind !== "apply" ||
-        (await (key === null
+        (await (!sw
           ? this.catchUp(heads, plan, fresh)
-          : heads.exclusive(key, async (share) => {
-              await kept?.begin(key, this.now());
+          : heads.exclusive(snapshotKey(plan), async (share) => {
+              await kept?.begin(sw, this.now());
               return this.catchUp(heads, plan, fresh, share);
             })));
       this.checkedAt = caught ? t0 : null;
-      this.failures = 0;
+      this.refusals = this.unread = 0;
       if (!caught) kept?.undone();
       else if (plan.kind !== "wait") await kept?.applied();
     } catch (e) {
-      this.failures++;
+      const applier = e instanceof ApplierError;
+      if (applier) (this.refusals++, (this.unread = 0));
+      else this.unread++;
       this.stats.failures++;
-      this.retryAt = this.now() + Math.min(this.staleness, backoff(this.failures));
+      this.retryAt = this.now() + Math.min(this.staleness, backoff(applier ? this.refusals : this.unread));
       if (e instanceof MissingObject) this.uncachedNext = true;
       // Each kind once per object instance: an R2 failure (logged) never hides a later applier failure (reported).
-      const applier = e instanceof ApplierError;
       if (!this.reported.has(applier)) {
         this.reported.add(applier);
         this.o.report(e, applier);
@@ -579,7 +583,7 @@ export class Puller {
       if (applier) await kept?.refused(e.error, this.now(), context(), this.stats.switches > switches);
       else {
         kept?.undone();
-        await kept?.unread(e, this.failures, this.now(), context());
+        await kept?.unread(e, this.unread, this.now(), context());
       }
     }
   }
@@ -625,6 +629,8 @@ export class Puller {
       await this.o.beforeApply?.();
       const pull: ReplicaPull = { tl: plan.tl, g: plan.g, ...(snapshot ? { snapshot } : {}), prev, rows: coalesceReplicaRows(buf, prev) };
       const out = await this.o.apply(pull);
+      // The shard could not commit anything yet (the catalog's gate): no verdict on what was sent.
+      if (!out.ok && out.error.code === "Unavailable" && out.error.kind !== "app") throw new EmberError("Unavailable", `replicated tables: the shard could not commit: ${out.error.message ?? "Unavailable"}`);
       if (!out.ok) throw new ApplierError(out.error);
       const r = out.value as ReplicaApplyResult;
       if (r.stale) throw new StalePlan();
@@ -661,9 +667,15 @@ class StalePlan extends Error {}
 /** A snapshot's identity in an isolate's switch window: its lineage, group and seq. */
 const snapshotKey = (p: Extract<PullPlan, { kind: "apply" }>): string => `${p.tl[0]}/${p.tl[1]}/${p.g}/${p.snapshot!.seq}`;
 
+/**
+ * What a switch that failed waits by: the snapshot itself, so also its objects. A repair or an admin's resync writes a new snapshot at the seq of the
+ * one before when nothing was written since.
+ */
+const switchKey = (p: Extract<PullPlan, { kind: "apply" }>): string => `${snapshotKey(p)}/${sha256Hex(p.snapshot!.chunks.map((c) => c.key).join("\n")).slice(0, 16)}`;
+
 /** The applier refused the call (a malformed row, a document the schema refuses): it rolled back entirely (§6.5). */
 export class ApplierError extends Error {
-  constructor(readonly error: { code: string; message?: string }) {
+  constructor(readonly error: { code: string; message?: string; kind?: "app" }) {
     super(`replicated tables: the pull's apply failed: ${error.code}: ${error.message ?? ""}`);
   }
 }

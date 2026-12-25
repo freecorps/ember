@@ -148,7 +148,7 @@ import { INDEX_BUILD_MARK } from "./index-budget.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
-import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures } from "./pull-failures.ts";
+import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures, sweepFailed } from "./pull-failures.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
@@ -2668,7 +2668,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const t = REPLICAS_TEST_FLAG ? replicasTest : {};
     this.publisherMemo =
       bucket && (this.replicasLayout !== null || layoutCommitted(this.driver))
-        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined, pushRowsLeft: () => (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0) })
+        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, hourly: () => sweepFailed(bucket, Date.now()), graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined, pushRowsLeft: () => (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0) })
         : null;
     // The floor broken (§11.2): a committed layout deployed without the bucket publishes nothing, and push's targets are
     // gone. `ember deploy` refuses this; a Worker uploaded by other means says so on every boot of global:main.

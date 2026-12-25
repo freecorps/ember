@@ -5,7 +5,7 @@
 // the backoff) is a fake one (`replicasTest.pullNow`), so every freshness bound below is exact, never a wall-clock
 // threshold. The protocol's restores and losses over a fake R2: replicated-pull.test.ts.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { action, defineSchema, defineShard, defineTable, dueArgs, internalMutation, makeConvexId, mutation, query, unsafeRef, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
@@ -129,6 +129,16 @@ async function published(): Promise<Head> {
     }
   }
   throw new Error(`global:main never settled after 10 turns: ${JSON.stringify(last)}`);
+}
+/** A head of another lineage than `h`: its snapshot has one row, which the applier refuses or takes. */
+async function publishRow(h: Head, nonce: string, id: string): Promise<void> {
+  const [g, e] = Object.entries(h.groups)[0]!;
+  const enc = await encodeObject(`{"t":"rates","id":${JSON.stringify(id)},"op":"upsert","doc":{"_id":${JSON.stringify(id)},"base":"NEW","rate":0}}`);
+  const key = `rep/v1/test/${nonce}.ndjson.gz`;
+  await env.EMBER_REPLICAS.put(key, enc.body);
+  const head: Head = { ...h, tl: [h.tl[0] + 1, nonce], groups: { [g]: { ...e, seq: 1, base: 1, retainFrom: 1, older: [], deltas: [], snap: { seq: 1, rows: 1, chunks: [{ key, bytes: enc.body.length, sha256: enc.sha256 }] } } } };
+  await env.EMBER_REPLICAS.put(HEAD_KEY, JSON.stringify(head));
+  resetPullHeads();
 }
 const groupSeq = (h: Head) => Object.values(h.groups)[0]!.seq;
 const q = async <T>(shard: string, fn: string): Promise<T> => {
@@ -440,16 +450,7 @@ describe("targets pull under the test flag", () => {
     const has = (await q<ReplicaStatus>(t, "t:status")).seq;
     const origText = await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text();
     const h = JSON.parse(origText) as Head;
-    const [g, e] = Object.entries(h.groups)[0]!;
-    /** A head of another lineage: its snapshot has one row, which the applier refuses or takes. */
-    const publish = async (nonce: string, id: string) => {
-      const enc = await encodeObject(`{"t":"rates","id":${JSON.stringify(id)},"op":"upsert","doc":{"_id":${JSON.stringify(id)},"base":"NEW","rate":0}}`);
-      const key = `rep/v1/test/${nonce}.ndjson.gz`;
-      await env.EMBER_REPLICAS.put(key, enc.body);
-      const head: Head = { ...h, tl: [h.tl[0] + 1, nonce], groups: { [g]: { ...e, seq: 1, base: 1, retainFrom: 1, older: [], deltas: [], snap: { seq: 1, rows: 1, chunks: [{ key, bytes: enc.body.length, sha256: enc.sha256 }] } } } };
-      await env.EMBER_REPLICAS.put(HEAD_KEY, JSON.stringify(head));
-      resetPullHeads();
-    };
+    const publish = (nonce: string, id: string) => publishRow(h, nonce, id);
     const good = await runInDurableObject(gm(), (_i: Shard, s) => String(s.storage.sql.exec("SELECT _id FROM rates LIMIT 1").one()._id));
     try {
       applies = 0;
@@ -473,17 +474,37 @@ describe("targets pull under the test flag", () => {
       await q(t, "t:rates");
       expect(applies).toBe(3);
 
+      // Another deploy of the same schema does not wait: its code may differ. (And this one again: it waits no longer than it did.)
+      await evictDurableObject(stub(t));
+      await runInDurableObject(stub(t), (i: Shard) => {
+        const x = i as unknown as { env: object };
+        x.env = { ...x.env, EMBER_VERSION: { id: "next-version" } };
+      });
+      await q(t, "t:rates");
+      expect(applies).toBe(4);
+      await evictDurableObject(stub(t));
+
       // Another snapshot is tried at once. The object dies in it: the next instance knows, and waits.
       await publish("kill", good);
+      const trace = (s: DurableObjectState) => JSON.parse(String(s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'pull_fail'").toArray()[0]?.v ?? "null")) as { run?: { key: string }; error?: { code: string }; sw?: { tries: number } } | null;
+      // What was there at each `sync` that ended.
+      const synced: Array<ReturnType<typeof trace>> = [];
+      await runInDurableObject(stub(t), (_i: Shard, s) => {
+        const sync = s.storage.sync.bind(s.storage);
+        Object.defineProperty(s.storage, "sync", { configurable: true, value: async () => (await sync(), synced.push(trace(s))) });
+      });
+      let beforeApply: typeof synced = [];
       replicasTest.beforePullApply = async (name) => {
-        if (name !== t || applies++ !== 3) return;
+        if (name !== t || applies++ !== 4) return;
+        beforeApply = [...synced];
         await runInDurableObject(stub(t), (_i: Shard, s) => s.abort("killed (test)"));
       };
       advance(STALENESS_MS);
       await stub(t).query(t, "t:rates", {}, null).then(() => undefined, () => undefined);
-      expect(applies).toBe(4);
+      expect(applies).toBe(5);
+      expect(beforeApply.at(-1)?.run?.key).toContain("/kill/");
       expect(await q<string[]>(t, "t:rates")).toEqual(before);
-      expect(applies).toBe(4);
+      expect(applies).toBe(5);
       expect(await runInDurableObject(stub(t), (_i: Shard, s) => JSON.parse(String(s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'pull_fail'").one().v)))).toMatchObject({ error: { code: "SwitchInterrupted" }, sw: { tries: 1 } });
 
       // Its wait over, it applies: nothing is left of it.
@@ -508,6 +529,45 @@ describe("targets pull under the test flag", () => {
       delete replicasTest.beforePullApply;
       await env.EMBER_REPLICAS.put(HEAD_KEY, origText);
       for (const x of ["bad", "kill", "bad2"]) await env.EMBER_REPLICAS.delete(`rep/v1/test/${x}.ndjson.gz`);
+      resetPullHeads();
+    }
+  });
+
+  it("`global:main` deletes the object of a shard that did not write it again for a day (#812)", async () => {
+    await published();
+    const key = `${FAILED_PREFIX}team/erased.json`;
+    await env.EMBER_REPLICAS.put(key, "{}");
+    const sweep = () => runInDurableObject(gm(), (i: Shard) => (i as unknown as { publisher: { hourly(): Promise<void> } }).publisher.hourly());
+    await sweep();
+    expect(await env.EMBER_REPLICAS.head(key)).not.toBeNull();
+    const now = Date.now();
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now + 25 * 60 * 60_000);
+    await sweep().finally(() => later.mockRestore());
+    expect(await env.EMBER_REPLICAS.head(key)).toBeNull();
+  });
+
+  it("a shard that refuses its own schema tells nothing of its pulls: that has a report of its own (#812)", async () => {
+    const t = target();
+    await q(t, "t:rates");
+    const mine = async () => (await env.EMBER_REPLICAS.list({ prefix: FAILED_PREFIX })).objects.length;
+    const before = await mine();
+    const origText = await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text();
+    await publishRow(JSON.parse(origText) as Head, "refused", "notAnId");
+    advance(STALENESS_MS);
+    try {
+      await runInDurableObject(stub(t), async (i: Shard, s) => {
+        const x = i as unknown as { refused: unknown; puller: Puller };
+        x.refused = { code: "SchemaError", message: "refused (test)" };
+        const { failures } = x.puller.stats;
+        await x.puller.check();
+        expect(x.puller.stats.failures).toBe(failures + 1);
+        expect(s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'pull_fail'").toArray()).toEqual([]);
+        x.refused = null;
+      });
+      expect(await mine()).toBe(before);
+    } finally {
+      await env.EMBER_REPLICAS.put(HEAD_KEY, origText);
+      await env.EMBER_REPLICAS.delete("rep/v1/test/refused.ndjson.gz");
       resetPullHeads();
     }
   });
