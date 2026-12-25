@@ -606,6 +606,21 @@ describe("a command writes one shard (§4.4, #408)", () => {
     expect(await owner()).toEqual([{ referenceId: near.id }]);
   });
 
+  it("the adapter's updateMany over two shards answers the rows of both, without what their triggers write (#770)", async () => {
+    const orgs = [await orgOn(1), await orgOn(3)];
+    const users = [await userOn(0, 1), await userOn(2, 1)];
+    for (const [i, org] of orgs.entries()) for (const user of users) expect(await until(i === 0 ? 1 : 3, wire({ model: "member", op: "create", data: { organizationId: org.id, userId: user.id, role: "member", createdAt: Date.now() } }))).toMatchObject({ ok: true });
+    const from = (k: number, ids: string[], role: string) =>
+      runInDurableObject(authShard(k), async (o) => {
+        const { adapter } = await (o as unknown as { auth: { $context: Promise<{ adapter: { updateMany(q: object): Promise<number> } }> } }).auth.$context;
+        return adapter.updateMany({ model: "member", where: [{ field: "organizationId", operator: "in", value: ids }], update: { role } });
+      });
+    expect(await from(1, [orgs[0]!.id], "admin")).toBe(2);
+    expect(await from(1, orgs.map((o) => o.id), "owner")).toBe(4);
+    expect(await from(0, [taggedRandom(1), taggedRandom(3)], "owner")).toBe(0);
+    for (const [i, k] of [[0, 1], [1, 3]] as const) expect(await on(k, `SELECT "role" FROM "member" WHERE "organizationId" = ?`, orgs[i]!.id)).toEqual([{ role: "owner" }, { role: "owner" }]);
+  });
+
   it("a create whose id is another shard's bucket is refused, and one in another bucket than its owner's", async () => {
     const org = await orgOn(2);
     const user = await userOn(2, 0);
