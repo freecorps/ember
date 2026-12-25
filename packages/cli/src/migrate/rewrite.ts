@@ -14,6 +14,7 @@ import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, 
 import { readsOfState, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import { type Packaged, packageFunctions } from "./package-functions.ts";
 import { isWritten } from "./real-ctx.ts";
 import type { Routes } from "./routes.ts";
 
@@ -304,6 +305,7 @@ export class FileRewriter {
     this.componentExports();
     this.imports();
     this.helperModules();
+    this.packaged = packageFunctions(this.a, this.sf).filter(({ at }) => !this.e.consumed(at.getStart(this.sf), at.end));
     // (The imports it removes are statements too.)
     this.separate(this.sf);
     if (!this.e.size) return null;
@@ -1374,6 +1376,8 @@ export class FileRewriter {
     }
   }
 
+  /** The Convex functions of packages that the output still exports (package-functions.ts). */
+  packaged: readonly Packaged[] = [];
   /** What is used of a whole module by its name, and no edit replaced: `H.getAll`, `H["getAll"]`, `const { getAll } = H`. No `name`: all of it goes on. */
   private takenOf(name: ts.Identifier, seen = new Set<ts.Node>()): Taken[] {
     if (seen.has(name)) return [];

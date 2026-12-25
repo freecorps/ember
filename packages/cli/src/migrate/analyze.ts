@@ -1549,6 +1549,13 @@ export class Analysis {
     if (f && !f.message.endsWith(text)) f.message += text;
     return !!f;
   }
+  /** Whether something in `e` has an item that says that a handler was not found. */
+  isUnread(e: ts.Expression): boolean {
+    return this.findings.some((x) => {
+      const n = x.code === "unread-handler" ? this.nodeOf.get(x) : undefined;
+      return !!n && n.getSourceFile() === e.getSourceFile() && n.pos >= e.pos && n.end <= e.end;
+    });
+  }
   /** Drops the findings about code the output only has in a comment: inside a key of `gone` and outside its value. */
   forget(gone: ReadonlyMap<ts.Node, ts.Node | undefined>): void {
     if (!gone.size) return;
