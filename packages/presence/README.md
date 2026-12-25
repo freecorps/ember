@@ -33,8 +33,8 @@ export default defineApp({
 ```
 
 `authorize(identity, { name, param, shard })` is **synchronous and pure** (no I/O, no `ctx`): it runs with the socket's
-verified identity on every join, and again when the socket's identity changes (`auth`), so a user who is no longer
-allowed leaves the room. Only `true` lets a socket in; a throw refuses.
+verified identity on every join, and again when the socket's identity changes or its token is renewed (`auth`), so a
+user who is no longer allowed leaves the room. Only `true` lets a socket in; a throw refuses.
 
 ## React
 
