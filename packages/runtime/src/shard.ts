@@ -99,7 +99,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
+import { heldBack, renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -114,7 +114,6 @@ import {
   indexEnv,
   indexOverlay,
   isValidShardName,
-  replicasLayoutOf,
   type ActionJobMessage,
   type ActionQueue,
   type AppSyncRead,
@@ -149,6 +148,7 @@ import { INDEX_BUILD_MARK } from "./index-budget.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
+import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures, sweepFailed } from "./pull-failures.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
@@ -170,7 +170,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
+import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, layoutOf, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer, type PullApplyOutcome } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
 import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
@@ -1221,7 +1221,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
     const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
     return identity ? outsideIdentity(identity) : null;
-  }, () => [...this.attachments.values()].map((a) => a.token));
+  }, () => [...this.attachments.values()].map((a) => a.token), (token, renewal) => this.cfg.auth?.shardOf?.(token, renewal));
   /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
   private readonly renewingEarly = new Set<string>();
   /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
@@ -1339,6 +1339,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private publisherMemo: Publisher | null | undefined;
   /** A target's puller of the pull layout (replicated-pull.ts): undefined until the name is known. */
   private pullerMemo: Puller | null | undefined;
+  private pullFailures: PullFailures | null = null;
   /** In the pull layout, whether `_ember_bcast_targets` still holds push rows to delete in pages (undefined: unknown). */
   private pushRowsLeft: boolean | undefined;
   /** Query functions a live subscription ran with a replicated read (`pull_fns` meta): a dormant one counts (D-55). */
@@ -2668,7 +2669,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const t = REPLICAS_TEST_FLAG ? replicasTest : {};
     this.publisherMemo =
       bucket && (this.replicasLayout !== null || layoutCommitted(this.driver))
-        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined, pushRowsLeft: () => (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0) })
+        ? new Publisher({ bucket, db: this.driver, manifest: () => this.cfg.schema.manifest, hourly: () => sweepFailed(bucket, Date.now()), graceMs: t.graceMs, debounceMs: t.debounceMs, maxRows: t.maxRows, beforeHeadPut: t.beforeHeadPut ? async () => t.beforeHeadPut?.() : undefined, pushRowsLeft: () => (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0) })
         : null;
     // The floor broken (§11.2): a committed layout deployed without the bucket publishes nothing, and push's targets are
     // gone. `ember deploy` refuses this; a Worker uploaded by other means says so on every boot of global:main.
@@ -2676,9 +2677,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.publisherMemo;
   }
 
-  /** `EMBER_REPLICAS_LAYOUT` (D-73); the `replicas` test project's build defaults it to `"pull"` (`replicasTest.layout`). */
   private get replicasLayout(): "pull" | "migrating" | null {
-    return replicasLayoutOf(this.env) ?? (REPLICAS_TEST_FLAG ? (replicasTest.layout === undefined ? "pull" : replicasTest.layout) : null);
+    return layoutOf(this.env);
   }
 
   /**
@@ -2705,6 +2705,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const bucket = (this.env as EmberEnv).EMBER_REPLICAS;
     const group = this.pullGroup;
     const t = REPLICAS_TEST_FLAG ? replicasTest : {};
+    const failures = (this.pullFailures = bucket
+      ? new PullFailures({
+          shard: this.shardName,
+          code: `${deployVersionId(this.env) ?? ""}:${this.cfg.schema.manifest.version}`,
+          bucket: t.pullBucket ? t.pullBucket(bucket) : bucket,
+          read: () => this.getMeta(PULL_FAIL_META),
+          write: (v) => (v === null ? this.deleteMeta(PULL_FAIL_META) : this.setMeta(PULL_FAIL_META, v)),
+          sync: () => this.ctx.storage.sync(),
+        })
+      : null);
     this.pullerMemo =
       bucket && group
         ? new Puller({
@@ -2718,6 +2728,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               console.error("ember: replicated tables: a pull failed (keeping the copy, retrying with backoff)", e);
               if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) });
             },
+            // (One that refuses its schema applies nothing: that has its own report, and its own end.)
+            failures: () => (this.refused ? null : failures),
             now: t.pullNow, // (the test clock of when it was made: its alarms still run after a test took the clock away)
             staleness: t.staleness,
             headTtl: t.headTtl,
@@ -8194,7 +8206,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const server = pair[1];
     const sid = crypto.randomUUID();
     if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
-    this.ctx.acceptWebSocket(server, [`sid:${sid}`]);
+    // The client's address goes with the socket as a tag, which a hibernation keeps: the auth hook counts by it (`EmberAuthVerifyOptions.client`).
+    const from = request.headers.get("cf-connecting-ip");
+    this.ctx.acceptWebSocket(server, [`sid:${sid}`, ...(from && from.length <= 64 ? [`ip:${from}`] : [])]);
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -8360,7 +8374,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
-          const v = await this.verifyToken(msg.token);
+          const v = await this.verifyToken(msg.token, ws);
           if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
@@ -8477,7 +8491,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // `token: null` = sign out: the socket continues anonymously.
         let identity: Identity | null = null;
         if (msg.token !== null) {
-          const v = await this.verifyToken(msg.token);
+          const v = await this.verifyToken(msg.token, ws);
           if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
@@ -8748,17 +8762,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * it (#217 b4: the refusal says so, and the client asks for a fresh token); `unavailable` when it could not be checked
    * (the hook threw), which says nothing about the token (#424).
    */
-  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
+  private async verifyToken(token: string, ws: WebSocket): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
     try {
-      const verified = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
+      const client = this.ctx.getTags(ws).find((t) => t.startsWith("ip:"))?.slice(3);
+      const verified = (await hook.verify(token, { waitUntil: this.waitUntil, ...(client ? { client } : {}) })) ?? null;
       const identity = verified && outsideIdentity(verified);
       if (isExpired(identity)) return { identity: null, revoked: false };
       if (this.isRevoked(identity)) return { identity: null, revoked: true };
       return { identity: identity && kept(identity), revoked: false };
     } catch (e) {
-      console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
+      // (One that the hook holds back is as many as its client sends.)
+      if (heldBack(e) === null) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
       return { identity: null, revoked: false, unavailable: true };
     }
   }
@@ -9940,6 +9956,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // this instance scheduled it.
         const pending = this.getMeta("restore_pending");
         if (pending !== null && pending !== this.restoring) this.deleteMeta("restore_pending");
+        // What it brings back of its failed pulls is over, and the object that tells of them may be there (#812).
+        if (this.pullGroup) this.setMeta(PULL_FAIL_META, PULL_FAIL_AFTER_RESTORE);
+        this.pullFailures?.reread();
         for (const r of info.rows) {
           // The restored database has the rows up to its bookmark, and the boot after the restore may have recorded
           // one of its own (`deploy:<v>`) under the id a later row had. A row is already there only when its bookmark
