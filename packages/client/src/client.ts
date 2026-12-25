@@ -970,7 +970,7 @@ export class EmberClient {
     release: (shard) => this.release(shard),
     ready: (shard) => {
       const c = this.conns.get(shard);
-      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true } : null;
+      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) } : null;
     },
     send: (shard, m) => {
       const c = this.conns.get(shard);
@@ -1325,6 +1325,7 @@ export class EmberClient {
     this.authFetcher = fetcher;
     this.answeredAs = undefined;
     this.authGen++;
+    const tellChannels = this.chans.pause();
     if (replaced) this.storedCurrent = false;
     // Listener-free subscriptions waiting out `unsubscribeGraceMs` hold the previous identity's value: a listener of
     // the new one must not be handed it (offline nothing would replace it). They end now, timers and all.
@@ -1362,6 +1363,7 @@ export class EmberClient {
     }
     // Local values read for the previous identity leave the screen; read again once the new one is known.
     if (replaced) this.rereadLocal();
+    tellChannels();
     void this.reauthAll();
     // Nothing waits for the source before: it may never answer, and its answer is nobody's here.
     for (const end of this.sourceReplaced) end();
@@ -1791,6 +1793,7 @@ export class EmberClient {
     } else if (this.foreign(conn)) {
       // The new source's token is the one it has.
       conn.authGen = this.authGen;
+      this.chans.onAuth(conn.shard);
       this.sendRefused(conn);
     }
   }
@@ -1830,6 +1833,8 @@ export class EmberClient {
     // says that the shard ran the `auth`. (From nobody they stay: the shard sends their new values itself.)
     const subs = kept || was === null ? [] : this.takeSubs(conn);
     const change = !kept && token !== null;
+    // Who may read a channel may depend on any claim: another org of the same user is someone else to it.
+    const other = !kept || (renewal && accessKey(conn.lastToken ?? null) !== accessKey(token));
     conn.fence = change && (was !== null || conn.unsure) ? this.marker(conn) : undefined;
     // Signed out first: whatever the shard then says of the token, the socket is not the user before's any more.
     const out = change && was !== null;
@@ -1847,8 +1852,8 @@ export class EmberClient {
     conn.proof = renewal && this.options.retryRefusedAuth ? [this.marker(conn), token] : undefined;
     // (A tab's socket through its leader closes itself instead, for another user's.)
     if (gen !== conn.gen) return;
-    // Channels the shard refused (another identity may be let in) try again after it.
-    this.chans.onAuth(conn.shard, out);
+    // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused).
+    this.chans.onAuth(conn.shard, other);
     for (const sub of subs) this.sendSub(conn, sub);
     // Subscriptions refused as expired while no fresh token was available: they run under this `auth` (a fresh token,
     // or signed out: no token never expires; a later sign-in re-evaluates them like every registered subscription).
@@ -4407,8 +4412,9 @@ export class EmberClient {
   private onMessage(conn: Conn, m: ServerMessage): void {
     // Feature "ephemeral": channel frames (and an `err` about a channel).
     // `onMessage` takes every one of these (also for a channel this client no longer has); only an `err` without `ch`
-    // goes on to the switch.
-    if ((m.t === "joined" || m.t === "members" || m.t === "msg" || m.t === "left" || m.t === "published" || (m.t === "err" && m.ch !== undefined)) && this.chans.onMessage(conn.shard, m)) return;
+    // goes on to the switch. While the socket runs as the user before (`foreign`) they are nobody's here: the channels
+    // join again as who comes next.
+    if ((m.t === "joined" || m.t === "members" || m.t === "msg" || m.t === "left" || m.t === "published" || (m.t === "err" && m.ch !== undefined)) && (this.foreign(conn) || this.chans.onMessage(conn.shard, m))) return;
     if ("qid" in m && m.qid !== undefined && this.answered(conn, String(m.qid), m.t === "snap")) return;
     switch (m.t) {
       case "ready":

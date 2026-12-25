@@ -2,9 +2,12 @@
  * Ephemeral channels on the client (feature "ephemeral", contracts.md): `client.channel(name, { shard, state })` joins
  * a room of the shard's sockets. Messages are broadcast in memory by the shard (no row, no version): nothing is
  * persisted, replayed or queued here. A message published while the channel is not joined is dropped (`publish`
- * returns false). The channel is joined again on every new socket (and after an identity change that let it in), with
+ * returns false). The channel is joined again on every new socket and whenever the socket's identity changes, with
  * its last state; the member list is the shard's (one member per socket: tabs sharing a socket with `multiTab` share
  * one member).
+ *
+ * The socket runs as whoever the shard was last told. From `setAuth` until the new source's token is on it, that is still
+ * the user before: nothing is joined or published, and nothing that arrives is taken (`pause`, `ChannelHost.ready`).
  */
 import { EmberError } from "./errors.ts";
 import type { ClientMessage, ServerMessage } from "./protocol.ts";
@@ -27,7 +30,7 @@ export interface ChannelMessage<T = unknown> {
 }
 
 /**
- * - `connecting`: no socket yet, or waiting for `joined`.
+ * - `connecting`: no socket yet, or waiting for `joined` (or for the token of a source given to `setAuth`).
  * - `joined`: in; messages flow.
  * - `refused`: the shard did not let it in (`error()` says why: `channel_denied`, `auth_expired`, …). Tried again on the
  *   next socket and after an identity change.
@@ -73,8 +76,11 @@ export interface ChannelHost {
   ensure(shard: string): void;
   /** Nothing of the shard is wanted any more (it may close after the idle timeout). */
   release(shard: string): void;
-  /** `ready` (with whether the shard speaks "ephemeral"), or null while there is no ready socket. */
-  ready(shard: string): { ephemeral: boolean } | null;
+  /**
+   * `ready` (with whether the shard speaks "ephemeral"), or null while there is no ready socket. `foreign`: the token
+   * source was replaced, and the socket does not run with the new one's token yet.
+   */
+  ready(shard: string): { ephemeral: boolean; foreign: boolean } | null;
   send(shard: string, m: ClientMessage): void;
   report(e: EmberError, shard: string): void;
   /** The first channel of the shard is joined now: its socket must start sending often enough for the shard's TTL. */
@@ -96,13 +102,13 @@ interface Entry {
   self: string | null;
   byId: Map<string, { id: string; user: string | null; state: unknown }>;
   members: readonly ChannelMember[];
+  /** `members` when the token source was last replaced: not for a handle opened since. */
+  before: readonly ChannelMember[];
   listeners: Set<(m: ChannelMessage) => void>;
   watchers: Set<() => void>;
   retry: ReturnType<typeof setTimeout> | null;
   /** `Channels.gen` when its last `join` went out, until a `joined` answers (null: none waits). */
   sentGen: number | null;
-  /** Asked again after a sign-out (`onAuth`): a `left` that comes first is about nobody. */
-  kicked?: boolean;
 }
 
 const EMPTY: readonly ChannelMember[] = Object.freeze([]);
@@ -124,6 +130,11 @@ export class Channels {
   private gen = 0;
   /** `ref` of the next `join`: its answer (`joined`, `left`, `err`) carries it. */
   private nextRef = 0;
+  /**
+   * By shard, the first `ref` sent since its socket was told to run as someone else. A channel waiting to be in takes no
+   * answer to an earlier one, nor one without a `ref`: they are about the identity before.
+   */
+  private readonly floors = new Map<string, number>();
 
   constructor(private readonly host: ChannelHost) {}
 
@@ -143,7 +154,7 @@ export class Channels {
     const key = `${shard}\u0000${name}`;
     let e = this.entries.get(key);
     if (!e) {
-      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, self: null, byId: new Map(), members: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, sentGen: null };
+      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, sentGen: null };
       this.entries.set(key, e);
       let set = this.byShard.get(shard);
       if (!set) this.byShard.set(shard, (set = new Set()));
@@ -152,6 +163,7 @@ export class Channels {
     e.handles++;
     if (opts.state !== undefined) e.state = { v: opts.state };
     const entry = e;
+    const { before } = e;
     const mine = { listeners: new Set<(m: ChannelMessage) => void>(), watchers: new Set<() => void>(), left: false };
     this.host.ensure(shard);
     if (entry.handles === 1 || opts.state !== undefined) this.sendJoin(entry);
@@ -160,10 +172,11 @@ export class Channels {
       shard,
       status: () => (mine.left ? "closed" : entry.status),
       error: () => entry.error,
-      members: () => (mine.left ? EMPTY : entry.members) as readonly ChannelMember<S>[],
+      members: () => (mine.left || entry.members === before ? EMPTY : entry.members) as readonly ChannelMember<S>[],
       // Only while joined: after the socket dropped, the id was the previous socket's (the next one gets another).
       self: () => (mine.left || entry.status !== "joined" ? null : entry.self),
       publish: (data: T) => {
+        // (Never `joined` on a socket that runs as the user before: `pause`, `onAuth`.)
         if (mine.left || entry.status !== "joined" || !this.host.ready(shard)?.ephemeral) return false;
         this.host.send(shard, { t: "pub", ch: name, data });
         return true;
@@ -229,6 +242,8 @@ export class Channels {
     const r = this.host.ready(e.shard);
     if (!r) return;
     if (!r.ephemeral) return this.unsupported(e);
+    // It would go out as the user before: `onAuth` sends it.
+    if (r.foreign) return;
     const ref = this.nextRef++;
     this.host.send(e.shard, e.state ? { t: "join", ch: e.name, state: e.state.v, ref } : { t: "join", ch: e.name, ref });
     e.asked = { ref, state: e.state };
@@ -255,8 +270,9 @@ export class Channels {
     if (e.retry) return;
     e.retry = setTimeout(() => {
       e.retry = null;
-      if (this.entries.get(`${e.shard}\u0000${e.name}`) !== e || e.status !== "refused") return;
-      // No socket now: `onReady` joins on the next one, unless this entry is refused again by then.
+      if (this.entries.get(`${e.shard}\u0000${e.name}`) !== e || e.status === "joined" || e.asked) return;
+      // No socket now: `onReady` joins on the next one, unless this entry is refused again by then. (One that still runs as
+      // the user before: `onAuth` joins.)
       if (!this.host.ready(e.shard)) return this.retryLater(e);
       this.sendJoin(e);
     }, 1_000);
@@ -284,21 +300,22 @@ export class Channels {
     e.members = Object.freeze([...e.byId.values()].map((m) => Object.freeze({ id: m.id, user: m.user, state: m.state, self: m.id === self })));
   }
 
-  /** The shard's socket said `ready`: every channel of it joins (again). */
+  /** The shard's socket said `ready`: every channel of it joins (again), but one that did since (`onAuth`). */
   onReady(shard: string): void {
     const ephemeral = this.host.ready(shard)?.ephemeral === true;
     for (const e of this.byShard.get(shard) ?? []) {
       // `unsupported` stays only on a socket that does not speak "ephemeral" either: one that does gets the join.
       if (e.status !== "unsupported" || ephemeral) e.status = "connecting";
-      e.asked = null;
-      this.sendJoin(e);
+      if (!e.asked) this.sendJoin(e);
       this.notify(e);
     }
   }
 
   /** The socket is gone: joined again on the next one. The member list stays until then. */
   onGone(shard: string): void {
+    this.floors.delete(shard);
     for (const e of this.byShard.get(shard) ?? []) {
+      e.asked = null;
       if (e.status === "joined") {
         e.status = "connecting";
         this.notify(e);
@@ -307,16 +324,46 @@ export class Channels {
   }
 
   /**
-   * An `auth` went out (another identity, a fresh token): refused channels try again under it, and a refusal of a join
-   * still waiting for its answer (sent under the identity before) is tried again when it comes. `out`: signed out just
-   * before it, so the shard may have put the member out as nobody: joined ones ask again too.
+   * The token source was replaced (`setAuth`): no channel is joined until its token is on the socket (`onAuth`). The
+   * handles there are keep the member list until then, as it may be the same user's. Returns what tells them.
    */
-  onAuth(shard: string, out = false): void {
-    this.gen++;
-    for (const e of this.byShard.get(shard) ?? []) {
-      e.kicked = out && e.status === "joined";
-      if (e.status === "refused" || e.kicked) this.sendJoin(e);
+  pause(): () => void {
+    const out: Entry[] = [];
+    for (const e of this.entries.values()) {
+      e.before = e.members;
+      e.asked = null;
+      if (e.status !== "joined") continue;
+      e.status = "connecting";
+      out.push(e);
     }
+    return () => out.forEach((e) => this.notify(e));
+  }
+
+  /**
+   * The socket runs with the token of now: an `auth` went out, or the one it had is the new source's too. Refused channels
+   * try again, those that waited for it (`pause`) join, and a refusal of a join still waiting for its answer is tried
+   * again when it comes. `other`: it runs as someone else (or nobody) from this `auth` on. Every channel joins again, and
+   * what the shard sent before it ran the `auth` is not taken: it may be for the user before only.
+   */
+  onAuth(shard: string, other = false): void {
+    this.gen++;
+    if (other) this.floors.set(shard, this.nextRef);
+    for (const e of this.byShard.get(shard) ?? []) {
+      if (e.status === "unsupported") continue;
+      if (other) {
+        if (e.status === "joined") e.status = "connecting";
+        e.byId.clear();
+        e.members = EMPTY;
+        this.sendJoin(e);
+        this.notify(e);
+      } else if (e.status === "refused" || (e.status === "connecting" && !e.asked)) this.sendJoin(e);
+    }
+  }
+
+  /** An answer about the identity before (`floors`): a channel that is not in has asked again since. */
+  private stale(e: Entry, ref: number | undefined): boolean {
+    const floor = this.floors.get(e.shard);
+    return e.status !== "joined" && floor !== undefined && (ref === undefined || ref < floor);
   }
 
   /**
@@ -341,10 +388,9 @@ export class Channels {
       case "joined": {
         const e = this.entries.get(`${shard}\u0000${m.ch}`);
         // `unsupported`: the shard's `ready` did not speak "ephemeral" (a stray frame does not make it joined).
-        if (!e || e.status === "unsupported") return true;
+        if (!e || e.status === "unsupported" || this.stale(e, m.ref)) return true;
         const first = !this.joined(shard);
         e.sentGen = null;
-        if (m.ref !== undefined) e.kicked = false;
         if (m.ref !== undefined && e.asked?.ref === m.ref) e.asked = null;
         e.status = "joined";
         e.error = null;
@@ -383,14 +429,10 @@ export class Channels {
       }
       case "left": {
         const e = this.entries.get(`${shard}\u0000${m.ch}`);
-        if (!e || e.status === "unsupported") return true;
+        if (!e || e.status === "unsupported" || this.stale(e, m.ref)) return true;
         if (e.sentGen !== null && e.sentGen < this.gen) {
-          // The join went out before the last `auth`: refused as the identity before it. Again, as the one now.
+          // The join went out before the last `auth`: refused with the token before it. Again, with the one now.
           this.sendJoin(e);
-          return true;
-        }
-        if (e.kicked) {
-          e.kicked = false;
           return true;
         }
         e.sentGen = null;
@@ -412,11 +454,16 @@ export class Channels {
       case "err": {
         if (m.ch === undefined) return false;
         const e = this.entries.get(`${shard}\u0000${m.ch}`);
-        if (!e) return true;
+        if (!e || this.stale(e, m.ref)) return true;
         // A refused update of a member that stays in: it keeps the state the shard holds.
-        this.refused(e, m.ref, m.code);
+        const reverted = this.refused(e, m.ref, m.code);
         e.error = new EmberError(m.code, m.message);
         this.notify(e);
+        // It asked to be in again (`onAuth`) and still waits for its `joined`: as after a `left`.
+        if (e.status === "connecting" && !e.asked) {
+          if (reverted) this.sendJoin(e);
+          else if (m.code === "rate_limited") this.retryLater(e);
+        }
         return true;
       }
       default:
