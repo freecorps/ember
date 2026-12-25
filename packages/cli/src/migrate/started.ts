@@ -36,7 +36,7 @@ import { LeftUnderWay } from "./left.ts";
 import type { Other } from "./one-load.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { Races } from "./races.ts";
-import { clash, Database, isCounting, type SharedRow, type Touches } from "./touches.ts";
+import { type Claims, clash, Database, isCounting, type SharedRow, type Touches } from "./touches.ts";
 
 /** Why a function stays async: `verb` and `klass.why` are the sentence ("uses `p` ..."). */
 export interface Started {
@@ -108,6 +108,11 @@ const whoFirst = ({ why, so }: Other): string => `what each gets from one cache 
 export class StartedCalls {
   private readonly a: Analysis;
   private readonly db: Database;
+  /**
+   * The same, which also follows a function that a helper is given and calls: for what the items of a list do, and the elements of a
+   * `Promise.all` whose failure is caught (held.ts `planRunAll`).
+   */
+  private readonly following: Database;
   private readonly left: LeftUnderWay;
   private readonly found = new Map<FnNode, Started[]>();
   /** The sets that two calls of a list add to. */
@@ -129,6 +134,7 @@ export class StartedCalls {
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
+    this.following = new Database(a, true);
     this.left = new LeftUnderWay(a, this.db);
     this.races = new Races(a, this.db);
     this.awaits = new Awaits(a, new Set());
@@ -582,7 +588,9 @@ export class StartedCalls {
     if (!each.body) return false;
     if (!this.db.isOneTurn(each)) {
       const list = this.listOf(n);
-      const does = this.db.among(each, list);
+      // (Known less by the first: `fits(rule, (r) => r.of === row.of)`, whose function runs what `fits` calls.)
+      const known = this.db.among(each, list);
+      const does = known.clash ? this.following.among(each, list) : known;
       if (does.clash || (does.given && !list)) {
         this.add(root, n, "calls", `\`${norm(n, 60)}\`, of which an item reads or changes what another one changes: in Convex they go on by turns, one step at each \`await\`, and once synchronous each ends before the next begins, which may read something else. Do them in turn, \`for (const x of ...) await ...\`, or keep what each needs in a variable of its own`, n);
         return true;
@@ -748,14 +756,18 @@ export class StartedCalls {
     const body = isFnNode(fn) ? fn.body : undefined;
     return [...ends, ...this.readsAfter(n, body)].some((x) => isIn(n, x) || (!!body && around(x).fn === fn && around(x).tried === tried && x.pos >= n.end && !this.between(n, x, body)));
   }
-  /** What `n` changes that it did not make itself. */
+  /** What an element of a `Promise.all` whose failure is caught changes that it did not make itself. */
   changesOf(n: ts.Node): Iterable<ts.Node | string> {
-    return this.db.of(n).changes.keys();
+    return this.following.of(n).changes.keys();
   }
   /** What `n` runs of which it is not known what it does: the first such place, to name. */
-  unknownIn(n: ts.Node): string {
-    const at = this.db.of(isFnNode(n) ? (n.body ?? n) : n).unknown;
+  unknownIn(n: ts.Node, db: Database = this.db): string {
+    const at = db.of(isFnNode(n) ? (n.body ?? n) : n).unknown;
     return at ? `\`${norm(at, 50)}\` (${this.a.where(at)})` : "";
+  }
+  /** The same of an element of a `Promise.all` whose failure is caught. */
+  unknownInCaught(n: ts.Node): string {
+    return this.unknownIn(n, this.following);
   }
   /** What `n` changes, as an item says it: the place that is not known, a table, a variable. */
   private what(n: ts.Node, does = this.db.of(n)): string {
@@ -767,20 +779,23 @@ export class StartedCalls {
     return table !== undefined ? ` (it writes \`${table}\`)` : d && typeof d !== "string" ? ` (\`${norm(d, 50)}\`, ${this.a.where(d)})` : "";
   }
   addsOnly(n: ts.Node): boolean {
-    return this.db.addsOnly(n);
+    return this.following.addsOnly(n);
   }
   /** The one function that `callee` calls, when nothing in the app puts another in its place. */
   only(callee: ts.Expression): FnNode | undefined {
     return this.db.only(callee);
   }
-  leavesCtx(n: ts.Node): boolean {
-    return this.db.leavesCtx(n);
+  claimsOf(n: ts.Node): Claims | undefined {
+    return this.following.claimsOf(n);
   }
-  keepsCtx(n: ts.Node): ts.Node | undefined {
-    return this.db.keepsCtx(n);
+  leavesCtx(n: ts.Node, claims?: Claims): boolean {
+    return this.following.leavesCtx(n, claims);
+  }
+  keepsCtx(n: ts.Node, claims?: Claims): ts.Node | undefined {
+    return this.following.keepsCtx(n, claims);
   }
   ofPackage(n: ts.Node): ts.Node | undefined {
-    return this.db.ofPackage(n);
+    return this.following.ofPackage(n);
   }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {

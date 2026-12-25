@@ -1,0 +1,273 @@
+// A trigger that queues work once for a transaction, and a mutation that goes on after a write that failed (`ember migrate
+// convex`, #245): what it marks as queued is on the ctx, by an object of the app's own builder (src/migrate/claims.ts). With the
+// types of convex and convex-helpers. The forms without them are in test/migrate-touches.test.ts.
+import { describe, expect, it } from "vitest";
+import { app, compare, HEAD, holes } from "./migrate-app.ts";
+
+const FILES = {
+  "schema.ts": `import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+const row = { shelf: v.id("shelves"), name: v.string(), seen: v.optional(v.number()) };
+export default defineSchema({ shelves: defineTable({ isOpen: v.boolean() }), books: defineTable(row), loans: defineTable(row), jobs: defineTable({ shelf: v.id("shelves"), of: v.string() }).index("by_of", ["of"]) });
+`,
+  "print.ts": `export function print(value: unknown): string {
+  const text = JSON.stringify(value) ?? "";
+  let sum = 7;
+  for (let i = 0; i < text.length; i += 1) sum = Math.imul(sum ^ text.charCodeAt(i), 16777619);
+  return \`\${(sum >>> 0).toString(36)}:\${text.length}\`;
+}
+`,
+  // (Printed too, and no row.)
+  "lists.ts": `import type { QueryCtx } from "./_generated/server";
+import { print } from "./print";
+export async function listOf(ctx: QueryCtx) { const books = await ctx.db.query("books").collect(); const names = new Set(books.map((b) => b.name)); const all = { first: books[0]?.name, n: books.length }; return print({ ...all, names: [...names].sort() }); }
+`,
+};
+/** Each has a `Proxy` of what is on a ctx, and never of a row. */
+const PROXIES: Record<string, string> = {
+  "reads.ts": `import { query, type QueryCtx } from "./_generated/server";
+export function counted(db: QueryCtx["db"]) {
+  let reads = 0;
+  let inner: object | undefined;
+  const wrap = <R extends object>(reader: R): R =>
+    new Proxy(reader, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown;
+        if (key === "query") return (...args: unknown[]) => { reads += 1; return (value as (...y: unknown[]) => unknown).apply(target, args); };
+        if (key === "system" && typeof value === "object" && value !== null) return (inner ??= wrap(value));
+        return typeof value === "function" ? (value as (...y: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+  return { db: wrap(db), count: () => reads };
+}
+export const readsOf = query({ args: {}, handler: async (ctx) => { const c = counted(ctx.db); await c.db.query("books").collect(); return c.count(); } });
+`,
+  "writes.ts": `import { mutation, type MutationCtx } from "./_generated/server";
+export function watched(ctx: MutationCtx) {
+  const seen = { wrote: false, ctx };
+  const watch = <T extends object>(target: T, names: readonly string[]) =>
+    new Proxy(target, { get(inner, key, receiver) { const value: unknown = Reflect.get(inner, key, receiver); if (typeof value !== "function" || !names.includes(String(key))) return value; return (...args: unknown[]) => { seen.wrote = true; return Reflect.apply(value, inner, args) as unknown; }; } });
+  seen.ctx = { ...ctx, db: watch(ctx.db, ["insert"]), scheduler: watch(ctx.scheduler, ["runAfter"]) };
+  return seen;
+}
+export const wrote = mutation({ args: {}, handler: async (ctx) => { const s = watched(ctx); await s.ctx.db.query("books").collect(); return s.wrote; } });
+`,
+  "strict.ts": `import { mutation, type MutationCtx } from "./_generated/server";
+export function strict(db: MutationCtx["db"]): MutationCtx["db"] {
+  const patch = async (id: any, value: any) => await db.patch(id, { ...value });
+  return new Proxy(db, { get(target, key) { return key === "patch" ? patch : Reflect.get(target, key, target); } });
+}
+export const all = mutation({ args: {}, handler: async (ctx) => (await strict(ctx.db).query("books").collect()).length });
+`,
+};
+const ENQUEUE = `interface Run { queued: Set<string>; started: boolean }
+type Own = MutationCtx & { innerDb: MutationCtx["db"]; run: Run };
+interface Job { shelf: Id<"shelves">; of: string }
+async function enqueue(db: MutationCtx["db"], scheduler: MutationCtx["scheduler"], job: Job, run: Run) {
+  if (run.queued.has(job.of)) return;
+  run.queued.add(job.of);
+  await db.insert("jobs", job);
+  if (run.started) return;
+  run.started = true;
+  await scheduler.runAfter(0, sort, {});
+}
+`.replace(/job\.of\)\) return/, "of)) return").replace("add(job.of)", "add(of)").replace("  if (run.queued", "  const { of } = job;\n  if (run.queued");
+const QUEUE = `${ENQUEUE}async function queue(ctx: Own, job: Job) { await enqueue(ctx.innerDb, ctx.scheduler, job, ctx.run); }\n`;
+const ON_CTX = QUEUE.replace('db: MutationCtx["db"], scheduler: MutationCtx["scheduler"], job: Job, run: Run', "ctx: Own, job: Job").replace(/run\.(queued\.|started)/g, "ctx.run.$1").replace("await db.", "await ctx.innerDb.").replace("await scheduler.", "await ctx.scheduler.").replace("enqueue(ctx.innerDb, ctx.scheduler, job, ctx.run)", "enqueue(ctx, job)");
+const WORK = `const work = customMutation(mutation, { args: {}, input: async (ctx) => { const run: Run = { queued: new Set<string>(), started: false }; return { ctx: triggers.wrapDB({ ...ctx, run }), args: {} }; } });\n`;
+const EACH = `const LEFT_OUT: Partial<Record<Kept, readonly string[]>> = { books: ["seen"] };
+function shown(table: Kept, row: object) { const out = LEFT_OUT[table]; if (!out) return row; const copy: Record<string, unknown> = { ...row }; for (const k of out) delete copy[k]; return copy; }
+function follow<T extends Kept>(table: T) {
+  triggers.register(table, async (ctx, change) => {
+    const row = change.newDoc ?? change.oldDoc;
+    if (!row) return;
+    if (change.oldDoc && change.newDoc && print(shown(table, change.oldDoc)) === print(shown(table, change.newDoc))) return;
+    await queue(ctx, { shelf: row.shelf, of: \`\${table}:\${change.id}\` });
+  });
+}
+for (const table of KEPT) if (table !== "loans") follow(table);
+`;
+/** `queue` (with `run`, the object on the ctx) and `more` are what the triggers call, `each` registers them, and `after` runs once the failure is caught. */
+const shop = ({ queue = QUEUE, each = EACH, more = "", after = "await ctx.db.patch(shelf, { isOpen: true });", work = WORK, run = " & { run: Run }" } = {}) => `import { customMutation } from "convex-helpers/server/customFunctions";
+import { type Change, Triggers } from "convex-helpers/server/triggers";
+import { makeFunctionReference } from "convex/server";
+import { v } from "convex/values";
+import type { DataModel, Id } from "./_generated/dataModel";
+import { internalMutation, mutation, type MutationCtx } from "./_generated/server";
+import { print } from "./print";
+const KEPT = ["books", "loans"] as const;
+type Kept = (typeof KEPT)[number];
+const sort = makeFunctionReference<"mutation">("b:sorted");
+export const sorted = internalMutation({ args: {}, handler: async () => null });
+${queue}${more}const triggers = new Triggers<DataModel, MutationCtx${run}>();
+${work}${each}export const add = work({ args: { shelf: v.id("shelves"), names: v.array(v.string()) }, handler: async (ctx, { shelf, names }) => {
+  try { await Promise.all(names.map((name) => ctx.db.insert("books", { shelf, name }))); } catch (e) { console.error(e); }
+  ${after}
+  return null;
+} });
+`;
+let n = 0;
+/** What is said of the `Promise.all` of `add`, and whether it converts. */
+const add = async (b: string, more: Record<string, string> = {}) => {
+  const { r } = await app(`queue-${++n}`, b, { ...FILES, ...more }, true);
+  const [why, review] = ["async-handler", "run-all"].map((code) => r.findings.filter((f) => f.code === code && f.file === "b.ts").map((f) => f.message).join("\n"));
+  return { why: why!, review: review!, converts: r.outputs["b.ts"]!.includes("runAll(names.map("), all: r.findings };
+};
+
+describe("a `Promise.all` of writes whose triggers queue work once, by a mark on the ctx", () => {
+  it.each<[string, string, Record<string, string>?]>([
+    ["in an app with no `Proxy`", shop()],
+    ["in one that has them of its `db`, its `scheduler` and its readers", shop(), PROXIES],
+    ["of a helper that is given the ctx", shop({ queue: ON_CTX })],
+    ["where the code after the `catch` writes such a row too", shop({ after: 'await ctx.db.insert("books", { shelf, name: "last" });' })],
+  ])("converts, for a person to read: %s", async (_, b, more) => {
+    const { why, review, converts } = await add(b, more);
+    expect(why).toBe("");
+    expect(converts).toBe(true);
+    expect(review).toMatch(/and with what is done once done by them \(`if \((ctx\.)?run\.queued\.has\(of\)\) return;`, b\.ts:\d+\)$/);
+  }, 60_000);
+
+  it.each<[string, string]>([
+    ["asks for the flag", shop({ after: 'if (ctx.run.started) await ctx.db.patch(shelf, { isOpen: true });' })],
+    ["asks how many are queued", shop({ after: "if (ctx.run.queued.size) await ctx.db.patch(shelf, { isOpen: true });" })],
+    ["asks for one of them", shop({ after: 'if (ctx.run.queued.has("a")) await ctx.db.patch(shelf, { isOpen: true });' })],
+    ["does something else by the same flag", shop({ after: "if (!ctx.run.started) { ctx.run.started = true; await ctx.db.patch(shelf, { isOpen: true }); }" })],
+    ["marks one with no word of whether it was", shop({ after: 'ctx.run.queued.add("a");' })],
+    ["gives the object to a helper that reads it", shop({ more: "const many = (run: Run) => run.queued.size > 1;\n", after: "if (many(ctx.run)) await ctx.db.patch(shelf, { isOpen: true });" })],
+    ["gives the object back", shop({ after: "return [...ctx.run.queued];" })],
+    ["has the object by another name, from before", shop({ after: "if (kept.started) await ctx.db.patch(shelf, { isOpen: true });" }).replace("  try {", "  const kept = { ...ctx.run };\n  try {")],
+  ])("stays async where the code after the `catch` %s", async (_, b) => {
+    const { why, converts } = await add(b);
+    expect(why).toMatch(/an element marks on the ctx what it does once \(`if \(run\.queued\.has\(of\)\) return;`, b\.ts:\d+\), and .* may read what is on the ctx in another way/);
+    expect(converts).toBe(false);
+  }, 60_000);
+});
+
+const MOVED = `async function moved(ctx: { scheduler: MutationCtx["scheduler"] }, change: Change<DataModel, "books">) {
+  if (!change.newDoc || change.oldDoc?.name === change.newDoc.name) return;
+  await ctx.scheduler.runAfter(0, sort, { shelf: change.newDoc.shelf, id: change.id });
+}
+`;
+const jobs = (more: string, call = "await moved(ctx, change);") => shop({ queue: "", run: "", more, work: "const work = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: triggers.wrapDB(ctx), args: {} }) });\n", each: `triggers.register("books", async (ctx, change) => { ${call} });\n` });
+const LOGGED = "class Logged { constructor(private readonly own: MutationCtx[\"scheduler\"]) {} n = 0; get scheduler() { this.n++; return this.own; } }\n";
+describe("a job that a helper starts, which is given a part of the ctx by its type", () => {
+  it.each<[string, string, Record<string, string>?]>([
+    ["and has the ctx", jobs(MOVED)],
+    ["and has the ctx, in an app that puts a `Proxy` in the place of a scheduler", jobs(MOVED), PROXIES],
+    ["and has the scheduler of the ctx, in an object", jobs(MOVED, "await moved({ scheduler: ctx.scheduler }, change);")],
+  ])("is one as any: %s", async (_, b, more) => {
+    const { why, converts, all } = await add(b, more);
+    expect(why).toBe("");
+    expect(converts).toBe(true);
+    // (Where the app puts its own is an item, there.)
+    if (more) expect(all.filter((f) => f.code === "ctx-wrapper" && f.file === "writes.ts").map((f) => f.message)).toContainEqual(expect.stringContaining("The app puts its own `ctx.scheduler` here"));
+  }, 60_000);
+
+  it.each<[string, string]>([
+    ["a scheduler of the app's own", jobs(`${MOVED}const OWN = { ran: 0 };\nconst own = { runAfter: async () => { OWN.ran += 1; return "" as never; } } as unknown as MutationCtx["scheduler"];\n`, "await moved({ scheduler: own }, change);")],
+    ["an object of a class", jobs(`${MOVED}${LOGGED}`, "await moved(new Logged(ctx.scheduler), change);")],
+    ["what has no type", jobs(MOVED, "await moved(ctx, change); await moved((change as any).more, change);")],
+    ["a call that is not seen", jobs(`${MOVED}export const CALLS = new Map<string, typeof moved>([["moved", moved]]);\n`)],
+  ])("is not known where the helper may have %s", async (_, b) => {
+    const { why, converts } = await add(b);
+    expect(why).toMatch(/what an element changes is not known, by `(ctx\.scheduler\.runAfter|moved\()/);
+    expect(converts).toBe(false);
+  }, 60_000);
+});
+
+// The same triggers with no object on the ctx (one that asks for it is ported by hand), as they were written and converted.
+const TOLD = `import type { DataModel } from "./_generated/dataModel";
+import { print } from "./print";
+const KEPT = ["docs", "notes"] as const;
+type Kept = (typeof KEPT)[number];
+type Doc<T extends Kept> = DataModel[T]["document"];
+interface Rule { field: string; value: string; not?: boolean }
+type Part = Rule | { how: "all" | "one"; parts: Part[] };
+const isRule = (p: Part): p is Rule => "field" in p;
+function fits(part: Part, test: (rule: Rule) => boolean): boolean {
+  const judge = (how: "all" | "one", parts: Part[]): boolean => {
+    for (const p of parts) {
+      const ok = isRule(p) ? test(p) !== Boolean(p.not) : judge(p.how, p.parts);
+      if (how === "one" && ok) return true;
+      if (how === "all" && !ok) return false;
+    }
+    return how === "all";
+  };
+  return judge("all", [part]);
+}
+function walk(parts: readonly Part[], visit: (rule: Rule) => void) { for (const p of parts) if (isRule(p)) visit(p); else walk(p.parts, visit); }
+const partOf = (): Part => ({ how: "one", parts: [{ field: "body", value: "secret", not: true }, { how: "all", parts: [{ field: "at", value: "x" }] }] });
+const fieldsOf = (part: Part) => { const out: string[] = []; walk([part], (rule) => { out.push(rule.field); }); return out.join(); };
+const LEFT_OUT: Partial<Record<Kept, readonly string[]>> = { docs: ["at"] };
+function shown(table: Kept, row: object) { const out = LEFT_OUT[table]; if (!out) return row; const copy: Record<string, unknown> = { ...row }; for (const k of out) delete copy[k]; return copy; }
+function countOf<T extends Kept>(table: T, row: Doc<T>): string | null {
+  switch (table) {
+    case "docs": { const doc = row as unknown as Doc<"docs">; return doc.body === "none" ? null : \`docs:\${doc.body}\`; }
+    default: return null;
+  }
+}
+const triggers = new Triggers<DataModel, MutationCtx>();
+function follow(table: Kept) {
+  triggers.register(table, async (ctx, change) => {
+    const row = change.newDoc ?? change.oldDoc;
+    if (!row) return;
+    if (change.oldDoc && change.newDoc && print(shown(table, change.oldDoc)) === print(shown(table, change.newDoc))) return;
+    const counts = new Map<string, number>();
+    if (change.oldDoc) { const k = countOf(table, change.oldDoc); if (k) counts.set(k, (counts.get(k) ?? 0) - 1); }
+    if (change.newDoc) { const k = countOf(table, change.newDoc); if (k) counts.set(k, (counts.get(k) ?? 0) + 1); }
+    for (const [k, x] of counts) await ctx.db.insert("audit", { by: \`\${k}:\${x}\` });
+  });
+}
+for (const table of KEPT) follow(table);
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+`;
+const TELLS = (all: string, after = "") => `export const add = own({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => {
+  let failed = "";
+  try { await Promise.all(${all}.map(async (body) => { if (body === "bad") throw new Error("no " + body); await ctx.db.insert("docs", { body }); if (fits(partOf(), (rule) => rule.field === "body" && body === rule.value)) await ctx.db.insert("audit", { by: fieldsOf(partOf()) }); })); } catch (e) { failed = (e as Error).message; }
+  ${after}
+  return failed;
+} });
+`;
+describe("such triggers, as they were written and converted", () => {
+  it.each<[string, string, unknown]>([
+    ["all the writes are made", TELLS('["a", "none", "a"]'), ""],
+    // (What a function of Convex leaves running when it ends may write or not: this one reads for as long as they take.)
+    ["one fails, and the others stay", TELLS('["a", "bad", "b"]', "for (let i = 0; i < 30; i++) await ctx.db.get(id);"), "no bad"],
+    ["one fails, and a row is written after that", TELLS('["a", "bad"]', 'await ctx.db.patch(id, { body: "b" });'), "no bad"],
+    ["one fails, and a member that is left out is written after that", TELLS('["bad", "a"]', "await ctx.db.patch(id, { at: 5 });"), "no bad"],
+  ])("answer and write the same: %s", async (_, b, value) => {
+    const a = await app(`told-${++n}`, `${HEAD}${TOLD}${b}`, {
+      "schema.ts": `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ docs: defineTable({ body: v.string(), at: v.optional(v.number()) }), notes: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }) });\n`,
+      "print.ts": FILES["print.ts"],
+      "reads.ts": PROXIES["reads.ts"]!.replace('query("books")', 'query("docs")'),
+    });
+    expect(a.r.findings.filter((f) => f.file === "b.ts" && f.code === "async-handler").map((f) => f.message)).toEqual([]);
+    const out = await compare(a, [{ fn: "add", kind: "mutation" }]);
+    expect(out.add!.original).toEqual([{ value }, { value }]);
+    expect(holes(out)).toEqual({});
+    expect(out.add!.converted).toEqual([{ value }, { value }]);
+  }, 60_000);
+});
+
+describe("the items of a list that call a helper with a function", () => {
+  const each = (test: string) => `type Card = { body: string; parts: Card[] };
+const some = (card: Card, test: (c: Card) => boolean): boolean => test(card) || card.parts.some((c) => some(c, test));
+const cards: Card[] = [{ body: "a", parts: [{ body: "secret", parts: [] }] }, { body: "b", parts: [] }];
+export const add = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => {
+  const seen = { n: 0 };
+  await Promise.all(cards.map(async (card) => { const doc = await ctx.db.get(id); if (some(card, ${test})) await ctx.db.insert("audit", { by: card.body }); await ctx.db.insert("audit", { by: String(seen.n) }); }));
+  return "";
+} });
+`;
+  it("convert, where it changes nothing", async () => {
+    const a = await app(`told-${++n}`, `${HEAD}${each("(c) => c.body === doc!.body")}`, {});
+    expect(a.r.findings.filter((f) => f.code === "async-handler").map((f) => f.message)).toEqual([]);
+    const out = await compare(a, [{ fn: "add", kind: "mutation" }]);
+    expect(out.add!.original).toEqual([{ value: "" }, { value: "" }]);
+    expect(out.add!.converted).toEqual(out.add!.original);
+  }, 60_000);
+  it("stay async, where it changes what another reads", async () => {
+    const a = await app(`told-${++n}`, `${HEAD}${each("(c) => { seen.n += 1; return c.body === doc!.body; }")}`, {}, true);
+    expect(a.r.findings.filter((f) => f.code === "async-handler").map((f) => f.message)).toEqual([expect.stringContaining("of which an item reads or changes what another one changes")]);
+  }, 60_000);
+});

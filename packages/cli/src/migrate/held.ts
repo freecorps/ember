@@ -16,6 +16,7 @@ import { forEachDirect, inType, isAsync, isFnNode, isForOver, isNone, isSettle, 
 import { dbTable, dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
+import type { Claims } from "./touches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
 export interface Effects {
@@ -79,6 +80,8 @@ export interface RunAll {
   filled: Set<ts.VariableDeclaration>;
   /** The `catch` that may tell the order apart (what still ran in Convex, and which error came first): for a person to read. */
   review?: ts.Node;
+  /** Where an element asks whether something is done in this transaction, and marks it as done: for the same item. */
+  once?: ts.Node;
 }
 /** `const reads: Promise<Row>[] = []; if (a) reads.push(one(ctx)); reads.push(two(ctx)); await Promise.all(reads);` */
 export interface Filled {
@@ -1424,15 +1427,19 @@ export class Held {
       if (counts) return `an element changes \`${norm(counts, 40)}\` (line ${this.a.line(counts)}), which the ones still running in Convex had not changed yet when the failure was caught`;
     }
     let adds = false;
+    const claims = new Set<ts.Node>();
     for (const x of parts) {
-      const by = this.a.started.unknownIn(x);
+      const by = this.a.started.unknownInCaught(x);
       const does = isFnNode(x) ? x.body! : x;
       const known = [...this.a.started.changesOf(does)].filter((d) => typeof d === "string");
-      if (known.length && this.a.started.addsOnly(does)) adds = true;
+      const once = known.length ? this.a.started.claimsOf(does) : undefined;
+      if (once) for (const y of once) claims.add(y);
+      else if (known.length && this.a.started.addsOnly(does)) adds = true;
       else if (known.length) return `what an element changes is not known${by ? `, by ${by}` : ""}, and the ones still running in Convex had not changed it yet when the failure was caught`;
       const at = this.early(x);
       if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)}), which in Convex keeps the ones after it from starting. Make the function \`async\``;
     }
+    if (adds && claims.size) return `one element adds to a \`Set\` on the ctx, and another asks one there for what it is to do (${this.a.where([...claims][0]!)})`;
     const steps = rest.reads.size > 0 || rest.writes.size > 0;
     for (const c of [...this.catchers(n)]) {
       if (c.handed) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) is handed it, and may catch the failure where the analysis does not look`;
@@ -1441,7 +1448,14 @@ export class Held {
         const by = this.asksCtx(c);
         if (by) return `an element adds to a \`Set\` on the ctx, and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx: in Convex the ones still running had not added theirs yet`;
       }
-      if (adds) plan.review ??= c.node;
+      // (`if (run.queued.has(id)) return; run.queued.add(id);`: who comes to it next, in Convex, may have done it for one still running.)
+      if (claims.size) {
+        const by = this.asksCtx(c, claims);
+        const at = [...claims][0]!;
+        if (by) return `an element marks on the ctx what it does once (\`${norm(at, 40)}\`, ${this.a.where(at)}), and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx in another way: in Convex the ones still running had not marked theirs yet`;
+        plan.once ??= at;
+      }
+      if (adds || claims.size) plan.review ??= c.node;
       const next = steps && !plan.review ? c.after().reduce((e, x) => merge(e, x ? this.total(x) : { reads: new Set(["*"]), writes: new Set(["*"]) }), noEffects()) : undefined;
       if (next && (shared(rest.writes, new Set([...next.reads, ...next.writes])) ?? shared(rest.reads, next.writes)) !== undefined) plan.review ??= c.node;
       if (c.looks && (steps || parts.some((x) => this.throws(x)))) plan.review ??= c.node;
@@ -1451,16 +1465,16 @@ export class Held {
   /**
    * What may ask for what is on the ctx once the failure is caught: the code after it, up to the handler, or what gives it
    * another name there before (`const kept = [ctx.run.ids]`), anywhere in the functions it is written in. Nor may any of them
-   * run something of a package whose code is not known, before it or after.
+   * run something of a package whose code is not known, before it or after. `claims`: what the elements do once, which it may do too.
    */
-  private asksCtx(c: Catcher): ts.Node | undefined {
+  private asksCtx(c: Catcher, claims?: Claims): ts.Node | undefined {
     const { started } = this.a;
     const homes = new Set<ts.Node>();
     for (const x of [c.node, ...c.after()]) {
       if (!x) return c.node;
       const code = isFnNode(x) ? x.body! : x;
       if (x !== c.node) {
-        const at = started.leavesCtx(code) ? started.keepsCtx(code) : code;
+        const at = started.leavesCtx(code, claims) ? started.keepsCtx(code, claims) : code;
         if (at) return at;
       }
       let home: FnNode | undefined;
@@ -1469,7 +1483,7 @@ export class Held {
       homes.add(home);
     }
     for (const f of homes) {
-      const at = started.keepsCtx(f) ?? started.ofPackage(f);
+      const at = started.keepsCtx(f, claims) ?? started.ofPackage(f);
       if (at) return at;
     }
     return undefined;

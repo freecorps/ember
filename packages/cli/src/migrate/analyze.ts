@@ -3762,7 +3762,7 @@ export class Analysis {
             if (plan) {
               e.replace(n.getStart(sf), n.arguments[0].getStart(sf), `${imp("@freecorps/ember-server", "runAll")}(`);
               thunks.push([plan, e]);
-              if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)} and what the other elements write stays. In Convex the elements still running went on beside the code after the \`catch\`, in no order to rely on; \`runAll\` ends every one of them before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
+              if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)} and what the other elements write stays. In Convex the elements still running went on beside the code after the \`catch\`, in no order to rely on; \`runAll\` ends every one of them before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done${this.doneOnce(plan)}`);
               count("Promise.all with a caught failure → runAll");
             } else {
               // `Promise.all(cache.values())`: the values, in an array.
@@ -3788,7 +3788,7 @@ export class Analysis {
               count("syncValues added");
             }
             if (plan) {
-              if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)}: every element ends before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
+              if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)}: every element ends before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done${this.doneOnce(plan)}`);
               thunks.push([plan, e]);
               e.insert(n.end, ")");
             }
@@ -3839,6 +3839,10 @@ export class Analysis {
   /** What is checked when it runs, by the function it is in (the outermost one). */
   private readonly checks = new Map<Candidate, ts.Node[]>();
 
+  /** What an element does once in the transaction, by a mark on the ctx: in Convex the code after the `catch` may have done it in its place. */
+  private doneOnce(plan: RunAll): string {
+    return plan.once ? `, and with what is done once done by them (\`${norm(plan.once, 40)}\`, ${this.where(plan.once)})` : "";
+  }
   /** `runAll([() => a(ctx), ...xs.map((x) => () => b(ctx, x))])`: each element waits for its turn. */
   private runAllEdits(plan: RunAll, e: Edits): void {
     for (const x of plan.elements) e.prepend(x.getStart(), ts.isObjectLiteralExpression(x) ? "() => (" : "() => ");
