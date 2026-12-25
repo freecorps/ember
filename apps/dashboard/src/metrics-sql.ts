@@ -6,6 +6,8 @@
 //
 // Counts are weighted by `_sample_interval` (Analytics Engine's own sampling) times double5 (Ember's sample weight).
 
+import { redirected } from "@freecorps/ember-values";
+
 export interface FunctionStats {
   project: string;
   env: string;
@@ -464,11 +466,15 @@ export function parseJobHistory(body: { data?: Array<Record<string, unknown>> })
 
 /** Runs one Analytics Engine SQL statement. `fetchImpl` lets the dashboard Worker and tests inject fetch. */
 export async function analyticsSql(o: { accountId: string; token: string; sql: string; fetch?: typeof fetch }): Promise<{ data: Array<Record<string, unknown>>; rows: number }> {
-  const res = await (o.fetch ?? fetch)(`https://api.cloudflare.com/client/v4/accounts/${o.accountId}/analytics_engine/sql`, {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${o.accountId}/analytics_engine/sql`;
+  const res = await (o.fetch ?? fetch)(url, {
     method: "POST",
+    redirect: "manual", // the token goes to that address and nowhere else
     headers: { authorization: `Bearer ${o.token}` },
     body: o.sql,
   });
+  const why = redirected(res, url, !o.fetch, "the Cloudflare API");
+  if (why) throw new Error(`Analytics Engine SQL → ${why}`);
   const text = await res.text();
   if (!res.ok) throw new Error(`Analytics Engine SQL → ${res.status}: ${text.slice(0, 300)}`);
   const body = JSON.parse(text) as { data?: Array<Record<string, unknown>>; rows?: number };

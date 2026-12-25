@@ -84,6 +84,7 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
       target: "es2022",
       jsx: "automatic",
       minify: true,
+      conditions: ["@freecorps/ember-source", "module"],
       define: { "process.env.NODE_ENV": '"production"' },
       logLevel: "silent",
     });

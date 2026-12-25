@@ -5,6 +5,7 @@
 // sample migrate when they next wake.
 
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
+import { directFetch, Redirected } from "../direct-fetch.ts";
 
 /** `ShardStatus` of `@freecorps/ember-runtime` (redeclared: the CLI does not typecheck against workers types). */
 export interface ShardStatus {
@@ -56,7 +57,7 @@ const describe = (s: ShardStatus) =>
       : `backfilling ${s.staged.map((i) => `${i.table}.${i.index} (${Math.max(0, i.until - i.cursor)} rows left)`).join(", ")}`;
 
 export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
-  const doFetch = o.fetch ?? fetch;
+  const doFetch = directFetch(o.fetch);
   const sleep = o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const log = o.log ?? ((l: string) => console.log(l));
   const now = o.now ?? Date.now;
@@ -90,7 +91,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
         line = body.shards.map((s) => `${s.shard}: ${describe(s)}`).join("; ");
       }
     } catch (e) {
-      if (e instanceof MigrationRefusedError || (e instanceof Error && /EMBER_ADMIN_TOKEN/.test(e.message))) throw e;
+      if (e instanceof MigrationRefusedError || e instanceof Redirected || (e instanceof Error && /EMBER_ADMIN_TOKEN/.test(e.message))) throw e;
       line = `status endpoint unreachable (${(e as Error).message}); retrying`;
     }
     if (line !== last) log(`  ${line}`);

@@ -15,8 +15,10 @@ import {
   byteLength,
   sharedPushLimiter,
   deadlineSignal,
+  directFetch,
   fetchWithRetry,
   limitedFetch,
+  PushRedirected,
   mapLimit,
   resolveInterruptionLevel,
   resolveTtlSeconds,
@@ -253,9 +255,7 @@ interface Attempt {
  * tried once on the other host; when that works, its ticket says which `environment` it was.
  */
 export async function sendApns(messages: AddressedPushMessage[], o: ApnsOptions): Promise<PushTicket[]> {
-  const rawFetch = (o.fetch ?? globalThis.fetch)?.bind(globalThis);
-  if (!rawFetch) throw new Error("@freecorps/ember-push: no fetch available; pass options.fetch");
-  const fetchFn = limitedFetch(rawFetch, o.limiter ?? sharedPushLimiter);
+  const fetchFn = limitedFetch(directFetch(o.fetch, "APNs"), o.limiter ?? sharedPushLimiter);
   const now = o.now ?? Date.now;
   // This call's signings: its sends share one, other calls (requests) never wait on it.
   const signings: ApnsSignings = new Map();
@@ -319,6 +319,7 @@ export async function sendApns(messages: AddressedPushMessage[], o: ApnsOptions)
       // A bad .p8 (importSigningKey) is the configuration's fault, not the network's.
       const err = e as Error & { credentials?: boolean };
       if (err.credentials) return { token: m.to, status: "error", error: "InvalidCredentials", message: `APNs key: ${err.message}` };
+      if (e instanceof PushRedirected) return { token: m.to, status: "error", error: "RequestFailed", message: `APNs: ${e.message}`, ...(e.httpStatus ? { httpStatus: e.httpStatus } : {}) };
       return { token: m.to, status: "error", error: "RequestFailed", message: `APNs unreachable: ${err.message}` };
     }
     if (r.status === 200) {

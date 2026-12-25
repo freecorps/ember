@@ -2,6 +2,7 @@
 // the deployed Auth DO's status (`GET /api/_ember/auth/status`) says what a changed `claimsVersion` would do before
 // anything is uploaded. Warnings only: a bump is the app's call, the DO logs the same at its boot.
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
+import { directFetch } from "../direct-fetch.ts";
 
 /**
  * What `authRefreshOptions` of `@freecorps/ember-auth` answers for the config being deployed: `claimsRollout` in
@@ -65,7 +66,7 @@ export async function claimsVersionWarnings(o: { url: string; adminToken: string
   let body: Status;
   try {
     // The admin token goes only to https (http only to this machine) (CWE-319): a refused URL is a "not checked".
-    const r = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}`, ...(o.env ? { "x-ember-env": o.env } : {}) } });
+    const r = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}`, ...(o.env ? { "x-ember-env": o.env } : {}) } });
     body = (await r.json().catch(() => ({}))) as Status;
     if (!r.ok || !body.ok) return [`warning: auth claimsVersion not checked (GET /api/_ember/auth/status answered HTTP ${r.status})`];
   } catch (e) {

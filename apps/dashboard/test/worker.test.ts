@@ -115,6 +115,7 @@ describe("dashboard API", () => {
     const fetchImpl = (async (u: string, init: RequestInit) => {
       expect(String(u)).toBe("https://api.cloudflare.com/client/v4/accounts/acc/analytics_engine/sql");
       expect((init.headers as Record<string, string>).authorization).toBe("Bearer cf");
+      expect(init.redirect).toBe("manual");
       body = String(init.body);
       return new Response(JSON.stringify({ data: [{ project: "chat", env: "prod", fn: "m:send", kind: "mutation", timing: "rpc", calls: 10, errors: 1, p50: 2, p95: 9, rows_read: 50, rows_written: 20, bytes_out: 400 }], rows: 1 }));
     }) as typeof fetch;
@@ -129,6 +130,15 @@ describe("dashboard API", () => {
     // Real AE (platform E2E): IF() branches must share a type (Double), 0 would be refused with 422.
     expect(body).toContain("_sample_interval * double5, 0.0)");
     expect(r.totals).toBeUndefined();
+  });
+
+  it("functions: a redirect is an error that shows nothing of its answer or of its address", async () => {
+    const env: DashboardEnv = { DASHBOARD_TOKEN: "dash-secret", REGISTRY: registry(), CF_API_TOKEN: "cf", CF_ACCOUNT_ID: "acc", METRICS_DATASET: "ember_spike_metrics" };
+    const res = await get("/api/functions?project=chat&env=prod", env, auth, (async () => new Response('<a href="https://elsewhere.test/p?token=SECRET">Moved</a>', { status: 307, headers: { location: "https://elsewhere.test/p?token=SECRET" } })) as typeof fetch);
+    const text = await res.text();
+    expect(text).toContain("Analytics Engine SQL → HTTP 307: a redirect to https://elsewhere.test, not an answer of the Cloudflare API");
+    expect(text).not.toContain("SECRET");
+    expect(res.ok).toBe(false);
   });
 
   it("functions with totals=1: the unranked totals by kind beside the 200 ranked rows (the Health screen's figures)", async () => {

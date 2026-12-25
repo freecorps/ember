@@ -3,7 +3,7 @@
  * CLOUDFLARE.md §8): 100 messages per request, 600 notifications/s per project, 4096-byte payload, receipts kept
  * 24 h, optional access token ("enhanced push security").
  */
-import { sharedPushLimiter, limitedFetch, soundName, type PushLimiter } from "./delivery.ts";
+import { directFetch, PushRedirected, sharedPushLimiter, limitedFetch, soundName, type PushLimiter } from "./delivery.ts";
 import type {
   AddressedPushMessage,
   PushMessage,
@@ -95,9 +95,7 @@ class Transport {
   /** Earliest time the next batch may start, so the overall rate stays under `ratePerSecond`. */
   private nextAt = 0;
   constructor(private readonly o: ExpoPushOptions) {
-    const f = o.fetch ?? globalThis.fetch;
-    if (!f) throw new Error("@freecorps/ember-push: no fetch available; pass options.fetch");
-    this.fetch = limitedFetch(f.bind(globalThis), o.limiter ?? sharedPushLimiter);
+    this.fetch = limitedFetch(directFetch(o.fetch, "Expo"), o.limiter ?? sharedPushLimiter);
     this.sleep = o.sleep ?? defaultSleep;
     this.now = o.now ?? Date.now;
   }
@@ -110,7 +108,7 @@ class Transport {
     this.nextAt = Math.max(this.nextAt, t) + (count / rate) * 1000;
   }
 
-  /** POSTs JSON; retries 429/5xx/network errors. Returns the parsed body or throws with a message. */
+  /** POSTs JSON; retries 429/5xx/network errors, never a redirect. Returns the parsed body or throws with a message. */
   async post(url: string, body: unknown): Promise<any> {
     const retries = this.o.retries ?? 2;
     let delay = this.o.retryDelayMs ?? 1000;
@@ -125,6 +123,7 @@ class Transport {
       try {
         res = await this.fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
       } catch (e) {
+        if (e instanceof PushRedirected) throw e;
         if (attempt >= retries) throw new Error(`request failed: ${(e as Error).message}`);
         await this.sleep(delay);
         delay *= 2;

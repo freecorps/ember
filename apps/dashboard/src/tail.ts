@@ -5,6 +5,8 @@
 // Events become structured records filtered like `ember logs`: by function and shard (needs EMBER_TRACE=1 on the
 // project: one `ember:exec {json}` line per execution), and errors only.
 
+import { redirected } from "@freecorps/ember-values";
+
 export interface TailEvent {
   outcome?: string;
   eventTimestamp?: number;
@@ -140,7 +142,7 @@ export type TailConnector = (url: string) => Promise<TailSocket>;
 
 /** Workers: an outbound WebSocket is a fetch with `Upgrade: websocket` (to the https form of the URL). */
 export const workersTailConnector: TailConnector = async (url) => {
-  const res = await fetch(url.replace(/^wss:/, "https:").replace(/^ws:/, "http:"), { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "trace-v1" } });
+  const res = await fetch(url.replace(/^wss:/, "https:").replace(/^ws:/, "http:"), { redirect: "manual", headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "trace-v1" } });
   const ws = (res as Response & { webSocket?: (TailSocket & { accept(): void }) | null }).webSocket;
   if (!ws) throw new Error(`tail WebSocket refused (${res.status})`);
   ws.accept();
@@ -172,13 +174,15 @@ export async function relayTail(o: RelayOptions): Promise<ReadableStream<Uint8Ar
   const headers = { authorization: `Bearer ${o.token}`, "content-type": "application/json" };
   // Called unbound: Workers' global fetch throws "Illegal invocation" when called as a method of another object.
   const fetchFn = o.fetch;
-  const created = await fetchFn(base, { method: "POST", headers, body: "{}" });
+  const created = await fetchFn(base, { method: "POST", redirect: "manual", headers, body: "{}" });
+  const why = redirected(created, base, false, "the Cloudflare API");
+  if (why) throw new Error(`could not start a tail on ${o.worker}: ${why}`);
   const body = (await created.json().catch(() => null)) as { success?: boolean; result?: { id?: string; url?: string }; errors?: Array<{ message?: string }> } | null;
   if (!created.ok || !body?.success || !body.result?.id || !body.result.url) {
     throw Object.assign(new Error(`could not start a tail on ${o.worker}: ${body?.errors?.map((e) => e.message).join("; ") || created.status}`), { status: created.status });
   }
   const { id, url } = body.result as { id: string; url: string };
-  const remove = () => fetchFn(`${base}/${id}`, { method: "DELETE", headers }).then(
+  const remove = () => fetchFn(`${base}/${id}`, { method: "DELETE", redirect: "manual", headers }).then(
     (r) => r.body?.cancel(),
     () => undefined,
   );

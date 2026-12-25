@@ -3,6 +3,7 @@
 // (`POST /accounts/{id}/email/sending/send`) is the same message as JSON, for Workers without the binding. Errors
 // carry Cloudflare's code; `isPermanent` decides between failing the email and retrying it.
 
+import { redirected } from "@freecorps/ember-values";
 import type { EmailAddress } from "./address.ts";
 
 export interface OutboundAttachment {
@@ -145,11 +146,16 @@ export function restTransport(o: { accountId: string; apiToken: string; fetch?: 
         b.reply_to = b.replyTo;
         delete b.replyTo;
       }
-      const res = await f(`${o.baseUrl ?? "https://api.cloudflare.com/client/v4"}/accounts/${encodeURIComponent(o.accountId)}/email/sending/send`, {
+      const url = `${o.baseUrl ?? "https://api.cloudflare.com/client/v4"}/accounts/${encodeURIComponent(o.accountId)}/email/sending/send`;
+      const res = await f(url, {
         method: "POST",
+        redirect: "manual", // the API token goes to that address and nowhere else
         headers: { authorization: `Bearer ${o.apiToken}`, "content-type": "application/json" },
         body: JSON.stringify(b),
       });
+      const why = redirected(res, url, !o.fetch, "the Cloudflare API");
+      // Tried again: nothing was sent. Not when it was followed all the same: the email may have gone out.
+      if (why) throw new TransportError(`Email Sending: ${why}`, "E_REDIRECTED", res.redirected || res.status < 300 || res.status >= 400);
       const body = (await res.json().catch(() => null)) as { success?: boolean; errors?: Array<{ code?: number | string; message?: string }>; result?: Record<string, unknown> } | null;
       if (!res.ok || body?.success !== true) {
         const e = body?.errors?.[0];

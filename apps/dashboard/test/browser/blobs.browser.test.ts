@@ -84,7 +84,7 @@ describe.skipIf(!hasBrowser)("v.blob() in the dashboard (Chromium)", () => {
 
   beforeAll(async () => {
     reg.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'global:main', 'global', 'main', 'abc', 2048, 1, 1)");
-    const spa = await build({ entryPoints: [join(here, "../../src/app/main.tsx")], bundle: true, write: false, format: "esm", platform: "browser", target: "es2022", jsx: "automatic", minify: true, define: { "process.env.NODE_ENV": '"production"' }, logLevel: "silent" });
+    const spa = await build({ entryPoints: [join(here, "../../src/app/main.tsx")], bundle: true, write: false, format: "esm", platform: "browser", target: "es2022", jsx: "automatic", minify: true, conditions: ["@freecorps/ember-source", "module"], define: { "process.env.NODE_ENV": '"production"' }, logLevel: "silent" });
     const app = createDashboard({ html: HTML, js: spa.outputFiles[0]!.text, css: readFileSync(join(here, "../../src/app/style.css"), "utf8") });
     env = { DASHBOARD_TOKEN: "admin-token-for-tests", REGISTRY: reg.binding, EMBER_ADMIN_TOKEN: "proj-admin", EMBER_SERVICES: JSON.stringify({ "ember-chat-prod": "EMBER_SVC_0" }), EMBER_SVC_0: project.svc };
     server = createServer(async (rq, rs) => {

@@ -40,6 +40,7 @@ import { LossError, scrubRefusals, type LossFacts, type OccupancyFinding } from 
 import { KINDS_ALL_FEATURE, runtimeFeatures } from "./catalog.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 /** The deadline of one `deleteFile` request (the runner's own wait is bounded by `CLEANUP_TIMEOUT_MS`, the same). */
 const CLEANUP_DEADLINE_MS = 15_000;
@@ -219,7 +220,7 @@ export function e2eeModule(manifest: EmberManifest, module?: string): string {
 
 /** Tagged-JSON admin call (bytes and int64 survive, unlike `ember run`'s plain JSON). */
 export async function adminCall<T>(o: Pick<E2eeCliOptions, "url" | "adminToken" | "fetch" | "as">, fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<T> {
-  const res = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
+  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
     method: "POST",
     headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
     body: encodeJson({ fn, args, shard, ...(o.as ? { as: { subject: o.as } } : {}) }),

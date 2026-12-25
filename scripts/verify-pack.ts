@@ -509,6 +509,28 @@ try {
        if ((js.default ?? js) !== plugin) throw new Error("app.plugin.js is not the config plugin");`,
     ),
     nodeCheck(
+      "the prebuilt dashboard needs no package: its Worker runs from a folder without node_modules (npm, pnpm and bun lay them out differently)",
+      `const { cpSync, mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+       const { join } = await import("node:path");
+       const { build } = await import("esbuild");
+       const dir = mkdtempSync(join((await import("node:os")).tmpdir(), "ember-dashboard-"));
+       try {
+         cpSync("node_modules/@freecorps/ember-cli/dist/dashboard", dir, { recursive: true });
+         for (const f of ["app.js", "worker.js"]) {
+           // Everything that it asks for is marked external, so that each name is listed.
+           const { metafile } = await build({ entryPoints: [join(dir, f)], bundle: true, write: false, metafile: true, format: "esm", packages: "external", logLevel: "silent" });
+           const names = Object.values(metafile.outputs).flatMap((o) => o.imports.map((i) => i.path));
+           if (names.length) throw new Error(f + " imports " + names.join(", "));
+         }
+         const { createDashboard } = await import("file://" + join(dir, "worker.js"));
+         const res = await createDashboard({ html: "<p>dash</p>", js: "", css: "" }).fetch(new Request("https://dash.example/app.css"), {});
+         if (!(res instanceof Response)) throw new Error("the Worker gave no answer");
+         if (!readFileSync(join(dir, "worker.js"), "utf8").includes("not an answer of")) throw new Error("the Worker lost the check of redirects (ember-values)");
+       } finally {
+         rmSync(dir, { recursive: true, force: true });
+       }`,
+    ),
+    nodeCheck(
       "dashboard builds from the prebuilt copy in the CLI package",
       `const m = await import("@freecorps/ember-cli"); const b = await m.buildDashboard(); if (b.bytes < 50000 || b.assets.js < 50000) throw new Error("bad dashboard build " + JSON.stringify(b.assets));`,
     ),
