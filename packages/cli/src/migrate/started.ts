@@ -773,6 +773,10 @@ export class StartedCalls {
   onlyReads(n: ts.Node): boolean {
     return this.db.isRead(n) && !this.db.of(n).sees.size;
   }
+  /** Why what those of a list get from a cache goes by who asks it first, of all that `n` runs with them. */
+  firstLoad(list: readonly ts.Node[], n: ts.Node): Other | undefined {
+    return this.db.firstLoad(list, n);
+  }
   /** Whether what `x` runs may change something that `n` reads, but a table. */
   goesBy(n: ts.Node, x: ts.Node): boolean {
     const none = { reads: new Set<string>(), writes: new Set<string>() };

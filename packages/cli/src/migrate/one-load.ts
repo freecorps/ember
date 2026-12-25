@@ -82,6 +82,8 @@ const PURE = new Set(["===", "!==", "==", "!=", "<", "<=", ">", ">=", "+", "-", 
 export interface Actor {
   at: ts.Node;
   runs: ReadonlySet<ts.Node>;
+  /** That it is one run, with all in it that may ask by turns; not two calls, each with what it makes. */
+  isWhole?: boolean;
 }
 /** Why what two calls get from one cache goes by who asks first, and what may be done about it. */
 export interface Other {
@@ -161,7 +163,7 @@ class OneLoad {
       if (seen.size > MOST_WAYS) return "it is asked for in too many ways";
     }
     // (One that makes a cache of its own shares it with no other.)
-    return done.filter((w) => {
+    return this.by.isWhole ? done : done.filter((w) => {
       const made = this.maker(w);
       const f = made && fnOf(made);
       return !f || !this.isActive(f) || (f !== this.by.at && isIn(this.by.at, f));
@@ -448,6 +450,7 @@ class OneLoad {
     const f = fnOf(x.d);
     if (!f) return ts.isVariableDeclaration(x.d) && !!(x.d.parent.flags & ts.NodeFlags.Const);
     if (this.isSetAgain(x.d)) return false;
+    if (this.by.isWhole) return (isIn(this.by.at, f) || (!!this.maker(way) && isIn(this.maker(way)!, f)) || this.isRoot(f)) && !this.isLooped(x.d, f);
     if (f !== this.by.at && isIn(this.by.at, f)) return (way.isHere || !this.isActive(f)) && !this.isLooped(x.d, f);
     if (this.isActive(f)) return false;
     const made = this.maker(way);

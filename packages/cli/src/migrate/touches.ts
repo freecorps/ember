@@ -288,6 +288,19 @@ export class Database {
     }
     return undefined;
   }
+  /** The same of all that `n` runs, with those of `list`, that it leaves running: of each cache that one of those asks. */
+  firstLoad(list: readonly ts.Node[], n: ts.Node): Other | undefined {
+    const parts = list.map((x) => (isFnNode(x) ? x.body! : x));
+    const memos = new Set(parts.flatMap((x) => [...(this.of(x).memos ?? [])]));
+    if (!memos.size) return undefined;
+    this.of(n);
+    const all: Actor = { at: n, isWhole: true, runs: new Set([n, ...parts].flatMap((x) => [x, ...(this.ran.get(x) ?? [])])) };
+    for (const m of memos) {
+      const why = this.a.held.notOneLoad(m, all, all);
+      if (why) return why;
+    }
+    return undefined;
+  }
   /**
    * The variables that `n` reads and those that it changes, as `of` has them, without those that only a run of a function below has.
    * Made of what each function that `n` calls says of itself, once for each: for who asks it of many calls (races.ts), where `of`
@@ -753,7 +766,7 @@ export class Database {
       else if (ts.isIdentifier(x)) {
         if (this.isOnCtx(x)) own.sees.add("ctx");
         const d = this.isFilled(x) ? undefined : this.sharedOf(x, n);
-        if (d) this.names(d, own.sees);
+        if (d && !this.isOfMemos(d)) this.names(d, own.sees);
         if (this.isOfGlobal(x) || (this.written.patched.has(x.text) && this.isLibrary(this.a.declOf(x)))) own.sees.add("any");
       } else if (ts.isPropertyAccessExpression(x)) {
         if (this.isSuper(x.expression)) return read(x.expression, x.name.text);
@@ -793,6 +806,73 @@ export class Database {
     const to = ts.isBinaryExpression(x) && writeOf(skipOuter(x.left)) !== undefined ? skipOuter(x.left) : x;
     const d = ts.isIdentifier(to) ? this.a.declOf(to) : undefined;
     return d && held.isMemo(d) ? { of: d as ts.VariableDeclaration, runs: ts.isBinaryExpression(x) ? [x.right] : [] } : undefined;
+  }
+
+  /**
+   * Whether all that `d` holds is such caches, and texts and numbers that stay: `kit` of `loadOf(ctx, kit, id)`. What is asked of the
+   * caches is said where it is asked. caches.ts follows the object with them to each name that it goes by, and none of these may have
+   * more of it: a type that says of another member, or nothing, a cast to one, a member that is written.
+   */
+  private isOfMemos(d: ts.Declaration): boolean {
+    const hit = this.ofMemos.get(d);
+    if (hit !== undefined) return hit;
+    this.ofMemos.set(d, false); // (one that is asked for by its own caches)
+    const is = this.askOfMemos(d);
+    this.ofMemos.set(d, is);
+    return is;
+  }
+  private readonly ofMemos = new Map<ts.Node, boolean>();
+  /** The same for the caches in it: each name that holds the same ones asks once. */
+  private readonly inOne = new Map<string, boolean>();
+  private askOfMemos(d: ts.Declaration): boolean {
+    const { caches, held } = this.a;
+    const mine = caches.all.filter((c) => c.holders.has(d as ts.ParameterDeclaration));
+    if (!mine.length || this.a.reassigned(d) || mine.some((c) => c.puts.length > 0 || !held.isMemo(c))) return false;
+    /** How far the cache is below `d`: the objects that are of interest are no further from it. */
+    const most = Math.max(...mine.flatMap((c) => c.holders.get(d as ts.ParameterDeclaration)!.map((p) => p.length)));
+    const key = `${mine.map((c) => caches.all.indexOf(c)).join()} ${most}`;
+    let is = this.inOne.get(key);
+    if (is === undefined) this.inOne.set(key, (is = this.isInOne(mine, most)));
+    return is;
+  }
+  private isInOne(mine: readonly Cache[], most: number): boolean {
+    const { checker } = this.a;
+    const isOf = (t: ts.Type, paths: ReadonlyArray<readonly string[]>, at: ts.Node, depth = 0): boolean => {
+      if (!paths.length) return isValue(t);
+      if (paths.some((p) => !p.length)) return !isOpen(checker.getNonNullableType(t));
+      return partsOf(checker.getNonNullableType(t)).every((p) => {
+        if (depth > 3 || isOpen(p) || !(p.flags & ts.TypeFlags.Object) || p.getCallSignatures().length || checker.getIndexInfosOfType(p).length) return false;
+        return p.getProperties().every((s) => !this.written.accessors.has(s.name) && isOf(checker.getTypeOfSymbolAtLocation(s, at), paths.flatMap((x) => (x[0] === s.name ? [x.slice(1)] : [])), at, depth + 1));
+      });
+    };
+    /** By which paths each name has one of them. */
+    const names = new Map<ts.Node, string[][]>();
+    for (const c of mine) for (const [h, ps] of c.holders) names.set(h, [...(names.get(h) ?? []), ...ps.map((p) => p.map(String))]);
+    const isNear = (paths: ReadonlyArray<readonly string[]>): boolean => paths.some((p) => p.length > 0 && p.length <= most);
+    /** Of `e`, and of `e.kit`: that it goes by no type that has more, and that no member of it is written but by a load. */
+    const isKept = (e: ts.Expression, paths: ReadonlyArray<readonly string[]>): boolean => {
+      const x = outerOf(e);
+      if (!paths.length || paths.some((p) => !p.length)) return true;
+      if (isNear(paths) ? !isOf(checker.getTypeAtLocation(x), paths, x) : isOpen(checker.getTypeAtLocation(x))) return false;
+      const p = x.parent;
+      if (ts.isAwaitExpression(p)) return isKept(p, paths);
+      if (!isWrittenTo(p) || p.expression !== x) return true;
+      const k = memberOf(p);
+      if (writeOf(p) !== undefined) return !isNear(paths) || mine.some((c) => c.starts.some((s) => ts.isBinaryExpression(s.set) && skipOuter(s.set.left) === p));
+      return k !== undefined && isKept(p, paths.flatMap((y) => (y[0] === k ? [y.slice(1)] : [])));
+    };
+    for (const [h, paths] of names) {
+      if (isFnNode(h)) {
+        const uses = this.a.usesOf(h);
+        if (!uses?.every((u) => ts.isCallExpression(u.parent) && (u.parent.expression !== u || isKept(u.parent, paths)))) return false;
+      } else {
+        const t = checker.getTypeAtLocation(h);
+        if (isNear(paths) ? !isOf(t, paths, h) : isOpen(t) && !paths.some((p) => !p.length)) return false;
+        const v = h as ts.VariableDeclaration;
+        if (ts.isIdentifier(v.name) && !this.a.refsOf(v).every((r) => isKept(r, paths))) return false;
+      }
+    }
+    return true;
   }
 
   // ------------------------------------------------------------------------------- what runs where no call names it

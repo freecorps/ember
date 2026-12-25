@@ -44,8 +44,8 @@ function gateOf(ctx: AnyCtx, isOpen: boolean): Gate {
 const ROWS: Rows = { docks: ["port", "stern", "free"].map((name, i) => ({ _id: `docks:${name}`, _creationTime: i, name, crew: i })), logs: [] };
 const ASKS = [{ ids: ["docks:port", "docks:free", "docks:stern"], id: "docks:port" }, { ids: ["docks:none"], id: "docks:stern" }, { ids: [], id: "docks:free" }];
 let seq = 0;
-function run(body: string, more = "", kind = "query") {
-  const source = `${HEAD}${more}export const f = ${kind}({ handler: async (ctx: ${kind === "query" ? "QueryCtx" : "MutationCtx"}, { ids, id }: { ids: DockId[]; id: DockId }) => { ${body} } });\n`;
+const F = (body: string, kind = "query") => `export const f = ${kind}({ handler: async (ctx: ${kind === "query" ? "QueryCtx" : "MutationCtx"}, { ids, id }: { ids: DockId[]; id: DockId }) => { ${body} } });\n`;
+function migrate(source: string) {
   const dir = join(TMP, `migrate-after-catch-${process.pid}-${seq++}`, "convex");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "a.ts"), source);
@@ -56,6 +56,9 @@ function run(body: string, more = "", kind = "query") {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
   return { source, out: r.outputs["a.ts"] ?? source, said: r.findings.filter((x) => x.severity === "manual").map((x) => x.message) };
+}
+function run(body: string, more = "", kind = "query") {
+  return migrate(HEAD + more + F(body, kind));
 }
 
 const WALK = (does = "", more = "", ctx = "QueryCtx") => `${more}interface Tour { gate: Gate; at: number }
@@ -113,5 +116,136 @@ describe("what runs after a `catch` in a member of what a function gives", () =>
     const { out, said } = run(body, more, kind);
     expect(out, said.join("\n")).toMatch(IS_ASYNC);
     expect(said.join("\n")).toMatch(says);
+  });
+});
+
+// The bays of a gate are of the dock that comes first. An element has put its load in there as it starts, so nothing after the `catch`
+// comes before it; one that waits for something first has not.
+const LATE = (each: string) => HEAD.replace("(side) => bay(ctx, bays, id, side)", each);
+const FIRST = NOT_LOADED("one that is still running in Convex when the failure is caught \\(a\\.ts:\\d+\\) and what runs after that \\(a\\.ts:\\d+\\) ask one cache, and what they get goes by who asks first: `id` is not in its key");
+describe("an element that asks the cache once it has waited", () => {
+  const body = "const gate = gateOf(ctx, true); const seen: unknown[] = []; for (const one of ids) seen.push(await gate.pass(one)); return [seen, await gate.look(id)];";
+  it.each([
+    ["for something else", "async (side) => { await ctx.db.get(id); return await bay(ctx, bays, id, side); }"],
+    ["for what it asks by", "async (side) => await bay(ctx, bays, await same(id), side)"],
+    ["in a loop", 'async (side) => { let all = ""; for (const x of [side, "side"]) all += await bay(ctx, bays, id, x); return all; }'],
+  ])("%s: what it gets goes by who is first, and it stays async", (_, each) => {
+    const { out, said } = migrate(`${LATE(each)}async function same(id: DockId): Promise<DockId> { return id; }\n${F(body)}`);
+    expect(out, said.join("\n")).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(FIRST);
+  });
+  it("after a way out that waits for what is there: it has not waited, and converts", async () => {
+    const source = `${LATE("async (side) => { const hit = bays.by.get(side); if (hit) return await hit; return await bay(ctx, bays, id, side); }")}${F(body)}`;
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+});
+
+// A load is given the object that its caches are in (`kit`), and so is what runs after the `catch`. Of an object with nothing in it
+// but such caches, texts and numbers that nobody writes, neither shows the other what it did: who asks first loads, and that is the
+// same load. (`isOfMemos`, touches.ts; `firstLoad` for what goes by who is first.)
+const KIT = (has = "", reads = "dock.name + side", more = "") => `import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
+type DockId = string & { __tableName: "docks" };
+type Dock = { _id: DockId; _creationTime: number; name: string; crew: number };
+type AnyCtx = QueryCtx | MutationCtx;
+type Kit = { ${has}rows: Map<DockId, Promise<Dock | null>>; bays: Map<string, Promise<string>> };
+function dockOf(ctx: AnyCtx, kit: Kit, id: DockId, more = ""): Promise<Dock | null> {
+  const hit = kit.rows.get(id);
+  if (hit) return hit;
+  const made = (async () => { const dock = (await ctx.db.get(id)) as Dock | null; return dock && { ...dock, name: dock.name + more }; })();
+  kit.rows.set(id, made);
+  return made;
+}
+async function measure(ctx: AnyCtx, kit: Kit, id: DockId, side: string): Promise<string> {
+  if (side === "port" && !(await ctx.db.get(id))) throw new Error("no " + side + " of " + id);
+  const dock = await dockOf(ctx, kit, id);
+  if (!dock || dock.name === side) throw new Error("no " + side + " of " + id);
+  return ${reads};
+}
+function bay(ctx: AnyCtx, kit: Kit, id: DockId, side: string): Promise<string> {
+  const key = id + ":" + side;
+  const hit = kit.bays.get(key);
+  if (hit) return hit;
+  const made = measure(ctx, kit, id, side);
+  kit.bays.set(key, made);
+  return made;
+}
+async function sides(ctx: AnyCtx, kit: Kit, id: DockId): Promise<string> { return (await Promise.all(["port", "stern"].map((side) => bay(ctx, kit, id, side)))).join(); }
+${more}`;
+const PORT = (holds = "", before = "", look = 'await bay(ctx, kit, id, "stern").catch(() => "none")', of = "") => `function portOf(ctx: AnyCtx) {
+  const kit: Kit = { ${holds}rows: new Map(), bays: new Map() };
+  ${of}
+  return { pass: async (id: DockId) => { ${before} return await sides(ctx, kit, id).catch(() => null); }, look: async (id: DockId) => ${look} };
+}
+export const f = query({ handler: async (ctx: QueryCtx, { ids, id }: { ids: DockId[]; id: DockId }) => { const port = portOf(ctx); const out: unknown[] = []; for (const one of ids) out.push(await port.pass(one)); return [out, await port.look(id)]; } });
+`;
+const WITH_AT = KIT("at: number; ", "dock.name + side + kit.at");
+const GOES_BY = NOT_LOADED("what is loaded goes by something that is changed after the `catch`");
+describe("what runs after a `catch`, given the object that the caches are in", () => {
+  it.each<[what: string, source: string]>([
+    ["with two caches, one asked by the load of the other", KIT() + PORT()],
+    ["which has a number too, that a load reads", WITH_AT + PORT("at: 1, ")],
+    ["which a helper is given for its number alone", KIT("at: number; ", "dock.name + side + atOf(kit)", "function atOf(of: { at: number }): number { return of.at; }\n") + PORT("at: 1, ")],
+    ["which is in another, that has a member that is written", WITH_AT + PORT("at: 1, ", "box.turns += 1; void (await dockOf(ctx, box.kit, id));", undefined, "const box = { kit, turns: 0 };")],
+    ["beside a variable that is loaded once", KIT() + PORT("", "if (!(await count())) return 0;", undefined, 'let kept: Promise<number> | undefined; const count = () => (kept ??= (async () => (await ctx.db.query("docks").collect()).length)());')],
+    ["and the code after it asks the first cache itself", KIT() + PORT("", "", "(await dockOf(ctx, kit, id))?.crew")],
+  ])("converts: %s", async (_, source) => {
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    expect(out).toMatch(IS_SYNC);
+    expect(out).toContain("runAll(");
+    for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+  it.each<[what: string, says: RegExp, source: string]>([
+    ["a number in it is written there", GOES_BY, WITH_AT + PORT("at: 1, ", "kit.at += 1;")],
+    ["a number in it is written there under a cast", GOES_BY, WITH_AT + PORT("at: 1, ", "(kit as any).at += 1;")],
+    ["a number in it is written by a helper", GOES_BY, KIT("at: number; ", "dock.name + side + kit.at", "function turn(of: { at: number }) { of.at += 1; }\n") + PORT("at: 1, ", "turn(kit);")],
+    ["a number in it is written by a name that is worked out", /uses it where the analysis does not look/, WITH_AT + PORT("at: 1, ", 'const all: Record<string, unknown> = kit as any; all[id.slice(0, 2)] = 3;')],
+    ["a member of it is worked out where it is read", GOES_BY, KIT("at: number; ", "dock.name + side + kit.at") + PORT("get at() { return seen.length; }, ", "seen.push(id);").replace("const kit: Kit", "const seen: string[] = []; const kit: Kit")],
+    ["what its type does not say is read under a cast", GOES_BY, KIT("", "dock.name + side + (kit as any).turns") + PORT("", "(kit as any).turns = id;")],
+    ["what its type does not say is read by who is given it as `any`", GOES_BY, KIT("", "dock.name + side + turnsOf(kit)", "function turnsOf(of: any): string { return String(of.turns); }\n") + PORT("", "(kit as any).turns = id;")],
+    ["what its type does not say is read by who is given it as one that may have it", GOES_BY, KIT("", "dock.name + side + turnsOf(kit)", "function turnsOf(of: Kit & { turns?: string }): string { return String(of.turns); }\n") + PORT("", "(kit as any).turns = id;")],
+    ["what its type does not say is taken out of it", GOES_BY, KIT("", "dock.name + side + turnsOf(kit)", "function turnsOf({ turns }: any): string { return String(turns); }\n") + PORT("", "(kit as any).turns = id;")],
+    ["a member of the object that it is in is written, which is it", GOES_BY, WITH_AT + PORT("at: 1, ", "box.kit.at += 1;", undefined, "const box = { kit };")],
+    ["a list in it is added to", GOES_BY, KIT("seen: string[]; ", "dock.name + side + kit.seen.length") + PORT("seen: [], ", "kit.seen.push(id);")],
+    ["an entry is taken out of it", /f stays async/, KIT() + PORT("", "kit.rows.delete(id);")],
+    ["it is asked whether an entry is there", /f stays async/, KIT() + PORT("", "", "kit.rows.has(id)")],
+    ["who asks the first cache there loads something else", NOT_LOADED("one that is still running in Convex when the failure is caught \\(a\\.ts:\\d+\\) and what runs after that \\(a\\.ts:\\d+\\) ask one cache, and what they get goes by who asks first: `more` is not in its key"), KIT() + PORT("", "", '(await dockOf(ctx, kit, id, "!"))?.name')],
+  ])("stays async where %s", (_, says, source) => {
+    const { out, said } = migrate(source);
+    expect(out, said.join("\n")).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(says);
+  });
+});
+
+// An element is a call of a function that is not `async`: what it does before it gives its Promise may throw, and then the ones after
+// it do not start in Convex. Each way through a `switch` or an `if` ends in a `return` of one.
+const BY = (body: string, more = "") => HEAD.replace("(side) => bay(ctx, bays, id, side)", "(side) => bayBy(ctx, bays, id, side)") + `${more}function bayBy(ctx: AnyCtx, bays: Bays, id: DockId, side: string): Promise<string> { ${body} }\n` + F("const gate = gateOf(ctx, true); const seen: unknown[] = []; for (const one of ids) seen.push(await gate.pass(one)); return [seen, await gate.look(id)];");
+const STERN = 'case "port": { const at = side; return bay(ctx, bays, id, at); } case "aft": case "stern": return bay(ctx, bays, id, side);';
+describe("an element that goes one of several ways before it is a Promise", () => {
+  it.each([
+    ["a `switch`", `switch (side) { ${STERN} default: return bay(ctx, bays, id, "none"); }`],
+    ["a `switch` with no `default`", `if (side === "") return bay(ctx, bays, id, "none"); switch (side as "port" | "aft" | "stern") { ${STERN} }`],
+    ["an `if` and its `else`", 'if (side === "port") { const at = side; return bay(ctx, bays, id, at); } else if (side === "aft") return bay(ctx, bays, id, "none"); else { return bay(ctx, bays, id, side); }'],
+  ])("converts: %s", async (_, body) => {
+    const source = BY(body);
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    expect(out).toContain("runAll(");
+    for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+  it.each([
+    ["a case throws", `switch (side) { ${STERN} default: throw new Error("no side"); }`],
+    ["a case calls what may throw", `switch (side) { ${STERN} default: return bay(ctx, bays, id, sure(side)); }`],
+    ["a case is told by what may throw", `switch (side) { case sure("aft"): return bay(ctx, bays, id, "aft"); default: return bay(ctx, bays, id, side); }`],
+    ["the `switch` asks what may throw", `switch (sure(side)) { ${STERN} default: return bay(ctx, bays, id, "none"); }`],
+    ["a case goes on to what comes after", `switch (side) { case "port": break; default: return bay(ctx, bays, id, side); } return bay(ctx, bays, id, sure(side));`],
+    ["one side of an `if` throws", 'if (side === "stern") return bay(ctx, bays, id, side); else throw new Error("no side");'],
+    ["an `if` is told by what may throw", 'if (sure(side) === "port") return bay(ctx, bays, id, side); else return bay(ctx, bays, id, "stern");'],
+  ])("stays async where %s", (_, body) => {
+    const { out, said } = migrate(BY(body, 'function sure(side: string): string { if (!side) throw new Error("no side"); return side; }\n'));
+    expect(out, said.join("\n")).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(/an element may throw before it is a Promise/);
   });
 });
