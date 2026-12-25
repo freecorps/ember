@@ -52,6 +52,8 @@ function known(files: Record<string, string>): Record<string, boolean> {
   const seen = vi.spyOn(Analysis.prototype, "ctxPath");
   migrateFiles({ ...BASE, ...files });
   const { program, started } = seen.mock.contexts.at(-1) as unknown as { program: ts.Program; started: { db: { isHere(e: ts.Expression): boolean } } };
+  // (It has the program of each call, and `restoreAllMocks` lets go of none of them: together they do not fit in a worker.)
+  seen.mockRestore();
   const out: Record<string, boolean> = {};
   for (const sf of program.getSourceFiles()) {
     const name = Object.keys(files).find((f) => f !== "late.ts" && sf.fileName.endsWith(`/convex/${f}`));
