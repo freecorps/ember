@@ -25,6 +25,7 @@ interface Host {
   readonly identityGen: number;
   overlayCache: unknown;
   recompute(only?: unknown[]): void;
+  wireArgs(fn: string, args: Record<string, unknown>): Record<string, unknown>;
   enqueueMutation(ref: unknown, args: Record<string, unknown>, opts: unknown): Promise<unknown>;
 }
 
@@ -50,7 +51,7 @@ export async function seal(c: Host, p: Call, wire: Promise<[Record<string, unkno
     // A promise from `confirm` must bring the new args: anything else drops the call (never sends `undefined` args).
     for (let y; c.pendingByMid.get(p.record.mid) === p; w = args(await y)) {
       if ((y = m.confirm?.(w))) continue;
-      p.record.args = w;
+      p.record.args = c.wireArgs(p.record.fn, w);
       // Async optimistic args (not after a lock dropped them): the update runs again with them.
       const o = m.optimisticArgs;
       if (p.opt && o && o !== p.opt) (p.opt = o), (c.overlayCache = null), c.recompute();

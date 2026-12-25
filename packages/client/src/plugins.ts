@@ -31,6 +31,9 @@
 // - `attach` gives the plugin the host: `refresh()` forgets every value `result` returned and runs it again;
 //   `refresh(true)` (a lock) also drops the optimistic args `mutationArgs` returned for pending mutations.
 //
+// - What JSON does not carry (a `Date`, a `Map`) is refused in what the hooks give, not in what they get: a plugin may write
+//   it another way. For a mutation that is in its turn, after its optimistic update ran (it is undone).
+//
 // Without `plugins` none of this runs: no call, no allocation, the same behavior. The client takes ONE plugin;
 // `composePlugins(a, b, ...)` makes one of several (here, so an app with one plugin or none does not ship it).
 

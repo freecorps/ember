@@ -37,6 +37,7 @@ import {
   ownIdentity,
   answerOf,
   checkAnswer,
+  sendableError,
   handOver,
   actionTokens,
   type ActionTokens,
@@ -346,7 +347,7 @@ export class ActionRunner {
       const info = errInfo(e);
       // `defineApp({ onError })`: a failed shard call was reported by its shard (or was a refusal), not again here.
       if (!(e instanceof ActionCallError)) await reportFunctionError(this.config.app?.onError, this.env, { fn, kind: "action", shard, error: info, thrown: e });
-      return failWith(info);
+      return failWith(opts.asJson ? sendableError(info, fn) : info);
     }
   }
 

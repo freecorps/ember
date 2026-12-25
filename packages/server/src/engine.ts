@@ -2,7 +2,7 @@
 // mutations (capturing row changes and scheduled jobs), group-commits batches, migrates the schema, and decides
 // whether a commit's changes can affect a recorded read set.
 
-import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
+import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
@@ -34,7 +34,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
-import { notEncodable } from "./answer.ts";
+import { argsKey, notEncodable } from "./answer.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -239,7 +239,7 @@ export class NestedQueryMemo {
     readonly maxBytes = NESTED_MEMO_MAX_BYTES,
   ) {}
   static key(fn: string, args: unknown): string {
-    return `${fn}\u0000${encodeJsonStable(args ?? {})}`;
+    return `${fn}\u0000${argsKey(fn, args ?? {})}`;
   }
   get(key: string) {
     return this.entries.get(key);

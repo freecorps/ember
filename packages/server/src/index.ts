@@ -1,6 +1,6 @@
 export * from "./driver.ts";
 export * from "./errors.ts";
-export { answerCopy, answerText, checkAnswer, MAX_ANSWER_BYTES, notEncodable, sendableError } from "./answer.ts";
+export { answerCopy, answerText, argsKey, checkAnswer, MAX_ANSWER_BYTES, notEncodable, sendableError } from "./answer.ts";
 export * from "./types.ts";
 export * from "./schema.ts";
 export type { DocValidator, ExportedTable, StoredDocValidator, SystemFieldValidators, ValidatorJSON } from "./introspect.ts";

@@ -95,46 +95,36 @@ function put(out: object, k: string, value: unknown): void {
 }
 
 /**
- * The name of a built-in that is no Ember value ("Date", "Map", "ArrayBuffer", "Promise", ...): its data is not in its
- * fields, so JSON would make `{}` of it. "" for anything else: an object of an app's class is its own fields as JSON.
+ * What `x` is when JSON does not carry it: "function", "symbol", or the name of a built-in of the language that is no Ember
+ * value ("Date", "Map", "ArrayBuffer", "Promise", ...), whose data is not in its fields: JSON would make `{}` of it. ""
+ * for anything else: an object of a class of the app's, or of the platform's (R2's `R2Object`), is its own fields as JSON,
+ * its own `Symbol.toStringTag` or not. (Bytes are told apart before.)
  */
-function builtIn(x: object): string {
-  const name = isPlainObject(x) ? "Object" : Object.prototype.toString.call(x).slice(8, -1);
-  return name === "Object" ? "" : name;
+function lost(x: unknown): string {
+  if (typeof x === "function" || typeof x === "symbol") return typeof x;
+  return (typeof x === "object" && !isPlainObject(x) && LANGUAGE.exec(Object.prototype.toString.call(x))?.[1]) || "";
 }
+/** (With a space: "Map Iterator", "Iterator Helper". A `new Number(1)` is left as it was.) */
+const LANGUAGE = /^\[object (Date|Map|Set|Weak\w+|RegExp|Error|Promise|(Async)?Generator|\w+\d\w*Array|\w*ArrayBuffer|DataView|Temporal\..+|.+ .+)]$/;
 
 /**
  * Ember value -> JSON-safe value (tags for bigint, bytes and non-finite / negative-zero numbers). Throws for what JSON
  * does not carry (`unencodable` says where it is): a function, a symbol, a `Date`, a `Map`, a `Set`, an `ArrayBuffer` or another built-in.
  */
 export function toJSONValue(x: unknown): JSONValue {
-  switch (typeof x) {
-    case "string":
-    case "boolean":
-      return x;
-    case "number":
-      if (Number.isFinite(x) && !Object.is(x, -0)) return x;
-      return { $float: Number.isNaN(x) ? "NaN" : Object.is(x, -0) ? "-0" : x > 0 ? "Infinity" : "-Infinity" };
-    case "bigint":
-      return { $int64: x.toString() };
-    case "undefined":
-      return null;
-    case "object": {
-      if (x === null) return null;
-      if (x instanceof Uint8Array) return { $bytes: bytesToBase64(x) };
-      if (Array.isArray(x)) return x.map(toJSONValue);
-      const other = builtIn(x);
-      if (other) throw new Error(`Cannot convert ${other} to JSON`);
-      const out: Record<string, JSONValue> = {};
-      for (const [k, item] of Object.entries(x)) {
-        if (item === undefined) continue;
-        put(out, k, toJSONValue(item));
-      }
-      return out;
-    }
-    default:
-      throw new Error(`Cannot convert ${typeof x} to JSON`);
+  if (typeof x === "number") return Number.isFinite(x) && !Object.is(x, -0) ? x : { $float: Object.is(x, -0) ? "-0" : String(x) };
+  if (typeof x === "bigint") return { $int64: x.toString() };
+  if (x === undefined || x === null) return null;
+  if (x instanceof Uint8Array) return { $bytes: bytesToBase64(x) };
+  if (Array.isArray(x)) return x.map(toJSONValue);
+  const what = lost(x);
+  if (what) throw new Error(`Cannot convert ${what} to JSON`);
+  if (typeof x !== "object") return x as string | boolean;
+  const out: Record<string, JSONValue> = {};
+  for (const [k, item] of Object.entries(x)) {
+    if (item !== undefined) put(out, k, toJSONValue(item));
   }
+  return out;
 }
 
 /** Inverse of `toJSONValue`. */
@@ -274,67 +264,39 @@ export function encodeJsonStable(x: unknown): string {
   return stableJson(x);
 }
 
-/** A float `toJSONValue` tags (NaN, ±Infinity, -0), as its tag object's text. */
-const floatTag = (x: number): string => `{"$float":"${Number.isNaN(x) ? "NaN" : Object.is(x, -0) ? "-0" : x > 0 ? "Infinity" : "-Infinity"}"}`;
-
 function stableJson(x: unknown): string {
-  switch (typeof x) {
-    case "string":
-    case "boolean":
-      return JSON.stringify(x);
-    case "number":
-      return Number.isFinite(x) && !Object.is(x, -0) ? JSON.stringify(x) : floatTag(x);
-    case "bigint":
-      return `{"$int64":"${x.toString()}"}`;
-    case "undefined":
-      return "null";
-    case "object": {
-      if (x === null) return "null";
-      if (x instanceof Uint8Array) return `{"$bytes":"${bytesToBase64(x)}"}`;
-      if (Array.isArray(x)) {
-        // A hole and an undefined item are both `null` (`map` keeps the hole, JSON.stringify writes it as null).
-        // The length is read once, as `map` does: an item whose conversion grows the array does not add items.
-        // `map` reads only an index the array has (`HasProperty`, inherited ones included): a Proxy whose `get`
-        // answers for a missing index is still a hole.
-        const n = x.length;
-        let s = "[";
-        for (let i = 0; i < n; i++) s += (i ? "," : "") + (i in x ? stableJson(x[i]) : "null");
-        return s + "]";
-      }
-      const other = builtIn(x);
-      if (other) throw new Error(`Cannot convert ${other} to JSON`);
-      // `toJSONValue` walks `Object.entries` (own enumerable string keys), leaving undefined values out. Its values
-      // are all read before any is converted (a getter's side effects land before the conversion of its siblings).
-      const pairs: Array<[string, string]> = [];
-      let indexLike = false;
-      for (const [k, item] of Object.entries(x)) {
-        if (item === undefined) continue;
-        pairs.push([k, stableJson(item)]);
-        const c = k.charCodeAt(0);
-        if (c >= 48 && c <= 57) indexLike = true;
-      }
-      // Keys are distinct: code-unit order, as `Array.prototype.sort` sorts strings.
-      pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-      if (indexLike) {
-        // An object lists its array-index keys ("0", "10"...) first, in numeric order, whatever the insertion
-        // order: the order JSON.stringify walks the sorted copy in. Only a key starting with a digit can be one.
-        // The same object maps each key to its text (`fromEntries` defines a "__proto__" key as own data).
-        const text = Object.fromEntries(pairs) as Record<string, string>;
-        let s = "{";
-        let first = true;
-        for (const k of Object.keys(text)) {
-          s += `${first ? "" : ","}${JSON.stringify(k)}:${text[k]!}`;
-          first = false;
-        }
-        return s + "}";
-      }
-      let s = "{";
-      for (let i = 0; i < pairs.length; i++) s += `${i ? "," : ""}${JSON.stringify(pairs[i]![0])}:${pairs[i]![1]}`;
-      return s + "}";
-    }
-    default:
-      throw new Error(`Cannot convert ${typeof x} to JSON`);
+  if (typeof x === "string") return JSON.stringify(x); // (most of them: no further test)
+  if (Array.isArray(x)) {
+    // A hole and an undefined item are both `null` (`map` keeps the hole, JSON.stringify writes it as null).
+    // The length is read once, as `map` does: an item whose conversion grows the array does not add items.
+    // `map` reads only an index the array has (`HasProperty`, inherited ones included): a Proxy whose `get`
+    // answers for a missing index is still a hole.
+    const n = x.length;
+    let s = "[";
+    for (let i = 0; i < n; i++) s += (i ? "," : "") + (i in x ? stableJson(x[i]) : "null");
+    return s + "]";
   }
+  // Nothing in it to sort (or it is refused).
+  if (typeof x !== "object" || x === null || x instanceof Uint8Array || lost(x)) return JSON.stringify(toJSONValue(x));
+  // `toJSONValue` walks `Object.entries` (own enumerable string keys), leaving undefined values out. Its values
+  // are all read before any is converted (a getter's side effects land before the conversion of its siblings).
+  let pairs: Array<[string, string]> = [];
+  let indexLike = false;
+  for (const [k, item] of Object.entries(x)) {
+    if (item === undefined) continue;
+    pairs.push([k, stableJson(item)]);
+    const c = k.charCodeAt(0);
+    if (c >= 48 && c <= 57) indexLike = true;
+  }
+  // Keys are distinct: code-unit order, as `Array.prototype.sort` sorts strings.
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  // An object lists its array-index keys ("0", "10"...) first, in numeric order, whatever the insertion order: the order
+  // JSON.stringify walks the sorted copy in. Only a key starting with a digit can be one. The same object lists each key
+  // with its text (`fromEntries` defines a "__proto__" key as own data).
+  if (indexLike) pairs = Object.entries(Object.fromEntries(pairs));
+  let s = "";
+  for (const [k, text] of pairs) s += `${s && ","}${JSON.stringify(k)}:${text}`;
+  return `{${s}}`;
 }
 
 // ---------------------------------------------------------------------------------------------- what is refused
@@ -346,6 +308,8 @@ const INSTEAD: Record<string, string> = {
   Map: "Object.fromEntries(map) or [...map]",
   Set: "[...set]",
   ArrayBuffer: "new Uint8Array(buffer)",
+  // (Only one of another realm gets here, a frame's or jsdom's: it is no `instanceof Uint8Array`.)
+  Uint8Array: "one of this realm, new Uint8Array(bytes)",
 };
 
 /**
@@ -356,9 +320,9 @@ const INSTEAD: Record<string, string> = {
 export function unencodable(x: unknown, root = ""): string | undefined {
   const found = refused(x);
   if (!found) return undefined;
-  const at = root ? root + found.path : found.path.replace(/^\./, "");
-  const give = Object.prototype.hasOwnProperty.call(INSTEAD, found.what) ? `: give ${INSTEAD[found.what]!}` : "";
-  return `Cannot convert ${found.what} to JSON${at && ` (at ${at})`}${give}`;
+  const at = (root + found.path).replace(/^\./, "");
+  const give = INSTEAD[found.what];
+  return `Cannot convert ${found.what} to JSON${at && ` (at ${at})`}${give ? `: give ${give}` : ""}`;
 }
 
 /** `encode(x)`; when it refuses, its error says where (`unencodable`). */
@@ -373,8 +337,10 @@ export function encodeOrSay<T>(encode: (x: unknown) => T, x: unknown): T {
 
 /** The path is made on the way out: nothing is allocated for a value that has nothing to refuse. */
 function refused(x: unknown): { what: string; path: string } | undefined {
-  if (typeof x === "function" || typeof x === "symbol") return { what: typeof x, path: "" };
-  if (typeof x !== "object" || x === null || x instanceof Uint8Array) return undefined;
+  if (x instanceof Uint8Array) return undefined;
+  const what = lost(x);
+  if (what) return { what, path: "" };
+  if (typeof x !== "object" || x === null) return undefined;
   if (Array.isArray(x)) {
     for (let i = 0; i < x.length; i++) {
       const found = refused(x[i]);
@@ -382,10 +348,7 @@ function refused(x: unknown): { what: string; path: string } | undefined {
     }
     return undefined;
   }
-  const what = builtIn(x);
-  if (what) return { what, path: "" };
-  for (const k in x) {
-    if (!Object.prototype.hasOwnProperty.call(x, k)) continue;
+  for (const k of Object.keys(x)) {
     const found = refused((x as Record<string, unknown>)[k]);
     if (found) return { what: found.what, path: `.${k}${found.path}` };
   }

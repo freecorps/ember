@@ -80,6 +80,8 @@ async function bundle(entry: string) {
  *   refusal that `onResult` gets), past 12.5 KiB -> 13 KiB (1.8% left).
  *   #788 (a restored call waits for its own org, runs once with several tabs, and is never written over a later one): 13 676 B, past 13 KiB
  *   -> 13.5 KiB (1.1% left, 0.1% with the 1%). An app without such a field does not load /blobs.
+ * #691 (the encoders refuse the language's built-ins, by name): /offline 13 782 B, past 13.5 KiB with the 1% -> 13.6 KiB
+ *   (1.0% left, 0.0% with the 1%). /custody 67 416 B and /client 64 325 B stay under theirs.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -102,7 +104,7 @@ const CEILINGS = {
   multitab: 41 * KiB,
   migrations: 72 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 13.5 * KiB,
+  offline: 13.6 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,

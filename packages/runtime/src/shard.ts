@@ -9,6 +9,7 @@ import {
   checkAnswer,
   errorInfo,
   sendableError,
+  argsKey,
   kindReceivesReplicated,
   readReplicaStatus,
   replicaTablesOf,
@@ -1054,6 +1055,8 @@ const MAX_VOLATILE = 4096;
 const MAX_VOLATILE_UNITS = 256 * 1024;
 /** An effect-free outcome larger than this is not kept in memory: it goes to the dedup generations, as before. */
 const MAX_VOLATILE_ENTRY_UNITS = 16 * 1024;
+/** What the subscribers of a query get when its re-run failed in the runtime itself (the log has the cause). */
+const BROKE: WireError = { code: "internal", message: "internal error" };
 /** What the query `fn` answered, encoded; `ResultNotEncodable` when it cannot be. */
 function encodedAnswer(fn: string, value: unknown): EncodedValue {
   try {
@@ -4486,7 +4489,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   private entryBase(fn: string, args: unknown): string {
-    return `${fn}\u0000${stableStringify(args)}\u0000`;
+    return `${fn}\u0000${argsKey(fn, args)}\u0000`;
   }
 
   /**
@@ -4684,7 +4687,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.limitAdvice(fn, usage);
       out = { value: r.value, json, docs, fields, readSet: r.readSet, error: null, touched, identityRead: track.read, tokenRead: track.token === true };
     } catch (e) {
-      const error = errInfo(e, "Error");
+      const error = sendableError(errInfo(e, "Error"), fn);
       this.emit(p, "subscription", fn, error, undefined, "none");
       out = { value: undefined, json: `\u0000error:${stringify(error)}`, docs: null, fields: null, readSet: null, error, touched, identityRead: track.read, tokenRead: track.token === true };
     }
@@ -4848,6 +4851,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       error = errInfo(e, "Error");
       // Its data may carry the identity: it is read when it is encoded.
       readWhole(error.data, track);
+      error = sendableError(error, fn);
     }
     return { error, readSet, touched, identityRead: true, tokenRead: track.token === true };
   }
@@ -5174,8 +5178,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const checked = new Set<GateEntry>();
     for (const gate of gates) {
       if (checked.has(gate) || this.gates.get(gate.key) !== gate) continue;
-      if (gate.subs.size) this.rerunGate(gate, out, reopened, checked);
-      else this.forgetGate(gate.key);
+      if (!gate.subs.size) this.forgetGate(gate.key);
+      else
+        try {
+          this.rerunGate(gate, out, reopened, checked);
+        } catch (e) {
+          this.gateBroke(gate, out, e);
+        }
     }
     for (const [s] of reopened) out.skip.add(s);
     const done = new Set<QueryEntry>();
@@ -5186,27 +5195,32 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         continue;
       }
       done.add(entry);
-      // The re-run makes the result fresh, rank included.
-      this.debounced.delete(entry.key);
-      const before = snapshotOf(entry);
-      const hit = perf ? this.hitOf(entry, changes) : undefined;
-      const ctx = this.rerunCtx(entry);
-      const r = this.run(entry.fn, entry.args, ctx);
-      if (debounced) this.stats.debouncedReruns++;
-      else this.stats.reruns++;
-      if (entry.who === "*" ? r.identityRead : r.tokenRead && !byToken(entry.who)) {
-        rx.changed += this.split(entry, before, out, done, r);
-        continue;
+      try {
+        // The re-run makes the result fresh, rank included.
+        this.debounced.delete(entry.key);
+        const before = snapshotOf(entry);
+        const hit = perf ? this.hitOf(entry, changes) : undefined;
+        const ctx = this.rerunCtx(entry);
+        const r = this.run(entry.fn, entry.args, ctx);
+        if (debounced) this.stats.debouncedReruns++;
+        else this.stats.reruns++;
+        if (entry.who === "*" ? r.identityRead : r.tokenRead && !byToken(entry.who)) {
+          rx.changed += this.split(entry, before, out, done, r);
+          continue;
+        }
+        this.store(entry, r);
+        if (entry.who !== "*" && !(byToken(entry.who) && r.tokenRead)) {
+          const who = whoOf(ctx.identity, r);
+          if (who !== entry.who) this.promote(entry, who);
+        }
+        this.rx.ran(entry, entry.json !== before.json);
+        if (entry.json !== before.json) rx.changed++;
+        if (entry.json !== before.json) this.deliverChanged(out, entry, before);
+        perf?.lines.push({ entry, perf: r.perf, hit, changed: entry.json !== before.json });
+      } catch (e) {
+        rx.changed++;
+        this.entryBroke(entry, out, e);
       }
-      this.store(entry, r);
-      if (entry.who !== "*" && !(byToken(entry.who) && r.tokenRead)) {
-        const who = whoOf(ctx.identity, r);
-        if (who !== entry.who) this.promote(entry, who);
-      }
-      this.rx.ran(entry, entry.json !== before.json);
-      if (entry.json !== before.json) rx.changed++;
-      if (entry.json !== before.json) this.deliverChanged(out, entry, before);
-      perf?.lines.push({ entry, perf: r.perf, hit, changed: entry.json !== before.json });
     }
     for (const [s, held] of reopened) {
       const sub = this.liveSub(held);
@@ -5217,6 +5231,48 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.markTokenSids();
     this.rx.commit({ version, at: Date.now(), reran: done.size, changed: rx.changed, ms: performance.now() - rx.t0 });
     if (perf) this.perfSummary(version, perf.lines, performance.now() - perf.t0, this.stats.nestedReused - perf.reused0);
+  }
+
+  /**
+   * The re-run of `entry`, or the delivery of its value, threw outside its query (whose own errors are its result, `run`):
+   * a fault of the runtime. The commit is saved: everyone else gets their patches, and the caller its answer. What was
+   * held is stale, so the entry fails until a re-run of it passes, and all who read it are told, also those a `split` cut
+   * short left with none.
+   */
+  private entryBroke(entry: QueryEntry, out: Delivery, e: unknown): void {
+    const { key, fn } = entry;
+    console.error(`ember: the re-run of ${fn} after a commit failed`, e);
+    this.queries.set(key, entry);
+    this.store(entry, { value: undefined, json: `\u0000error:${stringify(BROKE)}`, docs: null, fields: null, readSet: null, error: BROKE, touched: new Set(), identityRead: false, tokenRead: false });
+    for (const [s, sub] of this.stray((x) => x.key === key || !this.queries.has(x.key))) {
+      sub.key = key;
+      entry.subs.set(s, sub);
+      this.deliverOne(out, sub, entry, null);
+    }
+  }
+
+  /** The same for a check (`authorize`): it refuses everyone until it passes again. */
+  private gateBroke(gate: GateEntry, out: Delivery, e: unknown): void {
+    const { key, fn } = gate;
+    console.error(`ember: the check of ${fn} after a commit failed`, e);
+    this.gates.set(key, gate);
+    this.storeCheck(gate, { error: BROKE, readSet: [], touched: new Set(), identityRead: true, tokenRead: false });
+    for (const [s, sub] of this.stray((x) => x.gate !== undefined && (x.gate === key || !this.gates.has(x.gate)))) {
+      sub.gate = key;
+      gate.subs.set(s, sub);
+      this.deliverError(out, sub, BROKE);
+    }
+  }
+
+  /** The live subscriptions that `are`, by their name in `QueryEntry.subs`. Dormant ones read no entry yet. */
+  private stray(are: (sub: Sub) => boolean): Array<[string, Sub]> {
+    const found: Array<[string, Sub]> = [];
+    for (const [sid, m] of this.subs)
+      for (const [qk, sub] of m) {
+        const s = `${sid}\n${qk}`;
+        if (!this.dormant.has(s) && are(sub)) found.push([s, sub]);
+      }
+    return found;
   }
 
   // Delivery of one pass (a commit, a new subscriber's run): changes per socket, sent as one patch each at the end.
@@ -5240,6 +5296,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * speaks "rowdiff"); null or `full`: the whole value.
    */
   private deliverOne(out: Delivery, sub: Sub, entry: QueryEntry, before: EntrySnapshot | null, full = false): void {
+    try {
+      this.deliverValue(out, sub, entry, before, full);
+    } catch (e) {
+      // The others' deliveries go on (`entryBroke`).
+      if (entry.error) console.error(`ember: an error of ${entry.fn} could not be sent`, e);
+      else this.entryBroke(entry, out, e);
+    }
+  }
+
+  private deliverValue(out: Delivery, sub: Sub, entry: QueryEntry, before: EntrySnapshot | null, full: boolean): void {
     const sid = sub.sid;
     if (this.expiredSocket(sid)) return;
     if (sub.gate && this.gates.get(sub.gate)?.error) return;
@@ -5704,7 +5770,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           };
           results.forEach((r, j) => {
             const i = toRun[j]!;
-            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: sendableError(r.error) };
+            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: sendableError(r.error, batch[i]!.fn) };
             outcomes[i] = out;
             const d = batch[i]!.dedup;
             if (!d || (!out.ok && d.okOnly)) return;
@@ -5770,7 +5836,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         const err = errInfo(e, "internal");
         for (const i of toRun) {
-          outcomes[i] = { ok: false, error: err };
+          outcomes[i] = { ok: false, error: sendableError(err, batch[i]!.fn) };
           encoded[i] = undefined;
         }
       }
@@ -8309,7 +8375,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.limitAdvice(msg.fn, usage);
           this.send(ws, { t: "qres", qid: msg.qid, ok: true, value, version: this.version });
         } catch (e) {
-          const error = errInfo(e, "Error");
+          const error = sendableError(errInfo(e, "Error"), msg.fn);
           this.reportError("query", msg.fn, error);
           this.emit(p, "query", msg.fn, error, undefined, "none");
           this.send(ws, { t: "qres", qid: msg.qid, ok: false, error });
@@ -8973,6 +9039,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   ): MutationOutcome {
     const denied = this.checkCallable(fn, "query", internal) ?? this.checkRevoked(identity);
     if (denied) return { ok: false, error: denied };
+    // An action gets the answer, or the error, as RPC carries it: a `Date` too. For anyone else it becomes JSON.
+    const toAction = internal && opts.caller === true;
     const p = opts.caller ? { t: 0, r: this.driver.rowsRead, w: this.driver.rowsWritten } : this.probe();
     let usage: Usage | undefined;
     const metrics = (bytesOut: number, error?: { code: string }): CallMetrics => withSingletons({ rowsRead: this.driver.rowsRead - p!.r, rowsWritten: this.driver.rowsWritten - p!.w, bytesOut, ...usageMetrics(usage, error) });
@@ -8987,8 +9055,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
       const value = r.value;
-      // (RPC would carry a `Date` or a `Map` to the Worker, whose JSON has none.)
-      if (opts.caller && !cached) checkAnswer(fn, value);
+      if (!toAction && !cached) checkAnswer(fn, value);
       const at = { version: this.version, epoch: this.epoch, ik: identTag(identity, cached ? cached.entry.who : whoOf(identity, { identityRead: true, tokenRead: track.token === true })) };
       // The caller's value (same epoch and identity) is still current: nothing it read changed since its version.
       const rs = opts.resume;
@@ -9006,7 +9073,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.emit(p, "query", fn, null, () => stringify(value ?? null).length, "none", usage);
       return { ok: true, value, ...at };
     } catch (e) {
-      const error = errInfo(e, "Error");
+      const info = errInfo(e, "Error");
+      const error = toAction ? info : sendableError(info, fn);
       this.reportError("query", fn, error);
       if (opts.caller) return { ok: false, error, metrics: metrics(0, error) };
       this.emit(p, "query", fn, error, undefined, "none");

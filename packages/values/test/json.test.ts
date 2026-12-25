@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { base64ToBytes, bytesToBase64, encodeJson, encodeJsonStable, encodeOrSay, fromJSONValue, parseValue, stringifyValue, toJSONValue, unencodable } from "../src/json.ts";
 
@@ -80,6 +81,39 @@ describe("stringifyValue (one pass when nothing needs a tag)", () => {
     }
     expect(encodeJson({ p: new Point(1, 2) })).toBe('{"p":{"x":1,"y":2}}');
     for (const x of [undefined, null, 1, "s", 1n, NaN, new Uint8Array(2), Buffer.from("a"), [], {}, Object.create(null), new Point(1, 2), { a: [{ b: undefined }] }]) expect(unencodable(x)).toBeUndefined();
+  });
+
+  it("only the language's built-ins are refused by name: a class with its own `Symbol.toStringTag` is its own fields, as before", () => {
+    class Money {
+      constructor(readonly cents: number) {}
+      get [Symbol.toStringTag]() {
+        return "Money";
+      }
+    }
+    const x = { b: new Money(7), a: 1n };
+    expect(unencodable(x)).toBeUndefined();
+    expect([encodeJson(x), encodeJsonStable(x)]).toEqual(['{"b":{"cents":7},"a":{"$int64":"1"}}', '{"a":{"$int64":"1"},"b":{"cents":7}}']);
+    // As the platform's (what R2's `head()` answers): its dates are refused with their path.
+    class HeadResult {
+      readonly key = "k";
+      constructor(readonly uploaded: unknown) {}
+      get [Symbol.toStringTag]() {
+        return "HeadResult";
+      }
+    }
+    expect(encodeJson(new HeadResult(7))).toBe('{"uploaded":7,"key":"k"}');
+    expect(unencodable({ file: new HeadResult(new Date(7)) })).toBe("Cannot convert Date to JSON (at file.uploaded): give its getTime() or toISOString()");
+    const lost: Array<[string, unknown]> = [["Map Iterator", new Map().keys()], ["Generator", (function* () {})()], ["AsyncGenerator", (async function* () {})()], ["WeakRef", new WeakRef({})], ["BigInt64Array", new BigInt64Array(1)], ["Uint8ClampedArray", new Uint8ClampedArray(1)], ["Error", new (class extends Error {})("no")]];
+    for (const [name, value] of lost) {
+      expect(unencodable({ value })).toBe(`Cannot convert ${name} to JSON (at value)`);
+      for (const encode of [encodeJson, encodeJsonStable]) expect(() => encode({ value })).toThrow(`Cannot convert ${name} to JSON`);
+    }
+  });
+
+  it("a Uint8Array of another realm is refused, and says so", () => {
+    const x = runInNewContext("new Uint8Array(2)") as Uint8Array;
+    expect(unencodable({ x })).toBe("Cannot convert Uint8Array to JSON (at x): give one of this realm, new Uint8Array(bytes)");
+    expect(encodeJson({ x: new Uint8Array(x) })).toBe('{"x":{"$bytes":"AAA="}}');
   });
 
   it("writes a __proto__ own key as data on both paths", () => {

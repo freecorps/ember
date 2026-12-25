@@ -1,6 +1,6 @@
 // Arguments that JSON does not carry (#691): refused, with their path, before anything is stored or sent.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EmberClient, MemoryPendingStorage, mutateOverHttp, stableStringify, unsafeRef, type OptimisticUpdate, type QuerySnapshot } from "../src/index.ts";
+import { EmberClient, MemoryPendingStorage, mutateOverHttp, stableStringify, unsafeRef, type ClientPlugin, type OptimisticUpdate, type QuerySnapshot } from "../src/index.ts";
 import { watchPaginatedQuery } from "../src/paginate.ts";
 import { makeClient, messagesServer, tick, until } from "./helpers.ts";
 
@@ -78,4 +78,61 @@ it("bytes, int64, special numbers and an object of an app's class go as before",
   const { server, c } = setup();
   await c.mutation(send, { channel: "a", body: { b: new Uint8Array([1]), n: 5n, z: -0, p: new Point(), u: undefined } });
   expect(server.rows("org:acme", "messages")).toMatchObject([{ body: { b: new Uint8Array([1]), n: 5n, z: -0, p: { x: 1 } } }]);
+});
+
+it("a restored mutation that holds a `Date` (an earlier version sent `{}` for it) is dropped, and the ones after it go in order", async () => {
+  const storage = new MemoryPendingStorage();
+  const record = (mid: string, body: unknown) => ({ mid, shard: "org:acme", fn: "messages:send", args: { channel: "a", body }, createdAt: 1, identity: null });
+  for (const r of [record("s-1", "first"), record("s-2", { at: new Date(7) }), record("s-3", "third")]) storage.put(r as never);
+  const server = messagesServer();
+  const results: unknown[] = [];
+  const c = makeClient(server, { storage, onRestoredMutationResult: (r, out) => void results.push([r.mid, out.ok ? "ran" : { code: out.error.code, outcome: out.error.outcome, message: out.error.message }]) });
+  clients.push(c);
+  await c.mutation(send, { channel: "a", body: "new" });
+  await until(() => results.length === 3);
+  expect(server.rows("org:acme", "messages").map((r) => (r as { body: unknown }).body)).toEqual(["first", "third", "new"]);
+  expect(results).toContainEqual(["s-2", { code: "bad_args", outcome: "rejected", message: "Invalid arguments for messages:send: Cannot convert Date to JSON (at args.body.at): give its getTime() or toISOString()" }]);
+  expect(results).toEqual(expect.arrayContaining([["s-1", "ran"], ["s-3", "ran"]]));
+  await until(() => c.connectionState().pendingMutations === 0);
+  expect(await storage.load()).toEqual([]);
+});
+
+describe("with a plugin, what is checked is what it gives", () => {
+  const text = (a: Record<string, unknown>) => (a.body instanceof Date ? { ...a, body: a.body.toISOString() } : a);
+  const args = { channel: "a", body: new Date(7) };
+  const make = (plugin: ClientPlugin) => {
+    const server = messagesServer();
+    const storage = new MemoryPendingStorage();
+    const put = vi.spyOn(storage, "put");
+    const c = makeClient(server, { storage, plugins: [plugin] });
+    clients.push(c);
+    return { server, put, c };
+  };
+
+  it("one that writes a `Date` as text still may", async () => {
+    const { server, c } = make({ name: "dates", queryArgs: text, actionArgs: text, mutationArgs: (a) => ({ wireArgs: text(a) }) });
+    await c.mutation(send, args);
+    expect(server.rows("org:acme", "messages")).toMatchObject([{ body: "1970-01-01T00:00:00.007Z" }]);
+    await expect(c.query(list, { channel: "a", body: new Date(7) })).resolves.toHaveLength(1);
+  });
+
+  it("one that leaves a `Date` is refused: nothing is stored or sent, and the optimistic update is undone", async () => {
+    const at = { ...args };
+    for (const wireArgs of [at, Promise.resolve(at)]) {
+      const { server, put, c } = make({ name: "none", queryArgs: (a) => ({ ...a }), actionArgs: (a) => ({ ...a }), mutationArgs: () => ({ wireArgs }) });
+      const refused = (fn: string) => ({ code: "bad_args", outcome: "rejected", message: `Invalid arguments for ${fn}: Cannot convert Date to JSON (at args.body): give its getTime() or toISOString()` });
+      const ran = vi.fn();
+      await expect(c.mutation(send, args, { optimisticUpdate: ran })).rejects.toMatchObject(refused("messages:send"));
+      expect(ran).toHaveBeenCalled();
+      await expect(c.action(act, args)).rejects.toMatchObject(refused("messages:act"));
+      await expect(c.query(list, args)).rejects.toMatchObject(refused("messages:list"));
+      const seen: QuerySnapshot[] = [];
+      c.subscribe(list, args, undefined, (s) => seen.push(s));
+      expect(seen).toMatchObject([{ status: "error", error: refused("messages:list") }]);
+      await tick(5);
+      expect(put).not.toHaveBeenCalled();
+      expect(c.connectionState().pendingMutations).toBe(0);
+      expect(server.history.flatMap((ws) => ws.sent).filter((m) => (m as { t?: string }).t === "mut")).toEqual([]);
+    }
+  });
 });
