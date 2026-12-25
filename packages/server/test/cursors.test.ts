@@ -66,6 +66,37 @@ describe("a cursor of one query", () => {
     }
   });
 
+  test("a handler that pages one range and then another: the contract's lines walk both; without them the second one's cursor is refused", () => {
+    const s = shard();
+    const walk = (list: (db: any, o: PaginationOpts) => Page) => {
+      const pages: number[][] = [];
+      for (let cursor: string | null = null, i = 0; i < 20; i++) {
+        const r = s.page((db) => ({ paginate: (o) => list(db, o) }), { numItems: 4, cursor });
+        pages.push(r.page.map((d) => d.n));
+        if (r.isDone) return pages;
+        cursor = r.continueCursor;
+      }
+      throw new Error("no end");
+    };
+    const part = (db: any, room: string) => desc(byRoom(room))(db);
+    expect(
+      walk((db, { numItems, cursor }) => {
+        if (cursor?.startsWith("a:")) {
+          const r = part(db, "a").paginate({ numItems, cursor: cursor.slice(2) || null });
+          return { ...r, continueCursor: `a:${r.continueCursor}` };
+        }
+        const r = part(db, "b").paginate({ numItems, cursor });
+        return r.isDone ? { ...r, isDone: false, continueCursor: "a:" } : r;
+      }),
+    ).toEqual([[11, 9, 7, 5], [3, 1], [10, 8, 6, 4], [2, 0]]);
+    expect(() =>
+      walk((db, o) => {
+        const r = part(db, "none before b").paginate(o);
+        return r.page.length ? r : part(db, "b").paginate(o);
+      }),
+    ).toThrow("cursor");
+  });
+
   test("is refused by one whose value it only begins with", () => {
     const s = shard();
     s.e.runMutation(internalMutationGeneric({ handler: ((ctx: any) => ["z", "z\0", "z\0b"].forEach((room) => [1, 2, 3].forEach((n) => ctx.db.insert("msgs", { room, who: "x", n, text: "" })))) as never }) as never);
