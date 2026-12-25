@@ -1,6 +1,6 @@
 // Discovers the files of an `ember/` directory.
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 
 /** Files with a special meaning; everything else (`*.ts`) is a function module. */
@@ -33,7 +33,11 @@ export function findFile(dir: string, base: string): string | null {
 }
 
 /** Whether `discover()` takes a file of the folder (its path, with `/`): any folder and file whose name does not say no. */
-export const isDiscovered = (file: string): boolean => /\.(ts|tsx|js|mjs)$/.test(file) && !file.endsWith(".d.ts") && !/\.(test|spec)\.[a-z]+$/.test(file) && file.split("/").every(isListed);
+export const isDiscovered = (file: string): boolean => /\.(ts|tsx|js|mjs)$/.test(file) && !file.endsWith(".d.ts") && !hasDots(file) && file.split("/").every(isListed);
+/** `a.test.ts`, `test.setup.ts`: no module, as in Convex (which deploys none with two dots), but for Ember's own configs. */
+const hasDots = (file: string): boolean => /\.[^/]*\.[a-z]+$/.test(file) && !RESERVED.has(file.replace(/\.[a-z]+$/, ""));
+/** What `discover()` leaves out in silence has no functions, or is a test. */
+const REGISTERS = /^export\s+(?:default|const\s+[\w$]+\s*=)\s*(?:internal)?(?:query|mutation|action|Query|Mutation|Action|httpAction)\s*\(/m;
 const isListed = (name: string): boolean => !(name.startsWith(".") || name.startsWith("_") || name === "node_modules");
 
 export function discover(dir: string): ProjectFiles {
@@ -47,8 +51,14 @@ export function discover(dir: string): ProjectFiles {
         walk(p);
         continue;
       }
-      if (!isDiscovered(name)) continue;
-      const path = relative(dir, p).split(sep).join("/").replace(/\.[a-z]+$/, "");
+      const file = relative(dir, p).split(sep).join("/");
+      const path = file.replace(/\.[a-z]+$/, "");
+      if (!isDiscovered(file)) {
+        // (Functions that nobody could call, and no error to say so.)
+        if (/\.(ts|tsx|js|mjs)$/.test(name) && hasDots(file) && !/\.(test|spec|d)\.[a-z]+$/.test(name) && REGISTERS.test(readFileSync(p, "utf8")))
+          throw new Error(`Bad module path "${path}": a file with two dots in its name is no module, and this one registers functions. Use letters, digits, "_" and "-"`);
+        continue;
+      }
       if (RESERVED.has(path)) continue;
       if (!MODULE_PATH.test(path)) throw new Error(`Bad module path "${path}": use letters, digits, "_" and "-"`);
       modules.push({ path, file: p });
