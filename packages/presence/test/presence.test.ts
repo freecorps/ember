@@ -37,6 +37,19 @@ function setup() {
 }
 
 describe("Presence", () => {
+  it("a cursor that JSON cannot carry is refused at the call, throttled or not (#691)", async () => {
+    const { client, presence, pubs } = setup();
+    const a = presence(client("ana"), { cursorThrottleMs: 20 });
+    await until(() => a.members().length === 1);
+    const bad = () => a.moveCursor({ at: new Date(7) } as never);
+    const refused = expect.objectContaining({ code: "bad_args", message: "Cannot convert Date to JSON (at cursor.at): give its getTime() or toISOString()" });
+    expect(bad).toThrow(refused);
+    a.moveCursor({ x: 1, y: 1 });
+    expect(bad).toThrow(refused);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(pubs().map((m) => (m as { data: { at: unknown } }).data.at)).toEqual([{ x: 1, y: 1 }]);
+  });
+
   it("members of the room, with their state; a member that leaves goes", async () => {
     const { client, presence } = setup();
     const a = presence<{ name: string }>(client("ana"), { state: { name: "Ana" } });
@@ -147,6 +160,20 @@ describe("Presence", () => {
       expect(a.cursors()[0]).toMatchObject({ user: "zoe", at: { x: 3, y: 3 } });
       // Its own never left the others.
       expect(z.cursors().map((c) => c.user)).toEqual(["ana"]);
+    });
+
+    it("a cursor that JSON cannot carry is refused at the call here too, and the one before it stays (#691)", async () => {
+      const { client, presence } = setup();
+      const ca = client("ana");
+      const a = presence(ca, { cursorThrottleMs: 0 });
+      const b = presence(client("bia"));
+      await until(() => a.members().length === 2 && b.members().length === 2);
+      const answer = wait(ca);
+      a.moveCursor(at);
+      expect(() => a.moveCursor({ at: new Date(7) } as never)).toThrow(expect.objectContaining({ code: "bad_args" }));
+      answer("caio");
+      await until(() => b.cursors().length === 1);
+      expect(b.cursors()[0]).toMatchObject({ user: "caio", at });
     });
 
     it("on another socket, the ones that rest come back by themselves", async () => {

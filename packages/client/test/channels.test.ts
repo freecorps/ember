@@ -49,6 +49,23 @@ describe("client.channel()", () => {
     expect(s.history).toHaveLength(1);
   });
 
+  it("data and state that JSON does not carry are refused at the call; nothing is sent (#691)", async () => {
+    const s = server();
+    const a = client(s, "user:ana");
+    const at = new Date(0);
+    const refused = (path: string) => expect.objectContaining({ code: "bad_args", message: `Cannot convert Date to JSON (at ${path}): give its getTime() or toISOString()` });
+    expect(() => a.channel("room:1", { state: { at } })).toThrow(refused("state.at"));
+    const room = a.channel<unknown, unknown>("room:1", { state: { n: 1 } });
+    // Before it is joined too: the state would wait for the socket, and fail there.
+    expect(() => room.setState({ at })).toThrow(refused("state.at"));
+    expect(() => room.publish([{ at }])).toThrow(refused("data[0].at"));
+    await until(() => room.status() === "joined");
+    expect(room.members()).toMatchObject([{ state: { n: 1 } }]);
+    expect(() => room.publish(at)).toThrow(refused("data"));
+    expect(sent(s, "pub")).toEqual([]);
+    expect(sent(s, "join")).toHaveLength(1);
+  });
+
   it("members and messages between two clients; publish needs to be joined; state updates", async () => {
     const s = server();
     const a = client(s, "user:ana");
@@ -653,6 +670,22 @@ describe("client.channel()", () => {
       });
     });
 
+    it("data and state that JSON does not carry are refused at the call here too, and the state given before stays (#691)", async () => {
+      const { a, ch, ws, from } = await joined("user:ana", "room:1");
+      const answer = pending(a);
+      const bad = { at: new Date(0) };
+      const refused = expect.objectContaining({ code: "bad_args" });
+      expect(() => ch.publish(bad as never)).toThrow(refused);
+      ch.setState({ n: 1 });
+      expect(() => ch.setState(bad)).toThrow(refused);
+      expect(() => a.channel("room:2", { state: bad })).toThrow(refused);
+      answer("user:bia");
+      await until(() => ch.status() === "joined");
+      await tick(5);
+      expect(ch.members()).toMatchObject([{ user: "bia", state: { n: 1 } }]);
+      expect(out(ws, from)).toEqual(["auth null", "auth user:bia", "join room:1"]);
+    });
+
     it("a refused channel asked for again and left before the answer: the shard does not keep it", async () => {
       let open = false;
       const s = server({ ephemeral: { authorize: () => open } });
@@ -686,7 +719,7 @@ describe("client.channel()", () => {
       await until(() => second?.status() === "joined");
       s.revokeSockets();
       await tick();
-      const me = unsafeRef<"query", Record<string, never>, string | null>("users:me");
+      const me = unsafeRef<"query">("users:me");
       a.subscribe(me, {}, {}, () => {});
       await until(() => a.localQueryResult(me, {})?.value === "ana", 500);
       expect(s.history).toHaveLength(2);

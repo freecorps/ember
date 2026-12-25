@@ -165,6 +165,11 @@ describe("useQueries", () => {
 
 describe("arguments that the types let through as `any`", () => {
   const REFUSED: Record<string, unknown> = { date: { x: new Date(0) }, map: [new Map()], instance: { a: [new (class Point {})()] }, hole: { l: [undefined] }, reserved: { $x: 1 }, big: { n: 1n << 64n } };
+  /** What Ember's `useQuery` says of it, and what Convex's does. */
+  const OWN: Record<string, [string, string]> = {
+    date: ["Cannot convert Date to JSON (at x.x): give its getTime() or toISOString()", "Date is not a supported Convex type (present at path .x.x)."],
+    map: ["Cannot convert Map to JSON (at x[0]): give Object.fromEntries(map) or [...map]", "Map is not a supported Convex type (present at path .x[0])."],
+  };
   const echo = ref<compatServer.FunctionReference<"query", "public", Record<string, unknown>, unknown>>("items:echo");
   const keep = ref<compatServer.FunctionReference<"mutation", "public", Record<string, unknown>, unknown>>("items:keep");
 
@@ -178,7 +183,9 @@ describe("arguments that the types let through as `any`", () => {
         try {
           renderHook(() => s.hooks.useQuery(echo, { x }), { wrapper: s.wrapper });
         } catch (e) {
-          said.push((e as Error).message);
+          // Ember's `useQuery` encodes its arguments first, so what has no JSON is refused in Ember's words there.
+          const own = s.hooks === native ? OWN[kind] : undefined;
+          said.push(own?.[0] === (e as Error).message ? own[1] : (e as Error).message);
         }
       }
       return said;
@@ -192,7 +199,7 @@ describe("arguments that the types let through as `any`", () => {
     const x = new Uint8Array([1, 2]).buffer;
     expect(await both(async (s) => renderHook(() => s.hooks.useMutation(keep), { wrapper: s.wrapper }).result.current({ x }))).toEqual({ x: new Uint8Array([1, 2]) });
     const s = makeClient(makeServer());
-    expect(() => renderHook(() => native.useQuery(echo, { x }), { wrapper: s.wrapper })).toThrow("ArrayBuffer is not supported here: use Uint8Array");
+    expect(() => renderHook(() => native.useQuery(echo, { x }), { wrapper: s.wrapper })).toThrow("Cannot convert ArrayBuffer to JSON (at x): give new Uint8Array(buffer)");
   });
 });
 

@@ -9,6 +9,7 @@
  * The socket runs as whoever the shard was last told. From `setAuth` until the new source's token is on it, that is still
  * the user before: nothing is joined or published, and nothing that arrives is taken (`pause`, `ChannelHost.ready`).
  */
+import { unencodable } from "@freecorps/ember-values";
 import { EmberError } from "./errors.ts";
 import type { ClientMessage, ServerMessage } from "./protocol.ts";
 
@@ -131,6 +132,12 @@ export const CHANNEL_KEEPALIVE_MS = 30_000;
 /** Refusals of a member state itself (its JSON too large, or its validator): that state is not asked for again. */
 const STATE_REFUSALS = new Set(["invalid_state", "too_large"]);
 
+/** What a channel sends is checked at the call (#691): a state waits for the socket, where nobody could be told. */
+function sendable(x: unknown, what: "data" | "state"): void {
+  const why = unencodable(x, what);
+  if (why) throw new EmberError("bad_args", why, undefined, { outcome: "rejected" });
+}
+
 export class Channels {
   private readonly entries = new Map<string, Entry>();
   private readonly byShard = new Map<string, Set<Entry>>();
@@ -158,6 +165,7 @@ export class Channels {
   }
 
   open<T, S>(name: string, opts: ChannelOptions<S>): Channel<T, S> {
+    sendable(opts.state, "state");
     const shard = this.host.shardOf(opts.shard);
     const key = `${shard}\u0000${name}`;
     let e = this.entries.get(key);
@@ -184,12 +192,14 @@ export class Channels {
       // Only while joined: after the socket dropped, the id was the previous socket's (the next one gets another).
       self: () => (mine.left || entry.status !== "joined" ? null : entry.self),
       publish: (data: T) => {
+        sendable(data, "data");
         // (Never `joined` on a socket that runs as the user before: `pause`, `onAuth`.)
         if (mine.left || entry.status !== "joined" || !this.host.ready(shard)?.ephemeral) return false;
         this.host.send(shard, { t: "pub", ch: name, data });
         return true;
       },
       setState: (state: S) => {
+        sendable(state, "state");
         if (mine.left) return;
         entry.state = { v: state };
         this.sendJoin(entry);

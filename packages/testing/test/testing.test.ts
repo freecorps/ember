@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { anyApi, AppError, MAX_ANSWER_BYTES, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules, type MutationCtx } from "@freecorps/ember-server";
 import { emberTest, type EmberTestOptions, expectError } from "../src/index.ts";
 import { AUTH_HOST, type AuthHost } from "../src/held-run.ts";
@@ -202,6 +202,52 @@ describe("an answer that cannot be encoded (#520)", () => {
       await expect(call()).rejects.toMatchObject({ code: "ResultNotEncodable", message: "The result of answers:bad cannot be encoded: no rows" });
     }
     expect(await t.query(api.messages.list, { room: "a" })).toEqual([]);
+  });
+
+  it("a `Date` in an answer is refused to a client, as by a shard and the Worker, not between actions (#691)", async () => {
+    const answers = {
+      q: query({ args: {}, handler: () => ({ rows: [{ at: new Date(7) }] }) }),
+      m: mutation({ args: {}, handler: () => ({ rows: [{ at: new Date(7) }] }) }),
+      a: action({ args: {}, handler: async () => ({ rows: [{ at: new Date(7) }] }) }),
+      asks: action({ args: {}, handler: async (ctx) => ((await ctx.runAction(unsafeRef<"action">("answers:a"), {})) as { rows: Array<{ at: Date }> }).rows[0]!.at.getTime() }),
+    };
+    using t = emberTest({ schema, modules: { messages, answers } });
+    const api = anyApi.answers!;
+    for (const [name, call] of [["q", () => t.query(api.q!, {})], ["m", () => t.mutation(api.m!, {})], ["a", () => t.action(api.a!, {})]] as const) {
+      await expect(call()).rejects.toMatchObject({ code: "ResultNotEncodable", message: `The result of answers:${name} cannot be encoded: Cannot convert Date to JSON (at rows[0].at): give its getTime() or toISOString()` });
+    }
+    expect(await t.action(api.asks!, {})).toBe(7);
+  });
+
+  it("an error whose data has a `Date` reaches a client without it, and the log says so once per function (#691)", async () => {
+    const refuse = (): never => {
+      throw new AppError("Closed", "closed", { code: "holiday", at: new Date(7) });
+    };
+    const at = (e: unknown) => (e as { data: { at: Date } }).data.at.getTime();
+    const answers = {
+      badQuery: query({ args: {}, handler: refuse }),
+      badMutation: mutation({ args: {}, handler: refuse }),
+      badAction: action({ args: {}, handler: async () => refuse() }),
+      catches: action({ args: {}, handler: async (ctx) => [await ctx.runQuery(unsafeRef<"query">("answers:badQuery"), {}).catch(at), await ctx.runAction(unsafeRef<"action">("answers:badAction"), {}).catch(at)] }),
+    };
+    using t = emberTest({ schema, modules: { messages, answers } });
+    const api = anyApi.answers!;
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (let i = 0; i < 2; i++) {
+        for (const call of [() => t.query(api.badQuery!, {}), () => t.mutation(api.badMutation!, {}), () => t.action(api.badAction!, {})]) {
+          const e = await call().then(() => undefined, (e: unknown) => e);
+          expect(e).toMatchObject({ code: "Closed", message: "closed" });
+          expect((e as { data?: unknown }).data).toBeUndefined();
+        }
+      }
+      expect(log.mock.calls.map((x) => x[0])).toEqual(
+        ["badQuery", "badMutation", "badAction"].map((fn) => `ember: an error of answers:${fn} reaches its caller without its data, which cannot be sent: Cannot convert Date to JSON (at data.at): give its getTime() or toISOString()`),
+      );
+    } finally {
+      log.mockRestore();
+    }
+    expect(await t.action(api.catches!, {})).toEqual([7, 7]);
   });
 
   it("a copy is answered, and an error's data is copied or left out, as from a shard", async () => {

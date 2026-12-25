@@ -36,8 +36,10 @@ import {
   compareCodePoints,
   errorFromWire,
   answerCopy,
+  checkAnswer,
   errorInfo,
   sendableError,
+  type WireError,
   flattenFunctions,
   getFunctionName,
   answerOf,
@@ -641,9 +643,21 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     return s;
   };
 
-  /** Rethrows engine errors as they would reach a client (code, data, kind). */
-  const asClientError = (e: unknown): never => {
-    const sent = errorFromWire(sendableError(errorInfo(e)));
+  /**
+   * Rethrows an error of the function `fn` as it reaches who called it (code, data, kind): over JSON (a client, or
+   * anyone for a mutation, whose outcome a shard keeps), or with `rpc` as an action gets it, whose `data` RPC copies.
+   */
+  const asClientError = (e: unknown, fn: string, rpc = false): never => {
+    const info = errorInfo(e);
+    let wire: WireError | undefined;
+    if (rpc) {
+      try {
+        wire = structuredClone(info);
+      } catch {
+        // An object of an app's class, which RPC refuses: as JSON has it.
+      }
+    }
+    const sent = errorFromWire(wire ?? sendableError(info, fn));
     thrown.set(sent, thrown.get(e as object) ?? e);
     throw sent;
   };
@@ -797,13 +811,24 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const make = (identity: Identity | null, system = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
 
+    /** A query or an action a client calls: its answer is refused when it has no JSON, as a shard and the Worker do. */
+    const toCaller = async <T>(ref: AnyFunctionReference, run: () => T | Promise<T>): Promise<T> => {
+      const name = getFunctionName(ref);
+      try {
+        const value = await run();
+        checkAnswer(name, value);
+        return value;
+      } catch (e) {
+        return asClientError(e, name);
+      }
+    };
     const runQuery = (name: AnyFunctionReference | string, args: unknown, shard: string, asGiven = false) => {
       try {
         const r = outsideAction(() => engineOf(shard).runQuery(name as never, args ?? {}, auth, asGiven ? { asGiven: true } : undefined));
         record(r.usage);
         return r.value;
       } catch (e) {
-        return asClientError(e);
+        return asClientError(e, getFunctionName(name), true);
       }
     };
     const runMutation = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
@@ -811,7 +836,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       try {
         r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth, { answer }));
       } catch (e) {
-        return asClientError(e);
+        return asClientError(e, getFunctionName(name));
       }
       record(r.usage);
       logChanges(shard, r.changes);
@@ -836,7 +861,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, internal, http, run);
         return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null, run)), fail: failApi(f) }, a)));
       } catch (e) {
-        return asClientError(e);
+        return asClientError(e, name, true);
       }
     };
     const schedule = (shard: string, scope: readonly string[], runAt: number, ref: unknown, args: unknown) => {
@@ -1186,7 +1211,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       try {
         out = engineOf(shard).runMutation(applier as never, { source, prev, rows: rows.map((r) => ({ seq: ++s, ...r })) });
       } catch (e) {
-        return asClientError(e);
+        return asClientError(e, "seedReplica");
       }
       // A gap would silently apply nothing: say so instead (the shard's replica state was changed behind the harness).
       if ((out.value as { resync?: boolean } | null)?.resync) throw new Error(`seedReplica: ${shard} is behind on ${source} (its replica state changed outside seedReplica)`);
@@ -1230,7 +1255,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           const shard = shardOf(ref, args, opts?.shard, identity);
           if (globalIndexes.fills(shard)) await filled(shard);
           for (let w; (w = runs.wait("t.query")); ) await w;
-          return runQuery(ref, args, shard);
+          return toCaller(ref, () => runQuery(ref, args, shard));
         }),
       mutation: (ref, ...rest) =>
         tracked(async () => {
@@ -1244,7 +1269,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         tracked(async () => {
           const { args, opts } = split(rest);
           for (let w; (w = runs.wait("t.action")); ) await w;
-          return runAction(getFunctionName(ref), args, shardOf(ref, args, opts?.shard, identity), false);
+          const shard = shardOf(ref, args, opts?.shard, identity);
+          return toCaller(ref, () => runAction(getFunctionName(ref), args, shard, false));
         }),
       _action: (name, args, shard, run) => runAction(name, args, shard, true, false, run),
       withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),
