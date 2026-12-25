@@ -212,7 +212,8 @@ async function walk(seed: number): Promise<string[]> {
         t.c.query(mine, {}).then(
           (v) => {
             const as = String(v).split(" ")[0];
-            // (With a source that fails a query goes out as nobody's, and `onError` hears of it.)
+            // On purpose (`httpToken`): while the source fails, a one-shot query goes out signed out and is answered as
+            // nobody's, since what anyone may read does not depend on the source. `onError` hears of it (`auth_failed`).
             if (as !== who && t.user() === who && !(as === "undefined" && t.failed() >= at)) bad(`a query of ${t.name}, ${who}'s, answered as ${String(v)}`);
           },
           () => {},

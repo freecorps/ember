@@ -1131,3 +1131,45 @@ describe("client.channel()", () => {
     });
   });
 });
+
+describe("FakeEmberServer: a socket whose token is over, and channels (as the runtime)", () => {
+  const joined = async (server: FakeEmberServer, token: string) => {
+    const ws = new server.WebSocket("wss://x.test/ws/org:acme") as unknown as FakeSocket;
+    await tick();
+    ws.send(JSON.stringify({ t: "hello", protocol: 1, clientId: token, token, features: ["ephemeral"] }));
+    ws.send(JSON.stringify({ t: "join", ch: "room:a" }));
+    await tick();
+    ws.received.length = 0;
+    return { ws, says: () => ws.received.splice(0).map((m) => (m === "pong" ? m : m.t === "err" || m.t === "left" ? `${m.t} ${m.code}` : m.t)) };
+  };
+
+  it("told `authExpired` once until its next `auth`: at the first message it misses, or the first frame refused", async () => {
+    const server = new FakeEmberServer({ ephemeral: true });
+    const a = await joined(server, "user:ana");
+    const b = await joined(server, "user:bob");
+    a.says();
+    const pub = (x: typeof a) => x.ws.send(JSON.stringify({ t: "pub", ch: "room:a", data: 1 }));
+    server.expireAuth(undefined, false);
+    b.ws.send(JSON.stringify({ t: "auth", token: "user:bob" }));
+    await tick();
+    b.says();
+    // (Bob's `auth` was told to the room.)
+    expect(a.says()).toEqual(["authExpired"]);
+    pub(b);
+    pub(a);
+    a.ws.send(JSON.stringify({ t: "join", ch: "room:a" }));
+    a.ws.send(JSON.stringify({ t: "join", ch: "room:b" }));
+    a.ws.send(JSON.stringify({ t: "pub", ch: "room:b", data: 1 }));
+    await tick();
+    expect(a.says()).toEqual(["err auth_expired", "err auth_expired", "left auth_expired", "err not_joined"]);
+    a.ws.send(JSON.stringify({ t: "auth", token: "user:ana" }));
+    pub(b);
+    await tick();
+    expect(a.says()).toEqual(["joined", "msg"]);
+    server.expireAuth(undefined, false);
+    pub(a);
+    pub(a);
+    await tick();
+    expect(a.says()).toEqual(["authExpired", "err auth_expired", "err auth_expired"]);
+  });
+});

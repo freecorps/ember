@@ -1,6 +1,6 @@
 // When a token is renewed on a device whose clock is wrong (#699): by its own lifetime (`exp - iat`), not by that clock.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { unsafeRef, watchAuth, type EmberClientOptions } from "../src/index.ts";
+import { unsafeRef, watchAuth, type EmberClientOptions, type EmberError } from "../src/index.ts";
 import { FakeBrowser, type FakeEmberServer } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, slowSockets } from "./helpers.ts";
 import { hubLoadTracker, settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
@@ -548,6 +548,32 @@ describe("several frames were on their way as the token ended: what the shard sa
     dead = made;
     server.revokeSockets(SHARD);
     for (const w of writes) await expect(w).resolves.toBeTypeOf("string");
+    expect(all.map((x) => x.now())).toEqual(all.map(() => ({ status: "authenticated", refreshing: false })));
+  });
+
+  it.each([0, 20, 60, 100, 1000])("two tabs, every new token with the same `exp` (the session's end), revoked %i ms after a renewal, and sources that keep the one they have now: both go on", async (gap) => {
+    let [made, dead] = [0, 0];
+    const [first, later] = [mint(5 * MIN), mint(10 * MIN)].map((t) => t.split(".")[1]!);
+    const next = (payload = later!) => `h.${payload}.${++made}`;
+    const number = (t: string) => Number(t.split(".")[2]);
+    const server = messagesServer({ verify: (t) => (number(t) > dead ? { subject: claims(t).sub } : null), revoked: (t) => number(t) <= dead });
+    const kept: string[] = [];
+    const all = await tabsOf(2, server, () => next(first), { onError: () => {} });
+    const renew = () => all.forEach((_, i) => (kept[i] = next()));
+    renew();
+    all.forEach((x, i) => x.c.setAuth(() => kept[i]!));
+    await until(() => authsOf(server) > 0 && server.open(SHARD)[0]!.identity?.exp === undefined);
+    await pass(gap);
+    const heard: unknown[] = [];
+    for (let i = 0; i < 12; i++) {
+      for (const x of all) void x.c.mutation(send, { channel: "g", body: "1" }).then(() => heard.push("ran"), (e: EmberError) => heard.push(e.code));
+      await pass(i < 6 ? 20 : 10 * S);
+      if (i !== 1) continue;
+      dead = made;
+      renew();
+      server.revokeSockets(SHARD);
+    }
+    expect(heard).toEqual(Array.from({ length: 24 }, () => "ran"));
     expect(all.map((x) => x.now())).toEqual(all.map(() => ({ status: "authenticated", refreshing: false })));
   });
 

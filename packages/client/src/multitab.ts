@@ -1261,14 +1261,24 @@ class Leader {
     }
   }
 
+  /**
+   * Whether another token of the group's identity, with this `exp`, takes the place of the shared socket's: a later one,
+   * or any once that one expired. While the shard may have said that of it (`doubt`), one with the same `exp` too: an
+   * issuer may end every token with the session, and its tab would not bring it again.
+   */
+  private renews(g: Group, exp: number | null): boolean {
+    if (g.expired) return true;
+    const cur = jwtExpOf(g.token);
+    return exp !== null && cur !== null && (g.doubt?.said ? exp >= cur : exp > cur);
+  }
+
   /** A token of the group's identity with a later `exp` (or any, once expired) renews the shared socket in place. */
   private renew(g: Group, token: string | null): boolean {
     if (!g.ready || g.refused || token === null || token === g.token) return false;
     const exp = jwtExpOf(token);
     const end = this.endOf(g, token);
     if (ended(end)) return false;
-    const cur = jwtExpOf(g.token);
-    if (!g.expired && !(exp !== null && cur !== null && exp > cur)) return false;
+    if (!this.renews(g, exp)) return false;
     g.token = token;
     this.endsAt(g, end);
     g.expired = false;
@@ -1523,8 +1533,7 @@ class Leader {
           }
           m.stale.clear();
           if (token !== null && token !== g.token) {
-            const cur = jwtExpOf(g.token);
-            if (g.expired || (exp !== null && cur !== null && exp > cur)) {
+            if (this.renews(g, exp)) {
               g.token = token;
               this.endsAt(g, end);
               g.expired = false;
