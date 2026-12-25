@@ -67,6 +67,20 @@ const WIDE = new Map<string, (s: string) => string>([["a", (s) => s + s]]);
 export function sizeOf(x: { at: string }): number { return (WIDE.get(x.at)?.(x.at) ?? "").length; }
 `,
   "../lib/line.ts": `${LINE}${LINES}`,
+  // (`cardOf`, `begin`: other names of what the module beside it has.)
+  "../lib/card.ts": `export const cardOf = (text: string) => ({ text });
+export const start = (x: { at: string }) => { void (async () => { for (let i = 0; i < 4; i++) await null; x.at = "b"; })(); return 1; };
+export interface Card { code: string; name?: string; key: string }
+export function cardWith(all: readonly Card[], key: string): Card { const c = all.find((x) => x.key === key); if (!c) throw new Error("none"); return c; }
+`,
+  "../lib/cards.ts": `import { cardOf, cardWith, start, type Card } from "./card";
+const card = cardOf;
+export const mine = card;
+const begin = start;
+export const cardsOf = (all: readonly string[], _raw?: unknown): string => all.map((t) => card(t).text).join();
+export const beginAt = (x: { at: string }): number => begin(x);
+export const titleOf = (all: readonly Card[], notes: readonly (string | null)[], _raw?: unknown): string => [card(cardWith(all, "a").code).text, all[0]?.name, notes.map(String).join()].filter(Boolean).join(", ");
+`,
 };
 const TURNS = `for (let i = 0; i < 4; i++) await null;`;
 const SHELF = `const shelf = { at: "a" }; const mark = async (x: { at: string }) => { ${TURNS} x.at = "b"; };`;
@@ -245,6 +259,30 @@ const WRITES_NONE: readonly Row[] = [
   ["an empty map in an object", MAKES(`const groups = new Map<string, { count: number; net: Map<string, { cents: number }> }>(); const ask = () => { let g = groups.get("a"); if (!g) groups.set("a", (g = { count: 0, net: new Map() })); g.count++; return { n: g.count, ${LATER} }; }; ${BESIDE("ask()")}`)],
   ["all of it", MAKES(BESIDE(`shelf.at ? summary({ flags: { loans: true }, loans: true, fines: true, name: "" }, ["loans"], ["loans"], ["a"], loose) : null`))],
 ];
+/** Another name of a function, a member that some class has a getter for, and a function of the language as a callback. */
+const REPORT = `class Report_I { constructor(private readonly box: { at: string }) {} get code_I() { void mark(this.box); return "r"; } } const report = () => new Report_I(shelf).code_I;`;
+const CARDS = `interface Card_I { code_I: string; key: string } const cardIn = (all: readonly Card_I[], key: string): Card_I => { const c = all.find((x) => x.key === key); if (!c) throw new Error("none"); return c; };`;
+const TAG = `class Tag_I { constructor(private readonly box: { at: string }) {} toString() { void mark(this.box); return "t"; } }`;
+const NAMES_OF: readonly Row[] = [
+  ["a `let` that has another later", MAKES(`const cardOf = (t: string) => t.length; const ask = () => { let card = cardOf; if (shelf.at) card = (t) => { void mark(shelf); return t.length; }; return card("a"); }; ${BESIDE("ask()")}`)],
+  ["another name of an async function", MAKES(`const go = mark; const ask = () => { void go(shelf); return 1; }; ${BESIDE("ask()")}`)],
+  ["another name of one that leaves a call, outside of the app", MAKES(BESIDE("beginAt(shelf)"))],
+  ["a class that has all that is asked for, and a getter", MAKES(`${CARDS} class Full_I { key = "a"; constructor(private readonly box: { at: string }) {} get code_I() { void mark(this.box); return "f"; } } const ask = () => cardIn([new Full_I(shelf)], "a").code_I; ${BESIDE("ask()")}`)],
+  ["the call whose value is read leaves one", MAKES(`${REPORT} void report; const begin = () => { void mark(shelf); return { code_I: "c", key: "a" }; }; const ask = () => begin().code_I; ${BESIDE("ask()")}`)],
+  ["texts of objects that have their own", MAKES(`${TAG} const ask = () => [new Tag_I(shelf)].map(String).join(); ${BESIDE("ask()")}`)],
+  ["texts of lists of them", MAKES(`${TAG} const ask = () => Array.from([[new Tag_I(shelf)]], String).join(); ${BESIDE("ask()")}`)],
+  ["texts of anything", MAKES(`${TAG} const all: unknown[] = [new Tag_I(shelf)]; const ask = () => all.map(String).join(); ${BESIDE("ask()")}`)],
+  ["a function of the app that is called `Boolean`", MAKES(`const Boolean = (x: { at: string }) => { void mark(x); return true; }; const ask = () => [shelf].filter(Boolean).length; ${BESIDE("ask()")}`)],
+];
+const NAMES_OF_NONE: readonly Row[] = [
+  ["another name of a function", MAKES(`const cardOf = (text: string) => ({ text }); const card = cardOf; const ask = () => ({ all: ["a"].map(card), one: card("a").text, ${LATER} }); ${BESIDE("ask()")}`)],
+  ["one of another module", MAKES(`const ask = () => ({ one: mine("a").text, ${LATER} }); ${BESIDE("ask()")}`)],
+  ["one in a file outside of the app", MAKES(BESIDE(`cardsOf(["a"], loose)`))],
+  ["a class with such a getter, and no key", MAKES(`${REPORT} void report; ${CARDS} const ask = () => ({ code: cardIn([{ code_I: "c", key: "a" }], "a").code_I, ${LATER} }); ${BESIDE("ask()")}`)],
+  ["`Boolean`, as it is", MAKES(`const note: { by: string; text?: string } = { by: "ana" }; const ask = () => ({ line: [note.text, note.by].filter(Boolean).join(", "), ${LATER} }); ${BESIDE("ask()")}`)],
+  ["texts and numbers of plain values", MAKES(`const all: Array<number | null | "x"> = [1, null]; const ask = () => ({ line: all.map(String).join(), n: ["1"].map(Number), ${LATER} }); ${BESIDE("ask()")}`)],
+  ["all of it", MAKES(`class Sheet { get code() { void mark(shelf); return "s"; } } const sheet = () => new Sheet().code; void sheet; ${BESIDE(`shelf.at ? titleOf([{ code: "c", key: "a" }], ["n", null], loose) : null`)}`)],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -256,11 +294,12 @@ describe.each([
   ["stamped", all("a function that makes others", STAMPED, STAMPED_NONE)],
   ["looked up", all("a cache of any type", LOOKUPS, LOOKUPS_NONE)],
   ["written", all("a function that another gave", WRITES, WRITES_NONE)],
+  ["named", all("another name, a member, a function of the language", NAMES_OF, NAMES_OF_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; ${HEAD}`;
+    const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
     a = await app(`races-left-${which.replace(" ", "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
