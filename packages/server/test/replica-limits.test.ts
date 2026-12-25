@@ -6,6 +6,7 @@ import {
   defineSchema,
   defineTable,
   defineTriggers,
+  defineTxnState,
   makeId,
   mutationGeneric,
   replicaApplyFunction,
@@ -25,7 +26,7 @@ const schema = defineSchema({
 }) as unknown as SchemaDefinition;
 
 type Db = { insert(t: string, d: Record<string, unknown>): string; query(t: string): { collect(): unknown[] } };
-type Ctx = { db: Db; meta: { getTransactionMetrics(): { documentsWritten: { used: number }; rowsWritten: { used: number; remaining: number } } } };
+type Ctx = { txn: { get<S>(slot: unknown): S }; db: Db; meta: { getTransactionMetrics(): { documentsWritten: { used: number }; rowsWritten: { used: number; remaining: number } } } };
 const loose = <F>(f: unknown) => f as F;
 
 function shard(o: { limits?: Partial<Limits>; onPrice?: (ctx: Ctx, sku: string) => void; onSeen?: (ctx: Ctx, sku: string) => void } = {}) {
@@ -118,6 +119,54 @@ describe("the replication applier's limits (#809)", () => {
     const loop = shard({ onPrice: (ctx, sku) => void ctx.db.insert("seen", { sku }), onSeen: (ctx, sku) => void ctx.db.insert("seen", { sku }), limits: { triggerRuns: 20 } });
     expect(() => loop.apply(snapshot(3, 5))).toThrow(expect.objectContaining({ code: "TriggerLoop", message: expect.stringContaining("limit 20") }));
     for (const s of [greedy, loop]) expect([s.count("prices"), s.count("seen")]).toEqual([0, 0]);
+  });
+
+  describe("a transaction state that triggers fill (defineTxnState)", () => {
+    /** One row of `seen` per copied row, written by the flush; `sizes`: of each flush, and `there`: the rows of the copy it saw. */
+    const batched = (limits?: Partial<Limits>) => {
+      const sizes: number[] = [];
+      const there: number[] = [];
+      const skus = defineTxnState("skus", {
+        create: () => [] as string[],
+        flush: (ctx, all) => {
+          sizes.push(all.length);
+          there.push(s.count("prices"));
+          for (const sku of all) (ctx as unknown as Ctx).db.insert("seen", { sku });
+        },
+      });
+      const s = shard({ ...(limits ? { limits } : {}), onPrice: (ctx, sku) => void ctx.txn.get<string[]>(skus).push(sku) });
+      return { ...s, sizes, there };
+    };
+
+    test("a group at the cap: flushed every 200 rows, each time on the app's whole budget, in one transaction", () => {
+      const s = batched({ rowsWritten: 1_000, triggerRuns: 250 });
+      expect(s.apply(snapshot(20_000, 5)).value).toMatchObject({ applied: 20_000 });
+      expect(s.count("seen")).toBe(20_000);
+      expect(s.sizes).toEqual(Array.from({ length: 100 }, () => 200));
+      // As with push's pages: a flush sees the rows up to its own, and not the rest.
+      expect(s.there).toEqual(Array.from({ length: 100 }, (_, i) => 200 * (i + 1)));
+    });
+
+    test("the last rows are flushed too, and rows deleted by a switch or a delta count", () => {
+      const s = batched();
+      s.apply(snapshot(450, 5));
+      expect(s.sizes).toEqual([200, 200, 50]);
+      const fewer = snapshot(100, 9, 2) as Extract<ReplicaApplyArgs, { pull: unknown }>;
+      fewer.pull.tl = [2, "b"];
+      s.sizes.length = 0;
+      s.there.length = 0;
+      s.apply(fewer);
+      // 100 replaced, then 350 deleted: the flush after the first 100 of them has the 100 rows that were replaced.
+      expect(s.sizes).toEqual([100]);
+      expect(s.there).toEqual([350]);
+      expect(s.count("prices")).toBe(100);
+    });
+
+    test("a flush past the app's limits fails the whole switch", () => {
+      const s = batched({ rowsWritten: 150 });
+      expect(() => s.apply(snapshot(450, 5))).toThrow(expect.objectContaining({ code: "TooManyWrites" }));
+      expect([s.count("prices"), s.count("seen")]).toEqual([0, 0]);
+    });
   });
 
   test("a trigger's ctx kept past the call is refused, as the applier's own", () => {

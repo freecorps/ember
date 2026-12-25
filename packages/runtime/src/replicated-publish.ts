@@ -504,9 +504,9 @@ export class Publisher {
   /** Groups whose named objects R2 lost or corrupted: snapshotted at the next publish (§5.3). */
   private readonly repair = new Set<string>();
   /** Groups above the cap: left out of the head until `retryAt` (m4). */
+  private readonly oversize = new Map<string, { tables: string[]; rows: number; bytes: number | null; retryAt: number }>();
   /** Groups over half the cap already warned about, once per instance. */
   private readonly large = new Set<string>();
-  private readonly oversize = new Map<string, { tables: string[]; rows: number; bytes: number | null; retryAt: number }>();
   /** Ledger keys written since the last head (a turn that failed before its head PUT left them): the next reconcile's. */
   private readonly unsettled = new Set<string>();
   private repairAt = 0;

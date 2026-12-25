@@ -474,6 +474,10 @@ export const CHANGE_LOG_ENTRY_MAX_BYTES = 128 * 1024;
  */
 const OVERSIZED_CHANGES = "null";
 const oversizedSlot = (version: number): number => -version;
+/** `to.push(...from)` for any length: a commit of a large replicated group has more changes than a call takes arguments. */
+const append = <T>(to: T[], from: readonly T[]): void => {
+  for (const x of from) to.push(x);
+};
 const entryCap = (cfg: EmberConfig): number => {
   const c = cfg.changeLogEntryMaxBytes;
   return c !== undefined && Number.isFinite(c) && c >= 0 ? Math.floor(c) : CHANGE_LOG_ENTRY_MAX_BYTES;
@@ -5782,9 +5786,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           let cmds = 0;
           for (const r of results) {
             if (r.ok) {
-              all.push(...r.changes);
-              jobs.push(...r.scheduled);
-              cancelled.push(...(r.cancelled ?? []));
+              append(all, r.changes);
+              append(jobs, r.scheduled);
+              append(cancelled, r.cancelled ?? []);
               if (r.files !== false) files = true;
               cmds += r.authCommands ?? 0;
             }
@@ -6594,7 +6598,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               if ((r.cancelled ?? []).some((id) => (ids.get(id) ?? -1) > i)) throw new BatchCut(i + 1);
               if (i < jobs.length - 1 && r.scheduled.some((j) => j.runAt <= lastRunAt)) throw new BatchCut(i + 1);
               this.limitAdvice(job.fn as string, r.usage);
-              all.push(...r.changes);
+              append(all, r.changes);
               if (r.authCommands) cmds = true;
               for (const j of r.scheduled) this.insertJob({ jobId: j.id, fn: j.fn, args: j.args, kind: j.kind, runAt: j.runAt });
               for (const id of r.cancelled ?? []) this.cancelRow(id);

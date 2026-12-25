@@ -82,7 +82,7 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -1228,7 +1228,7 @@ class EngineImpl implements Engine {
 
   /**
    * One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). `of`: a
-   * second budget of the same transaction (`TxState.app`), which shares its documents and bodies.
+   * second budget of the same transaction (`MutationState.appTx`), which shares its documents and bodies.
    */
   private tx(readSet: ReadSet | null, limits: Limits = this.limits, of?: { rows: Map<string, SqlRow> | undefined; blobs: BlobTx }) {
     const { driver } = this;
@@ -2553,6 +2553,7 @@ class EngineImpl implements Engine {
 
   /** Flushes the call's transaction states (txn.ts), each with the ctx a trigger gets, counted as a trigger run. */
   private flushTxn(st: MutationState): void {
+    this.renewApp(st);
     st.txn.flush(
       () => this.triggerCtx(st, "flushCtx"),
       (slot) => {
@@ -2562,6 +2563,13 @@ class EngineImpl implements Engine {
         }
       },
     );
+  }
+
+  /** In the replication applier: the app's budget starts again. What it copies may be of any size, and that is not a trigger's doing. */
+  private renewApp(st: MutationState): void {
+    if (!st.appTx) return;
+    addUsage(st.tx.usage, st.appTx.usage);
+    st.runs.n = 0;
   }
 
   /** App scope, the mutation's transaction, identity, clock and random; one level deeper for nested calls. */
@@ -2591,8 +2599,11 @@ class EngineImpl implements Engine {
       st.cmds.n = cmds;
       st.cmds.ready = false;
       changes.rollback(mark);
-      st.scheduled.splice(0, st.scheduled.length, ...scheduled);
-      st.cancelled.splice(0, st.cancelled.length, ...cancelled);
+      // (Not `splice(..., ...scheduled)`: as many arguments as a large group's triggers scheduled jobs overflow the stack.)
+      st.scheduled.length = 0;
+      for (const j of scheduled) st.scheduled.push(j);
+      st.cancelled.length = 0;
+      for (const id of cancelled) st.cancelled.push(id);
       if (st.trig && st.trig.queue.length > queued) st.trig.queue.length = queued;
       st.txn.rollback(gets);
       throw e;
@@ -2623,11 +2634,7 @@ class EngineImpl implements Engine {
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this
       // write enqueues (FIFO, no interleaving); the outermost write drains before it returns.
       write: (op) => {
-        // Each row the applier copies starts the app's budget again: a trigger is bounded, the size of the copy is not its doing.
-        if (st.appTx) {
-          addUsage(st.tx.usage, st.appTx.usage);
-          st.runs.n = 0;
-        }
+        this.renewApp(st);
         return this.savepoint(st, () =>
           st.txn.alone(
             () => {
@@ -2710,6 +2717,7 @@ class EngineImpl implements Engine {
       const x = c as Record<symbol, unknown>;
       x[REPLICA_SQL] = (statement: string, ...params: SqlValue[]) => st.tx.exec(statement, ...params);
       x[REPLICA_PART] = <T>(fn: () => T): T => this.savepoint(st, fn);
+      x[REPLICA_FLUSH] = (): void => this.flushTxn(st);
     }
     return c;
   }
