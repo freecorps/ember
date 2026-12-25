@@ -7,6 +7,7 @@
 import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck } from "../directory.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
+import { directFetch } from "../direct-fetch.ts";
 
 export type PreflightStep = { op: string; table: string; field?: string; index?: string; kind?: string; staged?: boolean; reason?: string; e2ee?: string };
 
@@ -155,7 +156,7 @@ export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminT
   checkCredentialUrl(o.url);
   let res: Response;
   try {
-    res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
+    res = await directFetch(o.fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
   } catch (e) {
     // No answer in time: the runtime is not there to ask (as a network error), never a hang.
     if ((e as { name?: unknown }).name === "TimeoutError" || (e as { name?: unknown }).name === "AbortError") throw new CapabilitiesUnavailable(`GET /api/_ember/capabilities did not answer within ${o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS} ms`);
@@ -205,7 +206,7 @@ export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminTo
     // it never counts the list as complete. Without it a lossy catalog answers 503 `directory_lossy` (fail closed).
     const query = [...(o.kindsAll ? ["kinds=all"] : []), ...(o.onLossy ? ["lossy=ok"] : []), ...(cursor ? [`cursor=${encodeURIComponent(cursor)}`] : [])];
     const path: string = `/api/_ember/shards${query.length ? `?${query.join("&")}` : ""}`;
-    const res = await (o.fetch ?? fetch)(apiUrl(o.url, path), { headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
+    const res = await directFetch(o.fetch)(apiUrl(o.url, path), { headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
     const body = (await getJson(res)) as (Body & { shards?: Array<{ shard?: unknown }>; next?: unknown; lossy?: unknown }) | null;
     const bad = tokenError(res, body);
     if (bad) throw bad;
@@ -248,7 +249,7 @@ async function shardsToCheck(o: PreflightOptions, log: (l: string) => void): Pro
 
 async function askShard(o: PreflightOptions & { headers?: Record<string, string> }, shard: string): Promise<PreflightOutcome> {
   try {
-    const res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/preflight"), {
+    const res = await directFetch(o.fetch)(apiUrl(o.url, "/api/_ember/preflight"), {
       method: "POST",
       headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
       body: JSON.stringify({ shard, schema: o.schema, ...(o.e2eeAllow && (o.e2eeAllow.migration || o.e2eeAllow.downgrade) ? { e2eeAllow: o.e2eeAllow, ...(o.arm ? { arm: o.arm } : {}) } : {}) }),
@@ -366,6 +367,8 @@ export function e2eeHint(kind: string): string {
       return "no flag: the runners re-seal under the schema's scope only; ember e2ee migrate --direction decrypt first (with mode \"optional\"), or move the documents to a new table";
     case "files":
       return "no flag: the file references in _e2ee.files would never be released; keep the file field until no document references a file (decrypt, or write the documents without it)";
+    case "bodies":
+      return "no flag: the sealed bodies would lose their keys; with the field still encrypted and mode \"optional\", ember e2ee migrate --direction decrypt, then deploy this schema, then --direction encrypt";
     case "blindIndex":
       return `${ALLOW_E2EE_MIGRATION_FLAG}, then recompute the blind indexes (ember e2ee migrate --direction rekey --all-documents, whose re-seal recomputes every _bi_*)`;
     default:
@@ -391,7 +394,7 @@ function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: s
   const kinds = new Set(refusals.map((r) => r.e2ee));
   const flags = [kinds.has("downgrade") || kinds.has("wkm") ? ALLOW_E2EE_DOWNGRADE_FLAG : "", [...kinds].some((k) => k === "field" || k === "blindIndex") ? ALLOW_E2EE_MIGRATION_FLAG : ""].filter(Boolean);
   // No flag relaxes these (`E2EE_RELAXED_BY`): the deploy waits for a data migration (or a schema change).
-  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files");
+  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files" || k === "bodies");
   return [
     `e2ee: the schema would be refused by ${shards} shard(s) over their encrypted (or still clear) documents:`,
     ...refusals.map((r) => `  ${r.shard}  ${r.table}${r.field ? `.${r.field}` : ""}: ${r.reason}  [${e2eeHint(r.e2ee)}]`),

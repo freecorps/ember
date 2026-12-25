@@ -197,6 +197,7 @@ flowchart LR
 | [`@freecorps/ember-audit`](packages/audit) | Log de auditoria transacional via `defineTriggers` com diffs por campo, redação, redatores E2EE e arquivamento diário no R2 |
 | [`@freecorps/ember-flags`](packages/flags) | Feature flags e configuração remota em tabela `.replicated()` avaliada localmente em cada shard (0 RTT), além de `/eval` e `/react` |
 | [`@freecorps/ember-webhooks`](packages/webhooks) | Webhooks de saída (Standard Webhooks HMAC, rotação de chaves, retries com backoff, circuit breaker, DLQ, replay) + verificação no receptor (`/verify`) |
+| [`@freecorps/ember-xlsx`](packages/xlsx) | Lê um XLSX em uma action, em lotes de linhas: limites conferidos antes da primeira, datas como texto, memória que não cresce com as linhas |
 | [`@freecorps/ember-workpool`](packages/workpool) | Pools de concorrência limitada para actions e mutations com backoff, `onComplete` transacional, status reativo e os nomes e tipos do `@convex-dev/workpool` (`/convex`) |
 | [`@freecorps/ember-workflows`](packages/workflows) | Workflows duráveis multi-etapa sobre o scheduler do shard |
 | [`@freecorps/ember-rate-limit`](packages/rate-limit) | Rate limit transacional (token bucket e janela fixa) dentro de mutations e os nomes e tipos do `@convex-dev/rate-limiter` (`/convex`) |

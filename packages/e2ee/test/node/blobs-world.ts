@@ -20,7 +20,6 @@ export const schema = defineSchema({
     mine: defineTable(page).e2ee({ mode: "required", scope: "user", fields: ["title", "body", "maybe"] }),
     boxed: defineTable({ ...page, box: v.string() }).e2ee({ mode: "required", scope: { kind: "mailbox", field: "box" }, fields: ["title", "body", "maybe"] }),
   },
-  unfinishedSealedBlobs: true,
 });
 
 type Row = Record<string, any>;

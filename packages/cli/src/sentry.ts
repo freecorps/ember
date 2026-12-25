@@ -15,6 +15,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 export interface SourceMapFile {
   /** `~/assets/app.js`: the URL path of the minified file. */
@@ -126,7 +127,7 @@ export function collectSourceMaps(dir: string, urlPrefix = "~/"): SourceMapFile[
 
 async function call(o: UploadOptions, method: "POST" | "PUT", path: string, body: Uint8Array | string, headers: Record<string, string>): Promise<{ status: number; json: Record<string, unknown> }> {
   const base = checkCredentialUrl(o.url, { what: "the sentry upload token" });
-  const res = await (o.fetch ?? fetch)(apiUrl(base, (o.httpPrefix ?? "/sentry").replace(/\/+$/, "") + path), { method, headers: { authorization: `Bearer ${o.token}`, ...headers }, body: body as BodyInit });
+  const res = await directFetch(o.fetch)(apiUrl(base, (o.httpPrefix ?? "/sentry").replace(/\/+$/, "") + path), { method, headers: { authorization: `Bearer ${o.token}`, ...headers }, body: body as BodyInit });
   const text = await res.text();
   let json: Record<string, unknown> = {};
   try {

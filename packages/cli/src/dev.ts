@@ -78,15 +78,15 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     // (With one codegen did reach, its warnings already say that nothing deploys.)
     if (build.authTodosLeft && !build.authTodos) log(`warning: ${authTodosLeftWarning(build.authTodosLeft)}`);
     // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: refused, like the deploy.
-    const schema = gen.manifest.schema as { tables?: Record<string, unknown> };
+    const schema = gen.schema as { tables?: Record<string, unknown> };
     const problem = dueRuntimeProblem(schema, build.dueIndexes) ?? globalRuntimeProblem(schema, build.globalIndexes) ?? projectionRuntimeProblem(projectionsOf(gen.loaded), build.projections);
     if (problem) throw new Error(problem);
     log(`built in ${Date.now() - t} ms (${gen.manifest.functions.length} functions, ${(build.bytes / 1024).toFixed(0)} KiB)`);
     return {
       build,
-      schema: gen.manifest.schema as unknown as SchemaManifestLike,
+      schema: gen.schema as unknown as SchemaManifestLike,
       projections: projectionsOf(gen.loaded),
-      schemaVersion: (gen.manifest.schema as { version?: string }).version ?? null,
+      schemaVersion: gen.schema.version,
       env: gen.manifest.env ?? [],
       components: (gen.manifest.schema as { components?: LocalOptions["components"] }).components,
       origins: originsOf(gen.loaded.app),

@@ -2,14 +2,14 @@
 // mutations (capturing row changes and scheduled jobs), group-commits batches, migrates the schema, and decides
 // whether a commit's changes can affect a recorded read set.
 
-import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
+import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
-import { BlobBodies, type BlobReader } from "./blob-bodies.ts";
+import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
@@ -34,6 +34,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { argsKey, notEncodable } from "./answer.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -239,7 +240,7 @@ export class NestedQueryMemo {
     readonly maxBytes = NESTED_MEMO_MAX_BYTES,
   ) {}
   static key(fn: string, args: unknown): string {
-    return `${fn}\u0000${encodeJsonStable(args ?? {})}`;
+    return `${fn}\u0000${argsKey(fn, args ?? {})}`;
   }
   get(key: string) {
     return this.entries.get(key);
@@ -2340,7 +2341,7 @@ class EngineImpl implements Engine {
     try {
       r.value = answer(r.value, index);
     } catch (e) {
-      throw new EmberError("ResultNotEncodable", `The result of ${fnName} cannot be encoded: ${errorInfo(e).message}`);
+      throw notEncodable(fnName, errorInfo(e).message);
     }
     return r;
   }
@@ -2659,7 +2660,7 @@ class EngineImpl implements Engine {
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
       storage: this.mutationStorage(st, filesExec),
-      blobs: this.blobReader(st),
+      blobs: { ...this.blobReader(st), references: (ref) => (alive(st.tx), new BlobBodies(st.tx.exec, this.storageOpts).references(ref)), backlog: () => new BlobBodies((s, ...p) => this.driver.exec(s, ...p).rows, this.storageOpts, this.blobBacklog).backlogSize() } satisfies MutationBlobs,
       tokens: { mint: (options: TokenMintOptions) => this.mintToken(scope, st, options) },
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);

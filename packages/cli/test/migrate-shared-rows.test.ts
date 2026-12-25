@@ -39,6 +39,7 @@ const both = async ({ source, out }: { source: string; out: string }) => [await 
 
 const RULES = "const RULES: Record<string, (ctx: MutationCtx, id: ItemId) => Promise<number>> = { bump, quiet };\n";
 const TWICE = "async function twice(run: (id: ItemId) => Promise<number>, x: ItemId, y: ItemId) { return [await run(x), await run(y)]; }\n";
+const ROWS_BY = (does: string): string => `const rows = ((await ctx.db.query("items").collect()) as Item[]).map((row) => row); ${does} return await Promise.all(rows.map(async (row) => await bump(ctx, row._id)));`;
 /** `[what, the list, what is declared beside it]` */
 const SHARED: Array<[what: string, list: string, more?: string]> = [
   // By what the function is called.
@@ -71,6 +72,9 @@ const SHARED: Array<[what: string, list: string, more?: string]> = [
   ["a list that has it twice", "[id, id].map(async (x) => await bump(ctx, x))"],
   ["a list and itself", "ids.concat(ids).map(async (x) => await bump(ctx, x))"],
   ["each id and another", "ids.flatMap((x) => [x, id]).map(async (x) => await bump(ctx, x))"],
+  ["rows that a helper adds to, given after others that are spread", ROWS_BY("fill(...TWO, rows, id);"), "const TWO: [number, number] = [1, 2];\nfunction fill(_a: number, _b: number, to: Item[], id: ItemId) { to.push({ ...to[0]!, _id: id }); }\n"],
+  ["rows that a helper adds to, by a rest parameter", ROWS_BY("fill(id, [], rows);"), "function fill(id: ItemId, ...lists: Item[][]) { lists[1]!.push({ ...lists[1]![0]!, _id: id }); }\n"],
+  ["rows that are spread into a helper, which writes to the second", ROWS_BY("mark(id, ...(rows as [Item, Item, Item]));"), "function mark(id: ItemId, _a: Item, b: Item, c: Item) { c._id = id; void b; }\n"],
   ["a copy that gets one more", "const them = [...ids]; them.push(id); return await Promise.all(them.map(async (x) => await bump(ctx, x)));"],
   ["a copy whose first is another", "const them = [...ids]; them[0] = id; return await Promise.all(them.map(async (x) => await bump(ctx, x)));"],
   ["a copy that a helper puts one more in", "const them = [...ids]; more(them, id); return await Promise.all(them.map(async (x) => await bump(ctx, x)));", "function more(to: ItemId[], x: ItemId) { to.push(x); }\n"],
@@ -94,6 +98,8 @@ const OWN: Array<[what: string, list: string, more?: string]> = [
   ["the ids of the rows", "const rows = (await ctx.db.query(\"items\").collect()) as Item[]; return await Promise.all(rows.map((row) => row._id).map(async (x) => await bump(ctx, x)));"],
   ["the rows of the ids", "const rows = (await Promise.all(ids.map((x) => ctx.db.get(x)))) as Item[]; return await Promise.all(rows.map(async (row) => await bump(ctx, row._id)));"],
   ["a list that a helper is given", "return await all(ctx, ids);", "async function all(ctx: MutationCtx, them: ItemId[]) { return await Promise.all(them.map(async (x) => await bump(ctx, x))); }\n"],
+  ["rows that a helper counts, given after others that are spread", ROWS_BY("sizeOf(...TWO, rows);"), "const TWO: [number, number] = [1, 2];\nfunction sizeOf(_a: number, _b: number, of: Item[]) { return of.length; }\n"],
+  ["rows that a helper counts, by a rest parameter", ROWS_BY("sizeOf(id, [], rows);"), "function sizeOf(_: ItemId, ...lists: Item[][]) { return lists[1]!.length; }\n"],
 ];
 
 describe("the elements of a `Promise.all` that read and write one row", () => {

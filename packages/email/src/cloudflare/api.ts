@@ -13,6 +13,8 @@
 // - Delivery events: a Queues event subscription (source `email.sending`, zone + domain) → the component's queue
 //   (`ember-<project>-<env>-<install>-events`, created by `ember deploy`).
 
+import { redirected } from "@freecorps/ember-values";
+
 export interface CfCreds {
   accountId: string;
   apiToken: string;
@@ -33,11 +35,16 @@ export class CfError extends Error {
 export type DnsRecord = { type: string; name: string; value: string; priority?: number; ttl?: number; purpose: "sending" | "receiving" };
 
 async function call<T>(c: CfCreds, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await (c.fetch ?? fetch)(`https://api.cloudflare.com/client/v4${path.replace("{account}", c.accountId)}`, {
+  const url = `https://api.cloudflare.com/client/v4${path.replace("{account}", c.accountId)}`;
+  const res = await (c.fetch ?? fetch)(url, {
     method,
+    redirect: "manual", // the API token goes to that address and nowhere else
     headers: { authorization: `Bearer ${c.apiToken}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
+  const why = redirected(res, url, !c.fetch, "the Cloudflare API");
+  // Followed all the same (a custom `fetch`), the status is another address's: a 404 of it does not say "not there".
+  if (why) throw new CfError(`${method} ${path.replace(c.accountId, "<account>")}: ${why}`, res.redirected || res.status < 300 || res.status >= 400 ? 0 : res.status, []);
   const j = (await res.json().catch(() => null)) as { success?: boolean; result?: T; errors?: Array<{ code: number; message: string }> } | null;
   if (!res.ok || !j?.success) {
     const errs = j?.errors ?? [];

@@ -47,6 +47,23 @@ describe("encrypted presence", () => {
     expect(sent).toMatch(/"c":"3\.[A-Za-z0-9_-]+"/);
   });
 
+  it("a payload and a state carry what a plain channel does, and refuse the rest at the call (#691)", async () => {
+    const { presence } = setup();
+    const x = { bytes: Uint8Array.of(1, 2), n: 5n, z: -0 };
+    const a = presence("ana", roomKey, { name: "Ana", ...x } as never);
+    const b = presence("bia", roomKey);
+    await until(() => b.members().some((m) => m.state?.name));
+    expect(b.members().find((m) => m.state?.name)!.state).toEqual({ name: "Ana", ...x });
+    a.moveCursor(x as never);
+    await until(() => b.cursors().length === 1);
+    expect(b.cursors()[0]!.at).toEqual(x);
+    const refused = (path: string) => expect.objectContaining({ code: "bad_args", message: `Cannot convert Map to JSON (at ${path}): give Object.fromEntries(map) or [...map]` });
+    expect(() => a.setState({ m: new Map() } as never)).toThrow(refused("state.m"));
+    expect(() => presence("caio", roomKey, { m: new Map() } as never)).toThrow(refused("state.m"));
+    const raw = encryptedChannels({ channel: () => ({ onChange: () => () => {}, status: () => "joined", subscribe: () => () => {}, members: () => [] }) } as never, { user: "ana", key: () => ({ epoch: 3, key: roomKey }) }).channel("room:1");
+    expect(() => raw.publish({ m: new Map() })).toThrow(refused("data.m"));
+  });
+
   it("a member without the room key sees members but no state, no typing, no cursor", async () => {
     const { presence } = setup();
     const a = presence("ana", roomKey, { name: "Ana" });

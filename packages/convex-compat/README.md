@@ -258,8 +258,9 @@ An app pays only for what it imports.
    `EmberQueryClient` and `emberQuery` (its cache starts empty: the keys are others). Two things end with this client:
    - A result is the app's own copy. Ember's is shared by all who show it: copy it before you change it in place
      (`rows.toReversed()`, not `rows.reverse()`).
-   - An argument that Convex refuses is refused. Ember's client sends a `Date` or a `Map` as `{}`
-     ([#691](https://github.com/freecorps/ember/issues/691)).
+   - Every argument that Convex refuses is refused. Ember's client refuses what JSON would lose (a `Date`, a `Map`, and
+     an `ArrayBuffer`: give a `Uint8Array`), and sends the rest: an `undefined` in a list as `null`, an object of a class
+     as its own fields.
 
 ## License
 

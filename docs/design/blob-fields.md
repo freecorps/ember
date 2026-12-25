@@ -604,6 +604,11 @@ The Shard never seals and never opens. What the envelope holds as the value of t
 `key` and `fid` are random for each seal, and neither is used again for other content. `sealed` says under what the body was
 sealed. It does not change when only the envelope is sealed again, and `rekey` works from it (§10.8).
 
+**`sealed` is what the writer claims,** and a member could claim an epoch that comes only after their removal. A body is as old as its envelope or older. So
+who opens an envelope (the client, the migrations) does not believe a later epoch or generation, nor another scope: it reads such a claim as epoch 0, which no
+scope has. `doc.body` then has that, an edit writes it down, and `rekey` seals the body again. The check has to be there, because after an edit under the
+claimed epoch the two are equal. In an envelope that the server made (`hpke-*`), the body counts as the server's.
+
 ### 10.4 What the server sees
 
 - Which field of which document has a body, the blob's id (and so when it was made), when it is replaced, and **which edits
@@ -732,6 +737,8 @@ sealed body, and the operator notes say it. Envelopes without bodies keep their 
 - **Write:** `mutation({ args: { body: v.blob() }, e2ee: { table } })`. On the wire: `{ _e2ee, body: <sealed bytes> }`.
 - **Edit that keeps the body:** the app passes back the `doc.body` it read. Its descriptor goes in the new envelope and nothing
   else is sent.
+- **A document from before the field was a `v.blob()`** has the text (or bytes) itself in its payload. `doc.body` is that text, `openBody` gives it back
+  without fetching anything, and an edit that passes it back makes it a body. So a list opens while `reshape-fields` has not run yet, or when an old client writes one more.
 - **Read:** `openBody(bytes or URL, doc.body)` gives the string or bytes. The app gets the URL as in the clear case: from a query that
   takes the document's id.
 - **Size.** Two limits, and the docs give both:
@@ -796,7 +803,8 @@ now: `update({ id, title, body: current.body })`.
 - **What cannot be opened** in its own org (the key of its scope is gone, or the chain was reset): `onRefused` comes without `opened`,
   and `error` says why: `E2eeKeyMissing`, or `E2eeDecryptFailed` where a scope of the same name has another key now. The record stays.
   Only the current generation of the chain is tried.
-- **A record without an org's id** (queued by a version from before this one, or sealed by the app itself): a failure to open it
+- **A record without an org's id** (queued by a version from before this one, or sealed by the app itself), when neither its generated
+  id nor an `org:` scope tells the org: a failure to open it
   says nothing, since the org may be the wrong one. Each org that is unlocked is tried once, and `onRefused` is called when one opens
   it. If none ever does, the record stays on the disk and the app is not told.
 - **No time limit.** If its owner never unlocks again, the ciphertext stays on that disk. What `opened` hands over in clear is the
@@ -816,7 +824,7 @@ title and a new body). T1 is refused and T2 is accepted. A T1 repeated by itself
 **Who that leaves with a key.** A **member who was removed**, and a person whose grant was revoked, may have kept the key of every body that they could open.
 Rotating the epoch does not change those keys, and later edits of the documents do not either.
 
-**What `rekey` does** (with the second PR)**.** It seals each body again under a new key and writes it as a new blob, together with the envelope and under the same
+**What `rekey` does.** It seals each body again under a new key and writes it as a new blob, together with the envelope and under the same
 comparison as today (the `kc` and the grants version). `upgrade-pq` and `reseal-scope` do the same.
 
 - **It goes by the body, not only by the envelope.** A document whose envelope is of the current epoch is left alone today. With a body it
@@ -835,20 +843,44 @@ or get its **old** sealed bytes:
 The old object stays in R2 for the grace (31 days). `rekey` prints the dates of §10.8.2, and **how many old bodies other documents still
 hold**. The engine knows that in the same transaction: a replaced body whose count did not reach zero.
 
-#### 10.8.1 Bodies in the migrations (second PR)
+#### 10.8.1 Bodies in the migrations
 
-- **`encrypt`, `decrypt`, `reshape-fields`** seal or open the bodies too.
-- **Path A** runs in the Worker: at most 8 MiB of bodies in a mutation.
-- **Path B** sends messages of at most 1 MiB, so it packs a batch by its **encoded** size.
-- **A large body on path B** (over about 700 KB): the runner sends the sealed body in pieces of 512 KiB through the
-  function that already uploads files for a migration (`writeFile`). An action in the Worker, a new `applyLarge`, puts them together and calls the
-  same mutation with the content. So the three checks of §10.6.1, the comparison and the transaction are those of any other write. The pieces are
-  deleted after the call, and a run that dies leaves them to the files' GC after 24 h.
-- **Why not `PUT import/body`:** its object has no row, so the shard would need a second way to accept a reference that no document gave it. The pieces
-  need no change in the engine or the runtime. Path A then refuses nothing because of size.
-- **`decrypt`** sends pieces in clear, which are deleted in the same way. It writes the body in clear anyway.
+- **Every direction takes the bodies with their document.** `encrypt` seals them, `decrypt` opens them, and `rekey`, `upgrade-pq` and `reseal-scope`
+  seal each one again under a new key. `reshape-fields` keeps a body that stays a body, with its key, and seals a covered text that has become one. The body goes as
+  content in the same mutation as the envelope. So the three checks of §10.6.1, the comparison and the transaction are those of any other write.
+- **A batch is cut to what one mutation writes:** 8 MiB of sealed bodies, on both paths. A page that has more is written in parts, and the cursor stands
+  at the last document that was written. One body has at most 2 MiB. A single document with more than 8 MiB in several fields does not fit in any
+  mutation: the engine refuses it, and the job stops.
+- **Path A** runs in the Worker and reads and writes there.
+- **Path B, over the CLI,** sends the batch in one `POST /api/_ember/run`, which has no limit of 1 MiB. Bytes travel as base64, so 8 MiB of bodies are about
+  11 MiB of JSON. The runner cuts by the size it sends, 16 MiB at most, and not by the bodies alone. The runner reads the bodies one by one through the action
+  `readBody`, which the app exports beside the others.
+- **Path B, over `/api/mutation` or a WebSocket** (an app that calls `runClientMigration` itself): a request has 1 MiB. The runner learns it from the
+  first refusal and cuts smaller. A document that does not fit alone, with a body of more than about 750 KB, stops the job: the error names the document and the
+  command that can do it, `ember e2ee migrate`.
+- **R2 is behind.** Bodies wait in the shard until they are copied, and past 1 GiB every write of one is refused, the app's too (`BlobBacklogFull`). A
+  migration stops at half of that. The batch writes nothing, is sent again after 250 ms and then up to 30 s (in the Worker: sealed again after 30 s), and
+  counts as no pass. The job's `lastError` says what it waits for while it runs.
+- **What `readBody` gives** for a clear body has to be a string or bytes as long as the reference says. Anything else stops the job, by name: it would replace the content.
+- **A document that is refused in every pass** is named in `lastError`, with the code of the refusal.
+- **A batch that fails halfway wrote nothing.** The bodies, the envelopes and the checkpoint are one transaction. The next run goes on at the checkpoint.
 
-#### 10.8.2 After `encrypt` or `rekey`: until when the old bodies stay (second PR)
+**Why there are no pieces.** An earlier version of this section sent a body in pieces of 512 KiB through `writeFile`, with a new action to put
+them together. That was for a limit of 1 MiB which the CLI's route does not have.
+
+**Measured** (workerd on macOS, one run of each, a script that is not kept): the Worker and the shard in one isolate, a full batch of 4 bodies of
+2 MB or 8 of 1 MB, 10.2 MiB sent.
+
+| | |
+|---|---|
+| Time of the request | 260 to 430 ms |
+| V8 heap and buffers at the highest sample | 45 to 68 MiB, with 9 to 47 MiB before |
+| Memory of the process | 20 to 67 MiB more |
+
+A sample is taken only between two tasks, 4 to 6 for each batch, so the real peak may be higher. On Cloudflare the Worker and the shard are two
+isolates with a limit of 128 MiB each, which the local runtime does not enforce. Not shown: the peak there.
+
+#### 10.8.2 After `encrypt` or `rekey`: until when the old bodies stay
 
 "Done" means that no document of the table holds an old body, not that the bytes are gone:
 
@@ -864,14 +896,23 @@ hold**. The engine knows that in the same transaction: a replaced body whose cou
 The command says the dates for each shard when its job is done, and `ember e2ee status` asks again:
 
 ```
-org:acme: done. 1,204 clear bodies are no longer used. They are deleted from 2027-01-25 on,
-  and can come back in a point-in-time restore until 2027-02-24.
-  Later if this shard is restored before then. 3 more stay: another document refers to them.
-  A URL signed before now works until it ends, 2027-01-01 at the latest.
+  org:acme  pages encrypt (server)  done      read 1204, written 1204, ...
+      1,204 clear bodies are no longer used. They are deleted from 2027-01-26 on, and can come back in a point-in-time restore until 2027-02-25.
+      Later if this shard is restored before then.
+      A URL signed before now works until it ends, 2027-01-02 at the latest.
+      3 more were still in another document when they were replaced: they stay until that one is migrated as well, or deleted.
 ```
 
-- The shard gives the first date, since only it knows its grace and its last restore. A restore moves it, so `status` does not repeat a stored
-  one. With `--json` all dates are fields. If the shard cannot answer, the command says that it does not know the date, never "done" alone.
+- **The dates come from the job and the shard.** The job has its end and how many bodies it replaced, with those of the runs before it, so a second run that
+  found nothing to do still says when they go. The number that is shown is at most what the shard still has. `GET /api/_ember/blobs` has the shard's grace, its last
+  restore, when the table's last body lost its last document, and whether one of the old bodies is small enough to be in the database.
+  - Deleted from: the grace after the last one was replaced, or after the last restore if that is later.
+  - Can come back until: 30 days more when a small one is among them. Otherwise 30 days after the replacement, or the deletion if that is later.
+- A restore moves them, so `status` does not repeat stored ones. A day in the text is the one after the moment itself. With `--json` the
+  moments are in `oldBodies`.
+- If the shard cannot answer, the command says that the dates are not known and why, never "done" alone.
+- The shard reads at most 100,000 rows of `_files` for this. When it has more, the job's end counts, and a small body is assumed to be there: the
+  dates are then late, not early.
 
 ### 10.9 Export and import
 
@@ -888,15 +929,22 @@ org:acme: done. 1,204 clear bodies are no longer used. They are deleted from 202
   - **Only the name in `bodies` is wrong:** the body opens, but every edit that keeps it would conflict for ever. So the client compares
     `bodies` with the descriptor when it opens the document. If they differ, `doc.body.resend` is `true`, a call with that `doc.body` is refused before
     it is sent, and the content has to be sent again. That write repairs the document.
-- **`.ember-backup`** holds decrypted documents, so it must carry the body's content too. Until it does, it refuses a document
-  with a sealed body by name. It never leaves one out in silence.
+- **`.ember-backup`** holds decrypted documents, so it has the bodies' content too, in the row, in the place of the field. `addRows(table, rows, { openBody })`
+  asks the app for it, and `bodies` in the row says which fields they are. The writer refuses a row, by name:
+  - without `openBody`, or when what it gives is not as long as the document says, or not text where text was written;
+  - with a body that is not sent yet;
+  - with a `v.blob()` inside an array, an object or a record, with its path: a clear one may stand there, and a row has no place for its content. A value `{ id, size }`
+    with the id of a `v.file()` that is in the row's `files` is none;
+  - that is more than 16 MiB as JSON.
+
+  A clear `v.blob()` goes the same way. On the way back `resealRow` seals each body under a new key and gives the bytes to write beside
+  `_e2ee`. It needs the generation of the org's chain, `chainGen`, for `rekey` to know the body later.
 
 ### 10.10 What stays refused
 
 At `defineSchema`:
 - A covered `v.blob()` that is not a top-level field, or is in a union with other types. Optional and nullable are allowed.
 - Any index, blind index or aggregate on it, and `.replicated()`, as for a clear blob.
-- Until the second PR: any covered `v.blob()`, without an internal flag (§10.12).
 
 At run time: everything in §10.6 and §10.7.1, and reading a part of a body or as a stream (use `@freecorps/ember-e2ee/files`).
 
@@ -907,7 +955,8 @@ covered text field with what should be found.
 
 - **`/blobs`** is an entry of its own, passed to `e2eeClient({ blobs })`: 19.8 KiB gzip, sealing, opening, the handles of §10.7.2 and the
   refused calls of §10.7.3. An app whose manifest has a covered `v.blob()` and that does not pass it is told so when it makes the client.
-- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 13 KiB.
+- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 13 KiB (13.5 with #788).
+- `/migrations`, which no page loads, went from 72 to 75 KiB for §10.8.1.
 - An app without covered blobs pays nothing at run time: the search for descriptors of §10.7.1 runs only with `blobs`.
 
 ### 10.12 Two PRs
@@ -916,10 +965,12 @@ covered text field with what should be found.
    dashboard's badge.
 2. **The migrations and `.ember-backup`** (§10.8.1, §10.8.2).
 
-**After the first, `defineSchema` still refuses a covered `v.blob()` without an internal flag,** as it did for `v.blob()` in slices 1 to 3. Otherwise an app that uses the
-field could not run `rekey`, `upgrade-pq` or `decrypt` on that table: an org that removes a member in that window could not react. The
-migrations and `.ember-backup` also refuse such a table by name, in case the flag is set. The flag goes in the second PR, and the operator
-notes come with it.
+**Between the two, `defineSchema` refused a covered `v.blob()` without an internal flag,** as it did for `v.blob()` in slices 1 to 3. Otherwise an app that used the
+field could not have run `rekey`, `upgrade-pq` or `decrypt` on that table: an org that removes a member in that window could not have reacted.
+
+**A deploy that would lose the key of a sealed body is refused, whatever the flags** (`--allow-e2ee-migration`, `--allow-e2ee-downgrade`): the field removed, given
+another type, or taken out of `.e2ee()` while documents have a body there. Its key is only inside the envelopes, so the body could never be opened again. A runtime
+from before this rule takes the flag and goes ahead, so the guard counts only an answer from a planner that knows it (`E2EE_PLANNER_VERSION` 2): deploy once without the flag first.
 
 ### 10.13 Tests that decide
 
@@ -956,10 +1007,12 @@ notes come with it.
 
 **Second PR**
 - Remove a member, rotate, edit the title, `rekey` without `--all-documents`: the body has a new key. The same for `upgrade-pq`.
-- After `rekey` the old key does not open the new body; the limits of §10.8 as tests: an old URL still serves the old bytes, a restore to before the `rekey` brings
-  them back, a copy in Y keeps the old key and is counted.
+- After `rekey` the old key does not open the new body; the limits of §10.8 as tests: the old bytes are still served and open with the old key, a copy in Y keeps
+  the old key and is counted. A grant that is kept opens the body under its new key.
 - `rekey` beside an edit, in both orders.
-- A body between 750 KB and 2 MiB through `encrypt`, then `rekey`, then `decrypt`; a run that dies between two pieces.
+- Bodies near 2 MiB through `encrypt`, then `rekey`, then `decrypt`, on workerd and over the CLI's route: batches full at 8 MiB, one body alone that is larger than
+  what is left, a batch that fails at its checkpoint and is run again. Over `/api/mutation`: the error that names the document and the command.
+- `.ember-backup`: into an empty shard and read there; each refusal by name.
 - The dates: with the default grace, a shorter one, and a restore after the job.
 
 **Both:** `hot-path.test.ts`, the ceilings, and no cost for a table without covered blobs.

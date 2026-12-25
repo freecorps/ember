@@ -17,7 +17,7 @@ import { isTransactionLimit } from "./limits.ts";
 import type { ProjectionHopRow } from "./projection-feed.ts";
 import { admit, askOf, goesOn, HOP_PAGE, laneAfter, NO_LANE, refill, type HopAnswer, type HopAsk, type HopLane } from "./projection-hop.ts";
 import type { ProjectionDefinition } from "./projection.ts";
-import { registerApplier, REPLICA_PART, REPLICA_SQL, withTables } from "./replica.ts";
+import { registerApplier, REPLICA_PART, REPLICA_SQL, withReplicas, withTables, type ReplicaTableSpec } from "./replica.ts";
 import type { GenericShards, GenericTables, SchemaDefinition, TableManifest } from "./schema.ts";
 import { sha256Hex } from "./sha256.ts";
 
@@ -65,6 +65,15 @@ export const targetsOf = (projections: readonly ProjectionDefinition[]): Project
 /** The schema with the tables of the projections that have a named target. */
 export function withProjectionTables<S extends SchemaDefinition<GenericTables, GenericShards>>(schema: S, projections: readonly ProjectionDefinition[]): S {
   return withTables(schema, Object.fromEntries(targetsOf(projections).map((p) => [projectionTableName(p.name), projectionTableManifest(p)])));
+}
+
+/**
+ * The schema the shards run, from the composed one (`composeApp`): with the replica tables of the auth config and those of the
+ * projections. The Worker and the CLI both take it from here, since a deploy tells the versions in service apart by its hash
+ * (#502): `ember deploy --wait`, the registry's history, the preflight's plan and the `.e2ee()` allowance.
+ */
+export function schemaInService<S extends SchemaDefinition<GenericTables, GenericShards>>(composed: S, o: { replicas?: readonly ReplicaTableSpec[] | undefined; projections?: readonly ProjectionDefinition[] | undefined }): S {
+  return withProjectionTables(withReplicas(composed, o.replicas), o.projections ?? []);
 }
 
 const DDL: readonly string[] = [

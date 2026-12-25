@@ -335,7 +335,7 @@ function follow(a: Analysis, watch: Watch): void {
     const d = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee) : undefined;
     if (!given.some((h) => h && h.is !== "fn")) return undefined;
     // `Object.assign({}, ctx, { reader })` is the object that the spread makes.
-    const of = method !== undefined && ts.isPropertyAccessExpression(callee) && ["Object", "Reflect", "Promise"].includes(callee.expression.getText()) && !(d && a.inProject(d)) ? `${callee.expression.getText()}.${method}` : undefined;
+    const of = method !== undefined && ts.isPropertyAccessExpression(callee) && ["Object", "Reflect", "Promise"].includes(callee.expression.getText()) && !(d && a.inProject(d)) && a.isGlobal(callee.expression as ts.Identifier) ? `${callee.expression.getText()}.${method}` : undefined;
     if (of === "Object.assign" && exact && !isKept(n.arguments[0])) return merged(given.map((h) => [undefined, h]));
     if (of === "Object.freeze" || of === "Promise.resolve") return given[0];
     let target = on === undefined || method === undefined ? undefined : member(on, method);

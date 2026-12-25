@@ -113,7 +113,6 @@ const bodies = defineSchema({
     pages: defineTable({ title: v.string(), html: v.blob(), more: v.optional(v.blob()), any: v.unsafeAny() }).e2ee({ mode: "required", scope: "org", fields: ["title", "html", "more", "any"] }),
     both: defineTable({ title: v.string(), html: v.nullable(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "html"] }),
   },
-  unfinishedSealedBlobs: true,
 });
 type BDM = DataModelFromSchema<typeof bodies>;
 assert<Equal<BDM["pages"]["document"], { _id: GenericId<"pages">; _creationTime: number; html?: BlobRef; more?: BlobRef; _e2ee: E2eeEnvelope }>>();

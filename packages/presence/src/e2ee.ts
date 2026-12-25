@@ -26,10 +26,11 @@
 // and a shard colluding with that member can deliver it as that other member's. Sign payloads yourself if a member's
 // word must be bound to them. WebCrypto only (browsers, Workers, React Native with a polyfill).
 
-import { v } from "@freecorps/ember-values";
+import { decodeJson, encodeJson, v } from "@freecorps/ember-values";
 import type { ChannelDefinition, ChannelRequest, Identity } from "@freecorps/ember-server";
 import type { Channel, ChannelMember, ChannelMessage, ChannelOptions } from "@freecorps/ember-client";
 import type { ChannelSource } from "./presence.ts";
+import { sendable } from "./sendable.ts";
 
 const LABEL = "ember-presence:v1";
 const enc = new TextEncoder();
@@ -119,7 +120,7 @@ async function seal(o: EncryptedChannelsOptions, epochs: Epochs, room: string, k
   if (!k) throw new Error("presence e2ee: no room key");
   noteCurrent(epochs, room, k.epoch);
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad(kind, room, k.epoch, o.user) }, await roomKey(k.key, room), enc.encode(JSON.stringify(value))));
+  const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad(kind, room, k.epoch, o.user) }, await roomKey(k.key, room), enc.encode(encodeJson(value))));
   const out = new Uint8Array(12 + ct.length);
   out.set(iv);
   out.set(ct, 12);
@@ -141,7 +142,7 @@ async function open(o: EncryptedChannelsOptions, epochs: Epochs, room: string, k
     const bytes = fromB64url(m[2]!);
     if (bytes.length < 28) return undefined;
     const plain = await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: aad(kind, room, epoch, sender) }, await roomKey(k.key, room), bytes.subarray(12));
-    return { value: JSON.parse(dec.decode(plain)), epoch };
+    return { value: decodeJson(dec.decode(plain)), epoch };
   } catch {
     return undefined;
   }
@@ -157,6 +158,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
   const epochs: Epochs = new Map();
   return {
     channel<T = unknown, S = unknown>(name: string, opts: ChannelOptions<S> = {}): Channel<T, S> {
+      sendable(opts.state, "state");
       const raw = client.channel<Sealed, Sealed>(name, { ...(opts.shard !== undefined ? { shard: opts.shard } : {}) });
       let queue: Promise<unknown> = Promise.resolve();
       const changeListeners = new Set<() => void>();
@@ -205,6 +207,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           });
       };
       const setState = (state: S) => {
+        sendable(state, "state");
         lastState = { value: state };
         pushState(state);
       };
@@ -302,6 +305,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           return snap;
         },
         publish: (data: T) => {
+          sendable(data, "data");
           if (left || raw.status() !== "joined") return false;
           queue = queue
             .then(async () => raw.publish({ c: (await seal(o, epochs, name, "msg", data)).c }))

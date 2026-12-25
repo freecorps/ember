@@ -743,7 +743,7 @@ class HandlerReader {
       const rows = to(m.on);
       return rows && { ...rows, mapped: true };
     }
-    if (m && ts.isIdentifier(m.on) && ((m.on.text === "Promise" && m.name === "all") || (m.on.text === "Array" && m.name === "from"))) return e.arguments[0] && to(e.arguments[0]);
+    if (m && ts.isIdentifier(m.on) && ((m.on.text === "Promise" && m.name === "all") || (m.on.text === "Array" && m.name === "from")) && this.a.isGlobal(m.on)) return e.arguments[0] && to(e.arguments[0]);
     for (const r of this.returned({ e, f: v.f })) if (r.e !== e) return this.source(r, depth + 1);
     return undefined;
   }

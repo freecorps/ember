@@ -372,9 +372,9 @@ export class Total {
 
   // ------------------------------------------------------------------------------------------------ what the types say
 
+  /** Whether a name of the language is one that the app declares, or imports. */
   private isMine(x: ts.Identifier): boolean {
-    const d = this.a.declOf(x);
-    return !!d && this.a.inProject(d);
+    return !this.a.isGlobal(x);
   }
   /** Whether each type that `e` may have is one of `flags`; a branded text is a text. */
   private isOf(e: ts.Expression, flags: ts.TypeFlags): boolean {

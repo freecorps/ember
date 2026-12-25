@@ -280,7 +280,7 @@ class OneLoad {
       const at = ts.isObjectLiteralExpression(x) ? this.memberAt(x, path) : undefined;
       return at === null || (!!at && this.isEmpty(at.e, at.path, slot, depth));
     }
-    if (ts.isNewExpression(x)) return !x.arguments?.length && ts.isIdentifier(x.expression) && /^(Weak)?Map$/.test(x.expression.text) && !this.a.inProjectDecl(x.expression);
+    if (ts.isNewExpression(x)) return !x.arguments?.length && ts.isIdentifier(x.expression) && /^(Weak)?Map$/.test(x.expression.text) && this.a.isGlobal(x.expression);
     if (!ts.isObjectLiteralExpression(x)) return false;
     return x.properties.every((p) => {
       const name = !ts.isSpreadAssignment(p) && !ts.isComputedPropertyName(p.name) ? keyOf(p.name) : undefined;
@@ -642,7 +642,7 @@ class OneLoad {
     }
     if (ts.isCallExpression(x) && !x.arguments.some(ts.isSpreadElement)) {
       const callee = skipOuter(x.expression);
-      if (ts.isIdentifier(callee) && ["String", "Number", "Boolean"].includes(callee.text) && !this.a.inProjectDecl(callee)) return all(callee.text, "(", ...x.arguments, ")");
+      if (ts.isIdentifier(callee) && ["String", "Number", "Boolean"].includes(callee.text) && this.a.isGlobal(callee)) return all(callee.text, "(", ...x.arguments, ")");
       const fns = this.a.heldAt(x.expression);
       const { writes, changes } = this.a.started.touches(x);
       if (!fns?.length || writes.size || changes.size || this.keys.randomIn(x)) return odd;

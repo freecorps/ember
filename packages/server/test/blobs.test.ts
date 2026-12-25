@@ -609,7 +609,7 @@ describe("where the kind can stand (§8)", () => {
     expect(one(defineTable(note).replicated())).toMatch(/\.replicated\(\) table cannot have one/);
     expect(one(defineTable(v.union(v.object({ kind: v.literal("a"), body: v.blob() }), v.object({ kind: v.literal("b"), body: v.string() }))))).toMatch(/body is a v\.blob\(\) in one place and another type in another/);
     expect(one(defineTable(v.union(v.object({ kind: v.literal("a"), body: v.blob() }), v.object({ kind: v.literal("b"), text: v.string() }))))).toBe("allowed");
-    expect(one(defineTable({ title: v.string(), body: v.blob() }).e2ee({ fields: ["body"], scope: "org", mode: "optional" } as never))).toMatch(/body has a v\.blob\(\), which \.e2ee\(\) cannot encrypt yet/);
+    expect(one(defineTable({ title: v.string(), body: v.blob() }).e2ee({ fields: ["body"], scope: "org", mode: "optional" } as never))).toBe("allowed"); // the rules are in blobs-e2ee.test.ts
     expect(one(defineTable({ title: v.string(), body: v.blob() }).e2ee({ fields: ["title"], scope: "org", mode: "optional" } as never))).toBe("allowed");
   });
 

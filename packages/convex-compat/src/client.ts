@@ -166,8 +166,8 @@ export class ConvexReactClient {
     // On Ember's client, for Ember's own hooks below `ConvexProvider` too: what a call takes, and that it is under way.
     const watch = calls.watchQuery.bind(calls);
     calls.watchQuery = (ref, args, options) => {
-      // (These hooks know their arguments by Ember's encoding, where every `ArrayBuffer` is the same.)
-      if (wire(args) !== args) throw new Error("ArrayBuffer is not supported here: use Uint8Array");
+      // (What Convex refuses. Ember's encoding, by which these hooks know their arguments, refused an `ArrayBuffer` before.)
+      wire(args);
       return watch(ref, args, options);
     };
     for (const kind of ["mutation", "action"] as const) {

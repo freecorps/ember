@@ -35,6 +35,7 @@ import type { Project } from "./config.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { ZipReader, type ZipEntry } from "./zip.ts";
+import { directFetch } from "./direct-fetch.ts";
 
 export const SHARD_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/;
 /** Bytes of bodies held in memory for one shard's batch. */
@@ -488,7 +489,7 @@ export class AdminClient {
   private async repeated<T>(url: URL, init: RequestInit, read: (res: Response) => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
-        const res = await (this.t.fetch ?? fetch)(url, { ...init, headers: { authorization: `Bearer ${this.t.adminToken}`, ...init.headers } });
+        const res = await directFetch(this.t.fetch)(url, { ...init, headers: { authorization: `Bearer ${this.t.adminToken}`, ...init.headers } });
         return await read(res);
       } catch (e) {
         const { status } = e as { status?: number };

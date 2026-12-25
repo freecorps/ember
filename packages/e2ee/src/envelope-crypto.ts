@@ -41,7 +41,7 @@
  * authenticates how the caller obtained the DEK, not the writer of a payload under it.
  */
 import { areBodyNames } from "@freecorps/ember-server";
-import { decodeJson, encodeJsonStable, v, type FileId } from "@freecorps/ember-values";
+import { decodeJson, encodeJsonStable, isPlainObject, v, type FileId } from "@freecorps/ember-values";
 import { E2EE_ALG, E2EE_LIMITS, E2EE_WK_LENGTH, E2EE_WKMS, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
 import { assertAnyBytes, assertBytes, decryptFailed, fail, guard, guardAsync, guardRead, invalidAad, invalidEnvelope, invalidInput, unsupported, type DecryptFailedInfo } from "./errors.ts";
 import { AAD_LABEL_PAYLOAD, AAD_LABEL_WK, assertCanonicalFiles, canonicalFiles, encodeAad, type AadContext } from "./crypto/aad.ts";
@@ -304,13 +304,12 @@ function snapshotValue(x: unknown): unknown {
     for (let i = 0; i < n; i++) out.push(i in x ? snapshotValue(x[i]) : undefined);
     return out;
   }
-  const proto = Object.getPrototypeOf(x);
-  if (proto !== Object.prototype && proto !== null) return x;
+  if (!isPlainObject(x)) return x;
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(x)) {
     if (k.startsWith("$")) throw invalidInput("fields", "reserved");
     // defineProperty: a `__proto__` key stays an own data property, never a prototype change.
-    Object.defineProperty(out, k, { value: snapshotValue((x as Record<string, unknown>)[k]), enumerable: true, writable: true, configurable: true });
+    Object.defineProperty(out, k, { value: snapshotValue(x[k]), enumerable: true, writable: true, configurable: true });
   }
   return out;
 }

@@ -31,7 +31,6 @@ const schema = defineSchema({
     mixed: defineTable({ ...page, body: v.optional(v.blob()), maybe: v.optional(v.nullable(v.blob())) }).e2ee({ mode: "optional", ...E2EE }),
     plain: defineTable({ body: v.optional(v.blob()) }),
   },
-  unfinishedSealedBlobs: true,
 });
 
 let seals = 0;
@@ -148,22 +147,17 @@ describe("the envelope", () => {
 });
 
 describe("the schema", () => {
-  const t = (fields: Record<string, any>, e: object, o?: object) => () => defineSchema({ tables: { t: defineTable(fields).e2ee({ mode: "required", scope: "org", ...e } as never) }, ...o });
-  const flag = { unfinishedSealedBlobs: true };
-  test("a sealed body needs the flag, until the migrations take one", () => {
-    expect(t({ body: v.blob() }, { fields: ["body"] })).toThrow("Table t: body has a v.blob(), which .e2ee() cannot encrypt yet");
-    expect(t({ body: v.blob(), x: v.string() }, { fields: ["x"] })).not.toThrow();
-  });
+  const t = (fields: Record<string, any>, e: object) => () => defineSchema({ tables: { t: defineTable(fields).e2ee({ mode: "required", scope: "org", ...e } as never) } });
   test("a top-level field, optional or nullable, and nothing else", () => {
-    for (const ok of [v.blob(), v.optional(v.blob()), v.nullable(v.blob()), v.optional(v.nullable(v.blob()))]) expect(t({ body: ok }, { fields: ["body"] }, flag)).not.toThrow();
+    for (const ok of [v.blob(), v.optional(v.blob()), v.nullable(v.blob()), v.optional(v.nullable(v.blob()))]) expect(t({ body: ok }, { fields: ["body"] })).not.toThrow();
     for (const bad of [v.array(v.blob()), v.record(v.blob()), v.object({ x: v.blob() }), v.optional(v.array(v.object({ x: v.blob() })))]) {
-      expect(t({ body: bad }, { fields: ["body"] }, flag)).toThrow("Table t: body has a v.blob() inside another type, which .e2ee() cannot encrypt");
+      expect(t({ body: bad }, { fields: ["body"] })).toThrow("Table t: body has a v.blob() inside another type, which .e2ee() cannot encrypt");
     }
-    expect(t({ body: v.union(v.blob(), v.string()) }, { fields: ["body"] }, flag)).toThrow("is a v.blob() in one place and another type in another");
+    expect(t({ body: v.union(v.blob(), v.string()) }, { fields: ["body"] })).toThrow("is a v.blob() in one place and another type in another");
   });
   test("no blind index and no index", () => {
-    expect(t({ body: v.blob() }, { fields: ["body"], blindIndexes: { body: { field: "body" } } }, flag)).toThrow("field body must hold strings");
-    expect(() => defineSchema({ tables: { t: defineTable({ body: v.optional(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["body"] }).index("by_body", ["body" as never]) }, ...flag })).toThrow("index by_body reads body, a v.blob()");
+    expect(t({ body: v.blob() }, { fields: ["body"], blindIndexes: { body: { field: "body" } } })).toThrow("field body must hold strings");
+    expect(() => defineSchema({ tables: { t: defineTable({ body: v.optional(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["body"] }).index("by_body", ["body" as never]) } })).toThrow("index by_body reads body, a v.blob()");
   });
   test("a `required` table has the column of a sealed body, and the client's manifest says which fields are bodies", () => {
     const t = setup();
@@ -545,7 +539,6 @@ test("a table without an encrypted body pays nothing: the statements of its writ
       without: defineTable(fields).e2ee({ mode: "required", scope: "org", fields: ["title"] }),
       with_it: defineTable({ ...fields, body: v.optional(v.blob()) }).e2ee({ mode: "required", scope: "org", fields: ["title", "body"] }),
     },
-    unfinishedSealedBlobs: true,
   });
   const driver = createNodeSqliteDriver();
   const seen: string[] = [];

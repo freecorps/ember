@@ -33,6 +33,8 @@ const isCalled = (t: ts.Type | undefined): boolean => !!t && (t.isUnion() ? t.ty
 interface Again {
   readonly at: ts.Node;
   readonly isAnother?: boolean;
+  /** Each of those objects is a `new Proxy(...)`, written where the type is asked for. */
+  readonly isProxied?: boolean;
 }
 
 export class MemberWrites {
@@ -53,7 +55,7 @@ export class MemberWrites {
       const isMember = key !== undefined && (ts.isObjectLiteralElement(d) || ts.isClassElement(d));
       const write = isMember ? (this.all ??= this.find()).find((w) => (w.name === undefined || w.name === key) && this.mayBe(w, d, key)) : undefined;
       const other = isMember && !write ? (this.others ??= new Exchanges(this.a).all).get(d) : undefined;
-      at = write ? { at: write.at } : other ? { at: other, isAnother: true } : null;
+      at = write ? { at: write.at } : other ? { at: other, isAnother: true, isProxied: isProxy(other) } : null;
       this.known.set(d, at);
     }
     return at ?? undefined;
@@ -122,7 +124,8 @@ class Exchanges {
   private readonly a: Analysis;
   private readonly checker: ts.TypeChecker;
   private readonly holds = new Map<ts.Type, boolean>();
-  private readonly asked = new Map<ts.Type, Set<ts.Type>>();
+  /** What was compared, and what was for a `Proxy`: another object of that type is asked for too, and is the one that is named. */
+  private readonly asked = [new Map<ts.Type, Set<ts.Type>>(), new Map<ts.Type, Set<ts.Type>>()] as const;
   constructor(a: Analysis) {
     this.a = a;
     this.checker = a.checker;
@@ -191,8 +194,9 @@ class Exchanges {
   /** What is of the type `s`, where `t` is asked for. */
   private compare(s: ts.Type, t: ts.Type, at: ts.Node, depth: number): void {
     if (s === t || depth > DEPTH || !this.mayHold(t)) return;
-    const seen = this.asked.get(t) ?? new Set();
-    this.asked.set(t, seen);
+    const asked = this.asked[isProxy(at) ? 1 : 0];
+    const seen = asked.get(t) ?? new Set();
+    asked.set(t, seen);
     if (seen.has(s)) return;
     seen.add(s);
     const to = this.partsOf(t);
@@ -208,13 +212,15 @@ class Exchanges {
       const own = open ? undefined : this.checker.getApparentType(s).getProperty(m.name);
       if (this.isMade(m)) {
         // (One that it does not have is none: the type says so, or the call would throw.)
-        if (open || (own && !own.declarations?.some((d) => m.declarations!.includes(d)))) for (const d of m.declarations!) if (!this.all.has(d)) this.all.set(d, at);
+        if (open || (own && !own.declarations?.some((d) => m.declarations!.includes(d)))) for (const d of m.declarations!) if (!this.all.has(d) || (!isProxy(at) && isProxy(this.all.get(d)!))) this.all.set(d, at);
       } else if (open || own) this.compare(open ? s : this.typeOf(own!), this.typeOf(m), at, depth + 1);
     }
     const [from, to] = [open ? [] : this.within(s), this.within(t)];
     to.forEach((x, i) => (open || from[i]) && this.compare(open ? s : from[i]!, x, at, depth + 1));
   }
 }
+/** `new Proxy(desk, { get })`, which is of any type where its handler says no other. */
+const isProxy = (n: ts.Node): boolean => ((x) => ts.isNewExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === "Proxy")(skipOuter(n as ts.Expression));
 /** Whether an expression is what something else gets: a name, a member, a parameter, what a function gives. */
 function isPut(x: ts.Expression): boolean {
   const p = x.parent;

@@ -17,6 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@freecorps/ember-values": "workspace:*",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

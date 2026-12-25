@@ -281,7 +281,7 @@ export class Caches {
   private entriesOf(f: FnNode): ts.CallExpression | undefined {
     const map = outer(f as ts.Expression).parent;
     const all = ts.isCallExpression(map) && map.arguments[0] === outer(f as ts.Expression) && ts.isPropertyAccessExpression(map.expression) && map.expression.name.text === "map" ? outer(map).parent : undefined;
-    return all && ts.isCallExpression(all) && all.expression.getText() === "Object.fromEntries" ? all : undefined;
+    return all && ts.isCallExpression(all) && all.expression.getText() === "Object.fromEntries" && this.a.isGlobal((all.expression as ts.PropertyAccessExpression).expression as ts.Identifier) ? all : undefined;
   }
   /** What the pairs of `Object.fromEntries(list.map((x) => [key, value]))` have for a value. */
   private pairsOf(x: ts.CallExpression): ts.Expression[] | undefined {

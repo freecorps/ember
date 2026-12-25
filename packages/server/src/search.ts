@@ -10,9 +10,9 @@
 //   term (prefix) and it passes the filters. Rank can still drift (bm25 depends on the whole corpus); the
 //   runtime debounces a re-run of search subscriptions (PLAN §4).
 
-import { columnSpecFor, compareValues, shapeAtPath, toSqlValue, ESCAPE, type JSONValue, type ObjectShape } from "@freecorps/ember-values";
+import { columnSpecFor, compareValues, shapeAtPath, stringifyValue, toSqlValue, ESCAPE, type JSONValue, type ObjectShape } from "@freecorps/ember-values";
 import { defineIndexKind, indexedGuard, lit, q } from "./indexKinds.ts";
-import { dataColumnsOf } from "./layout.ts";
+import { dataColumnsOf, jsonPath } from "./layout.ts";
 import { readsEncrypted } from "./e2ee.ts";
 import type { SqlRow, SqlValue } from "./driver.ts";
 import type { Doc, IndexSpec, TableLayout } from "./types.ts";
@@ -94,6 +94,9 @@ type SearchData = {
 };
 
 type Builder = { search(field: string, text: string): Builder; eq(field: string, value: unknown): Builder };
+
+/** Whether `x` has an object in it, at any depth. */
+const hasObject = (x: unknown): boolean => typeof x === "object" && x !== null && !(x instanceof Uint8Array) && (!Array.isArray(x) || x.some(hasObject));
 
 const config = (spec: IndexSpec) => spec.config as unknown as StoredConfig;
 const ftsName = (layout: TableLayout, spec: IndexSpec) => `${layout.table}__${spec.name}`;
@@ -210,46 +213,58 @@ export const searchIndexKind = defineIndexKind<SearchIndexConfig, (q: Builder) =
     const match = searchMatch(terms, tokenizer);
     const params: SqlValue[] = [match];
     const where: string[] = [];
-    // A filter with no SQL form is checked only in JS below: the SQL rows are then no count of the results.
+    // An object is compared only in JS, since its keys are stored in any order: SQL then gives every row that may have it.
     let jsOnly = false;
-    for (const f of filters) {
-      const expr = env.layout.expr(f.field, "t");
-      const c = env.layout.column(f.field);
-      let sv: SqlValue | typeof ESCAPE;
-      if (c) sv = toSqlValue(c.spec.cls, f.value);
-      else sv = typeof f.value === "boolean" ? (f.value ? 1 : 0) : typeof f.value === "bigint" ? null : (f.value as SqlValue) ?? null;
-      if (sv === ESCAPE || (sv === null && f.value !== null && f.value !== undefined)) {
-        jsOnly = true;
-        continue; // checked in JS below
+    for (const { field: f, value } of filters) {
+      const c = env.layout.column(f);
+      if (value === null || value === undefined) {
+        // (A NULL column is one or the other, by its type: JS says it below.)
+        where.push(c ? `${env.layout.expr(f, "t")} IS NULL` : `json_type(t."_json", ${jsonPath(f)}) IS ${value === null ? "'null'" : "NULL"}`);
+        continue;
       }
-      if (sv === null) where.push(`${expr} IS NULL`);
-      else {
-        where.push(`${expr} = ?`);
+      const list = typeof value === "object" && !(value instanceof Uint8Array);
+      const either: string[] = [];
+      const sv = c && !list ? toSqlValue(c.spec.cls, value) : ESCAPE;
+      if (sv !== ESCAPE) {
+        either.push(`${env.layout.expr(f, "t")} = ?`);
         params.push(sv);
       }
+      // The value as `_json` has it, for a field without a column, and for what a column cannot hold (NaN, -0, ±Infinity) or
+      // an old row has there still. Not only beside a NULL column: a patch by a version before 0.10 set the column of such a row
+      // and left `_json`, which the decoder reads first (pushdown.ts does the same). `->` gives the JSON text: bytes are
+      // `{"$bytes":…}`, and "1" is not 1.
+      const held = c ? `instr(t."_json", ${lit(JSON.stringify(f))}) > 0 AND ` : "";
+      if (hasObject(value)) {
+        jsOnly = true;
+        either.push(`(${held}json_type(t."_json", ${jsonPath(f)}) IN ('object', 'array'))`);
+      } else {
+        either.push(`(${held}t."_json" -> ${jsonPath(f)} = ?)`);
+        params.push(stringifyValue(value));
+      }
+      where.push(`(${either.join(" OR ")})`);
     }
     const fts = q(ftsName(env.layout, env.spec));
     // Only what the documents need: not `_rowid` nor the `_k_*` index BLOBs.
     const cols = dataColumnsOf(env.layout.columns)
       .map((c) => `t.${q(c)}`)
       .join(", ");
-    const select = (limit: number) =>
+    const select = (limit: number | undefined) =>
       env.exec(
-        `SELECT ${cols} FROM ${fts} f JOIN ${q(env.layout.table)} t ON t."_rowid" = f.rowid WHERE f.${fts} MATCH ?${where.map((w) => ` AND ${w}`).join("")} ORDER BY f.rank, t."_rowid" LIMIT ${limit}`,
+        `SELECT ${cols} FROM ${fts} f JOIN ${q(env.layout.table)} t ON t."_rowid" = f.rowid WHERE f.${fts} MATCH ?${where.map((w) => ` AND ${w}`).join("")} ORDER BY f.rank, t."_rowid"${limit === undefined ? "" : ` LIMIT ${limit}`}`,
         ...params,
       );
     const field = (d: Doc, path: string) => fieldPath(d, path);
-    const keep = (rows: SqlRow[]) => rows.map(env.decode).filter((d) => filters.every((f) => compareValues(field(d, f.field), f.value) === 0));
+    const keep = (rows: SqlRow[]) => rows.map(env.decode).filter((d) => filters.every((f) => compareValues(field(d, f.field), f.value) === 0)).slice(0, SEARCH_MAX_RESULTS);
     // The caller takes at most `env.limit` and filters none out: ask FTS5 for just those (bm25 order, so the first
-    // n are the top n of the max). The JS re-check above can still drop rows SQL let through (a JSON-path filter, a
-    // NULL column whose value lives in `_json`): fewer than asked while SQL had more, then the full max once more.
+    // n are the top n of the max). The JS re-check above can still drop rows SQL let through (`null` is not absent, a
+    // value of another type than the column's): fewer than asked while SQL had more, then the full max once more.
     // Reactivity does not need the rest: `matchesChange` matches any change whose text has a query term, and any
     // other write to the table re-runs it debounced (`debounceTableWrites`). Fewer rows than `wanted` from SQL means
     // the match set is exhausted, so the re-run at the max would return the same documents: only re-run when full.
-    const wanted = env.limit === undefined || jsOnly ? SEARCH_MAX_RESULTS : Math.min(Math.max(0, env.limit), SEARCH_MAX_RESULTS);
-    const rows = select(wanted);
+    const wanted = env.limit === undefined ? SEARCH_MAX_RESULTS : Math.min(Math.max(0, env.limit), SEARCH_MAX_RESULTS);
+    const rows = select(jsOnly ? undefined : wanted);
     let docs = keep(rows);
-    if (wanted < SEARCH_MAX_RESULTS && docs.length < wanted && rows.length === wanted) docs = keep(select(SEARCH_MAX_RESULTS));
+    if (!jsOnly && wanted < SEARCH_MAX_RESULTS && docs.length < wanted && rows.length === wanted) docs = keep(select(SEARCH_MAX_RESULTS));
     data.resultIds = docs.map((d) => d._id);
     return { docs, data };
   },

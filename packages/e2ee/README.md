@@ -29,7 +29,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/custody` | The User Master Key and the identity derived from it, vault slots (passphrase, Recovery Key, passkey PRF), the Recovery Key and its kit, scrypt runners (Web Worker), onboarding, local slots, the user's side of Org Admin Recovery. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/custody/worker` | `serveScryptWorker(self)`: the Web Worker side of `workerScryptRunner`. | ~14 KiB gzip |
 | `@freecorps/ember-e2ee/pairing` | Device pairing by QR + SAS over an ephemeral channel (`startPairing`, `joinPairing`, `pairingChannel()`). | ~49 KiB gzip |
-| `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~53 KiB gzip |
+| `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~56 KiB gzip |
 | `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
 | `@freecorps/ember-e2ee/client` | The `EmberClient` plugin (`e2eeClient`): the app reads and writes plaintext, the wire and storage hold envelopes; `e2eeMeta`, `share`, provenance, `lock()`, blind indexes computed and checked, `reseal`; the `legacy_import` set's proofs, `waitForKtCoverage`, `monitorOwnLink`. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/offline` | `e2eeOfflineStorage` (zero plaintext at rest over `@freecorps/ember-offline`, the search feed, epoch revalidation of restored mutations), `e2eeRestoredMutations` (durable, same-identity resend after `E2eeStaleEpoch`), `sqlcipherOpen` (React Native). | ~11 KiB gzip |
@@ -37,6 +37,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/search/worker` | `serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule))`: the Worker half (sqlite-wasm `:memory:`; `@sqlite.org/sqlite-wasm` is the app's). | ~20 KiB gzip |
 | `@freecorps/ember-e2ee/blind-index` | `blindIndexQuery` (an equality query whose results are checked against the value asked), `blindIndexMatches`, `blindIndexValues` (one value per epoch held), `blindIndexHooks`. | ~13 KiB gzip |
 | `@freecorps/ember-e2ee/files` | Encrypted files in R2 (PR 8): 1 MiB AEAD chunks, the File DEK inside the document (`E2eeFileRef`, `e2eeFileRefValidator`), streaming seal/open, range reads, multipart upload, client thumbnails. | ~20 KiB gzip |
+| `@freecorps/ember-e2ee/blobs` | Encrypted `v.blob()` fields: `e2eeBlobs()` for `e2eeClient({ blobs })`, `openBody`, `discardRefused`. | ~20 KiB gzip |
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
 | `@freecorps/ember-e2ee/migrations` | Data migrations (`ember e2ee migrate`): `E2eeMigrations` (the app's functions: zero-access server-side `encrypt`, the client runner's batches, `legacy_import` proofs), `runClientMigration` (`decrypt`, `rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`), sealed R2 files. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
@@ -385,7 +386,9 @@ userId, schemaVersion, now })`, then `addRows(table, rows)` / `addFile(fileId, b
 (SHA-256 of every entry, counts, schema version, timestamp). `restoreBackup({ source, key, trust: { user: verified.state
 }, sink })` verifies the whole file first, then commits each entry only once its hash matched (a sink keeps what
 `write` gets staged until `commit()`); `resealRow` re-seals a
-row for its destination scope and epoch. A plaintext export needs `allowPlaintext: true` and an `onPlaintextExport`
+row for its destination scope and epoch. The content of `v.blob()` fields goes with the rows through `addRows(table, rows, { openBody })`; without it
+such a row is refused by name. `finish()` refuses while a file that a row's `files` name was not added, unless you say `{ externalFiles: true }`.
+A plaintext export needs `allowPlaintext: true` and an `onPlaintextExport`
 hook (write it to `audit.log`), awaited before the first byte.
 
 React Native / Expo (`@freecorps/ember-e2ee/rn`): `secureStoreLocalSlot(SecureStore, { options: { requireAuthentication:
@@ -765,6 +768,11 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   never written): sealed again under a fresh id (`E2eeClient.resealFreshId`, only as the E2EE identity that sealed it,
   always sealed whatever the policy allows now). An exact id that exists (`slot` absent: the mutation may have run) and
   an id the app gave are never retried.
+  A restored call waits on disk until its own org is unlocked, in this session or a later one (never unlocked again: it stays
+  there, and the app is not told). With several tabs on one storage it runs once (Web Locks). Two edits of a document
+  arrive in the order they were made; one that opens only after a later one was let past it is not sent, and
+  `onRefused(record, E2eePolicyRefused { superseded }, { args })` gives the app what it was made of
+  (the later one may itself have been refused: read the document before writing it again).
   One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
   (`E2eePolicyRefused { epoch }`). After a server refusal it did not happen; dropped at LOAD it is an unknown outcome
   (it may have been sent and run, same `mid`, before a crash): reconcile before calling again. A mutation called in this session and refused that way
@@ -799,7 +807,7 @@ import { Workpool } from "@freecorps/ember-workpool";
 import { e2eeManifest } from "./_generated/e2ee";
 const e2ee = new E2ee(components.e2ee);
 export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate", pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
-export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile } = m.functions();
+export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile, readBody } = m.functions();
 ```
 
 ```sh
@@ -838,6 +846,22 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   starts its full re-seal over, so a page re-sealed earlier never keeps a member removed in that window. Each client
   batch names its position in the job, so a duplicate or delayed submission writes nothing (it cannot end a newer
   pass that was never read).
+- **What `rekey` does, and what it does not.** It seals every document again under a new key, with its files' references and its `v.blob()`
+  bodies. From then on, what is written and what is read needs the new key. **It does not take back what somebody could read before.** A member who was
+  removed, and a person whose grant was revoked, may have kept the keys of the documents they could open. With an old key they can still read
+  the **old** content, if they have or get its old bytes:
+  - from a copy of their own;
+  - through a URL that was signed before, until it ends: 7 days at most;
+  - from a server that helps them and kept the old bytes;
+  - after a restore of the shard to before the `rekey`, which takes the `rekey` back as well: run it again;
+  - **through a copy of the body in another document**, which keeps the old body and its key until that document is rekeyed too. So run `rekey` on each
+    table that such copies are in. The job counts them (`bodiesHeld`).
+- **Bodies (`v.blob()`).** Every direction takes them with their document. Export `readBody` beside the others: the CLI does not start without it on a
+  table that has such a field. A batch has 8 MiB of bodies at most. With the CLI a body may have the full 2 MiB. An app that calls
+  `runClientMigration` over `/api/mutation` has 1 MiB for each call, and a document that does not fit stops the job, whose error names it and the CLI.
+  When R2 is behind with its copies the job waits, at half of the 1 GiB past which a shard refuses new bodies, and `ember e2ee status` says so. It goes on by itself.
+- **"Done" is not "gone".** The old bodies stay for the shard's grace (31 days, or `EMBER_BLOB_GRACE_MS`) and in point-in-time recovery after that. When a job is done,
+  the CLI says until when for each shard, and `ember e2ee status` asks again (`--json`: `oldBodies`). A shard that does not answer gives "not known".
 - **A current org view.** With `--witness` the run acts only once the witness covers every link the server served
   (it waits, then fails): links past the witnessed head may hold the removal and rotation it must honor. Neither a
   pin nor a witness says the view is current: a server can serve exactly the pinned prefix, and stop mapping links
@@ -943,6 +967,7 @@ anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the coun
 | a mode dropped from `wkms` | refused | `--allow-e2ee-downgrade` (those documents stop opening: keep the mode, re-seal, then drop it) |
 | an encrypted field removed or retyped, a blind index | refused | `--allow-e2ee-migration`, then `migrate --direction reshape-fields` (a blind index: `rekey --all-documents` recomputes them) |
 | the scope | refused | never: the runners seal under the schema's scope; `decrypt` first (mode `"optional"`), or a new table |
+| a `v.blob()` field removed, retyped or taken out of `.e2ee()` while documents have a body there | refused | never: its only key is in their envelopes; `migrate --direction decrypt` first |
 | the last file field | refused | never: remove the documents' file references first |
 | `"required"` over documents in clear | refused | never: `migrate --direction encrypt` first |
 | `.e2ee()` removed over encrypted documents (also in two deploys, and checked once any deployed schema had it: the `EMBER_E2EE_SEEN` marker) | refused | never: `migrate --direction decrypt` first |
@@ -1014,6 +1039,47 @@ const head = await fetchFileRange(url, ref, 0, 64 * 1024);
   object after its grace.
 - PR 7's runners seal bare `v.file()` fields in their own format (`EMBERF1`, a scope-key envelope per chunk) and, since
   #203, write `EMBERF2` wherever the schema holds an `E2eeFileRef`; `sealedFileFormat` tells them apart.
+
+### Encrypted `v.blob()` fields (`/blobs`)
+
+A [`v.blob()`](../server/README.md#large-text-and-bytes-vblob) can be one of the encrypted fields of an `.e2ee()` table: a mail's HTML, a page's
+source. The client seals it with a key of its own, which is inside the document's envelope. The row has `{ id, size }` of the sealed bytes, and a query
+that lists documents loads none of them.
+
+```ts
+// ember/schema.ts
+pages: defineTable({ title: v.string(), body: v.optional(v.blob()) }).e2ee({ mode: "required", scope: "org", fields: ["title", "body"] }),
+
+// ember/pages.ts
+export const edit = mutation({ e2ee: { table: "pages" }, args: { id: v.id("pages"), title: v.string(), body: v.optional(v.nullable(v.blob())) }, handler: (ctx, { id, ...doc }) => ctx.db.patch(id, doc) });
+export const bodyUrl = query({ args: { id: v.id("pages") }, handler: (ctx, { id }) => { const p = ctx.db.get(id); return p?.body ? ctx.blobs.url(p.body) : null; } });
+
+// the client
+import { e2eeBlobs, openBody } from "@freecorps/ember-e2ee/blobs";
+const e2ee = e2eeClient({ manifest: e2eeManifest, blobs: e2eeBlobs() }); // without `blobs` it says so when it is made
+await client.mutation(api.pages.edit, { id, title, body: html });     // a string or bytes: a new body
+await client.mutation(api.pages.edit, { id, title, body: doc.body }); // as it was read: keeps it, and sends nothing of it
+await client.mutation(api.pages.edit, { id, title, body: null });     // removes it
+const html = await openBody(await client.query(api.pages.bodyUrl, { id }), doc.body);
+```
+
+- **Name the body in every edit.** An edit that leaves it out, or that was made from an older version of the document, is refused with
+  `E2eeBodyConflict`: read the document again and repeat the call with its `doc.body`. The library never repeats it, because an envelope has
+  all the encrypted fields and would put an old title over a new one.
+- **Size.** 2 MiB sealed. From a client about 750 KB, since a message has 1 MiB.
+- **Offline.** The store has sealed bytes only. A restored call that was refused with `E2eeBodyConflict` stays on disk and is not sent again:
+  `onRefused(record, error, { args, keptBodies })` gets it in each session in which its user unlocks its org, until
+  `blobs.discardRefused(record.mid)`. Do not discard automatically on `E2eeKeyMissing`: the next session may open the same record, if the scope's
+  key came late.
+- **Upgrade every client before the first sealed body.** An older one refuses an envelope with a body in it, and with it the whole result
+  of that query.
+- **A `v.string()` that becomes a `v.blob()`.** Until `reshape-fields` has run, a document from before has its text in `doc.body` instead of an `E2eeBody`, and no URL.
+  `openBody(url, doc.body)` takes both, with `null` for the URL. An edit that passes such a `doc.body` back makes it a body; one
+  that leaves `body` out drops the text: always pass `doc.body` back. (The table's other documents open as always.)
+- **Backups.** `addRows("pages", rows, { openBody: async (body, { id }) => openBody(await urlOf(id), body) })` puts the content in the backup, and
+  `resealRow(row, { …, chainGen })` gives the new sealed bytes: write `{ ...clear, _e2ee, ...bodies }`.
+  A clear `v.blob()` inside an array, an object or a record is refused, with its path.
+- **Not found by search:** neither the server nor the local index reads a body's text. Keep what should be found in an encrypted text field.
 
 ### Components (PR 8)
 

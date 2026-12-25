@@ -10,13 +10,13 @@ import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 import { unsafeRef, encodeJson, type PendingMutationRecord, type PendingStorage, type StorageAdapter } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { e2eeClient, type E2eeClient } from "../../src/client-plugin.ts";
 import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import { e2eeOfflineStorage, e2eeRestoredMutations } from "../../src/offline.ts";
 import { searchIndexer } from "../../src/search/indexer.ts";
 import { inlineFts } from "../../src/search/memory-fts-worker.ts";
-import { api, client, manifest, SHARD, until, world, type Msg } from "../client-world.ts";
+import { api, client, manifest, SHARD, until, world, type Msg, resetOrg } from "../client-world.ts";
 import { wasmMemory } from "../search-world.ts";
 
 const schema = defineSchema({
@@ -463,8 +463,8 @@ describe("e2eeRestoredMutations: identity, a lagging verification, a storage tha
 
   it("the park itself fails: the refused record stays on disk (its removal held), and goes once the new one is sent", async () => {
     const x = await refusedSetup();
-    const inner = x.storage.persistPending;
     const real = (x as { backend: MemoryBackend }).backend;
+    const inner = memoryStorage({ schema, backend: real, queries: {} }).persistPending;
     // A storage whose next put fails (quota): the parked copy is not stored.
     const failing = e2eeOfflineStorage(
       {
@@ -587,7 +587,10 @@ describe("fix round 2 (security re-check N-a, N-b, N-f; CodeRabbit)", () => {
     h({ ...x.record, mid: "sess-9", e2eeRetry: { of: "m1.e2ee1", n: 3 } } as PendingMutationRecord, { ok: false, error: staleErr() });
     expect(refused).toHaveLength(1);
     // Refused once before: parked under the logical base with the next count.
-    h({ ...x.record, mid: "sess-7", e2eeRetry: { of: "m1.e2ee1", n: 1 } } as PendingMutationRecord, { ok: false, error: staleErr() });
+    // (On disk, as whatever a restart sends again.)
+    const seven = { ...x.record, mid: "sess-7", e2eeRetry: { of: "m1.e2ee1", n: 1 } } as PendingMutationRecord;
+    await x.inner.persistPending.put(seven);
+    h(seven, { ok: false, error: staleErr() });
     await until(() => x.backend.pending.has("m1.e2ee2"));
     expect((x.backend.pending.get("m1.e2ee2") as { e2eeRetry?: unknown }).e2eeRetry).toBeUndefined();
     // In this session: always stale.
@@ -880,9 +883,12 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     r.c.close();
   });
 
-  it.each([false, true])("checks the replacement origin after the in-flight mark (org changed: %s)", async (switchOrg) => {
+  it.each([false, true, "reset"] as const)("checks the replacement origin after the in-flight mark (org changed: %s)", async (change) => {
+    const switchOrg = change === true;
     const w = world();
+    const reset = change === "reset" ? resetOrg(w, ["org:acme", "mailbox:mbx_1"]) : undefined;
     const next = switchOrg ? world({ user: w.ana, orgId: "globex" }) : w;
+    let switched = false;
     const e2ee = e2eeClient({ manifest });
     const unlock = (org: typeof w) => {
       org.fill(e2ee.keyring);
@@ -902,9 +908,11 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
         ...pending,
         async put(r) {
           await pending.put(r);
-          if ((r as { e2eeSending?: boolean }).e2eeSending) {
+          if ((r as { e2eeSending?: boolean }).e2eeSending && !switched) {
             e2ee.lock();
-            unlock(next);
+            if (!reset) return unlock(next);
+            switched = true;
+            reset(e2ee);
           }
         },
       },
@@ -925,15 +933,26 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     });
     handler(backend.pending.get(record.mid)!, { ok: false, error: { code: "DocumentExists", data: { slot: true, id: record.args.id } } });
     await storage.persistPending.remove(record.mid);
-    await until(() => refused.length + results.length === 1);
-    expect([...backend.pending.keys()]).toEqual(switchOrg ? [] : ["replacement"]);
     if (switchOrg) {
-      expect(sent).toBe(0);
-      expect(refused).toMatchObject([{ code: "E2eePolicyRefused", data: { reason: "identity" } }]);
-    } else {
-      expect(sent).toBe(1);
-      expect(results).toMatchObject([{ ok: true }]);
+      // Another org: what was sealed is not sent, and nothing is sealed again, until its own org is back (#788).
+      const fresh = vi.spyOn(e2ee, "resealFreshId");
+      await until(() => e2ee.getState().orgId === "globex");
+      await new Promise((r) => setTimeout(r, 30));
+      expect([sent, refused, results, [...backend.pending.keys()]]).toEqual([0, [], [], [`${record.mid}.e2ee1`]]);
+      const before = fresh.mock.calls.length;
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fresh.mock.calls.length).toBe(before);
+      switched = true;
+      e2ee.lock();
+      unlock(w);
     }
+    await until(() => refused.length + results.length === 1);
+    // The org's chain was reset: a fresh id of the old one is not sent.
+    if (reset) return expect([sent, refused, results, backend.pending.size]).toMatchObject([0, [{ code: "E2eePolicyRefused", data: { reason: "identity" } }], [], 0]);
+    expect([...backend.pending.keys()]).toEqual(["replacement"]);
+    expect([sent, refused]).toEqual([1, []]);
+    expect(results).toMatchObject([{ ok: true }]);
+    expect((backend.pending.get("replacement") as { e2eeOrg?: string }).e2eeOrg).toBe("acme");
   });
 
   it("the EXACT id exists (the mutation may have run, its dedup expired): never retried under another id", async () => {
@@ -955,7 +974,7 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     r.c.close();
   });
 
-  it("an app-given id taken in its slot is not replaced (no e2eeGenId); another org unlocked by then: refused (identity), nothing sealed under its scope", async () => {
+  it("an app-given id taken in its slot is not replaced (no e2eeGenId); another org unlocked by then: it waits for its own, nothing sealed under the other's scope", async () => {
     const w = world();
     const first = e2eeClient({ manifest });
     w.fill(first.keyring);
@@ -987,12 +1006,52 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     const oldId = record.args.id as string;
     srv.s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`, mailboxId: "mbx_1" } });
     const r2 = restart({ backend: backend2, server: srv.s, org: world({ user: w.ana, orgId: "globex" }) });
-    await until(() => r2.refused.length === 1);
-    expect(r2.refused[0]).toMatchObject({ code: "E2eePolicyRefused", data: { reason: "identity" } });
+    const [seal, fresh] = [vi.spyOn(r2.e2ee, "seal"), vi.spyOn(r2.e2ee, "resealFreshId")];
+    await until(() => srv.sends.length === 1);
     await new Promise((x) => setTimeout(x, 30));
-    expect(srv.sends).toHaveLength(1);
+    expect([seal.mock.calls.length, fresh.mock.calls.length, srv.sends.length, r2.refused, backend2.pending.size]).toEqual([0, 0, 1, [], 1]);
+    // Its own org (#788): under a fresh id, once.
+    r2.e2ee.lock();
+    w.fill(r2.e2ee.keyring);
+    r2.e2ee.unlock({ userId: "ana", org: w.verify() });
+    await until(() => r2.results.length === 1);
+    expect(r2.results[0]).toMatchObject({ ok: true });
+    expect([srv.sends.length, r2.refused]).toEqual([2, []]);
+    const written = srv.s.rows(SHARD, "messages").find((x) => x._e2ee)!;
+    expect(((await r2.e2ee.decode([written], { kind: "query", fn: "messages:list", shard: SHARD })) as Msg[])[0]!.body).toBe(SECRETS[2]);
     await until(() => backend2.pending.size === 0);
     r2.c.close();
+  });
+
+  it("a generated id, its own org unlocked in another chain generation, or another user unlocked (in either org): refused (identity), nothing sealed or sent", async () => {
+    const w = world();
+    const globex = world({ user: w.ana, orgId: "globex" });
+    const as = (userId: string, org: ReturnType<typeof world>) => (e2ee: E2eeClient) => {
+      org.fill(e2ee.keyring);
+      e2ee.unlock({ userId, org: org.verify() });
+    };
+    for (const next of [resetOrg(w, ["org:acme", "mailbox:mbx_1"]), as("bob", w), as("bob", globex)]) {
+      const first = e2eeClient({ manifest });
+      as("ana", w)(first);
+      const backend = new MemoryBackend(schema);
+      const record = await queuedVia(first, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[2]! });
+      const { s, sends } = slotServer();
+      const id = record.args.id as string;
+      s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: `${id.slice(0, id.indexOf("_") + 13)}${"0".repeat(14)}`, mailboxId: "mbx_1" } });
+      // Refused with globex unlocked: it waits. Then the one that must not seal it.
+      const r = restart({ backend, server: s, org: globex });
+      const seal = vi.spyOn(r.e2ee, "seal");
+      await until(() => sends.length === 1);
+      await new Promise((x) => setTimeout(x, 30));
+      expect([r.refused, backend.pending.size]).toEqual([[], 1]);
+      r.e2ee.lock();
+      next(r.e2ee);
+      await until(() => r.refused.length === 1);
+      expect(r.refused[0]).toMatchObject({ code: "E2eePolicyRefused", data: { reason: "identity" } });
+      await new Promise((x) => setTimeout(x, 30));
+      expect([seal.mock.calls.length, sends.length, r.results, backend.pending.size]).toEqual([0, 1, [], 0]);
+      r.c.close();
+    }
   });
 
   it("a call queued IN CLEAR (an optional table the policy allowed in clear) with a generated id: its slot taken, written in clear under a fresh id, the parked copy dropped", async () => {

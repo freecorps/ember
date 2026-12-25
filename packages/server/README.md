@@ -162,6 +162,8 @@ export const archive = mutation({
 | Shared by documents | by content, in a shard | by reference, in a shard |
 | Deleted after | 24 h | 31 days |
 
+A `v.blob()` can also be one of the encrypted fields of an `.e2ee()` table: see `@freecorps/ember-e2ee`, "Encrypted `v.blob()` fields".
+
 Rules and reasons: [`blob-fields.md`](https://github.com/freecorps/ember/blob/main/docs/design/blob-fields.md).
 
 ## Limits worth knowing

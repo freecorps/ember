@@ -8,6 +8,7 @@
 import { makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { blindIndexQuery } from "../../src/blind-index.ts";
+import { e2eeBlobs } from "../../src/blobs.ts";
 import { e2eeClient } from "../../src/client-plugin.ts";
 import { blindIndex } from "../../src/crypto/blind-index.ts";
 import { sealEnvelope } from "../../src/envelope-crypto.ts";
@@ -43,7 +44,7 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
 
 /** ana's plugin, unlocked on the server's (current) org with every epoch's key. */
 async function plugin(w: MigrationWorld) {
-  const e2ee = e2eeClient({ manifest: w.manifest });
+  const e2ee = e2eeClient({ manifest: w.manifest, blobs: e2eeBlobs() });
   for (const [epoch, s] of w.secrets) e2ee.keyring.addScope(w.ref(epoch), s, "x25519");
   e2ee.unlock({ userId: "ana", org: await w.serverOrg() });
   return e2ee;

@@ -292,17 +292,18 @@ describe("migrations component", () => {
     };
     // Before: one db.get + one deep compare per document.
     expect(run(defs.noop)).toEqual({ get: 0, patch: 0, changed: 0 });
-    // A migration that writes elsewhere for every document still compares each one (it may have written it).
-    expect(run(defs.audit)).toEqual({ get: 5, patch: 0, changed: 0 });
+    // A migration that writes elsewhere for every document compares each one (it may have written it): as it was stored before
+    // that write and after it, since `migrateOne` may have changed the one it was given.
+    expect(run(defs.audit)).toEqual({ get: 10, patch: 0, changed: 0 });
     // A returned patch is compared with the stored document, one read each: `migrateOne` may have changed the one it was
     // given, or an earlier one of the batch written it. The read costs a fraction of the write it can save.
     expect(run(defs.addPlan)).toEqual({ get: 5, patch: 5, changed: 5 });
-    // A nested mutation counts once it returns; one that throws (caught) wrote nothing: the fast path stays.
-    expect(run(defs.bestEffort)).toEqual({ get: 5, patch: 0, changed: 0 });
+    // A nested mutation counts once it returns; one that throws (caught) wrote nothing: only the read before it is made.
+    expect(run(defs.bestEffort)).toEqual({ get: 10, patch: 0, changed: 0 });
     const failing = () => {
       throw new Error("side effect failed");
     };
-    expect(run(defs.bestEffort, failing)).toEqual({ get: 0, patch: 0, changed: 0 });
+    expect(run(defs.bestEffort, failing)).toEqual({ get: 5, patch: 0, changed: 0 });
   });
 
   test("after a write in the batch, documents are compared again: direct writes and triggers are counted", () => {

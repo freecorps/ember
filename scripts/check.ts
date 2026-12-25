@@ -64,6 +64,7 @@ const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slo
   "@freecorps/ember-example-webhooks": { weight: 6 },
   "@freecorps/ember-audit": { weight: 5, workerd: true },
   "@freecorps/ember-analytics": { weight: 5, workerd: true },
+  "@freecorps/ember-xlsx": { weight: 7, workerd: true },
 };
 
 function spawnTask(task: CheckTask): Promise<TaskResult> {

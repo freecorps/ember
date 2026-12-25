@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest";
 import { Migrations as ConvexMigrations } from "../src/convex.ts";
 import { Migrations } from "../src/index.ts";
 
-const schema = defineSchema({ tables: { orgs: defineTable({ n: v.number(), seats: v.optional(v.number()), tags: v.optional(v.array(v.string())), any: v.optional(v.any()) }) } });
+const schema = defineSchema({ tables: { orgs: defineTable({ n: v.number(), seats: v.optional(v.number()), tags: v.optional(v.array(v.string())), any: v.optional(v.any()) }), notes: defineTable({ text: v.string() }) } });
 type DM = DataModelFromSchema<typeof schema>;
 type Org = DM["orgs"]["document"];
 type MigrateOne = (ctx: MutationCtx<DM>, doc: Org) => Partial<Org> | void;
@@ -37,6 +37,42 @@ const shapes = {
     return { seats: doc.seats ?? 1 };
   },
   same: (_ctx, doc) => ({ seats: doc.seats!, tags: [...doc.tags!] }),
+  /** Changes `doc` in place and writes it itself, by each way to write it. */
+  pushAndPatch: (ctx, doc) => {
+    doc.tags!.push("x");
+    ctx.db.patch(doc._id, { tags: doc.tags! });
+  },
+  pushAndReplace: (ctx, doc) => {
+    doc.tags!.push("x");
+    const { _id, _creationTime, ...fields } = doc;
+    ctx.db.replace(_id, fields);
+  },
+  addAndIncrement: (ctx, doc) => {
+    doc.seats!++;
+    ctx.db.increment(doc._id, "seats", 1);
+  },
+  pushAndNested: (ctx, doc) => {
+    doc.tags!.push("x");
+    ctx.runMutation(unsafeRef<"mutation">("api:push"), { id: doc._id });
+  },
+  /** The same, and a patch of another field. */
+  pushPatchAndReturn: (ctx, doc) => {
+    doc.tags!.push("x");
+    ctx.db.patch(doc._id, { tags: doc.tags! });
+    return { seats: 5 };
+  },
+  /** Changes `doc` in place and leaves it at that, beside a write to something else. */
+  forgotten: (ctx, doc) => {
+    doc.tags!.push("x");
+    if (doc.n === 0) ctx.db.insert("notes", { text: "hi" });
+  },
+  /** What the document has already. */
+  writesTheSame: (ctx, doc) => ctx.db.patch(doc._id, { tags: [...doc.tags!] }),
+  /** The first one writes the second, which then changes its own copy and writes nothing. */
+  otherAndForgotten: (ctx, doc) => {
+    if (doc.n === 0) ctx.db.patch(second(ctx)._id, { seats: 9 });
+    doc.tags!.push("x");
+  },
 } satisfies Record<string, MigrateOne>;
 type Shape = keyof typeof shapes;
 
@@ -49,6 +85,7 @@ function shard(entry: keyof typeof entries) {
   const defs = Object.fromEntries(Object.entries(shapes).map(([k, f]) => [k, entries[entry](f)]));
   const api = {
     seed: mutationGeneric({ args: {}, handler: (ctx) => { for (let n = 0; n < 3; n++) ctx.db.insert("orgs", { n, seats: 5, tags: ["a"], any: { v: 1 } }); } }),
+    push: mutationGeneric({ args: { id: v.id("orgs") }, handler: (ctx, { id }) => ctx.db.patch(id as never, { tags: ["a", "x"] } as never) }),
     nine: mutationGeneric({ args: {}, handler: (ctx) => ctx.db.patch(second(ctx as unknown as MutationCtx<DM>)._id as never, { seats: 9 } as never) }),
   };
   const app = composeApp({ schema, functions: { defs, api }, app: defineApp() });
@@ -81,6 +118,39 @@ describe.each(Object.keys(entries) as Array<keyof typeof entries>)("%s", (entry)
 
   test("a patch equal to the stored document is not written", () => {
     expect(shard(entry).run("same")).toMatchObject({ processed: 3, changed: 0 });
+  });
+
+  const dryRun = (shape: Shape) => {
+    try {
+      shard(entry).run(shape, { dryRun: true });
+    } catch (e) {
+      return (e as { data: { changed: number; samples: Array<{ before: object; after: object }> } }).data;
+    }
+    throw new Error("a dry run ends with an error");
+  };
+
+  test.each<[Shape, object, object]>([
+    ["pushAndPatch", { tags: ["a"] }, { tags: ["a", "x"] }],
+    ["pushAndReplace", { tags: ["a"] }, { tags: ["a", "x"] }],
+    ["addAndIncrement", { seats: 5 }, { seats: 6 }],
+    ["pushAndNested", { tags: ["a"] }, { tags: ["a", "x"] }],
+    ["pushPatchAndReturn", { tags: ["a"] }, { tags: ["a", "x"] }],
+  ])("a document changed in place and written by migrateOne itself counts, in a dry run too (%s)", (shape, before, after) => {
+    const h = shard(entry);
+    expect(h.run(shape)).toMatchObject({ processed: 3, changed: 3 });
+    for (const org of h.orgs()) expect(org).toMatchObject(after);
+    const sample = { before, after };
+    expect(dryRun(shape)).toMatchObject({ changed: 3, samples: [sample, sample, sample] });
+  });
+
+  test.each<[Shape]>([["forgotten"], ["writesTheSame"]])("one that is stored as it was does not count (%s)", (shape) => {
+    expect(shard(entry).run(shape)).toMatchObject({ processed: 3, changed: 0 });
+    expect(dryRun(shape)).toMatchObject({ changed: 0, samples: [] });
+  });
+
+  test("one that an earlier document's migrateOne wrote counts, and the dry run shows it as the page read it", () => {
+    expect(shard(entry).run("otherAndForgotten")).toMatchObject({ processed: 3, changed: 1 });
+    expect(dryRun("otherAndForgotten")).toMatchObject({ changed: 1, samples: [{ before: { seats: 5, tags: ["a"] }, after: { seats: 9, tags: ["a"] } }] });
   });
 
   test("a dry run shows the document as it was stored, not as migrateOne left it", () => {

@@ -127,6 +127,20 @@ const global = {
 const t0 = () => emberTest({ schema, modules: { ai, global }, app });
 
 describe("workpool with @freecorps/ember-testing", () => {
+  test("a `Date` in an item's arguments or context is refused at the enqueue, with its path (#691)", async () => {
+    const at = { when: { from: new Date(7) } };
+    const work = unsafeRef<"action">("lib:work");
+    const lib = {
+      args: mutationGeneric({ args: {}, handler: (ctx: any) => void pool.enqueueActionBatch(ctx, work, [{ when: 1 }, at]) }),
+      context: mutationGeneric({ args: {}, handler: (ctx: any) => void pool.enqueueAction(ctx, work, { when: 1 }, { context: at, onComplete: internal.saved } as never) }),
+      work: internalActionGeneric({ args: { when: v.any() }, handler: async () => 1 }),
+    };
+    const t = emberTest({ schema, modules: { lib }, app });
+    const why = (path: string) => ({ code: "ValidationError", message: `Invalid arguments for @aiPool/lib:enqueue: items[${path}.when.from: Unsupported value Date` });
+    await expect(t.mutation(unsafeRef<"mutation">("lib:args"), {})).rejects.toMatchObject(why("1].args"));
+    await expect(t.mutation(unsafeRef<"mutation">("lib:context"), {})).rejects.toMatchObject(why("0].context"));
+  });
+
   test("enqueue in a mutation, watch the status, onComplete writes the result back", async () => {
     const t = t0();
     const { docId, workId } = await t.mutation(unsafeRef<"mutation">("ai:start"), { text: "hello world" }) as any;

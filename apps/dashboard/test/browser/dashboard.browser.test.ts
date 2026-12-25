@@ -84,6 +84,7 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
       target: "es2022",
       jsx: "automatic",
       minify: true,
+      conditions: ["@freecorps/ember-source", "module"],
       define: { "process.env.NODE_ENV": '"production"' },
       logLevel: "silent",
     });
@@ -1316,6 +1317,37 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await frame.getByRole("button", { name: "Load" }).click();
     await frame.locator("#out", { hasText: "it_1" }).waitFor();
     expect(prod.dashQueries.slice(before)).toEqual([{ fn: "@lab/lib:list", args: {}, shard: "org:beta" }]);
+    await close();
+  });
+
+  it("a cursor that the project refuses after a deploy: the rows and a screen's table go back to their first page", async () => {
+    const at = (list: Array<{ cursor?: unknown }>) => list.map((x) => x.cursor ?? null);
+    prod.cursors("next");
+    const { page, close } = await open("#/p/chat/prod/data/global%3Amain/messages");
+    try {
+      const t = page.getByRole("table", { name: "messages rows" });
+      await page.getByRole("button", { name: /Next/ }).click();
+      await page.getByText("page 2").waitFor();
+      await expect.poll(() => at(prod.lists).at(-1)).toBe("c1");
+      prod.cursors("refused");
+      const lists = prod.lists.length;
+      await page.getByRole("button", { name: /Next/ }).click();
+      await page.getByText("page 1").waitFor();
+      await t.waitFor();
+      expect(at(prod.lists.slice(lists))).toEqual(["c2", null]);
+
+      prod.cursors(null);
+      await page.goto(`${origin}/#/p/chat/prod/components/org%3Aacme/pool`);
+      const work = page.getByRole("table", { name: "Work" });
+      await expect.poll(() => work.locator("tbody tr").count()).toBe(2);
+      prod.cursors("refused");
+      await page.getByRole("button", { name: "Next →" }).click();
+      await expect.poll(() => at(prod.dashQueries.filter((q) => q.fn === "@pool/lib:listWork").map((q) => (q.args as { paginationOpts: { cursor: unknown } }).paginationOpts)).slice(-2)).toEqual(["2", null]);
+      await page.getByText("page 1").waitFor();
+      await expect.poll(() => work.locator("tbody tr").count()).toBe(2);
+    } finally {
+      prod.cursors(null);
+    }
     await close();
   });
 

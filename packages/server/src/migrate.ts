@@ -37,7 +37,7 @@ import {
   type TableStorage,
 } from "./ddl.ts";
 import { isCompactV3Sql, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
-import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
@@ -81,13 +81,14 @@ export type MigrationStep =
        * counted), `blindIndex` a blind index changes its `{ field, normalize }` while documents hold its `_bi_*`.
        * PR 7: `downgrade` "required" -> "optional" with encrypted documents (`E2eeDowngradeError`), `encrypt` the
        * table becomes "required" (or gets `.e2ee()` "required") while documents are in clear, `remove` `.e2ee()` goes
-       * while documents are encrypted. `E2EE_RELAXED_BY` says which flag relaxes which; `encrypt` and `remove` none.
+       * while documents are encrypted. `bodies`: a `v.blob()` field leaves the encrypted ones while an envelope names its
+       * body. `E2EE_RELAXED_BY` says which flag relaxes which; `encrypt`, `remove` and `bodies` none.
        */
       e2ee?: E2eeRefusal;
     };
 
 /** The `.e2ee()` refusals of the planner (docs/design/e2ee.md §7.1). */
-export type E2eeRefusal = "field" | "scope" | "wkm" | "files" | "blindIndex" | "downgrade" | "encrypt" | "remove";
+export type E2eeRefusal = "field" | "scope" | "wkm" | "files" | "blindIndex" | "downgrade" | "encrypt" | "remove" | "bodies";
 
 /**
  * The deploy flags that relax `.e2ee()` refusals (docs/design/e2ee.md §7.1, PR 7): `migration` is
@@ -102,8 +103,10 @@ export type E2eeAllow = { migration?: boolean; downgrade?: boolean };
 /**
  * Which flag relaxes each refusal. Never: `encrypt` (documents in clear), `remove` (sealed data would be lost),
  * `scope` (the runners derive the scope from the schema, so an envelope sealed under the old scope could not be
- * re-sealed: decrypt first, or move the documents to a new table) and `files` (the engine would stop counting the
- * `_e2ee.files` references, and their blobs would never be collected: clear the references first).
+ * re-sealed: decrypt first, or move the documents to a new table), `files` (the engine would stop counting the
+ * `_e2ee.files` references, and their blobs would never be collected: clear the references first) and `bodies` (the only
+ * key of a sealed body is in its document's envelope: the next edit would seal one without it and lose the body with no
+ * error, an import would refuse the document, and the sealed reference would count as one to a clear body).
  */
 export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | null>> = Object.freeze({
   field: "migration",
@@ -114,6 +117,7 @@ export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | nul
   downgrade: "downgrade",
   encrypt: null,
   remove: null,
+  bodies: null,
 });
 
 /**
@@ -161,7 +165,7 @@ export function formatE2eeAllow(version: string, allow: E2eeAllow, token?: strin
  * `EMBER_E2EE_ALLOW`): what the runtime publishes (`capabilities`, `preflight`) and `ember deploy` compares before
  * trusting a preflight with `--allow-e2ee-*`. Monotonic: raise it whenever those rules change.
  */
-export const E2EE_PLANNER_VERSION = 1;
+export const E2EE_PLANNER_VERSION = 2;
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 
@@ -699,6 +703,20 @@ function planTable(
       if (!shapeHasFiles(t.document)) {
         const f = count(`"_e2ee" IS NOT NULL AND json_array_length("_e2ee", '$.files') > 0`);
         if (f) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table has no file field but ${f} encrypted document(s) of an earlier schema reference files in _e2ee.files (their refcounts would never be released: remove those references or decrypt them first)` });
+      }
+    }
+  }
+
+  // A sealed body whose field is no longer an encrypted `v.blob()` (`bodies`, never relaxed). Read only where the previous
+  // schema had such a field that this one has not, or is not known. (No `.e2ee()` at all is `remove`, above.)
+  if (t.e2ee && have.hasData && have.columns.has("_e2ee")) {
+    const now = bodyFields(t.document, t.e2ee.fields);
+    const was = prevStored?.fields._e2ee ? bodyFields(prev!.document, prev!.e2ee!.fields) : undefined;
+    if (!was || was.some((f) => !now.includes(f))) {
+      const named = rows(driver, `SELECT b.key AS field, count(*) AS n FROM ${q(table)}, json_each("_e2ee", '$.bodies') AS b WHERE "_e2ee" IS NOT NULL GROUP BY b.key ORDER BY b.key`);
+      for (const { field, n } of named as Array<{ field: string; n: number }>) {
+        if (now.includes(field)) continue;
+        refuse.push({ op: "refuse", table, field, e2ee: "bodies", reason: `field ${field} is no longer an encrypted v.blob() field but ${n} encrypted document(s) have a sealed body in it, whose only key is in their _e2ee (decrypt them first: ember e2ee migrate --direction decrypt)` });
       }
     }
   }

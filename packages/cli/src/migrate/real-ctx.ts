@@ -90,7 +90,7 @@ function changesAuth(a: Analysis, n: ts.Node): boolean {
   return ts.isIdentifier(n) && isGlobal(a, n) && writesByName(a, n);
 }
 /** The global `Object` or `Reflect`. */
-const isGlobal = (a: Analysis, e: ts.Expression): boolean => ts.isIdentifier(e) && (e.text === "Object" || e.text === "Reflect") && !a.inProjectDecl(e);
+const isGlobal = (a: Analysis, e: ts.Expression): boolean => ts.isIdentifier(e) && (e.text === "Object" || e.text === "Reflect") && a.isGlobal(e);
 /** Whether a use of the global `Object` or `Reflect` may write one of the two: the call itself is read, any other use of a writer is not. */
 function writesByName(a: Analysis, n: ts.Identifier): boolean {
   if (ts.isTypeNode(n.parent)) return false;

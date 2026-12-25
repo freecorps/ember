@@ -91,7 +91,7 @@ export function ambiguousBlob(shapes: readonly Shape[], at = ""): string | undef
  */
 export function checkTableBlobs(
   table: string,
-  t: { document: ObjectShape; variants?: readonly ObjectShape[]; indexes: readonly IndexSpec[]; shard?: string; replicated: boolean; encrypted: readonly string[]; unfinished?: boolean },
+  t: { document: ObjectShape; variants?: readonly ObjectShape[]; indexes: readonly IndexSpec[]; shard?: string; replicated: boolean; encrypted: readonly string[] },
 ): void {
   const fields = blobFields(t.document);
   if (!fields.length) return;
@@ -100,7 +100,6 @@ export function checkTableBlobs(
   const mixed = ambiguousBlob(t.variants ?? [t.document]);
   if (mixed !== undefined) throw new Error(`Table ${table}: ${mixed} is a v.blob() in one place and another type in another (two variants of the table, members of a union, or a v.any() around it), so nothing says whether a value there is a body: give the field another name, or make it a v.blob() in all of them`);
   const sealed = t.encrypted.filter((f) => fields.includes(f));
-  if (sealed.length && !t.unfinished) throw new Error(`Table ${table}: ${sealed[0]} has a v.blob(), which .e2ee() cannot encrypt yet: leave it out of the encrypted fields, or seal the body as a file (@freecorps/ember-e2ee/files)`);
   // (Each body has its own key, which the envelope has by the field's name.)
   const inside = sealed.find((f) => !membersOf(t.document.fields[f]!.shape).every((s) => s.kind === "blob" || s.kind === "null"));
   if (inside !== undefined) throw new Error(`Table ${table}: ${inside} has a v.blob() inside another type, which .e2ee() cannot encrypt: make the body a field of its own (it may be optional or nullable), or seal it as a file (@freecorps/ember-e2ee/files)`);

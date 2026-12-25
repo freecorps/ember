@@ -155,7 +155,7 @@ function proxyOf(a: Analysis, e: ts.Expression, isDb: (e: ts.Expression) => bool
     if (!init) return undefined;
     x = skipOuter(init);
   }
-  if (!ts.isNewExpression(x) || !ts.isIdentifier(x.expression) || x.expression.text !== "Proxy" || a.inProjectDecl(x.expression)) return undefined;
+  if (!ts.isNewExpression(x) || !ts.isIdentifier(x.expression) || x.expression.text !== "Proxy" || !a.isGlobal(x.expression)) return undefined;
   const [target, traps] = x.arguments ?? [];
   const only = traps && ts.isObjectLiteralExpression(skipOuter(traps)) ? (skipOuter(traps) as ts.ObjectLiteralExpression).properties : undefined;
   const trap = only?.length === 1 && only[0]!.name && keyOf(only[0]!.name) === "get" ? only[0]! : undefined;
@@ -173,7 +173,7 @@ function proxyOf(a: Analysis, e: ts.Expression, isDb: (e: ts.Expression) => bool
     const z = skipOuter(y);
     if (is(z, read)) return true;
     if (ts.isElementAccessExpression(z)) return is(z.expression, t) && is(z.argumentExpression, p);
-    return ts.isCallExpression(z) && z.expression.getText() === "Reflect.get" && !a.inProjectDecl((z.expression as ts.PropertyAccessExpression).expression as ts.Identifier) && is(z.arguments[0], t) && is(z.arguments[1], p) && (z.arguments.length === 2 || (z.arguments.length === 3 && (is(z.arguments[2], r) || is(z.arguments[2], t))));
+    return ts.isCallExpression(z) && z.expression.getText() === "Reflect.get" && a.isGlobal((z.expression as ts.PropertyAccessExpression).expression as ts.Identifier) && is(z.arguments[0], t) && is(z.arguments[1], p) && (z.arguments.length === 2 || (z.arguments.length === 3 && (is(z.arguments[2], r) || is(z.arguments[2], t))));
   };
   const isAnswer = (y: ts.Expression): boolean => {
     const z = skipOuter(y);
