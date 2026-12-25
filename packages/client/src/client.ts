@@ -1343,6 +1343,7 @@ export class EmberClient {
     this.identityChanged(true);
     if (this.tokenKnown) this.tokenBefore = this.token;
     this.token = null;
+    const emptied = fetcher ? undefined : this.chans.known();
     this.tokenKnown = false;
     this.tokenError = null;
     this.tokenInFlight = null;
@@ -1375,7 +1376,7 @@ export class EmberClient {
     // Local values read for the previous identity leave the screen; read again once the new one is known.
     if (replaced) this.rereadLocal();
     tellChannels();
-    if (!fetcher) this.chans.known();
+    emptied?.();
     void this.reauthAll();
     // Nothing waits for the source before: it may never answer, and its answer is nobody's here.
     for (const end of this.sourceReplaced) end();
@@ -1454,6 +1455,7 @@ export class EmberClient {
           if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
           this.token = t;
+          const emptied = changed ? this.chans.known() : undefined;
           this.tokenKnown = true;
           this.tokenSeen = true;
           this.tokenError = null;
@@ -1466,7 +1468,7 @@ export class EmberClient {
           // Sockets that run as someone else since (the source answers for another user, or for nobody), or whose
           // token was refused, get it now: before anyone is told, so nothing said of it is ahead of them.
           if (changed) this.giveToken();
-          if (changed) this.chans.known();
+          emptied?.();
           // `fromAuth` stores follow the token's claim (another active org moves them).
           if (changed) this.emitClaims();
         } else if (gen === this.authGen) {

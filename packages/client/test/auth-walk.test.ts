@@ -283,7 +283,16 @@ async function walk(seed: number): Promise<string[]> {
         if (!ch) {
           const opened = c.channel<string, number>(`room:${i}`);
           rooms.set(i, opened);
-          opened.onChange(checkRooms);
+          opened.onChange(() => {
+            checkRooms();
+            // Now and then who is told of one leaves another, or opens it again.
+            if (rnd() < 0.9) return;
+            const j = int(3);
+            rooms.get(j)?.leave();
+            if (rnd() < 0.5) rooms.delete(j);
+            else if (rooms.has(j)) rooms.set(j, c.channel<string, number>(`room:${j}`));
+            log.push(`(a listener of room ${i}: ${rooms.has(j) ? "again" : "left"} ${j})`);
+          });
           if (listOf(opened) !== undefined && user === undefined) bad(`room ${i}, opened while the new source is asked, has a list`);
         } else if (what === "leave") {
           rooms.delete(i);
@@ -320,6 +329,8 @@ async function walk(seed: number): Promise<string[]> {
     if (!calls.every((x) => x.result)) bad(`never settled: ${calls.filter((x) => !x.result).map((x) => x.id).join()}`);
     if (w.getSnapshot().status !== "authenticated" || w.getSnapshot().refreshing) bad(JSON.stringify(w.getSnapshot()));
     if (c.connectionState().pendingMutations) bad("mutations left");
+    const inside = s.open(SHARD).flatMap((x) => (x.identity?.subject === last ? [...x.chans.keys()] : [])).sort();
+    if (inside.join() !== [...rooms.keys()].map((i) => `room:${i}`).sort().join()) bad(`the shard has it in ${inside.join() || "none"}, not in ${[...rooms.keys()].sort().join()}`);
     for (const [i, ch] of rooms) if (ch.status() !== "joined" || listOf(ch) !== last) bad(`room ${i} is ${ch.status()} with the list of ${listOf(ch)}`);
   }
   const rows = s.rows(SHARD, "messages") as Array<{ id: number; by: string }>;

@@ -312,6 +312,7 @@ export class Channels {
   onReady(shard: string): void {
     const ephemeral = this.host.ready(shard)?.ephemeral === true;
     for (const e of [...(this.byShard.get(shard) ?? [])]) {
+      if (e.status === "closed") continue; // (left by who was told of another one)
       // `unsupported` stays only on a socket that does not speak "ephemeral" either: one that does gets the join.
       if (e.status !== "unsupported" || ephemeral) e.status = "connecting";
       if (!e.asked) this.sendJoin(e);
@@ -347,15 +348,19 @@ export class Channels {
     return () => out.forEach((e) => this.notify(e));
   }
 
-  /** Who is signed in is known, or changed: a list that was for someone else goes, whether there is a socket or not. */
-  known(): void {
+  /**
+   * Who is signed in is known, or changed: every list that was for someone else goes, whether there is a socket or not,
+   * and no channel is in as them. Returns what tells them, once the sockets have the new token.
+   */
+  known(): () => void {
     const out = [...this.entries.values()].filter((e) => e.members !== EMPTY && !this.host.mine(e.as));
     this.empty(out);
-    for (const e of out) this.notify(e);
+    return () => out.forEach((e) => this.notify(e));
   }
 
   private empty(all: Entry[]): void {
     for (const e of all) {
+      if (e.status === "joined") e.status = "connecting";
       e.byId.clear();
       e.members = EMPTY;
     }
@@ -372,11 +377,9 @@ export class Channels {
     if (other) this.floors.set(shard, this.nextRef);
     // (A copy: one opened by who is told here has asked already.)
     const all = [...(this.byShard.get(shard) ?? [])].filter((e) => e.status !== "unsupported");
-    if (other) {
-      this.empty(all);
-      for (const e of all) if (e.status === "joined") e.status = "connecting";
-    }
+    if (other) this.empty(all);
     for (const e of all) {
+      if (e.status === "closed") continue; // (left by who was told of another one)
       if (other) {
         this.sendJoin(e);
         this.notify(e);

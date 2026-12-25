@@ -600,6 +600,81 @@ describe("client.channel()", () => {
       });
     });
 
+    describe("a listener that leaves other channels as it is told", () => {
+      const two = async (then: (a: EmberClient, second: ReturnType<EmberClient["channel"]>) => void) => {
+        const { s, a, ch, ws, from } = await joined("user:ana", "room:1");
+        const second = a.channel("room:2");
+        await until(() => second.status() === "joined");
+        let done = false;
+        const arm = (when: () => boolean) =>
+          ch.onChange(() => {
+            if (done || !when()) return;
+            done = true;
+            then(a, second);
+          });
+        return { s, a, ch, ws, from: from + 1, arm };
+      };
+      const rooms = (s: { open(shard: string): FakeSocket[] }) => s.open("org:acme").flatMap((x) => [...x.chans.keys()]).sort();
+
+      it("another user signs in: the one left is not joined again", async () => {
+        const { s, a, ch, ws, from, arm } = await two((_, second) => second.leave());
+        arm(() => !ch.members().length);
+        a.signIn("user:bia");
+        await until(() => ch.status() === "joined");
+        await tick(5);
+        expect(out(ws, from)).toEqual(["auth null", "auth user:bia", "join room:1", "leave room:2"]);
+        expect(rooms(s)).toEqual(["room:1"]);
+      });
+
+      it("another socket: the same", async () => {
+        const { s, ch, ws, arm } = await two((_, second) => second.leave());
+        arm(() => s.history.length === 2 && ch.status() === "connecting");
+        ws.drop();
+        await until(() => s.history.length === 2 && ch.status() === "joined");
+        await tick(5);
+        expect(out(s.history[1]!)).toEqual(["join room:1", "leave room:2"]);
+        expect(rooms(s)).toEqual(["room:1"]);
+      });
+
+      it.each(["sign-in", "socket"])("left and opened again (%s): in once, as the new handle", async (how) => {
+        let again: ReturnType<EmberClient["channel"]> | undefined;
+        const { s, a, ch, ws, from, arm } = await two((c, second) => {
+          second.leave();
+          again = c.channel("room:2");
+        });
+        arm(how === "socket" ? () => s.history.length === 2 && ch.status() === "connecting" : () => !ch.members().length);
+        if (how === "socket") ws.drop();
+        else a.signIn("user:bia");
+        await until(() => again?.status() === "joined");
+        await tick(5);
+        const sentNow = how === "socket" ? out(s.history[1]!) : out(ws, from);
+        expect(sentNow.filter((x) => x.endsWith("room:2"))).toEqual(["leave room:2", "join room:2"]);
+        expect([rooms(s), again!.members().length]).toEqual([["room:1", "room:2"], 1]);
+      });
+    });
+
+    it.each(["signs in", "signs out"])("someone %s: no channel of any shard gives the list before, or takes a message, once one is told", async (how) => {
+      const s = server();
+      const a = client(s, "user:ana");
+      const all = ["org:acme", "org:other"].map((shard) => a.channel("room:1", { shard }));
+      await until(() => all.every((c) => c.status() === "joined"));
+      const wrong: unknown[] = [];
+      let told = 0;
+      for (const c of all)
+        c.onChange(() => {
+          // (Until the source answers, the lists may be the same user's.)
+          if (how === "signs in" && all.every((x) => x.members().length)) return;
+          told++;
+          for (const x of all) if (x.members().some((m) => m.user === "ana") || (x.status() === "joined" && x.members().length === 0)) wrong.push([x.shard, x.status(), x.members()]);
+        });
+      if (how === "signs in") a.signIn("user:bia");
+      else a.setAuth(undefined);
+      await until(() => all.every((c) => c.status() === "joined"));
+      expect(told).toBeGreaterThanOrEqual(2);
+      expect(wrong).toEqual([]);
+      expect(all.map((c) => c.members()[0]?.user)).toEqual(how === "signs in" ? ["bia", "bia"] : [null, null]);
+    });
+
     it("a channel opened by who is told that another one waits joins once", async () => {
       const { a, ch, ws, from } = await joined("user:ana", "room:1");
       let late: ReturnType<EmberClient["channel"]> | undefined;
