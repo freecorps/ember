@@ -5,20 +5,27 @@
 // log from the snapshot's timestamp (`cursor`, `hasMore`; deletions are `{_id, _ts, _deleted: true}`, every value has
 // `_table`). Authorization: `Convex <deploy key>`. Timestamps are nanoseconds (above 2^53): kept as strings.
 //
-// Every document's shard is kept in a local SQLite file (`.ember/import/convex-stream-<hash>.sqlite`): `via` children
-// find their parent's shard, a delete reaches the shard that holds the document, and a document whose route changed
-// is deleted from its old shard. The cursor is saved after each page is applied (applying a page again is
-// idempotent), so a run resumes where the last one stopped; `--watch` keeps tailing until it is stopped (cutover).
+// What a run did is kept in a local SQLite file (`.ember/import/convex-stream-<hash>.sqlite`), so a run resumes where the last
+// one stopped; `--watch` keeps tailing until it is stopped (cutover). It can stop at any point, and be resumed with another
+// `route`, so nothing in the file says that something was done before it was, and nothing is sent before the file says where to:
+// - `routes`: the shard of each document as `import.config.ts` last gave it; `via` children find their parent's here.
+// - `held`: every shard that may have a document. Written before the document is sent there; a row goes only once the shard
+//   has answered the document's deletion. So wherever a run stopped, the next one that sees the document deletes it from
+//   every shard but the one it goes to now. `gen` is the `--fresh` it was last sent in: a `--fresh` keeps these rows, and
+//   after its snapshot deletes what the snapshot did not send again (`sweep`).
+// - `unfinished`: the shards written to since their last `import/finish`.
+// - `meta`: the snapshot and the place in it, or the delta cursor, saved with what the page's sending left in `held`: a page
+//   that a run did not get through is read again, and applying it again is idempotent.
 
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
 import { convexTableNumber, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
-import { AdminClient, finishImport, loadImport, makePipeline, refuseCopies, type ImportTarget, type RouteStore } from "./import-convex.ts";
+import { AdminClient, finishImport, isCopy, loadImport, makePipeline, refuseCopies, type ImportTarget, type Routed, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
 import { directFetch } from "./direct-fetch.ts";
 
@@ -46,7 +53,8 @@ export interface ConvexDeltaOptions {
 }
 
 export interface ConvexDeltaReport {
-  snapshot: { done: boolean; documents: number; skipped: number; orphans: number };
+  /** `moved`, `deletes`: after an earlier import (`--fresh`), the documents that left a shard for another, and those that the snapshot did not send again. */
+  snapshot: { done: boolean; documents: number; skipped: number; orphans: number; moved: number; deletes: number };
   deltas: { upserts: number; deletes: number; moved: number; ignored: number; orphans: number; rounds: number };
   invalid: number;
   /** Shards whose documents name files that they do not have (no file comes this way), those of earlier runs included. */
@@ -191,6 +199,7 @@ const strip = (v: Record<string, unknown>): Record<string, unknown> => {
 class Uploader {
   private readonly ops = new Map<string, Map<string, { doc: string; bodies: OutBody[] } | null>>();
   private readonly begun = new Map<string, number>();
+  /** Written to since their last `finish`, those of a run that stopped before it included. */
   readonly touched = new Set<string>();
   readonly shards = new Set<string>();
   invalid = 0;
@@ -251,6 +260,11 @@ class Uploader {
     this.begun.set(k, this.version);
   }
 
+  /** The shards that the next `flush` writes to. */
+  pending(): string[] {
+    return [...new Set([...this.ops.keys()].map((k) => k.split("\u0000")[0]!))];
+  }
+
   async flush(): Promise<void> {
     for (const [key, m] of [...this.ops]) {
       this.ops.delete(key);
@@ -287,8 +301,8 @@ class Uploader {
     }
   }
 
-  /** `again`: also the shards that lacked something the last time, as a ZIP may have brought it since. */
-  async finish(again = false): Promise<void> {
+  /** `again`: also the shards that lacked something the last time, as a ZIP may have brought it since. `done`: after each shard. */
+  async finish(again: boolean, done: (shard: string) => void): Promise<void> {
     for (const shard of [...new Set([...this.touched, ...(again ? this.lacking : [])])].sort()) {
       const missing = await finishImport(this.admin, shard);
       // With `--watch` each round ends here: said again only when it changed.
@@ -296,8 +310,9 @@ class Uploader {
       this.missing.set(shard, missing);
       if (missing) this.lacking.add(shard);
       else this.lacking.delete(shard);
+      this.touched.delete(shard);
+      done(shard);
     }
-    this.touched.clear();
   }
 }
 
@@ -308,16 +323,46 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
   const dir = join(o.project.stateDir, "import");
   mkdirSync(dir, { recursive: true });
   const stateFile = join(dir, `convex-stream-${createHash("sha256").update(`${o.deployment}\n${o.target.url}`).digest("hex").slice(0, 16)}.sqlite`);
-  if (o.fresh) rmSync(stateFile, { force: true });
   const db = new DatabaseSync(stateFile);
   try {
-    db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, shard TEXT)`);
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, shard TEXT);
+       CREATE TABLE IF NOT EXISTS held (id TEXT NOT NULL, tbl TEXT NOT NULL, shard TEXT NOT NULL, gen INTEGER NOT NULL, PRIMARY KEY (id, shard)) WITHOUT ROWID;
+       CREATE INDEX IF NOT EXISTS held_gen ON held (gen); CREATE TABLE IF NOT EXISTS unfinished (shard TEXT PRIMARY KEY)`,
+    );
+    const saved = (fn: () => void) => {
+      db.exec("BEGIN");
+      fn();
+      db.exec("COMMIT");
+    };
     const getMeta = (k: string) => (db.prepare(`SELECT value FROM meta WHERE key = ?`).get(k) as { value: string } | undefined)?.value;
     const setMeta = (k: string, v: string) => db.prepare(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).run(k, v);
-    const getRoute = db.prepare(`SELECT tbl, shard FROM routes WHERE id = ?`);
+    const getRoute = db.prepare(`SELECT shard FROM routes WHERE id = ?`);
     const putRoute = db.prepare(`INSERT INTO routes (id, tbl, shard) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET tbl = excluded.tbl, shard = excluded.shard`);
     const delRoute = db.prepare(`DELETE FROM routes WHERE id = ?`);
-    refuseCopies(manifest, db.prepare(`SELECT DISTINCT tbl AS "table", shard FROM routes WHERE shard IS NOT NULL ORDER BY tbl, shard`).all() as Array<{ table: string; shard: string }>);
+    const getHeld = db.prepare(`SELECT tbl, shard, gen FROM held WHERE id = ?`);
+    const putHeld = db.prepare(`INSERT INTO held (id, tbl, shard, gen) VALUES (?, ?, ?, ?) ON CONFLICT (id, shard) DO UPDATE SET gen = excluded.gen`);
+    const delHeld = db.prepare(`DELETE FROM held WHERE id = ? AND shard = ?`);
+    const putUnfinished = db.prepare(`INSERT OR IGNORE INTO unfinished (shard) VALUES (?)`);
+    let gen = Number(getMeta("gen") ?? 0);
+    // An earlier version keeps the routes alone: each names the shard its document was sent to.
+    db.prepare(`INSERT INTO held (id, tbl, shard, gen) SELECT id, tbl, shard, ? FROM routes WHERE shard IS NOT NULL ON CONFLICT (id, shard) DO UPDATE SET gen = excluded.gen WHERE gen <> excluded.gen`).run(gen);
+    const sent = db.prepare(`SELECT DISTINCT tbl AS "table", shard FROM held ORDER BY tbl, shard`).all() as Array<{ table: string; shard: string }>;
+    // A `--fresh` that has not got through its snapshot: what it has not sent, and not deleted, is known in this file alone.
+    const partial = getMeta("fresh") !== undefined;
+    if (o.since && (partial || (o.fresh && sent.some((x) => isCopy(manifest, x.table, x.shard))))) {
+      throw new Error(`--since skips the snapshot, and ${partial ? "the --fresh import that this state file records has not got through it" : "only the snapshot sends every document again"}: run it without --since${partial ? " (it resumes)" : ""} (${stateFile})`);
+    }
+    if (o.fresh) {
+      gen++;
+      saved(() => {
+        // Rows of a copy are its source's to delete.
+        for (const x of sent) if (isCopy(manifest, x.table, x.shard)) db.prepare(`DELETE FROM held WHERE tbl = ? AND shard = ?`).run(x.table, x.shard);
+        db.exec(`DELETE FROM routes; DELETE FROM meta WHERE key <> 'missing'`);
+        setMeta("gen", String(gen));
+        if (sent.length && !o.since) setMeta("fresh", "1");
+      });
+    } else refuseCopies(manifest, sent);
     const store: RouteStore = {
       get: (id) => (getRoute.get(id) as { shard: string | null } | undefined)?.shard,
       set: (table, id, shard) => void putRoute.run(id, table, shard),
@@ -345,12 +390,74 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     const up = new Uploader(new AdminClient(o.target), manifest, foreign(), !!o.strict, log);
     // Kept between runs: one that has nothing new for such a shard still says that it lacks files.
     for (const shard of JSON.parse(getMeta("missing") ?? "[]") as string[]) up.lacking.add(shard);
-    const finish = async (again?: boolean) => {
-      await up.finish(again);
-      setMeta("missing", JSON.stringify([...up.lacking].sort()));
+    for (const { shard } of db.prepare(`SELECT shard FROM unfinished`).all() as Array<{ shard: string }>) up.touched.add(shard);
+    const finish = (again = false) =>
+      up.finish(again, (shard) =>
+        saved(() => {
+          db.prepare(`DELETE FROM unfinished WHERE shard = ?`).run(shard);
+          setMeta("missing", JSON.stringify([...up.lacking].sort()));
+        }),
+      );
+    /** The shards that each document of a page is deleted from. */
+    let placed = new Map<string, Set<string>>();
+    /** A document's new place: deleted from every other shard that may have it. True: there was one. */
+    const place = (table: string, id: string, r: Pick<Routed, "shard" | "why">): boolean => {
+      let gone = placed.get(id);
+      if (!gone) placed.set(id, (gone = new Set()));
+      let left = false;
+      for (const h of getHeld.all(id) as Array<{ tbl: string; shard: string; gen: number }>) {
+        // No route for want of its parent, which may be one that this state has not seen since a `--fresh`: not a reason to delete what was
+        // sent before it. (The `sweep` does, once a whole snapshot has shown that there is none.)
+        if (h.shard === r.shard || (r.why === "orphan" && h.gen < gen)) continue;
+        up.delete(h.shard, table, id);
+        gone.add(h.shard);
+        left = true;
+      }
+      if (r.shard !== null) {
+        gone.delete(r.shard);
+        putHeld.run(id, table, r.shard, gen);
+      }
+      return left;
     };
+    /** `read` queues what a page asks for. In the file before it is sent: where to. After: where it no longer is, with `next`, the place after it. */
+    const apply = async (read: () => void, next: () => void) => {
+      placed = new Map();
+      saved(() => {
+        read();
+        for (const shard of up.pending()) putUnfinished.run(shard);
+      });
+      await up.flush();
+      saved(() => {
+        for (const [id, gone] of placed) for (const shard of gone) delHeld.run(id, shard);
+        next();
+      });
+    };
+    /** After the snapshot of a `--fresh`: what earlier runs sent, and the snapshot did not send again, goes from the shards that have it. */
+    const sweep = async () => {
+      const before = report.snapshot.deletes;
+      const ours = JSON.stringify(Object.keys(manifest.tables).filter((t) => !t.includes("$") && !skip.has(t)));
+      for (;;) {
+        const old = db.prepare(`SELECT id, tbl, shard FROM held WHERE gen < ? AND tbl IN (SELECT value FROM json_each(?)) LIMIT 5000`).all(gen, ours) as Array<{ id: string; tbl: string; shard: string }>;
+        if (!old.length) break;
+        await apply(
+          () => {
+            for (const h of old) up.delete(h.shard, h.tbl, h.id);
+          },
+          () => {
+            for (const h of old) delHeld.run(h.id, h.shard);
+          },
+        );
+        report.snapshot.deletes += old.length;
+      }
+      if (report.snapshot.deletes > before) log(`${report.snapshot.deletes - before} document(s) that an earlier run sent and this snapshot did not: deleted`);
+      for (const x of db.prepare(`SELECT tbl, COUNT(*) AS n FROM held WHERE gen < ? GROUP BY tbl`).all(gen) as Array<{ tbl: string; n: number }>) {
+        log(`warning: ${x.tbl}: ${x.n} document(s) that an earlier run sent stay where they are: the table is not imported now`);
+      }
+    };
+    const twice = db.prepare(`SELECT id, tbl, group_concat(shard, ', ') AS shards FROM held WHERE tbl NOT IN (SELECT value FROM json_each(?)) GROUP BY id, tbl HAVING COUNT(*) > 1`).all(JSON.stringify(tables)) as Array<{ id: string; tbl: string; shards: string }>;
+    if (twice.length) log(`warning: a run that stopped may have left ${twice.length} document(s) of tables that are not imported now in more than one shard (${twice.slice(0, 5).map((x) => `${x.tbl} ${x.id}: ${x.shards}`).join("; ")}${twice.length > 5 ? "; ..." : ""})`);
     const report: ConvexDeltaReport = {
-      snapshot: { done: false, documents: 0, skipped: 0, orphans: 0 },
+      snapshot: { done: false, documents: 0, skipped: 0, orphans: 0, moved: 0, deletes: 0 },
       deltas: { upserts: 0, deletes: 0, moved: 0, ignored: 0, orphans: 0, rounds: 0 },
       invalid: 0,
       cursor: null,
@@ -359,57 +466,73 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       stateFile,
     };
 
-    // Table numbers before any document is sent: a reference to a table not seen yet would be "no table".
+    // Table numbers before any document is sent: a reference to a table not seen yet would be "no table". Saved all together, with the
+    // snapshot they were read in: a run that stops before starts over.
     let snapshot = getMeta("snapshot");
-    if (getMeta("numbers") === undefined) {
+    if (getMeta("numbers") === undefined || (!snapshot && getMeta("phase") !== "deltas")) {
       for (const t of tables) {
         const p = await convex.listSnapshot({ tableName: t, ...(snapshot ? { snapshot } : {}) });
         snapshot ??= p.snapshot;
-        if (p.values[0]) learn(t, p.values[0]._id);
+        const n = convexTableNumber(p.values[0]?._id);
+        if (n !== undefined) numbers[String(n)] = t;
       }
-      setMeta("numbers", JSON.stringify(numbers));
+      saved(() => {
+        setMeta("numbers", JSON.stringify(numbers));
+        if (snapshot) setMeta("snapshot", snapshot);
+      });
     }
     up.setForeign(foreign());
 
     if (o.since) {
       // An explicit cursor wins over the saved one (replaying deltas is idempotent).
-      setMeta("cursor", o.since);
-      setMeta("phase", "deltas");
+      const { since } = o;
+      saved(() => {
+        setMeta("cursor", since);
+        setMeta("phase", "deltas");
+      });
     }
     if (getMeta("phase") !== "deltas") {
       if (!snapshot) throw new Error("list_snapshot gave no snapshot timestamp");
-      setMeta("snapshot", snapshot);
       let i = Number(getMeta("table_index") ?? 0);
       for (; i < pipe.order.length; i++) {
         const table = pipe.order[i]!;
         let cursor = getMeta("table_cursor") ?? undefined;
         for (;;) {
           const page = await convex.listSnapshot({ tableName: table, snapshot, ...(cursor ? { cursor } : {}) });
-          db.exec("BEGIN");
-          for (const v of page.values) {
-            if (learn(table, v._id)) up.setForeign(foreign());
-            const r = pipe.route(table, strip(v));
-            if (r.shard) {
-              up.upsert(r.shard, table, r.doc);
-              report.snapshot.documents++;
-            } else if (r.why === "orphan") report.snapshot.orphans++;
-            else report.snapshot.skipped++;
-          }
-          // Sent before the routes are saved: a run that stops here reads the page again, with the routes as they were.
-          await up.flush();
-          db.exec("COMMIT");
-          if (!page.hasMore || !page.cursor) break;
-          cursor = page.cursor;
-          setMeta("table_cursor", cursor);
+          const more = page.hasMore && page.cursor ? page.cursor : undefined;
+          await apply(
+            () => {
+              for (const v of page.values) {
+                if (learn(table, v._id)) up.setForeign(foreign());
+                const r = pipe.route(table, strip(v));
+                if (place(table, r.doc._id, r)) report.snapshot[r.shard ? "moved" : "deletes"]++;
+                if (r.shard) {
+                  up.upsert(r.shard, table, r.doc);
+                  report.snapshot.documents++;
+                } else if (r.why === "orphan") report.snapshot.orphans++;
+                else report.snapshot.skipped++;
+              }
+            },
+            () => {
+              if (more) return void setMeta("table_cursor", more);
+              db.exec(`DELETE FROM meta WHERE key = 'table_cursor'`);
+              setMeta("table_index", String(i + 1));
+            },
+          );
+          if (!more) break;
+          cursor = more;
         }
-        db.prepare(`DELETE FROM meta WHERE key = 'table_cursor'`).run();
-        setMeta("table_index", String(i + 1));
         log(`${table}: snapshot imported`);
         warnUnsure(table);
       }
+      await sweep();
       await finish();
-      setMeta("cursor", snapshot);
-      setMeta("phase", "deltas");
+      const from = snapshot;
+      saved(() => {
+        setMeta("cursor", from);
+        setMeta("phase", "deltas");
+        db.exec(`DELETE FROM meta WHERE key = 'fresh'`);
+      });
     }
     report.snapshot.done = true;
 
@@ -417,40 +540,35 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     for (;;) {
       for (;;) {
         const page = await convex.documentDeltas(cursor);
-        db.exec("BEGIN");
-        for (const v of page.values) {
-          const table = String(v._table ?? "");
-          if (!tables.includes(table)) {
-            report.deltas.ignored++;
-            continue;
-          }
-          const id = String(v._id);
-          const prev = getRoute.get(id) as { tbl: string; shard: string | null } | undefined;
-          const from = prev?.shard;
-          if (v._deleted === true) {
-            if (from) up.delete(from, table, id);
-            delRoute.run(id);
-            report.deltas.deletes++;
-            continue;
-          }
-          if (learn(table, id)) up.setForeign(foreign());
-          const r = pipe.route(table, strip(v));
-          if (from && from !== r.shard) {
-            // The route changed (tenant field edited, parent moved): out of the old shard.
-            up.delete(from, table, id);
-            report.deltas.moved++;
-          }
-          if (r.shard) {
-            up.upsert(r.shard, table, r.doc);
-            report.deltas.upserts++;
-          } else if (r.why === "orphan") report.deltas.orphans++;
-        }
-        // Before the routes are saved, which say where a document was: a run that stops here reads the page again, and with the new ones it
-        // would not know of a deletion, or of the shard that a document has left.
-        await up.flush();
-        db.exec("COMMIT");
-        cursor = page.cursor ?? cursor;
-        setMeta("cursor", cursor);
+        const next = page.cursor ?? cursor;
+        await apply(
+          () => {
+            for (const v of page.values) {
+              const table = String(v._table ?? "");
+              if (!tables.includes(table)) {
+                report.deltas.ignored++;
+                continue;
+              }
+              const id = String(v._id);
+              if (v._deleted === true) {
+                place(table, id, { shard: null });
+                delRoute.run(id);
+                report.deltas.deletes++;
+                continue;
+              }
+              if (learn(table, id)) up.setForeign(foreign());
+              const r = pipe.route(table, strip(v));
+              // The route changed (tenant field edited, parent moved): out of the old shard.
+              if (place(table, id, r)) report.deltas.moved++;
+              if (r.shard) {
+                up.upsert(r.shard, table, r.doc);
+                report.deltas.upserts++;
+              } else if (r.why === "orphan") report.deltas.orphans++;
+            }
+          },
+          () => void setMeta("cursor", next),
+        );
+        cursor = next;
         if (!page.hasMore) break;
       }
       await finish(!o.watch);

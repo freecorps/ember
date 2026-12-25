@@ -4,7 +4,7 @@ import { DocSetHash, REPLICATED_SOURCE, type ImportExportPage } from "@freecorps
 import type { AdminClient } from "./import-convex.ts";
 
 /** Rows of one copy that its source does not have: how many, and the ids of the first of them. */
-export type Unsourced = { rows: number; ids: string[] };
+export type Unsourced = { rows: number; ids: string[]; /** The copy could not ask its source for changes: they may be rows that the source has deleted. */ unchecked?: true };
 const IDS_NAMED = 5;
 
 /** The ids of `rows` that `source` does not have. The ids of the source are in memory, the rows are not. */
@@ -20,7 +20,7 @@ export async function unsourced(rows: AsyncIterable<{ _id: string }>, source: Re
 
 /** `of`: what the row is not in, or not taken to. */
 export const unsourcedLine = (shard: string, table: string, u: Unsourced, end: string): string =>
-  `warning: ${shard}: ${table}: ${u.rows} row(s) of this copy are not at the source, ${REPLICATED_SOURCE} (${u.ids.join(", ")}${u.rows > u.ids.length ? ", ..." : ""}): ${end}`;
+  `warning: ${shard}: ${table}: ${u.rows} row(s) of this copy are not at the source, ${REPLICATED_SOURCE} (${u.ids.join(", ")}${u.rows > u.ids.length ? ", ..." : ""})${u.unchecked ? `, or not any more: the copy is behind, and could not ask ${REPLICATED_SOURCE} for changes just now` : ""}: ${end}`;
 
 /** What an export or an import leaves out, in words, from the shards that have such rows; null: nothing. */
 export function copiesLack(shards: ReadonlyArray<{ name: string; unsourced?: Record<string, Unsourced> }>): string | null {
@@ -28,27 +28,42 @@ export function copiesLack(shards: ReadonlyArray<{ name: string; unsourced?: Rec
   if (!all.length) return null;
   return (
     `rows of .replicated() tables are in a shard's copy and not at the source, ${REPLICATED_SOURCE} (${all.slice(0, 10).join(", ")}${all.length > 10 ? ", ..." : ""}; named above), and are left out: ` +
-    `write them in ${REPLICATED_SOURCE}, which sends them to every shard, and repeat. A copy that is only behind its source, which has deleted them, says the same for a moment`
+    `write them in ${REPLICATED_SOURCE}, which sends them to every shard, and repeat. A copy that is only behind its source, which has deleted them, says the same until it hears of it`
   );
 }
 
+/**
+ * How long a copy may take to hear of a deletion at its source: the pull layout's publisher waits 1 s, and a head read is reused for 3 s. In
+ * the push layout a delivery takes less, unless it is failing.
+ */
+const SETTLE_MS = 6_000;
+
+type Source = { hash: DocSetHash; /** The ids it had. */ ids?: Set<string>; /** Since when it has lacked every other. */ at: number };
+
 /** The copies of a running environment against their source. */
 export class LiveCopies {
-  private readonly hashes = new Map<string, DocSetHash>();
-  private readonly ids = new Map<string, Set<string>>();
+  private readonly sources = new Map<string, Source>();
   private readonly admin: AdminClient;
-  constructor(admin: AdminClient) {
+  private readonly now: () => number;
+  private readonly wait: (ms: number) => Promise<void>;
+  constructor(admin: AdminClient, o: { now?: () => number; wait?: (ms: number) => Promise<void> } = {}) {
     this.admin = admin;
+    this.now = o.now ?? Date.now;
+    this.wait = o.wait ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  private async hash(shard: string, table: string): Promise<DocSetHash> {
-    const h = new DocSetHash();
+  /** `checked` false: the shard could not ask what its source has now (`pull`). */
+  private async hash(shard: string, table: string, pull = false): Promise<{ hash: DocSetHash; checked: boolean }> {
+    const hash = new DocSetHash();
+    let checked = true;
     for (let after: number | null = 0; after !== null; ) {
-      const p: { count: number; sum: string; next: number | null } = await this.admin.call("GET", `/api/_ember/import/hash?${new URLSearchParams({ shard, table, after: String(after), limit: "2000" })}`);
-      h.merge(p);
+      const ask = { shard, table, after: String(after), limit: "2000", ...(pull && !after ? { pull: "1" } : {}) };
+      const p: { count: number; sum: string; next: number | null; checked?: boolean } = await this.admin.call("GET", `/api/_ember/import/hash?${new URLSearchParams(ask)}`);
+      hash.merge(p);
+      checked &&= p.checked !== false;
       after = p.next;
     }
-    return h;
+    return { hash, checked };
   }
 
   private async *rows(shard: string, table: string): AsyncGenerator<{ _id: string }> {
@@ -59,24 +74,51 @@ export class LiveCopies {
     }
   }
 
-  private async source(table: string, again = false): Promise<Set<string>> {
-    let ids = this.ids.get(table);
-    if (!ids || again) {
-      ids = new Set();
-      for await (const { _id } of this.rows(REPLICATED_SOURCE, table)) ids.add(_id);
-      this.ids.set(table, ids);
-    }
-    return ids;
+  private async read(source: Source, table: string): Promise<Set<string>> {
+    const ids = new Set<string>();
+    for await (const { _id } of this.rows(REPLICATED_SOURCE, table)) ids.add(_id);
+    // What it lacks now it lacked then too, unless it lost a row since.
+    for (const id of source.ids ?? []) if (!ids.has(id)) source.at = Infinity;
+    source.at = Math.min(source.at, this.now());
+    return (source.ids = ids);
   }
 
-  /** Most copies hash as their source does, and no row of theirs is sent here. */
+  /**
+   * The rows of a copy that its source does not have. Most copies hash as the source does, and no row is read. Both change meanwhile: a row
+   * counts only if the source, read after the copy, does not have it, and did not have it some seconds before the copy last asked for changes.
+   */
   async check(shard: string, table: string): Promise<Unsourced | null> {
-    let source = this.hashes.get(table);
-    if (!source) this.hashes.set(table, (source = await this.hash(REPLICATED_SOURCE, table)));
-    const copy = await this.hash(shard, table);
-    if (copy.count === source.count && copy.sum === source.sum) return null;
-    const found = await unsourced(this.rows(shard, table), await this.source(table));
+    let found = await this.lacking(shard, table);
+    if (found && found.checked && !found.settled) {
+      await this.wait(found.at + SETTLE_MS - this.now());
+      found = await this.lacking(shard, table, new Set(found.ids));
+    }
+    return found && { rows: found.ids.length, ids: found.ids.slice(0, IDS_NAMED), ...(found.checked ? {} : { unchecked: true as const }) };
+  }
+
+  /** `among`: of these alone. `at`: the source did not have them then. `settled`: nor, long enough before the copy asked for changes. */
+  private async lacking(shard: string, table: string, among?: ReadonlySet<string>): Promise<{ ids: string[]; at: number; checked: boolean; settled: boolean } | null> {
+    let source = this.sources.get(table);
+    if (!source) this.sources.set(table, (source = { hash: (await this.hash(REPLICATED_SOURCE, table)).hash, at: Infinity }));
+    const asked = this.now();
+    const copy = await this.hash(shard, table, true);
+    if (same(copy.hash, source.hash)) return null;
+    // The source may be the one that changed, since an earlier shard's turn.
+    const { hash } = await this.hash(REPLICATED_SOURCE, table);
+    if (!same(hash, source.hash)) {
+      this.sources.set(table, (source = { hash, at: Infinity }));
+      if (same(copy.hash, hash)) return null;
+    }
+    const had = source.ids ?? (await this.read(source, table));
+    const settled = asked >= source.at + SETTLE_MS;
+    let ids: string[] = [];
+    for await (const { _id } of this.rows(shard, table)) if (!had.has(_id) && (!among || among.has(_id))) ids.push(_id);
+    if (!ids.length) return null;
     // A row written since the source was read is there now.
-    return found && unsourced(this.rows(shard, table), await this.source(table, true));
+    const has = await this.read(source, table);
+    ids = ids.filter((id) => !has.has(id));
+    return ids.length ? { ids, at: source.at, checked: copy.checked, settled } : null;
   }
 }
+
+const same = (a: DocSetHash, b: DocSetHash): boolean => a.count === b.count && a.sum === b.sum;

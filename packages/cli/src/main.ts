@@ -304,7 +304,9 @@ Commands:
                [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
                                           Same import from a live deployment (streaming export API: snapshot, then
                                           deltas with deletes; cursor kept in .ember/import/). --watch keeps tailing
-                                          until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP
+                                          until Ctrl-C (cutover). Documents only: files come from a snapshot ZIP.
+                                          --fresh reads a new snapshot, and deletes what earlier runs sent and it
+                                          does not have, or has in another shard
   import ember <export.zip> [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
                                           Load an \`ember export\` (refresh staging without Convex). Exits 1 as above,
                                           and when a shard's copy of a .replicated() table has rows that the export's

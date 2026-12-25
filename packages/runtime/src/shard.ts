@@ -10070,8 +10070,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  async importHash(shard: string, table: string, after: number, limit: number): Promise<FileResult<ImportHashPage>> {
-    return this.importOp(shard, false, () => this.engine.importer.hash(table, after, limit));
+  /**
+   * `pull` (an older runtime ignores it): a target of the pull layout checks its source first, since
+   * no admin call is a request that would (§6.1), and an idle shard keeps rows that the source has deleted. `checked` false: it could not.
+   */
+  async importHash(shard: string, table: string, after: number, limit: number, o?: { pull?: boolean }): Promise<FileResult<ImportHashPage & { checked?: boolean }>> {
+    this.setShardName(shard);
+    const checked = o?.pull && !this.refused ? await this.puller?.checkNow() : undefined;
+    return this.importOp(shard, false, () => ({ ...this.engine.importer.hash(table, after, limit), ...(checked === undefined ? {} : { checked }) }));
   }
 
   async importMeta(shard: string, o?: { blobs?: boolean }): Promise<FileResult<ImportMeta>> {

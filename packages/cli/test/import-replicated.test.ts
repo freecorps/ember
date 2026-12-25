@@ -201,11 +201,11 @@ describe("ember import convex", () => {
 
 describe("ember import convex --from-deployment", () => {
   /** A deployment: a snapshot, then `deltas`. */
-  function deployment(deltas: () => object[]): typeof fetch {
+  function deployment(deltas: () => object[], has: () => object[] = () => projects): typeof fetch {
     return (async (input: RequestInfo | URL) => {
       const u = new URL(String(input));
       if (u.pathname === "/api/json_schemas") return Response.json({ plans: {}, projects: {} });
-      if (u.pathname === "/api/list_snapshot") return Response.json({ values: (u.searchParams.get("tableName") === "plans" ? plans : projects).map((d) => ({ ...d, _ts: 1 })), hasMore: false, snapshot: "1731000000000000000", cursor: null });
+      if (u.pathname === "/api/list_snapshot") return Response.json({ values: (u.searchParams.get("tableName") === "plans" ? plans : has()).map((d) => ({ ...d, _ts: 1 })), hasMore: false, snapshot: "1731000000000000000", cursor: null });
       return Response.json({ values: deltas(), hasMore: false, cursor: deltas().length ? "1731000000000000009" : "1731000000000000001" });
     }) as typeof fetch;
   }
@@ -214,7 +214,8 @@ describe("ember import convex --from-deployment", () => {
   it("the state of an earlier version sent documents to a copy: nothing is applied, and it asks for --fresh, which sends them all to global:main", async () => {
     const t = await environment(build);
     let deltas: object[] = [];
-    const convex = deployment(() => deltas);
+    let has = projects;
+    const convex = deployment(() => deltas, () => has);
     await earlierRun(() => run(older(t), convex));
     // What the earlier version wrote, in the copy alone.
     await leave(t, "org:acme", plans);
@@ -223,7 +224,10 @@ describe("ember import convex --from-deployment", () => {
     const to = spied(t);
     await expect(run(to.target, convex)).rejects.toThrow(/plans to "org:acme".* Run it again with --fresh/s);
     expect(to.to("plans")).toEqual([]);
-    await run(to.target, convex, true);
+    // Since then one project was deleted, and the other moved to its shard: the state file is all that knows where they are.
+    has = [{ ...projects[1]!, org: "acme" }];
+    expect((await run(to.target, convex, true)).snapshot).toMatchObject({ moved: 1, deletes: 1 });
+    expect([await call(t, "org:acme", "projects"), await call(t, "org:globex", "projects")]).toEqual([has, []]);
     expect(to.to("plans")).toEqual(["global:main"]);
     await same(t, ORGS, [plans[0]!, plans[2]!]);
   }, 60_000);
