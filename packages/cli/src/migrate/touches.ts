@@ -266,9 +266,9 @@ interface Origin {
 const PUTS = new Set(["set", "add", "push", "unshift"]);
 const TAKES = new Set(["get", "has", "delete", "clear", "values", "keys", "entries", "size", "length"]);
 const ANY_NAME = "*";
-/** The methods of a list that give each of its elements to a callback, first. */
 /** What `Object` makes of what is in an object or a list. */
 const OF_PARTS = new Set(["entries", "fromEntries", "keys", "values"]);
+/** The methods of a list that give each of its elements to a callback, first. */
 const EACH = new Set("map filter find some every forEach flatMap".split(" "));
 /** What gives some of the elements of a list, or all of them, in some order. */
 const KEEPS_EACH = new Set("filter slice sort toSorted reverse toReversed values".split(" "));
@@ -3682,7 +3682,9 @@ export class Database {
   private isStateless(e: ts.Expression): boolean {
     const x = skipOuter(e);
     if (this.a.checker.getTypeAtLocation(x).symbol?.name !== "RegExp") return true;
-    const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    // (Also a `const` of a package of the same repository, which is read by its source.)
+    const init = d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isIdentifier(d.name) ? d.initializer : undefined;
     const y = init ? skipOuter(init) : x;
     return ts.isRegularExpressionLiteral(y) && !/[gy][a-z]*$/.test(y.text);
   }
