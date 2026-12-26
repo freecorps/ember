@@ -1848,12 +1848,28 @@ export class Held {
     if (ts.isTypeOfExpression(x)) return to(x.expression);
     if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) return to(x.operand);
     if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || SAME.has(x.operatorToken.kind) || (CALCULATES.has(x.operatorToken.kind) && this.isPrimitive(x.left) && this.isPrimitive(x.right)))) return parts([x.left, x.right]);
+    if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.InKeyword && ts.isStringLiteralLike(x.left)) return this.isOfLiterals(x.right) ? undefined : x;
     if (ts.isCallExpression(x) && !x.arguments.length && x.expression.getText() === "Date.now") return undefined;
     // (`kinds.has("loan")` of a `Set` or a `Map`, in an app where nothing else has a `has`.)
     const callee = ts.isCallExpression(x) ? x.expression : undefined;
     if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "has" && this.isThere(callee.expression) && this.a.total.isOfSets(x as ts.CallExpression)) return parts([callee.expression, ...(x as ts.CallExpression).arguments]);
     if (ts.isCallExpression(x) && this.calculates(x)) return parts(x.arguments);
     return x;
+  }
+  /** `kind` of `KINDS.map((kind) => ...)`, of a `const KINDS = [{ label: "Novel" }, ...] as const`: an object, and one that is written there. */
+  private isOfLiterals(e: ts.Expression): boolean {
+    const { a } = this;
+    const p = ts.isIdentifier(e) ? a.declOf(e) : undefined;
+    if (!p || !ts.isParameter(p) || !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || a.reassigned(p) || !isFnNode(p.parent) || p.parent.parameters[0] !== p) return false;
+    const f = outer(p.parent as ts.Expression);
+    const callee = ts.isCallExpression(f.parent) && f.parent.arguments[0] === f ? f.parent.expression : undefined;
+    if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== "map" || !ts.isIdentifier(callee.expression)) return false;
+    const t = a.checker.getTypeAtLocation(callee.expression);
+    // (Nothing is put in it later: a list that is not `readonly` may be given another.)
+    if (a.checker.isTupleType(t) ? !((t as ts.TypeReference).target as ts.TupleType).readonly : t.getSymbol()?.name !== "ReadonlyArray") return false;
+    const said = (y: ts.Expression | undefined): ts.Expression | undefined => (y && (ts.isParenthesizedExpression(y) || ts.isSatisfiesExpression(y) || (ts.isAsExpression(y) && ts.isConstTypeReference(y.type))) ? said(y.expression) : y);
+    const list = said(a.constInit(callee.expression));
+    return !!list && ts.isArrayLiteralExpression(list) && list.elements.every((y) => ts.isObjectLiteralExpression(said(y)!));
   }
   /** `keyOf(loan.title)`: a call of functions of the app that only calculate and cannot fail, given texts and numbers. */
   private calculates(x: ts.CallExpression): boolean {

@@ -4,7 +4,7 @@
 // its case where it stays as it was with a manual item: (a) a test for "was it started", (b) a `try` around only one of
 // the two, (c) a write in between that a later step of the load reads, (d) a caught `Promise.all` of writes.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
 import { load, runConvex, runEmber, unchecked } from "./convex-sim.ts";
@@ -30,7 +30,7 @@ async function owner(ctx: QueryCtx, id: Id<"items">): Promise<string> {
 const HEAD_LINES = HEAD.split("\n").length - 1;
 let seq = 0;
 /** Converts a handler with this body (its first line is line `HEAD_LINES + 3`, L1 below). */
-function run(kind: "query" | "mutation", body: string, before = "") {
+function run(kind: "query" | "mutation", body: string, before = "", files: Record<string, string> = {}) {
   const text = `${HEAD}${before}export const f = ${kind}({
   handler: async (ctx, { ids, id }: { ids: Id<"items">[]; id: Id<"items"> }) => {
 ${body}
@@ -40,6 +40,10 @@ ${body}
   const dir = join(TMP, `migrate-held-${process.pid}-${seq++}`, "convex");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "a.ts"), text);
+  for (const [path, code] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), code);
+  }
   let r: MigrateResult;
   try {
     r = migrateConvex({ src: dir, dryRun: true });
@@ -258,6 +262,49 @@ const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  awa
     const more = 'const GAP = /\\s+/g;\nconst LONG = 40;\nconst clean = (text: string) => text.trim().replace(GAP, " ");\n';
     const before = `${more}function keyOf(value: string, end = "") {\n  const text = clean(value).normalize("NFC");\n  return text.slice(0, LONG) + end;\n}\n`;
     expect(run("mutation", KEYED.replace("keyOf(x)", 'keyOf(x, "a")'), before).manual).toEqual([]);
+  });
+
+  // `in` fails when what is on its right is no object.
+  const LIST = 'const KINDS = [\n  { label: "Novel", days: 14 },\n  { label: "Atlas" },\n] as const;\n';
+  const DAYS = '    try {\n      await Promise.all(KINDS.map((kind, at) => ctx.db.insert("kinds", { x: keyOf(kind.label), days: "days" in kind ? kind.days : undefined, at })));\n    } catch {}';
+  const inKinds = (list: string, body = DAYS) => run("mutation", body, `${list}${keyOf('"NFKD"')}`);
+  it("`in` of an object of a list that is written there: runAll", () => {
+    for (const { manual, handler } of [inKinds(LIST), inKinds(LIST.replace("as const", "as const satisfies readonly { label: string }[]")), run("mutation", DAYS, `import { KINDS } from "./kinds";\n${keyOf("")}`, { "kinds.ts": `export ${LIST}` })]) {
+      expect(manual).toEqual([]);
+      expect(handler).toContain('runAll(KINDS.map((kind, at) => () => ctx.db.insert("kinds", {');
+    }
+  });
+  it.each<[string, string, string?]>([
+    ["a list that may be given another", LIST.replace(" as const", "")],
+    ["a list that a cast makes", LIST.replace("as const", "as unknown as readonly { label: string; days?: number }[]")],
+    ["a list with something else in it", LIST.replace("] as const", "  ...MORE,\n] as const").replace("const KINDS", "const MORE = JSON.parse('[1]') as readonly { label: string }[];\nconst KINDS")],
+    ["a list with a text in it", LIST.replace("] as const", '  "Map" as unknown as { label: string },\n] as const')],
+    ["a list that is a `let`", LIST.replace("const KINDS", "let KINDS")],
+    ["what is given another", LIST, DAYS.replace('"days" in kind', '"days" in (kind = JSON.parse("1"))')],
+    ["another object", LIST, DAYS.replace("in kind", 'in (JSON.parse("1") as object)')],
+  ])("`in` of %s: manual", (_, list, body) => {
+    const { why, handler } = inKinds(list, body);
+    expect(why).toMatch(/an element may throw before it is a Promise \(`"days" in /);
+    expect(handler).not.toContain("runAll(");
+  });
+
+  // `exec` and `test` keep a place in a regular expression with `g` or `y`, and in no other.
+  const dates = (pattern: string) => `export const DAY = ${pattern};\nexport function parse(text: string) {\n  const m = DAY.exec(text);\n  return m ? m[0] : "none";\n}\n`;
+  const PARSED = '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.insert("logs", { x: parse(x) });\n      }));\n    } catch {}';
+  const PLACES: [string, string][] = [["the app", "./dates"], ["another package of the repository", "../shared/dates"]];
+  it.each(PLACES)("a regular expression of %s with no `g` and no `y`, by `exec`: runAll", (_, from) => {
+    for (const pattern of ["/^(\\d{4})-(\\d{2})$/", "/a/iu"]) {
+      const { manual, handler } = run("mutation", PARSED, `import { parse } from "${from}";\n`, { [`${from}.ts`]: dates(pattern) });
+      expect(manual).toEqual([]);
+      expect(handler).toContain("runAll(");
+    }
+  });
+  it.each(PLACES)("one of %s with `g` or `y`, or of which that is not known: manual", (_, from) => {
+    for (const pattern of ["/a/g", "/a/y", "/a/giu", 'new RegExp("a", "g")', 'new RegExp("a")']) {
+      const { why, handler } = run("mutation", PARSED, `import { parse } from "${from}";\n`, { [`${from}.ts`]: dates(pattern) });
+      expect(why, pattern).toMatch(/an element changes|outlives a call|`DAY`/);
+      expect(handler).not.toContain("runAll(");
+    }
   });
 
   it("an element that waits for something first: manual", () => {
