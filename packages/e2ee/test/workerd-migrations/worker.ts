@@ -59,6 +59,7 @@ export const functions = {
   },
 };
 
-export const app = defineApp().use(e2eeComponent).use(workpool, { name: "pool" });
+/** (An app that keeps its files: what the migrations replace goes all the same.) */
+export const app = defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }).use(e2eeComponent).use(workpool, { name: "pool" });
 
 export default createEmberWorker({ schema, functions, app });

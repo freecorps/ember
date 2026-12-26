@@ -513,6 +513,7 @@ const files = {
   }),
   meta: query({ args: { id: v.string() }, handler: (ctx: Q, { id }: any) => ctx.storage.getMetadata(id) }),
   deleteFile: mutation({ args: { id: v.string() }, handler: (ctx: M, { id }: any) => ctx.storage.delete(id) }),
+  storedOf: mutation({ args: { sha: v.string() }, handler: (ctx: M, { sha }: any) => ctx.storage.stored(sha) }),
   store: action({ args: { text: v.string(), contentType: v.string() }, handler: async (ctx: ActionCtx, { text, contentType }: { text: string; contentType: string }) => ctx.storage.store(text, { contentType }) }),
   parts: action({
     args: { id: v.string(), reads: v.array(v.array(v.number())) },

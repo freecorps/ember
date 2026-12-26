@@ -469,7 +469,7 @@ export const functions = {
             continue;
           }
           if (inFlight.length >= MAX_PENDING_UPLOADS) throw new EmberError("ValidationError", `asset ${a.sha256}: ${MAX_PENDING_UPLOADS} uploads of it are already in flight`);
-          const ticket = ctx.storage.generateUploadUrl({ sha256: a.sha256, size: a.size, contentType: a.contentType });
+          const ticket = ctx.storage.generateUploadUrl({ sha256: a.sha256, size: a.size, contentType: a.contentType, collect: "unused" });
           // The row references the file from now on (refcount): a pending upload is not collected while it is here. An
           // upload of the same content already in flight keeps its place (its publisher confirms it, and either serves);
           // expired tickets are let go.

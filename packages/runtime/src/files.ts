@@ -48,6 +48,8 @@ import {
   type ActionImages,
   type ActionStorage,
   type BlobUrls,
+  type CollectFile,
+  type DeleteFileOptions,
   type FileMetadata,
   type FileRow,
   type FileSigner,
@@ -107,11 +109,11 @@ export interface FileRpc {
   /** A body of a `v.blob()` field, with its bytes when the shard has them. Null: no such body. */
   blobRead(shard: string, id: string): Promise<StoredBody | null>;
   blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null>;
-  fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>>;
+  fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string; collect?: CollectFile }): Promise<FileResult<string>>;
   /** The object of the file that `fileRegister` has just made could not be written (`FileStore.unregister`). */
   fileUnregister(shard: string, id: string): Promise<FileResult<null>>;
   fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>>;
-  fileDelete(shard: string, id: string): Promise<FileResult<null>>;
+  fileDelete(shard: string, id: string, opts?: DeleteFileOptions): Promise<FileResult<null>>;
   /** Which of `keys` no row references; `claim`: with a tombstone each (`FileStore.orphans`). */
   fileOrphans(shard: string, keys: string[], claim: boolean): Promise<FileResult<Array<{ key: string; id: string | null }>>>;
   /** Which of these keys of `v.blob()` bodies no row names; refused for a while after a restore (`restored`). */
@@ -820,7 +822,7 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       if (wrote) head = await put();
       let r: FileResult<string>;
       try {
-        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}) };
+        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}), ...(opts?.collect !== undefined ? { collect: opts.collect } : {}) };
         r = await rpc().fileRegister(shard, info);
         // The shard is deleting an earlier file of these bytes: soon over, and the object is written again below.
         for (const ms of BUSY_WAITS_MS) {
@@ -854,8 +856,8 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       return id;
     },
     generateUploadUrl: async (opts) => unwrap(await rpc().fileGenerateUpload(shard, opts ?? {})),
-    delete: async (id) => {
-      unwrap(await rpc().fileDelete(shard, id));
+    delete: async (id, opts) => {
+      unwrap(await rpc().fileDelete(shard, id, opts));
     },
   };
 }

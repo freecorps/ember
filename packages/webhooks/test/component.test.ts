@@ -2,7 +2,7 @@
 // signatures a receiver verifies, the retry schedule on the harness clock, Retry-After, terminal refusals, the
 // breaker (open, held deliveries, half-open probe, release), the dead state and replays, rotation headers, R2
 // offload of large payloads, the response cap and the timeout.
-import { anyApi, componentsOf, composeApp, defineApp, defineSchema, defineTable, mutationGeneric, queryGeneric, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
+import { actionGeneric, anyApi, componentsOf, composeApp, defineApp, defineSchema, defineTable, mutationGeneric, queryGeneric, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest, type EmberTest } from "@freecorps/ember-testing";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { verifyWebhook, webhooks, Webhooks, type WebhookDelivery, type WebhooksComponentApi, type WebhooksInstallConfig } from "../src/index.ts";
@@ -61,6 +61,7 @@ const modules = {
       },
     }),
     emit: mutationGeneric({ args: { event: v.string(), payload: v.any() }, handler: (ctx: any, a: any) => hooks.send(ctx, a.event, a.payload) }),
+    store: actionGeneric({ args: {}, handler: (ctx: any): Promise<string> => ctx.storage.store(new Uint8Array([1, 2, 3])) }),
     invoices: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("invoices").collect().length }),
   },
   admin: {
@@ -563,6 +564,34 @@ describe("webhooks component", () => {
     await expect(t.mutation(api.admin.rotate, { id: endpointId, graceMs: 3_600_000 })).rejects.toThrow(/at most 5 secrets/);
     await t.mutation(api.admin.rotate, { id: endpointId, graceMs: 0 });
     expect((await t.query(api.admin.endpoint, { id: endpointId }))?.signingSecrets).toBe(1);
+  });
+
+  test("in an app that keeps its files, an offloaded payload goes with its message, and also when its offload died halfway", async () => {
+    const t = emberTest({ schema, modules, app: defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }).use(webhooks, { config: { retentionMs: 2 * 86_400_000 } }) });
+    const files = () => t.engine().importer.page("_storage", 0, 100).docs.map((f) => (f as { id: string }).id);
+    await t.mutation(api.admin.add, { url: "https://big.test/hook" });
+    // The app's own file, whose id is only a text to the shard.
+    const mine = await t.action(api.billing.store, {});
+    await t.mutation(api.billing.emit, { event: "e", payload: { blob: "y".repeat(20_000) } });
+    await flush(t);
+    expect(files()).toHaveLength(2);
+    await t.advance(86_400_000 + 1);
+    expect(files()).toHaveLength(2);
+    // The payload is stored, and the message is not told: no document ever names the file.
+    await t.mutation(api.billing.emit, { event: "e", payload: { blob: "z".repeat(20_000) } });
+    const real = t.engine().runMutation;
+    const gone = vi.spyOn(t.engine(), "runMutation").mockImplementation(function (this: unknown, ...args: unknown[]) {
+      if (String(args[0]).endsWith("lib:offload")) throw new Error("the shard died");
+      return Reflect.apply(real, t.engine(), args);
+    } as never);
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    await flush(t);
+    expect(quiet.mock.calls.flat().join()).toContain("payload offload failed");
+    gone.mockRestore();
+    quiet.mockRestore();
+    expect(files()).toHaveLength(3);
+    await t.advance(5 * 86_400_000);
+    expect(files()).toEqual([mine]);
   });
 
   test("payloads over 8 KB move to R2 on their first attempt; response bodies are capped at 1 KB", async () => {

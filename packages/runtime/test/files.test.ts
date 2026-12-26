@@ -170,6 +170,27 @@ describe("files: several files of one object", () => {
     }
   });
 
+  it("unreferenced keep: a file stored with `collect` goes when no document names it, through an action and through a ticket", async () => {
+    const shard = "org:owned";
+    const stub = shardStub(shard);
+    try {
+      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }) } as never);
+      const kept = await storage(shard).store(enc.encode("the app's"));
+      const own = await storage(shard).store(enc.encode("a component's"), { collect: "unused" });
+      const ticket = await storage(shard).generateUploadUrl({ sha256: await sha(enc.encode("a component's")), collect: "abandoned" });
+      expect(ticket.exists).toBe(true);
+      await sleep(1050);
+      await runDurableObjectAlarm(stub);
+      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
+      expect(await env.EMBER_FILES.head(fileKey(shard, await sha(enc.encode("a component's"))))).toBeNull();
+      expect(new TextDecoder().decode(await (await storage(shard).get(kept))!.arrayBuffer())).toBe("the app's");
+      expect(await storage(shard).get(own)).toBeNull();
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
   it("a store waits for the delete of an earlier file of the same bytes, but not for ever", async () => {
     const shard = "org:busy";
     const data = enc.encode("deleted and stored again");
@@ -206,6 +227,74 @@ describe("files: several files of one object", () => {
     await expect(actionStorage(env as never, shard, () => refused).store(enc.encode("refused"))).rejects.toMatchObject({ message: "another one" });
     // (The second is the sweep of the object that it wrote.)
     expect(tries).toBe(2);
+  });
+
+  it("stored(): more files of one content than a transaction may read, whatever became of the others", async () => {
+    const shard = "org:copies";
+    const stub = shardStub(shard);
+    const sha256 = "e".repeat(64);
+    // (The app's functions have run in the shard: its tables are there.)
+    const stored = () => mutate(shard, "files:storedOf", { sha: sha256 });
+    expect(await stored()).toBeNull();
+    const fill = (first: string, rest: string) =>
+      runInDurableObject(stub, (_i: Shard, state) => {
+        const sql = state.storage.sql;
+        sql.exec(`DELETE FROM "_files" WHERE "sha256" = ?`, sha256);
+        const row = (n: string, what: string) => `SELECT 'copy' || ${n}, '${sha256}', 1, 'k' || ${n}, 't', 1, 1, ${what}`;
+        const into = `INSERT INTO "_files" ("id", "sha256", "size", "key", "token", "created_at", "updated_at", "state", "refcount", "zero_since")`;
+        sql.exec(`${into} WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 70000) ${row("i", first)} FROM n`);
+        sql.exec(`${into} ${row("0", rest)}`);
+      });
+    const [there, deleted, going, refused] = [`'ready', 1, NULL`, `'ready', 0, 0`, `'deleting', 0, 0`, `'failed', 1, NULL`];
+    const after: unknown[] = [];
+    for (const [first, last] of [[there, deleted], [deleted, there], [going, there], [refused, deleted]] as const) {
+      await fill(first, last);
+      after.push(await stored());
+    }
+    // (After the deleted ones: once they are gone.)
+    expect(after).toEqual(["kept", "deleted", "deleted", "deleted"]);
+    await runInDurableObject(stub, (_i: Shard, state) => void state.storage.sql.exec(`DELETE FROM "_files" WHERE "sha256" = ?`, sha256));
+    await evictDurableObject(stub);
+  });
+
+  it("unreferenced keep: the same bytes are stored while the object of a marked file is being deleted: the new file has them, and no mark", async () => {
+    const shard = "org:again";
+    const stub = shardStub(shard);
+    const data = enc.encode("a decrypt that was taken back, and the app's");
+    const key = fileKey(shard, await sha(data));
+    const real = stub as unknown as FileRpc;
+    try {
+      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep" } }) } as never);
+      const marked = await storage(shard).store(data, { collect: "abandoned" });
+      // The shard's turn, held before the bucket's delete.
+      const due = await runInDurableObject(stub, (_i: Shard, state) => {
+        const files = new FileStore((q, ...p) => state.storage.sql.exec(q, ...p).toArray() as SqlRow[], { shard: () => shard, unreferenced: "keep" });
+        files.delete(marked, Date.now(), { only: "abandoned" });
+        return files.gcBegin(Date.now());
+      });
+      expect(due).toEqual([{ id: marked, key, deleteObject: true }]);
+      let tries = 0;
+      const rpc = new Proxy(real, {
+        get: (_t, p) => async (...args: never[]) => {
+          if (p === "fileRegister" && ++tries === 2) {
+            await env.EMBER_FILES.delete(key);
+            await runInDurableObject(stub, (_i: Shard, state) => new FileStore((q, ...x) => state.storage.sql.exec(q, ...x).toArray() as SqlRow[], { shard: () => shard }).gcFinish([marked]));
+          }
+          return (real as unknown as Record<PropertyKey, (...a: never[]) => unknown>)[p]!(...args);
+        },
+      });
+      const id = await actionStorage(env as never, shard, () => rpc).store(data);
+      expect(tries).toBe(2);
+      expect(id).not.toBe(marked);
+      await sleep(1050);
+      await runDurableObjectAlarm(stub);
+      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
+      expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
+      expect(await runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files_collect"`).one().n)).toBe(0);
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
   });
 
   it.each(["shared", "unique"] as const)("fileIds %s: a store whose object is gone, and cannot be written again, leaves no file", async (fileIds) => {

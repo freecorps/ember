@@ -21,7 +21,9 @@ import {
   runLocalQuery,
   seededRandom,
   v,
+  type CollectFile,
   type Doc,
+  type ImportFileRow,
   type LocalReader,
 } from "../src/index.ts";
 
@@ -256,6 +258,47 @@ describe("engine import", () => {
     expect([store.nextGcAt(), store.gcBegin(Date.now() + day)]).toEqual([null, []]);
     expect(engine.importer.finish().refcounts).toBe(1);
     expect(sql("SELECT id, state, refcount, zero_since FROM _files")).toEqual([{ id: f, state: "ready", refcount: 1, zero_since: null }]);
+  });
+
+  test("a file stored with `collect` is so after an export and an import; no import makes a file of the app one", () => {
+    const from = setup();
+    const storeOf = (d: typeof from.driver) => FileStore.ofDriver(d, { shard: () => "org:acme", unreferenced: "keep", fileIds: "shared" });
+    FileStore.ensureTable(from.driver);
+    const store = storeOf(from.driver);
+    const add = (c: string, collect?: CollectFile) => store.register({ sha256: c.repeat(64), size: 1, contentType: null, etag: null, ...(collect ? { collect } : {}) }, Date.now()).id;
+    const [mine, unused, held, abandoned] = [add("a"), add("b", "unused"), add("c", "unused"), add("d", "abandoned")];
+    const docs = [{ _id: taskId(), _creationTime: 1, orgId: orgId(), title: "a", points: 1, done: false, file: held }];
+    const exported = from.engine.importer.page("_storage", 0, 100).docs as unknown as ImportFileRow[];
+    expect(exported.map((f) => [f.id, f.collect])).toEqual([[mine, undefined], [unused, "unused"], [held, "unused"], [abandoned, undefined]]);
+
+    const load = (to: typeof from, docs: object[], files = exported) => {
+      to.engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+      to.engine.importer.files(files);
+      to.engine.importer.documents("tasks", docs);
+      to.engine.importer.finish();
+    };
+    const to = setup();
+    load(to, docs);
+    const day = Date.now() + 26 * 3_600_000;
+    const there = storeOf(to.driver);
+    // The one that nothing named waits again for its day; the documents of the import hold the other.
+    expect(there.nextGcAt()).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+    expect(there.gcBegin(day).map((x) => x.id)).toEqual([unused]);
+    there.gcFinish([unused]);
+    to.engine.importer.delete("tasks", [docs[0]!._id]);
+    to.engine.importer.finish();
+    expect(there.gcBegin(day).map((x) => x.id)).toEqual([held]);
+
+    // Since the export the app has stored the same bytes itself: the file is the app's, and the older export does not change that.
+    const back = add("b");
+    expect(back).toBe(unused);
+    // (And a document of the import, which comes without its file, ends an "abandoned", as any write of one.)
+    load(from, [...docs, { ...docs[0], _id: taskId(), file: abandoned }], exported.filter((f) => f.id !== abandoned));
+    expect(store.gcBegin(day)).toEqual([]);
+    expect(from.sql(`SELECT id FROM _files_collect`)).toEqual([{ id: held }]);
+    from.engine.importer.delete("tasks", from.sql(`SELECT _id FROM tasks`).map((d) => String(d._id)));
+    from.engine.importer.finish();
+    expect(store.gcBegin(day).map((x) => x.id)).toEqual([held]);
   });
 
   test("recount at scale: thousands of files in one chunk, each refcount from its own documents", () => {

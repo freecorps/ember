@@ -5,7 +5,7 @@
  * `E2eeMigrations` functions in module `mig` with a workpool for the server-side steps, and the client runner's
  * transport over the harness.
  */
-import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, e2eeClientManifest, internalMutationGeneric, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, e2eeClientManifest, internalActionGeneric, internalMutationGeneric, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
 import { e2eeFileRefValidator } from "../../src/files.ts";
 import { emberTest } from "@freecorps/ember-testing";
 import { Workpool, workpool } from "@freecorps/ember-workpool";
@@ -46,8 +46,8 @@ const replicas = [
  * paused in between, a commit that throws). A `vault` table (#203) holds `E2eeFileRef`s: `doc` (a reference only),
  * `either` (a bare `v.file()` or a reference) and `plain` (a bare `v.file()`).
  */
-export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean | "no-settle" } = {}) {
-  const app = defineApp().use(e2eeComponent).use(workpool, { name: "pool" });
+export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean | "no-settle"; storage?: { unreferenced?: "keep"; fileIds?: "unique" }; noCleanup?: () => boolean } = {}) {
+  const app = defineApp(o.storage ? { storage: o.storage } : {}).use(e2eeComponent).use(workpool, { name: "pool" });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi; pool: never };
   const e2ee = new E2ee(components.e2ee);
   const schema = defineSchema({
@@ -90,10 +90,16 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
   // emberTest calls only public actions from outside (the CLI's admin calls reach internal ones): public aliases.
   const handler = (f: unknown) => (f as { handler: (ctx: unknown, a: unknown) => unknown }).handler;
   const commit = fns.commit as unknown as { handler: (ctx: unknown, a: unknown) => unknown };
+  const step = fns.step as unknown as { handler: (ctx: unknown, a: unknown) => unknown };
   const modules = {
     mig: o.commitHook
       ? {
           ...fns,
+          /** `noCleanup`: the action is gone before it can delete what it stored. */
+          step: internalActionGeneric({
+            args: { name: v.string(), run: v.number(), seq: v.number() },
+            handler: (ctx: any, a: any) => step.handler(o.noCleanup?.() ? { ...ctx, storage: { ...ctx.storage, delete: () => Promise.reject(new Error("the action died")) } } : ctx, a) as never,
+          }),
           commit: internalMutationGeneric({
             args: { name: v.string(), run: v.number(), seq: v.number(), items: v.array(v.any()), cursor: v.string(), isDone: v.boolean(), processed: v.number() },
             handler: (ctx: any, a: any) => {
@@ -107,6 +113,8 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
       readBody: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readBody)(ctx, a) as never }),
       readFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readFile)(ctx, a) as never }),
       writeFile: actionGeneric({ args: { bytes: v.bytes(), sealed: v.boolean() }, handler: (ctx: any, a: any) => handler(fns.writeFile)(ctx, a) as never }),
+      /** A file that the app stores itself. */
+      own: actionGeneric({ args: { bytes: v.bytes() }, handler: (ctx: any, a: any) => ctx.storage.store(a.bytes) }),
       deleteFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.deleteFile)(ctx, a) as never }),
       purgeAudit: actionGeneric({ args: { a: v.any() }, handler: (ctx: any, x: any) => handler(fns.purgeAudit)(ctx, x.a) as never }),
     },

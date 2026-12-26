@@ -118,7 +118,7 @@ export function memoryStorage(opts: {
       // Content-addressed: the same bytes are one object per shard (and one ready row, unless `fileIds` is "unique").
       for (let w; (w = opts.wait?.("ctx.storage.store")); ) await w;
       const there = opts.bucket.objects.get(key);
-      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null, ...(there ? { objectType: there.contentType } : {}) }, opts.now()).id) as FileId;
+      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null, ...(there ? { objectType: there.contentType } : {}), ...(o?.collect !== undefined ? { collect: o.collect } : {}) }, opts.now()).id) as FileId;
       if (there) opts.rules.told("fileIds");
       if (!opts.bucket.objects.has(key)) {
         opts.bucket.objects.set(key, { bytes, contentType: contentType ?? "application/octet-stream" });
@@ -130,9 +130,9 @@ export function memoryStorage(opts: {
       for (let w; (w = opts.wait?.("ctx.storage.generateUploadUrl")); ) await w;
       return tx((f) => f.generateUploadUrl(o ?? {}, opts.now()));
     },
-    async delete(id) {
+    async delete(id, o) {
       for (let w; (w = opts.wait?.("ctx.storage.delete")); ) await w;
-      tx((f) => f.delete(id, opts.now()));
+      tx((f) => f.delete(id, opts.now(), o));
       // The shard's alarm runs a GC turn right after (an explicit delete is due at once): so does the harness.
       collectFiles(opts.driver(), opts.shard, opts.bucket, opts.now(), opts.rules);
     },
