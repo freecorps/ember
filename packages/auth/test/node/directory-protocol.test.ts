@@ -380,8 +380,9 @@ describe("the reserve", () => {
       if (!open) await new Promise<void>((r) => held.push(r));
       return reserve(m);
     };
-    /** Lets every pending step run (dirOf, the gate, the transport) until no new reserve arrives. */
-    const settle = async () => {
+    /** Waits for the reserve number `n` (its steps take as long as the machine needs), then until no more arrive. */
+    const settle = async (n: number) => {
+      for (const until = Date.now() + 10_000; started < n && Date.now() < until; ) await sleep(5);
       for (let seen = -1; seen !== started; ) {
         seen = started;
         await sleep(20);
@@ -391,11 +392,11 @@ describe("the reserve", () => {
     const run = c.inRequest(0, [...keys, ...keys].map((key) => ({ kind: "email", key })), async (s) =>
       s.store.peek(`SELECT "key" FROM "_ember_auth_req_grants" WHERE "state" = 'g' ORDER BY "key"`).map((g) => g.key),
     );
-    await settle();
+    await settle(16);
     expect([started, held.length]).toEqual([16, 16]);
     // One answered: its worker sends the next key's reserve, and only that one.
     held.shift()!();
-    await settle();
+    await settle(17);
     expect([started, held.length]).toEqual([17, 16]);
     open = true;
     for (const r of held.splice(0)) r();
