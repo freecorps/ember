@@ -497,7 +497,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   let present = all.filter((x) => EMBER_CONFIG.test(x)).map((file) => ({ file, text: read(file) }))[0];
   if (present === undefined && (configs || stores.length)) {
     const text = emberConfigFile({ ...configs, files: stores.length > 0 });
-    const changes = { ...(stores.length ? { fileIds: 1 } : {}), ...(configs && configs.own.config.env !== null ? { "env vars": configs.own.config.names.length } : {}), ...(configs?.publicEnv.length ? { publicEnv: configs.publicEnv.length } : {}), ...(configs?.own.installs.length ? { components: configs.own.installs.length } : {}) };
+    const changes = { ...(stores.length ? { storage: 1 } : {}), ...(configs && configs.own.config.env !== null ? { "env vars": configs.own.config.names.length } : {}), ...(configs?.publicEnv.length ? { publicEnv: configs.publicEnv.length } : {}), ...(configs?.own.installs.length ? { components: configs.own.installs.length } : {}) };
     const there = outDir === src || !existsSync(outDir) ? undefined : readdirSync(outDir).find((x) => EMBER_CONFIG.test(x));
     if (there !== undefined && readFileSync(join(outDir, there), "utf8") !== text) {
       present = { file: there, text: readFileSync(join(outDir, there), "utf8") };
@@ -507,8 +507,10 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   }
   if (stores.length && present === undefined) {
     a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "file-ids", message: 'files: `storage: { fileIds: "unique" }` gives each stored file an id of its own, as in Convex. Ember\'s default is one id for the same bytes in a shard' });
-  } else if (present !== undefined && stores.length && !hasStorageRule(present.text, "fileIds")) {
-    a.findings.push({ file: present.file, line: 1, severity: "manual", code: "file-ids", message: `the app stores files (${stores[0]}), and each has an id of its own in Convex. Ember gives the same bytes in a shard one id, so two rows, or two tenants, may share a file: add \`storage: { fileIds: "unique" }\` to defineApp here (or "shared", if that is what the app wants)` });
+    a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "file-gc", message: 'files: `storage: { unreferenced: "keep" }` leaves each stored file until `ctx.storage.delete`, as in Convex. Ember\'s default deletes one that no `v.file()` field names after 24 hours. Files that the app forgets are paid for: the migration guide says how to find them' });
+  } else if (present !== undefined && stores.length) {
+    if (!hasStorageRule(present.text, "unreferenced")) a.findings.push({ file: present.file, line: 1, severity: "manual", code: "file-gc", message: `the app stores files (${stores[0]}), and each stays in Convex until \`ctx.storage.delete\`. Ember deletes one that no \`v.file()\` field names 24 hours after it was stored (its id is in a string or another untyped field, in another system, or nowhere), and one that the last document let go: add \`storage: { unreferenced: "keep" }\` to defineApp here (or "collect", if that is what the app wants)` });
+    if (!hasStorageRule(present.text, "fileIds")) a.findings.push({ file: present.file, line: 1, severity: "manual", code: "file-ids", message: `the app stores files (${stores[0]}), and each has an id of its own in Convex. Ember gives the same bytes in a shard one id, so two rows, or two tenants, may share a file: add \`storage: { fileIds: "unique" }\` to defineApp here (or "shared", if that is what the app wants)` });
   }
   if (appConfig) {
     const { config, file, installs } = appConfig;

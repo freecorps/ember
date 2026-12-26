@@ -354,23 +354,61 @@ it("a file of a run that fails is gone, and one the run deletes is back when it 
   expect((await t.fetch(link)).status).toBe(404);
 });
 
+const fileWarnings = async (rule: "fileIds" | "unreferenced", fn: () => Promise<void>) => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await fn();
+    return warn.mock.calls.map(String).filter((x) => x.includes(rule)).length;
+  } finally {
+    warn.mockRestore();
+  }
+};
+
+describe("a stored file that no v.file() names", () => {
+  /** Whether it is there a day later. */
+  const stays = async (t: ReturnType<typeof start>) => {
+    const [id, other] = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["a"])), await ctx.storage.store(new Blob(["b"]))]);
+    vi.setSystemTime(Date.now() + 25 * 3_600_000);
+    // (The shard's collector has its turn.)
+    await t.run(async (ctx) => ctx.storage.delete(other!));
+    return t.run(async (ctx) => [(await ctx.storage.get(id!)) !== null, (await ctx.storage.get(other!)) !== null]);
+  };
+
+  it("stays, as in Convex; the console says once what production does", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect(await fileWarnings("unreferenced", async () => {
+      const t = start();
+      expect(await stays(t)).toEqual([true, false]);
+      expect(await stays(t)).toEqual([true, false]);
+    })).toBe(1);
+    // An app that says something else of files says nothing of this.
+    expect(await fileWarnings("unreferenced", async () => {
+      const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { fileIds: "shared" } }) });
+      open.push(t);
+      expect(await stays(t)).toEqual([true, false]);
+    })).toBe(1);
+  });
+
+  it("does what the app says, without a word", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect(await fileWarnings("unreferenced", async () => {
+      for (const unreferenced of ["keep", "collect"] as const) {
+        const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { unreferenced } }) });
+        open.push(t);
+        expect(await stays(t)).toEqual([unreferenced === "keep", false]);
+      }
+    })).toBe(0);
+  });
+});
+
 describe("the same bytes stored twice", () => {
   const twice = async (t: ReturnType<typeof start>) => {
     const ids = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["x"], { type: "image/png" })), await ctx.storage.store(new Blob(["x"], { type: "text/plain" }))]);
     return { ids, same: ids[0] === ids[1] };
   };
-  const warnings = async (fn: () => Promise<void>) => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await fn();
-      return warn.mock.calls.map(String).filter((x) => x.includes("fileIds")).length;
-    } finally {
-      warn.mockRestore();
-    }
-  };
 
   it("are two files, as in Convex: each with its type, and one stays when the other goes; the console says once what production does", async () => {
-    expect(await warnings(async () => {
+    expect(await fileWarnings("fileIds", async () => {
       const t = start();
       const { ids: [a, b], same } = await twice(t);
       expect(same).toBe(false);
@@ -382,7 +420,7 @@ describe("the same bytes stored twice", () => {
   });
 
   it("are what the app says, without a word", async () => {
-    expect(await warnings(async () => {
+    expect(await fileWarnings("fileIds", async () => {
       for (const fileIds of ["unique", "shared"] as const) {
         const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { fileIds } }) });
         open.push(t);

@@ -220,6 +220,16 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.store, { text: "early" })).toBe(id);
   });
 
+  it("the file GC leaves what no document names where the app keeps it, and takes what was deleted", async () => {
+    using t = emberTest({ schema, modules: { files }, app: defineApp({ storage: { unreferenced: "keep" } }) });
+    const [kept, gone] = [await t.action(api.files.store, { text: "kept" }), await t.action(api.files.store, { text: "gone" })];
+    await t.advance(40 * 24 * 3600_000);
+    await t.action(api.files.remove, { id: gone });
+    await t.advance(1);
+    expect(await t.action(api.files.read, { id: kept })).toMatchObject({ text: "kept" });
+    expect(await t.action(api.files.meta, { id: gone })).toBeNull();
+  });
+
   it("getUrl gives a signed URL that t.fetch serves, until it expires", async () => {
     using t = emberTest({ schema, modules: { files } });
     const id = await t.action(api.files.store, { text: "body", contentType: "text/markdown" });

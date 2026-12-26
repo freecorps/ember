@@ -4,8 +4,9 @@
 // (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
-import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, parseFileKey, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileIds, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
+import { BlobBodies, blobContent, blobIdOf, blobUrls, checkFilePart, EmberError, FileStore, fileChanged, fileKey, fileMetadata, parseFileKey, proxyGetSignature, proxySigner, STORED_FILE_POLICY, serveBlob, storedFileHeaders, type ActionBlobs, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";
 import type { FileId } from "@freecorps/ember-values";
+import type { FileRulesDefault } from "./held-run.ts";
 
 export const STORAGE_ORIGIN = "http://ember.test";
 const BASE_PATH = "/api/storage";
@@ -63,14 +64,11 @@ export function memoryStorage(opts: {
   now: () => number;
   /** What to await before the shard's database is used (held-run.ts): `convexTest`'s open `t.run`. */
   wait?: (what: string) => Promise<void> | undefined;
-  /** `defineApp({ storage: { fileIds } })`. */
-  fileIds?: FileIds;
-  /** Told that `store` got bytes that a file of the shard has. */
-  again?: () => void;
+  rules: FileRulesDefault;
   /** Told of each object `store` puts in the bucket. */
   added?: (key: string) => void;
 }): ActionStorage {
-  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner, ...(opts.fileIds ? { fileIds: opts.fileIds } : {}) });
+  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner, fileIds: opts.rules.fileIds });
   const tx = <T>(fn: (f: FileStore) => T): T => {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
@@ -121,7 +119,7 @@ export function memoryStorage(opts: {
       for (let w; (w = opts.wait?.("ctx.storage.store")); ) await w;
       const there = opts.bucket.objects.get(key);
       const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null, ...(there ? { objectType: there.contentType } : {}) }, opts.now()).id) as FileId;
-      if (there) opts.again?.();
+      if (there) opts.rules.told("fileIds");
       if (!opts.bucket.objects.has(key)) {
         opts.bucket.objects.set(key, { bytes, contentType: contentType ?? "application/octet-stream" });
         opts.added?.(key);
@@ -136,7 +134,7 @@ export function memoryStorage(opts: {
       for (let w; (w = opts.wait?.("ctx.storage.delete")); ) await w;
       tx((f) => f.delete(id, opts.now()));
       // The shard's alarm runs a GC turn right after (an explicit delete is due at once): so does the harness.
-      collectFiles(opts.driver(), opts.shard, opts.bucket, opts.now());
+      collectFiles(opts.driver(), opts.shard, opts.bucket, opts.now(), opts.rules);
     },
   };
 }
@@ -159,14 +157,15 @@ export function memoryBlobs(opts: { driver: () => SqlDriver; now: () => number; 
 
 /**
  * A GC turn of a shard's files, as the Shard's alarm (FileStore `gcBegin` / `gcFinish`): rows deleted explicitly and
- * files left unreferenced past the grace period (24 h) go, with their objects, and bodies of `v.blob()` fields past theirs (31 days).
+ * files left unreferenced past the grace period (24 h) go (unless the app keeps them), with their objects, and bodies of `v.blob()` fields past theirs (31 days).
  * Returns how many rows went.
  */
-export function collectFiles(driver: SqlDriver, shard: string, bucket: MemoryBucket, now: number): number {
+export function collectFiles(driver: SqlDriver, shard: string, bucket: MemoryBucket, now: number, rules: FileRulesDefault): number {
   const files = FileStore.ofDriver(driver, { shard: () => shard, signer: testSigner });
   const bodies = BlobBodies.ofDriver(driver, { shard: () => shard });
   let n = 0;
   for (let due; (due = bodies.due(now, 100)).length; ) n += driver.transaction(() => bodies.collected(due));
+  if (rules.unreferenced === "keep" && driver.transaction(() => files.keepDue(now))) rules.told("unreferenced");
   for (;;) {
     const due = driver.transaction(() => files.gcBegin(now));
     if (!due.length) return n;
@@ -188,7 +187,7 @@ const fail = (status: number, code: string, message: string) => json({ ok: false
 export async function serveStorage(
   request: Request,
   url: URL,
-  o: { bucket: MemoryBucket; driverOf: (shard: string) => SqlDriver | null; now: () => number },
+  o: { bucket: MemoryBucket; driverOf: (shard: string) => SqlDriver | null; now: () => number; collect: (shard: string) => void },
 ): Promise<Response | null> {
   if (!url.pathname.startsWith(`${BASE_PATH}/`)) return null;
   const route = url.pathname.slice(BASE_PATH.length + 1);
@@ -270,7 +269,7 @@ export async function serveStorage(
       // As the runtime: an object at its content-addressed key may be another file's, so it is for the shard's GC.
       if (parseFileKey(t.row.key)?.kind !== "f") o.bucket.objects.delete(t.row.key);
       t.driver.transaction(() => t.files.markFailed(id, o.now()));
-      collectFiles(t.driver, shard, o.bucket, o.now());
+      o.collect(shard);
       return fail(400, code, message);
     };
     if (t.row.size !== null && obj.bytes.byteLength !== t.row.size) return refused("size_mismatch", `uploaded ${obj.bytes.byteLength} bytes, expected ${t.row.size}`);

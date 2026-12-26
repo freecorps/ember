@@ -36,6 +36,8 @@ export const MAX_PARTS = 10_000;
 export const DEFAULT_URL_TTL_S = 3600;
 /** `getUrl` signs with time rounded down to this window, so a query's value is stable while it re-runs. */
 export const URL_TIME_WINDOW_MS = 5 * 60_000;
+/** @internal The message of the refusal while the object of the same content is being deleted: over within moments, as a rule. */
+export const OBJECT_BUSY = "the object is being garbage collected; retry shortly";
 /** A GC turn whose object deletes failed is retried after this. */
 export const GC_RETRY_MS = 60_000;
 /**
@@ -77,6 +79,10 @@ export const fileChanged = (id: string) => err("FileChanged", `File ${id} was de
 
 /** How many files of one content `FileStore.readyOf` looks at for one that was not deleted. */
 const COPIES_SEEN = 64;
+/** `keepDue` waits up to this long (or one more grace period, if that is shorter), for files stored one after the other to be one turn. */
+const KEEP_SLACK_MS = 3_600_000;
+/** How many files one turn keeps for good at most. */
+const KEEP_BATCH = 500;
 /** The start of a grace period. (0 says that the file was deleted, and a test's clock may start there.) */
 const since = (now: number) => Math.max(1, now);
 
@@ -552,6 +558,12 @@ type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
  */
 export type FileIds = "shared" | "unique";
 
+/**
+ * What the collector does with a stored file that no `v.file()` field names: "collect", deletes it after the grace period; "keep",
+ * leaves it until `ctx.storage.delete`, as Convex does. Uploads that failed, or that nobody finished, go either way.
+ */
+export type UnreferencedFiles = "collect" | "keep";
+
 export interface FileStoreOptions {
   /** This shard's name (`<kind>:<key>`): the object key prefix. */
   shard: () => string | null;
@@ -561,6 +573,8 @@ export interface FileStoreOptions {
   urlTtlSeconds?: number;
   /** `defineApp({ storage: { fileIds } })` (default "shared"). */
   fileIds?: FileIds;
+  /** `defineApp({ storage: { unreferenced } })` (default "collect"). */
+  unreferenced?: UnreferencedFiles;
   /** The most bytes of `v.blob()` bodies that may wait for their copy (default `BLOB_BACKLOG_BYTES`). Tests lower it. */
   blobBacklogBytes?: number;
   /** What waits for its copy, shared by the engine, which writes it, and the shard, which copies it. */
@@ -771,8 +785,7 @@ export class FileStore {
 
   /** Throws StorageError (retry later) while a GC turn is deleting the object behind `key`. */
   private notBeingDeleted(key: string): void {
-    if (this.isDeleting(key))
-      throw err("StorageError", "the object is being garbage collected; retry shortly");
+    if (this.isDeleting(key)) throw err("StorageError", OBJECT_BUSY);
   }
 
   /**
@@ -817,8 +830,8 @@ export class FileStore {
   /** The file for content that `same` has: `same` itself, or a new one (`fileIds: "unique"`, or `same` was deleted). */
   private again(same: FileRow, contentType: string | null, now: number): FileRow {
     if (this.options.fileIds === "unique" || same.zeroSince === 0) return this.insertReady({ ...same, contentType }, now);
-    // Whoever gets the id now has the whole grace period to name it in a document.
-    if (same.zeroSince !== null) this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ?, "updated_at" = ? WHERE "id" = ? AND "zero_since" IS NOT NULL`, since(now), now, same.id);
+    // Whoever gets the id now has the whole grace period to name it in a document. (Later than `created_at` in any case: `unregister`.)
+    if (same.zeroSince !== null) this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ?, "updated_at" = max(?, "created_at" + 1) WHERE "id" = ? AND "zero_since" IS NOT NULL`, since(now), now, same.id);
     return same;
   }
 
@@ -835,6 +848,14 @@ export class FileStore {
     if (same) return this.again(same, contentType, now);
     this.notBeingDeleted(key);
     return this.insertReady({ ...file, contentType, key }, now);
+  }
+
+  /**
+   * The object of a file that `register` has just made could not be written, and nobody was told its id: it is deleted. Not so a file
+   * that was there before, or that somebody else has got since (`again`).
+   */
+  unregister(id: string, now: number): void {
+    this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'ready' AND "refcount" = 0 AND "zero_since" > 0 AND "updated_at" = "created_at"`, now, id);
   }
 
   /** A new file whose object is there. */
@@ -908,7 +929,7 @@ export class FileStore {
     return new Set(rows.map((r) => String(r.v)));
   }
 
-  /** When the next GC turn is due (ms), or null when nothing is collectable. */
+  /** When the next GC turn is due (ms), or null when nothing is collectable (or to be kept: `keepDue`). */
   nextGcAt(): number | null {
     // Ordered seeks instead of a CASE over every unreferenced row: a turn that failed to delete its objects (retried a
     // minute later; `_files_deleting`), the oldest unreferenced pending upload (held `pendingHoldMs`) and the oldest
@@ -928,12 +949,27 @@ export class FileStore {
     const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
     const d = num(r?.d);
     const p = num(r?.p);
-    const gs = GC_STATE_LIST.map((_, i) => num(r?.[`g${i}`])).filter((x): x is number => x !== null);
-    const g = gs.length ? Math.min(...gs) : null;
+    // A stored file that "keep" is to keep has nothing that waits for it.
+    const slack = this.options.unreferenced === "keep" ? Math.min(this.graceMs, KEEP_SLACK_MS) : 0;
+    for (const [i, state] of GC_STATE_LIST.entries()) {
+      const g = num(r?.[`g${i}`]);
+      if (g !== null) at.push(g + this.graceMs + (state === "ready" && g > 0 ? slack : 0));
+    }
     if (d !== null) at.push(d + GC_RETRY_MS);
     if (p !== null) at.push(p + this.pendingHoldMs);
-    if (g !== null) at.push(g + this.graceMs);
     return at.length ? Math.min(...at) : null;
+  }
+
+  /**
+   * `unreferenced: "keep"`: the stored files whose grace period is over wait for the collector no more, for good: also once the app
+   * says "collect" again, as nobody was told that they would go. (`zero_since` is null, as for a file that an import brought
+   * and that no document names.) One that was deleted (`zero_since` = 0) goes on waiting. At most `KEEP_BATCH`, the oldest first. Returns how many stay.
+   */
+  keepDue(now: number): number {
+    return this.write(
+      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = NULL, "updated_at" = ? WHERE "id" IN (SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" = 'ready' AND "zero_since" > 0 AND "zero_since" <= ? ORDER BY "zero_since" LIMIT ${KEEP_BATCH}) RETURNING 1 AS x`,
+      now, now - this.graceMs,
+    ).length;
   }
 
   /**
@@ -942,13 +978,18 @@ export class FileStore {
    * turn are returned again.
    */
   gcBegin(now: number, limit = 100): Array<{ id: string; key: string; deleteObject: boolean }> {
+    const keep = this.options.unreferenced === "keep";
+    if (keep) this.keepDue(now);
     // Stale `deleting` rows (a turn that crashed or failed) are retried; fresh ones are claimed.
     this.write(`UPDATE ${q(FILES_TABLE)} SET "updated_at" = ? WHERE "state" = 'deleting' AND "updated_at" <= ?`, now, now - GC_RETRY_MS);
+    const due = (states: string) => `SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" IN ${states} AND "zero_since" <= ? AND ${FileStore.DUE_AT} <= ?`;
+    // (With "keep", of the ready ones those that were deleted: `keepDue` may have left some of the others for the next turn.)
+    const claim = keep ? `SELECT "id" FROM (${due(`('pending', 'failed')`)} UNION ALL SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" = 'ready' AND "zero_since" <= 0)` : due(GC_STATES);
     this.write(
       // Due rows: a `zero_since` range per state on `_files_gc_due`, bound by the shorter hold (every due row has
       // zero_since <= now - min(holds); the `pendingHoldMs` getter keeps it >= graceMs, so that is graceMs), then
       // DUE_AT, exact, for the pending uploads in that range still in their hold.
-      `UPDATE ${q(FILES_TABLE)} SET "state" = 'deleting', "updated_at" = ? WHERE "id" IN (SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" IN ${GC_STATES} AND "zero_since" <= ? AND ${FileStore.DUE_AT} <= ? LIMIT ?)`,
+      `UPDATE ${q(FILES_TABLE)} SET "state" = 'deleting', "updated_at" = ? WHERE "id" IN (${claim} LIMIT ?)`,
       now, now - Math.min(this.graceMs, this.pendingHoldMs), this.pendingHoldMs, this.graceMs, now, limit,
     );
     const rows = this.exec(

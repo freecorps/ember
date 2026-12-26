@@ -23,6 +23,7 @@ import {
   checkFilePart,
   EmberError,
   EMPTY_SHA256,
+  OBJECT_BUSY,
   ORPHAN_CLAIM_MS,
   emberObjectKey,
   equalText,
@@ -107,6 +108,8 @@ export interface FileRpc {
   blobRead(shard: string, id: string): Promise<StoredBody | null>;
   blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null>;
   fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>>;
+  /** The object of the file that `fileRegister` has just made could not be written (`FileStore.unregister`). */
+  fileUnregister(shard: string, id: string): Promise<FileResult<null>>;
   fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>>;
   fileDelete(shard: string, id: string): Promise<FileResult<null>>;
   /** Which of `keys` no row references; `claim`: with a tombstone each (`FileStore.orphans`). */
@@ -754,6 +757,9 @@ function unwrap<T>(r: FileResult<T>): T {
   throw Object.assign(new Error(r.message), { code: r.code });
 }
 
+/** How long `store` waits between its tries while the object of the same bytes is being deleted: 3.1 s in all. A turn that failed is retried after 60 s, which it does not wait for. */
+const BUSY_WAITS_MS = [100, 200, 400, 800, 1600];
+
 /** Best effort: the cleanup of a failed `store` must not hide its error. */
 async function dropUnreferenced(rpc: FileRpc, bucket: R2Bucket, shard: string, key: string): Promise<void> {
   try {
@@ -814,7 +820,14 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       if (wrote) head = await put();
       let r: FileResult<string>;
       try {
-        r = await rpc().fileRegister(shard, { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}) });
+        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}) };
+        r = await rpc().fileRegister(shard, info);
+        // The shard is deleting an earlier file of these bytes: soon over, and the object is written again below.
+        for (const ms of BUSY_WAITS_MS) {
+          if (r.ok || r.message !== OBJECT_BUSY) break;
+          await new Promise((done) => setTimeout(done, ms));
+          r = await rpc().fileRegister(shard, info);
+        }
       } catch (e) {
         if (wrote) await dropUnreferenced(rpc(), b, shard, key);
         throw e;
@@ -828,7 +841,16 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       // Also after writing it here: until the row exists nothing protects a fresh object either, and a deleter that
       // decided before this put (a GC retry of a stale tombstone, a sweep working from an older listing) may remove
       // it and drop its tombstone before `fileRegister` runs.
-      await ensureObject(b, key, put);
+      try {
+        await ensureObject(b, key, put);
+      } catch (e) {
+        // Else the shard would say that it has bytes that are nowhere, for good in an app that keeps its files.
+        await rpc()
+          .fileUnregister(shard, id)
+          .then(unwrap)
+          .catch((why: unknown) => console.error(`ember: files: ${id} has no object, and could not be deleted after a failed store: ${(why as Error).message}`));
+        throw e;
+      }
       return id;
     },
     generateUploadUrl: async (opts) => unwrap(await rpc().fileGenerateUpload(shard, opts ?? {})),
