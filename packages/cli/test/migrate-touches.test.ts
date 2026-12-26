@@ -846,6 +846,8 @@ async function queue(ctx: Own, job: { shelf: string; id: string }) { await enque
     ["another key is marked", queued({ more: QUEUE.replace("run.queued.add(key)", "run.queued.add(job.id)") })],
     ["it is marked with no word of whether it was", queued({ more: QUEUE.replace("if (run.sorted) return;\n", "") })],
     ["one that finds it marked does something else", queued({ more: QUEUE.replace("if (run.sorted) return;", 'if (run.sorted) return void (await db.insert("sorts", { name: job.shelf }));') })],
+    ["one that finds it marked gives something else back", queued({ more: QUEUE.replace("if (run.sorted) return;", "if (run.sorted) return null;") })],
+    ["the mark goes by something else", queued({ more: QUEUE.replace("run.sorted = true;", "if (job.id) run.sorted = true;") })],
     ["there is an `else`", queued({ more: BY_BLOCK.replace(/\{ name: "all" \}\); \}/, '{ name: "all" }); } else await db.insert("sorts", { name: job.shelf });') })],
     ["the flag is taken back", queued({ more: QUEUE.replace("run.sorted = true;", "run.sorted = true; run.sorted = false;") })],
     ["the `Set` is emptied", queued({ more: QUEUE.replace("if (run.sorted)", "run.queued.clear(); if (run.sorted)") })],

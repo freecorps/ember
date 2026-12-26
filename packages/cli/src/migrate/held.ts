@@ -15,6 +15,7 @@ import ts from "typescript";
 import { forEachDirect, inType, isAsync, isFnNode, isForOver, isNone, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable, dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
+import { isMerge } from "./claims.ts";
 import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
 import type { Claims } from "./touches.ts";
 
@@ -80,8 +81,8 @@ export interface RunAll {
   filled: Set<ts.VariableDeclaration>;
   /** The `catch` that may tell the order apart (what still ran in Convex, and which error came first): for a person to read. */
   review?: ts.Node;
-  /** Where an element asks whether something is done in this transaction, and marks it as done: for the same item. */
-  once?: ts.Node;
+  /** Where an element asks whether something is done in this transaction, and marks it as done, or merges what is there: for the same item. */
+  once?: readonly ts.Node[];
 }
 /** `const reads: Promise<Row>[] = []; if (a) reads.push(one(ctx)); reads.push(two(ctx)); await Promise.all(reads);` */
 export interface Filled {
@@ -1452,8 +1453,8 @@ export class Held {
       if (claims.size) {
         const by = this.asksCtx(c, claims);
         const at = [...claims][0]!;
-        if (by) return `an element marks on the ctx what it does once (\`${norm(at, 40)}\`, ${this.a.where(at)}), and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx in another way: in Convex the ones still running had not marked theirs yet`;
-        plan.once ??= at;
+        if (by) return `an element ${isMerge(at) ? "merges on the ctx what it puts there" : "marks on the ctx what it does once"} (\`${norm(at, 40)}\`, ${this.a.where(at)}), and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx in another way: in Convex the ones still running had not marked theirs yet`;
+        plan.once ??= [...claims];
       }
       if (adds || claims.size) plan.review ??= c.node;
       const next = steps && !plan.review ? c.after().reduce((e, x) => merge(e, x ? this.total(x) : { reads: new Set(["*"]), writes: new Set(["*"]) }), noEffects()) : undefined;

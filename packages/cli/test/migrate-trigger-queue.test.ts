@@ -228,6 +228,75 @@ const TELLS = (all: string, after = "") => `export const add = own({ args: { id:
   return failed;
 } });
 `;
+/** The same with a `Map` of what waits for the end of the mutation, by key: what comes again for a key is merged in it. */
+const WAITS = `type Input = { shelf?: string; table: Kept; id: string; scope?: "self" | "full" };
+interface Run { queued: Set<string>; started: boolean; waiting?: Map<string, Input> }
+type Own = MutationCtx & { innerDb: MutationCtx["db"]; run: Run };
+const wider = (a: Input["scope"], b: Input["scope"]) => (a === "full" || b === "full" ? "full" : "self");
+function defer(run: Run, input: Input) {
+  if (!run.waiting) return false;
+  const key = \`\${input.table}:\${input.id}\`;
+  const before = run.waiting.get(key);
+  if (!before) { run.waiting.set(key, { ...input, scope: input.scope ?? "full" }); return true; }
+  run.waiting.set(key, { ...before, shelf: input.shelf ?? before.shelf, scope: wider(before.scope, input.scope) });
+  return true;
+}
+async function enqueue(db: MutationCtx["db"], scheduler: MutationCtx["scheduler"], input: Input, run?: Run) {
+  if (run && defer(run, input)) return null;
+  const of = \`\${input.table}:\${input.id}\`;
+  if (run?.queued.has(of)) return null;
+  run?.queued.add(of);
+  await db.insert("jobs", { shelf: input.shelf as Id<"shelves">, of });
+  if (run?.started) return null;
+  if (run) run.started = true;
+  await scheduler.runAfter(0, sort, {});
+  return null;
+}
+async function queue(ctx: Own, input: Input) { await enqueue(ctx.innerDb, ctx.scheduler, input, ctx.run); }
+`;
+const EACH_WAITS = EACH.replace("{ shelf: row.shelf, of: \`${table}:${change.id}\` }", '{ shelf: row.shelf, table, id: change.id, scope: "self" }');
+const WORK_WAITS = `const work = customMutation(mutation, { args: {}, input: async (ctx) => { const run: Run = { queued: new Set<string>(), started: false, waiting: new Map() }; return { ctx: triggers.wrapDB({ ...ctx, run }), args: {}, onSuccess: async () => { const items = Array.from(run.waiting?.values() ?? []); for (let i = 0; i < items.length; i += 100) await ctx.scheduler.runAfter(0, sort, { items: items.slice(i, i + 100) }); } }; } });\n`;
+const waits = (queue = WAITS, more: Parameters<typeof shop>[0] = {}) => shop({ queue, each: EACH_WAITS, work: WORK_WAITS, ...more });
+const AGAIN = `export const again = mutation({ args: { shelf: v.optional(v.string()), table: v.union(v.literal("books"), v.literal("loans")), id: v.string() }, handler: async (ctx, args) => { await enqueue(ctx.db, ctx.scheduler, args); } });\n`;
+describe("a `Promise.all` of writes whose triggers merge by a key what waits, in a `Map` on the ctx", () => {
+  it.each<[string, string]>([
+    ["", waits()],
+    [", where something else is given to the same helper", waits() + AGAIN],
+    [", where the code after the `catch` writes such a row too", waits(WAITS, { after: 'await ctx.db.insert("books", { shelf, name: "last" });' })],
+  ])("converts, for a person to read%s", async (_, b) => {
+    const { why, review, converts } = await add(b, PROXIES);
+    expect(why).toBe("");
+    expect(converts).toBe(true);
+    expect(review).toMatch(/and with what is done once done by them \(`if \(run\?\.queued\.has\(of\)\) return null;`, b\.ts:\d+\), and with what is merged by a key merged by them \(`if \(!before\) \{ run\.waiting\.set\(key.*, b\.ts:\d+\)$/);
+  }, 60_000);
+
+  it.each<[string, string]>([
+    ["does something else for one that is there", waits(WAITS.replace("scope: wider(before.scope, input.scope) });\n  return true;", "scope: wider(before.scope, input.scope) });\n  return false;"))],
+    ["keeps the one that is there", waits(WAITS.replace("shelf: input.shelf ?? before.shelf,", "shelf: (LOG.last = before).shelf,").replace("function defer", "const LOG: { last?: Input } = {};\nfunction defer"))],
+    ["puts it under another key", waits(WAITS.replace("run.waiting.set(key, { ...before,", "run.waiting.set(input.id, { ...before,"))],
+    ["puts it there without asking", waits(WAITS.replace("  if (!before) {", "  run.waiting.set(input.id, input);\n  if (!before) {"))],
+    ["takes one out", waits(WAITS.replace("  const before =", "  run.waiting.delete(input.id);\n  const before ="))],
+    ["is given a part of the row that may be an object", waits(WAITS.replace("shelf?: string;", "shelf?: unknown;"))],
+    ["is given a copy of the row", waits(WAITS, { each: EACH_WAITS.replace('{ shelf: row.shelf, table, id: change.id, scope: "self" }', '{ ...row, table, id: change.id, scope: "self" } as unknown as Input') })],
+    ["is given the row", waits(WAITS.replace("id: string; scope", "id: string; of?: object; scope"), { each: EACH_WAITS.replace("table, id: change.id", "table, of: row, id: change.id") })],
+  ])("stays async where the helper %s", async (_, b) => {
+    const { why, converts } = await add(b, PROXIES);
+    expect(why).toMatch(/an element changes/);
+    expect(converts).toBe(false);
+  }, 60_000);
+
+  it.each<[string, string]>([
+    ["asks how many wait", "if (ctx.run.waiting?.size) await ctx.db.patch(shelf, { isOpen: true });"],
+    ["asks for one of them", "if (ctx.run.waiting?.get(names[0]!)) await ctx.db.patch(shelf, { isOpen: true });"],
+    ["puts one there", 'ctx.run.waiting?.set("a", { table: "books", id: "a" });'],
+    ["goes over them", "for (const x of ctx.run.waiting?.values() ?? []) await ctx.db.patch(shelf, { isOpen: x.scope === \"full\" });"],
+  ])("stays async where the code after the `catch` %s", async (_, after) => {
+    const { why, converts } = await add(waits(WAITS, { after }), PROXIES);
+    expect(why).toMatch(/may read what is on the ctx in another way/);
+    expect(converts).toBe(false);
+  }, 60_000);
+});
+
 describe("such triggers, as they were written and converted", () => {
   it.each<[string, string, unknown]>([
     ["all the writes are made", TELLS('["a", "none", "a"]'), ""],

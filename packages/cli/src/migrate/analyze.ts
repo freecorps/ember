@@ -21,6 +21,7 @@ import { Callers } from "./callers.ts";
 import { HandedOut } from "./handed-out.ts";
 import { RunBy } from "./run-by.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
+import { isMerge } from "./claims.ts";
 import { ComponentCalls } from "./component-calls.ts";
 import { Total } from "./total.ts";
 import { inOrder } from "./type-order.ts";
@@ -3839,9 +3840,10 @@ export class Analysis {
   /** What is checked when it runs, by the function it is in (the outermost one). */
   private readonly checks = new Map<Candidate, ts.Node[]>();
 
-  /** What an element does once in the transaction, by a mark on the ctx: in Convex the code after the `catch` may have done it in its place. */
+  /** What an element does once in the transaction, by a mark on the ctx, or merges there: in Convex the code after the `catch` may have done it before. */
   private doneOnce(plan: RunAll): string {
-    return plan.once ? `, and with what is done once done by them (\`${norm(plan.once, 40)}\`, ${this.where(plan.once)})` : "";
+    const say = (what: string, by: ts.Node | undefined): string => (by ? `, and with what is ${what} by them (\`${norm(by, 40)}\`, ${this.where(by)})` : "");
+    return say("done once done", plan.once?.find((by) => !isMerge(by))) + say("merged by a key merged", plan.once?.find(isMerge));
   }
   /** `runAll([() => a(ctx), ...xs.map((x) => () => b(ctx, x))])`: each element waits for its turn. */
   private runAllEdits(plan: RunAll, e: Edits): void {

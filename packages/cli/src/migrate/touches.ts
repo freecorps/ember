@@ -1485,9 +1485,10 @@ export class Database {
     for (const [d, how] of next) {
       const f = typeof d === "string" ? undefined : ts.isParameter(d) ? d.parent : d;
       const body = f && isRuns(f) ? f.body : undefined;
-      if (!f || !body || body === n || !seen.has(body) || done.get(d) === how || done.get(d) === "") continue;
-      done.set(d, how);
+      if (!f || !body || body === n || !seen.has(body)) continue;
       if (!this.isIn(n, f)) changes.delete(d);
+      if (done.get(d) === how || done.get(d) === "") continue; // (told already, of what another call of `f` gives)
+      done.set(d, how);
       const to = new Map<Held, string>();
       const calls = callsOf.get(f) ?? [];
       if (!calls.length) to.set("any", "");
@@ -3645,7 +3646,7 @@ export class Database {
         return void own.changes.set("any", "");
       }
       const isAlone = ts.isExpressionStatement(outerOf(x).parent);
-      this.changes(on, undefined, isAlone && name === "add" && this.isSet(on) ? (isClaim(x) ? CLAIM : "add") : isAlone && name === "push" && this.isArray(on) ? "push" : "", own, n);
+      this.changes(on, undefined, isAlone && name === "set" && isClaim(x) ? CLAIM : isAlone && name === "add" && this.isSet(on) ? (isClaim(x) ? CLAIM : "add") : isAlone && name === "push" && this.isArray(on) ? "push" : "", own, n);
       return;
     }
     if (ts.isPropertyAccessExpression(callee) && PURE.has(name) && this.isQuery(callee.expression)) return; // (`q.withIndex(...)`)
@@ -3813,6 +3814,7 @@ export class Database {
       }
       if (ts.isConditionalExpression(p)) return p.condition === e ? undefined : flow(p);
       if (ts.isSpreadAssignment(p) && this.isOfTexts(e as ts.Expression)) return; // (a copy has nothing of it that can be changed)
+      if (ts.isPropertyAssignment(p) && this.isTextThere(e as ts.Expression)) return;
       if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isSpreadAssignment(p)) return flow(p.parent);
       if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isAwaitExpression(p)) return flow(p);
       if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === e)) all.back.push(e as ts.Expression);
@@ -3878,6 +3880,16 @@ export class Database {
     };
     const from = ts.isVariableDeclaration(d) ? this.valuesIn(d) : ts.isParameter(d) && !d.initializer ? this.callsOf(d)?.map((c) => c.x) : undefined;
     return !!from?.length && from.every(isWritten);
+  }
+  /**
+   * `{ shelf: row.shelf }`, given for a `{ shelf?: string }`: a member of a row that has no type is what the type it is put under
+   * says it is, as in `isOfTexts`. Then the object has nothing of the row, whatever else its function is given by others.
+   */
+  private isTextThere(e: ts.Expression): boolean {
+    const m = skipOuter(e);
+    if (!ts.isPropertyAccessExpression(m) || ["newDoc", "oldDoc"].includes(m.name.text) || !(this.a.checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any)) return false;
+    const t = this.a.checker.getContextualType(e);
+    return !!t && this.parts(t).every(isValue);
   }
   /** A list of texts, an object of numbers: nothing that is put in it can be changed there. */
   private isFlat(t: ts.Type): boolean {
