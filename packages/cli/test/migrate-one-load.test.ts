@@ -77,6 +77,13 @@ const TOLD = `${NEW}return await Promise.all([told(ctx, notes, id), told(ctx, no
 const told = (now: string) => `async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: number = ${now}) { return await later(ctx, notes, id, at > 9 ? "l" : "pt"); }\n`;
 const UNKNOWN = /`unit` is not in its key, and is not known to be the same for all who ask/;
 
+/** Asks the cache that it is given, or one of its own; `g` does it without one, for something else. */
+const EACH = `function newNotes(): Notes { return { said: new Map() }; }
+async function each(ctx: QueryCtx, id: TankId, unit: string, given: { notes?: Notes } = {}) { const notes = given.notes ?? newNotes(); return await later(ctx, notes, id, unit); }
+export const g = query({ handler: async (ctx: QueryCtx, { id }: { id: TankId }) => await each(ctx, id, "cl") });
+`;
+const GIVEN = (cache: string, other: string) => `${cache} return await Promise.all([each(ctx, id, "l", { notes }), each(ctx, id, ${other}, { notes })]);`;
+
 /** `[what, the handler, what is declared beside it]` */
 const SAME: Array<[what: string, body: string, more?: string]> = [
   ["a literal", pair('"l"', '"l"')],
@@ -115,6 +122,8 @@ const SAME: Array<[what: string, body: string, more?: string]> = [
   ["two maps of one object, that one function asks", CARDS("const by = two();"), TWO],
   ["two maps of one object, that is given or made", `const by = two(); return [await Promise.all(ids.map((x) => card(ctx, x, { by, waits: x === id }))), await card(ctx, id)];`, TWO],
   ["two maps of one object, that a factory has", `const cards = cardsOf(ctx); return await cards.all([...ids, ...ids]);`, `${TWO}function cardsOf(ctx: QueryCtx) { const by = two(); return { one: async (id: TankId) => await card(ctx, id, { by }), all: async (ids: TankId[]) => await Promise.all(ids.map((x, i) => card(ctx, x, { by, waits: !i }))) }; }\n`],
+  ["a cache that is given or made, by a function that others call without one", GIVEN("const notes = newNotes();", '"l"'), EACH],
+  ["a cache that is given or made, where a constant may have none", GIVEN("const notes = ids.length > 1 ? newNotes() : undefined;", '"l"'), EACH],
 ];
 /** `[what, the handler, what the item says, what is declared beside it]` */
 const OTHER: Array<[what: string, body: string, says: RegExp, more?: string]> = [
@@ -155,6 +164,9 @@ export const act = action({ handler: async (ctx, { id }: { id: string }) => { aw
   ["one map that is put there by `Object.assign`", CARDS("const by = two(); Object.assign(by, { full: by.kept });"), /`Object\.assign\(by/, TWO],
   ["two maps that some have the other way round", `const by = two(); const back: Two = { kept: by.full, full: by.kept }; return await Promise.all([...ids.map((x) => card(ctx, x, { by, waits: true })), ...ids.map((x) => card(ctx, x, { by: back }))]);`, /`load` is not in its key, and is not the same for all who ask/, TWO],
   ["one map, asked for two things", CARDS("const by = two();"), /`load` is not in its key, and is not the same for all who ask/, TWO.replace("once(by.full", "once(by.kept")],
+  ["a cache that is given or made, asked for two things", GIVEN("const notes = newNotes();", '"pt"'), /`unit` is not in its key, and is not the same/, EACH],
+  ["a cache that is given or made, where a variable may have none", GIVEN("let notes: Notes | undefined; if (ids.length > 1) notes = newNotes();", '"pt"'), /`unit` is not in its key, and is not the same/, EACH],
+  ["a cache that is given or made, where a constant may have none", GIVEN("const notes = ids.length > 1 ? newNotes() : undefined;", '"pt"'), /`unit` is not in its key, and is not the same/, EACH],
   // One that asks for what it does not load.
   ["one that asks whether it is there", `${NEW}${LOOK("const known = notes.said.get(id); return known ? await known : \"not yet\";")}`, /`notes\.said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
   ["one that asks by `has`", `${NEW}${LOOK("if (notes.said.has(id)) return await notes.said.get(id)!; return \"not yet\";")}`, /`notes\.said\.has\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],

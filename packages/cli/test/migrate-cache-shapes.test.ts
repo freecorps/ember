@@ -1487,11 +1487,16 @@ ${f("const trip: Trip = { lengths: new Map() }; const out: unknown[] = []; for (
   ])("%s: stays", (_, source) => {
     stays(source, ANYTHING, TYPED);
   });
+  const KEEPS = `const wrap = <R extends object>(of: R): R => new Proxy(of, { get(to, key) { const has = Reflect.get(to, key) as unknown; if (key === "at" && typeof has === "object" && has !== null) { kept ??= wrap(has); return kept; } return has; } });`;
   it.each<[string, string, string?]>([
     // (By the type of a row it is no `Proxy` of anything.)
     ["a row, whose `get` counts, and the count is read there", 'const row = await ctx.db.get(id); const seen = { n: 0 }; const at = new Proxy(row!, { get(to, key) { seen.n++; return Reflect.get(to, key); } }); const name = async () => { await ctx.db.get(id); return at.name; }; const count = async () => { await ctx.db.get(id); await ctx.db.get(id); return seen.n; }; return await Promise.all([count(), name()]);'],
     ["an object, which is changed through it", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); at.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return box.n; }; return await Promise.all([see(), put()]);"],
     ["an object, which one changes that is read through it", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); box.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return at.n; }; return await Promise.all([see(), put()]);"],
+    ["an object, of which one takes a text", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); box.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return JSON.stringify(at); }; return await Promise.all([see(), put()]);"],
+    // (Who reads `at` first keeps what is there then.)
+    ["an object, of which one member has a `Proxy` that is kept, and is set again", `const box = { at: { n: 0 } }; let kept: object | undefined; ${KEEPS} const all = wrap(box); const put = async () => { await ctx.db.get(id); box.at = { n: 1 }; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return all.at.n; }; return await Promise.all([see(), put()]);`],
+    ["an object, of which one member has a `Proxy` that is kept, and is set through it", `const box = { at: { n: 0 } }; let kept: object | undefined; ${KEEPS} const all = wrap(box); const put = async () => { await ctx.db.get(id); all.at = { n: 1 }; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return all.at.n; }; return await Promise.all([see(), put()]);`],
   ])("over %s: stays", (_, body) => {
     stays(f(body, "query"), /one reads or changes what the other writes/, TYPED);
   });
