@@ -1,9 +1,10 @@
 // `t.run` of `@freecorps/ember-testing/convex-test` (#242): one transaction whatever its callback awaits, as convex-test's,
 // with `ctx.storage.store` and `get` in it. The app is a gym: classes, bookings, posters.
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   actionGeneric as action,
   anyApi,
+  defineApp,
   defineSchema,
   defineShard,
   defineTable,
@@ -353,10 +354,80 @@ it("a file of a run that fails is gone, and one the run deletes is back when it 
   expect((await t.fetch(link)).status).toBe(404);
 });
 
-it("the same bytes stored twice are one file, as in production", async () => {
-  const t = start();
-  const [a, b] = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["x"])), await ctx.storage.store(new Blob(["x"]))]);
-  expect(a).toBe(b);
+const fileWarnings = async (rule: "fileIds" | "unreferenced", fn: () => Promise<void>) => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await fn();
+    return warn.mock.calls.map(String).filter((x) => x.includes(rule)).length;
+  } finally {
+    warn.mockRestore();
+  }
+};
+
+describe("a stored file that no v.file() names", () => {
+  /** Whether it is there a day later. */
+  const stays = async (t: ReturnType<typeof start>) => {
+    const [id, other] = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["a"])), await ctx.storage.store(new Blob(["b"]))]);
+    vi.setSystemTime(Date.now() + 25 * 3_600_000);
+    // (The shard's collector has its turn.)
+    await t.run(async (ctx) => ctx.storage.delete(other!));
+    return t.run(async (ctx) => [(await ctx.storage.get(id!)) !== null, (await ctx.storage.get(other!)) !== null]);
+  };
+
+  it("stays, as in Convex; the console says once what production does", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect(await fileWarnings("unreferenced", async () => {
+      const t = start();
+      expect(await stays(t)).toEqual([true, false]);
+      expect(await stays(t)).toEqual([true, false]);
+    })).toBe(1);
+    // An app that says something else of files says nothing of this.
+    expect(await fileWarnings("unreferenced", async () => {
+      const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { fileIds: "shared" } }) });
+      open.push(t);
+      expect(await stays(t)).toEqual([true, false]);
+    })).toBe(1);
+  });
+
+  it("does what the app says, without a word", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect(await fileWarnings("unreferenced", async () => {
+      for (const unreferenced of ["keep", "collect"] as const) {
+        const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { unreferenced } }) });
+        open.push(t);
+        expect(await stays(t)).toEqual([unreferenced === "keep", false]);
+      }
+    })).toBe(0);
+  });
+});
+
+describe("the same bytes stored twice", () => {
+  const twice = async (t: ReturnType<typeof start>) => {
+    const ids = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["x"], { type: "image/png" })), await ctx.storage.store(new Blob(["x"], { type: "text/plain" }))]);
+    return { ids, same: ids[0] === ids[1] };
+  };
+
+  it("are two files, as in Convex: each with its type, and one stays when the other goes; the console says once what production does", async () => {
+    expect(await fileWarnings("fileIds", async () => {
+      const t = start();
+      const { ids: [a, b], same } = await twice(t);
+      expect(same).toBe(false);
+      expect(await t.run(async (ctx) => [(await ctx.storage.get(a!))!.type, (await ctx.storage.get(b!))!.type])).toEqual(["image/png", "text/plain"]);
+      await t.run(async (ctx) => ctx.storage.delete(a!));
+      expect(await t.run(async (ctx) => [await ctx.storage.get(a!), await (await ctx.storage.get(b!))!.text()])).toEqual([null, "x"]);
+      await twice(t);
+    })).toBe(1);
+  });
+
+  it("are what the app says, without a word", async () => {
+    expect(await fileWarnings("fileIds", async () => {
+      for (const fileIds of ["unique", "shared"] as const) {
+        const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { fileIds } }) });
+        open.push(t);
+        expect((await twice(t)).same).toBe(fileIds === "shared");
+      }
+    })).toBe(0);
+  });
 });
 
 it("emberTest's own t.run is as before: what follows the first await is after the commit", async () => {

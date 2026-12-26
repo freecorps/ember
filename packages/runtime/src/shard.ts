@@ -106,6 +106,7 @@ import {
   DEFAULT_CREATE_ENGINE,
   blobGraceOf,
   compactFormatOf,
+  fileRulesOf,
   filesGraceOf,
   indexBuildBudgetOf,
   SYSTEM,
@@ -1433,6 +1434,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       signer: fileSignerFromEnv(env, this.cfg.basePath),
       ...(filesGrace !== undefined ? { gcGraceMs: filesGrace } : {}),
       ...(this.cfg.files?.urlTtlSeconds !== undefined ? { urlTtlSeconds: this.cfg.files.urlTtlSeconds } : {}),
+      ...fileRulesOf(this.cfg),
       onWrite: () => {
         this.nextFilesAt = undefined;
         this.blobs.changed();
@@ -7944,8 +7946,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * File GC (PLAN §7): rows unreferenced for the grace period are claimed (`deleting`), their objects deleted from
-   * R2 unless another live row shares the key, then the rows go. A failed delete is retried a minute later.
+   * File GC (PLAN §7): rows unreferenced for the grace period are claimed (`deleting`; not the stored files of an app that keeps
+   * them), their objects deleted from R2 unless another live row shares the key, then the rows go. A failed delete is retried a minute later.
    */
   private async filesGc(): Promise<number> {
     const due = this.files.nextGcAt();
@@ -10342,8 +10344,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.fileOp(shard, () => this.files.markFailed(id, Date.now()), false, false, () => true);
   }
 
+  /** The uploads that wait for the object at `key`. */
   async filesByKey(shard: string, key: string): Promise<FileRow[]> {
-    const r = this.fileOp(shard, () => this.files.byKey(key), false, true);
+    const r = this.fileOp(shard, () => this.files.pendingAt(key), false, true);
     return r.ok ? r.value : [];
   }
 
@@ -10378,8 +10381,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r.value;
   }
 
-  async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null }): Promise<FileResult<string>> {
+  async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>> {
     return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
+  }
+
+  async fileUnregister(shard: string, id: string): Promise<FileResult<null>> {
+    return this.fileOp(shard, () => (this.files.unregister(id, Date.now()), null), false, false, () => true);
   }
 
   async fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>> {
@@ -10572,6 +10579,7 @@ export const SHARD_ENTRY_POINTS = [
   "blobOrphans",
   "fileRegister",
   "fileGenerateUpload",
+  "fileUnregister",
   "fileOrphans",
   "fileStuck",
   "fileStuckCollect",

@@ -1104,6 +1104,11 @@ async function importFiles(
     save();
   }
   log(`_storage: ${f.entries} entries, ${f.imported} imported, ${f.skipped} not referenced (skipped), ${f.missingBytes} without bytes`);
+  if (f.skipped) {
+    const text = `${f.skipped} file(s) of the snapshot were not imported: no v.file() field names them, and \`route("_storage", doc)\` of import.config gives no shard. Where the app has their ids in a string, or outside of the database, return their shard there`;
+    report.warnings.push(text);
+    log(`warning: ${text}`);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ verify

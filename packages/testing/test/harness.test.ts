@@ -116,6 +116,7 @@ describe("ctx.storage in actions and HTTP actions", () => {
       args: { size: v.number(), sha256: v.string() },
       handler: async (ctx, { size, sha256 }) => ctx.storage.generateUploadUrl({ contentType: "text/plain", size, sha256 }),
     }),
+    ticket: mutation({ args: { sha256: v.string() }, handler: (ctx, { sha256 }) => ctx.storage.generateUploadUrl({ sha256 }).storageId }),
     uploadBare: action({ handler: async (ctx) => ctx.storage.generateUploadUrl() }),
     attach: mutation({ args: { name: v.string(), file: v.file() }, handler: (ctx, a) => ctx.db.insert("docs", a) }),
     /** The mutation side sees the same `_files`. */
@@ -199,6 +200,34 @@ describe("ctx.storage in actions and HTTP actions", () => {
     await t.advance(2 * 3600_000);
     expect(await t.action(api.files.meta, { id: lost })).toBeNull();
     expect(await t.action(api.files.read, { id: kept })).toMatchObject({ text: "kept" });
+  });
+
+  it("the same bytes again: an id for each where the app says so, in mutations too, and never the type of another file", async () => {
+    for (const fileIds of ["unique", "shared"] as const) {
+      using t = emberTest({ schema, modules: { files }, app: defineApp({ storage: { fileIds } }) });
+      const first = await t.action(api.files.store, { text: "same", contentType: "image/png" });
+      const { sha256 } = (await t.action(api.files.meta, { id: first }))!;
+      const ids = [await t.action(api.files.store, { text: "same" }), await t.mutation(api.files.ticket, { sha256: sha256! })];
+      expect(new Set([first, ...ids]).size).toBe(fileIds === "unique" ? 3 : 1);
+      for (const id of ids) expect(await t.action(api.files.meta, { id })).toMatchObject({ state: "ready", contentType: fileIds === "unique" ? "application/octet-stream" : "image/png" });
+    }
+  });
+
+  it("a test that starts at 0: a stored file is there until it is deleted", async () => {
+    using t = emberTest({ schema, modules: { files }, now: 0 });
+    const id = await t.action(api.files.store, { text: "early" });
+    await t.advance(1000);
+    expect(await t.action(api.files.store, { text: "early" })).toBe(id);
+  });
+
+  it("the file GC leaves what no document names where the app keeps it, and takes what was deleted", async () => {
+    using t = emberTest({ schema, modules: { files }, app: defineApp({ storage: { unreferenced: "keep" } }) });
+    const [kept, gone] = [await t.action(api.files.store, { text: "kept" }), await t.action(api.files.store, { text: "gone" })];
+    await t.advance(40 * 24 * 3600_000);
+    await t.action(api.files.remove, { id: gone });
+    await t.advance(1);
+    expect(await t.action(api.files.read, { id: kept })).toMatchObject({ text: "kept" });
+    expect(await t.action(api.files.meta, { id: gone })).toBeNull();
   });
 
   it("getUrl gives a signed URL that t.fetch serves, until it expires", async () => {

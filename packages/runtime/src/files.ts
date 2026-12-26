@@ -23,6 +23,7 @@ import {
   checkFilePart,
   EmberError,
   EMPTY_SHA256,
+  OBJECT_BUSY,
   ORPHAN_CLAIM_MS,
   emberObjectKey,
   equalText,
@@ -99,13 +100,16 @@ export interface FileRpc {
   fileUploadTarget(shard: string, id: string, token: string | null): Promise<FileResult<FileRow>>;
   fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }): Promise<FileResult<FileRow>>;
   fileFail(shard: string, id: string): Promise<void>;
+  /** The pending ones. */
   filesByKey(shard: string, key: string): Promise<FileRow[]>;
   fileMeta(shard: string, id: string): Promise<FileRow | null>;
   fileUrl(shard: string, id: string, opts: GetUrlOptions): Promise<string | null>;
   /** A body of a `v.blob()` field, with its bytes when the shard has them. Null: no such body. */
   blobRead(shard: string, id: string): Promise<StoredBody | null>;
   blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null>;
-  fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null }): Promise<FileResult<string>>;
+  fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>>;
+  /** The object of the file that `fileRegister` has just made could not be written (`FileStore.unregister`). */
+  fileUnregister(shard: string, id: string): Promise<FileResult<null>>;
   fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>>;
   fileDelete(shard: string, id: string): Promise<FileResult<null>>;
   /** Which of `keys` no row references; `claim`: with a tombstone each (`FileStore.orphans`). */
@@ -250,6 +254,11 @@ export async function confirmUpload(bucket: R2Bucket, rpc: FileRpc, shard: strin
   return again.ok && again.value.state === "ready" ? { ok: true, file: metaOf(again.value) } : r;
 }
 
+const notPending = (r: FileRow): ConfirmResult => ({ ok: false, status: 409, code: "upload_failed", message: `upload ${r.id} is ${r.state}` });
+
+/** Whether the object at a content-addressed key is that content, as far as R2 knows (one written without a checksum is taken at its key's word). */
+const holds = (head: R2Object | null, sha: string): head is R2Object => !!head && (checksumHex(head) ?? sha) === sha;
+
 /** `t/` uploads up to this size are read once into memory (hash and copy from the same bytes: one R2 read, not two). */
 const SMALL_UPLOAD = 4 * 1024 * 1024;
 
@@ -275,7 +284,7 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
     }
     return { ok: true, file: metaOf(row) };
   }
-  if (row.state !== "pending") return { ok: false, status: 409, code: "upload_failed", message: `upload ${id} is ${row.state}` };
+  if (row.state !== "pending") return notPending(row);
   const head = await bucket.head(row.key);
   if (!head) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
   const kind = parseFileKey(row.key)?.kind;
@@ -292,7 +301,8 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
     const sha = checksumHex(head) ?? (await hashObject(bucket, row.key));
     if (sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
     const r = await rpc.fileReady(shard, id, { size: head.size, etag: head.etag, ...contentType });
-    return r.ok ? { ok: true, file: metaOf(r.value) } : { ok: false, status: 503, code: r.code, message: r.message };
+    if (!r.ok) return { ok: false, status: 503, code: r.code, message: r.message };
+    return r.value.state === "ready" ? { ok: true, file: metaOf(r.value) } : notPending(r.value);
   }
   // R2's own checksum when the upload carried one; else a small object is read once (hashed and copied from memory).
   let sha = checksumHex(head);
@@ -312,7 +322,8 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   if (row.sha256 && sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
   const final = fileKey(shard, sha);
   let target = await bucket.head(final);
-  if (!target) {
+  const wrote = !holds(target, sha);
+  if (wrote) {
     if (bytes) target = await bucket.put(final, bytes, { httpMetadata: head.httpMetadata ?? {}, sha256: sha });
     else {
       const src = await bucket.get(row.key);
@@ -322,6 +333,11 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   }
   const r = await rpc.fileReady(shard, id, { size: head.size, etag: target?.etag ?? head.etag, sha256: sha, key: final, ...contentType });
   if (!r.ok) return { ok: false, status: 503, code: r.code, message: r.message };
+  if (r.value.state !== "ready") {
+    // The upload ended meanwhile (an abort): its row does not name the copy made above.
+    if (wrote) await dropUnreferenced(rpc, bucket, shard, final);
+    return notPending(r.value);
+  }
   // The `final` object seen above may have been an orphan that a GC turn or the orphan sweep deleted before the row
   // existed (`fileReady` is refused only while their tombstone is there). The row protects it from now on: copy again.
   // Also when this call wrote `final` itself: a deleter that decided before the put (see `store`) may have removed it.
@@ -611,7 +627,7 @@ export async function handleR2Event(msg: R2EventMessage, deps: StorageDeps): Pro
   const shard = deps.checkShard(parsed.shard);
   if (!shard) return { confirmed };
   const rpc = deps.rpc(shard);
-  const rows = (await rpc.filesByKey(shard, msg.object.key)).filter((r) => r.state === "pending");
+  const rows = await rpc.filesByKey(shard, msg.object.key);
   for (const row of rows) {
     const r = await confirmUpload(bucket, rpc, shard, row.id, null, row);
     if (r.ok) confirmed.push(row.id);
@@ -741,6 +757,9 @@ function unwrap<T>(r: FileResult<T>): T {
   throw Object.assign(new Error(r.message), { code: r.code });
 }
 
+/** How long `store` waits between its tries while the object of the same bytes is being deleted: 3.1 s in all. A turn that failed is retried after 60 s, which it does not wait for. */
+const BUSY_WAITS_MS = [100, 200, 400, 800, 1600];
+
 /** Best effort: the cleanup of a failed `store` must not hide its error. */
 async function dropUnreferenced(rpc: FileRpc, bucket: R2Bucket, shard: string, key: string): Promise<void> {
   try {
@@ -796,11 +815,19 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       const b = bucket();
       const put = () => b.put(key, bytes, { httpMetadata: { contentType: contentType ?? "application/octet-stream" }, sha256: sha });
       let head = await b.head(key);
-      const wrote = !head;
-      if (!head) head = await put();
+      const wrote = !holds(head, sha);
+      const there = head?.httpMetadata?.contentType;
+      if (wrote) head = await put();
       let r: FileResult<string>;
       try {
-        r = await rpc().fileRegister(shard, { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null });
+        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}) };
+        r = await rpc().fileRegister(shard, info);
+        // The shard is deleting an earlier file of these bytes: soon over, and the object is written again below.
+        for (const ms of BUSY_WAITS_MS) {
+          if (r.ok || r.message !== OBJECT_BUSY) break;
+          await new Promise((done) => setTimeout(done, ms));
+          r = await rpc().fileRegister(shard, info);
+        }
       } catch (e) {
         if (wrote) await dropUnreferenced(rpc(), b, shard, key);
         throw e;
@@ -814,7 +841,16 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       // Also after writing it here: until the row exists nothing protects a fresh object either, and a deleter that
       // decided before this put (a GC retry of a stale tombstone, a sweep working from an older listing) may remove
       // it and drop its tombstone before `fileRegister` runs.
-      await ensureObject(b, key, put);
+      try {
+        await ensureObject(b, key, put);
+      } catch (e) {
+        // Else the shard would say that it has bytes that are nowhere, for good in an app that keeps its files.
+        await rpc()
+          .fileUnregister(shard, id)
+          .then(unwrap)
+          .catch((why: unknown) => console.error(`ember: files: ${id} has no object, and could not be deleted after a failed store: ${(why as Error).message}`));
+        throw e;
+      }
       return id;
     },
     generateUploadUrl: async (opts) => unwrap(await rpc().fileGenerateUpload(shard, opts ?? {})),

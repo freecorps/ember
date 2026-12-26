@@ -335,6 +335,7 @@ describe("ember import convex", () => {
     expect(second.tables.orgs).toMatchObject({ imported: 2 });
     expect(second.tables.tasks).toMatchObject({ imported: 16, invalid: 1, orphans: 7 });
     expect(second.files).toMatchObject({ imported: 1, skipped: 1, uploads: 1 });
+    expect(second.warnings.filter((x) => x.includes("_storage"))).toEqual([expect.stringMatching(/^1 file\(s\) of the snapshot were not imported: no v\.file\(\) field names them/)]);
 
     const acme = `org:${orgs[0]!._id}`;
     const t4 = await call("query", "tasks:get", { id: tasks[3]!._id }, acme);

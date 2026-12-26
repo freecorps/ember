@@ -8,6 +8,7 @@ import {
   type CronsExport,
   type HttpRouter,
   type ReplicaTableSpec,
+  type FileStoreOptions,
 } from "@freecorps/ember-server";
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
@@ -534,6 +535,12 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
     throw new Error(`compactFormat ${own} differs from the app's defineApp({ storage: { compactFormat: ${fromApp} } }): set it in one place`);
   }
   return own ?? fromApp;
+}
+
+/** What `defineApp({ storage })` says of files. (An app defined by an older @freecorps/ember-server has no `storage`.) */
+export function fileRulesOf(cfg: Pick<EmberConfig, "app">): Pick<FileStoreOptions, "fileIds" | "unreferenced"> {
+  const { fileIds, unreferenced } = (cfg.app as { storage?: Pick<FileStoreOptions, "fileIds" | "unreferenced"> } | undefined)?.storage ?? {};
+  return { ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}) };
 }
 
 /** A Worker variable as a number. An empty one is none: `Number("")` is 0. */

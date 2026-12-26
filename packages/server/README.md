@@ -192,6 +192,10 @@ Rules and reasons: [`blob-fields.md`](https://github.com/freecorps/ember/blob/ma
   or the document it returns is refused, none of what it wrote or scheduled stays, even when the caller catches.
 - `defineApp({ storage: { compactFormat: 2 } })` makes migrations create format 2 compact tables from then on (the
   rollback lever for format 3, the default); existing tables keep their format.
+- `defineApp({ storage: { fileIds: "unique" } })` gives each stored file an id of its own, also when the shard has the
+  same bytes (Convex's behaviour; the bytes are kept once). The default, `"shared"`, answers the id of the file that has them.
+- `defineApp({ storage: { unreferenced: "keep" } })` leaves a stored file until `ctx.storage.delete` (Convex's behaviour). The
+  default, `"collect"`, deletes one that no `v.file()` field names after 24 hours: an id in a `v.string()` does not count.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
 sections "Engine", "Function contract", "Crons", "Cross-shard replication", "Components".
