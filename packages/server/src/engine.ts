@@ -2908,7 +2908,7 @@ class EngineImpl implements Engine {
       getUrl: (id, o) => files().getUrl(id, o ?? {}, now),
       getMetadata: (id) => files().getMetadata(id),
       generateUploadUrl: (o) => files().generateUploadUrl(o ?? {}, now),
-      delete: (id) => files().delete(id, now),
+      delete: (id, o) => files().delete(id, now, o),
       stored: (sha256) => files().stored(sha256),
     };
   }

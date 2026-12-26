@@ -345,6 +345,39 @@ describe("a stored file that no document names (`unreferenced`)", () => {
     expect(collect(s)).toHaveLength(1);
   });
 
+  test('shared ids: a file that a component stored, and an action for a document of the app ("abandoned"), is the app\'s once it is named', () => {
+    for (const first of ["unused", "abandoned"] as const) {
+      const s = setup("s3", undefined, "shared", undefined, "keep");
+      const id = marked(s, first);
+      expect(marked(s, first === "unused" ? "abandoned" : "unused")).toBe(id);
+      named(s, id);
+      expect(collect(s), first).toEqual([]);
+      expect(s.store.getMetadata(id)?.state).toBe("ready");
+      // Never named: still nobody's.
+      const never = marked(s, first, SHA2);
+      marked(s, "abandoned", SHA2);
+      expect(collect(s)).toEqual([never]);
+    }
+    // Also where the component's document names it first, and lets it go after the app's.
+    const s = setup("s3", undefined, "shared", undefined, "keep");
+    const id = marked(s, "unused");
+    const theirs = s.engine.runMutation("posts:insert", { doc: { title: "component", cover: id } }).value;
+    marked(s, "abandoned");
+    named(s, id);
+    s.engine.runMutation("posts:remove", { id: theirs });
+    expect(collect(s)).toEqual([]);
+  });
+
+  test('"abandoned" ends also for a document that a release without marks wrote', () => {
+    const s = start("keep");
+    const id = marked(s, "abandoned");
+    const doc = s.engine.runMutation("posts:insert", { doc: { title: "x", cover: id } }).value;
+    s.driver.exec(`INSERT INTO "_files_collect" ("id", "until_named") VALUES (?, 1)`, id);
+    s.engine.runMutation("posts:remove", { id: doc });
+    expect(collect(s)).toEqual([]);
+    expect(marks(s)).toEqual([]);
+  });
+
   test("`collect` of another word is refused", () => {
     const s = start("keep");
     expect(code(() => s.upload({ collect: "yes" }))).toBe("ValidationError");
@@ -373,6 +406,65 @@ describe("a stored file that no document names (`unreferenced`)", () => {
     expect(has()).toBe("deleted");
     s.store.gcFinish(due);
     expect(has()).toBeNull();
+  });
+
+  test("stored(): dozens of deleted copies before one that is there; it is found when they are gone", () => {
+    const s = start("keep");
+    const ids = Array.from({ length: 150 }, () => s.stored().id);
+    for (const id of ids.slice(0, 149)) s.store.delete(id, s.now.t);
+    const seen: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      seen.push(s.store.stored(SHA));
+      s.store.gcFinish(s.store.gcBegin(s.now.t).map((x) => x.id));
+    }
+    expect(seen).toEqual(["deleted", "kept", "kept"]);
+  });
+
+  test("a refused upload has no bytes: no count, no hold on the object, and no end of its own while a document names it", () => {
+    const s = start("keep");
+    const [first, refused] = [s.upload({ sha256: SHA, size: 3 }).storageId, s.upload({ sha256: SHA, size: 4 }).storageId];
+    const doc = s.engine.runMutation("posts:insert", { doc: { title: "x", cover: refused } }).value;
+    s.ready(first);
+    s.store.markFailed(refused, s.now.t);
+    expect(s.store.stored(SHA)).toBe("kept");
+    s.store.delete(first, s.now.t);
+    expect(s.store.stored(SHA)).toBe("deleted");
+    const due = s.store.gcBegin(s.now.t);
+    expect(due).toMatchObject([{ id: first, deleteObject: true }]);
+    s.store.gcFinish([first]);
+    expect(s.store.stored(SHA)).toBeNull();
+    expect(s.store.get(refused)).toMatchObject({ state: "failed", refcount: 1, zeroSince: null });
+    // Let go, its row goes too, with what its ticket may still have written.
+    s.engine.runMutation("posts:remove", { id: doc });
+    s.now.t += 1000;
+    expect(s.store.gcBegin(s.now.t)).toMatchObject([{ id: refused, deleteObject: true }]);
+    s.store.gcFinish([refused]);
+    // One that nobody finished yet does hold it.
+    const other = s.store.register({ sha256: SHA2, size: 3, contentType: null, etag: "e" }, s.now.t).id;
+    s.store.delete(other, s.now.t);
+    s.driver.exec(`INSERT INTO "_files" ("id", "sha256", "refcount", "state", "key", "token", "created_at", "updated_at", "zero_since") SELECT 'waits', "sha256", 0, 'pending', "key", 't', 1, 1, ? FROM "_files" WHERE "id" = ?`, s.now.t, other);
+    expect(s.store.gcBegin(s.now.t)).toMatchObject([{ id: other, deleteObject: false }]);
+  });
+
+  test('delete `only: "abandoned"`: a file that nobody else has or had, and no other', () => {
+    for (const fileIds of ["shared", "unique"] as const) {
+      const s = setup("s3", undefined, fileIds, undefined, "keep");
+      const back = (id: string) => (s.store.delete(id, s.now.t, { only: "abandoned" }), s.store.gcBegin(s.now.t).some((x) => x.id === id));
+      const [app, theirs] = [s.stored().id, marked(s, "unused", SHA2)];
+      for (const [id, sha] of [[app, SHA], [theirs, SHA2]] as const) {
+        const mine = marked(s, "abandoned", sha);
+        expect(mine === id).toBe(fileIds === "shared");
+        expect(back(mine), fileIds).toBe(fileIds === "unique");
+        expect(back(id)).toBe(false);
+        expect(s.store.get(id)?.state).toBe("ready");
+      }
+      const held = marked(s, "abandoned", "c".repeat(64));
+      const doc = s.engine.runMutation("posts:insert", { doc: { title: "x", cover: held } }).value;
+      expect(back(held)).toBe(false);
+      s.engine.runMutation("posts:remove", { id: doc });
+      expect(back(held)).toBe(false);
+      expect(code(() => s.store.delete(app, s.now.t, { only: "unused" as never }))).toBe("ValidationError");
+    }
   });
 
   test("collect, also where nothing is said: it goes after the grace period", () => {

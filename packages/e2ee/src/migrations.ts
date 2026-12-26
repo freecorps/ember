@@ -386,11 +386,6 @@ function fixedChunk(s: Shape | undefined): number | undefined {
 }
 type FileValue = string | E2eeFileRef;
 const fileIdOf = (x: FileValue): string => (typeof x === "string" ? x : x.id);
-/** `MigrationItem.replaced`: the files of a payload that its new form has no more. */
-const replacedFiles = (was: ReadonlySet<string>, now: readonly string[]): Pick<MigrationItem, "replaced"> => {
-  const replaced = [...was].filter((id) => !now.includes(id));
-  return replaced.length ? { replaced } : {};
-};
 const isRefValue = (x: unknown): x is E2eeFileRef => typeof x === "object" && x !== null && !Array.isArray(x) && typeof (x as { id?: unknown }).id === "string";
 
 /**
@@ -880,7 +875,7 @@ type ActionCtxLike = {
   runQuery(fn: unknown, args?: unknown): Promise<unknown>;
   runMutation(fn: unknown, args?: unknown): Promise<unknown>;
   blobs: { get(ref: { id: string }): Promise<string | Uint8Array | null> };
-  storage: { get(id: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>; store(data: Uint8Array, opts?: { contentType?: string; collect?: "abandoned" }): Promise<string>; delete(id: string): Promise<void> };
+  storage: { get(id: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>; store(data: Uint8Array, opts?: { contentType?: string; collect?: "abandoned" }): Promise<string>; delete(id: string, opts: { only: "abandoned" }): Promise<void> };
 };
 type Db = {
   get(id: string): Record<string, unknown> | null;
@@ -910,8 +905,6 @@ export type MigrationItem = {
   grants?: { readGrantsVersion: number; replace: SignedGrant[] };
   bi?: MigrationBlindIndexes;
   bodies?: Record<string, Uint8Array | string | null>;
-  /** The files whose content the new payload has in others: deleted with the write, unless a document still names them. */
-  replaced?: string[];
 };
 export type MigrationItemResult = "ok" | "conflict" | "gone" | "refused";
 /** What `applyOne` answers: with an "ok", the old bodies it left without a document, those that another one holds, and the old files. */
@@ -928,12 +921,22 @@ const vItem = v.object({
   grants: v.optional(v.object({ readGrantsVersion: v.number(), replace: v.array(v.object({ body: v.bytes(), sig: v.bytes() })) })),
   bi: v.optional(v.record(v.union(v.string(), v.null()))),
   bodies: v.optional(v.record(v.union(v.string(), v.bytes(), v.null()))),
-  replaced: v.optional(v.array(v.string())),
 });
-/** The texts of a value, however deep. */
-function textsIn(x: unknown, out = new Set<string>()): Set<string> {
-  if (typeof x === "string") out.add(x);
-  else if (typeof x === "object" && x !== null && !(x instanceof Uint8Array)) for (const y of Object.values(x)) textsIn(y, out);
+/** The files that `value` names at the `v.file()` positions of `shape`: those that `collectFiles` of the server counts, each once. */
+function filesIn(shape: Shape, value: unknown, out: Set<string>, inUnion = false): Set<string> {
+  if (shape.kind === "union") for (const m of shape.members) filesIn(m, value, out, true);
+  else if (shape.kind === "file") isFileRef(value, inUnion) && out.add(value);
+  else if (typeof value === "object" && value && Array.isArray(value) === (shape.kind === "array"))
+    for (const [k, x] of Object.entries(value)) {
+      const s = shape.kind === "array" ? shape.item : shape.kind === "record" ? shape.value : shape.kind === "object" && Object.hasOwn(shape.fields, k) ? shape.fields[k]!.shape : null;
+      if (s) filesIn(s, x, out, inUnion);
+    }
+  return out;
+}
+/** The files that the encrypted fields of a stored document name, in clear or in its envelope: what the shard counts as its references. */
+function filesOf(t: E2eeClientTable, doc: Record<string, unknown> | null): Set<string> {
+  const out = new Set((doc?._e2ee as E2eeEnvelope | undefined)?.files);
+  for (const [f, shape] of Object.entries(t.files ?? {})) filesIn(shape, doc?.[f], out);
   return out;
 }
 
@@ -1253,13 +1256,14 @@ export class E2eeMigrations {
       }),
       /**
        * Deletes a file the client runner wrote for a batch that was not committed (`E2eeMigrations`' cleanup: a
-       * decrypt's plaintext copy is not left behind). The file store refuses a file any document references.
+       * decrypt's plaintext copy is not left behind). Only one that `writeFile` made and nothing has named: with
+       * `fileIds: "shared"` it may be a file that the app had already. The collector takes what stays.
        */
       deleteFile: internalActionGeneric({
         args: { id: v.string() },
         handler: async (c0: unknown, a) => {
           const ctx = c0 as ActionCtxLike;
-          await ctx.storage.delete(a.id);
+          await ctx.storage.delete(a.id, { only: "abandoned" });
           return null;
         },
       }),
@@ -1270,7 +1274,7 @@ export class E2eeMigrations {
    * Path A's step (see the module comment). Any error fails the job (resumable: `ember e2ee resume`). The sealed
    * objects it stored for a document are deleted again (best effort, `CLEANUP_TIMEOUT_MS`) unless that document's
    * write was committed: a refused or conflicting item, a batch `commit` did not take (another run, not running) and a
-   * step that failed leave no orphan in R2 (#203). The file store refuses to delete a file a document references, so a
+   * step that failed leave no orphan in R2 (#203). Only a file that no document has ever named is deleted, so a
    * commit whose answer was lost keeps its files.
    */
   private async serverStep(ctx: ActionCtxLike, name: string, run: number, seq: number): Promise<void> {
@@ -1283,7 +1287,7 @@ export class E2eeMigrations {
     const discard = (docIds: Iterable<string>) =>
       deleteBounded(
         [...docIds].flatMap((id) => made.get(id) ?? []),
-        (id) => ctx.storage.delete(id),
+        (id) => ctx.storage.delete(id, { only: "abandoned" }),
         CLEANUP_TIMEOUT_MS,
       );
     try {
@@ -1341,10 +1345,8 @@ export class E2eeMigrations {
         try {
           // A file `migrateFile` refuses (a blob that does not open, a format that does not fit its field, a missing
           // object) stops the step as `E2eeMigrationFailed { files }` naming the file and the document (CodeRabbit, #207).
-          const was = new Set<string>();
           const { fields, files } = await rewriteFileValues(t, covered, async (x, slot, accepts) => {
             try {
-              was.add(fileIdOf(x));
               return await migrateFile("encrypt", x, accepts, slot, undefined, io);
             } catch (e) {
               const code = (e as { code?: unknown }).code;
@@ -1357,7 +1359,7 @@ export class E2eeMigrations {
           });
           await sealClearBodies(t, d.doc, fields, bodies, { chainGen: k.chainGen, scope, epoch: k.epoch, wkm: k.wkm });
           const envelope = await seal(docCtx, fields, files, bodies.named());
-          items.push({ id: d.id, hash: d.hash, envelope, ...bodies.item(), ...replacedFiles(was, files) });
+          items.push({ id: d.id, hash: d.hash, envelope, ...bodies.item() });
         } finally {
           bodies.clear();
           zeroize(...io.keys);
@@ -1463,11 +1465,15 @@ export class E2eeMigrations {
   /** `writeOne`, and what it left of the document's old bodies and files. */
   private applied(ctx: Ctx, table: string, direction: E2eeMigrationDirection, item: MigrationItem): Applied {
     const t = this.table(table);
-    // Only what the document has: before the write, which leaves none of them in it.
-    const named = item.replaced?.length ? textsIn((ctx.db as Db).get(item.id)) : undefined;
-    const files = (): OldFile[] =>
-      [...new Set(item.replaced ?? [])].flatMap((x) => {
-        const sha256 = named!.has(x) ? ctx.storage.getMetadata(x)?.sha256 : undefined;
+    const id = t.bodies || t.files ? (ctx.db as Db).normalizeId(table, item.id) : null;
+    const read = () => (id ? (ctx.db as Db).get(id) : null);
+    const cur = read();
+    // Whatever the runner says: another release of it, or one that took the job over, may know nothing of old files.
+    const had = filesOf(t, cur);
+    const files = (now: Record<string, unknown> | null): OldFile[] => {
+      const has = filesOf(t, now);
+      return [...had].flatMap((x) => {
+        const sha256 = has.has(x) ? undefined : ctx.storage.getMetadata(x)?.sha256;
         if (!sha256) return [];
         try {
           ctx.storage.delete(x);
@@ -1477,19 +1483,17 @@ export class E2eeMigrations {
         }
         return [{ id: x, sha256 }];
       });
-    const id = t.bodies ? (ctx.db as Db).normalizeId(table, item.id) : null;
-    const refs = () => {
-      const doc = id ? (ctx.db as Db).get(id) : null;
-      return Object.keys(t.bodies ?? {}).flatMap((k) => (isBodyRef(doc?.[k]) ? [doc![k] as { id: string }] : []));
     };
-    const before = refs();
+    const refs = (doc: Record<string, unknown> | null) => Object.keys(t.bodies ?? {}).flatMap((k) => (isBodyRef(doc?.[k]) ? [doc![k] as { id: string }] : []));
+    const before = refs(cur);
     const result = this.writeOne(ctx, table, direction, item);
     if (result !== "ok") return { result, replaced: 0, held: 0, files: [] };
-    if (!before.length) return { result, replaced: 0, held: 0, files: files() };
-    const now = new Set(refs().map((r) => r.id));
+    if (!before.length && !had.size) return { result, replaced: 0, held: 0, files: [] };
+    const written = read();
+    const now = new Set(refs(written).map((r) => r.id));
     const old = [...new Set(before.map((r) => r.id))].filter((x) => !now.has(x));
     const held = old.filter((x) => ctx.blobs.references({ id: x }) > 0).length;
-    return { result, replaced: old.length - held, held, files: files() };
+    return { result, replaced: old.length - held, held, files: files(written) };
   }
 
   /** One document: compare what the runner read with what is stored now, then write (see `MigrationItem`). */
@@ -2048,14 +2052,11 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
      * string a non-file member of a union also takes is a file when listed there (#207).
      */
     const known: ReadonlySet<string> | undefined = Array.isArray(env?.files) && env.files.length ? new Set(env.files) : undefined;
-    /** The files that `files` met. */
-    const had = new Set<string>();
     /** `migrateFile` for each position; a file it refuses stops the run naming it and the document. */
     const files = (mode: FileMode, fields: Record<string, unknown>, io: FileIo, was?: Map<string, FileSlot>, check?: (x: FileValue) => void) =>
       rewriteFileValues(t, fields, async (x, slot, accepts) => {
         check?.(x);
         const id = fileIdOf(x);
-        had.add(id);
         try {
           return await migrateFile(mode, x, accepts, slot, was?.get(id), io);
         } catch (e) {
@@ -2096,7 +2097,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
         await sealClearBodies(t, d.doc, r.fields, bodies, { chainGen: org.state.chainGen, scope, epoch: k.epoch, wkm: "scope-aes-gcm" });
         const envelope = await seal(docCtx, r.fields, r.files, bodies.named());
         const bi = blindIndexesOf(scope, envelope.epoch, covered);
-        return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}), ...bodies.item(), ...replacedFiles(had, r.files) }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
+        return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}), ...bodies.item() }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
       } finally {
         bodies.clear();
         zeroize(...io.keys);
@@ -2118,7 +2119,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       } finally {
         bodies.clear();
       }
-      return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...bodies.item(), ...replacedFiles(had, r.files), ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
+      return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...bodies.item(), ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
     }
     const cur = currentKey(scope);
     // What needs work. `all` re-seals everything on the first pass only (later passes look for what is left).
@@ -2202,7 +2203,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       bodies.clear();
       zeroize(...io.keys);
     }
-    const item: MigrationItem = { id: d.id, readKc: env.kc, envelope, ...(bi ? { bi } : {}), ...bodies.item(), ...replacedFiles(had, r.files) };
+    const item: MigrationItem = { id: d.id, readKc: env.kc, envelope, ...(bi ? { bi } : {}), ...bodies.item() };
     let dropped = 0;
     if (d.grants) {
       const g = await reencapsulate(docCtx, env, envelope, d.grants.rows);
@@ -2235,9 +2236,9 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   };
   /**
    * Deletes, best effort, what the batch wrote for documents not committed (a refused, lost or stale write, a batch
-   * that failed or was rebuilt): a decrypt's plaintext copies are never left behind. The file store refuses to
-   * delete a file a document references (its refcount), so a write committed after all (an answer lost) keeps its
-   * files; the store's GC removes whatever this misses after its grace period.
+   * that failed or was rebuilt): a decrypt's plaintext copies are never left behind. Only files that no
+   * document has ever named are deleted, so a write committed after all (an answer lost) keeps its files, and so does an app
+   * that had the same bytes; the store's GC removes whatever this misses after its grace period.
    */
   const discard = async (docIds: Iterable<string>) => {
     const ids = [...docIds].flatMap((id) => made.get(id) ?? []);

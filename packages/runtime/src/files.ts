@@ -49,6 +49,7 @@ import {
   type ActionStorage,
   type BlobUrls,
   type CollectFile,
+  type DeleteFileOptions,
   type FileMetadata,
   type FileRow,
   type FileSigner,
@@ -112,7 +113,7 @@ export interface FileRpc {
   /** The object of the file that `fileRegister` has just made could not be written (`FileStore.unregister`). */
   fileUnregister(shard: string, id: string): Promise<FileResult<null>>;
   fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>>;
-  fileDelete(shard: string, id: string): Promise<FileResult<null>>;
+  fileDelete(shard: string, id: string, opts?: DeleteFileOptions): Promise<FileResult<null>>;
   /** Which of `keys` no row references; `claim`: with a tombstone each (`FileStore.orphans`). */
   fileOrphans(shard: string, keys: string[], claim: boolean): Promise<FileResult<Array<{ key: string; id: string | null }>>>;
   /** Which of these keys of `v.blob()` bodies no row names; refused for a while after a restore (`restored`). */
@@ -855,8 +856,8 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       return id;
     },
     generateUploadUrl: async (opts) => unwrap(await rpc().fileGenerateUpload(shard, opts ?? {})),
-    delete: async (id) => {
-      unwrap(await rpc().fileDelete(shard, id));
+    delete: async (id, opts) => {
+      unwrap(await rpc().fileDelete(shard, id, opts));
     },
   };
 }

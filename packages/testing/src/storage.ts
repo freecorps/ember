@@ -130,9 +130,9 @@ export function memoryStorage(opts: {
       for (let w; (w = opts.wait?.("ctx.storage.generateUploadUrl")); ) await w;
       return tx((f) => f.generateUploadUrl(o ?? {}, opts.now()));
     },
-    async delete(id) {
+    async delete(id, o) {
       for (let w; (w = opts.wait?.("ctx.storage.delete")); ) await w;
-      tx((f) => f.delete(id, opts.now()));
+      tx((f) => f.delete(id, opts.now(), o));
       // The shard's alarm runs a GC turn right after (an explicit delete is due at once): so does the harness.
       collectFiles(opts.driver(), opts.shard, opts.bucket, opts.now(), opts.rules);
     },

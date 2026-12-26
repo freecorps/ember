@@ -9,6 +9,8 @@ import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
 
 const enc = new TextEncoder();
 const DAY = 24 * 3_600_000;
+/** A policy under which notes may be in clear: what a decrypt asks for. */
+const clearNotes = { type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never;
 const KEEP = { unreferenced: "keep", fileIds: "unique" } as const;
 
 const put = (w: MigrationWorld, text: string) => w.transport().action("mig:writeFile", { bytes: enc.encode(text), sealed: false }) as Promise<string>;
@@ -146,14 +148,77 @@ describe("the clear files of an encrypt", () => {
     });
   }
 
-  it("only files of the document itself are deleted, whatever a runner names", async () => {
+  it("only what the documents had as files is deleted, by the shard's own count: no runner says which, and text is no file", async () => {
     const w = await migrationWorld({ storage: KEEP, wkms: ["scope-aes-gcm"] });
     const [mine, clear] = [await own(w, "the app's"), await put(w, "clear")];
-    await insert(w, "notes", { title: mine.slice(1), body: "x", attachments: [clear] });
+    await insert(w, "notes", { title: mine, body: mine, attachments: [clear] });
     const real = w.transport();
-    const mutation: typeof real.mutation = (fn, args) => real.mutation(fn, fn === "mig:apply" ? { ...args, items: (args.items as object[]).map((x) => ({ ...x, replaced: [mine, clear, "no file"] })) } : args);
+    // A runner of a release that knows nothing of old files.
+    const mutation: typeof real.mutation = (fn, args) => real.mutation(fn, fn === "mig:apply" ? { ...args, items: (args.items as Array<Record<string, unknown>>).map(({ replaced: _, ...x }) => x) } : args);
     expect(await client(w, "encrypt", { ...real, mutation })).toMatchObject({ state: "done", filesReplaced: 1 });
     expect(await files(w)).toContain(mine);
     expect(await files(w)).not.toContain(clear);
+    // Back in clear: the sealed one goes, by what the envelope says.
+    await w.appendOrg(clearNotes);
+    expect(await client(w, "decrypt", { ...real, mutation })).toMatchObject({ state: "done", filesReplaced: 1 });
+    expect(await files(w)).toHaveLength(2);
+    // And it may not say it.
+    const told: typeof real.mutation = (fn, args) => real.mutation(fn, fn === "mig:apply" ? { ...args, items: (args.items as object[]).map((x) => ({ ...x, replaced: [mine] })) } : args);
+    await expect(client(w, "encrypt", { ...real, mutation: told })).rejects.toMatchObject({ code: "ValidationError" });
+    expect(await files(w)).toContain(mine);
+  });
+
+  it("a file in a field that takes an id or a reference is counted as well", async () => {
+    const w = await migrationWorld({ storage: KEEP });
+    const [mine, either, plain] = [await own(w, "the app's"), await put(w, "either"), await put(w, "plain")];
+    await insert(w, "vault", { title: mine, either, plain });
+    await start(w, "encrypt", { table: "vault" });
+    await w.t.finishScheduled();
+    const left = await files(w);
+    expect(left).toHaveLength(3);
+    expect(left).toContain(mine);
+    expect(left).not.toContain(either);
+    expect(left).not.toContain(plain);
+  });
+
+  it('shared ids: a decrypt whose batch fails leaves the file that the app had with the same bytes', async () => {
+    const w = await migrationWorld({ storage: { unreferenced: "keep" }, wkms: ["scope-aes-gcm"] });
+    const [text, other] = ["the same bytes", "only the document's"];
+    await insert(w, "notes", { title: "1", body: "x", attachments: [await put(w, text), await put(w, other)] });
+    await client(w, "encrypt");
+    await w.appendOrg(clearNotes);
+    const mine = await own(w, text);
+    const before = await files(w);
+    const real = w.transport();
+    const written: string[] = [];
+    const failing: typeof real = {
+      ...real,
+      action: async (fn, args) => {
+        const r = await real.action(fn, args);
+        if (fn === "mig:writeFile") written.push(r as string);
+        return r;
+      },
+      mutation: (fn, args) => (fn === "mig:apply" && (args.items as unknown[] | undefined)?.length ? Promise.reject(new Error("the shard died")) : real.mutation(fn, args)),
+    };
+    await expect(client(w, "decrypt", failing)).rejects.toThrow("the shard died");
+    expect(written).toHaveLength(2);
+    expect(written).toContain(mine);
+    // The app's stays; the plaintext that the runner made is not left behind.
+    expect((await files(w)).sort()).toEqual([...before].sort());
+    await w.t.advance(2 * DAY);
+    expect(await files(w)).toContain(mine);
+  });
+
+  it("hundreds of documents with a copy of one file: the shard is asked once for its bytes", async () => {
+    const w = await migrationWorld({ storage: KEEP, wkms: ["scope-aes-gcm"] });
+    await own(w, "a logo");
+    for (let i = 0; i < 40; i++) await insert(w, "notes", { title: `${i}`, body: "x", attachments: [await put(w, "a logo"), await put(w, `file ${i % 2}`)] });
+    const driver = (w.t.engine(ORG.shard).importer as unknown as { d: { driver: SqlDriver } }).d.driver;
+    const exec = driver.exec.bind(driver);
+    const asked: unknown[] = [];
+    driver.exec = (sql, ...p) => (/^SELECT .*EXISTS \(SELECT 1 FROM "_files" WHERE "sha256" = \?/.test(sql) && asked.push(p[0]), exec(sql, ...p));
+    expect(await client(w, "encrypt")).toMatchObject({ state: "done", filesReplaced: 80, filesHeld: 40 });
+    expect(new Set(asked).size).toBe(3);
+    expect(asked).toHaveLength(3);
   });
 });

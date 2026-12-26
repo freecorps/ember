@@ -39,6 +39,7 @@ import {
   outboxNextAt,
   outboxStats,
   type FetchedItem,
+  type DeleteFileOptions,
   type FileRow,
   type StuckPage,
   type ForeignIds,
@@ -10455,9 +10456,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }, true);
   }
 
-  async fileDelete(shard: string, id: string): Promise<FileResult<null>> {
+  async fileDelete(shard: string, id: string, opts?: DeleteFileOptions): Promise<FileResult<null>> {
     return this.fileOp(shard, () => {
-      this.files.delete(id, Date.now());
+      this.files.delete(id, Date.now(), opts);
       return null;
     }, false, false, () => true);
   }

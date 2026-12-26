@@ -49,6 +49,9 @@ export const GC_RETRY_MS = 60_000;
  */
 export const ORPHAN_CLAIM_MS = 5 * 60_000;
 
+/** Deleted, and not gone yet (`_files_gone`). A failed upload is no deleted file: it never had bytes. */
+const GONE = `("state" = 'deleting' OR ("state" != 'failed' AND "zero_since" = 0))`;
+
 export const FILES_DDL = [
   `CREATE TABLE IF NOT EXISTS "_files" ("id" TEXT PRIMARY KEY, "sha256" TEXT, "size" INTEGER, "content_type" TEXT, ` +
     `"refcount" INTEGER NOT NULL DEFAULT 0, "state" TEXT NOT NULL, "key" TEXT NOT NULL, "etag" TEXT, "token" TEXT NOT NULL, ` +
@@ -62,6 +65,8 @@ export const FILES_DDL = [
   `DROP INDEX IF EXISTS "_files_gc"`,
   // The rows a GC turn holds (few): `nextGcAt` and the stale-turn retry find them without a table scan.
   `CREATE INDEX IF NOT EXISTS "_files_deleting" ON "_files" ("updated_at") WHERE "state" = 'deleting'`,
+  // The files that were deleted and are not gone (few), by content: `FileStore.stored`.
+  `CREATE INDEX IF NOT EXISTS "_files_gone" ON "_files" ("sha256") WHERE "sha256" IS NOT NULL AND ${GONE}`,
   // The files stored with `collect`. A table of its own: a release that does not know it leaves it alone.
   `CREATE TABLE IF NOT EXISTS "_files_collect" ("id" TEXT PRIMARY KEY, "until_named" INTEGER NOT NULL) STRICT, WITHOUT ROWID`,
 ];
@@ -79,7 +84,7 @@ export function checkFilePart(id: string, size: number, offset: number, length: 
 /** @internal */
 export const fileChanged = (id: string) => err("FileChanged", `File ${id} was deleted or replaced after ctx.storage.open: open it again (null: it is gone)`);
 
-/** How many files of one content `FileStore.readyOf` looks at for one that was not deleted. */
+/** How many files of one content `FileStore.readyOf` and `stored` look at for one that was not deleted. */
 const COPIES_SEEN = 64;
 /** `keepDue` waits up to this long (or one more grace period, if that is shorter), for files stored one after the other to be one turn. */
 const KEEP_SLACK_MS = 3_600_000;
@@ -133,6 +138,14 @@ export interface FileMetadata {
  */
 export type CollectFile = "unused" | "abandoned";
 
+export interface DeleteFileOptions {
+  /**
+   * "abandoned": only a file that was stored with `collect: "abandoned"`, that no document has named, and that nobody else got since (as the
+   * same bytes stored again with `fileIds: "shared"`). Any other stays, without an error. For an action that takes back what it stored.
+   */
+  only?: "abandoned";
+}
+
 export interface UploadOptions {
   contentType?: string;
   /** See `CollectFile`. */
@@ -179,10 +192,11 @@ export interface StorageReader {
 export interface StorageWriter extends StorageReader {
   generateUploadUrl(opts?: UploadOptions): UploadTicket;
   /** Deletes a file nothing references (FileInUse otherwise); the object goes on the next GC turn. */
-  delete(storageId: string): void;
+  delete(storageId: string, opts?: DeleteFileOptions): void;
   /**
    * What the shard has of the bytes with this SHA-256 (hex): "kept", a file that was not deleted has them; "deleted", only files
-   * that were, and whose object is not gone yet; null, neither. To know when bytes that must go are gone.
+   * that were, and whose object is not gone yet; null, neither. To know when bytes that must go are gone. (Where dozens of files with
+   * them were deleted at once, "deleted" may come first although another has them still: ask again.)
    */
   stored(sha256: string): "kept" | "deleted" | null;
 }
@@ -770,7 +784,11 @@ export class FileStore {
     return r && (r.state === "ready" || r.state === "pending") ? fileMetadata(r) : null;
   }
 
-  delete(id: string, now: number): void {
+  delete(id: string, now: number, opts: DeleteFileOptions = {}): void {
+    if (opts.only !== undefined) {
+      if (opts.only !== "abandoned") throw err("ValidationError", 'ctx.storage.delete: only must be "abandoned"');
+      return this.takeBack(id, now, ` AND EXISTS (SELECT 1 FROM "_files_collect" AS c WHERE c."id" = ${q(FILES_TABLE)}."id" AND c."until_named" = 1)`);
+    }
     const r = this.get(id);
     if (!r || r.state === "deleting") return;
     if (r.refcount > 0) throw err("FileInUse", `File ${id} is referenced by ${r.refcount} document field(s)`);
@@ -780,11 +798,17 @@ export class FileStore {
 
   /** `StorageWriter.stored`. */
   stored(sha256: string): "kept" | "deleted" | null {
-    const gone = `("state" = 'deleting' OR "zero_since" IS 0)`;
-    const some = (what: string) => `EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} WHERE "sha256" = ? AND ${what})`;
     const sha = String(sha256).toLowerCase();
-    const r = this.exec(`SELECT ${some(`NOT ${gone}`)} AS kept, ${some(gone)} AS deleted`, sha, sha)[0]!;
-    return Number(r.kept) ? "kept" : Number(r.deleted) ? "deleted" : null;
+    // There may be more files with the content than a transaction may read, in any state. So: the first few; then a deleted one, by the
+    // index of those; and with none of them, the first that has bytes is one that was not deleted.
+    const of = `FROM ${q(FILES_TABLE)} WHERE "sha256" = ?`;
+    const has = `"state" IN ('pending', 'ready')`;
+    const r = this.exec(
+      `SELECT CASE WHEN EXISTS (SELECT 1 FROM (SELECT "state", "zero_since" ${of} LIMIT ${COPIES_SEEN}) WHERE ${has} AND "zero_since" IS NOT 0) THEN 'kept' ` +
+        `WHEN EXISTS (SELECT 1 ${of} AND ${GONE}) THEN 'deleted' WHEN EXISTS (SELECT 1 ${of} AND ${has}) THEN 'kept' END AS x`,
+      sha, sha, sha,
+    )[0]!;
+    return r.x as "kept" | "deleted" | null;
   }
 
   /** Records how a new file is collected (`CollectFile`). */
@@ -809,6 +833,8 @@ export class FileStore {
           `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ?`,
           d, d, since(now), now, id,
         );
+        // A document named it, also where the release that wrote that document did not know the marks.
+        this.write(`DELETE FROM "_files_collect" WHERE "id" = ? AND "until_named" = 1`, id);
       }
     }
   }
@@ -844,8 +870,9 @@ export class FileStore {
     return updated ? toRow(updated) : this.get(id)!;
   }
 
+  /** The upload was refused, for good: the row has no bytes, and never will. It goes now, or when no document names it. */
   markFailed(id: string, now: number): void {
-    this.write(`UPDATE ${q(FILES_TABLE)} SET "state" = 'failed', "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'pending'`, now, id);
+    this.write(`UPDATE ${q(FILES_TABLE)} SET "state" = 'failed', "zero_since" = CASE WHEN "refcount" = 0 THEN 0 END, "updated_at" = ? WHERE "id" = ? AND "state" = 'pending'`, now, id);
   }
 
   /**
@@ -871,6 +898,8 @@ export class FileStore {
     if (this.options.fileIds === "unique" || same.zeroSince === 0) return this.insertReady({ ...same, contentType }, now, collect);
     // One id for whoever stores these bytes: stored by the app too, the file is the app's, and stays as its files do.
     if (collect === undefined) this.write(`DELETE FROM "_files_collect" WHERE "id" = ?`, same.id);
+    // Stored for a document of the app, too: it is an ordinary file from the first one that names it.
+    else if (collect === "abandoned") this.write(`UPDATE "_files_collect" SET "until_named" = 1 WHERE "id" = ? AND "until_named" = 0`, same.id);
     // Whoever gets the id now has the whole grace period to name it in a document. (Later than `created_at` in any case: `unregister`.)
     if (same.zeroSince !== null) this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ?, "updated_at" = max(?, "created_at" + 1) WHERE "id" = ? AND "zero_since" IS NOT NULL`, since(now), now, same.id);
     return same;
@@ -897,7 +926,12 @@ export class FileStore {
    * that was there before, or that somebody else has got since (`again`).
    */
   unregister(id: string, now: number): void {
-    this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'ready' AND "refcount" = 0 AND "zero_since" > 0 AND "updated_at" = "created_at"`, now, id);
+    this.takeBack(id, now);
+  }
+
+  /** Deletes a file that one `register` made and nobody else has got. */
+  private takeBack(id: string, now: number, and = ""): void {
+    this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'ready' AND "refcount" = 0 AND "zero_since" > 0 AND "updated_at" = "created_at"${and}`, now, id);
   }
 
   /** A new file whose object is there. */
@@ -1018,7 +1052,7 @@ export class FileStore {
 
   /**
    * GC phase 1 (in a transaction): rows unreferenced for longer than the grace period become `deleting`. Returns
-   * them with whether their object may be deleted (no live row shares the key). Rows left `deleting` by a crashed
+   * them with whether their object may be deleted (no live row shares the key; a failed upload is none: it holds no object). Rows left `deleting` by a crashed
    * turn are returned again.
    */
   gcBegin(now: number, limit = 100): Array<{ id: string; key: string; deleteObject: boolean }> {
@@ -1040,7 +1074,7 @@ export class FileStore {
       now, now - Math.min(this.graceMs, this.pendingHoldMs), this.pendingHoldMs, this.graceMs, now, ...(keep ? [now - this.graceMs] : []), limit,
     );
     const rows = this.exec(
-      `SELECT f1."id" AS id, f1."key" AS key, NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} f2 WHERE f2."key" = f1."key" AND f2."state" != 'deleting') AS del ` +
+      `SELECT f1."id" AS id, f1."key" AS key, NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} f2 WHERE f2."key" = f1."key" AND f2."state" NOT IN ('deleting', 'failed')) AS del ` +
         `FROM ${q(FILES_TABLE)} f1 WHERE f1."state" = 'deleting' AND f1."updated_at" = ? LIMIT ?`,
       now, limit,
     );

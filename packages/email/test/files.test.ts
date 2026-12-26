@@ -2,7 +2,7 @@
 // no document names (`storage: { unreferenced: "keep" }`): they go with the conversation, also when the message was never
 // written; a file that the app gave to an email stays.
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
-import { actionGeneric, createFunctionHandle, defineApp, internalQueryGeneric, unsafeRef, v } from "@freecorps/ember-server";
+import { actionGeneric, createFunctionHandle, defineApp, defineSchema, defineTable, internalQueryGeneric, mutationGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import { expect, test } from "vitest";
 import { email, setEmailZeroAccess } from "../src/index.ts";
@@ -50,4 +50,35 @@ test.each(["plain", "sealed"])("%s mail: the files go with the conversation, and
   expect(await t.mutation(unsafeRef<"mutation">(`@${name}/lib:deleteThread`), { threadId: page[0]!._id })).toMatchObject({ deleted: true });
   await t.advance(2 * DAY);
   expect(files()).toEqual([mine]);
+});
+
+test("an attachment that the app names in a `v.file()` field of its own stays for as long as it does, and goes with it", async () => {
+  let message: unknown;
+  const def = email as unknown as { functions: object; email: { handler: Handler } };
+  const run = { inbound: actionGeneric({ args: {}, handler: (ctx) => def.email.handler({ ...ctx, env: { EMBER_FILES: {} } }, message) }) };
+  const component = { ...email, functions: { ...def.functions, test: run } } as unknown as typeof email;
+  const invoices = {
+    keep: mutationGeneric({ args: { pdf: v.string() }, handler: (ctx, { pdf }) => String(ctx.db.insert("invoices", { pdf } as never)) }),
+    drop: mutationGeneric({ args: { id: v.string() }, handler: (ctx, { id }): void => void ctx.db.delete(id as never) }),
+  };
+  const app = defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }).use(component, { name: "email", config: { domains: ["mail.test"] } });
+  const t = emberTest({ schema: defineSchema({ invoices: defineTable({ pdf: v.file() }) }), modules: { ...modules, invoices }, app });
+  const files = () => t.engine().importer.page("_storage", 0, 100).docs.map((f) => (f as { id: string }).id);
+  const call = (name: string, args: object) => t.mutation(unsafeRef<"mutation">(name), args as never) as Promise<unknown>;
+  await call("@email/lib:upsertMailbox", { address: "support@mail.test", name: "support" });
+  message = inbound("support@mail.test");
+  await t.action(unsafeRef<"action">("@email/test:inbound"), {});
+  const { page } = (await t.query(unsafeRef<"query">("@email/lib:threads"), { mailbox: "support" })) as { page: Array<{ _id: string }> };
+  const { messages } = (await t.query(unsafeRef<"query">("@email/lib:thread"), { threadId: page[0]!._id })) as { messages: Array<{ attachments: Array<{ file: string }> }> };
+  const pdf = messages[0]!.attachments[0]!.file;
+  const invoice = (await call("invoices:keep", { pdf })) as string;
+  expect(files()).toHaveLength(2);
+  expect(await call("@email/lib:deleteThread", { threadId: page[0]!._id })).toMatchObject({ deleted: true });
+  await t.advance(2 * DAY);
+  expect(files()).toEqual([pdf]);
+  // Its bytes too.
+  expect(await t.run((ctx) => ctx.storage.getUrl(pdf))).toMatch(/./);
+  await call("invoices:drop", { id: invoice });
+  await t.advance(2 * DAY);
+  expect(files()).toEqual([]);
 });

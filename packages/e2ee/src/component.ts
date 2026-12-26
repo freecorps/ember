@@ -1097,9 +1097,13 @@ const HELD_NAMED = 20;
 function oldFiles(db: LooseDb, storage: { stored(sha256: string): "kept" | "deleted" | null }, r: Row): { waits?: string; more?: boolean; job: Record<string, unknown> } {
   const p = db.query("migration_files").withIndex("by_job", (q) => q.eq("job", r.name)).paginate({ cursor: (r.filesCursor as string | null | undefined) ?? null, numItems: FILES_PAGE });
   const held: string[] = [];
+  /** By content: hundreds of documents may have had a copy of one file. */
+  const stored = new Map<string, "kept" | "deleted" | null>();
   let waiting = 0;
   for (const f of p.page) {
-    const has = storage.stored(f.sha256 as string);
+    const sha = f.sha256 as string;
+    if (!stored.has(sha)) stored.set(sha, storage.stored(sha));
+    const has = stored.get(sha);
     if (has === "kept") held.push(f.file as string);
     else if (has === "deleted") waiting++;
     else db.delete(f._id);
