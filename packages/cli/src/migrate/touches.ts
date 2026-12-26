@@ -86,6 +86,8 @@ export interface Touches {
   memos?: Set<Memo>;
   /** The first place of which it is not known what it does. */
   unknown?: ts.Node | undefined;
+  /** The first of those, or place that changes what is not known whose it is: only to name it. */
+  lost?: ts.Node | undefined;
 }
 /** A function, a constructor or an accessor. */
 type Runs = FnNode | ts.ConstructorDeclaration | ts.AccessorDeclaration;
@@ -392,6 +394,7 @@ export class Database {
       for (const [d, how] of own.changes) change(all.changes, d, how);
       for (const d of own.sees) all.sees.add(d);
       all.unknown ??= own.unknown;
+      all.lost ??= own.unknown ?? own.lost;
       for (const m of own.memos ?? []) (all.memos ??= new Set()).add(m);
       for (const y of own.runs) seen.add(y); // (a `Set` goes on to what is added)
     }
@@ -4084,8 +4087,10 @@ export class Database {
     }
     if (ts.isBindingElement(d)) defaultsIn((v as ts.VariableDeclaration).name).forEach(visit);
     if (!isPart || !(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d))) return;
-    const { put, given, open } = this.fills(d);
-    if (open) to.add("any");
+    const { put, given, open, kept, flat } = this.fills(d);
+    // (`all.set(id, box)`, and nowhere else: who takes it out of `all` may put something in it, which is in `all` then.)
+    if (open === "kept" && !flat.length && kept.length) kept.forEach(visit);
+    else if (open) to.add("any");
     put.forEach(visit);
     for (const { x, f, i } of given) {
       const p = paramsOf(f)[i];
@@ -4522,7 +4527,10 @@ export class Database {
   }
   /** The same, of a member of it, where that is written. */
   private changes(e: ts.Expression, name: string | undefined, how: string, own: Own, n: ts.Node): void {
+    const wasKnown = !own.changes.has("any");
     this.changed(e, how, own.changes, n);
+    const at = outerOf(e).parent;
+    if (wasKnown && own.changes.has("any")) own.lost ??= ts.isPropertyAccessExpression(at) || ts.isElementAccessExpression(at) ? at : e;
     (own.at ??= []).push({ of: e, name });
   }
   /** The object that `e` gives is changed, or (`deep`) a part of it: whose it may be, when it is not `n`'s own. */

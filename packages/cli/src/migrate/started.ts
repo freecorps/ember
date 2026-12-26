@@ -767,7 +767,8 @@ export class StartedCalls {
   }
   /** The same of an element of a `Promise.all` whose failure is caught. */
   unknownInCaught(n: ts.Node): string {
-    return this.unknownIn(n, this.following);
+    const at = this.following.of(isFnNode(n) ? (n.body ?? n) : n).lost;
+    return at ? `\`${norm(at, 50)}\` (${this.a.where(at)})` : this.unknownIn(n, this.following);
   }
   /** What `n` changes, as an item says it: the place that is not known, a table, a variable. */
   private what(n: ts.Node, does = this.db.of(n)): string {

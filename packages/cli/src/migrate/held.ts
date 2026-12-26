@@ -1432,11 +1432,14 @@ export class Held {
     for (const x of parts) {
       const by = this.a.started.unknownInCaught(x);
       const does = isFnNode(x) ? x.body! : x;
-      const known = [...this.a.started.changesOf(does)].filter((d) => typeof d === "string");
+      const changed = [...this.a.started.changesOf(does)];
+      const known = changed.filter((d) => typeof d === "string");
       const once = known.length ? this.a.started.claimsOf(does) : undefined;
       if (once) for (const y of once) claims.add(y);
       else if (known.length && this.a.started.addsOnly(does)) adds = true;
       else if (known.length) return `what an element changes is not known${by ? `, by ${by}` : ""}, and the ones still running in Convex had not changed it yet when the failure was caught`;
+      const other = changed.find((d): d is ts.Node => typeof d !== "string" && this.isChangedLate(d, x));
+      if (other) return `an element changes what \`${norm(ts.isVariableDeclaration(other) || ts.isParameter(other) || ts.isBindingElement(other) ? other.name : other, 40)}\` (${this.a.where(other)}) has, which the ones still running in Convex had not changed yet when the failure was caught`;
       const at = this.early(x);
       if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)}), which in Convex keeps the ones after it from starting. Make the function \`async\``;
     }
@@ -1640,6 +1643,21 @@ export class Held {
     } else if (paramsOf(f).length > 2 || f.parameters.some((p) => p.dotDotDotToken)) return `its callback \`${norm(fn, 40)}\` takes the list. Write it as \`(x) => ${norm(fn, 40)}(x)\``;
     plan.callbacks.push({ fn: x, params: paramsOf(f).length });
     return undefined;
+  }
+  /**
+   * Whether `d`, a variable of a module or of a function that the element `x` is written in, may be changed by it after its first step, by another name
+   * (`const all = ALL;`, `const one = ALL.get(id); one.n += 1;`). `countsOutside` has the changes by its own name.
+   */
+  private isChangedLate(d: ts.Node, x: ts.Node): boolean {
+    const isIn = (n: ts.Node, f: ts.Node): boolean => n.getSourceFile() === f.getSourceFile() && n.pos >= f.pos && n.end <= f.end;
+    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) || isIn(d, x)) return false;
+    // (One of a function that the element runs is made by it each time.)
+    const home = fnOf(d);
+    if (home && !isIn(x, home)) return false;
+    let first = Infinity;
+    if (isFnNode(x)) forEachDirect(x, (n) => void (ts.isAwaitExpression(n) && (first = Math.min(first, n.getStart()))));
+    const here = this.a.references.of(d).filter((r) => isIn(r, x));
+    return !here.length || here.some((r) => r.end > first);
   }
   /** What an element changes in a variable outside it, past its first step (or may change, handed to a function). */
   private countsOutside(x: ts.Node): ts.Node | undefined {

@@ -297,6 +297,116 @@ describe("a `Promise.all` of writes whose triggers merge by a key what waits, in
   }, 60_000);
 });
 
+// What a trigger counts of its two rows, in a `Map` that it makes and gives to a helper, which changes what it takes out of it.
+const SUMS = `type Part = { shelf: string; key: string; count: number; sums?: Record<string, number> };
+type Of<T extends Kept> = DataModel[T]["document"];
+function partOf<T extends Kept>(table: T, row: Of<T>): Part | null {
+  switch (table) {
+    case "books": { const book = row as unknown as Of<"books">; return book.seen === undefined ? null : { shelf: book.shelf, key: "books", count: 1, sums: { seen: book.seen, names: book.name.length } }; }
+    case "loans": { const loan = row as unknown as Of<"loans">; return { shelf: loan.shelf, key: "loans", count: 1 }; }
+    default: return null;
+  }
+}
+function add(parts: Map<string, Part>, part: Part, by: 1 | -1) {
+  const id = JSON.stringify([part.shelf, part.key]);
+  const current = parts.get(id) ?? { shelf: part.shelf, key: part.key, count: 0 };
+  current.count += part.count * by;
+  if (part.sums) {
+    current.sums ??= {};
+    for (const [key, value] of Object.entries(part.sums)) {
+      current.sums[key] = (current.sums[key] ?? 0) + value * by;
+    }
+  }
+  parts.set(id, current);
+}
+const isNothing = (part: Part) => part.count === 0 && Object.values(part.sums ?? {}).every((x) => x === 0);
+async function write(db: MutationCtx["db"], part: Part, now: number) { await db.insert("jobs", { shelf: part.shelf as Id<"shelves">, of: \`\${part.key}:\${part.count}:\${JSON.stringify(part.sums ?? {})}:\${now > 0}\` }); }
+`;
+const EACH_SUMS = `function follow<T extends Kept>(table: T) {
+  triggers.register(table, async (ctx, change) => {
+    const parts = new Map<string, Part>();
+    if (change.oldDoc) { const p = partOf(table, change.oldDoc); if (p) add(parts, p, -1); }
+    if (change.newDoc) { const p = partOf(table, change.newDoc); if (p) add(parts, p, 1); }
+    const now = Date.now();
+    for (const part of parts.values()) if (!isNothing(part)) await write(ctx.innerDb, part, now);
+  });
+}
+for (const table of KEPT) if (table !== "loans") follow(table);
+`;
+const COUNTS = "const work = customMutation(mutation, customCtx(triggers.wrapDB));\n";
+const sums = (queue = SUMS, each = EACH_SUMS) => shop({ queue: `const ALL = new Map<string, Part>();\nconst START: Part = { shelf: "", key: "", count: 0 };\nconst NONE: Record<string, number> = {};\nconst mapOf = () => ALL;\n${queue}`, each, run: "", work: COUNTS }).replace("{ customMutation }", "{ customCtx, customMutation }");
+describe("a `Promise.all` of writes whose triggers fill a `Map` of their own by a helper", () => {
+  it("converts", async () => {
+    const { why, converts } = await add(sums());
+    expect(why).toBe("");
+    expect(converts).toBe(true);
+  }, 60_000);
+  const ALL = EACH_SUMS.replace("new Map<string, Part>()", "ALL");
+  it.each<[string, string, string]>([
+    ["the `Map` is a module's, by another name", sums(SUMS, ALL), "what `ALL`"],
+    ["the `Map` is a module's, that a function gives", sums(SUMS, EACH_SUMS.replace("new Map<string, Part>()", "mapOf()")), "what `ALL`"],
+    ["the `Map` is a module's, given as it is", sums(SUMS, EACH_SUMS.replaceAll("add(parts,", "add(ALL,")), "`add(ALL, p, -1)`"],
+    ["one is taken out of a module's and changed", sums(SUMS, EACH_SUMS.replace("    const now", "    const one = ALL.get(change.id); if (one) one.count += 1;\n    const now")), "what `ALL`"],
+    ["the `Map` is on the ctx", sums(SUMS, EACH_SUMS.replace("new Map<string, Part>()", "(ctx as unknown as { run: { parts: Map<string, Part> } }).run.parts")), "not known, by `"],
+    ["what is not there comes out of a module's", sums(SUMS.replace("parts.get(id) ??", "parts.get(id) ?? ALL.get(id) ??")), "not known, by `current.count` (b.ts:"],
+    ["what is not there is a module's", sums(SUMS.replace("{ shelf: part.shelf, key: part.key, count: 0 }", "START")), "not known, by `current.count` (b.ts:"],
+    ["a member that is not there is a module's", sums(SUMS.replace("current.sums ??= {};", "current.sums ??= NONE;")), "not known, by `current.sums[key]` (b.ts:"],
+    ["the trigger puts a module's under a member of one", sums(SUMS, EACH_SUMS.replace("    const now", "    for (const part of parts.values()) part.sums = NONE;\n    if (change.newDoc) { const p = partOf(table, change.newDoc); if (p) add(parts, p, 1); }\n    const now")), "not known, by `part.sums` (b.ts:"],
+    ["the helper puts it in a module's too", sums(SUMS.replace("  parts.set(id, current);", "  parts.set(id, current);\n  ALL.set(id, current);")), "`ALL.set`"],
+  ])("stays async where %s", async (_, b, says) => {
+    const { why, converts } = await add(b);
+    expect(why).toContain(says);
+    expect(why).toContain("an element changes");
+    expect(converts).toBe(false);
+  }, 60_000);
+
+  // Two tables, whose triggers have a `Map` each, and elements that write to one and to the other.
+  const BOTH = `export const add = own({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => {
+  try { await Promise.all(["a", "bad", "b"].map(async (body) => { if (body === "bad") throw new Error("no"); await (body === "b" ? ctx.db.insert("notes", { body }) : ctx.db.insert("docs", { body })); })); } catch (e) { console.error(e); }
+  for (let i = 0; i < 40; i++) await ctx.db.get(id);
+  await ctx.db.patch(id, { body: "a", at: 3 });
+  return (await ctx.db.query("notes").collect()).at(-1)?.body;
+} });
+`;
+  it("answer and write the same, as they were written and converted", async () => {
+    const own = SUMS.slice(SUMS.indexOf("function add("), SUMS.indexOf("async function write("));
+    const a = await app(`told-${++n}`, `${HEAD}import type { DataModel } from "./_generated/dataModel";
+const KEPT = ["docs", "notes"] as const;
+type Kept = (typeof KEPT)[number];
+type Part = { shelf: string; key: string; count: number; sums?: Record<string, number> };
+type Of<T extends Kept> = DataModel[T]["document"];
+function partOf<T extends Kept>(table: T, row: Of<T>): Part | null {
+  switch (table) {
+    case "docs": { const doc = row as unknown as Of<"docs">; return { shelf: doc.body, key: "docs", count: 1, sums: { at: doc.at ?? 0, size: doc.body.length } }; }
+    case "notes": { const note = row as unknown as Of<"notes">; return { shelf: note.body, key: "notes", count: 1 }; }
+    default: return null;
+  }
+}
+${own}const triggers = new Triggers<DataModel, MutationCtx>();
+function follow(table: Kept) {
+  triggers.register(table, async (ctx, change) => {
+    const parts = new Map<string, Part>();
+    if (change.oldDoc) { const p = partOf(table, change.oldDoc); if (p) add_(parts, p, -1); }
+    if (change.newDoc) { const p = partOf(table, change.newDoc); if (p) add_(parts, p, 1); }
+    for (const part of parts.values()) if (!isNothing(part)) await ctx.db.insert("audit", { by: JSON.stringify(part) });
+  });
+}
+for (const table of KEPT) follow(table);
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+${BOTH}`.replace("function add(", "function add_("), {
+      "schema.ts": `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ docs: defineTable({ body: v.string(), at: v.optional(v.number()) }), notes: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }) });\n`,
+    });
+    expect(a.r.findings.filter((f) => f.file === "b.ts" && f.code === "async-handler").map((f) => f.message)).toEqual([]);
+    const out = await compare(a, [{ fn: "add", kind: "mutation" }]);
+    expect(out.add!.original).toEqual([{ value: "b" }, { value: "b" }]);
+    // (Of what is there at the end, `compare` has two tables. The last of the notes is what it answers.)
+    const { have, want } = out.add!.wrote!;
+    expect(want.audit.map((x) => JSON.parse(x.by).count)).toEqual([1, 1, -1, 1]);
+    expect(have).toEqual({ docs: want.docs, audit: want.audit });
+    expect(out.add!.converted).toEqual(out.add!.original);
+  }, 60_000);
+});
+
 describe("such triggers, as they were written and converted", () => {
   it.each<[string, string, unknown]>([
     ["all the writes are made", TELLS('["a", "none", "a"]'), ""],
