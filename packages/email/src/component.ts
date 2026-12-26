@@ -2942,11 +2942,12 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
       }
     }
   }
-  // The raw message and the attachments are stored concurrently.
+  // The raw message and the attachments are stored concurrently. The component's own files: they go with the message
+  // (retention), also in an app that keeps its files, and when the message is never written.
   const [raw, ...attachments] = await Promise.all([
-    canStore && c.storeRaw !== false ? ctx.storage.store(bytes, { contentType: "message/rfc822" }) : Promise.resolve(undefined),
+    canStore && c.storeRaw !== false ? ctx.storage.store(bytes, { contentType: "message/rfc822", collect: "unused" }) : Promise.resolve(undefined),
     ...(canStore ? p.attachments : []).map(async (a) => {
-      const file = await ctx.storage.store(a.content, { contentType: a.contentType });
+      const file = await ctx.storage.store(a.content, { contentType: a.contentType, collect: "unused" });
       return { filename: a.filename, contentType: a.contentType, file, size: a.content.length, ...(a.contentId ? { contentId: a.contentId } : {}), ...(a.inline ? { inline: true } : {}) };
     }),
   ]);
@@ -3057,7 +3058,7 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
     attachments: p.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, content: a.content, ...(a.contentId ? { contentId: a.contentId } : {}), ...(a.inline ? { inline: true } : {}) })),
     ...(c.storeRaw !== false ? { raw: bytes } : {}),
   };
-  const store = (b: Uint8Array, contentType: string) => ctx.storage.store(b, { contentType });
+  const store = (b: Uint8Array, contentType: string) => ctx.storage.store(b, { contentType, collect: "unused" });
   const refused = (e: unknown): "refuse" => {
     console.error(`ember email: sealing an inbound message for ${mailbox} failed: ${(e as Error).message}`);
     return "refuse";

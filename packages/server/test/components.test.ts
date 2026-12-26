@@ -200,6 +200,11 @@ describe("composition", () => {
     expect(defineApp({ storage: { fileIds: "unique" } }).storage).toEqual({ fileIds: "unique" });
     expect(() => defineApp({ storage: { unreferenced: true as unknown as "keep" } })).toThrow(/^defineApp: storage.unreferenced must be "collect" or "keep" \(got true\)$/);
     expect(defineApp({ storage: { fileIds: "shared", unreferenced: "keep" } }).storage).toEqual({ fileIds: "shared", unreferenced: "keep" });
+    expect(() => defineApp({ storage: { fileIds: "unique", deleteInUse: true as unknown as "allow" } })).toThrow(/^defineApp: storage.deleteInUse must be "refuse" or "allow" \(got true\)$/);
+    expect(defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } }).storage).toEqual({ fileIds: "unique", deleteInUse: "allow" });
+    expect(defineApp({ storage: { deleteInUse: "refuse" } }).storage).toEqual({ deleteInUse: "refuse" });
+    // One delete would take the file from everyone who stored these bytes.
+    for (const fileIds of [{}, { fileIds: "shared" }] as const) expect(() => defineApp({ storage: { ...fileIds, deleteInUse: "allow" } })).toThrow(/^defineApp: storage.deleteInUse "allow" needs storage.fileIds "unique": /);
     expect(() => defineApp({ storage: { format: 2 } as unknown as { compactFormat: 2 } })).toThrow(/defineApp: unknown storage option "format"/);
     expect(() => defineApp({ storage: null as unknown as {} })).toThrow(/defineApp: storage must be an object/);
   });

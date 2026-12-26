@@ -778,8 +778,9 @@ export const functions = {
         if (body === null) return { error: "payload missing", durationMs: 0 };
         if (p.offload) {
           // Large payloads leave the shard on their first attempt (content-addressed: concurrent attempts store one object).
+          // The component's own file: it goes with the message, also in an app that keeps its files, and when no message ever names it.
           try {
-            const file = await ctx.storage.store(new TextEncoder().encode(body), { contentType: "application/json" });
+            const file = await ctx.storage.store(new TextEncoder().encode(body), { contentType: "application/json", collect: "unused" });
             await ctx.runMutation(unsafeRef<"mutation">("lib:offload"), { messageId: p.messageId, file });
           } catch (e) {
             console.error("webhooks: payload offload failed (kept in the shard)", e);

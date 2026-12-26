@@ -27,6 +27,7 @@ import {
   type QueryProfile,
   externalIndexes,
   FILES_DDL,
+  FILES_TABLE,
   FileStore,
   jobFailedNotice,
   makeId,
@@ -39,6 +40,7 @@ import {
   outboxNextAt,
   outboxStats,
   type FetchedItem,
+  type DeleteFileOptions,
   type FileRow,
   type StuckPage,
   type ForeignIds,
@@ -46,6 +48,7 @@ import {
   type ImportBodiesTurn,
   type ImportBody,
   type ImportFileRow,
+  type ImportFilesResult,
   type ImportFinishResult,
   type ImportHashPage,
   type ImportExportPage,
@@ -1439,6 +1442,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.nextFilesAt = undefined;
         this.blobs.changed();
       },
+      onDelete: (id, found) => found !== "none" && this.rowMoved(FILES_TABLE, id),
       blobBacklog,
       blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
       ...(blobGrace !== undefined ? { blobGraceMs: blobGrace } : {}),
@@ -5213,8 +5217,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private resumable(readSet: ReadSet, version: number, entry: QueryEntry | undefined): boolean {
     if (entry?.unbumpedAt !== undefined && version <= entry.unbumpedAt) return false;
-    // Job state (`ctx.scheduler.get/list`) is not in the change log.
-    for (const e of readSet) if (e.kind !== "db" || e.table === JOBS_TABLE) return false;
+    // Job state (`ctx.scheduler.get/list`) is not in the change log, nor is a file that was deleted (`FileStoreOptions.onDelete`).
+    for (const e of readSet) if (e.kind !== "db" || e.table === JOBS_TABLE || e.table === FILES_TABLE) return false;
     return true;
   }
 
@@ -6082,8 +6086,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.scheduledJobs({ ...(o.state ? { state: o.state } : {}), limit });
   }
 
-  /** Job ids whose state changed since the last flush (queries that read them re-run, without a new version). */
-  private readonly changedJobs = new Set<string>();
+  /** Rows of Ember's own that changed since the last flush, jobs and files (queries that read them re-run, without a new version). */
+  private readonly movedRows = new Map<string, { table: string; id: string }>();
 
   /**
    * A job's row changed (scheduled, started, finished, cancelled, collected): the queries that read it with
@@ -6094,15 +6098,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Any write of a `_jobs` row comes through here: the next arm reads the next job time again.
     this.nextJobAt = undefined;
     if (!jobId) return;
-    if (!this.changedJobs.size) queueMicrotask(() => this.flushJobChanges());
-    this.changedJobs.add(jobId);
+    this.rowMoved(JOBS_TABLE, jobId);
   }
 
-  private flushJobChanges(): void {
-    const ids = [...this.changedJobs];
-    this.changedJobs.clear();
-    if (!ids.length || (!this.queries.size && !this.gates.size)) return;
-    this.rerunWithoutCommit(ids.map((id) => ({ table: JOBS_TABLE, id, before: { _id: id }, after: { _id: id } }) as unknown as RowChange));
+  /** Also for a write that rolls back: the queries then run again and answer the same. */
+  private rowMoved(table: string, id: string): void {
+    if (!this.movedRows.size) queueMicrotask(() => this.flushMovedRows());
+    this.movedRows.set(`${table} ${id}`, { table, id });
+  }
+
+  private flushMovedRows(): void {
+    const rows = [...this.movedRows.values()];
+    this.movedRows.clear();
+    // (Also what a nested query read of them, which no subscription may have now.)
+    if (rows.length) this.memoGen++;
+    if (!rows.length || (!this.queries.size && !this.gates.size)) return;
+    this.rerunWithoutCommit(rows.map(({ table, id }) => ({ table, id, before: { _id: id }, after: { _id: id } }) as unknown as RowChange));
   }
 
   /** Re-runs what read something that moved with no row change of its own: `changes` stand for it, at the same version. */
@@ -10187,11 +10198,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return out;
   }
 
-  async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
+  async importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<FileResult<ImportFilesResult>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
     this.holdForImport();
-    const r = this.importOp(shard, true, () => this.engine.importer.files(rows));
+    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted));
     if (this.due.needsArm) this.armAlarm();
     return r;
   }
@@ -10351,7 +10362,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileMeta(shard: string, id: string): Promise<FileRow | null> {
-    const r = this.fileOp(shard, () => this.files.get(id), false, true);
+    const r = this.fileOp(shard, () => this.files.live(id), false, true);
     // A refused shard (or a failing read) is not "no such file": the caller gets the error, as from `fileUrl`.
     if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
     return r.value;
@@ -10381,7 +10392,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r.value;
   }
 
-  async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>> {
+  async fileRegister(shard: string, info: Parameters<FileStore["register"]>[0]): Promise<FileResult<string>> {
     return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
   }
 
@@ -10455,9 +10466,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }, true);
   }
 
-  async fileDelete(shard: string, id: string): Promise<FileResult<null>> {
+  async fileDelete(shard: string, id: string, opts?: DeleteFileOptions): Promise<FileResult<null>> {
+    this.setShardName(shard);
+    // Its queries read files then, and this is no commit: those that wait since a hibernation have to hold the file's answer first (`warmAll`).
+    if (this.storageOpts.deleteInUse === "allow" && !this.refused) this.warmAll();
     return this.fileOp(shard, () => {
-      this.files.delete(id, Date.now());
+      this.files.delete(id, Date.now(), opts);
       return null;
     }, false, false, () => true);
   }

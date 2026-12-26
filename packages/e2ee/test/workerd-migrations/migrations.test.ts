@@ -8,7 +8,7 @@
  * - the deploy guard of `ember deploy` (the CLI's `e2eeDeployGuard`) asking this shard: "required" -> "optional" over
  *   encrypted documents is refused with the count (`E2eeDowngradeError`) unless --allow-e2ee-downgrade.
  */
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { E2EE_PLANNER_VERSION, makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
@@ -17,7 +17,7 @@ import { deriveScopeKeys } from "../../src/keys.ts";
 import { openFileBlob, runClientMigration } from "../../src/migrations.ts";
 import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "../../src/files.ts";
 import { e2eeDeployGuard, throwE2eeRefusals, E2eeDowngradeError } from "../../../cli/src/deploy/preflight.ts";
-import { BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, sql, status, transport } from "./world.ts";
+import { BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, shardStub, sql, status, transport } from "./world.ts";
 import { manifest, schema } from "./worker.ts";
 
 type Note = { _id: string; n: number; title?: string; body?: string; attachments?: string[]; _e2ee?: E2eeEnvelope };
@@ -48,6 +48,42 @@ describe("#203: EMBERF2 where the schema holds an E2eeFileRef (real R2)", () => 
     expect(fb.key).not.toEqual(oldRef.key);
     expect(fb.name).toBe("k.pdf");
     expect(new TextDecoder().decode(await openFileBytes(await blob(fb.id), fb))).toBe("a sealed object whose key sits in clear");
+  });
+});
+
+describe("the clear files that an encrypt replaces (real R2, in an app that keeps its files)", () => {
+  it("the job is done only when their objects are gone: while R2 refuses the delete it says what it waits for", async () => {
+    await setup();
+    const bytes = new TextEncoder().encode("a clear file");
+    const id = await run("mig:writeFile", { bytes, sealed: false });
+    await run("refs:insert", { doc: { title: "t", file: id } });
+    const [{ key }] = (await sql<{ key: string }>(`SELECT "key" FROM "_files" WHERE "id" = ?`, id)) as [{ key: string }];
+    type Inside = { env: Record<string, unknown> };
+    const inside = <T>(f: (i: Inside) => T) => runInDurableObject(shardStub(), (i) => f(i as unknown as Inside)) as Promise<T>;
+    const real = await inside((i) => i.env);
+    const r2 = real.EMBER_FILES as R2Bucket;
+    let refused = 0;
+    await inside((i) => {
+      const bucket = new Proxy(r2, { get: (b, k) => (k === "delete" ? () => (refused++, Promise.reject(new Error("R2 failed (test)"))) : typeof b[k as "get"] === "function" ? (b[k as "get"] as () => unknown).bind(b) : b[k as "get"]) });
+      i.env = { ...real, EMBER_FILES: bucket };
+    });
+    await run("mig:start", { table: "refs", direction: "encrypt" });
+    await poll(async () => (await status("encrypt", "refs")).lastError?.startsWith("waiting: 1 old files") === true);
+    // It asks again, and stays where it is: the document is sealed, its clear file is no file of the app any more, and the bytes are there.
+    await new Promise((r) => setTimeout(r, 6_000));
+    expect(await status("encrypt", "refs")).toMatchObject({ state: "running", filesReplaced: 1 });
+    expect(refused).toBeGreaterThan(0);
+    expect(await run("mig:readFile", { id })).toBeNull();
+    expect(await inside(() => r2.head(key).then((o) => o?.size))).toBe(bytes.length);
+    await inside((i) => void (i.env = real));
+    // (The collector tries again after a minute: here it is over.)
+    await sql(`UPDATE "_files" SET "updated_at" = 0 WHERE "state" = 'deleting'`);
+    await run("mig:deleteFile", { id: await run("mig:writeFile", { bytes: new Uint8Array([1]), sealed: false }) });
+    await poll(async () => (await status("encrypt", "refs")).state === "done");
+    const done = await status("encrypt", "refs");
+    expect(done).toMatchObject({ filesReplaced: 1 });
+    expect([done.filesHeld, done.lastError]).toEqual([undefined, undefined]);
+    expect(await inside(() => r2.head(key))).toBeNull();
   });
 });
 

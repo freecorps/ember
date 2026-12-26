@@ -14,7 +14,7 @@ const app = defineApp().use(expoUpdates, { config: { signing: { keyId: "main" } 
 const hex = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
 const m = (name: string) => unsafeRef<"mutation">(`@expoUpdates/lib:${name}`);
 
-const harness = () => emberTest({ schema, modules: {}, app, env: { EXPO_UPDATES_PRIVATE_KEY: keys.pkcs1 } });
+const harness = (a = app) => emberTest({ schema, modules: {}, app: a, env: { EXPO_UPDATES_PRIVATE_KEY: keys.pkcs1 } });
 
 /** The CLI's upload step: prepareAssets, PUT the ones with a ticket, confirm. Returns how many were uploaded. */
 async function upload(t: EmberTest, files: Record<string, string>): Promise<number> {
@@ -233,6 +233,27 @@ describe("expo updates component", () => {
     await t.advance(26 * 3600_000);
     expect(await stateOf(first.storageId)).toBe("gone");
     expect(await stateOf(second.storageId)).toBe("ready");
+  });
+
+  test.each(["collect", "keep"] as const)("of two uploads that both arrived, the one that no asset names goes, in an app that says %s", async (unreferenced) => {
+    const t = harness(defineApp({ storage: { unreferenced, fileIds: "unique" } }).use(expoUpdates, { config: { signing: { keyId: "main" } } }));
+    const body = "twice";
+    const prep = async () =>
+      ((await t.mutation(m("prepareAssets"), { assets: [{ sha256: hex(body), size: body.length, contentType: "application/javascript" }] })) as Array<{ upload?: { url: string; headers: Record<string, string>; storageId: string; shard: string; token: string } }>)[0]!.upload!;
+    const both = [await prep(), await prep()];
+    for (const u of both) {
+      expect((await t.fetch(u.url, { method: "PUT", headers: u.headers, body })).status).toBe(200);
+      expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: u.shard, storageId: u.storageId, token: u.token }) })).status).toBe(200);
+    }
+    const files = () => t.engine().importer.page("_storage", 0, 100).docs.length;
+    await t.advance(26 * 3600_000);
+    expect(files()).toBe(2);
+    expect(await t.mutation(unsafeRef<"mutation">("@expoUpdates/lib:sweepUploads"), {})).toBe(1);
+    await t.advance(26 * 3600_000);
+    expect(files()).toBe(1);
+    const kept = await publish(t, { bundle: body });
+    expect(kept.uploaded).toBe(0);
+    expect(await (await t.fetch((await ask(t)).manifest.launchAsset.url)).text()).toBe(body);
   });
 
   test("an upload confirmed after its reference was let go is found again by prepareAssets, with no new upload", async () => {

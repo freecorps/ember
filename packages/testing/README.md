@@ -149,7 +149,7 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   `t.mutation`, `t.action`, `t.fetch`, another `t.run`, a job whose timer fires) wait for it; inside the callback use its
   `ctx` (`ctx.runQuery`, `ctx.runMutation`), as `t.*` there is an error. `ctx.storage` has `store` and `get` as well as
   what a mutation has, and `get` gives a `Blob`, as Convex's (an action of the app gets Ember's file, as in production). A file
-  that the callback deletes can be read until it ends; on Convex it is gone at once. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
+  that the callback deletes is gone at once, as on Convex. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
 - Differences: the db API is synchronous (`await ctx.db.get(id)` still works, handlers must be synchronous);
   `withIdentity({ name, email, ...claims })` becomes `{ subject, issuer, claims: { tokenIdentifier,
   name, email, ...claims } }` (issuer `https://convex.test`, a subject derived from the fields, as convex-test).
@@ -159,6 +159,9 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
 - A stored file that no `v.file()` field names stays, as in Convex, unless the app has `storage: { unreferenced: "collect" }`.
   In production it is so only with `unreferenced: "keep"`, which the command writes as well: without it, such a file is deleted
   after 24 hours, and the console says so when a test's clock goes past them.
+- `ctx.storage.delete` takes a file that a `v.file()` field names, as in Convex, unless the app has `storage: { deleteInUse: "refuse" }`
+  (or `fileIds: "shared"`). In production it is so only with `deleteInUse: "allow"`, which the command writes as well: without it, the
+  delete throws `FileInUse`, and the console says so when a test deletes such a file.
 - Components: the `ember.config.ts` among the modules is the app, so what it installs is there, with its config, as in the
   Worker (its `limits` and declared `env` too). The option `app` wins over it. A suite may go on registering them, before
   the first call of `t` (later is an error): `register(t, name?)` of

@@ -267,6 +267,17 @@ describe("files GC: index use", () => {
     }
   });
 
+  test("stored() seeks the content each time, and a deleted copy by the index of those", () => {
+    const sha = "d".repeat(64);
+    const driver = filesDb([{ id: "r1", state: "ready", refcount: 0, zero_since: 0, sha256: sha }]);
+    const r = trace(driver, () => store(driver).stored(sha));
+    expect(r.value).toBe("deleted");
+    expect(r.stmts).toHaveLength(1);
+    const details = plan(driver, r.stmts[0]!.sql, r.stmts[0]!.params).filter((d) => d.includes("_files"));
+    expect(details, details.join("\n")).toHaveLength(3);
+    for (const [i, ix] of ["_files_sha", "_files_gone", "_files_sha"].entries()) expect(details[i]).toMatch(new RegExp(`^SEARCH _files USING (COVERING )?INDEX ${ix} \\(sha256=\\?\\)$`));
+  });
+
   test("generateUploadUrl reads only a ready copy of the content", () => {
     const sha = "c".repeat(64);
     const driver = filesDb([{ id: "p1", state: "pending", refcount: 0, zero_since: 5, sha256: sha }]);
@@ -357,6 +368,7 @@ describe("internal indexes: an existing shard is upgraded on its next wake", () 
     first.migrate();
     // What an older runtime left: the previous indexes instead of the new ones (same schema version).
     driver.exec(`DROP INDEX "_files_gc_due"`);
+    driver.exec(`DROP INDEX "_files_gone"`);
     driver.exec(`CREATE INDEX "_files_gc" ON "_files" ("zero_since") WHERE "refcount" = 0`);
     driver.exec(`DROP INDEX "${OUTBOX}_due"`);
     driver.exec(`INSERT INTO "${OUTBOX}" VALUES ('docs', 'by_vec', 'x', 1, 0, 0, 0)`);
@@ -367,7 +379,7 @@ describe("internal indexes: an existing shard is upgraded on its next wake", () 
     const wake = () => trace(driver, () => createEngine({ schema: outboxSchema, driver }).migrate()).stmts.map((s) => s.sql);
     const upgrade = wake();
     // `_sent` is kept for one release (a rolled-back runtime names it in `INDEXED BY`; see OUTBOX_DDL).
-    expect(indexes()).toEqual(["_ember_ext_outbox_due", "_ember_ext_outbox_sent", "_files_deleting", "_files_gc_due", "_files_key", "_files_sha"]);
+    expect(indexes()).toEqual(["_ember_ext_outbox_due", "_ember_ext_outbox_sent", "_files_deleting", "_files_gc_due", "_files_gone", "_files_key", "_files_sha"]);
     const ddl = (stmts: string[]) => stmts.filter((s) => /^\s*(CREATE|DROP)/i.test(s));
     expect(ddl(upgrade).some((s) => s.includes(`"_files_gc_due"`))).toBe(true);
     expect(ddl(upgrade).some((s) => s.includes(`"${OUTBOX}_due"`))).toBe(true);

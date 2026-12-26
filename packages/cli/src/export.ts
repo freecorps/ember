@@ -3,7 +3,7 @@
 // deployment without Convex. Layout:
 //   ember-export.json                                  { format: "ember-export", version, project, createdAt, shards: [...] }
 //   shards/<base64url(shard)>/<table>/documents.jsonl   one document per line (tagged JSON: bigint, bytes)
-//   shards/<base64url(shard)>/_storage/documents.jsonl  `_files` rows { id, sha256, size, contentType, createdAt }
+//   shards/<base64url(shard)>/_storage/documents.jsonl  `_files` rows { id, sha256, size, contentType, createdAt, collect? }
 //   files/<sha256>                                     bytes, once per content
 //   shards/<base64url(shard)>/_blobs/documents.jsonl    bodies of `v.blob()` fields { id, size, text, table, createdAt }, a small one's `bytes` too
 //   blobs/<base64url(shard)>/<id>                       the bytes of the others
@@ -21,7 +21,7 @@ import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { sendBodies, type OutBody } from "./import-bodies.ts";
 import { copiesLack, LiveCopies, unsourced, unsourcedLine, type Unsourced } from "./import-copies.ts";
-import { AdminClient, finishImport, isCopy, type ImportTarget } from "./import-convex.ts";
+import { AdminClient, finishImport, isCopy, sendDeleted, type ImportTarget } from "./import-convex.ts";
 import { ZipReader, ZipWriter } from "./zip.ts";
 
 export const EXPORT_FORMAT = "ember-export";
@@ -32,7 +32,7 @@ export interface ExportManifest {
   version: 1 | 2;
   project: string;
   createdAt: number;
-  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Files and bodies that its documents name, or that it lists, and whose bytes it did not have. */ missing?: string[]; /** `.replicated()` tables with rows here, which are copies and not in the export. */ copies?: string[]; /** Of those, the rows that the source did not have either: no shard of the export has them. */ unsourced?: Record<string, Unsourced> }>;
+  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Files and bodies that its documents name, or that it lists, and whose bytes it did not have. */ missing?: string[]; /** Files that its documents name and that the app had deleted (`storage: { deleteInUse: "allow" }`). */ deleted?: string[]; /** `.replicated()` tables with rows here, which are copies and not in the export. */ copies?: string[]; /** Of those, the rows that the source did not have either: no shard of the export has them. */ unsourced?: Record<string, Unsourced> }>;
 }
 
 type ShardEntry = ExportManifest["shards"][number];
@@ -57,7 +57,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
     /** The runtime says what its documents name, and gives a body by its id. */
     let says = false;
     let local: ((table: string, docs: readonly unknown[]) => string[]) | undefined;
-    const pages = async function* (shard: string, table: string, count: (n: number) => void, o: { ids?: string[]; named?: Set<string> } = {}) {
+    const pages = async function* (shard: string, table: string, count: (n: number) => void, o: { ids?: string[]; named?: Set<string>; deleted?: Set<string> } = {}) {
       let after = 0;
       for (;;) {
         const p = await admin.call<ImportExportPage>("GET", `/api/_ember/import/export?${new URLSearchParams({ shard, table, after: String(after), limit: "1000", blobs: "1", ...(o.ids ? { ids: o.ids.join(",") } : {}) })}`);
@@ -65,6 +65,10 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         // (An older runtime does not say what they name: this project's schema does.)
         says ||= p.refs !== undefined;
         if (o.named) for (const id of p.refs ?? (local ??= await localRefs(project, log))(table, p.docs)) o.named.add(id);
+        for (const id of p.deleted ?? []) {
+          o.named?.delete(id);
+          o.deleted?.add(id);
+        }
         for (const d of p.docs) yield `${encodeJson(d)}\n`;
         if (p.next === null) return;
         after = p.next;
@@ -75,10 +79,12 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
       const entry: ShardEntry = { name: shard, foreignIds: meta.foreignIds, classicTables: meta.classicTables, tables: {}, files: 0 };
       /** What the documents name and none of the lists below has. */
       const named = new Set<string>();
+      /** What they name and the app has deleted (`DeleteInUse`): nothing is lacking. */
+      const deleted = new Set<string>();
       for (const t of meta.tables) {
         if (!t.rows) continue;
         let n = 0;
-        await zip.add(`shards/${b64url(shard)}/${t.name}/documents.jsonl`, pages(shard, t.name, (k) => (n += k), { named }));
+        await zip.add(`shards/${b64url(shard)}/${t.name}/documents.jsonl`, pages(shard, t.name, (k) => (n += k), { named, deleted }));
         entry.tables[t.name] = n;
       }
       if (meta.projections?.length) log(`${shard}: ${meta.projections.join(", ")} left out: a projection's rows are other shards', and come back by themselves`);
@@ -121,7 +127,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         let n = 0;
         const rows = (async function* () {
           if (meta.blobs) yield* pages(shard, "_blobs", (k) => (n += k));
-          for (const ids = says ? [...named] : []; ids.length; ) yield* pages(shard, "_blobs", (k) => (n += k), { ids: ids.splice(0, IDS_PER_CALL) });
+          for (const ids = says ? [...named] : []; ids.length; ) yield* pages(shard, "_blobs", (k) => (n += k), { ids: ids.splice(0, IDS_PER_CALL), named, deleted });
         })();
         const first = await rows.next();
         if (!first.done) {
@@ -138,6 +144,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         }
       }
       for (const id of named) lack(entry, id);
+      if (deleted.size) entry.deleted = [...deleted].sort();
       manifest.shards.push(entry);
       log(`${shard}: ${Object.values(entry.tables).reduce((a, b) => a + b, 0)} documents, ${entry.files} files${entry.blobs ? `, ${entry.blobs} v.blob() bodies` : ""}`);
     }
@@ -365,6 +372,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
         if (rows.length) await admin.call("POST", "/api/_ember/import/files", { shard: s.name, rows });
         r.files += rows.length;
       }
+      await sendDeleted(admin, s.name, s.deleted ?? []);
       const missing = await finishImport(admin, s.name);
       if (missing) {
         log(`warning: ${missing}`);
