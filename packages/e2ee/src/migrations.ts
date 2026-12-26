@@ -136,6 +136,14 @@ export type E2eeMigrationStatus = {
   bodiesReplaced?: number;
   /** The old bodies that another document still refers to: they stay, and with them their key, until that one is migrated as well. */
   bodiesHeld?: number;
+  /**
+   * The files (`v.file()`, `E2eeFileRef`) that the documents held before and that the job replaced and deleted, in its passes. `done` says
+   * that their bytes are gone from the shard's storage, but for `filesHeld`: bytes that a file which was not deleted has too (the
+   * same file in another document, or another file with the same content). Some of their ids: `heldFiles`.
+   */
+  filesReplaced?: number;
+  filesHeld?: number;
+  heldFiles?: string[];
   /** Why it failed. Of a running job: what it waits for, or a document whose write was refused. */
   lastError?: string;
   createdAt: number;
@@ -156,6 +164,8 @@ export const FILE_CHUNK_BYTES = 1 << 20;
 const BATCH_BODY_BYTES = 8 << 20;
 /** How long a batch waits when too many bodies are not copied to R2 yet: the Worker's, which seals it again, and at most the client's. */
 const BACKLOG_WAIT_MS = 30_000;
+/** How long the last batch waits for the collector to delete the files that the job replaced: moments, unless R2 refuses. */
+const FILES_WAIT_MS = 5_000;
 /** The largest body that the engine takes (`BLOB_MAX_BYTES`), sealed or not. */
 const MAX_BODY_BYTES = 2 << 20;
 /**
@@ -375,6 +385,12 @@ function fixedChunk(s: Shape | undefined): number | undefined {
   return c?.kind === "literal" && typeof c.value === "number" ? c.value : undefined;
 }
 type FileValue = string | E2eeFileRef;
+const fileIdOf = (x: FileValue): string => (typeof x === "string" ? x : x.id);
+/** `MigrationItem.replaced`: the files of a payload that its new form has no more. */
+const replacedFiles = (was: ReadonlySet<string>, now: readonly string[]): Pick<MigrationItem, "replaced"> => {
+  const replaced = [...was].filter((id) => !now.includes(id));
+  return replaced.length ? { replaced } : {};
+};
 const isRefValue = (x: unknown): x is E2eeFileRef => typeof x === "object" && x !== null && !Array.isArray(x) && typeof (x as { id?: unknown }).id === "string";
 
 /**
@@ -858,13 +874,13 @@ export type E2eeMigrationsOptions = {
   audit?: { redactTable: unknown; scrubArchives: unknown; settlePending: unknown };
 };
 
-type Ctx = { db: unknown; blobs: { references(ref: unknown): number; backlog(): { bytes: number; limit: number } }; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
+type Ctx = { db: unknown; storage: { delete(id: string): void; getMetadata(id: string): { sha256: string | null } | null }; blobs: { references(ref: unknown): number; backlog(): { bytes: number; limit: number } }; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
 type ActionCtxLike = {
   shard: string;
   runQuery(fn: unknown, args?: unknown): Promise<unknown>;
   runMutation(fn: unknown, args?: unknown): Promise<unknown>;
   blobs: { get(ref: { id: string }): Promise<string | Uint8Array | null> };
-  storage: { get(id: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>; store(data: Uint8Array, opts?: { contentType?: string }): Promise<string>; delete(id: string): Promise<void> };
+  storage: { get(id: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>; store(data: Uint8Array, opts?: { contentType?: string; collect?: "abandoned" }): Promise<string>; delete(id: string): Promise<void> };
 };
 type Db = {
   get(id: string): Record<string, unknown> | null;
@@ -894,10 +910,14 @@ export type MigrationItem = {
   grants?: { readGrantsVersion: number; replace: SignedGrant[] };
   bi?: MigrationBlindIndexes;
   bodies?: Record<string, Uint8Array | string | null>;
+  /** The files whose content the new payload has in others: deleted with the write, unless a document still names them. */
+  replaced?: string[];
 };
 export type MigrationItemResult = "ok" | "conflict" | "gone" | "refused";
-/** What `applyOne` answers: with an "ok", the old bodies it left without a document, and those that another one holds. */
-type Applied = { result: MigrationItemResult; replaced: number; held: number };
+/** What `applyOne` answers: with an "ok", the old bodies it left without a document, those that another one holds, and the old files. */
+type Applied = { result: MigrationItemResult; replaced: number; held: number; files: OldFile[] };
+/** A file that a job replaced, by its content too: another file may have the same. */
+type OldFile = { id: string; sha256: string };
 
 const vItem = v.object({
   id: v.string(),
@@ -908,7 +928,15 @@ const vItem = v.object({
   grants: v.optional(v.object({ readGrantsVersion: v.number(), replace: v.array(v.object({ body: v.bytes(), sig: v.bytes() })) })),
   bi: v.optional(v.record(v.union(v.string(), v.null()))),
   bodies: v.optional(v.record(v.union(v.string(), v.bytes(), v.null()))),
+  replaced: v.optional(v.array(v.string())),
 });
+/** The texts of a value, however deep. */
+function textsIn(x: unknown, out = new Set<string>()): Set<string> {
+  if (typeof x === "string") out.add(x);
+  else if (typeof x === "object" && x !== null && !(x instanceof Uint8Array)) for (const y of Object.values(x)) textsIn(y, out);
+  return out;
+}
+
 const vDirection = v.union(...E2EE_MIGRATION_DIRECTIONS.map((d) => v.literal(d)));
 
 const same = (a: Uint8Array | undefined, b: unknown): boolean => b instanceof Uint8Array && !!a && a.length === b.length && constantTimeEqual(a, b);
@@ -946,7 +974,8 @@ export class E2eeMigrations {
   private enqueue(ctx: Ctx, name: string, run: number, seq: number, runAfter = 0): void {
     const fn = this.ref("step");
     const pool = this.options.pool as unknown as { enqueueAction(c: unknown, f: unknown, a: unknown, o?: unknown): unknown } | undefined;
-    if (pool) pool.enqueueAction(ctx, fn, { name, run, seq }, { retry: false, runAfter });
+    // (A pool runs what it gets as soon as it can: a step that is to wait is the scheduler's.)
+    if (pool && !(runAfter > 0 && ctx.scheduler)) pool.enqueueAction(ctx, fn, { name, run, seq }, { retry: false });
     else if (ctx.scheduler) ctx.scheduler.runAfter(runAfter, fn, { name, run, seq });
     else throw migrationFailed("state");
   }
@@ -1219,7 +1248,7 @@ export class E2eeMigrations {
         args: { bytes: v.bytes(), sealed: v.boolean() },
         handler: async (c0: unknown, a) => {
           const ctx = c0 as ActionCtxLike;
-          return ctx.storage.store(a.bytes, a.sealed ? { contentType: SEALED_FILE_CONTENT_TYPE } : {});
+          return ctx.storage.store(a.bytes, { ...(a.sealed ? { contentType: SEALED_FILE_CONTENT_TYPE } : {}), collect: "abandoned" });
         },
       }),
       /**
@@ -1299,7 +1328,7 @@ export class E2eeMigrations {
             return new Uint8Array(await blob.arrayBuffer()) as Bytes;
           },
           store: async (bytes, sealed) => {
-            const id = await ctx.storage.store(bytes, sealed ? { contentType: SEALED_FILE_CONTENT_TYPE } : {});
+            const id = await ctx.storage.store(bytes, { ...(sealed ? { contentType: SEALED_FILE_CONTENT_TYPE } : {}), collect: "abandoned" });
             const list = made.get(d.id);
             if (list) list.push(id);
             else made.set(d.id, [id]);
@@ -1312,8 +1341,10 @@ export class E2eeMigrations {
         try {
           // A file `migrateFile` refuses (a blob that does not open, a format that does not fit its field, a missing
           // object) stops the step as `E2eeMigrationFailed { files }` naming the file and the document (CodeRabbit, #207).
+          const was = new Set<string>();
           const { fields, files } = await rewriteFileValues(t, covered, async (x, slot, accepts) => {
             try {
+              was.add(fileIdOf(x));
               return await migrateFile("encrypt", x, accepts, slot, undefined, io);
             } catch (e) {
               const code = (e as { code?: unknown }).code;
@@ -1326,7 +1357,7 @@ export class E2eeMigrations {
           });
           await sealClearBodies(t, d.doc, fields, bodies, { chainGen: k.chainGen, scope, epoch: k.epoch, wkm: k.wkm });
           const envelope = await seal(docCtx, fields, files, bodies.named());
-          items.push({ id: d.id, hash: d.hash, envelope, ...bodies.item() });
+          items.push({ id: d.id, hash: d.hash, envelope, ...bodies.item(), ...replacedFiles(was, files) });
         } finally {
           bodies.clear();
           zeroize(...io.keys);
@@ -1373,7 +1404,7 @@ export class E2eeMigrations {
       if (side === "server") this.enqueue(ctx, a.name, a.run, st.batches, BACKLOG_WAIT_MS);
       return { ...cp, results: [] as MigrationItemResult[], waits };
     }
-    const old = { replaced: 0, held: 0 };
+    const old = { replaced: 0, held: 0, files: [] as OldFile[] };
     let refused: string | undefined;
     const results = (a.items as readonly MigrationItem[]).map((item): MigrationItemResult => {
       if (stale) return "conflict";
@@ -1381,6 +1412,7 @@ export class E2eeMigrations {
         const r = ctx.runMutation(this.ref("applyOne"), { table: st.table, direction, item }) as Applied;
         old.replaced += r.replaced;
         old.held += r.held;
+        old.files.push(...r.files);
         if (r.result === "refused") refused ??= `document ${item.id}`;
         return r.result;
       } catch (e) {
@@ -1410,6 +1442,7 @@ export class E2eeMigrations {
       ...(refused ? { refused } : {}),
       ...(old.replaced ? { bodiesReplaced: old.replaced } : {}),
       ...(old.held ? { bodiesHeld: old.held } : {}),
+      ...(old.files.length ? { files: old.files } : {}),
       dirty: changed + retried > 0 || stale,
       ...(a.isDone ? { end: true } : {}),
       ...pending,
@@ -1421,14 +1454,29 @@ export class E2eeMigrations {
       // A stale batch: the head its `apply` named (`null`: none) against the shard's is chain movement unless the gap is
       // this runner's own imports (r4734185127: a forced job restarts its full re-seal; else the pass is only dirty).
       ...(stale ? { staleHead: a.head ?? null } : {}),
-    }) as { ok: boolean; state: string };
-    if (side === "server" && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, st.batches + 1);
-    return { ok: cp.ok, state: cp.state, results };
+    }) as { ok: boolean; state: string; waits?: string; more?: boolean };
+    // (The end of a clean pass, before old files are gone: this batch, which wrote nothing, comes again.)
+    if (side === "server" && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, cp.waits ? st.batches : st.batches + 1, cp.waits && !cp.more ? FILES_WAIT_MS : 0);
+    return { ok: cp.ok, state: cp.state, results, ...(cp.waits ? { waits: cp.waits } : {}), ...(cp.more ? { more: true } : {}) };
   }
 
-  /** `writeOne`, and what it left of the document's old bodies. */
+  /** `writeOne`, and what it left of the document's old bodies and files. */
   private applied(ctx: Ctx, table: string, direction: E2eeMigrationDirection, item: MigrationItem): Applied {
     const t = this.table(table);
+    // Only what the document has: before the write, which leaves none of them in it.
+    const named = item.replaced?.length ? textsIn((ctx.db as Db).get(item.id)) : undefined;
+    const files = (): OldFile[] =>
+      [...new Set(item.replaced ?? [])].flatMap((x) => {
+        const sha256 = named!.has(x) ? ctx.storage.getMetadata(x)?.sha256 : undefined;
+        if (!sha256) return [];
+        try {
+          ctx.storage.delete(x);
+        } catch (e) {
+          // Another document names it (the end of the job says so): it stays.
+          if ((e as { code?: unknown }).code !== "FileInUse") throw e;
+        }
+        return [{ id: x, sha256 }];
+      });
     const id = t.bodies ? (ctx.db as Db).normalizeId(table, item.id) : null;
     const refs = () => {
       const doc = id ? (ctx.db as Db).get(id) : null;
@@ -1436,11 +1484,12 @@ export class E2eeMigrations {
     };
     const before = refs();
     const result = this.writeOne(ctx, table, direction, item);
-    if (result !== "ok" || !before.length) return { result, replaced: 0, held: 0 };
+    if (result !== "ok") return { result, replaced: 0, held: 0, files: [] };
+    if (!before.length) return { result, replaced: 0, held: 0, files: files() };
     const now = new Set(refs().map((r) => r.id));
     const old = [...new Set(before.map((r) => r.id))].filter((x) => !now.has(x));
     const held = old.filter((x) => ctx.blobs.references({ id: x }) > 0).length;
-    return { result, replaced: old.length - held, held };
+    return { result, replaced: old.length - held, held, files: files() };
   }
 
   /** One document: compare what the runner read with what is stored now, then write (see `MigrationItem`). */
@@ -1999,11 +2048,14 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
      * string a non-file member of a union also takes is a file when listed there (#207).
      */
     const known: ReadonlySet<string> | undefined = Array.isArray(env?.files) && env.files.length ? new Set(env.files) : undefined;
+    /** The files that `files` met. */
+    const had = new Set<string>();
     /** `migrateFile` for each position; a file it refuses stops the run naming it and the document. */
     const files = (mode: FileMode, fields: Record<string, unknown>, io: FileIo, was?: Map<string, FileSlot>, check?: (x: FileValue) => void) =>
       rewriteFileValues(t, fields, async (x, slot, accepts) => {
         check?.(x);
-        const id = typeof x === "string" ? x : x.id;
+        const id = fileIdOf(x);
+        had.add(id);
         try {
           return await migrateFile(mode, x, accepts, slot, was?.get(id), io);
         } catch (e) {
@@ -2044,7 +2096,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
         await sealClearBodies(t, d.doc, r.fields, bodies, { chainGen: org.state.chainGen, scope, epoch: k.epoch, wkm: "scope-aes-gcm" });
         const envelope = await seal(docCtx, r.fields, r.files, bodies.named());
         const bi = blindIndexesOf(scope, envelope.epoch, covered);
-        return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}), ...bodies.item() }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
+        return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}), ...bodies.item(), ...replacedFiles(had, r.files) }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
       } finally {
         bodies.clear();
         zeroize(...io.keys);
@@ -2066,7 +2118,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       } finally {
         bodies.clear();
       }
-      return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...bodies.item(), ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
+      return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...bodies.item(), ...replacedFiles(had, r.files), ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
     }
     const cur = currentKey(scope);
     // What needs work. `all` re-seals everything on the first pass only (later passes look for what is left).
@@ -2150,7 +2202,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       bodies.clear();
       zeroize(...io.keys);
     }
-    const item: MigrationItem = { id: d.id, readKc: env.kc, envelope, ...(bi ? { bi } : {}), ...bodies.item() };
+    const item: MigrationItem = { id: d.id, readKc: env.kc, envelope, ...(bi ? { bi } : {}), ...bodies.item(), ...replacedFiles(had, r.files) };
     let dropped = 0;
     if (d.grants) {
       const g = await reencapsulate(docCtx, env, envelope, d.grants.rows);
@@ -2588,12 +2640,17 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // the component compares with the head earlier batches were judged under: this batch's own imports (each one
     // extended the runner's head, so no other link sits among them) never count as the chain moving. `seq`: the batch
     // the job is at (a duplicate or delayed submission of this run writes nothing, `commitBatch`).
-    let r: { ok: boolean; state: string; results: MigrationItemResult[]; waits?: string };
+    let r: { ok: boolean; state: string; results: MigrationItemResult[]; waits?: string; more?: boolean };
     try {
       for (let ms = 250; ; ms = Math.min(ms * 2, BACKLOG_WAIT_MS)) {
         r = (await o.transport.mutation(fn("apply"), { name: st.name, run, seq: st.batches, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, head, judgedHead: judged, ...(all && o.direction === "rekey" ? { forced: true } : {}) })) as typeof r;
-        // Too many bodies wait for their copy to R2: the same batch again (its `legacy_import`s are in the chain already).
+        // Too many bodies wait for their copy to R2, or (at the end) old files for the collector: the same batch again (its
+        // `legacy_import`s are in the chain already).
         if (!r.waits || o.signal?.aborted) break;
+        if (r.more) {
+          ms = 125;
+          continue;
+        }
         if (ms === 250) o.onBatch?.({ ...(await statusNow()), written: 0, retried: 0, droppedGrants: 0, waits: r.waits });
         await sleep(ms);
       }

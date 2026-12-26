@@ -118,7 +118,7 @@ export function memoryStorage(opts: {
       // Content-addressed: the same bytes are one object per shard (and one ready row, unless `fileIds` is "unique").
       for (let w; (w = opts.wait?.("ctx.storage.store")); ) await w;
       const there = opts.bucket.objects.get(key);
-      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null, ...(there ? { objectType: there.contentType } : {}) }, opts.now()).id) as FileId;
+      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null, ...(there ? { objectType: there.contentType } : {}), ...(o?.collect !== undefined ? { collect: o.collect } : {}) }, opts.now()).id) as FileId;
       if (there) opts.rules.told("fileIds");
       if (!opts.bucket.objects.has(key)) {
         opts.bucket.objects.set(key, { bytes, contentType: contentType ?? "application/octet-stream" });

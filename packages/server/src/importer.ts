@@ -35,7 +35,7 @@ const BLOB_PAGE_ROWS = 256;
 
 export type ImportInvalid = { index: number; id: string | null; message: string };
 export type ImportBatchResult = { written: number; invalid: ImportInvalid[] };
-export type ImportFileRow = { id: string; sha256: string; size: number; contentType: string | null; createdAt: number };
+export type ImportFileRow = { id: string; sha256: string; size: number; contentType: string | null; createdAt: number; /** `CollectFile`, of a file that was stored with it. */ collect?: "unused" };
 /** A body of a `v.blob()` field, with its id. `text`: written as a string. `table`: where it was first written. */
 export type ImportBlobRow = { id: string; size: number; text: boolean; table: string | null; createdAt: number };
 /**
@@ -364,7 +364,7 @@ export class Importer {
   /**
    * `_files` rows for imported storage entries, keeping the original storage id: ready, content at the shard's
    * content-addressed key (the bytes are put there by the caller). Refcounts are recounted by `finish()`; a row no
-   * document references is kept (as in the source, until `ctx.storage.delete`), not collected. That holds for a row that waited for
+   * document references is kept (as in the source, until `ctx.storage.delete`), not collected, unless it was stored with `collect`. That holds for a row that waited for
    * the collector, too: its turn may come before `finish()` counts the document that names the file again.
    */
   files(rows: ImportFileRow[]): { written: number } {
@@ -384,6 +384,8 @@ export class Importer {
         if (this.d.driver.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE +"key" = ? AND "state" = 'deleting' LIMIT 1`, fileKey(shard, r.sha256)).rows.length) {
           throw new EmberError("StorageError", `the object of file ${r.id} is being garbage collected; repeat import/files shortly`);
         }
+        // A file that is here without a mark is the app's: an export from before that puts none on it (`CollectFile`).
+        const collect = r.collect === "unused" && !this.rows(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE "id" = ? AND NOT EXISTS (SELECT 1 FROM "_files_collect" AS c WHERE c."id" = ${q(FILES_TABLE)}."id")`, r.id).length;
         const at = Math.floor(Number.isFinite(r.createdAt) ? r.createdAt : Date.now());
         const token = hex(crypto.getRandomValues(new Uint8Array(24)));
         const { rows: done } = this.d.driver.exec(
@@ -394,6 +396,7 @@ export class Importer {
         );
         // A row that is there and stays as it is: a body of a `v.blob()` field, which must not become a file.
         if (!done.length) throw new EmberError("ValidationError", `import files: ${JSON.stringify(r.id)} is the id of a v.blob() body of this shard, not of a file`);
+        this.d.driver.exec(collect ? `INSERT INTO "_files_collect" ("id", "until_named") VALUES (?, 0) ON CONFLICT ("id") DO UPDATE SET "until_named" = 0` : `DELETE FROM "_files_collect" WHERE "id" = ?`, r.id);
         written++;
       }
       this.touch(FILES_TABLE);
@@ -563,7 +566,7 @@ export class Importer {
 
   /**
    * One page (by `_rowid`) of `table`'s documents as stored (`ember export`); `_storage`: the ready `_files` rows as
-   * `{ id, sha256, size, contentType, createdAt }` (the shape `files()` takes back). `_blobs`: the bodies of `v.blob()` fields
+   * `{ id, sha256, size, contentType, createdAt, collect? }` (the shape `files()` takes back). `_blobs`: the bodies of `v.blob()` fields
    * (`ImportBody`), with their bytes when they are small: those with a reference, or the ones of `ids` that have a row, in one page. A document
    * that was read earlier may name one that has lost its last document since.
    */
@@ -572,8 +575,11 @@ export class Importer {
     const n = Math.max(1, Math.min(2000, Math.floor(limit)));
     if (table === "_storage") {
       for (const s of FILES_DDL) this.d.driver.exec(s);
-      const rs = this.rows(`SELECT "rowid" AS r, "id", "sha256", "size", "content_type", "created_at" FROM ${q(FILES_TABLE)} WHERE "rowid" > ? AND "state" = 'ready' ORDER BY "rowid" LIMIT ?`, after, n);
-      const docs = rs.map((r) => ({ id: String(r.id), sha256: (r.sha256 as string | null) ?? null, size: r.size === null ? null : Number(r.size), contentType: (r.content_type as string | null) ?? null, createdAt: Number(r.created_at) }));
+      const rs = this.rows(
+        `SELECT f."rowid" AS r, f."id", f."sha256", f."size", f."content_type", f."created_at", c."until_named" AS once FROM ${q(FILES_TABLE)} AS f LEFT JOIN "_files_collect" AS c ON c."id" = f."id" WHERE f."rowid" > ? AND f."state" = 'ready' ORDER BY f."rowid" LIMIT ?`,
+        after, n,
+      );
+      const docs = rs.map((r) => ({ id: String(r.id), sha256: (r.sha256 as string | null) ?? null, size: r.size === null ? null : Number(r.size), contentType: (r.content_type as string | null) ?? null, createdAt: Number(r.created_at), ...(r.once !== null && Number(r.once) === 0 ? { collect: "unused" } : {}) }));
       return { docs, next: rs.length === n ? Number(rs[rs.length - 1]!.r) : null };
     }
     if (table === "_blobs") {

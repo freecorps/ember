@@ -10381,7 +10381,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r.value;
   }
 
-  async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>> {
+  async fileRegister(shard: string, info: Parameters<FileStore["register"]>[0]): Promise<FileResult<string>> {
     return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
   }
 

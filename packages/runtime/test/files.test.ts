@@ -170,6 +170,27 @@ describe("files: several files of one object", () => {
     }
   });
 
+  it("unreferenced keep: a file stored with `collect` goes when no document names it, through an action and through a ticket", async () => {
+    const shard = "org:owned";
+    const stub = shardStub(shard);
+    try {
+      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }) } as never);
+      const kept = await storage(shard).store(enc.encode("the app's"));
+      const own = await storage(shard).store(enc.encode("a component's"), { collect: "unused" });
+      const ticket = await storage(shard).generateUploadUrl({ sha256: await sha(enc.encode("a component's")), collect: "abandoned" });
+      expect(ticket.exists).toBe(true);
+      await sleep(1050);
+      await runDurableObjectAlarm(stub);
+      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
+      expect(await env.EMBER_FILES.head(fileKey(shard, await sha(enc.encode("a component's"))))).toBeNull();
+      expect(new TextDecoder().decode(await (await storage(shard).get(kept))!.arrayBuffer())).toBe("the app's");
+      expect(await storage(shard).get(own)).toBeNull();
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
   it("a store waits for the delete of an earlier file of the same bytes, but not for ever", async () => {
     const shard = "org:busy";
     const data = enc.encode("deleted and stored again");

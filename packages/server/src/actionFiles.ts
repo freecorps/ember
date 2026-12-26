@@ -2,7 +2,7 @@
 // bindings). Kept here so ActionCtx stays a pure type.
 import type { FileId } from "@freecorps/ember-values";
 
-import type { FileMetadata, GetUrlOptions, UploadOptions, UploadTicket } from "./files.ts";
+import type { CollectFile, FileMetadata, GetUrlOptions, UploadOptions, UploadTicket } from "./files.ts";
 
 export interface StoredFile {
   storageId: string;
@@ -40,8 +40,8 @@ export interface ActionStorage {
    * answers null. It reads no byte itself.
    */
   open(storageId: string): Promise<OpenedFile | null>;
-  /** Hashes and stores bytes (content-addressed, deduplicated per shard); returns a ready storage id. */
-  store(data: StorableData, opts?: { contentType?: string }): Promise<FileId>;
+  /** Hashes and stores bytes (content-addressed, deduplicated per shard); returns a ready storage id. `collect`: see `CollectFile`. */
+  store(data: StorableData, opts?: { contentType?: string; collect?: CollectFile }): Promise<FileId>;
   /** Same as `ctx.storage.generateUploadUrl` in a mutation, through an RPC to the shard. */
   generateUploadUrl(opts?: UploadOptions): Promise<UploadTicket>;
   delete(storageId: string): Promise<void>;

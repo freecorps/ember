@@ -192,8 +192,10 @@ export const signup = mutation({
     action }` or `{ reason: "rate" }`. `removeMailbox` removes its rules.
 - **Retention:** `upsertMailbox({ retention: { closedDays: 730, spamDays: 30 } })` keeps closed and spam conversations
   that many days, counted from the latest status change or message; the daily `lib:maintain` cron (04:00
-  UTC, which runs `lib:purge`) then deletes the conversation and its messages, and file GC deletes their `.eml` and attachments. Without
-  `retention` (or with `retention: null`) nothing is deleted.
+  UTC, which runs `lib:purge`) then deletes the conversation and its messages, and file GC deletes their `.eml` and attachments, also in an app
+  with `storage: { unreferenced: "keep" }`. Without `retention` (or with `retention: null`) nothing is deleted. To keep an
+  attachment for longer than its message, name it in a `v.file()` field of your own, or store its bytes yourself: an id in
+  a `v.string()` does not hold it. Files that you gave to an email are yours, and stay as your other files do.
 
 ## Dashboard
 

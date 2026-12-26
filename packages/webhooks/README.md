@@ -85,7 +85,8 @@ with `endpointIds`. A payload without envelopes costs nothing more (one substrin
 - **Disabling an endpoint** makes `send` skip it and holds its retries. Enabling it closes the breaker and releases
   them.
 - **Limits:** payloads up to 1 MiB, stored once per send. Payloads over 8 KB move to R2 (`ctx.storage`) on their first
-  attempt. The first 1 KB of each response is kept. Delivered and dead deliveries are deleted after 30 days.
+  attempt. The first 1 KB of each response is kept. Delivered and dead deliveries are deleted after 30 days, and
+  with the last of a message its payload in R2, also in an app with `storage: { unreferenced: "keep" }`.
 
 The Ember Dashboard has a **Webhooks** screen (per shard):
 - endpoints, with an enabled switch, "Rotate secret" behind a typed confirmation, and "Replay dead";

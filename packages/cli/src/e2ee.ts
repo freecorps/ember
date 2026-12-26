@@ -65,6 +65,10 @@ export type E2eeJob = {
   /** Bodies of `v.blob()` fields that no document used any more once the job wrote others, and those another document held then. */
   bodiesReplaced?: number;
   bodiesHeld?: number;
+  /** Files that the job replaced and deleted; those whose bytes another file has still, and some of their ids. */
+  filesReplaced?: number;
+  filesHeld?: number;
+  heldFiles?: string[];
   finishedAt?: number;
   lastError?: string;
 };
@@ -315,6 +319,19 @@ function oldBodyLines(x: E2eeShardOutcome): string[] {
   ];
 }
 
+/** What the command says of the files that a job replaced. */
+export function oldFileLines(job: E2eeJob | null): string[] {
+  if (!job?.filesReplaced && !job?.filesHeld) return [];
+  const n = (k: number) => k.toLocaleString("en-US");
+  const [replaced, held] = [job.filesReplaced ?? 0, job.filesHeld ?? 0];
+  const what = job.direction === "encrypt" ? "clear files" : "old files";
+  const ids = job.heldFiles ?? [];
+  return [
+    ...(replaced ? [`${n(replaced)} ${what} were replaced${job.state === "done" ? (held ? "" : ", and their bytes are deleted from the storage") : ": the job is done once their bytes are deleted from the storage"}.`] : []),
+    ...(held ? [`${n(held)} of the ${what} are still in the storage, as another file, or another document, has the same bytes: they stay until that one is deleted, or migrated as well (${ids.join(", ")}${ids.length < held ? ", ..." : ""}).`] : []),
+  ];
+}
+
 const line = (x: E2eeShardOutcome, width: number) => {
   if (x.error) return `  ${x.shard.padEnd(width)}  FAILED: ${x.error}`;
   const j = x.job;
@@ -326,7 +343,7 @@ function print(o: E2eeCliOptions, outs: E2eeShardOutcome[]) {
   const log = o.log ?? ((l: string) => console.log(l));
   if (o.json) return log(JSON.stringify(outs, null, 2));
   const width = Math.max(1, ...outs.map((x) => x.shard.length));
-  for (const x of outs) for (const l of [line(x, width), ...oldBodyLines(x).map((t) => `      ${t}`)]) log(l);
+  for (const x of outs) for (const l of [line(x, width), ...[...oldBodyLines(x), ...oldFileLines(x.job)].map((t) => `      ${t}`)]) log(l);
 }
 
 /** The table as the codegen manifest knows it (`.e2ee()` with its accepted modes). */
