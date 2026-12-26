@@ -225,13 +225,15 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   if (row.state !== "pending") return { ok: false, status: 409, code: "upload_failed", message: `upload ${id} is ${row.state}` };
   const head = await bucket.head(row.key);
   if (!head) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
+  const kind = parseFileKey(row.key)?.kind;
   const reject = async (code: string, message: string): Promise<ConfirmResult> => {
-    await bucket.delete(row.key);
+    // A `t/` object is this upload's alone. An `f/` one is of every file with that content: only the shard can tell that no
+    // row names it, so its GC deletes it (`gcBegin`; `fileFail` makes this row due at once).
+    if (kind !== "f") await bucket.delete(row.key);
     await rpc.fileFail(shard, id);
     return { ok: false, status: 400, code, message };
   };
   if (row.size !== null && head.size !== row.size) return reject("size_mismatch", `uploaded ${head.size} bytes, expected ${row.size}`);
-  const kind = parseFileKey(row.key)?.kind;
   if (kind === "f") {
     const sha = checksumHex(head) ?? (await hashObject(bucket, row.key));
     if (sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");

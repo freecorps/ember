@@ -114,6 +114,46 @@ describe("files: single upload (proxy mode), confirm, download", () => {
   });
 });
 
+describe("files: several files of one object", () => {
+  const PNG = "image/png";
+  /** An object-create event of R2 for `key`. */
+  const event = async (key: string) => {
+    const ctx = createExecutionContext();
+    const retried: string[] = [];
+    const body: R2EventMessage = { account: "a", bucket: "b", action: "PutObject", object: { key } };
+    await worker.queue({ queue: "ember-test-files", messages: [{ id: "1", timestamp: new Date(), attempts: 1, body, ack() {}, retry: () => retried.push("1") }], ackAll() {}, retryAll() {} } as never, env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(retried).toEqual([]);
+  };
+  const storage = (shard: string) => actionStorage(env as never, shard, () => shardStub(shard) as unknown as FileRpc);
+
+  it.each(["confirm", "event"])("an upload that is refused leaves the object that other files use (%s)", async (how) => {
+    const shard = `org:shared-${how}`;
+    const data = enc.encode(`one content, ${how}`);
+    const key = fileKey(shard, await sha(data));
+    const other = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length + 1 })) as UploadTicket;
+    const id = await storage(shard).store(data, { contentType: PNG });
+    await mutate(shard, "files:add", { title: "kept", file: id });
+    if (how === "event") await event(key);
+    else expect(await (await confirm(shard, other)).json()).toMatchObject({ error: { code: "size_mismatch" } });
+    // Its row goes with the shard's GC, the object does not.
+    await runDurableObjectAlarm(shardStub(shard));
+    await expect.poll(() => query(shard, "files:meta", { id: other.storageId })).toBeNull();
+    expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
+  });
+
+  it("the object of a refused upload goes when no other file has it", async () => {
+    const shard = "org:shared-alone";
+    const data = enc.encode("nobody else's");
+    const key = fileKey(shard, await sha(data));
+    const t = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length + 1 })) as UploadTicket;
+    await env.EMBER_FILES.put(key, data);
+    expect((await confirm(shard, t)).status).toBe(400);
+    await runDurableObjectAlarm(shardStub(shard));
+    await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
+  });
+});
+
 describe("files: the headers a stored file is served with (proxy mode)", () => {
   const headersOf = async (r: Response) => {
     await r.arrayBuffer();

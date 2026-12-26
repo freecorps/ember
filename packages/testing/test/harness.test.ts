@@ -202,6 +202,22 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.read, { id: first.storageId })).toMatchObject({ text: "ok" });
   });
 
+  it("an upload that is refused leaves the object that another file uses, and takes its own", async () => {
+    using t = emberTest({ schema, modules: { files } });
+    const refused = async (size: number) => {
+      const tk = await t.action(api.files.uploadHashed, { size, sha256: await sha256("ok") });
+      return { tk, confirm: () => t.fetch("/api/storage/confirm", { method: "POST", body: JSON.stringify({ shard: tk.shard, storageId: tk.storageId, token: tk.token }) }) };
+    };
+    const other = await refused(3);
+    const id = await t.action(api.files.store, { text: "ok" });
+    const answer = await other.confirm();
+    expect([answer.status, await answer.json()]).toMatchObject([400, { error: { code: "size_mismatch" } }]);
+    expect(await t.action(api.files.meta, { id: other.tk.storageId })).toBeNull();
+    expect(await t.action(api.files.read, { id })).toMatchObject({ text: "ok" });
+    await t.action(api.files.remove, { id });
+    expect(await t.action(api.files.read, { id })).toBeNull();
+  });
+
   it("HTTP actions get ctx.storage too", async () => {
     const http = httpRouter();
     http.route({
