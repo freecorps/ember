@@ -95,6 +95,8 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/codegen-ai.test.ts": 9.3,
   "test/codegen-ts-crash.test.ts": 9.1,
   "test/migrate-own-cache.test.ts": 9,
+  "test/migrate-values.test.ts": 9,
+  "test/migrate-test-sync.test.ts": 9,
   "test/deploy-global-indexes.test.ts": 8.8,
   "test/migrate-error-classes.test.ts": 8.7,
   "test/migrate-better-auth-options.test.ts": 8.6,

@@ -17,10 +17,13 @@ import { claimsItem, replacedClaims, unconvertedItems } from "./identity.ts";
 import { componentCalls, emberInstalls, entryFindings, entryItems } from "./component-calls.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
-import { emberConfigFile, envFindings, envReads, hasStorageRule, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig, type EmberInstall } from "./env.ts";
+import { emberConfigFile, envFindings, envReads, hasSetting, hasStorageRule, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig, type EmberInstall } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
+import { bufferItems } from "./buffers.ts";
+import { usesOf } from "./builders.ts";
 import { dbUsesItem } from "./db-uses.ts";
+import { idPatterns } from "./id-patterns.ts";
 import { errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
@@ -460,6 +463,9 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     claimsItem(a);
     unconvertedItems(a);
     entryItems(a);
+    bufferItems(a);
+    const isId = (e: ts.Expression) => !!a.checker.getPropertyOfType(a.checker.getTypeAtLocation(e), "__tableName");
+    a.eachFile((sf) => idPatterns(sf, { isId, usesOf: (name) => usesOf(a, name) }).forEach((x) => a.find(x.node, "review", "id-pattern", x.message)));
     if (st.triggers.length) order = new Loads(a).inOrder(new Set(a.triggerRegistrations.map((r) => r.call.getSourceFile()))).map((sf) => rel(sf.fileName).replace(CODE, ""));
   });
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
@@ -495,9 +501,9 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const configs = appConfig && { own: appConfig, publicEnv: [...new Set(reads.filter((r) => r.kind && appConfig!.config.names.includes(r.name)).map((r) => r.name))].sort() };
   /** The app's own `ember.config.ts`: in the folder, or in the output of an earlier run, where a person wrote on. */
   let present = all.filter((x) => EMBER_CONFIG.test(x)).map((file) => ({ file, text: read(file) }))[0];
-  if (present === undefined && (configs || stores.length)) {
+  if (present === undefined) {
     const text = emberConfigFile({ ...configs, files: stores.length > 0 });
-    const changes = { ...(stores.length ? { storage: 1 } : {}), ...(configs && configs.own.config.env !== null ? { "env vars": configs.own.config.names.length } : {}), ...(configs?.publicEnv.length ? { publicEnv: configs.publicEnv.length } : {}), ...(configs?.own.installs.length ? { components: configs.own.installs.length } : {}) };
+    const changes = { limits: 1, ...(stores.length ? { storage: 1 } : {}), ...(configs && configs.own.config.env !== null ? { "env vars": configs.own.config.names.length } : {}), ...(configs?.publicEnv.length ? { publicEnv: configs.publicEnv.length } : {}), ...(configs?.own.installs.length ? { components: configs.own.installs.length } : {}) };
     const there = outDir === src || !existsSync(outDir) ? undefined : readdirSync(outDir).find((x) => EMBER_CONFIG.test(x));
     if (there !== undefined && readFileSync(join(outDir, there), "utf8") !== text) {
       present = { file: there, text: readFileSync(join(outDir, there), "utf8") };
@@ -505,6 +511,8 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       a.findings.push({ file: there, line: 1, severity: "review", code: "ember-config", message: `the output folder has an ${there} that is not what this command writes (somebody edited it, or an earlier version wrote it): it is left as it is. This command would write ${Object.keys(changes).join(", ")}: compare, or delete the file to have it written again` });
     } else generated("ember.config.ts", text, changes);
   }
+  if (present === undefined) a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "limits", message: "`limits` lets a query or a mutation read 32,000 documents and write 16,000, as in Convex. Ember's defaults are 16,384 documents, and 8,192 rows with those of the indexes" });
+  else if (!hasSetting(present.text, "limits")) a.findings.push({ file: present.file, line: 1, severity: "review", code: "limits", message: "a transaction of Convex may read 32,000 documents and write 16,000. Ember's defaults are 16,384 documents, and 8,192 rows with those of the indexes: add `limits: { documentsRead: 32_000, rowsRead: 128_000, rowsWritten: 65_536, triggerRuns: 80_000 }` to defineApp here, or keep the defaults if no function comes near" });
   if (stores.length && present === undefined) {
     a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "file-ids", message: 'files: `storage: { fileIds: "unique" }` gives each stored file an id of its own, as in Convex. Ember\'s default is one id for the same bytes in a shard' });
     a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "file-gc", message: 'files: `storage: { unreferenced: "keep" }` leaves each stored file until `ctx.storage.delete`, as in Convex. Ember\'s default deletes one that no `v.file()` field names after 24 hours. Files that the app forgets are paid for: the migration guide says how to find them' });

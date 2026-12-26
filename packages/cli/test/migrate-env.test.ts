@@ -39,6 +39,8 @@ const app = defineApp({
 
 export default app;
 `;
+/** What every generated config has: a transaction may do what it may on Convex. */
+const LIMITS = snippet({ "a.ts": "export const a = 1;\n" }).outputs["ember.config.ts"]!.match(/^ {2}\/\/ What one query[^]*? {2}limits: .*\n/m)![0];
 const SCHEMA = `import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 export default defineSchema({ notes: defineTable({ body: v.string() }) });
@@ -77,12 +79,12 @@ describe("an app that stores files: `storage` in ember.config.ts", () => {
     };
     for (const [way, text] of Object.entries(ways)) {
       const { config, r, items } = ids({ "receipts.ts": text });
-      expect(config, way).toContain(`export default defineApp({\n  // Files as in Convex.`);
+      expect(config, way).toContain(`export default defineApp({\n${LIMITS}  // Files as in Convex.`);
       expect(config, way).toContain(`\n  ${LINE}\n});\n`);
       expect(items, way).toEqual(["ember.config.ts info file-delete", "ember.config.ts info file-gc", "ember.config.ts info file-ids"]);
-      expect(r.files.find((f) => f.file === "ember.config.ts"), way).toMatchObject({ status: "generated", changes: { storage: 1 } });
+      expect(r.files.find((f) => f.file === "ember.config.ts"), way).toMatchObject({ status: "generated", changes: { limits: 1, storage: 1 } });
     }
-    expect(ids({ "receipts.ts": BILLING.replace("env.APP_URL.length", "1") }).config).toBeUndefined();
+    expect(ids({ "receipts.ts": BILLING.replace("env.APP_URL.length", "1") }).config).not.toContain("storage");
   });
 
   it("beside what convex.config.ts gives, and alone where its env is for a person", () => {
@@ -151,14 +153,17 @@ describe("an app that stores files: `storage` in ember.config.ts", () => {
     try {
       write(root, { "convex/schema.ts": SCHEMA, "convex/receipts.ts": DIRECT, "convex/convex.config.ts": CONFIG });
       const first = again();
-      expect(first).toMatchObject({ status: "generated", items: ["info file-ids", "info file-gc", "info file-delete"] });
+      expect(first).toMatchObject({ status: "generated", items: ["info limits", "info file-ids", "info file-gc", "info file-delete"] });
       expect(again()).toEqual(first);
-      const edited = first.text.replace(LINE, `${LINE}\n  limits: { rowsWritten: 100 },`);
+      const edited = first.text.replace(/limits: .*/, "limits: { rowsWritten: 100 },");
       writeFileSync(file, edited);
       expect(again()).toEqual({ status: "skipped", items: ["review ember-config"], text: edited });
       const without = edited.replace(LINE, "");
       writeFileSync(file, without);
       expect(again()).toEqual({ status: "skipped", items: ["review ember-config", "manual file-gc", "manual file-ids", "manual file-delete"], text: without });
+      const bare = without.replace(/ *limits: .*\n/, "");
+      writeFileSync(file, bare);
+      expect(again().items).toEqual(["review ember-config", "review limits", "manual file-gc", "manual file-ids", "manual file-delete"]);
       rmSync(file);
       expect(again()).toEqual(first);
     } finally {
@@ -216,6 +221,45 @@ export const pay = action({ args: {}, handler: async () => key().length });
     expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
   });
 
+  it("a var that is declared as always set, where the code goes on without it, has an item, once; one that is only used has none", () => {
+    const item = (uses: string, config = CONFIG) => snippet({ "convex.config.ts": config, "schema.ts": SCHEMA, "uses.ts": `import { action, env } from "./_generated/server";\n${uses}\n` }).findings.filter((f) => f.code === "env-optional");
+    for (const use of [
+      "export const a = () => env.APP_URL?.trim();",
+      'export const a = () => env.APP_URL ?? "";',
+      'export const a = () => env["APP_URL"] || "x";',
+      "export const a = () => !env.APP_URL;",
+      "export const a = () => { if (env.APP_URL) return 1; return 2; };",
+      "export const a = () => (env.APP_URL ? 1 : 2);",
+      "export const a = () => env.APP_URL && 1;",
+      "export const a = () => (env as any).APP_URL === undefined;",
+      "export const a = () => null != env.APP_URL!;",
+      'export const a = () => typeof env.APP_URL === "string";',
+      "export const a = () => Boolean(env.APP_URL);",
+      "const url = env.APP_URL;\nexport const a = () => { if (!url) throw new Error(); };",
+      "const { APP_URL: url } = env;\nexport const a = () => url?.length;",
+      'const { APP_URL = "x" } = env;\nexport const a = () => APP_URL;',
+      "export const a = () => { if (!env.STRIPE_KEY.length || !env.APP_URL) return 1; };",
+    ]) expect(item(use).map((f) => [f.severity, f.message.split(" ")[0]]), use).toEqual([["review", "env.APP_URL"]]);
+    for (const use of [
+      "export const a = () => env.APP_URL.trim();",
+      "export const a = () => !env.APP_URL.length;",
+      'export const a = () => env.APP_URL === "x" || env.STRIPE_KEY > "a";',
+      "export const a = () => process.env.APP_URL ?? 1;",
+      "export const a = () => env.MODE ?? 1;",
+      "export const a = (env: any) => env.APP_URL ?? 1;",
+      "const url = env.APP_URL;\nexport const a = () => url.length;",
+      "export const a = () => (env.MODE ?? env.APP_URL).length;",
+    ]) expect(item(use), use).toEqual([]);
+    const [one, ...more] = item("export const a = () => env.APP_URL ?? 1;\nexport const b = () => env.APP_URL?.length;");
+    expect([one!.line, one!.message, more]).toEqual([2, expect.stringContaining("(also uses.ts:3)"), []]);
+    expect(item("export const a = () => env.APP_URL ?? 1;", CONFIG.replace("APP_URL: v.string()", "APP_URL: v.optional(v.string())"))).toEqual([]);
+  });
+
+  it("a query's var that is taken out of env by its name is listed in publicEnv too", () => {
+    const r = snippet({ "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "q.ts": 'import { env, query } from "./_generated/server";\nexport const url = query({ args: {}, handler: async () => { const { APP_URL } = env; return APP_URL; } });\n' });
+    expect(r.outputs["ember.config.ts"]).toContain('publicEnv: ["APP_URL"],');
+  });
+
   it("a Convex platform var (CONVEX_SITE_URL, in Convex's generated Env) is a manual item wherever it is read, never listed", () => {
     const site = `import { query, action, env } from "./_generated/server";
 export const siteUrl = query({ args: {}, handler: async () => env.CONVEX_SITE_URL });
@@ -246,9 +290,9 @@ export const cloud = action({ args: {}, handler: async () => env.CONVEX_CLOUD_UR
     expect(r.findings.find((f) => f.code === "convex-config")!.message).toMatch(/its env moved there/);
   });
 
-  it("without env, or next to an ember.config.ts of the app's own, nothing is generated (as before)", () => {
+  it("without env only the limits; next to an ember.config.ts of the app's own, nothing is generated", () => {
     const none = snippet({ "convex.config.ts": 'import { defineApp } from "convex/server";\nexport default defineApp();\n', "schema.ts": SCHEMA });
-    expect(none.outputs["ember.config.ts"]).toBeUndefined();
+    expect(none.outputs["ember.config.ts"]).toContain(`\nexport default defineApp({\n${LIMITS}});\n`);
     expect(none.findings.filter((f) => f.file === "convex.config.ts").map((f) => f.code)).toEqual(["convex-config"]);
     const taken = snippet({ "convex.config.ts": CONFIG, "ember.config.ts": "export default 1;\n", "schema.ts": SCHEMA });
     expect(taken.outputs["ember.config.ts"]).toBeUndefined();
@@ -267,7 +311,7 @@ export const cloud = action({ args: {}, handler: async () => env.CONVEX_CLOUD_UR
     ];
     for (const call of forms) {
       const r = snippet({ "convex.config.ts": `${head}export default ${call};\n`, "schema.ts": SCHEMA });
-      expect(r.outputs["ember.config.ts"], call).toBeUndefined();
+      expect(r.outputs["ember.config.ts"], call).toContain(`\nexport default defineApp({\n${LIMITS}});\n`);
       const manual = r.findings.filter((f) => f.file === "convex.config.ts" && f.severity === "manual");
       expect(manual.map((f) => f.code), call).toEqual(["convex-config"]);
       expect(manual[0]!.message, call).toMatch(/env is not an inline object literal .* by hand/);

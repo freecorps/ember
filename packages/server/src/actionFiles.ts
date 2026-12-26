@@ -12,6 +12,10 @@ export interface StoredFile {
   /** The bytes as a stream (read once). */
   body: ReadableStream<Uint8Array>;
   arrayBuffer(): Promise<ArrayBuffer>;
+  /** As text (UTF-8). The bytes are read once: by this, `body`, `arrayBuffer()` or `blob()`. */
+  text(): Promise<string>;
+  /** All of it as a `Blob`, held in memory, which may be read again. Its `type` is the one the file was stored with, or "". */
+  blob(): Promise<Blob>;
 }
 
 /** A stored file, read in parts (`ctx.storage.open`). */

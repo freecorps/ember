@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { migrateClient } from "../src/migrate-client/index.ts";
 import { migrateConvex, verifyMigration } from "../src/migrate/index.ts";
+import { exportsOf } from "../src/migrate/test-files.ts";
 import { TMP } from "./helpers.ts";
 import { COMPILER, PROJECT, put, runSuite } from "./suites.ts";
 
@@ -150,6 +151,41 @@ describe("mocks of functions that became synchronous", () => {
         'vi.mock("./prices", async (importOriginal) => {\n  const actual = await importOriginal<typeof prices>();\n  return {\n    ...actual,\n    total: vi.fn(() => 3),\n    quote: (ctx: any, id: any) => (actual.quote(ctx, id)) + "!",\n    plain() { return null; },\n    ask: vi.fn(async () => "x"),\n    add: vi.fn().mockReturnValue("id").mockImplementationOnce(() => { throw new Error("no"); }),\n  };\n});',
       ],
     ]);
+  });
+
+  it("what it awaits is there already: a member of the ctx, and a function of the test that awaits only that", () => {
+    const metrics = (was: boolean) => {
+      const [a, w] = was ? ["async ", "await "] : ["", ""];
+      return `const used = ${a}(ctx: any)${was ? ": Promise<number>" : ": number"} => {\n  const m = ${w}ctx.meta?.getTransactionMetrics?.();\n  return m?.bytesRead.used ?? 0;\n};\nvi.mock("./prices", async (original) => {\n  const actual = await original<typeof prices>();\n  return { ...actual, total: ${a}(...args: any[]) => { const x = ${w}(args[0] as any).meta?.getTransactionMetrics?.(); const y = ${w}used(args[0]); const r = ${w}(actual.total as any)(...args); return r + x.a + y; } };\n});`;
+    };
+    lines([[metrics(true), metrics(false)]]);
+    // Used in another way, or one that waits for something, or hands on a Promise: as it was, with an item for the mock.
+    const mock = 'vi.spyOn(prices, "total").mockImplementation(async (ctx) => { await used(ctx); return 1; });\n';
+    for (const used of [
+      "const used = async (ctx: any) => { await ctx.meta.getTransactionMetrics(); return 1; };\nused(c).then(f);\n",
+      "const used = async (ctx: any) => { await ctx.meta.getTransactionMetrics(); return 1; };\nrows.map(used);\n",
+      "const used = async (ctx: any) => { await gate; return 1; };\n",
+      "const used = async (ctx: any) => { const p = load(ctx); return p; };\n",
+      "const used = async (ctx: any) => load(ctx);\n",
+      "const used = async (ctx: any, p: any) => p;\n",
+      "const used = async (ctx: any): Promise<number> => (ctx ? used(null) : 1);\n",
+      "const used = (ctx: any) => ctx.other();\n",
+      "let used = async (ctx: any) => 1;\nused = async () => gate;\n",
+    ]) {
+      const { out, items } = one(used + mock);
+      expect(out, used).toBe(used + mock);
+      expect(items.map((i) => i.replace(/^\d+ /, "")), used).toEqual(["manual test-mock"]);
+    }
+  });
+
+  it("a function that comes after a generic arrow, which is no element in a .ts file", () => {
+    const pick = "export const pick = <T>(a: T | undefined, b: T) => a ?? b;\n";
+    const text = 'import { pick, total as sum } from "./prices";\nvi.spyOn(prices, "total").mockResolvedValue(1);\n';
+    const { r, out, items } = one(text, { "prices.ts": APP["prices.ts"].replace("export async function total", `${pick}export async function total`) });
+    expect([out, items]).toEqual([text.replace("mockResolvedValue", "mockReturnValue"), []]);
+    expect(r.findings.filter((f) => f.code === "test-import")).toEqual([]);
+    expect(exportsOf(`${pick}export const last = 1;`)).toEqual(new Set(["pick", "last"]));
+    expect(exportsOf("export const A = () => <p>one</p>;\nexport const last = 1;")).toEqual(new Set(["A", "last"]));
   });
 
   it("handles that a factory hands on", () => {

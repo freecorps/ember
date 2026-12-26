@@ -2,6 +2,7 @@
 // a module's name is ever replaced.
 
 import ts from "typescript";
+import { idPatterns } from "../migrate/id-patterns.ts";
 import { compatModule, type Native, nativeOf } from "./native.ts";
 import { moduleOf, type Resolver, type Through } from "./find.ts";
 import { BACKEND, CLIENT_MODULES, GUARD, GUARD_MODULE, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf, START } from "./names.ts";
@@ -389,6 +390,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
     }
   };
   visit(sf);
+  for (const { node, message } of idPatterns(sf)) find(node, "review", "id-pattern", message);
   r.findings.sort((a, b) => a.line - b.line);
   return r;
 }

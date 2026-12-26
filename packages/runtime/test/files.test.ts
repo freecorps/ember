@@ -955,6 +955,7 @@ describe("files: actions", () => {
     const out = ((await res.json()) as any).value;
     expect(out.id).toBe(out.again); // deduplicated by content
     expect(out.body).toBe("PNGDATA");
+    expect([out.read, out.typeless]).toEqual([["PNGDATA", true, "image/png", 7, "DATA"], ""]);
     expect(out.info).toMatchObject({ width: 10, height: 20, format: "image/png" });
     expect(out.thumbMeta).toMatchObject({ state: "ready", contentType: "image/webp", size: enc.encode("thumb:64:image/webp:PNGDATA").length });
     expect(out.url).toMatch(/^\/api\/storage\/get\?/);

@@ -5,6 +5,7 @@
 // whether `f` became synchronous or not. So this needs no proof that it did, and skips only what is `async` for certain.
 
 import ts from "typescript";
+import { parseModule } from "./parse.ts";
 
 export interface SyncPlace {
   /** The module of the functions folder that a specifier means; undefined too for one that only tests have. */
@@ -77,12 +78,13 @@ const OF_CTX: Readonly<Record<string, RegExp>> = {
   storage: /^(getUrl|getMetadata|generateUploadUrl|delete)$/,
   scheduler: /^(runAfter|runAt|cancel)$/,
   auth: /^getUserIdentity$/,
+  meta: /^getTransactionMetrics$/,
 };
-/** `ctx.db.query("a").collect()`, `db.get(id)`, `ctx.runQuery(...)`. */
+/** `ctx.db.query("a").collect()`, `db.get(id)`, `ctx.runQuery(...)`, `args[0].db.get(id)`. */
 function isOfCtx(e: ts.Expression): boolean {
   const c = chainOf(e);
   if (!c?.calls.length) return false;
-  const [a, b] = c.names;
+  const [a, b] = c.names[0] === "" ? c.names.slice(1) : c.names;
   if (Object.hasOwn(OF_CTX, c.root.text)) return OF_CTX[c.root.text]!.test(a ?? "");
   if (a !== undefined && Object.hasOwn(OF_CTX, a)) return OF_CTX[a]!.test(b ?? "");
   return /ctx/i.test(c.root.text) && /^run(Query|Mutation)$/.test(a ?? "");
@@ -93,7 +95,7 @@ const parsed = new Map<string, ReadonlyMap<string, Made>>();
 function functionsOf(text: string): ReadonlyMap<string, Made> {
   const known = parsed.get(text);
   if (known) return known;
-  const sf = ts.createSourceFile("m.tsx", text, ts.ScriptTarget.Latest, true);
+  const sf = parseModule(text);
   const own = new Map<string, Func>();
   const names = new Map<string, string>();
   for (const st of sf.statements) {
@@ -443,7 +445,12 @@ export function syncCalls(sf: ts.SourceFile, place: SyncPlace, out: SyncOut, rem
       const next = /^\s*/.exec(sf.text.slice(word.end))![0].length;
       out.edit(word.getStart(sf), word.end + next, "");
     }
-    for (const a of awaits) out.edit(a.getStart(sf), a.expression.getStart(sf), "");
+    for (const a of awaits) {
+      const x = unwrap(a.expression);
+      const helper = ts.isCallExpression(x) ? helperOf(x) : undefined;
+      if (helper) desync(helper, { state: "value", name: text((x as ts.CallExpression).expression) });
+      out.edit(a.getStart(sf), a.expression.getStart(sf), "");
+    }
     const type = promised(f.type);
     if (type) out.edit(f.type!.getStart(sf), f.type!.end, text(type));
     for (const p of promises) {
@@ -469,7 +476,37 @@ export function syncCalls(sf: ts.SourceFile, place: SyncPlace, out: SyncOut, rem
   const valueAlready = (e: ts.Expression): boolean => {
     const x = unwrap(e);
     if (ts.isLiteralExpression(x) || ts.isObjectLiteralExpression(x) || ts.isArrayLiteralExpression(x)) return true;
-    return ts.isCallExpression(x) && (isOfCtx(x) || fakeOf(x.expression)?.state === "value");
+    return ts.isCallExpression(x) && (isOfCtx(x) || fakeOf(x.expression)?.state === "value" || !!helperOf(x));
+  };
+  /** The function of this file that a call is of, where it gives its value at once, or can: it awaits only such values, and each use of it is an `await metrics(ctx)`. */
+  const asking = new Set<ts.Node>();
+  const helperOf = (x: ts.CallExpression): Func | undefined => {
+    const d = ts.isIdentifier(x.expression) ? declOf(x.expression) : undefined;
+    const f = funcOf(d);
+    if (!d || !f?.body || f.asteriskToken || asking.has(f)) return undefined;
+    asking.add(f);
+    const isValue = (r: ts.Expression): boolean => {
+      const y = unwrap(r);
+      if (ts.isAwaitExpression(y)) return valueAlready(y.expression);
+      if (ts.isBinaryExpression(y)) return isValue(y.left) && isValue(y.right);
+      if (ts.isConditionalExpression(y)) return isValue(y.whenTrue) && isValue(y.whenFalse);
+      if (ts.isPropertyAccessExpression(y)) return isValue(y.expression);
+      // (`const p = load(ctx); return p;` hands on a Promise, and so may a parameter.)
+      const of = ts.isIdentifier(y) ? declOf(y) : undefined;
+      if (of) return !!of.init && !assigned(y.getText(sf)) && isValue(of.init);
+      return valueAlready(y) || ts.isTemplateExpression(y) || ts.isPrefixUnaryExpression(y);
+    };
+    /** `m.used`, `{ used: 1 }`: a member with the same name. */
+    const isKey = (n: ts.Node): boolean => (ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isPropertySignature(n.parent)) && n.parent.name === n;
+    const isAwaited = (n: ts.Node): boolean => ts.isCallExpression(n.parent) && n.parent.expression === n && ts.isAwaitExpression(outer(n.parent).parent);
+    const can =
+      results(f).every(isValue) &&
+      (!isAsync(f) ||
+        (within(f.body, ts.isAwaitExpression).every((a) => valueAlready(a.expression)) &&
+          !within(f.body, ts.isForOfStatement).some((l) => l.awaitModifier) &&
+          all.every((n) => !ts.isIdentifier(n) || n.text !== (x.expression as ts.Identifier).text || n.parent === d.node || isKey(n) || declOf(n) !== d || isAwaited(n))));
+    asking.delete(f);
+    return can ? f : undefined;
   };
   /** What a mock is made of, where its value is given: `quote: vi.fn(async () => 1)`, `quote: mocks.quote`, `async quote() {}`. */
   const stands = (v: ts.Expression | ts.MethodDeclaration, of: { state: State | undefined; name: string }): void => {

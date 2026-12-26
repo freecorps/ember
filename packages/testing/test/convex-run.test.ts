@@ -56,6 +56,13 @@ const gym = {
   posterInQuery: query({ args: { id: v.string() }, handler: (ctx, { id }) => ({ url: ctx.storage.getUrl(id), meta: ctx.storage.getMetadata(id) }) }),
   posterInMutation: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => ({ url: ctx.storage.getUrl(id), size: ctx.storage.getMetadata(id)?.size }) }),
   posterInAction: action({ args: { id: v.string() }, handler: async (ctx, { id }) => new TextDecoder().decode(await (await ctx.storage.get(id))?.arrayBuffer()) }),
+  posterAsBlob: action({
+    args: { id: v.string() },
+    handler: async (ctx, { id }) => {
+      const blob = await (await ctx.storage.get(id))!.blob();
+      return [await (await ctx.storage.get(id))!.text(), blob instanceof Blob, blob.type, blob.size, await blob.slice(2).text()];
+    },
+  }),
 };
 const api = anyApi as unknown as ApiFromModules<{ gym: typeof gym }>;
 
@@ -330,6 +337,14 @@ it("ctx.storage.get of t.run gives a Blob, as Convex's, with what Ember's file h
     expect(await ctx.storage.get(plain)).toBeNull();
   });
   expect(await t.run(async (ctx) => ctx.storage.get(plain))).toBeNull();
+  const typed = await t.run(async (ctx) => ctx.storage.store(new Blob(["a poster"], { type: "text/plain" })));
+  expect(await t.action(api.gym.posterAsBlob, { id: typed })).toEqual(["a poster", true, "text/plain", 8, "poster"]);
+  const typeless = await t.run(async (ctx) => {
+    const id = await ctx.storage.store(new Blob(["my poster"]));
+    expect(await (await ctx.storage.get(id))!.blob()).toBeInstanceOf(Blob);
+    return id;
+  });
+  expect(await t.action(api.gym.posterAsBlob, { id: typeless })).toEqual(["my poster", true, "", 9, " poster"]);
 });
 
 it("a file of a run that fails is gone, and one the run deletes is back when it fails", async () => {

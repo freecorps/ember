@@ -101,7 +101,7 @@ describe("a file that the codemod throws on", () => {
     expect(r.outputs["plain.ts"]).toMatch(/handler: \(ctx\) => \(?ctx\.db/);
     // Nothing of it is anywhere else.
     expect(r.errors).toEqual([]);
-    expect(Object.keys(r.outputs).sort()).toEqual(["access.ts", "notes.ts", "plain.ts", "schema.ts"]);
+    expect(Object.keys(r.outputs).sort()).toEqual(["access.ts", "ember.config.ts", "notes.ts", "plain.ts", "schema.ts"]);
     expect([status(r, "access.ts"), status(r, "notes.ts")]).toEqual(["failed", "converted"]);
     expect(r.report).toContain("**1 not converted**");
     expect(r.report).toContain("### `access.ts` (failed)");

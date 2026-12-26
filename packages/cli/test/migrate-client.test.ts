@@ -274,6 +274,8 @@ describe("leaves to a person", () => {
     ["an environment variable taken apart", `const { VITE_CONVEX_URL: url } = import.meta.env;`, "1 review env", false],
     ["an address from the server's data", `const url = data.ENV.CONVEX_URL;`, "1 review env", false],
     ["another setting of Convex's", `const key = process.env.CONVEX_DEPLOY_KEY;`, "1 review env", false],
+    ["an id by its pattern", `const noteId = z.string().regex(/^[a-z0-9]{32}$/);`, "1 review id-pattern", false],
+    ["an id by its length", `if (params.noteId.length !== 32) notFound();`, "1 review id-pattern", false],
     ["an error by its name", `if (e.name === "ConvexError") show(e.data);`, "1 manual error-text", false],
     ["an error by its text", `const m = e.message.replace(/^\\[CONVEX .*\\] /, "");`, "1 manual error-text", false],
     ["an upload", `const url = await convex.mutation(api.files.makeUrl);`, "1 manual upload", false],
