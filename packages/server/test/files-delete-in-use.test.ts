@@ -326,6 +326,22 @@ describe("the rule changes, or the release", () => {
     t.run("posts:remove", { id: post });
   });
 
+  test("a file of the record that the collector took by itself, as nobody named it, is gone from the first step of its turn", () => {
+    const t = setup();
+    const id = t.add();
+    t.run("files:del", { id });
+    // (As an older release left it that brought the file back, and lets go of what nobody names after 24 hours.)
+    t.driver.exec(`UPDATE _files SET "zero_since" = ? WHERE "id" = ?`, T0, id);
+    expect([t.read("files:see", { id }), t.store.wasDeleted(id)]).toEqual([[true, "ready"], false]);
+    t.driver.exec(`UPDATE _files SET "state" = 'deleting' WHERE "id" = ?`, id);
+    for (const turn of ["under way", "done"]) {
+      expect(t.store.wasDeleted(id), turn).toBe(true);
+      expect(t.code(() => t.run("posts:insert", { doc: { title: turn, cover: id } })), turn).toBe("ok");
+      t.store.gcFinish([id]);
+      expect(t.row(id)).toBeNull();
+    }
+  });
+
   test("a query that answers null for a file of the record says that it read it, with \"refuse\" too", () => {
     const t = setup();
     const [id, kept] = [t.add(), t.add(B)];

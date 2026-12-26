@@ -1,0 +1,9 @@
+// The app's settings (`ember migrate convex`).
+import { defineApp } from "@freecorps/ember-server";
+
+export default defineApp({
+  // What one query or mutation may read and write, as in Convex: 32,000 documents read, and 16,000 written. A document that is read
+  // takes one or two rows and more, one that is written takes one for itself and one for each index, so 65,536 rows are 16,000 documents of
+  // a table with three indexes. `triggerRuns` is five for each of those. (The last two are as high as Ember allows.)
+  limits: { documentsRead: 32_000, rowsRead: 128_000, rowsWritten: 65_536, triggerRuns: 80_000 },
+});

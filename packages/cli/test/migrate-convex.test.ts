@@ -254,7 +254,7 @@ export const later = mutation(async (ctx: MutationCtx) => {
     // (Nothing waits for these.)
     expect(text).toContain("ids.forEach(async (id) => { await ctx.db.patch(id, { gone: true }); });");
     expect(text).toContain("export const later = mutation(async (ctx: MutationCtx) => {\n  const first = await ctx.db"); // untouched: it waits on a timer
-    expect(r.findings.map((f) => f.code).sort()).toEqual(["async-handler", "async-handler", "sync-value", "sync-value"]);
+    expect(r.findings.map((f) => f.code).sort()).toEqual(["async-handler", "async-handler", "limits", "sync-value", "sync-value"]);
     const [each, timer] = r.findings.filter((f) => f.code === "async-handler").map((f) => f.message);
     expect(each).toMatch(/eachOf stays async because it calls `ids\.forEach\(.*`, which waits for none of them.*Write `for \(const x of ids\) await/);
     expect(timer).toContain("new Promise");

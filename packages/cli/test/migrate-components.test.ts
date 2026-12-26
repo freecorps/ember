@@ -200,7 +200,9 @@ describe("an app of the four components", () => {
     expect(a.r.sync.blocked).toBe(0);
   });
   test("each install is in ember.config.ts, and the README to read is named once for each package", () => {
-    expect(a.out("ember.config.ts")).toContain(`export default defineApp()
+    expect(a.out("ember.config.ts")).toContain(`
+  limits: { documentsRead: 32_000, rowsRead: 128_000, rowsWritten: 65_536, triggerRuns: 80_000 },
+})
   .use(workpool, { name: "noticePool" })
   .use(workpool, { name: "scanPool" })
   .use(rateLimiter)
@@ -372,7 +374,7 @@ export default app;
       expect.stringContaining("convex.config.ts:10 convex-config: @convex-dev/rate-limiter is installed with options"),
       expect.stringContaining("convex.config.ts:11 convex-config: @convex-dev/migrations is not installed by a statement"),
     ]);
-    expect(out("ember.config.ts")).toMatch(/env: \{ SHELF: v\.string\(\) \},\n\}\)\n {2}\.use\(workpool, \{ name: "scanPool" \}\)\n {2}\.use\(agent\);/);
+    expect(out("ember.config.ts")).toMatch(/env: \{ SHELF: v\.string\(\) \},\n(?: {2}\/\/.*\n)+ {2}limits: .*\n\}\)\n {2}\.use\(workpool, \{ name: "scanPool" \}\)\n {2}\.use\(agent\);/);
   });
 
   test("a function of the component that Ember's has not", () => {

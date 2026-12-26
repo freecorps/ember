@@ -23,14 +23,16 @@
 //   `ctx.authCommands`, applied by the `finish*ScheduledFunctions`, and `ctx.authAdmin`; without it both are errors;
 // - `ctx.db.system` is there for the test's own code (`t.run`, functions given to `t.query` and `t.mutation`), not for the
 //   app's functions, which have none on Ember (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
-// - not supported, each with an error that says what to do: `transactionLimits` with limits of its own (`limits`),
-//   `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, no schema or no modules;
+// - `transactionLimits`: `documentsRead`, `bytesRead` and `bytesWritten` are the app's limits in that test. Convex's others check
+//   nothing, as Ember has no such limit, and a warning names them;
+// - not supported, each with an error that says what to do: `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, no schema
+//   or no modules;
 // - identities: `withIdentity({ subject, issuer, tokenIdentifier, name, email, ...claims })` becomes an Ember
 //   identity `{ subject, issuer, claims: { tokenIdentifier, name, email, ...claims } }` (the shape the server sees).
 
 import type { ActionCtx, AnyClaims, AnyDataModel, AppDefinition, Auth, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
-import { anyComponents, EmberError, isAppDefinition, isAppError } from "@freecorps/ember-server";
+import { anyComponents, DEFAULT_LIMITS, EmberError, isAppDefinition, isAppError, MAX_LIMITS } from "@freecorps/ember-server";
 import { exported } from "./exported.ts";
 import { lenientBeforeHarness, openHarnessEnv } from "./harness-env.ts";
 import { AUTH_HOST, type AuthHost, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
@@ -257,6 +259,36 @@ async function shardsOf(module: { path: string; load: () => Promise<unknown> } |
   }
 }
 
+/** What a transaction of Convex has a limit of, and one of Ember has not (`remaining` is `Infinity` there, or it is not counted). */
+const UNLIMITED = ["databaseQueries", "documentsWritten", "functionsScheduled", "scheduledFunctionArgsBytes", "filesWritten", "fileWriteBytes", "filesRead", "fileReadBytes"] as const;
+/**
+ * convex-test's `transactionLimits`: `true` and `{}` are the app's limits, `false` too (they always hold). Values are the limits of
+ * this test, by Convex's names or by Ember's (`Limits`).
+ */
+export type TransactionLimits = boolean | (Partial<Record<(typeof UNLIMITED)[number], number>> & Partial<Limits>);
+
+/** The app's `limits` in a test that has `transactionLimits`, those of `option` over them. */
+function limitsOfTest(given: Exclude<TransactionLimits, boolean>, app: Partial<Limits> | undefined, option: Partial<Limits> | undefined): Partial<Limits> {
+  const own: Partial<Limits> = {};
+  for (const [k, x] of Object.entries(given) as Array<[keyof Limits, unknown]>) {
+    if (x === undefined || !Object.hasOwn(MAX_LIMITS, k)) continue;
+    // (A share of one of Convex's limits may be no integer. More than Ember's ceiling: the ceiling, which is no less than was asked for.)
+    if (typeof x !== "number" || !(x >= 1)) throw new Error(`convexTest: transactionLimits.${k} must be a number of 1 or more`);
+    own[k] = Math.min(Math.floor(x), MAX_LIMITS[k]);
+  }
+  // A document takes more than one SQLite row to read: what the test says of documents is what stops it, not the rows.
+  if (own.documentsRead !== undefined) own.rowsRead ??= Math.min(MAX_LIMITS.rowsRead, Math.max(app?.rowsRead ?? DEFAULT_LIMITS.rowsRead, own.documentsRead * 4));
+  return { ...own, ...Object.fromEntries(Object.entries(option ?? {}).filter(([, x]) => x !== undefined)) };
+}
+function checkTransactionLimits(given: Exclude<TransactionLimits, boolean>): void {
+  const known = [...Object.keys(MAX_LIMITS), ...UNLIMITED];
+  if (typeof given !== "object" || given === null || Array.isArray(given)) throw new Error("convexTest: transactionLimits must be a boolean or an object");
+  for (const k of Object.keys(given)) if (!known.includes(k)) throw new Error(`convexTest: unknown transactionLimits.${k} (known: ${known.join(", ")})`);
+  limitsOfTest(given, undefined, undefined);
+  const idle = UNLIMITED.filter((k) => given[k] !== undefined);
+  if (idle.length) console.warn(`convexTest: transactionLimits.${idle.join(", .")} ${idle.length > 1 ? "check" : "checks"} nothing: Ember has no such limit, in production either (ctx.meta.getTransactionMetrics() says Infinity, or does not have it). What is written is limited by \`limits: { rowsWritten }\`, in rows: one for a document and one for each index.`);
+}
+
 const needsAuth = "this test has no Better Auth: import { register } from \"@freecorps/ember-auth/test\"; register(t), right after convexTest(...), with ember/auth.config.ts among its modules";
 
 /** convex/values' `stringifyValueForError` (1.52): what a `ConvexError` says of a `data` that is no string. */
@@ -303,13 +335,12 @@ const MAX_IDLE_TURNS = 20;
  * throw here.
  */
 export function convexTest<S extends AnySchema>(schema: S, modules?: ConvexTestModules, opts?: ConvexTestOptions): TestConvex<S>;
-export function convexTest<S extends AnySchema>(options: ConvexTestOptions & { schema: S; modules?: ConvexTestModules; /** Nothing to turn on or off: the limits of the app always hold, as in production (`limits` changes them). An object is an error. */ transactionLimits?: boolean }): TestConvex<S>;
-export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: AnySchema; modules?: ConvexTestModules; transactionLimits?: unknown }), second?: ConvexTestModules, third?: ConvexTestOptions): TestConvex {
+export function convexTest<S extends AnySchema>(options: ConvexTestOptions & { schema: S; modules?: ConvexTestModules; /** Values are the limits of this test. Nothing to turn on or off: the limits of the app always hold, as in production. */ transactionLimits?: TransactionLimits }): TestConvex<S>;
+export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: AnySchema; modules?: ConvexTestModules; transactionLimits?: TransactionLimits }), second?: ConvexTestModules, third?: ConvexTestOptions): TestConvex {
   const { schema, modules, transactionLimits, ...opts } = first && !("tables" in first) ? first : { schema: first, modules: second, transactionLimits: undefined, ...third };
   if (!schema) throw new Error("convexTest: no schema. An Ember app always has one: pass ember/schema.ts's default export");
-  if (transactionLimits !== undefined && typeof transactionLimits !== "boolean") {
-    unsupported("transactionLimits with limits of its own", "Ember's have other names (`Limits`). To change some: limits: { rowsRead: 100 }");
-  }
+  const ownLimits = typeof transactionLimits === "boolean" ? undefined : transactionLimits;
+  if (ownLimits !== undefined) checkTransactionLimits(ownLimits);
   const inProgress = new Set<Promise<void>>();
   const track = (work: Promise<unknown>) => {
     const p: Promise<void> = work.then(
@@ -513,7 +544,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       ...(app ? { app } : {}),
       ...(opts.triggers ? { triggers: opts.triggers } : {}),
       ...(replicas.length ? { replicas } : {}),
-      ...(opts.limits ? { limits: opts.limits } : {}),
+      ...(ownLimits ? { limits: limitsOfTest(ownLimits, app?.limits, opts.limits) } : opts.limits ? { limits: opts.limits } : {}),
       onSchedule: arm,
     });
     if (closed) close();

@@ -339,7 +339,7 @@ describe("where the output goes", () => {
   it("--in-place: the copies go in the folder, and nothing outside it changes", () => {
     const dir = write(files);
     const r = migrateConvex({ src: join(dir, "convex"), inPlace: true });
-    expect(r.written.map((f) => f.slice(dir.length + 1)).sort()).toEqual(["convex/_server/lib/a.ts", "convex/a.ts", "convex/schema.ts"]);
+    expect(r.written.map((f) => f.slice(dir.length + 1)).sort()).toEqual(["convex/_server/lib/a.ts", "convex/a.ts", "convex/ember.config.ts", "convex/schema.ts"]);
     expect(readFileSync(join(dir, "convex/a.ts"), "utf8")).toContain('from "./_server/lib/a"');
     expect(readFileSync(join(dir, "convex/_server/lib/a.ts"), "utf8")).toContain('export { p } from "../../../lib/plain";');
     expect(readFileSync(join(dir, "lib/a.ts"), "utf8")).toBe(files["lib/a.ts"]);

@@ -1641,8 +1641,12 @@ class EngineImpl implements Engine {
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(value)) {
         if (k.startsWith("_")) {
-          if (current && (k === "_id" || k === "_creationTime") && (x === undefined || x === current[k])) continue;
-          if (!e2ee || !isE2eeSystemField(e2ee, k)) throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          if (current && (k === "_id" || k === "_creationTime") && x === current[k]) continue;
+          if (!e2ee || !isE2eeSystemField(e2ee, k)) {
+            // (`{ ...row, _id: undefined }`: no field, as in Convex.)
+            if (x === undefined) continue;
+            throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          }
         }
         out[k] = x;
       }
@@ -1839,9 +1843,12 @@ class EngineImpl implements Engine {
       for (const k of Object.keys(patch)) {
         const x = patch[k];
         if (k.startsWith("_")) {
-          if ((k === "_id" || k === "_creationTime") && (x === undefined || x === before[k])) continue;
+          if ((k === "_id" || k === "_creationTime") && x === before[k]) continue;
           const e2ee = cur.t.e2ee;
-          if (!e2ee || !isE2eeSystemField(e2ee, k)) throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          if (!e2ee || !isE2eeSystemField(e2ee, k)) {
+            if (x === undefined) continue;
+            throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          }
           // Decrypting is a `replace` (the whole document in clear, written on purpose), never a patch that drops
           // `_e2ee` and lets fields in clear in (docs/design/e2ee.md §4.2).
           if (k === E2EE_FIELD && x === undefined && isEncryptedDoc(before)) {

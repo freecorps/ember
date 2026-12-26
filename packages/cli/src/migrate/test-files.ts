@@ -4,6 +4,7 @@
 // they are: `@freecorps/ember-testing/convex-test` runs what they do in `t.run`, awaits included.
 
 import ts from "typescript";
+import { parseModule } from "./parse.ts";
 import { keyOf, type Finding } from "./analyze.ts";
 import { EMBER_SERVER, EMBER_VALUES, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY } from "./apis.ts";
 import { type ComponentEntry, entryOf, installOf, nameIn } from "./component-calls.ts";
@@ -633,7 +634,7 @@ export const components = installed as typeof installed & { ${/^[A-Za-z_$][\w$]*
 
 /** The names that a module exports; undefined: it hands on all of another. */
 export function exportsOf(text: string): Set<string> | undefined {
-  const sf = ts.createSourceFile("m.tsx", text, ts.ScriptTarget.Latest, true);
+  const sf = parseModule(text);
   const names = new Set<string>();
   const bind = (n: ts.BindingName): void => {
     if (ts.isIdentifier(n)) names.add(n.text);
