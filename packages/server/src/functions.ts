@@ -522,7 +522,8 @@ export interface RegisteredHttpAction {
 }
 
 export const isRegisteredFunction = (x: unknown): x is AnyRegisteredFunction | RegisteredHttpAction =>
-  typeof x === "object" && x !== null && (x as { [IS_FUNCTION]?: unknown })[IS_FUNCTION] === true;
+  // (`in`: see `isValidator`.)
+  typeof x === "object" && x !== null && IS_FUNCTION in x && x[IS_FUNCTION] === true;
 
 /** Args: an object of validators, or a `v.object(...)`. */
 export type ArgsValidator = PropertyValidators | Validator<any, "required", any, any>;

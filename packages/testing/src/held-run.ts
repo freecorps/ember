@@ -3,7 +3,7 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, AnyDataModel, AppStorage, AuthAdminHost, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, AppStorage, AuthAdminHost, FileSigner, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
 import type { SystemReader } from "./system-tables.ts";
 
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
@@ -16,12 +16,19 @@ export const SHARD: unique symbol = Symbol("ember.testing.shard");
 /** The option of `emberTest` that `convexTest` gives it. */
 export const AUTH_HOST: unique symbol = Symbol("ember.testing.authHost");
 
+/** The option of `emberTest` that says that `convexTest` has opened the module-level env, and closes it. */
+export const ENV_OPEN: unique symbol = Symbol("ember.testing.envOpen");
+/** The option of `emberTest` that hears of the calls that actions make with their `ctx`. */
+export const CTX_CALLS: unique symbol = Symbol("ember.testing.ctxCalls");
+
 /** What `defineApp({ storage })` says of files. */
 export type FileRules = Required<Pick<AppStorage, "fileIds" | "unreferenced" | "deleteInUse">>;
 /** The option of `emberTest` that says it where the app does not. `told`: it made a difference: some content was stored twice, a file was kept, one that a document names was deleted. */
 export const FILE_RULES: unique symbol = Symbol("ember.testing.fileRules");
 export interface FileRulesDefault extends FileRules {
   told(rule: keyof FileRules): void;
+  /** The form of the URLs. */
+  signer: FileSigner;
 }
 
 /** A job's run of an action, as the runtime's: `ctx.authAdmin` derives the ids of its writes from it. */
@@ -110,5 +117,46 @@ export class HeldRuns {
       this.current = undefined;
       end();
     }
+  }
+}
+
+/** Turns of the event loop without a word of the functions that run, before they are taken to wait for a timer. */
+const QUIET_TURNS = 8;
+/** The same while a call of a `ctx` is under way, which may itself wait for the clock. */
+const HELD_TURNS = 200;
+
+/**
+ * What the actions that run do with their `ctx`, for `finishAllScheduledFunctions`, which moves the clock while they run. An action's
+ * own deadline (`setTimeout(() => stop.abort(), 5 * 60_000)`) must not pass while it works. In convex-test it has ended by then: its calls take
+ * no turn of the event loop, and some of these do.
+ */
+export class CtxCalls {
+  private quiet = 0;
+  private underWay = 0;
+  /** A function started or ended, or one of its calls did. */
+  heard(): void {
+    this.quiet = 0;
+  }
+  /** After each turn of the event loop: whether what runs waits for a timer. */
+  isIdle(): boolean {
+    return ++this.quiet > (this.underWay ? HELD_TURNS : QUIET_TURNS);
+  }
+  /** `api`, whose calls are heard. */
+  watched = <A extends object>(api: A): A =>
+    new Proxy(api, {
+      get: (target, name) => {
+        const f: unknown = Reflect.get(target, name);
+        return typeof f !== "function" ? f : (...args: unknown[]) => this.during(() => f.apply(target, args) as unknown);
+      },
+    });
+  private during(call: () => unknown): unknown {
+    this.heard();
+    const r = call();
+    if (!(r instanceof Promise)) return r;
+    this.underWay++;
+    return r.finally(() => {
+      this.underWay--;
+      this.heard();
+    });
   }
 }

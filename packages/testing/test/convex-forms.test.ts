@@ -78,8 +78,13 @@ describe("convexTest({ schema, modules })", () => {
     await expect(t.run((ctx) => [1, 2].forEach((seats) => ctx.db.insert("classes", { name: "x", seats })))).rejects.toMatchObject({ code: "TooManyWrites" });
   });
 
-  it("transactionLimits, no schema, no modules: an error that says what to do", async () => {
-    for (const transactionLimits of [true, {}, { bytesRead: 1024 }]) expect(() => convexTest({ schema, transactionLimits: transactionLimits as never })).toThrow(/transactionLimits is not supported.*limits: \{ rowsRead: 100 \}/);
+  it("transactionLimits: true: the app's limits, which hold without it too", async () => {
+    using t = convexTest({ schema, modules: { gym }, transactionLimits: true, limits: { rowsWritten: 1 } });
+    await expect(t.run((ctx) => [1, 2].forEach((seats) => ctx.db.insert("classes", { name: "x", seats })))).rejects.toMatchObject({ code: "TooManyWrites" });
+  });
+
+  it("transactionLimits of its own, no schema, no modules: an error that says what to do", async () => {
+    for (const transactionLimits of [{}, { bytesRead: 1024 }]) expect(() => convexTest({ schema, transactionLimits: transactionLimits as never })).toThrow(/transactionLimits with limits of its own is not supported.*limits: \{ rowsRead: 100 \}/);
     for (const none of [() => convexTest(undefined as never), () => convexTest({ modules: { gym } } as never)]) expect(none).toThrow(/no schema.*ember\/schema\.ts/);
     using t = convexTest(schema);
     for (const call of [t.query(api.gym.names, {}), t.mutation(api.gym.add, { name: "x" }), t.action(api.gym.system, {})]) await expect(call).rejects.toThrow(/given no modules.*import\.meta\.glob/);

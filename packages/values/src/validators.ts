@@ -500,7 +500,8 @@ function partsOf(shape: Shape): Parts | undefined {
  * named `shape` or `isOptional`, but their values are validators, never a `validate` function or an optionality.
  */
 export function isValidator(x: unknown): x is GenericValidator {
-  if (typeof x !== "object" || x === null) return false;
+  // (Asked with `in` first: a module that a test mocks throws when it is read by a name that its factory does not give.)
+  if (typeof x !== "object" || x === null || !("validate" in x)) return false;
   const o = x as { shape?: unknown; isOptional?: unknown; validate?: unknown };
   return typeof o.validate === "function" && (o.isOptional === "optional" || o.isOptional === "required") && typeof o.shape === "object" && o.shape !== null;
 }

@@ -87,6 +87,15 @@ export function deterministicSection<R>(kind: Section, fn: string, run: () => R)
   }
 }
 
+const UNSET = Symbol.for("ember.env.unset");
+/**
+ * @internal Marks a source of `setEnvSource` as one where a declared var that is not set reads as `undefined`, as with
+ * `process.env`, and does not throw `EnvMissing`. For `convexTest`, whose suites count on it.
+ */
+export const unsetIsUndefined = <T extends () => Record<string, unknown>>(source: T): T => Object.defineProperty(source, UNSET, { value: true });
+/** @internal */
+export const isUnsetUndefined = (source: EnvSource["source"]): boolean => source !== null && (source as { [UNSET]?: unknown })[UNSET] === true;
+
 function sourceEnv(): Record<string, unknown> {
   if (state.source) return state.source();
   const p = (globalThis as { process?: { env?: Record<string, unknown> } }).process;
@@ -118,7 +127,7 @@ export function moduleEnv(declaration: EnvDeclaration = {}): Record<string, unkn
     const v = d.env && Object.hasOwn(d.env, prop) ? d.env[prop] : undefined;
     if (value === undefined && state.placeholders) return v?.optional || !ENV_NAME.test(prop) ? undefined : "";
     if (!v) return value;
-    if (value === undefined && v.optional) return undefined;
+    if (value === undefined && (v.optional || isUnsetUndefined(state.source))) return undefined;
     const r = validate(v.shape, value);
     if (value === undefined || !r.ok) {
       throw new EmberError(
