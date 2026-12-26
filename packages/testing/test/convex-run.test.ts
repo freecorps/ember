@@ -304,9 +304,10 @@ it("ctx.storage.store: the file is there for queries, mutations, actions and its
   expect(await t.mutation(api.gym.posterInMutation, { id })).toMatchObject({ url: expect.any(String), size: 8 });
   expect(await t.action(api.gym.posterInAction, { id })).toBe("a poster");
   expect(await (await t.fetch(url!)).text()).toBe("a poster");
-  // A row refers to it.
-  await expect(t.run(async (ctx) => ctx.storage.delete(id))).rejects.toThrow(/referenced|in use/i);
-  expect(await t.action(api.gym.posterInAction, { id })).toBe("a poster");
+  // A row refers to it: deleted all the same, as in Convex (`deleteInUse: "allow"`).
+  await t.run(async (ctx) => ctx.storage.delete(id));
+  expect((await t.query(api.gym.posterInQuery, { id })).meta).toBeNull();
+  expect((await t.fetch(url!)).status).toBe(404);
 });
 
 it("ctx.storage.get of t.run gives a Blob, as Convex's, with what Ember's file has too; an app's action gets the latter", async () => {
@@ -325,7 +326,8 @@ it("ctx.storage.get of t.run gives a Blob, as Convex's, with what Ember's file h
   });
   await t.run(async (ctx) => {
     await ctx.storage.delete(plain);
-    expect(await (await ctx.storage.get(plain))!.text()).toBe("x");
+    // (convex-test: no file without its `_storage` row, from this line on.)
+    expect(await ctx.storage.get(plain)).toBeNull();
   });
   expect(await t.run(async (ctx) => ctx.storage.get(plain))).toBeNull();
 });
@@ -354,7 +356,7 @@ it("a file of a run that fails is gone, and one the run deletes is back when it 
   expect((await t.fetch(link)).status).toBe(404);
 });
 
-const fileWarnings = async (rule: "fileIds" | "unreferenced", fn: () => Promise<void>) => {
+const fileWarnings = async (rule: "fileIds" | "unreferenced" | "deleteInUse", fn: () => Promise<void>) => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   try {
     await fn();
@@ -425,6 +427,66 @@ describe("the same bytes stored twice", () => {
         const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { fileIds } }) });
         open.push(t);
         expect((await twice(t)).same).toBe(fileIds === "shared");
+      }
+    })).toBe(0);
+  });
+});
+
+describe("ctx.storage.delete of a file that a document names", () => {
+  // The shape that Convex apps have: the refusal would be swallowed, the row go, and the file stay.
+  const schema = defineSchema({ tables: { sheets: defineTable({ name: v.string(), fileId: v.optional(v.file()) }) } });
+  const sheets = {
+    add: mutation({ args: { fileId: v.file() }, handler: (ctx, a) => ctx.db.insert("sheets", { name: "a", ...a }) }),
+    see: query({ args: { fileId: v.string() }, handler: (ctx, { fileId }) => [ctx.storage.getUrl(fileId) !== null, ctx.storage.getMetadata(fileId) !== null] }),
+    drop: mutation({
+      args: { id: v.id("sheets"), row: v.boolean() },
+      handler: (ctx, { id, row }) => {
+        const { fileId } = ctx.db.get(id)!;
+        try {
+          ctx.storage.delete(fileId!);
+        } catch {}
+        const url = ctx.storage.getUrl(fileId!);
+        if (row) ctx.db.delete(id);
+        return url === null;
+      },
+    }),
+    dropInAction: action({ args: { fileId: v.string() }, handler: async (ctx, { fileId }) => ctx.storage.delete(fileId).then(() => "deleted", (e: { code?: string }) => e.code) }),
+  };
+  const make = (storage?: Parameters<typeof defineApp>[0] extends infer O ? NonNullable<O> extends { storage?: infer S } ? S : never : never) => {
+    const t = convexTest(schema, { sheets }, storage ? { app: defineApp({ storage }) } : {});
+    open.push(t as never);
+    return t;
+  };
+  const kept = async (t: ReturnType<typeof make>) => {
+    const fileId = (await t.run(async (ctx) => ctx.storage.store(new Blob(["x"])))) as never;
+    const id = await t.mutation("sheets:add" as never, { fileId } as never);
+    return { fileId, id };
+  };
+
+  it("deletes it, as in Convex, and the row goes in the same transaction or in another; the console says once what production does", async () => {
+    expect(await fileWarnings("deleteInUse", async () => {
+      const t = make();
+      for (const row of [true, false]) {
+        const { fileId, id } = await kept(t);
+        expect(await t.mutation("sheets:drop" as never, { id, row } as never)).toBe(true);
+        expect(await t.query("sheets:see" as never, { fileId } as never)).toEqual([false, false]);
+        expect(await t.run(async (ctx) => [await ctx.storage.get(fileId), await ctx.db.system.get(fileId)])).toEqual([null, null]);
+        if (!row) await t.run(async (ctx) => ctx.db.delete(id as never));
+        // A second delete is for a file that is not there.
+        expect(await t.action("sheets:dropInAction" as never, { fileId } as never)).toBe("FileNotFound");
+        // An id of a file that is gone is an id: Convex takes it.
+        await t.mutation("sheets:add" as never, { fileId } as never);
+      }
+    })).toBe(1);
+  });
+
+  it("does what the app says, without a word; never with ids that others may have", async () => {
+    expect(await fileWarnings("deleteInUse", async () => {
+      for (const [storage, deleted] of [[{ fileIds: "unique", deleteInUse: "allow" }, true], [{ deleteInUse: "refuse" }, false], [{ fileIds: "shared" }, false]] as const) {
+        const t = make(storage);
+        const { fileId } = await kept(t);
+        expect(await t.action("sheets:dropInAction" as never, { fileId } as never)).toBe(deleted ? "deleted" : "FileInUse");
+        expect(await t.query("sheets:see" as never, { fileId } as never)).toEqual([!deleted, !deleted]);
       }
     })).toBe(0);
   });

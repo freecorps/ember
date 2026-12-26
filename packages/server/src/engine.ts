@@ -11,7 +11,7 @@ import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
-import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
+import { collectFiles, FILES_DDL, FILES_TABLE, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
 import {
@@ -2105,11 +2105,27 @@ class EngineImpl implements Engine {
     };
   }
 
-  /** `files`: the store, built on first use (most calls never touch `ctx.storage`). */
-  private storageReader(files: () => FileStore, now: number): StorageReader {
+  /**
+   * `files`: the store, built on first use (most calls never touch `ctx.storage`). With `deleteInUse: "allow"` a file goes without a
+   * write of the document that names it, so what a query reads of one is in its read set (`_files` by id), as a job is. Without it, only
+   * a file that was deleted while the app said "allow": a client may still hold the answer from before, at the version of today.
+   */
+  private storageReader(files: () => FileStore, tx: TxState, touched: Set<string> | undefined, now: number): StorageReader {
+    const allow = this.storageOpts.deleteInUse === "allow";
+    const record = (id: string) => {
+      touched?.add(FILES_TABLE);
+      const k = docKey({ _id: id } as Doc, ["_id"]);
+      tx.readSet?.push({ table: FILES_TABLE, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
+    };
+    const read = <T>(id: string, of: (store: FileStore) => T | null): T | null => {
+      if (allow && typeof id === "string") record(id);
+      const out = of(files());
+      if (!allow && out === null && typeof id === "string" && files().wasDeleted(id)) record(id);
+      return out;
+    };
     return {
-      getUrl: (id, o) => files().getUrl(id, o ?? {}, now),
-      getMetadata: (id) => files().getMetadata(id),
+      getUrl: (id, o) => read(id, (store) => store.getUrl(id, o ?? {}, now)),
+      getMetadata: (id) => read(id, (store) => store.getMetadata(id)),
     };
   }
 
@@ -2317,7 +2333,7 @@ class EngineImpl implements Engine {
     const storage = this.storageReader(() => {
       alive(st.tx);
       return (fileStore ??= new FileStore(st.tx.exec, this.storageOpts));
-    }, st.now);
+    }, st.tx, st.touched, st.now);
     const runQuery = (ref: unknown, a?: unknown) => {
       alive(st.tx);
       if (st.depth >= MAX_CALL_DEPTH) throw new EmberError("InvalidFunction", `Too many nested calls (limit ${MAX_CALL_DEPTH})`);

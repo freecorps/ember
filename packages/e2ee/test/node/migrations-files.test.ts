@@ -32,8 +32,9 @@ async function client(w: MigrationWorld, direction: ClientMigrationOptions["dire
 
 describe("the clear files of an encrypt", () => {
   for (const side of ["server", "client"] as const) {
-    it(`${side}: gone when it is done; the app's own stay, and those that others have are named`, async () => {
-      const w = await migrationWorld({ storage: KEEP, ...(side === "client" ? { wkms: ["scope-aes-gcm"] } : {}) });
+    // (Also where the app's own code may delete a file that documents name: the migration never takes one from another document.)
+    it.each(["refuse", "allow"] as const)(`${side}: gone when it is done; the app's own stay, and those that others have are named (deleteInUse %s)`, async (deleteInUse) => {
+      const w = await migrationWorld({ storage: { ...KEEP, deleteInUse }, ...(side === "client" ? { wkms: ["scope-aes-gcm"] } : {}) });
       const [mine, twin] = [await own(w, "the app's"), await own(w, "in two files")];
       const [a, cover, shared, copy] = [await put(w, "a"), await put(w, "cover"), await put(w, "in two documents"), await put(w, "in two files")];
       // One file in two notes: the last of them lets it go.

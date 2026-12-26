@@ -44,6 +44,7 @@ export interface ActionStorage {
   store(data: StorableData, opts?: { contentType?: string; collect?: CollectFile }): Promise<FileId>;
   /** Same as `ctx.storage.generateUploadUrl` in a mutation, through an RPC to the shard. */
   generateUploadUrl(opts?: UploadOptions): Promise<UploadTicket>;
+  /** As in a mutation (`StorageWriter.delete`). */
   delete(storageId: string, opts?: DeleteFileOptions): Promise<void>;
 }
 

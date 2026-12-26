@@ -68,14 +68,14 @@ export function memoryStorage(opts: {
   /** Told of each object `store` puts in the bucket. */
   added?: (key: string) => void;
 }): ActionStorage {
-  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner, fileIds: opts.rules.fileIds });
+  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner, fileIds: opts.rules.fileIds, deleteInUse: opts.rules.deleteInUse, onDelete: (_id, found) => found !== "unnamed" && opts.rules.told("deleteInUse") });
   const tx = <T>(fn: (f: FileStore) => T): T => {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
   };
   const ready = async (id: string, what: string) => {
     for (let w; (w = opts.wait?.(what)); ) await w;
-    const row = files().get(id);
+    const row = files().live(id);
     const object = row?.state === "ready" ? opts.bucket.objects.get(row.key) : undefined;
     return row && object ? { row, object } : null;
   };

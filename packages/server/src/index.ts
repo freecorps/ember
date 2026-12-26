@@ -179,7 +179,7 @@ export {
 } from "./migrate.ts";
 export { canonicalInteger, makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
-export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
+export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
 export { rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildReport } from "./rebuild.ts";
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";
 export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";

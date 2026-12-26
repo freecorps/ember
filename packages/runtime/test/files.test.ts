@@ -7,8 +7,9 @@ import { DEFAULT_PART_SIZE, defineApp, type FileIds, fileKey, FileStore, proxySi
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
+import type { ServerMessage } from "../src/protocol.ts";
 import { schemaRefused } from "./app.ts";
-import { api, shardStub, sleep } from "./helpers.ts";
+import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 import worker, { config, probes } from "./worker.ts";
 
 const enc = new TextEncoder();
@@ -185,6 +186,117 @@ describe("files: several files of one object", () => {
       expect(await env.EMBER_FILES.head(fileKey(shard, await sha(enc.encode("a component's"))))).toBeNull();
       expect(new TextDecoder().decode(await (await storage(shard).get(kept))!.arrayBuffer())).toBe("the app's");
       expect(await storage(shard).get(own)).toBeNull();
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
+  const allow = defineApp({ storage: { unreferenced: "keep", fileIds: "unique", deleteInUse: "allow" } });
+
+  it("deleteInUse allow: a subscription that a hibernation left waiting hears of a delete by an action", async () => {
+    const shard = "org:in-use-asleep";
+    const stub = shardStub(shard);
+    try {
+      setEmberConfig({ ...config, app: allow } as never);
+      const id = await storage(shard).store(enc.encode("shown to a sleeper"));
+      const doc = await mutate(shard, "files:add", { title: "cat", file: id });
+      const c = await connect(shard);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "files:url", args: { id: doc } });
+      c.send({ t: "sub", qid: 2, fn: "files:meta", args: { id } });
+      expect(((await c.waitFor(is("snap", (m) => m.qid === 1))) as { value?: unknown }).value).toMatch(/^\/api\/storage\/get\?/);
+      await c.waitFor(is("snap", (m) => m.qid === 2));
+      await evictDurableObject(stub);
+      const patches = () => c.frames.filter((m) => m.t === "patch").map((m) => JSON.stringify(m));
+      await storage(shard).delete(id);
+      await expect.poll(() => patches().join("")).toMatch(/"qid":1.*"qid":2|"qid":2.*"qid":1/);
+      // What it holds now is what a query says, and the next commit has nothing to add.
+      const n = patches().length;
+      await mutate(shard, "files:add", { title: "another", file: await storage(shard).store(enc.encode("another")) });
+      expect([await query(shard, "files:url", { id: doc }), await query(shard, "files:meta", { id })]).toEqual([null, null]);
+      expect(patches().slice(n).join("")).not.toMatch(/"qid":[12]/);
+      c.close();
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
+  it("deleteInUse allow: a file that a document names goes at once for everyone, those who wait on a subscription included", async () => {
+    const shard = "org:in-use";
+    const stub = shardStub(shard);
+    try {
+      setEmberConfig({ ...config, app: allow } as never);
+      const data = enc.encode("shown to somebody");
+      const [id, other, third, fourth] = [await storage(shard).store(data), await storage(shard).store(data), await storage(shard).store(enc.encode("third")), await storage(shard).store(enc.encode("fourth"))];
+      const doc = await mutate(shard, "files:add", { title: "cat", file: id });
+      await mutate(shard, "files:add", { title: "dog", file: other });
+      await mutate(shard, "files:add", { title: "eel", file: third });
+      const seen = await mutate(shard, "files:add", { title: "fox", file: fourth });
+      const away = await connect(shard);
+      await hello(away, "client-away");
+      away.send({ t: "sub", qid: 1, fn: "files:url", args: { id: seen } });
+      const had = await away.waitFor<{ t: "snap"; qid: number; version: number; value: unknown } & ServerMessage>(is("snap", (m) => m.qid === 1));
+      expect(had.value).toMatch(/^\/api\/storage\/get\?/);
+      away.close();
+      const c = await connect(shard);
+      const { epoch } = await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "files:url", args: { id: doc } });
+      c.send({ t: "sub", qid: 2, fn: "files:meta", args: { id: other } });
+      c.send({ t: "sub", qid: 3, fn: "files:nestedMeta", args: { id: third, who: "a" } });
+      expect(((await c.waitFor(is("snap", (m) => m.qid === 1))) as { value?: unknown }).value).toMatch(/^\/api\/storage\/get\?/);
+      await c.waitFor(is("snap", (m) => m.qid === 2));
+      await c.waitFor(is("snap", (m) => m.qid === 3));
+
+      // No document changes: the shard's version stays, and who reads the file hears of it.
+      await mutate(shard, "files:deleteFile", { id });
+      const patch = JSON.stringify(await c.waitFor((m) => m.t === "patch" && JSON.stringify(m).includes(`"qid":1`)));
+      expect(patch).toContain("null");
+      expect(patch).not.toContain(`"qid":2`);
+      // Nobody else finds it, before its turn of the collector too.
+      expect([await storage(shard).get(id), await storage(shard).open(id), await storage(shard).getMetadata(id), await storage(shard).getUrl(id)]).toEqual([null, null, null, null]);
+      await expect(mutate(shard, "files:deleteFile", { id })).rejects.toMatchObject({ code: "FileNotFound" });
+      await expect(storage(shard).delete(id)).rejects.toMatchObject({ code: "FileNotFound" });
+      // A client that comes back with the value from before is not told that it still holds.
+      await mutate(shard, "files:deleteFile", { id: fourth });
+      const again = await connect(shard);
+      await hello(again, "client-away");
+      again.send({ t: "sub", qid: 1, fn: "files:url", args: { id: seen }, resume: { version: had.version, epoch } } as never);
+      expect(await again.waitFor(is("snap", (m) => m.qid === 1))).toMatchObject({ value: null });
+
+      // From an action; what a nested query had read of the file is asked again, though nobody subscribes to it now.
+      c.send({ t: "unsub", qid: 3 });
+      await storage(shard).delete(third);
+      again.send({ t: "sub", qid: 5, fn: "files:nestedMeta", args: { id: third, who: "b" } });
+      expect(await again.waitFor(is("snap", (m) => m.qid === 5))).toMatchObject({ value: null });
+
+      // The object stays for the other file of these bytes, and goes with it.
+      await runDurableObjectAlarm(stub);
+      const key = fileKey(shard, await sha(data));
+      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
+      expect(new Uint8Array(await (await storage(shard).get(other))!.arrayBuffer())).toEqual(data);
+      await storage(shard).delete(other);
+      await runDurableObjectAlarm(stub);
+      await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
+      // The app says "refuse" again: the value from before is no better for it.
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+      const later = await connect(shard);
+      expect((await hello(later, "client-away")).epoch).toBe(epoch);
+      later.send({ t: "sub", qid: 1, fn: "files:url", args: { id: seen }, resume: { version: had.version, epoch } } as never);
+      expect(await later.waitFor(is("snap", (m) => m.qid === 1))).toMatchObject({ value: null });
+      later.close();
+      setEmberConfig({ ...config, app: allow } as never);
+      await evictDurableObject(stub);
+      // Its documents are as any other, and the operator's delete never takes a file from one.
+      await mutate(shard, "files:remove", { id: doc });
+      expect((await mutate(shard, "files:add", { title: "again", file: id })) as string).toBeTruthy();
+      const named = await storage(shard).store(enc.encode("named"));
+      await mutate(shard, "files:add", { title: "x", file: named });
+      await expect(storage(shard).delete(named, { inUse: "refuse" })).rejects.toMatchObject({ code: "FileInUse" });
+      c.close();
+      again.close();
     } finally {
       setEmberConfig(config);
       await evictDurableObject(stub);

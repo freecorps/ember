@@ -196,6 +196,8 @@ Rules and reasons: [`blob-fields.md`](https://github.com/freecorps/ember/blob/ma
   same bytes (Convex's behaviour; the bytes are kept once). The default, `"shared"`, answers the id of the file that has them.
 - `defineApp({ storage: { unreferenced: "keep" } })` leaves a stored file until `ctx.storage.delete` (Convex's behaviour). The
   default, `"collect"`, deletes one that no `v.file()` field names after 24 hours: an id in a `v.string()` does not count.
+- `defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } })` lets `ctx.storage.delete` take a file that a `v.file()` field
+  names (Convex's behaviour): the documents keep the id, which gives null from then on. The default, `"refuse"`, throws `FileInUse`.
 - `ctx.storage.store(data, { collect: "unused" })` (and `generateUploadUrl`) stores a file that goes when no `v.file()` field names
   it, also in such an app: for what a component stores for itself. `"abandoned"`: only if no document ever names it.
   `ctx.storage.delete(id, { only: "abandoned" })` takes such a file back, and leaves any other alone.
