@@ -14,6 +14,7 @@ const K = ts.SyntaxKind;
 const set = (names: string): ReadonlySet<string> => new Set(names.split(" "));
 /** Methods that end with a value on what they are of, given what `args` allows. */
 const OF_TEXT = set("at charAt charCodeAt codePointAt concat endsWith includes indexOf lastIndexOf padEnd padStart replace slice split startsWith substring toLowerCase toString toUpperCase trim trimEnd trimStart");
+const FORMS = set("NFC NFD NFKC NFKD");
 const OF_LIST = set("at concat every filter flat flatMap forEach includes indexOf join map reverse slice some sort subarray toString");
 const OPERATORS = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken, K.AmpersandToken, K.BarToken, K.CaretToken, K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken]);
 const ANY_VALUE = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken]);
@@ -50,6 +51,36 @@ export class Total {
     this.failed = outer;
     this.keeping = kept;
     return out;
+  }
+  private readonly said = new Map<FnNode, boolean>();
+  /**
+   * `is`, of a function whose types are what its values are: there is no cast in it, no `x!` and nothing of the type `any`, and what
+   * it has from outside is a text, a number or a `RegExp` that is written there. Whoever calls it says that of what it is given.
+   */
+  isPlainly(f: FnNode): boolean {
+    const hit = this.said.get(f);
+    if (hit !== undefined) return hit;
+    this.said.set(f, false); // (one that calls itself)
+    const look = (n: ts.Node): boolean => {
+      if (ts.isTypeNode(n)) return true;
+      if (ts.isNonNullExpression(n) || (ts.isVariableDeclaration(n) && n.exclamationToken) || ts.isTypeAssertionExpression(n) || (ts.isAsExpression(n) && !ts.isConstTypeReference(n.type))) return false;
+      if (ts.isExpression(n) && this.a.checker.getTypeAtLocation(n).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
+      if (ts.isPropertyAccessExpression(n)) return look(n.expression);
+      if (ts.isIdentifier(n) && n !== f.name) return this.isOwnOrSaid(n, f);
+      return !ts.forEachChild(n, (x) => !look(x));
+    };
+    const out = this.is(f) && f.parameters.every(look) && look(f.body!);
+    this.said.set(f, out);
+    return out;
+  }
+  /** Whether what `x`, in `f`, names is of `f`, of the language, a function such as it, or a `const` of a literal. */
+  private isOwnOrSaid(x: ts.Identifier, f: FnNode): boolean {
+    const d = this.a.declOf(x);
+    if (!d || !this.a.inProject(d) || isIn(d, f)) return true;
+    const g = this.a.functionOf(x);
+    if (g) return this.isPlainly(g);
+    const e = this.a.constInit(x);
+    return !!e && (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e) || ts.isRegularExpressionLiteral(e));
   }
   /** Whether maps, sets and what is on a ctx are looked at: in the statement that is asked for, and in no function that it calls. */
   private keeping = false;
@@ -283,6 +314,8 @@ export class Total {
     if (this.isNamed(on, "Buffer") && method === "toString") return args.length <= 1 && (!args[0] || /^(hex|base64|base64url)$/.test(textOf(args[0]) ?? ""));
     // (`(5).toString(99)` fails.)
     if (this.isOf(on, NUMBER)) return method === "toString" && (!args[0] || (ts.isNumericLiteral(skipOuter(args[0])) && +(skipOuter(args[0]) as ts.NumericLiteral).text >= 2 && +(skipOuter(args[0]) as ts.NumericLiteral).text <= 36));
+    // (`normalize(form)` of a form that is none of these fails.)
+    if (method === "normalize" && this.isOf(on, TEXT)) return !args.length || (args.length === 1 && ts.isStringLiteralLike(skipOuter(args[0]!)) && FORMS.has(textOf(args[0]!) ?? ""));
     // (`replaceAll` of a `RegExp` that is not global fails.)
     if (this.isOf(on, TEXT)) return (OF_TEXT.has(method) || (method === "replaceAll" && this.isOf(args[0] ?? on, TEXT))) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && !(method.startsWith("pad") && !ts.isNumericLiteral(skipOuter(args[0]!)));
     // (A frozen list has no `sort`.)

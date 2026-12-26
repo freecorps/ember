@@ -1852,7 +1852,19 @@ export class Held {
     // (`kinds.has("loan")` of a `Set` or a `Map`, in an app where nothing else has a `has`.)
     const callee = ts.isCallExpression(x) ? x.expression : undefined;
     if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "has" && this.isThere(callee.expression) && this.a.total.isOfSets(x as ts.CallExpression)) return parts([callee.expression, ...(x as ts.CallExpression).arguments]);
+    if (ts.isCallExpression(x) && this.calculates(x)) return parts(x.arguments);
     return x;
+  }
+  /** `keyOf(loan.title)`: a call of functions of the app that only calculate and cannot fail, given texts and numbers. */
+  private calculates(x: ts.CallExpression): boolean {
+    const { checker, total } = this.a;
+    const fns = x.questionDotToken ? undefined : this.callees(skipOuter(x.expression));
+    const isGiven = (y: ts.Expression, i: number, f: FnNode): boolean => {
+      const p = f.parameters[i];
+      const e = ts.isParenthesizedExpression(y) ? y.expression : y;
+      return !ts.isAsExpression(e) && !ts.isNonNullExpression(e) && !ts.isSpreadElement(e) && this.isPrimitive(e) && (!p || checker.isTypeAssignableTo(checker.getTypeAtLocation(e), checker.getTypeAtLocation(p)));
+    };
+    return !!fns?.length && fns.every((f) => !isAsync(f) && f.parameters.every((p, i) => i < x.arguments.length || !!p.questionToken || !!p.initializer) && total.isPlainly(f) && x.arguments.every((y, i) => isGiven(y, i, f)));
   }
   /** Whether `e` is there to have a member read, by its type, and none that it only claims (`x!`, `x as T`, `xs[i]`). */
   private isThere(e: ts.Expression): boolean {

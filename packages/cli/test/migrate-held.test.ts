@@ -227,6 +227,39 @@ const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  awa
     await same(body, before, out);
   });
 
+  // What an element gives is made before there is a Promise.
+  const KEYED = '    try {\n      await Promise.all(ids.map((x) => ctx.db.insert("logs", { x: keyOf(x) })));\n    } catch {}';
+  const keyOf = (form: string, more = "") => `${more}function keyOf(value: string) {\n  return value.trim().toLowerCase().normalize(${form}).replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ");\n}\n`;
+  it.each(["", '"NFC"', '"NFD"', '"NFKC"', '"NFKD"'])("a text by `normalize(%s)`, which cannot fail: runAll", (form) => {
+    const { manual, handler } = run("mutation", KEYED, keyOf(form));
+    expect(manual).toEqual([]);
+    expect(handler).toContain('runAll(ids.map((x) => () => ctx.db.insert("logs", { x: keyOf(x) })));');
+  });
+  it.each([
+    ["another text", keyOf('"NFX" as "NFC"')],
+    ["a variable", keyOf("FORM", 'const FORM: string = "NFC";\n')],
+    ["what is given", keyOf("value")],
+    ["two", keyOf('"NFC", value')],
+    ["a list", keyOf('...(["NFC"] as const)')],
+    ["a text, in a function that casts", keyOf('"NFC"').replace("value.trim()", "(value as string).trim()")],
+    ["a text, in one that says `!`", keyOf('"NFC"').replace("value.trim()", "value!.trim()")],
+    ["a text that may be anything", keyOf('"NFC"').replace("value: string", "value: any").replace("  return value", "  const text: string = value;\n  return text")],
+    ["a text and one from outside that is not written there", keyOf('"NFC"', "const MARK = process.env.MARK!;\n").replace("value.trim()", "value.concat(MARK.trim())")],
+    ["a text and one of a `let`", keyOf('"NFC"', 'let mark = "a";\n').replace("value.trim()", "value.concat(mark)")],
+    ["a text, in one that throws", keyOf('"NFC"').replace("  return", '  if (!value) throw new Error("none");\n  return')],
+  ])("a text by `normalize` of %s, which may fail: manual", (_, before) => {
+    expect(run("mutation", KEYED, before).manual.map((x) => x.message).join()).toMatch(/an element may throw before it is a Promise \(`keyOf\(x\)`/);
+  });
+
+  it.each(["(x as string)", "x!", "...([x] as const)", "JSON.parse(x)", "ctx.auth"])("a function that cannot fail, given `%s`: manual", (given) => {
+    expect(run("mutation", KEYED.replace("keyOf(x)", `keyOf(${given})`), keyOf("")).manual.map((x) => x.message).join()).toMatch(/an element may throw before it is a Promise/);
+  });
+  it("what a text of the app is made of, by functions that cannot fail: runAll", () => {
+    const more = 'const GAP = /\\s+/g;\nconst LONG = 40;\nconst clean = (text: string) => text.trim().replace(GAP, " ");\n';
+    const before = `${more}function keyOf(value: string, end = "") {\n  const text = clean(value).normalize("NFC");\n  return text.slice(0, LONG) + end;\n}\n`;
+    expect(run("mutation", KEYED.replace("keyOf(x)", 'keyOf(x, "a")'), before).manual).toEqual([]);
+  });
+
   it("an element that waits for something first: manual", () => {
     const { manual } = run("mutation", "    try {\n      await Promise.all([ctx.db.delete(id), ctx.db.delete((await ctx.db.get(id))!._id)]);\n    } catch {}");
     expect(manual.map((x) => x.message).join()).toMatch(/awaits something before it starts/);
