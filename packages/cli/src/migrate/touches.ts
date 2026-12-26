@@ -2988,12 +2988,17 @@ export class Database {
   }
   /** `"name" in e`, `e[0]`, `for (const k in e)`: nothing of the language's own runs code there. */
   private asked(e: ts.Expression, all: () => void): void {
-    if (!this.a.ctxPath(e) && this.isTrap(e)) all();
+    if (this.a.ctxPath(e)) return;
+    const { traps, everywhere } = this.written;
+    // (One that goes by `any` may be behind any type, as for `access`.)
+    if (this.isTrap(e) || (traps && !this.isKnown(this.a.checker.getTypeAtLocation(e)) && (everywhere || !(this.isRow(e) || this.isHere(e))))) all();
   }
   /** The accessors that a read of (or a write to) the member may run. `name` undefined: any of them, or all. */
   private access(kind: "get" | "set", on: ts.Expression | ts.Declaration, name: string | undefined, t: ts.Type, own: Own, all: () => void, value?: ts.Expression, isWhole = true): void {
     const { accessors, traps, handlers } = this.written;
     if (ts.isExpression(on) && this.a.ctxPath(on)) return;
+    // (`Object.prototype.hasOwnProperty`: of the language's own too, which nothing in the app has changed.)
+    if (kind === "get" && !this.written.everywhere && ts.isExpression(on) && this.isPrototype(skipOuter(on))) return;
     // (`Object.keys`: the language's own.)
     if (!(ts.isIdentifier(on) && this.isLibrary(this.a.declOf(on)))) {
       if (ts.isExpression(on) && isWhole ? this.isTrap(on, [name]) : this.isTrapped(t, [name])) return all();
@@ -3517,6 +3522,11 @@ export class Database {
       }
       // (`Array.prototype.push.call(names, name)`)
       const by = of && (name === "call" || name === "apply") ? skipOuter(of) : undefined;
+      // (`Object.prototype.hasOwnProperty.call(TABLE, name)`: as `name in TABLE`, and `name` is made a text.)
+      if (by && this.isAskingOwn(x, by)) {
+        this.asked(x.arguments![0]!, all);
+        return this.turned(x.arguments![1], TO_TEXT, own, all);
+      }
       if (by && x.arguments?.[0] && !(ts.isPropertyAccessExpression(by) && (isPure(by.name.text) || by.name.text === "hasOwnProperty"))) this.changed(x.arguments[0], "", own.changes, n);
       // (`f.call(box)`, `Reflect.set(...)`, `eval(...)`, and a generator that was made elsewhere: what runs is not the call's.)
       if ((of && (isStatic ? of.text === "Reflect" && !isPure(name) : a.checker.getTypeAtLocation(of).getCallSignatures().length > 0 || (LAZY.test(a.checker.getTypeAtLocation(of).symbol?.name ?? "") && (this.written.generates || this.written.iterators.length > 0) && !this.isOwn(of, n)))) || TRAPS.has(name) || RUNS_TEXT.has(name || (ts.isIdentifier(callee) ? callee.text : ""))) return all();
@@ -3550,6 +3560,16 @@ export class Database {
       change(own.changes, of, "");
       (own.at ??= []).push({ of: (callee as ts.PropertyAccessExpression).expression, name: undefined });
     }
+  }
+  /** `Object.prototype`: that of a value of the language (`by`: of that one). */
+  private isPrototype(x: ts.Expression, by?: string): boolean {
+    return ts.isPropertyAccessExpression(x) && x.name.text === "prototype" && ts.isIdentifier(x.expression) && (!by || x.expression.text === by) && this.isLibrary(this.a.declOf(x.expression));
+  }
+  /** Whether `x` calls the `hasOwnProperty` (`by`) that the language has, written out, by its `call`, and nothing puts another in the place of these. */
+  private isAskingOwn(x: ts.CallExpression | ts.NewExpression, by: ts.Expression): boolean {
+    const of = ts.isPropertyAccessExpression(by) && by.name.text === "hasOwnProperty" ? skipOuter(by.expression) : undefined;
+    const { everywhere, members } = this.written;
+    return !!of && this.isPrototype(of, "Object") && !everywhere && x.arguments?.length === 2 && !x.arguments.some(ts.isSpreadElement) && memberName(x.expression) === "call" && !["hasOwnProperty", "call"].some((k) => members.get(k)?.some((m) => !ts.isObjectLiteralElement(m) && !ts.isClassElement(m)));
   }
   /** Whether `x` calls such a method of the language, and the app has none of that name that may be there instead, on an object or a prototype. */
   private isLeftBy(x: ts.CallExpression): boolean {
@@ -3586,6 +3606,7 @@ export class Database {
       if (e !== on && (ts.isNewExpression(x) || GOES_OVER.has(name))) this.over(y, own, all);
       // (`Object.keys(client)`, `String(client)`; `xs.push(client)` asks it nothing.)
       if (!on && (this.isTrap(y) || (DEEP.has(name) && this.isTrapIn(y)))) return all();
+      if (!on && LOOKS.has(name) && name !== "isArray") this.asked(y, all);
       const by = this.handlersAt(y, t);
       if (!on && by.length && !READS_ALL.has(name) && !READS_TEXT.has(name) && !LOOKS.has(name)) return all();
       if (!by.length && (this.isData(t) || this.isPlain(y) || ((traps || handlers.length) && this.isHere(y)))) continue;

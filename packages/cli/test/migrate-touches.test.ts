@@ -404,6 +404,23 @@ const THIS: Record<string, (self: string) => Effect> = {
   "is given a `Proxy` later": (self) => log("const row: Record<string, unknown> = {}; put(row); void print(row);", `${CLIENT}function put(${self}x: Record<string, unknown>) { x.client = client; }\nfunction print(${self}x: unknown) { return JSON.stringify(x); }\n`),
   "is given a text later": (self) => log("void show(row);", `const row = { a: 1 };\nfunction put(${self}x: object) { Object.assign(x, { toString() { return String(++LOG.n); } }); }\nput(row);\nfunction show(${self}x: object) { return \`\${x}\`; }\n`),
 };
+const ASKED = "{ getOwnPropertyDescriptor: (x: any, k) => (LOG.n++, Reflect.getOwnPropertyDescriptor(x, k)), has: (x: any, k) => (LOG.n++, k in x) }";
+const OWNS = "Object.prototype.hasOwnProperty.call";
+Object.assign(EFFECTS, {
+  "`hasOwnProperty.call` of a `Proxy`": log(`void ${OWNS}(client, "a");`, `${CLIENT_TYPE}const client = new Proxy<Client>({ name: "a", size: 1 }, ${ASKED});\n`),
+  "`hasOwnProperty.call` of a `Proxy` of any type": log(`void ${OWNS}(client, "a");`, `const client: any = new Proxy({} as any, ${ASKED});\n`),
+  "`hasOwnProperty.call` of a `Proxy` behind a record": log(`void ${OWNS}(client, "a");`, `const client: Record<string, number> = new Proxy({} as any, ${ASKED});\n`),
+  "`hasOwnProperty.call`, by a `const`, of a `Proxy`": log(`void has.call(client, "a");`, `${CLIENT_TYPE}const has = Object.prototype.hasOwnProperty;\nconst client = new Proxy<Client>({ name: "a", size: 1 }, ${ASKED});\n`),
+  "`hasOwnProperty.call` with a name that says what it is": log(`void ${OWNS}({ a: 1 }, key as any);`, "const key = { toString() { LOG.n++; return \"a\"; } };\n"),
+  "another `hasOwnProperty`": log(`void ${OWNS}({ a: 1 }, "a");`, "Object.prototype.hasOwnProperty = function () { LOG.n++; return true; };\n"),
+  "another `call` of `hasOwnProperty`": log(`void ${OWNS}({ a: 1 }, "a");`, "Object.prototype.hasOwnProperty.call = (() => { LOG.n++; return true; }) as any;\n"),
+  "another `hasOwnProperty`, of an object of the app": log(`void own.hasOwnProperty.call({ a: 1 }, "a");`, "const own = { hasOwnProperty() { LOG.n++; return true; } };\n"),
+  "a `Proxy` of any type, by `in`": log(`void ("a" in client);`, `const client: any = new Proxy({} as any, ${ASKED});\n`),
+  "a `Proxy` of any type, by `Object.keys`": log(`void Object.keys(client);`, "const client: any = new Proxy({} as any, { ownKeys: (x: any) => (LOG.n++, Reflect.ownKeys(x)) });\n"),
+  "a `Proxy` of any type, by `for (const k in …)`": log(`for (const k in client) void k;`, "const client: any = new Proxy({} as any, { ownKeys: (x: any) => (LOG.n++, Reflect.ownKeys(x)) });\n"),
+  "a `Proxy` of any type behind another, by `in`": log(`void ("size" in told({ client }.client));`, `${CLIENT_TYPE}const client: any = new Proxy({} as any, ${ASKED});\nconst told = (x: Client): Client => x;\n`),
+  "a `Proxy` of any type, by `Object.hasOwn`": log(`void Object.hasOwn(client, "a");`, `const client: any = new Proxy({} as any, ${ASKED});\n`),
+});
 for (const [k, of] of Object.entries(THIS)) {
   EFFECTS[`a parameter that ${k}`] = of("");
   EFFECTS[`a parameter behind a \`this\` that ${k}`] = of("this: void, ");
@@ -455,6 +472,7 @@ const STILL: Record<string, string> = {
   "an enum, and a class with nothing but static values": 'await ctx.db.query("docs").first(); return [Kind.A, Kind[Kind.B], Units.day];',
   "texts and numbers": 'const doc = await ctx.db.query("docs").first(); const s = (doc?.body ?? "").trim().toLowerCase().split(",").map(Number).filter(Boolean); return Math.max(...s, 0) + parseInt("1", 10) + Number("2") + +"3";',
   "dates": 'const doc = await ctx.db.query("docs").first(); const at = new Date(doc?._creationTime ?? 0); at.setUTCHours(0); return at.getTime() + Date.UTC(1970, 0, 1);',
+  "`hasOwnProperty.call`": 'const doc = await ctx.db.query("docs").first(); return Object.prototype.hasOwnProperty.call(PLANS, doc?.body ?? "") || Object.prototype.hasOwnProperty.call(doc ?? {}, "body") ? 1 : 0;',
   "`JSON`": 'const doc = await ctx.db.query("docs").first(); return JSON.stringify(doc) === JSON.stringify({ a: [doc?.body] }) ? JSON.parse("1") : null;',
   "`Intl`, `URL`, and a regular expression": 'await ctx.db.query("docs").first(); return [new Intl.NumberFormat("en").format(1), new URL("https://a.b/c?d=1").searchParams.get("d"), /a(b)/.exec("ab")?.[1], "a".replace(/a/g, "b")];',
   "`crypto`": 'await ctx.db.query("docs").first(); return crypto.randomUUID().slice(0, 8);',
