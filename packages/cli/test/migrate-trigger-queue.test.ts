@@ -258,11 +258,21 @@ const EACH_WAITS = EACH.replace("{ shelf: row.shelf, of: \`${table}:${change.id}
 const WORK_WAITS = `const work = customMutation(mutation, { args: {}, input: async (ctx) => { const run: Run = { queued: new Set<string>(), started: false, waiting: new Map() }; return { ctx: triggers.wrapDB({ ...ctx, run }), args: {}, onSuccess: async () => { const items = Array.from(run.waiting?.values() ?? []); for (let i = 0; i < items.length; i += 100) await ctx.scheduler.runAfter(0, sort, { items: items.slice(i, i + 100) }); } }; } });\n`;
 const waits = (queue = WAITS, more: Parameters<typeof shop>[0] = {}) => shop({ queue, each: EACH_WAITS, work: WORK_WAITS, ...more });
 const AGAIN = `export const again = mutation({ args: { shelf: v.optional(v.string()), table: v.union(v.literal("books"), v.literal("loans")), id: v.string() }, handler: async (ctx, args) => { await enqueue(ctx.db, ctx.scheduler, args); } });\n`;
+/** The same through a helper that is given a ctx made there, by triggers that the code after the `catch` runs too. */
+const REMAKE = `async function remake(ctx: Pick<MutationCtx, "db" | "scheduler"> & { run?: Run }, shelf: Id<"shelves">, table: Kept, id: string) {
+  const at = await ctx.db.get(shelf);
+  if (!at?.isOpen) return;
+  await enqueue(ctx.db, ctx.scheduler, { shelf, table, id }, ctx.run);
+}
+`;
+const again = (more = REMAKE, call = "await remake({ db: ctx.innerDb, scheduler: ctx.scheduler, run: ctx.run }, row.shelf, table, change.id);") =>
+  waits(WAITS, { more, each: EACH_WAITS.replace(/await queue\(ctx, .*\);/, () => call), after: 'await ctx.db.insert("books", { shelf, name: "last" });' });
 describe("a `Promise.all` of writes whose triggers merge by a key what waits, in a `Map` on the ctx", () => {
   it.each<[string, string]>([
     ["", waits()],
     [", where something else is given to the same helper", waits() + AGAIN],
     [", where the code after the `catch` writes such a row too", waits(WAITS, { after: 'await ctx.db.insert("books", { shelf, name: "last" });' })],
+    [", where the trigger puts what it gives in a ctx of its own", again()],
   ])("converts, for a person to read%s", async (_, b) => {
     const { why, review, converts } = await add(b, PROXIES);
     expect(why).toBe("");
@@ -292,6 +302,37 @@ describe("a `Promise.all` of writes whose triggers merge by a key what waits, in
     ["goes over them", "for (const x of ctx.run.waiting?.values() ?? []) await ctx.db.patch(shelf, { isOpen: x.scope === \"full\" });"],
   ])("stays async where the code after the `catch` %s", async (_, after) => {
     const { why, converts } = await add(waits(WAITS, { after }), PROXIES);
+    expect(why).toMatch(/may read what is on the ctx in another way/);
+    expect(converts).toBe(false);
+  }, 60_000);
+
+  const LOOK = 'type Made = Pick<MutationCtx, "db" | "scheduler"> & { run?: Run; also?: Run };\n';
+  const look = (body: string, more = "") => waits(WAITS, { more: `${LOOK}${more}async function look(ctx: Made, shelf: Id<"shelves">) { ${body} }\n`, after: "await look({ db: ctx.db, scheduler: ctx.scheduler, run: ctx.run }, shelf);" });
+  const only = (asks: string, more = "") => waits(WAITS, { more: `${more}const look = (made: { run: Run }) => ${asks};\n`, after: `if (look({ run: ctx.run })) await ctx.db.patch(shelf, { isOpen: true });` });
+  const open = "await ctx.db.patch(shelf, { isOpen: true });";
+  it("converts where the code after the `catch` gives it, in a ctx made there, to one that asks no more of it", async () => {
+    const { why, converts } = await add(look(`if (ctx.run) await enqueue(ctx.db, ctx.scheduler, { shelf, table: "books", id: "a" }, ctx.run); ${open}`), PROXIES);
+    expect(why).toBe("");
+    expect(converts).toBe(true);
+  }, 60_000);
+  it.each<[string, string]>([
+    ["asks how many wait", look(`if (ctx.run?.waiting?.size) ${open}`)],
+    ["asks for the flag", look(`if (ctx.run?.started) ${open}`)],
+    ["asks by the name in quotes", look(`if (ctx["run"]?.started) ${open}`)],
+    ["takes it out by a pattern", look(`const { run } = ctx; if (run?.started) ${open}`)],
+    ["has it by another name", look(`const mine = ctx; if (mine.run?.started) ${open}`)],
+    ["copies the ctx", look(`const mine = { ...ctx }; if (mine.run?.started) ${open}`)],
+    ["gives the ctx to another", look(`if (many(ctx)) ${open}`, "const many = (c: Made) => (c.run?.queued.size ?? 0) > 1;\n")],
+    ["keeps the ctx in an object", look(`const kept = { ctx }; if (kept.ctx.run?.started) ${open}`)],
+    ["has only that of the ctx, and asks for the flag", only("made.run.started")],
+    ["has only that of the ctx, and takes it by another name", only("[made.run].some((r) => r.started)")],
+    ["has only that of the ctx, and gives it all on", only("many(made)", "const many = (all: { run: Run }) => all.run.queued.size > 1;\n")],
+    ["has it by its pattern", look(`if (run?.started) await db.patch(shelf, { isOpen: true });`).replace("look(ctx: Made", "look({ db, run }: Made")],
+    ["has it by a second member", look(`if (ctx.also?.started) ${open}`).replace("run: ctx.run }, shelf)", "run: ctx.run, also: ctx.run }, shelf)")],
+    ["has the ctx by all it is given", look(`if (ctx.run?.started) ${open}`).replace("run: ctx.run }, shelf)", "...ctx }, shelf)")],
+    ["has it by a name that is set at the call", look(`if (ctx.run?.started) ${open}`).replace("run: ctx.run }, shelf)", '["run" as const]: ctx.run }, shelf)')],
+  ])("stays async where one that is given a ctx made there %s", async (_, b) => {
+    const { why, converts } = await add(b, PROXIES);
     expect(why).toMatch(/may read what is on the ctx in another way/);
     expect(converts).toBe(false);
   }, 60_000);

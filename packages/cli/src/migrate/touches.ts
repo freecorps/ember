@@ -4258,6 +4258,7 @@ export class Database {
       const of = skipOuter(e);
       if (ts.isPropertyAccessExpression(of) && this.written.members.get(of.name.text)?.some(isWrittenTo)) return false;
       if (ts.isCallExpression(p) && !callee) return this.isGivenToAsk(p, e, claims, seen);
+      if (ts.isPropertyAssignment(p) && p.initializer === e) return this.isPutToAsk(p, claims, seen);
     }
     if (callee) return !claims.size && this.addsTo(p as ts.CallExpression, this.a.ctxPath(callee)?.[1]);
     if (ts.isVariableDeclaration(p)) return p.name === e || (p.initializer === e && ts.isIdentifier(p.name) && !this.a.reassigned(p) && !!this.a.ctxPath(p.name));
@@ -4279,6 +4280,25 @@ export class Database {
     if (seen.has(d)) return true;
     const all = new Set([...seen, d]);
     return this.a.references.of(d).every((r) => ts.isIdentifier(r) && this.isOnlyAsked(r, claims, all));
+  }
+  /**
+   * `run: ctx.run` of `remake({ db: ctx.db, run: ctx.run }, id)`: a ctx that is made there, for one function that is seen, which has
+   * it by one name, takes each member of it by its name, and asks no more of that one.
+   */
+  private isPutToAsk(p: ts.PropertyAssignment, claims: Claims, seen: ReadonlySet<ts.Node>): boolean {
+    const key = keyOf(p.name);
+    const made = outerOf(p.parent) as ts.Expression;
+    const call = made.parent;
+    if (key === undefined || seen.has(p) || !p.parent.properties.every((q) => ts.isPropertyAssignment(q) && !ts.isComputedPropertyName(q.name)) || !ts.isCallExpression(call) || call.expression === made) return false;
+    const f = this.only(call.expression);
+    const i = call.arguments.indexOf(made);
+    const d = f && paramsOf(f)[i];
+    if (!f?.body || !d || d.dotDotDotToken || d.initializer || !ts.isIdentifier(d.name) || this.a.reassigned(d) || usesArguments(f) || call.arguments.slice(0, i).some(ts.isSpreadElement)) return false;
+    const all = new Set([...seen, p]);
+    return this.a.references.of(d).every((r) => {
+      const at = outerOf(r).parent;
+      return ts.isIdentifier(r) && ts.isPropertyAccessExpression(at) && at.expression === outerOf(r) && (at.name.text !== key || this.isOnlyAsked(r, claims, all));
+    });
   }
   /** Whether nothing that `n` runs asks for or changes what the app put on the ctx, but as `addsOnly` says or by one of `claims`, or may: by its name, or by what it is given. */
   leavesCtx(n: ts.Node, claims: Claims = NONE): boolean {
@@ -4426,8 +4446,9 @@ export class Database {
     // (`const mine = ctx`, `const { db } = ctx`)
     if (ts.isVariableDeclaration(p)) return p.initializer === e && followed(p.name) && (!ts.isIdentifier(p.name) || !this.a.reassigned(p));
     let key: string | undefined;
+    const part = this.a.ctxPath(e);
     if ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && !p.parent.properties.some(ts.isSpreadAssignment)) {
-      if (!p.parent.properties.every((q) => q === p || (ts.isPropertyAssignment(q) ? this.isPlainData(q.initializer) : ts.isShorthandPropertyAssignment(q) && this.isPlainData(q.name)))) return false;
+      if (!p.parent.properties.every((q) => q === p || (ts.isPropertyAssignment(q) ? this.isPlainData(q.initializer) || (claims.size > 0 && this.isPartOfCtx(q.initializer)) : ts.isShorthandPropertyAssignment(q) && this.isPlainData(q.name)))) return false;
       key = keyOf(p.name);
       if (key === undefined) return false;
       e = outerOf(p.parent) as ts.Expression;
@@ -4441,6 +4462,8 @@ export class Database {
     for (const f of fns) if (f.body) given.add(f.body);
     return fns.every((f) => {
       const to = paramsOf(f)[call.arguments.indexOf(e)]?.name;
+      // (`{ db: ctx.db }`, of a function that has it as its ctx.)
+      if (claims.size && to && key !== undefined && ts.isIdentifier(to) && this.a.ctxPath(to)?.join() === "ctx" && part?.join(".") === `ctx.${key}`) return !!f.body && !usesArguments(f);
       const el = to && key !== undefined && ts.isObjectBindingPattern(to) ? to.elements.find((y) => keyOf(y.propertyName ?? y.name) === key)?.name : key === undefined ? to : undefined;
       return !!f.body && !usesArguments(f) && (!to || (!!el && followed(el)));
     });
