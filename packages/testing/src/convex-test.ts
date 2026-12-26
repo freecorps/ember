@@ -16,8 +16,9 @@
 //   must be. `t.run(async (ctx) => ...)` is one mutation across its awaits, as in convex-test (held-run.ts);
 // - one shard per name (`<kind>:<key>`), as in `emberTest`: calls route by the function's shard argument, else
 //   `global:main`;
-// - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`): the same bytes stored twice in a
-//   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted;
+// - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`), and `sha256` is hex. Their rules are Convex's
+//   unless the app says otherwise (`defineApp({ storage })`): the same bytes stored twice are two files, one that no document
+//   names stays, and one that a document names can be deleted;
 // - `t.registerComponent` takes Ember components, before the first call (register-component.ts), and Better Auth's
 //   (`@freecorps/ember-auth/test`, test-auth.ts), which only the test's own code calls. With it the app's functions have
 //   `ctx.authCommands`, applied by the `finish*ScheduledFunctions`, and `ctx.authAdmin`; without it both are errors;
