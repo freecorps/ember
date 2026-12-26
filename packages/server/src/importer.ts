@@ -47,8 +47,10 @@ export type ImportBody = ImportBlobRow & { bytes?: Uint8Array; key?: string };
 export type ImportBodiesResult = { written: number; need: string[] };
 /** `inR2`: the bodies that are there already, by their row. Whoever has the bucket looks whether their objects are, too (`lost`). */
 export type ImportBodiesTurn = ImportBodiesResult & { inR2: Array<{ id: string; key: string }> };
-/** A row of `_files` whose file the app deleted while documents named it, until its GC turn. */
+/** A row of `_files` whose file the app deleted, until its GC turn. */
 const LET_GO = wasDeleted(`${q(FILES_TABLE)}."id"`);
+/** `here`: those of `deleted` that the shard has all the same, and keeps. Only for a call that has `deleted`; an older runtime does not say it. */
+export type ImportFilesResult = { written: number; here?: string[] };
 /** `missingFiles`: files that documents of the shard name and that it does not have. Absent when there is none, when nothing was counted, and from an older runtime. */
 export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
@@ -372,7 +374,7 @@ export class Importer {
    * deleted: with its bytes it is here again. `deleted`: files that the source no longer has and that its documents may still name
    * (`DeleteInUse`). One that is here stays.
    */
-  files(rows: ImportFileRow[], deleted: readonly string[] = []): { written: number } {
+  files(rows: ImportFileRow[], deleted: readonly string[] = []): ImportFilesResult {
     this.d.ensureMigrated();
     const shard = this.d.shard();
     if (!shard) throw new EmberError("StorageError", "import files: the shard name is unknown");
@@ -406,11 +408,13 @@ export class Importer {
         written++;
       }
       if (!deleted.every((id) => typeof id === "string" && id)) throw new EmberError("ValidationError", "import files: `deleted` must be the ids of files");
+      const here: string[] = [];
       for (const chunk of jsonChunks(deleted.map((id) => JSON.stringify(id)))) {
         this.d.driver.exec(`INSERT INTO "_files_deleted" ("id", "at") SELECT value, ? FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = value) ON CONFLICT ("id") DO NOTHING`, Date.now(), chunk);
+        for (const r of this.rows(`SELECT value AS "id" FROM json_each(?) WHERE NOT ${wasDeleted("value")}`, chunk)) here.push(String(r.id));
       }
       this.touch(FILES_TABLE);
-      return { written };
+      return { written, ...(deleted.length ? { here } : {}) };
     });
   }
 
@@ -623,7 +627,7 @@ export class Importer {
   /** Which of `ids` the app deleted while documents named them. */
   private deletedOf(ids: readonly string[]): { deleted?: string[] } {
     for (const s of ids.length ? FILES_DDL : []) this.d.driver.exec(s);
-    const deleted = [...jsonChunks(ids.map((id) => JSON.stringify(id)))].flatMap((chunk) => this.rows(`SELECT "id" FROM "_files_deleted" WHERE "id" IN (SELECT value FROM json_each(?))`, chunk).map((r) => String(r.id)));
+    const deleted = [...jsonChunks(ids.map((id) => JSON.stringify(id)))].flatMap((chunk) => this.rows(`SELECT value AS "id" FROM json_each(?) WHERE ${wasDeleted("value")}`, chunk).map((r) => String(r.id)));
     return deleted.length ? { deleted } : {};
   }
 

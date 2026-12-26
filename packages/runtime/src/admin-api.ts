@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -346,7 +346,7 @@ export interface AdminShardRpc {
   authInboxSkip(shard: string, userId: string, force?: boolean): Promise<SkipAnswer>;
   authSessionSkip(shard: string, userId: string, force?: boolean): Promise<SessionSkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
-  importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<ImportOutcome<{ written: number }>>;
+  importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<ImportOutcome<ImportFilesResult>>;
   importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<ImportOutcome<ImportBodiesTurn>>;
   blobRead: FileRpc["blobRead"];
   blobUsage(shard: string): Promise<ImportOutcome<BlobUsageDates>>;

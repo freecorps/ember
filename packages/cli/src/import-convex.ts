@@ -27,6 +27,7 @@ import {
   storedDocument,
   writeShapeOf,
   type ForeignIds,
+  type ImportFilesResult,
   type ImportFinishResult,
   type ImportConfig,
   type ImportDoc,
@@ -538,6 +539,9 @@ export class AdminClient {
   }
 }
 
+/** The first few of `count` ids, for a message. */
+const someIds = (ids: readonly string[], count = ids.length) => `${ids.slice(0, 5).map((x) => JSON.stringify(x.slice(0, 100))).join(", ")}${count > Math.min(5, ids.length) ? ", ..." : ""}`;
+
 /**
  * `import/finish`, and what it says of files and bodies that documents name and the shard does not have: the collector took them, or
  * they never came. The documents are written all the same, so nothing else would tell. An older runtime does not say it.
@@ -545,13 +549,22 @@ export class AdminClient {
 export async function finishImport(admin: AdminClient, shard: string): Promise<string | null> {
   const { missingFiles: f } = await admin.call<Partial<ImportFinishResult>>("POST", "/api/_ember/import/finish", { shard });
   if (!f?.count) return null;
-  const ids = f.ids.map((x) => JSON.stringify(x.slice(0, 100))).join(", ");
-  return `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${ids}${f.count > f.ids.length ? ", ..." : ""}): import again from a snapshot or an export that has their bytes`;
+  return `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${someIds(f.ids, f.count)}): import again from a snapshot or an export that has their bytes`;
 }
 
-/** Tells `shard` of files that the source no longer has, whose ids its documents still hold: the shard does not lack them. (An older runtime does not listen, and says that it does.) */
-export async function sendDeleted(admin: AdminClient, shard: string, ids: readonly string[]): Promise<void> {
-  for (let i = 0; i < ids.length; i += 1000) await admin.call("POST", "/api/_ember/import/files", { shard, rows: [], deleted: ids.slice(i, i + 1000) });
+/**
+ * Tells `shard` of files that the source does not have, whose ids its documents still hold: the shard does not lack them. The answer:
+ * those that the shard has all the same. (null: an older runtime, which does not listen, and says that it lacks them.)
+ */
+export async function sendDeleted(admin: AdminClient, shard: string, ids: readonly string[]): Promise<string[] | null> {
+  const here: string[] = [];
+  let told = true;
+  for (let i = 0; i < ids.length; i += 1000) {
+    const r = await admin.call<Partial<ImportFilesResult>>("POST", "/api/_ember/import/files", { shard, rows: [], deleted: ids.slice(i, i + 1000) });
+    if (r.here) here.push(...r.here);
+    else told = false;
+  }
+  return told ? here : null;
 }
 
 /** What an import lacks at its end, in words, from the shards that said so; null: nothing. */
@@ -845,13 +858,31 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     }
 
     await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
-    const deleted = await deletedAtSource(snap, refs);
-    if (deleted.size) log(`${deleted.size} file(s) that documents name were deleted in Convex before the snapshot: the documents keep the ids, which name no file here either`);
-    if (!o.dryRun && admin && state) {
-      const of = new Map<string, string[]>();
-      for (const id of deleted) for (const shard of refs.get(id)!) of.set(shard, of.get(shard) ?? []).get(shard)!.push(id);
+    const unlisted = new Map<string, string[]>();
+    for (const id of await unlistedFiles(snap, refs)) for (const shard of refs.get(id)!) unlisted.set(shard, unlisted.get(shard) ?? []).get(shard)!.push(id);
+    const [dead, here, unknown] = [new Map<string, string[]>(), new Map<string, string[]>(), new Map<string, string[]>()];
+    for (const [shard, ids] of [...unlisted].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      if (o.dryRun || !admin || !state) {
+        unknown.set(shard, ids);
+        continue;
+      }
       // (Not to a shard that no document was sent to: `--only`.)
-      for (const [shard, ids] of of) if (begun.has(shard) && !state.finished.includes(shard)) await sendDeleted(admin, shard, ids);
+      if (!begun.has(shard) || state.finished.includes(shard)) continue;
+      const has = await sendDeleted(admin, shard, ids);
+      // An older runtime says itself, at its end, what it lacks.
+      if (!has) continue;
+      const kept = new Set(has);
+      if (kept.size) here.set(shard, has);
+      if (kept.size < ids.length) dead.set(shard, ids.filter((id) => !kept.has(id)));
+    }
+    for (const w of [
+      unlistedText(dead, ", and their shards do not have them: the documents keep the ids, for which `getUrl` answers null. A file that was deleted in Convex while a document named it looks like this"),
+      unlistedText(here, ", but their shards have them, from an earlier import or another source: they stay as they are"),
+      unlistedText(unknown, ": the documents keep the ids. A file that was deleted in Convex while a document named it looks like this"),
+    ]) {
+      if (!w) continue;
+      report.warnings.push(w);
+      log(`warning: ${w}`);
     }
     report.shards = [...shards].sort();
     if (!o.dryRun && admin && state) {
@@ -1019,10 +1050,17 @@ function storageTargets(config: ImportConfig, refs: Map<string, Set<string>>, do
 }
 
 /** What the documents name and the snapshot's list of files does not have. Without a list nobody knows. */
-async function deletedAtSource(snap: ConvexSnapshot, refs: ReadonlyMap<string, unknown>): Promise<Set<string>> {
+async function unlistedFiles(snap: ConvexSnapshot, refs: ReadonlyMap<string, unknown>): Promise<Set<string>> {
   const ids = new Set(snap.storage ? refs.keys() : []);
   if (ids.size) for await (const text of snap.zip.lines(snap.storage!)) ids.delete((JSON.parse(text) as ImportDoc)._id);
   return ids;
+}
+
+/** Files that `unlistedFiles` found, in words: by shard, the first few of each. */
+function unlistedText(of: ReadonlyMap<string, readonly string[]>, then: string): string | null {
+  if (!of.size) return null;
+  const some = [...of].slice(0, 10).map(([shard, ids]) => `${shard}: ${someIds(ids)}`);
+  return `${new Set([...of.values()].flat()).size} file(s) that documents name are not in the snapshot's list of files (_storage)${then} (${some.join("; ")}${of.size > some.length ? "; ..." : ""})`;
 }
 
 async function importFiles(

@@ -48,6 +48,7 @@ import {
   type ImportBodiesTurn,
   type ImportBody,
   type ImportFileRow,
+  type ImportFilesResult,
   type ImportFinishResult,
   type ImportHashPage,
   type ImportExportPage,
@@ -10197,7 +10198,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return out;
   }
 
-  async importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<FileResult<{ written: number }>> {
+  async importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<FileResult<ImportFilesResult>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
     this.holdForImport();
@@ -10466,6 +10467,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileDelete(shard: string, id: string, opts?: DeleteFileOptions): Promise<FileResult<null>> {
+    this.setShardName(shard);
+    // Its queries read files then, and this is no commit: those that wait since a hibernation have to hold the file's answer first (`warmAll`).
+    if (this.storageOpts.deleteInUse === "allow" && !this.refused) this.warmAll();
     return this.fileOp(shard, () => {
       this.files.delete(id, Date.now(), opts);
       return null;

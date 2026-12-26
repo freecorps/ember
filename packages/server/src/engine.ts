@@ -2107,20 +2107,25 @@ class EngineImpl implements Engine {
 
   /**
    * `files`: the store, built on first use (most calls never touch `ctx.storage`). With `deleteInUse: "allow"` a file goes without a
-   * write of the document that names it, so what a query reads of one is in its read set (`_files` by id), as a job is.
+   * write of the document that names it, so what a query reads of one is in its read set (`_files` by id), as a job is. Without it, only
+   * a file that was deleted while the app said "allow": a client may still hold the answer from before, at the version of today.
    */
   private storageReader(files: () => FileStore, tx: TxState, touched: Set<string> | undefined, now: number): StorageReader {
-    const read = (id: string) => {
-      if (this.storageOpts.deleteInUse === "allow" && typeof id === "string") {
-        touched?.add(FILES_TABLE);
-        const k = docKey({ _id: id } as Doc, ["_id"]);
-        tx.readSet?.push({ table: FILES_TABLE, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
-      }
-      return files();
+    const allow = this.storageOpts.deleteInUse === "allow";
+    const record = (id: string) => {
+      touched?.add(FILES_TABLE);
+      const k = docKey({ _id: id } as Doc, ["_id"]);
+      tx.readSet?.push({ table: FILES_TABLE, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
+    };
+    const read = <T>(id: string, of: (store: FileStore) => T | null): T | null => {
+      if (allow && typeof id === "string") record(id);
+      const out = of(files());
+      if (!allow && out === null && typeof id === "string" && files().wasDeleted(id)) record(id);
+      return out;
     };
     return {
-      getUrl: (id, o) => read(id).getUrl(id, o ?? {}, now),
-      getMetadata: (id) => read(id).getMetadata(id),
+      getUrl: (id, o) => read(id, (store) => store.getUrl(id, o ?? {}, now)),
+      getMetadata: (id) => read(id, (store) => store.getMetadata(id)),
     };
   }
 

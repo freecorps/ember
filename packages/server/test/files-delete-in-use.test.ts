@@ -285,6 +285,59 @@ describe("the rule changes, or the release", () => {
     expect(after.row(never)).toMatchObject({ zero: T0 });
   });
 
+  test("a file that an older release brought back from a backup is alive, though its id is still in the record", () => {
+    const t = setup();
+    const [id, own] = [t.add(), t.add(B)];
+    const post = t.run("posts:insert", { doc: { title: "a", cover: id } });
+    const file = t.engine.importer.page("_storage", 0, 100).docs.filter((f) => (f as { id: string }).id === id);
+    t.run("files:del", { id });
+    t.collect();
+    expect([t.engine.importer.page("posts", 0, 100).deleted, t.deleted()]).toEqual([[id], [id]]);
+    // That release knows no record: it leaves it as it is.
+    t.engine.importer.files(file as never);
+    t.recount();
+    t.driver.exec(`INSERT INTO _files_deleted ("id", "at") VALUES (?, 1)`, id);
+
+    const LIVE = { refcount: 1, state: "ready", zero: null };
+    const page = t.engine.importer.page("posts", 0, 100);
+    expect([page.refs, page.deleted]).toEqual([[id], undefined]);
+    const files = t.engine.importer.page("_storage", 0, 100).docs as Array<{ id: string }>;
+    expect([files.map((f) => f.id).sort(), t.engine.importer.describe().files, t.engine.importer.hash("_storage", 0).count]).toEqual([[id, own].sort(), 2, 2]);
+    expect(t.engine.importer.files([], [id])).toEqual({ written: 0, here: [id] });
+    // The recount counts it: with the stale count, the collector would take a file that a document names.
+    for (const stale of [0, 7]) {
+      t.driver.exec(`UPDATE _files SET "refcount" = ?, "zero_since" = ? WHERE "id" = ?`, stale, stale ? null : 1, id);
+      expect([t.recount(), t.row(id)], String(stale)).toEqual([{}, LIVE]);
+    }
+    for (const rule of ["allow", "refuse"] as const) {
+      const now = setup(rule, t.driver);
+      expect(now.read("files:see", { id }), rule).toEqual([true, "ready"]);
+      const more = now.run("posts:insert", { doc: { title: "b", cover: id } });
+      expect(now.row(id)).toEqual({ ...LIVE, refcount: 2 });
+      now.run("posts:remove", { id: more });
+      now.engine.importer.begin({ tables: ["posts"] });
+      now.engine.importer.documents("posts", page.docs as never);
+      now.engine.importer.finish();
+      expect([now.row(id), now.collect(T0 + 2 * DAY)], rule).toEqual([LIVE, []]);
+    }
+    // Deleted once more, it is dead once more.
+    t.run("files:del", { id });
+    expect([t.row(id), t.read("files:see", { id }), t.recount(), t.engine.importer.page("posts", 0, 100).deleted]).toEqual([GONE, [false, null], {}, [id]]);
+    t.run("posts:remove", { id: post });
+  });
+
+  test("a query that answers null for a file of the record says that it read it, with \"refuse\" too", () => {
+    const t = setup();
+    const [id, kept] = [t.add(), t.add(B)];
+    t.run("files:del", { id });
+    const read = (rule: DeleteInUse, x: string) => setup(rule, t.driver).engine.runQuery("files:see", { id: x }).readSet!.filter((r) => r.table === "_files").length;
+    for (const taken of [false, true]) {
+      if (taken) t.collect();
+      expect([read("refuse", id), read("refuse", kept), read("refuse", "nothing")], String(taken)).toEqual([2, 0, 0]);
+    }
+    expect([read("allow", id), read("allow", kept)]).toEqual([2, 2]);
+  });
+
   test("a shard that an older release made has no such table, and gets it", () => {
     const driver = setup("refuse").driver;
     driver.exec(`DROP TABLE _files_deleted`);
@@ -353,7 +406,7 @@ describe("documents that name a deleted file are normal data", () => {
       t.engine.importer.documents("posts", docs as never);
     };
     load();
-    t.engine.importer.files([], [kept]);
+    expect(t.engine.importer.files([], [kept, id])).toEqual({ written: 0, here: [kept] });
     expect([t.row(id), t.row(kept), t.deleted()]).toEqual([GONE, { refcount: 1, state: "ready", zero: null }, [id]]);
     // In the middle of its turn.
     const due = t.store.gcBegin(t.now.t);

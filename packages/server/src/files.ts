@@ -108,8 +108,13 @@ const GC_STATE_LIST = Object.keys({ pending: 1, ready: 1, failed: 1 } satisfies 
 const GC_STATES = `(${GC_STATE_LIST.map((x) => `'${x}'`).join(", ")})`;
 /** The rows `_files_gc_due` holds (its WHERE): queries repeat it so the planner can use the index. */
 const UNREFERENCED = `"refcount" = 0 AND "zero_since" IS NOT NULL`;
-/** @internal Whether the file `id` (an SQL expression) was deleted with `deleteInUse: "allow"`. Nothing but an import of its bytes brings it back. */
-export const wasDeleted = (id: string) => `EXISTS (SELECT 1 FROM "_files_deleted" AS d WHERE d."id" = ${id})`;
+/**
+ * @internal Whether the file `id` (an SQL expression) was deleted with `deleteInUse: "allow"`, and stayed so: it is in the record, and has
+ * no row but one that waits for the collector. Only an import of its bytes brings it back; one by a release that does not know the
+ * record leaves the id in it. This is the one definition, for the store, the recount, the export and the import.
+ */
+export const wasDeleted = (id: string) =>
+  `EXISTS (SELECT 1 FROM "_files_deleted" AS d WHERE d."id" = ${id} AND NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS alive WHERE alive."id" = d."id" AND alive."state" != 'deleting' AND NOT (alive."refcount" = 0 AND alive."zero_since" IS 0)))`;
 /** Stored with `collect` (see `CollectFile`). */
 const MARKED = `EXISTS (SELECT 1 FROM "_files_collect" AS c WHERE c."id" = ${q(FILES_TABLE)}."id")`;
 /** The oldest stored files that nobody deleted and whose grace period is over (its end is the parameter): what "keep" looks at in one turn. */
@@ -752,7 +757,12 @@ export class FileStore {
   }
 
   private isDeleted(r: FileRow): boolean {
-    return r.refcount === 0 && r.zeroSince === 0 && (this.options.deleteInUse === "allow" || this.exec(`SELECT 1 AS x WHERE ${wasDeleted("?")}`, r.id).length > 0);
+    return r.refcount === 0 && r.zeroSince === 0 && (this.options.deleteInUse === "allow" || this.wasDeleted(r.id));
+  }
+
+  /** `wasDeleted` for one id. */
+  wasDeleted(id: string): boolean {
+    return this.exec(`SELECT 1 AS x WHERE ${wasDeleted("?")}`, id).length > 0;
   }
 
   /** The uploads that wait for the object at `key`. (Its ready files may be thousands.) */
@@ -890,7 +900,7 @@ export class FileStore {
 
   /** Whether `id`, which a document is about to name, is that of a file that was deleted. One that this shard never had is no such id. */
   private namesDeleted(id: string, now: number): boolean {
-    if (this.exec(`SELECT 1 AS x WHERE ${wasDeleted("?")}`, id).length) return true;
+    if (this.wasDeleted(id)) return true;
     // Deleted before the app said "allow", and still here: written down now, as nothing else would say it once the row is gone.
     const r = this.get(id);
     if (!r || (r.state !== "ready" && r.state !== "pending")) return false;

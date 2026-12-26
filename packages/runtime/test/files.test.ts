@@ -192,11 +192,42 @@ describe("files: several files of one object", () => {
     }
   });
 
+  const allow = defineApp({ storage: { unreferenced: "keep", fileIds: "unique", deleteInUse: "allow" } });
+
+  it("deleteInUse allow: a subscription that a hibernation left waiting hears of a delete by an action", async () => {
+    const shard = "org:in-use-asleep";
+    const stub = shardStub(shard);
+    try {
+      setEmberConfig({ ...config, app: allow } as never);
+      const id = await storage(shard).store(enc.encode("shown to a sleeper"));
+      const doc = await mutate(shard, "files:add", { title: "cat", file: id });
+      const c = await connect(shard);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "files:url", args: { id: doc } });
+      c.send({ t: "sub", qid: 2, fn: "files:meta", args: { id } });
+      expect(((await c.waitFor(is("snap", (m) => m.qid === 1))) as { value?: unknown }).value).toMatch(/^\/api\/storage\/get\?/);
+      await c.waitFor(is("snap", (m) => m.qid === 2));
+      await evictDurableObject(stub);
+      const patches = () => c.frames.filter((m) => m.t === "patch").map((m) => JSON.stringify(m));
+      await storage(shard).delete(id);
+      await expect.poll(() => patches().join("")).toMatch(/"qid":1.*"qid":2|"qid":2.*"qid":1/);
+      // What it holds now is what a query says, and the next commit has nothing to add.
+      const n = patches().length;
+      await mutate(shard, "files:add", { title: "another", file: await storage(shard).store(enc.encode("another")) });
+      expect([await query(shard, "files:url", { id: doc }), await query(shard, "files:meta", { id })]).toEqual([null, null]);
+      expect(patches().slice(n).join("")).not.toMatch(/"qid":[12]/);
+      c.close();
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
   it("deleteInUse allow: a file that a document names goes at once for everyone, those who wait on a subscription included", async () => {
     const shard = "org:in-use";
     const stub = shardStub(shard);
     try {
-      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep", fileIds: "unique", deleteInUse: "allow" } }) } as never);
+      setEmberConfig({ ...config, app: allow } as never);
       const data = enc.encode("shown to somebody");
       const [id, other, third, fourth] = [await storage(shard).store(data), await storage(shard).store(data), await storage(shard).store(enc.encode("third")), await storage(shard).store(enc.encode("fourth"))];
       const doc = await mutate(shard, "files:add", { title: "cat", file: id });
@@ -248,6 +279,16 @@ describe("files: several files of one object", () => {
       await storage(shard).delete(other);
       await runDurableObjectAlarm(stub);
       await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
+      // The app says "refuse" again: the value from before is no better for it.
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+      const later = await connect(shard);
+      expect((await hello(later, "client-away")).epoch).toBe(epoch);
+      later.send({ t: "sub", qid: 1, fn: "files:url", args: { id: seen }, resume: { version: had.version, epoch } } as never);
+      expect(await later.waitFor(is("snap", (m) => m.qid === 1))).toMatchObject({ value: null });
+      later.close();
+      setEmberConfig({ ...config, app: allow } as never);
+      await evictDurableObject(stub);
       // Its documents are as any other, and the operator's delete never takes a file from one.
       await mutate(shard, "files:remove", { id: doc });
       expect((await mutate(shard, "files:add", { title: "again", file: id })) as string).toBeTruthy();
