@@ -8,7 +8,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import { CLI_ROOT } from "../source.ts";
-import { exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, type TestPlace, type TestResult } from "../migrate/test-files.ts";
+import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, type TestPlace, type TestResult } from "../migrate/test-files.ts";
 import { type Left, readConfig } from "./config.ts";
 import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
 import { GUARD, MODULES } from "./names.ts";
@@ -97,6 +97,17 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   let installs: TestPlace["components"] | undefined;
   /** A test imports `components` from the module that has Better Auth's too. */
   let withComponents = false;
+  const fileOf = (dir: string, module: string) => [".ts", ".tsx", ".js", ".mjs"].map((e) => join(dir, module + e)).find((f) => existsSync(f));
+  const texts = new Map<string, { was?: string; now?: string } | undefined>();
+  const sources = (module: string) => {
+    if (texts.has(module)) return texts.get(module);
+    const [was, now] = [layout.convexDir, emberDir].map((dir) => fileOf(dir, module)).map((f) => (f === undefined ? undefined : readFileSync(f, "utf8")));
+    // (A helper of the tests in the functions folder: nothing of it became synchronous.)
+    const ofTests = module.slice(module.lastIndexOf("/") + 1).includes(".") || /["'](vitest|bun:test|node:test|convex-test|@freecorps\/ember-testing(\/[^"']*)?)["']/.test(now ?? was ?? "");
+    const text = ofTests || (was ?? now) === undefined ? undefined : { ...(was === undefined ? {} : { was }), ...(now === undefined ? {} : { now }) };
+    texts.set(module, text);
+    return text;
+  };
   const placeOf = (path: string): TestPlace => ({
     moduleOf: (specifier) => {
       const to = resolver.resolve(specifier, path);
@@ -107,12 +118,13 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       return resolver.inEmber(specifier, path, to) ?? (resolver.through(specifier, path, to) ? specifier : undefined);
     },
     glob: (pattern) => globInEmber(layout, path, pattern),
+    sources,
     components: (installs ??= installsOf(layout)),
   });
   /** What a test takes of a module that has it no more. */
   const lacking = ({ taken }: TestResult) =>
     taken.flatMap((t) => {
-      const file = [".ts", ".tsx", ".js", ".mjs"].map((e) => join(emberDir, t.module + e)).find((f) => existsSync(f));
+      const file = fileOf(emberDir, t.module);
       const names = !existsSync(emberDir) ? undefined : file ? exportsOf(readFileSync(file, "utf8")) : new Set<string>();
       return names && !names.has(t.name) ? [missingExport(t)] : [];
     });
@@ -142,7 +154,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       if (t.components) withComponents = true;
       if (!t.edits.length) continue;
       files.push({ file: name(path), imports: [...t.counts.values()].reduce((a, b) => a + b, 0) });
-      out.push({ path, text: applyEdits(source, t.edits) });
+      out.push({ path, text: editText(source, t.edits) });
       continue;
     }
     if (r.start !== undefined && !guarded(resolver.packageJson(path)))

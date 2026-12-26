@@ -44,11 +44,13 @@ import {
   flattenFunctions,
   getFunctionName,
   answerOf,
+  dropUndefined,
   handOver,
   isAppError,
   matchRoute,
   type HttpRouter,
   isTriggersDefinition,
+  isUnsetUndefined,
   coalesceReplicaRows,
   readReplicaPull,
   replicaApplyFunction,
@@ -59,8 +61,6 @@ import {
   outsideAction,
   ownIdentity,
   setActionScope,
-  setEnvSource,
-  type EnvSource,
   replicatedTablesOf,
   syncRun,
   REPLICATED_SOURCE,
@@ -105,11 +105,13 @@ import {
   type ShardSpec,
   type Visibility,
 } from "@freecorps/ember-values";
-import { collectFiles, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testBlobUrls, testSigner } from "./storage.ts";
+import { collectFiles, convexSigner, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testBlobUrls, testSigner } from "./storage.ts";
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { exported } from "./exported.ts";
+import { activeEnv, openHarnessEnv } from "./harness-env.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
@@ -297,42 +299,6 @@ export interface EmberTest {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
-/**
- * The module-level env source is one per process (server `setEnvSource`). The harnesses given `env` share it through
- * one list of the open ones (on `globalThis`, as the source itself, so two copies of this module agree): the active
- * source is always the most recently opened harness still open, or, with none open, the source from before the first
- * one opened. Closing a harness removes its own entry wherever it sits, so harnesses closed in any order never leave a
- * closed one's env active (Gitar, Prunae, #471).
- */
-type HarnessEnvs = { open: Array<() => Record<string, unknown>>; base: EnvSource | null };
-const HARNESS_ENVS = Symbol.for("ember.testing.harnessEnvs");
-function harnessEnvs(): HarnessEnvs {
-  const g = globalThis as { [HARNESS_ENVS]?: HarnessEnvs };
-  return (g[HARNESS_ENVS] ??= { open: [], base: null });
-}
-/** Opens a harness's env (it becomes the active source); the function returned closes it (once). */
-function openHarnessEnv(values: Record<string, unknown>): () => void {
-  const s = harnessEnvs();
-  const env = { ...values };
-  const mine = () => env;
-  const previous = setEnvSource(mine);
-  if (!s.open.length) s.base = previous;
-  s.open.push(mine);
-  let closed = false;
-  return () => {
-    if (closed) return;
-    closed = true;
-    const i = s.open.lastIndexOf(mine);
-    if (i >= 0) s.open.splice(i, 1);
-    const top = s.open[s.open.length - 1];
-    if (top) setEnvSource(top);
-    else {
-      setEnvSource(s.base?.source ?? null, { placeholders: s.base?.placeholders === true });
-      s.base = null;
-    }
-  };
-}
-
 /** The runtime's `isValidShardName`. */
 const isShardName = (s: string): boolean => /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/.test(s);
 
@@ -345,7 +311,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     if (!external) own = Math.max(own, t);
   };
   const defaultShard = options.defaultShard ?? "global:main";
-  const restoreEnv = options.env ? openHarnessEnv(options.env) : undefined;
+  const internals = options as { [ENV_OPEN]?: true; [CTX_CALLS]?: CtxCalls };
+  // (Without `env`, and after a `convexTest` that is still open: that one's rule for a var that is not set is not this one's.)
+  const restoreEnv = !internals[ENV_OPEN] && (options.env || isUnsetUndefined(activeEnv().source)) ? openHarnessEnv(options.env, false) : undefined;
   /** `ctx.env`: the same object in every action, as in a Worker's isolate. */
   const actionEnv = options.env ?? {};
   const engines = new Map<string, Engine>();
@@ -551,7 +519,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** Every job scheduled so far and its state, for `ctx.scheduler.get/list` (kept for the whole test). */
   const history = new Map<string, ScheduledFunction & { shard: string }>();
   let seq = 0;
-  const fromModules = (options.modules.triggers as { default?: unknown } | undefined)?.default;
+  const fromModules = exported(options.modules.triggers, "default");
   const triggers = options.triggers ?? (isTriggersDefinition(fromModules) ? fromModules : undefined);
   const setState = (id: string, state: ScheduledFunctionState) => {
     const h = history.get(id);
@@ -614,9 +582,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     // (Never with ids that several may hold, as `defineApp` says.)
     deleteInUse: ownRules?.deleteInUse ?? (fileIds === "unique" ? rulesDefault?.deleteInUse : undefined) ?? "refuse",
   };
+  const signer = rulesDefault?.signer ?? testSigner;
   const told = (rule: keyof FileRules) => void (ownRules?.[rule] ?? rulesDefault?.told(rule));
   const onDelete = (_id: string, found: "named" | "unnamed" | "none") => void (found !== "unnamed" && told("deleteInUse"));
-  const collect = (shard: string) => collectFiles(drivers.get(shard)!, shard, bucket, now(), { ...fileRules, told });
+  const collect = (shard: string) => collectFiles(drivers.get(shard)!, shard, bucket, now(), { ...fileRules, told, signer });
 
   const engineOf = (shard: string): Engine => {
     if (closed) throw new Error("emberTest: this harness is closed (t.close())");
@@ -634,7 +603,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...(triggers ? { triggers } : {}),
         scheduledFunctions: readerOf(shard),
         // `ctx.storage` of queries and mutations over the shard's `_files`, with the test deployment's URLs.
-        storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls, ...fileRules, onDelete },
+        storage: { shard: () => shard, signer, blobUrls: testBlobUrls, ...fileRules, onDelete },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
         ...(authHost ? { authShards: authHost.shards } : {}),
@@ -683,15 +652,18 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         // An object of an app's class, which RPC refuses: as JSON has it.
       }
     }
-    const sent = errorFromWire(wire ?? sendableError(info, fn));
+    const sent = errorFromWire(dropUndefined(wire ?? sendableError(info, fn)));
     thrown.set(sent, thrown.get(e as object) ?? e);
     throw sent;
   };
 
   /** Arguments as the function gets them: a copy, as over the wire. The test, or a job that is retried, uses its own again. */
   const sent = (args: unknown): unknown => handOver(args ?? {});
-  /** As in a shard: a mutation whose answer has no wire form fails and stores nothing (`ResultNotEncodable`), and a copy is answered. */
-  const answer = (value: unknown): unknown => answerCopy(value).value;
+  /**
+   * As in a shard: a mutation whose answer has no wire form fails and stores nothing (`ResultNotEncodable`), and a copy is answered,
+   * without its members that are `undefined`.
+   */
+  const answer = (value: unknown): unknown => dropUndefined(answerCopy(value).value);
 
   const authHost = (options as { [AUTH_HOST]?: AuthHost })[AUTH_HOST];
   /** After each commit: the jobs it scheduled and cancelled. */
@@ -832,7 +804,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     return count;
   };
 
-  const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, internal: boolean, http?: boolean, run?: AuthRun) => Promise<unknown>>();
+  const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, http?: boolean, run?: AuthRun) => Promise<unknown>>();
   /** `system`: the harness's scheduled jobs (no identity, no `fromAuth` claim check, as in the runtime). */
   const make = (identity: Identity | null, system = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
@@ -852,7 +824,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       try {
         const r = outsideAction(() => engineOf(shard).runQuery(name as never, args ?? {}, auth, asGiven ? { asGiven: true } : undefined));
         record(r.usage);
-        return r.value;
+        return handOver(r.value);
       } catch (e) {
         return asClientError(e, getFunctionName(name), true);
       }
@@ -877,19 +849,22 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       await globalIndexes.deliver();
     };
     /** `http`: an HTTP action called it (the runtime's `RunActionOptions.http`): it mints no token. `run`: the job's, when one runs it. */
-    const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false, run?: AuthRun): Promise<unknown> => {
+    const runAction = async (name: string, args: unknown, shard: string, http = false, run?: AuthRun): Promise<unknown> => {
       const f = fns.get(name) as AnyRegisteredFunction | undefined;
-      if (!f || f.type !== "action" || (!internal && f.visibility !== "public")) throw errorFromWire({ code: "FunctionNotFound", message: `Function ${name} not found` });
+      if (!f || f.type !== "action") throw errorFromWire({ code: "FunctionNotFound", message: `Function ${name} not found` });
       const a = withDefaults(f.args, sent(args));
       const r = validate(f.args, a);
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
+      internals[CTX_CALLS]?.heard();
       try {
         const as = checkShard(name, f.shard, shard, a, auth, { anyToken: true, occupied: () => engineOf(shard).occupied() });
         // An operator: the action and all that it calls run in operator mode.
-        if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, internal, http, run);
-        return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null, run)), fail: failApi(f) }, a)));
+        if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, http, run);
+        return handOver(answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null, run)), fail: failApi(f) }, a))));
       } catch (e) {
         return asClientError(e, name, true);
+      } finally {
+        internals[CTX_CALLS]?.heard();
       }
     };
     const schedule = (shard: string, scope: readonly string[], runAt: number, ref: unknown, args: unknown) => {
@@ -908,7 +883,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     };
     /** `publicFn`: the public action it is for (the runtime's `ActionRunner.ctx`): it has no `ctx.directory`. */
     const actionCtx = (shard: string, scope: readonly string[] = [], http = false, publicFn: string | null = null, run?: AuthRun): Record<string, unknown> => {
-      const handle = (s: string) => ({
+      const watched = internals[CTX_CALLS]?.watched ?? (<A extends object>(api: A): A => api);
+      const handle = (s: string) => watched({
         shard: s,
         runQuery: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => {
           if (globalIndexes.fills(s)) await filled(s);
@@ -920,7 +896,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           for (let w; (w = runs.wait("ctx.runMutation of an action")); ) await w;
           return gated(s, "rpc", () => runMutation(resolve(scope, ref), args, s));
         },
-        scheduler: {
+        scheduler: watched({
           runAfter: async (ms: number, ref: unknown, args?: unknown) => schedule(s, scope, now() + Math.max(0, ms), ref, args),
           runAt: async (ts: number | Date, ref: unknown, args?: unknown) => schedule(s, scope, ts instanceof Date ? ts.getTime() : ts, ref, args),
           cancel: async (id: string) => {
@@ -934,7 +910,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           },
           get: async (id: string) => readerOf(s).get(id),
           list: async (o: { state?: ScheduledFunctionState["kind"]; limit?: number } = {}) => readerOf(s).list({ ...(o.state ? { state: o.state } : {}), limit: o.limit ?? 100 }),
-        },
+        }),
       });
       const list = async (kind: string, o: { cursor?: string | null; limit?: number } = {}) => {
         const limit = o.limit ?? 100;
@@ -981,9 +957,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       return {
         ...handle(shard),
         onShard: (s: string) => handle(s),
-        shards: { list, fanOut },
+        shards: watched({ list, fanOut }),
         runAction: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) =>
-          runAction(resolve(scope, ref), args, shard, true, http, scope.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope, o.runKey]), writes: new Map() } : run),
+          runAction(resolve(scope, ref), args, shard, http, scope.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope, o.runKey]), writes: new Map() } : run),
         ...(scope.length ? { component: { name: scope.join("/"), config: scopesOf(schema).scope(scope)?.config } } : {}),
         auth: {
           operator: identity?.operator ?? null,
@@ -995,7 +971,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         },
         env: actionEnv,
         now: now(),
-        storage: memoryStorage({
+        storage: watched(memoryStorage({
           shard,
           driver: () => {
             engineOf(shard);
@@ -1004,16 +980,16 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           bucket,
           now,
           wait: (what) => runs.wait(what),
-          rules: { ...fileRules, told },
-        }),
-        blobs: memoryBlobs({
+          rules: { ...fileRules, told, signer },
+        })),
+        blobs: watched(memoryBlobs({
           driver: () => {
             engineOf(shard);
             return drivers.get(shard)!;
           },
           now,
           wait: (what) => runs.wait(what),
-        }),
+        })),
         tokens: tokensOf(scope.join("/"), http ? null : shard),
         directory: directoryReader({
           manifest: schema.manifest,
@@ -1040,7 +1016,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         authAdmin: authHost
           ? authAdminCtx(() => {
               if (scope.length) throw errorFromWire({ code: "InvalidFunction", message: "ctx.authAdmin is not available in component functions (v1, docs/design/auth-commands.md §11)" });
-              return authHost.admin(shard, run);
+              return watched(authHost.admin(shard, run));
             })
           : new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
         vectorSearch: () => Promise.reject(new Error("ctx.vectorSearch is not emulated by @freecorps/ember-testing")),
@@ -1176,7 +1152,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           },
           bucket,
           now,
-          rules: { ...fileRules, told },
+          rules: { ...fileRules, told, signer },
           added: (key) => void added.push(key),
         });
         const inline = {
@@ -1207,7 +1183,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         db.exec("SAVEPOINT ember_run");
         try {
           const r = await engine.runMutationHeld(inline as never, sent(args), auth);
-          const value = kind === "run" ? r.value : inlineAnswer(`t.${kind}`, r.value);
+          const value = kind === "run" ? handOver(r.value) : inlineAnswer(`t.${kind}`, r.value);
           open = false;
           if (closed) throw new Error("emberTest: this harness was closed (t.close()) before t.run ended: nothing of the run was kept");
           db.exec("RELEASE ember_run");
@@ -1263,7 +1239,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const url = new URL(path, STORAGE_ORIGIN);
       const request = new Request(url, init);
       // The URLs `ctx.storage` hands out (downloads, proxy uploads) are the test deployment's: served here.
-      const stored = await serveStorage(request, url, { bucket, driverOf: (s) => drivers.get(s) ?? null, now, collect });
+      const stored = await serveStorage(request, url, { bucket, byHash: signer === convexSigner, driverOf: (s) => drivers.get(s) ?? null, now, collect });
       if (stored) return stored;
       // An explicit router with no routes still answers (404); only no router at all is a setup error.
       const routes = routesNow();
@@ -1300,9 +1276,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           const { args, opts } = split(rest);
           for (let w; (w = runs.wait("t.action")); ) await w;
           const shard = shardOf(ref, args, opts?.shard, identity);
-          return toCaller(ref, () => runAction(getFunctionName(ref), args, shard, false));
+          return toCaller(ref, () => runAction(getFunctionName(ref), args, shard));
         }),
-      _action: (name, args, shard, run) => runAction(name, args, shard, true, false, run),
+      _action: (name, args, shard, run) => runAction(name, args, shard, false, run),
       withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),

@@ -62,6 +62,14 @@ const app = {
   asks: action({ handler: async (ctx) => ({ got: await asked(ctx) }) }),
   /** Run by its own shard, which calls the functions with no RPC. */
   job: action({ dispatch: "shard", handler: async (ctx) => void seen.push(await asked(ctx)) }),
+  gapsQuery: query({ handler: () => ({ gone: undefined, rows: [{ n: 1, gone: undefined }] }) }),
+  gapsMutation: mutation({ handler: () => ({ gone: undefined, rows: [{ n: 1, gone: undefined }] }) }),
+  gapsError: query({ handler: () => { throw new AppError("Gaps", "gaps", { gone: undefined, n: 1 }); } }),
+  /** What the answers that an action gets say over their defaults, and an error's data. */
+  gaps: action({ handler: async (ctx) => {
+    const over = (row: unknown) => ({ gone: "kept", ...(row as { rows: object[] }), first: { gone: "kept", ...(row as { rows: object[] }).rows[0] } });
+    return [over(await ctx.runQuery(ref<"query">("app:gapsQuery"))), over(await ctx.runMutation(ref<"mutation">("app:gapsMutation"))), await ctx.runQuery(ref<"query">("app:gapsError")).catch((e: unknown) => ({ gone: "kept", ...(e as { data: object }).data }))];
+  } }),
   /** Answers with what JSON does not carry (#691). */
   lossyQuery: query({ args: { kind: v.string() }, handler: (_ctx, { kind }) => ({ rows: [{ x: LOSSY[kind] }] }) }),
   lossyMutation: mutation({ args: { kind: v.string() }, handler: (ctx, { kind }) => (ctx.scheduler.runAfter(60_000, ref<"action">("app:job"), {}), { rows: [{ x: LOSSY[kind] }] }) }),
@@ -160,6 +168,11 @@ it("over a socket: a subscription, a query and a mutation; and between shards", 
   c.close();
   expect(await shardStub(shard).query(shard, "app:query", {}, null)).toMatchObject({ ok: true, value: null });
   expect(await shardStub(shard).mutation(shard, "app:mutation", {}, null)).toMatchObject({ ok: true, value: null });
+});
+
+it("a member that is undefined is in no answer, nor in an error, that an action gets by RPC (#242)", async () => {
+  const over = { gone: "kept", rows: [{ n: 1 }], first: { gone: "kept", n: 1 } };
+  expect(await fetchJson("/api/action", { fn: "app:gaps", args: {}, shard: "answers:gaps" })).toMatchObject({ value: [over, over, { gone: "kept", n: 1 }] });
 });
 
 it("in an action its own shard runs", async () => {
