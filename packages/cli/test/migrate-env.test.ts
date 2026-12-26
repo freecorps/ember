@@ -60,7 +60,7 @@ export default http;
 `;
 
 describe("an app that stores files: `storage` in ember.config.ts", () => {
-  const LINE = 'storage: { fileIds: "unique", unreferenced: "keep" },';
+  const LINE = 'storage: { fileIds: "unique", unreferenced: "keep", deleteInUse: "allow" },';
   const DIRECT = 'import { action } from "./_generated/server";\nexport const keep = action({ args: {}, handler: async (ctx) => ctx.storage.store(new Blob(["x"])) });\n';
   const ids = (files: Record<string, string>) => {
     const r = snippet({ "schema.ts": SCHEMA, ...files });
@@ -79,7 +79,7 @@ describe("an app that stores files: `storage` in ember.config.ts", () => {
       const { config, r, items } = ids({ "receipts.ts": text });
       expect(config, way).toContain(`export default defineApp({\n  // Files as in Convex.`);
       expect(config, way).toContain(`\n  ${LINE}\n});\n`);
-      expect(items, way).toEqual(["ember.config.ts info file-gc", "ember.config.ts info file-ids"]);
+      expect(items, way).toEqual(["ember.config.ts info file-delete", "ember.config.ts info file-gc", "ember.config.ts info file-ids"]);
       expect(r.files.find((f) => f.file === "ember.config.ts"), way).toMatchObject({ status: "generated", changes: { storage: 1 } });
     }
     expect(ids({ "receipts.ts": BILLING.replace("env.APP_URL.length", "1") }).config).toBeUndefined();
@@ -98,12 +98,12 @@ describe("an app that stores files: `storage` in ember.config.ts", () => {
 
   const config = (storage: string) => `import { defineApp } from "@freecorps/ember-server";\nexport default defineApp({${storage}});\n`;
   it("an ember.config.ts that is there is the app's: an item for each rule that it does not say", () => {
-    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config("") })).toMatchObject({ config: undefined, items: ["ember.config.ts manual file-gc", "ember.config.ts manual file-ids"] });
-    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { fileIds: "shared" } ') })).toMatchObject({ config: undefined, items: ["ember.config.ts manual file-gc"] });
-    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { unreferenced: "collect" } ') }).items).toEqual(["ember.config.ts manual file-ids"]);
-    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { fileIds: "shared", unreferenced: "collect" } ') }).items).toEqual([]);
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config("") })).toMatchObject({ config: undefined, items: ["ember.config.ts manual file-delete", "ember.config.ts manual file-gc", "ember.config.ts manual file-ids"] });
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { fileIds: "shared" } ') })).toMatchObject({ config: undefined, items: ["ember.config.ts manual file-delete", "ember.config.ts manual file-gc"] });
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { unreferenced: "collect" } ') }).items).toEqual(["ember.config.ts manual file-delete", "ember.config.ts manual file-ids"]);
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { fileIds: "shared", unreferenced: "collect", deleteInUse: "refuse" } ') }).items).toEqual([]);
     // Said in a comment is not said.
-    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' /* unreferenced files go */ storage: { fileIds: "unique" } ') }).items).toEqual(["ember.config.ts manual file-gc"]);
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' /* unreferenced files go */ storage: { fileIds: "unique" } ') }).items).toEqual(["ember.config.ts manual file-delete", "ember.config.ts manual file-gc"]);
     expect(ids({ "ember.config.ts": config("") }).items).toEqual([]);
     const own = (text: string) => ids({ "receipts.ts": DIRECT, "ember.config.ts": `import { defineApp } from "@freecorps/ember-server";\n${text}\n` }).items;
     // The word elsewhere says nothing, and what cannot be read is not taken as said.
@@ -113,10 +113,10 @@ describe("an app that stores files: `storage` in ember.config.ts", () => {
       'export default defineApp({ compat: { storage: { fileIds: "unique" } } } as never);',
       "const options = {};\nexport default defineApp(options);",
       "export default defineApp({ storage: {} });",
-    ]) expect(own(text), text).toEqual(["ember.config.ts manual file-gc", "ember.config.ts manual file-ids"]);
+    ]) expect(own(text), text).toEqual(["ember.config.ts manual file-delete", "ember.config.ts manual file-gc", "ember.config.ts manual file-ids"]);
     for (const text of [
-      'const fileIds = "unique";\nexport default defineApp({ storage: { fileIds, unreferenced: "keep" } });',
-      'const app = defineApp({ "storage": { "fileIds": "shared", "unreferenced": "collect" } }).use(pool);\nexport default app;',
+      'const fileIds = "unique";\nexport default defineApp({ storage: { fileIds, unreferenced: "keep", deleteInUse: "allow" } });',
+      'const app = defineApp({ "storage": { "fileIds": "shared", "unreferenced": "collect", "deleteInUse": "refuse" } }).use(pool);\nexport default app;',
     ]) expect(own(text), text).toEqual([]);
   });
 
@@ -151,14 +151,14 @@ describe("an app that stores files: `storage` in ember.config.ts", () => {
     try {
       write(root, { "convex/schema.ts": SCHEMA, "convex/receipts.ts": DIRECT, "convex/convex.config.ts": CONFIG });
       const first = again();
-      expect(first).toMatchObject({ status: "generated", items: ["info file-ids", "info file-gc"] });
+      expect(first).toMatchObject({ status: "generated", items: ["info file-ids", "info file-gc", "info file-delete"] });
       expect(again()).toEqual(first);
       const edited = first.text.replace(LINE, `${LINE}\n  limits: { rowsWritten: 100 },`);
       writeFileSync(file, edited);
       expect(again()).toEqual({ status: "skipped", items: ["review ember-config"], text: edited });
       const without = edited.replace(LINE, "");
       writeFileSync(file, without);
-      expect(again()).toEqual({ status: "skipped", items: ["review ember-config", "manual file-gc", "manual file-ids"], text: without });
+      expect(again()).toEqual({ status: "skipped", items: ["review ember-config", "manual file-gc", "manual file-ids", "manual file-delete"], text: without });
       rmSync(file);
       expect(again()).toEqual(first);
     } finally {

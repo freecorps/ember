@@ -869,7 +869,7 @@ export type E2eeMigrationsOptions = {
   audit?: { redactTable: unknown; scrubArchives: unknown; settlePending: unknown };
 };
 
-type Ctx = { db: unknown; storage: { delete(id: string): void; getMetadata(id: string): { sha256: string | null } | null }; blobs: { references(ref: unknown): number; backlog(): { bytes: number; limit: number } }; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
+type Ctx = { db: unknown; storage: { delete(id: string, opts?: { inUse?: "refuse" }): void; getMetadata(id: string): { sha256: string | null } | null }; blobs: { references(ref: unknown): number; backlog(): { bytes: number; limit: number } }; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
 type ActionCtxLike = {
   shard: string;
   runQuery(fn: unknown, args?: unknown): Promise<unknown>;
@@ -1476,7 +1476,7 @@ export class E2eeMigrations {
         const sha256 = has.has(x) ? undefined : ctx.storage.getMetadata(x)?.sha256;
         if (!sha256) return [];
         try {
-          ctx.storage.delete(x);
+          ctx.storage.delete(x, { inUse: "refuse" });
         } catch (e) {
           // Another document names it (the end of the job says so): it stays.
           if ((e as { code?: unknown }).code !== "FileInUse") throw e;

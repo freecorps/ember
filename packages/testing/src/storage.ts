@@ -15,6 +15,25 @@ const SECRET = "ember-testing";
 /** The test deployment's URL signer (proxy mode, absolute URLs on `STORAGE_ORIGIN`). */
 export const testSigner: FileSigner = proxySigner({ secret: SECRET, baseUrl: STORAGE_ORIGIN, basePath: BASE_PATH });
 
+/** Where convex-test (0.0.76) has its files: `<here>/<sha256>`, and `<here>/upload?token=…` to upload to. Suites stub `fetch` by it. */
+const CONVEX_STORAGE = `https://some-deployment.convex.cloud${BASE_PATH}`;
+/**
+ * The URLs of `convexTest`: convex-test's, with the hash as `ctx.db.system` and the metadata have it (hex, as everywhere in Ember;
+ * convex-test has it in base64, there and in the URL). They do not expire, as Convex's.
+ */
+export const convexSigner: FileSigner = {
+  ...testSigner,
+  putUrl(key, o) {
+    const { url, headers } = testSigner.putUrl(key, o);
+    return { url: `${CONVEX_STORAGE}/upload?${new URLSearchParams({ token: o.token, ...Object.fromEntries(new URL(url).searchParams) })}`, headers };
+  },
+  getUrl(key, o) {
+    const file = parseFileKey(key);
+    if (file?.kind !== "f") return testSigner.getUrl(key, o);
+    return `${CONVEX_STORAGE}/${file.rest}${o.download ? `?${new URLSearchParams({ dl: o.download })}` : ""}`;
+  },
+};
+
 /** The URLs of `v.blob()` bodies. */
 export const testBlobUrls = blobUrls({ secret: SECRET, base: STORAGE_ORIGIN + BASE_PATH });
 
@@ -68,14 +87,14 @@ export function memoryStorage(opts: {
   /** Told of each object `store` puts in the bucket. */
   added?: (key: string) => void;
 }): ActionStorage {
-  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner, fileIds: opts.rules.fileIds });
+  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: opts.rules.signer, fileIds: opts.rules.fileIds, deleteInUse: opts.rules.deleteInUse, onDelete: (_id, found) => found !== "unnamed" && opts.rules.told("deleteInUse") });
   const tx = <T>(fn: (f: FileStore) => T): T => {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
   };
   const ready = async (id: string, what: string) => {
     for (let w; (w = opts.wait?.(what)); ) await w;
-    const row = files().get(id);
+    const row = files().live(id);
     const object = row?.state === "ready" ? opts.bucket.objects.get(row.key) : undefined;
     return row && object ? { row, object } : null;
   };
@@ -182,12 +201,12 @@ const fail = (status: number, code: string, message: string) => json({ ok: false
  * `t.fetch` of the storage endpoints, as the runtime's proxy mode (`handleStorageRequest`): `GET /api/storage/get`
  * (the URLs of `getUrl`, signature and expiry checked against the test clock), `PUT /api/storage/put` (a
  * `generateUploadUrl` ticket's URL) and `POST /api/storage/confirm` (`{ shard, storageId, token }`: hashes the
- * upload, moves it to its content-addressed key and marks it ready). Null for any other path.
+ * upload, moves it to its content-addressed key and marks it ready). `byHash`: `convexSigner`'s URLs too. Null for any other path.
  */
 export async function serveStorage(
   request: Request,
   url: URL,
-  o: { bucket: MemoryBucket; driverOf: (shard: string) => SqlDriver | null; now: () => number; collect: (shard: string) => void },
+  o: { bucket: MemoryBucket; byHash: boolean; driverOf: (shard: string) => SqlDriver | null; now: () => number; collect: (shard: string) => void },
 ): Promise<Response | null> {
   if (!url.pathname.startsWith(`${BASE_PATH}/`)) return null;
   const route = url.pathname.slice(BASE_PATH.length + 1);
@@ -202,6 +221,17 @@ export async function serveStorage(
     }
   };
 
+  const send = (obj: Blob_, type: string, download: string) => {
+    const headers = new Headers({ ...storedFileHeaders(type || obj.contentType, download), "content-length": String(obj.bytes.byteLength) });
+    return new Response(request.method === "HEAD" ? null : (obj.bytes.slice() as Uint8Array<ArrayBuffer>), { headers });
+  };
+
+  if (o.byHash && /^[0-9a-f]{64}$/.test(route)) {
+    if (request.method !== "GET" && request.method !== "HEAD") return fail(405, "method_not_allowed", "use GET");
+    const obj = [...o.bucket.objects].find(([key]) => parseFileKey(key)?.rest === route)?.[1];
+    return obj ? send(obj, "", url.searchParams.get("dl") ?? "") : fail(404, "not_found", "no such file");
+  }
+
   if (route === "get") {
     if (request.method !== "GET" && request.method !== "HEAD") return fail(405, "method_not_allowed", "use GET");
     const key = url.searchParams.get("k") ?? "";
@@ -212,8 +242,7 @@ export async function serveStorage(
     if (exp * 1000 < o.now()) return fail(403, "expired", "the URL has expired");
     const obj = o.bucket.objects.get(key);
     if (!obj) return fail(404, "not_found", "no such file");
-    const headers = new Headers({ ...storedFileHeaders(ct || obj.contentType, dl), "content-length": String(obj.bytes.byteLength) });
-    return new Response(request.method === "HEAD" ? null : (obj.bytes.slice() as Uint8Array<ArrayBuffer>), { headers });
+    return send(obj, ct, dl);
   }
 
   if (route === "blob") {
@@ -229,7 +258,7 @@ export async function serveStorage(
     return r instanceof Response ? r : fail(...r);
   }
 
-  if (route === "put") {
+  if (route === "put" || (o.byHash && route === "upload")) {
     if (request.method !== "PUT") return fail(405, "method_not_allowed", "use PUT");
     const id = url.searchParams.get("id") ?? "";
     const t = target(url.searchParams.get("shard") ?? "", id, url.searchParams.get("token") ?? "");

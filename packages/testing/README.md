@@ -127,7 +127,9 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   (`vi.useFakeTimers()`, `vi.advanceTimersByTime`, `vi.runAllTimers`) drive the scheduler. A scheduled function that
   fails is printed with what it threw, marked `failed` (`ctx.scheduler.get`), and does not throw into the test.
   `finishAllScheduledFunctions(advanceTimers)` goes on calling `advanceTimers` while a function runs, so one that waits for
-  a timer itself ends too. A function whose timer it cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left
+  a timer itself ends too. It does so only once the running functions have made no `ctx` call for a few turns of the event
+  loop, so that a deadline which a function sets for its own work does not pass while it works. An action that waits for
+  something else than `ctx` and timers (a `fetch` that is not mocked) may still see the clock move. A function whose timer it cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left
   out without an error, as in convex-test.
 - `convexTest({ schema, modules })` is the same as `convexTest(schema, modules)`, and takes the options below in the same
   object. `TestConvex<typeof schema>` is the type of its `t`, for a helper that takes one. Over a data model, as Convex has
@@ -149,16 +151,30 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   `t.mutation`, `t.action`, `t.fetch`, another `t.run`, a job whose timer fires) wait for it; inside the callback use its
   `ctx` (`ctx.runQuery`, `ctx.runMutation`), as `t.*` there is an error. `ctx.storage` has `store` and `get` as well as
   what a mutation has, and `get` gives a `Blob`, as Convex's (an action of the app gets Ember's file, as in production). A file
-  that the callback deletes can be read until it ends; on Convex it is gone at once. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
+  that the callback deletes is gone at once, as on Convex. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
 - Differences: the db API is synchronous (`await ctx.db.get(id)` still works, handlers must be synchronous);
   `withIdentity({ name, email, ...claims })` becomes `{ subject, issuer, claims: { tokenIdentifier,
   name, email, ...claims } }` (issuer `https://convex.test`, a subject derived from the fields, as convex-test).
+- `t.query`, `t.mutation` and `t.action` run internal functions too. An answer has no member that is `undefined`, there, in
+  `t.run` and from `ctx.runQuery`/`ctx.runMutation`, as in Convex.
+- A var that the app declares (`REGION_URL: v.string()`) and the test does not set is `undefined`, as `process.env`'s. In
+  production, and in `emberTest`, reading it throws `EnvMissing`.
+- An error that a function throws with `data` (`AppError`, Convex's `ConvexError`) has the JSON of its `data` as its `.message`
+  for the test, as in Convex: `rejects.toThrow(/FORBIDDEN/)`. `.data` is as it was. A `catch` in the app's own code sees Ember's
+  message, as in production.
+- `ctx.storage.getUrl` gives `https://some-deployment.convex.cloud/api/storage/<sha256>`, and an upload URL starts with
+  `https://some-deployment.convex.cloud/api/storage/upload?token=`, as in convex-test, so a `fetch` that is stubbed by that
+  prefix goes on working. The hash is hex, as in `ctx.db.system` and the metadata here (convex-test: base64 in both).
+  `t.fetch` serves these URLs.
 - The same bytes stored twice are two files, as in Convex, unless the app has `storage: { fileIds: "shared" }`. In production
   it is so only with `defineApp({ storage: { fileIds: "unique" } })`, which `ember migrate convex` writes: without it, the
   console says so when a test stores the same bytes twice.
 - A stored file that no `v.file()` field names stays, as in Convex, unless the app has `storage: { unreferenced: "collect" }`.
   In production it is so only with `unreferenced: "keep"`, which the command writes as well: without it, such a file is deleted
   after 24 hours, and the console says so when a test's clock goes past them.
+- `ctx.storage.delete` takes a file that a `v.file()` field names, as in Convex, unless the app has `storage: { deleteInUse: "refuse" }`
+  (or `fileIds: "shared"`). In production it is so only with `deleteInUse: "allow"`, which the command writes as well: without it, the
+  delete throws `FileInUse`, and the console says so when a test deletes such a file.
 - Components: the `ember.config.ts` among the modules is the app, so what it installs is there, with its config, as in the
   Worker (its `limits` and declared `env` too). The option `app` wins over it. A suite may go on registering them, before
   the first call of `t` (later is an error): `register(t, name?)` of
@@ -177,8 +193,9 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   error, and so are those two calls while a command waits; what a command may be named by is still what the `ember.shards`
   of the suite's `ember/auth.config.ts` allows, and with no such file among the modules `ctx.authCommands` is an error too.
 - `finishAllScheduledFunctions` ends with the rows of `.replicated()` tables in every shard of the test.
-- Not supported, each with an error that says what to do: `transactionLimits` other than `false` (Ember's own limits always
-  hold: `limits` changes them), `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or
+- `transactionLimits: true` and `false` are accepted, and change nothing: Ember's limits always hold, the app's
+  (`defineApp({ limits })`) or the option `limits`.
+- Not supported, each with an error that says what to do: `transactionLimits` with limits of its own (use `limits`), `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or
   without modules when a function of the app is called (Convex's finds the `convex/` folder by itself).
 - Options: `defaultShard`, `env`, and as `emberTest`: `app` (the `ember.config.ts` default export, when the modules do
   not have that file or the test wants another; its `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).

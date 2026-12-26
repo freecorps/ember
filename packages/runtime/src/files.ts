@@ -104,6 +104,7 @@ export interface FileRpc {
   fileFail(shard: string, id: string): Promise<void>;
   /** The pending ones. */
   filesByKey(shard: string, key: string): Promise<FileRow[]>;
+  /** `FileStore.live`. */
   fileMeta(shard: string, id: string): Promise<FileRow | null>;
   fileUrl(shard: string, id: string, opts: GetUrlOptions): Promise<string | null>;
   /** A body of a `v.blob()` field, with its bytes when the shard has them. Null: no such body. */

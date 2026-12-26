@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { BLOB_MAX_BYTES, BlobBodies, createEngine, defineSchema, defineTable, EmberError, makeConvexId, mutationGeneric as mutation, fileKey, newImportKey, newStorageId, seededRandom, v, type Engine, type ImportBody, type ImportFileRow, type ImportExportPage, type SqlDriver } from "@freecorps/ember-server";
+import { BLOB_MAX_BYTES, BlobBodies, createEngine, defineSchema, defineTable, EmberError, makeConvexId, mutationGeneric as mutation, fileKey, FileStore, newImportKey, newStorageId, seededRandom, v, type Engine, type ImportBody, type ImportFileRow, type ImportExportPage, type SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { loadProject, type Project } from "../src/config.ts";
 import { exportEmber, exportLacks, importEmber } from "../src/export.ts";
@@ -75,7 +75,7 @@ function deployment(o: { on?: (call: string, d: ReturnType<typeof deployment>) =
       return { written: r.written + more.written, need: [...r.need, ...more.need] };
     }
     if (path === "blob") return bucket.set(fileKey(name, q.get("sha256")!), raw.slice()), {};
-    if (path === "files") return importer.files(b.rows as ImportFileRow[]);
+    if (path === "files") return importer.files(b.rows as ImportFileRow[], b.deleted as string[] | undefined);
     if (path === "finish") return importer.finish();
     throw new Error(`no ${method} ${path}`);
   };
@@ -284,6 +284,36 @@ describe("ember export and ember import ember", () => {
     if (before) add(from, 2, "other");
     const m = await exportEmber({ project, target: from.target, shards: ["org:a"], out: out("f.zip"), log });
     expect([came, m.shards[0]!.files, m.shards[0]!.missing, warned()]).toEqual([true, before + 1, undefined, []]);
+  });
+
+  it("files that the app deleted while documents named them: nothing is lacking, there and in the shard that gets the export", async () => {
+    let late = () => {};
+    const from = deployment({ on: (call, d) => void (call === "GET export" && d.calls.filter((c) => c === call).length === 2 && late()) });
+    const add = (n: number, text: string) => {
+      const [id, sha256] = [newStorageId(n), createHash("sha256").update(text).digest("hex")];
+      from.shard("org:a").engine.importer.files([{ id, sha256, size: text.length, contentType: null, createdAt: 1 }]);
+      from.bucket.set(fileKey("org:a", sha256), new TextEncoder().encode(text));
+      from.insert("org:a", { org: "a", file: id }, "plain");
+      return id;
+    };
+    const [gone, waits, during, kept] = [add(1, "gone"), add(2, "waits"), add(3, "during"), add(4, "kept")];
+    const store = FileStore.ofDriver(from.shard("org:a").driver, { shard: () => "org:a", fileIds: "unique", deleteInUse: "allow" });
+    store.delete(gone, 1);
+    store.gcFinish(store.gcBegin(Date.now()).map((f) => f.id));
+    store.delete(waits, 1);
+    // One goes after its document was read and before the files are.
+    late = () => ((late = () => {}), store.delete(during, 1));
+    const m = await exportEmber({ project, target: from.target, shards: ["org:a"], out: out("g.zip"), log });
+    expect([m.shards[0]!.files, m.shards[0]!.deleted, m.shards[0]!.missing, exportLacks(m), warned()]).toEqual([1, [gone, waits, during].sort(), undefined, null, []]);
+    const to = deployment();
+    const r = await importEmber({ project, target: to.target, zip: out("g.zip"), log });
+    expect([r.shards[0]!.missing, warned(), to.docs("org:a", "plain")]).toEqual([undefined, [], from.docs("org:a", "plain")]);
+    expect(to.shard("org:a").driver.exec(`SELECT "id" FROM "_files"`).rows).toEqual([{ id: kept }]);
+    // A shard that has one of them alive keeps it.
+    const older = deployment();
+    older.shard("org:a").engine.importer.files([{ id: gone, sha256: "a".repeat(64), size: 1, contentType: null, createdAt: 1 }]);
+    await importEmber({ project, target: older.target, zip: out("g.zip"), fresh: true, log });
+    expect(older.shard("org:a").driver.exec(`SELECT "refcount" AS n, "zero_since" AS z FROM "_files" WHERE "id" = ?`, gone).rows).toEqual([{ n: 1, z: null }]);
   });
 
   it("a runtime that was rolled back to one without bodies: each one is said", async () => {

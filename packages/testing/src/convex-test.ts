@@ -23,19 +23,24 @@
 //   `ctx.authCommands`, applied by the `finish*ScheduledFunctions`, and `ctx.authAdmin`; without it both are errors;
 // - `ctx.db.system` is there for the test's own code (`t.run`, functions given to `t.query` and `t.mutation`), not for the
 //   app's functions, which have none on Ember (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
-// - not supported, each with an error that says what to do: `transactionLimits` other than `false` (`limits`),
+// - not supported, each with an error that says what to do: `transactionLimits` with limits of its own (`limits`),
 //   `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, no schema or no modules;
 // - identities: `withIdentity({ subject, issuer, tokenIdentifier, name, email, ...claims })` becomes an Ember
 //   identity `{ subject, issuer, claims: { tokenIdentifier, name, email, ...claims } }` (the shape the server sees).
 
-import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
+import type { ActionCtx, AnyClaims, AnyDataModel, AppDefinition, Auth, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
-import { anyComponents, EmberError, isAppDefinition } from "@freecorps/ember-server";
-import { AUTH_HOST, type AuthHost, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { anyComponents, EmberError, isAppDefinition, isAppError } from "@freecorps/ember-server";
+import { exported } from "./exported.ts";
+import { lenientBeforeHarness, openHarnessEnv } from "./harness-env.ts";
+import { AUTH_HOST, type AuthHost, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
-import { AuthOfTest } from "./test-auth.ts";
+import { convexSigner } from "./storage.ts";
+import { AuthOfTest, notes } from "./test-auth.ts";
 import { thrown } from "./thrown.ts";
+
+lenientBeforeHarness();
 
 export type { ScheduledFunctionDoc, StorageDoc, SystemQuery, SystemReader } from "./system-tables.ts";
 
@@ -69,11 +74,16 @@ type Added = `auth:${string}` | `projection:${string}`;
 type AppTables<DM> = string extends keyof DM ? AnyDataModel : { [T in keyof DM as T extends Added ? never : T]: DM[T] } & { [table in Added]: AnyDataModel[string] };
 type DataModelOf<S> = S extends SchemaDefinition<infer T, infer _> ? (string extends keyof T ? AnyDataModel : AppTables<DataModelFromSchema<S>>) : AnyDataModel;
 
+/**
+ * `ctx.auth` that the app's own functions take, whether its data model has `auth:user` or not (`typeof schema` does not tell):
+ * `t.run((ctx) => total(ctx))`, as in Convex.
+ */
+type OfAnyApp<Ctx> = Omit<Ctx, "auth"> & { auth: Auth<AnyClaims, AnyDataModel[string]["document"]> & Auth<AnyClaims, never> };
 /** `ctx` of `t.run`: a mutation's (synchronous db, scheduler), and `ctx.storage.store` and `get`, asynchronous as an action's. */
-export type TestRunCtx<DM extends GenericDataModel = AnyDataModel> = HeldRunCtx<DM>;
+export type TestRunCtx<DM extends GenericDataModel = AnyDataModel> = OfAnyApp<HeldRunCtx<DM>>;
 /** `ctx` of a function given to `t.query` and `t.mutation`. */
-export type TestQueryCtx<DM extends GenericDataModel = AnyDataModel> = HeldQueryCtx<DM>;
-export type TestMutationCtx<DM extends GenericDataModel = AnyDataModel> = HeldMutationCtx<DM>;
+export type TestQueryCtx<DM extends GenericDataModel = AnyDataModel> = OfAnyApp<HeldQueryCtx<DM>>;
+export type TestMutationCtx<DM extends GenericDataModel = AnyDataModel> = OfAnyApp<HeldMutationCtx<DM>>;
 /** What follows a function given in the call: its second argument, and the shard. */
 type InlineRest = [args?: Record<string, unknown>, options?: Options];
 
@@ -249,6 +259,20 @@ async function shardsOf(module: { path: string; load: () => Promise<unknown> } |
 
 const needsAuth = "this test has no Better Auth: import { register } from \"@freecorps/ember-auth/test\"; register(t), right after convexTest(...), with ember/auth.config.ts among its modules";
 
+/** convex/values' `stringifyValueForError` (1.52): what a `ConvexError` says of a `data` that is no string. */
+function convexMessage(data: unknown): string {
+  const text = JSON.stringify(data, (_, x: unknown) => (x === undefined ? "undefined" : typeof x === "bigint" ? `${x}n` : x)) ?? "undefined";
+  return text.length > 16_384 ? `${text.slice(0, 16_370)}[...truncated]` : text;
+}
+/**
+ * An error of the app as a test of a Convex suite reads it: the `.message` of a `ConvexError` is its `data`, as JSON
+ * (`rejects.toThrow(/FORBIDDEN/)`). In production, and in the app's own code here, it is the text that Ember has.
+ */
+function asConvexError(e: unknown): unknown {
+  if (e instanceof Error && isAppError(e) && e.data !== undefined) e.message = (typeof e.data === "string" ? e.data : convexMessage(e.data)) + (notes.get(e) ?? "");
+  return e;
+}
+
 /** As fast as they come, whatever fakes the timers later. */
 const nativeSetTimeout = globalThis.setTimeout;
 const realSetTimeout = nativeSetTimeout.bind(globalThis);
@@ -257,6 +281,7 @@ const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const FILE_RULE_WARNINGS: Record<keyof FileRules, string> = {
   fileIds: 'convexTest: the same bytes were stored twice, and each `store` gave an id of its own, as in Convex. In production the second gives the id of the first, until ember.config.ts has defineApp({ storage: { fileIds: "unique" } }).',
   unreferenced: 'convexTest: a file that no v.file() field names is still there a day later, as in Convex. In production it is deleted, until ember.config.ts has defineApp({ storage: { unreferenced: "keep" } }).',
+  deleteInUse: 'convexTest: `ctx.storage.delete` took a file that a document still names, or threw for one that is not there, as in Convex. In production it throws FileInUse for the first and nothing for the second, until ember.config.ts has defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } }).',
 };
 
 /** Of whatever `Date` is at the call. (Out here: made in a test's scope it would hold the test, `openTestAuth`.) */
@@ -278,12 +303,12 @@ const MAX_IDLE_TURNS = 20;
  * throw here.
  */
 export function convexTest<S extends AnySchema>(schema: S, modules?: ConvexTestModules, opts?: ConvexTestOptions): TestConvex<S>;
-export function convexTest<S extends AnySchema>(options: ConvexTestOptions & { schema: S; modules?: ConvexTestModules; /** Ember's own limits always hold: `limits` changes them. */ transactionLimits?: false }): TestConvex<S>;
+export function convexTest<S extends AnySchema>(options: ConvexTestOptions & { schema: S; modules?: ConvexTestModules; /** Nothing to turn on or off: the limits of the app always hold, as in production (`limits` changes them). An object is an error. */ transactionLimits?: boolean }): TestConvex<S>;
 export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: AnySchema; modules?: ConvexTestModules; transactionLimits?: unknown }), second?: ConvexTestModules, third?: ConvexTestOptions): TestConvex {
   const { schema, modules, transactionLimits, ...opts } = first && !("tables" in first) ? first : { schema: first, modules: second, transactionLimits: undefined, ...third };
   if (!schema) throw new Error("convexTest: no schema. An Ember app always has one: pass ember/schema.ts's default export");
-  if (transactionLimits !== undefined && transactionLimits !== false) {
-    unsupported("transactionLimits", "Ember's limits always hold, as in production, and are Ember's own (`Limits`). To change some: limits: { rowsRead: 100 }");
+  if (transactionLimits !== undefined && typeof transactionLimits !== "boolean") {
+    unsupported("transactionLimits with limits of its own", "Ember's have other names (`Limits`). To change some: limits: { rowsRead: 100 }");
   }
   const inProgress = new Set<Promise<void>>();
   const track = (work: Promise<unknown>) => {
@@ -296,6 +321,9 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     );
     inProgress.add(p);
   };
+  // (Before the modules load: what they read then is this env too.)
+  const closeEnv = openHarnessEnv(opts.env, true);
+  const calls = new CtxCalls();
   /** Whether something ran since `finishAllScheduledFunctions` last gave the shards the rows of `.replicated()` tables. */
   let unsynced = true;
   let base: EmberTest | undefined;
@@ -308,6 +336,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     timers.clear();
     base?.close();
     auth?.close();
+    closeEnv();
   };
   /**
    * `run` at `at`, unless closed. A real timer far ahead never holds the test process open (fake ones have no unref), nor the
@@ -329,6 +358,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
     // that exist now, and the timers the job arms wait for the next round (as in convex-test).
     unsynced = true;
+    calls.heard();
     track(
       Promise.resolve()
         .then(() => base!.runScheduled(id))
@@ -436,12 +466,12 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const all = await withRegistered(app, registered);
     app = all.app;
     installed = app?.components.map((c) => c.name) ?? [];
-    const triggers = opts.triggers ?? (loaded.triggers as { default?: TriggersDefinition } | undefined)?.default;
+    const triggers = opts.triggers ?? (exported(loaded.triggers, "default") as TriggersDefinition | undefined);
     let replicas = opts.replicas ?? [];
     if (all.auth) {
       if (!authConfig) throw new Error(`t.registerComponent(${JSON.stringify(all.auth.name)}): Better Auth has the tables and the plugins of the app's ember/auth.config.ts, which is not among convexTest's modules`);
       const opened = await all.auth.open({ config, env: opts.env ?? {}, now: wallClock, shards: opts.authShards });
-      const profileSync = !!(loaded.users as { sync?: unknown } | undefined)?.sync;
+      const profileSync = !!exported(loaded.users, "sync");
       auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, track, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
     }
@@ -465,13 +495,15 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const fileRules: FileRulesDefault = {
       fileIds: "unique",
       unreferenced: "keep",
+      deleteInUse: "allow",
+      signer: convexSigner,
       told: (rule) => {
         if (!warned.has(rule)) console.warn(FILE_RULE_WARNINGS[rule]);
         warned.add(rule);
       },
     };
     base = emberTest({
-      ...{ [AUTH_HOST]: host, [FILE_RULES]: fileRules },
+      ...{ [AUTH_HOST]: host, [FILE_RULES]: fileRules, [ENV_OPEN]: true, [CTX_CALLS]: calls },
       schema,
       modules: loaded,
       clock: wallClock,
@@ -507,7 +539,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       },
       (e: unknown) => {
         auth?.check();
-        throw explained(e);
+        throw asConvexError(explained(e));
       },
     );
 
@@ -605,7 +637,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
             await new Promise<void>((resolve, reject) => {
               const turn = () => {
                 try {
-                  advance();
+                  if (calls.isIdle()) advance();
                   pump = realSetTimeout(turn, 0);
                 } catch (e) {
                   reject(e as Error);
