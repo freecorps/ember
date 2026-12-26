@@ -3201,9 +3201,11 @@ export class Database {
     // (`desk.seats()`, `RULES[kind](row)`, `const run = RUNS[name]; run(row)`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
     return this.byName(x) ?? this.returnedTo(x) ?? this.namedBy(x) ?? ((ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined) ?? this.visitorOf(x);
   }
-  /** `ask(rule)` in `walk(rule, ask)`, which hands `ask` to itself: what all others give it. */
+  /** `ask(rule)` in `walk(rule, ask)`, which hands `ask` to itself: what all others give it. (One that does not is followed from each call of its own.) */
   private visitorOf(x: ts.Expression): FnNode[] | undefined {
-    const all = ts.isIdentifier(x) ? this.handed(x) : undefined;
+    const d = ts.isIdentifier(x) ? paramOf(this.a, x) : undefined;
+    const isItself = (y: ts.Expression | undefined) => !!y && ts.isIdentifier(skipOuter(y)) && paramOf(this.a, y) === d;
+    const all = d && this.callsOf(d)?.some((c) => isItself(c.x)) ? this.handed(x) : undefined;
     return all?.length ? [...new Set(all)] : undefined;
   }
   /** The same of what a call is given to run: one of several, or nothing (`isShort ? null : desk.seats`, `opts.seats ?? seatsOf`). */
