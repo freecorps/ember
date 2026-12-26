@@ -178,6 +178,17 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.meta, { id: "nope" })).toBeNull();
   });
 
+  it("deleteInUse allow: a file that a document names goes, as the app says", async () => {
+    using t = emberTest({ schema, modules: { files }, app: defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } }) });
+    const id = await t.action(api.files.store, { text: "hello" });
+    const doc = await t.mutation(api.files.attach, { name: "a", file: id as never });
+    await t.action(api.files.remove, { id });
+    expect([await t.action(api.files.meta, { id }), await t.action(api.files.read, { id })]).toEqual([null, null]);
+    await expect(t.action(api.files.remove, { id })).rejects.toMatchObject({ code: "FileNotFound" });
+    await t.run((ctx) => ctx.db.patch(doc, { name: "b" }));
+    await t.run((ctx) => ctx.db.delete(doc));
+  });
+
   it("a file that a mutation deletes is gone with its object once the mutation is over, as by the shard's alarm", async () => {
     const t = emberTest({ schema, modules: { files } });
     const id = await t.action(api.files.store, { text: "bytes" });

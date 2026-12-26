@@ -13,7 +13,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
-import { blobKey, collectFiles, FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, newStorageId, parseBlobKey, randomToken, shapeHasFiles, STORAGE_ID_PREFIX } from "./files.ts";
+import { blobKey, collectFiles, FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, newStorageId, parseBlobKey, randomToken, shapeHasFiles, STORAGE_ID_PREFIX, wasDeleted } from "./files.ts";
 import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWritePlan } from "./e2ee.ts";
 import { namedBodies } from "./e2ee-bodies.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
@@ -47,11 +47,13 @@ export type ImportBody = ImportBlobRow & { bytes?: Uint8Array; key?: string };
 export type ImportBodiesResult = { written: number; need: string[] };
 /** `inR2`: the bodies that are there already, by their row. Whoever has the bucket looks whether their objects are, too (`lost`). */
 export type ImportBodiesTurn = ImportBodiesResult & { inR2: Array<{ id: string; key: string }> };
+/** A row of `_files` whose file the app deleted while documents named it, until its GC turn. */
+const LET_GO = wasDeleted(`${q(FILES_TABLE)}."id"`);
 /** `missingFiles`: files that documents of the shard name and that it does not have. Absent when there is none, when nothing was counted, and from an older runtime. */
 export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
 /** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
-export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[] };
+export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[]; /** Files that these documents name and that the app deleted (`DeleteInUse`): in no `refs`. */ deleted?: string[] };
 export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[]; /** Copies that have rows here (replica tables, and `.replicated()` tables outside `global:main`): left out too. */ copies?: string[] };
 /**
  * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
@@ -322,16 +324,17 @@ export class Importer {
    * the reference, but the collector's turn may come before it. One that the collector already holds refuses the batch,
    * as in `files()`: its object is about to be deleted. A file without a row is none of this call's: it may still come, and
    * `finish()` says which did not. One that a document names here and no document does at `finish()` stays for good: it
-   * waits for the collector no more, and `finish()` starts the wait only of a file whose count goes down to 0.
+   * waits for the collector no more, and `finish()` starts the wait only of a file whose count goes down to 0. One that the app
+   * deleted while documents named it (`DeleteInUse`) stays deleted, and refuses nothing.
    */
   private keepFiles(ids: ReadonlySet<string>): void {
     if (!ids.size) return;
     for (const s of FILES_DDL) this.d.driver.exec(s);
     for (const chunk of jsonChunks([...ids].map((x) => JSON.stringify(x)))) {
-      const held = this.rows(`SELECT "id" FROM ${q(FILES_TABLE)} WHERE "id" IN (SELECT value FROM json_each(?)) AND "state" = 'deleting' LIMIT 1`, chunk)[0];
+      const held = this.rows(`SELECT "id" FROM ${q(FILES_TABLE)} WHERE "id" IN (SELECT value FROM json_each(?)) AND "state" = 'deleting' AND NOT ${LET_GO} LIMIT 1`, chunk)[0];
       if (held) throw new EmberError("StorageError", `file ${String(held.id)}, which a document of this batch names, is being garbage collected; repeat the import shortly, and with the file's bytes`);
       this.d.driver.exec(
-        `UPDATE ${q(FILES_TABLE)} SET "zero_since" = NULL, "updated_at" = ? WHERE "id" IN (SELECT value FROM json_each(?)) AND "state" IN ('pending', 'ready') AND "zero_since" IS NOT NULL`,
+        `UPDATE ${q(FILES_TABLE)} SET "zero_since" = NULL, "updated_at" = ? WHERE "id" IN (SELECT value FROM json_each(?)) AND "state" IN ('pending', 'ready') AND "zero_since" IS NOT NULL AND NOT ${LET_GO}`,
         Date.now(), chunk,
       );
     }
@@ -365,9 +368,11 @@ export class Importer {
    * `_files` rows for imported storage entries, keeping the original storage id: ready, content at the shard's
    * content-addressed key (the bytes are put there by the caller). Refcounts are recounted by `finish()`; a row no
    * document references is kept (as in the source, until `ctx.storage.delete`), not collected, unless it was stored with `collect`. That holds for a row that waited for
-   * the collector, too: its turn may come before `finish()` counts the document that names the file again.
+   * the collector, too: its turn may come before `finish()` counts the document that names the file again. So does one that the app had
+   * deleted: with its bytes it is here again. `deleted`: files that the source no longer has and that its documents may still name
+   * (`DeleteInUse`). One that is here stays.
    */
-  files(rows: ImportFileRow[]): { written: number } {
+  files(rows: ImportFileRow[], deleted: readonly string[] = []): { written: number } {
     this.d.ensureMigrated();
     const shard = this.d.shard();
     if (!shard) throw new EmberError("StorageError", "import files: the shard name is unknown");
@@ -396,8 +401,13 @@ export class Importer {
         );
         // A row that is there and stays as it is: a body of a `v.blob()` field, which must not become a file.
         if (!done.length) throw new EmberError("ValidationError", `import files: ${JSON.stringify(r.id)} is the id of a v.blob() body of this shard, not of a file`);
+        this.d.driver.exec(`DELETE FROM "_files_deleted" WHERE "id" = ?`, r.id);
         this.d.driver.exec(collect ? `INSERT INTO "_files_collect" ("id", "until_named") VALUES (?, 0) ON CONFLICT ("id") DO UPDATE SET "until_named" = 0` : `DELETE FROM "_files_collect" WHERE "id" = ?`, r.id);
         written++;
+      }
+      if (!deleted.every((id) => typeof id === "string" && id)) throw new EmberError("ValidationError", "import files: `deleted` must be the ids of files");
+      for (const chunk of jsonChunks(deleted.map((id) => JSON.stringify(id)))) {
+        this.d.driver.exec(`INSERT INTO "_files_deleted" ("id", "at") SELECT value, ? FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = value) ON CONFLICT ("id") DO NOTHING`, Date.now(), chunk);
       }
       this.touch(FILES_TABLE);
       return { written };
@@ -533,7 +543,7 @@ export class Importer {
     const n = Math.max(1, Math.min(5000, Math.floor(limit)));
     if (table === "_storage") {
       for (const s of FILES_DDL) this.d.driver.exec(s);
-      const rs = this.rows(`SELECT "rowid" AS r, "id", "sha256", "size", "content_type" FROM ${q(FILES_TABLE)} WHERE "rowid" > ? AND "state" = 'ready' ORDER BY "rowid" LIMIT ?`, after, n);
+      const rs = this.rows(`SELECT "rowid" AS r, "id", "sha256", "size", "content_type" FROM ${q(FILES_TABLE)} WHERE "rowid" > ? AND "state" = 'ready' AND NOT ${LET_GO} ORDER BY "rowid" LIMIT ?`, after, n);
       for (const r of rs) h.add(storageDigestDoc({ id: String(r.id), sha256: (r.sha256 as string | null) ?? null, size: r.size === null ? null : Number(r.size), contentType: (r.content_type as string | null) ?? null }));
       return { count: h.count, sum: h.sum, next: rs.length === n ? Number(rs[rs.length - 1]!.r) : null };
     }
@@ -555,7 +565,7 @@ export class Importer {
       .map(([name]) => name)
       .sort()
       .map((name) => ({ name, rows: Number(this.rows(`SELECT count(*) AS n FROM ${q(name)}`)[0]!.n) }));
-    const files = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE "state" = 'ready'`)[0]!.n);
+    const files = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE "state" = 'ready' AND NOT ${LET_GO}`)[0]!.n);
     /** Those of `of` that have rows, by name. */
     const left = (of: (t: TableManifest) => boolean) => all.filter(([name, t]) => of(t) && !name.includes("$") && have.has(name) && this.rows(`SELECT 1 AS x FROM ${q(name)} LIMIT 1`).length).map(([name]) => name);
     const projections = left((t) => t.projection !== undefined);
@@ -576,14 +586,16 @@ export class Importer {
     if (table === "_storage") {
       for (const s of FILES_DDL) this.d.driver.exec(s);
       const rs = this.rows(
-        `SELECT f."rowid" AS r, f."id", f."sha256", f."size", f."content_type", f."created_at", c."until_named" AS once FROM ${q(FILES_TABLE)} AS f LEFT JOIN "_files_collect" AS c ON c."id" = f."id" WHERE f."rowid" > ? AND f."state" = 'ready' ORDER BY f."rowid" LIMIT ?`,
+        `SELECT f."rowid" AS r, f."id", f."sha256", f."size", f."content_type", f."created_at", c."until_named" AS once FROM ${q(FILES_TABLE)} AS f LEFT JOIN "_files_collect" AS c ON c."id" = f."id" WHERE f."rowid" > ? AND f."state" = 'ready' AND NOT ${wasDeleted(`f."id"`)} ORDER BY f."rowid" LIMIT ?`,
         after, n,
       );
       const docs = rs.map((r) => ({ id: String(r.id), sha256: (r.sha256 as string | null) ?? null, size: r.size === null ? null : Number(r.size), contentType: (r.content_type as string | null) ?? null, createdAt: Number(r.created_at), ...(r.once !== null && Number(r.once) === 0 ? { collect: "unused" } : {}) }));
       return { docs, next: rs.length === n ? Number(rs[rs.length - 1]!.r) : null };
     }
     if (table === "_blobs") {
-      if (!this.hadBlobs()) return { docs: [], next: null };
+      // (Deleted since the document was read.)
+      const deleted = ids && this.deletedOf(ids);
+      if (!this.hadBlobs()) return { docs: [], next: null, ...deleted };
       if (ids && ids.length > BLOB_PAGE_ROWS) throw new EmberError("ValidationError", `at most ${BLOB_PAGE_ROWS} ids of bodies in one call`);
       const rs = this.rows(
         `SELECT f."rowid" AS r, f."id", f."size", f."content_type", f."created_at", f.${q(TABLE_COLUMN)} AS tbl, k."bytes" FROM ${q(FILES_TABLE)} f LEFT JOIN ${q(BLOBS_KEPT)} k ON k."id" = f."id" ` +
@@ -594,17 +606,26 @@ export class Importer {
         id: String(r.id), size: Number(r.size), text: r.content_type === TEXT_TYPE, table: (r.tbl as string | null) ?? null, createdAt: Number(r.created_at),
         ...(r.bytes === null ? {} : { bytes: r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes as unknown as ArrayBuffer) }),
       }));
-      return { docs, next: !ids && rs.length === Math.min(n, BLOB_PAGE_ROWS) ? Number(rs[rs.length - 1]!.r) : null };
+      return { docs, next: !ids && rs.length === Math.min(n, BLOB_PAGE_ROWS) ? Number(rs[rs.length - 1]!.r) : null, ...deleted };
     }
     const t = this.appTable(table);
     const layout = tableLayout(table, t);
     const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ?`, after, n);
     const docs = rs.map((r) => decodeRow(layout, r));
-    const refs = refsOf(layout.document);
-    return { docs, refs: [...new Set(docs.flatMap(refs))], next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
+    const refs = [...new Set(docs.flatMap(refsOf(layout.document)))];
+    const { deleted } = this.deletedOf(refs);
+    const gone = new Set(deleted);
+    return { docs, refs: refs.filter((id) => !gone.has(id)), ...(deleted ? { deleted } : {}), next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
   }
 
   // ---------------------------------------------------------------------------------------------- internals
+
+  /** Which of `ids` the app deleted while documents named them. */
+  private deletedOf(ids: readonly string[]): { deleted?: string[] } {
+    for (const s of ids.length ? FILES_DDL : []) this.d.driver.exec(s);
+    const deleted = [...jsonChunks(ids.map((id) => JSON.stringify(id)))].flatMap((chunk) => this.rows(`SELECT "id" FROM "_files_deleted" WHERE "id" IN (SELECT value FROM json_each(?))`, chunk).map((r) => String(r.id)));
+    return deleted.length ? { deleted } : {};
+  }
 
   /** The documents of `table` with these ids, as stored (`decodeRow`, as a snapshot reads them). */
   private docsById(table: string, layout: Layout, ids: string[]): Map<string, Doc> {

@@ -469,6 +469,34 @@ describe("ember import convex", () => {
     expect([whole.files.imported, about(whole)]).toEqual([1, []]);
   }, 60_000);
 
+  it("a document that names a file which Convex had deleted is normal data, unless the snapshot has no list of files", async () => {
+    const snapshot = async (name: string, listed: boolean) => {
+      const org = { _id: id("orgs"), _creationTime: 1690000000000, name: "Cyberdyne" };
+      const own = { _id: id("projects"), _creationTime: 1690000000001, orgId: org._id, name: "Labs" };
+      const file = id("_storage");
+      const task = { _id: id("tasks"), _creationTime: 1690000000002, projectId: own._id, title: "a", points: 1, file };
+      const p = join(root, `${name}.zip`);
+      const w = new ZipWriter(p);
+      await w.add("_tables/documents.jsonl", Object.entries(N).filter(([t]) => t !== "_storage").map(([name, n]) => `${JSON.stringify({ name, id: n })}\n`).join(""));
+      for (const [t, d] of Object.entries({ orgs: org, projects: own, tasks: task })) await w.add(`${t}/documents.jsonl`, `${JSON.stringify(d)}\n`);
+      if (listed) await w.add("_storage/documents.jsonl", `${JSON.stringify({ _id: id("_storage"), _creationTime: 1690000000000, sha256: "0".repeat(64), size: 1 })}\n`);
+      await w.close();
+      return { p, task, org, file };
+    };
+    const { p, task, org, file } = await snapshot("deleted", true);
+    logs.length = 0;
+    const r = await importConvex({ project, zip: p, target, log });
+    expect([r.missing, r.warnings.filter((x) => x.includes("does not have"))]).toEqual([undefined, []]);
+    expect(logs.filter((l) => l.includes("were deleted in Convex"))).toEqual([expect.stringMatching(/^1 file\(s\) that documents name /)]);
+    expect(await call("query", "tasks:get", { id: task._id }, `org:${org._id}`)).toMatchObject({ file });
+    // An export of it lacks nothing either.
+    const { exportEmber } = await import("../src/export.ts");
+    const m = await exportEmber({ project, target, shards: [`org:${org._id}`], out: join(root, "deleted-export.zip") });
+    expect([m.shards[0]!.deleted, m.shards[0]!.missing]).toEqual([[file], undefined]);
+    const bare = await snapshot("unlisted", false);
+    expect((await importConvex({ project, zip: bare.p, target, log })).missing).toEqual([`org:${bare.org._id}`]);
+  }, 60_000);
+
   // (The last one: the shards end with other documents than the tests above expect. Every stop, in memory: import-convex-stops.test.ts.)
   it("another `route` stops the resume, and --fresh sends all to the new shards and leaves the old ones as they are (#813)", async () => {
     const [old, now] = [`org:${orgs[0]!._id}`, `org:v2-${orgs[0]!._id}`];

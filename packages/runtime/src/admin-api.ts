@@ -346,7 +346,7 @@ export interface AdminShardRpc {
   authInboxSkip(shard: string, userId: string, force?: boolean): Promise<SkipAnswer>;
   authSessionSkip(shard: string, userId: string, force?: boolean): Promise<SessionSkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
-  importFiles(shard: string, rows: ImportFileRow[]): Promise<ImportOutcome<{ written: number }>>;
+  importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<ImportOutcome<{ written: number }>>;
   importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<ImportOutcome<ImportBodiesTurn>>;
   blobRead: FileRpc["blobRead"];
   blobUsage(shard: string): Promise<ImportOutcome<BlobUsageDates>>;
@@ -1661,7 +1661,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
       if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
       if (p.endsWith("/delete")) {
         const id = url.searchParams.get("id") ?? "";
-        await storage.delete(id);
+        // (Never one that a document names, whatever `deleteInUse` says: that is for the app's code.)
+        await storage.delete(id, { inUse: "refuse" });
         return deps.json({ ok: true, value: { deleted: id } });
       }
       const declared = Number(request.headers.get("content-length") ?? "0");
@@ -1747,7 +1748,7 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     return done(await stub.importBatch(shard, { table: b.table, ...(docs ? { docs } : {}), ...(deletes ? { deletes } : {}), ...(b.strict === true ? { strict: true } : {}) }));
   }
   if (p === "files") {
-    if (!Array.isArray(b.rows)) return deps.error(400, "bad_request", "body must be { shard, rows: [{ id, sha256, size, contentType, createdAt }] }");
+    if (!Array.isArray(b.rows)) return deps.error(400, "bad_request", "body must be { shard, rows: [{ id, sha256, size, contentType, createdAt }], deleted?: [ids of files that the source has deleted] }");
     const rows = b.rows as ImportFileRow[];
     const bucket = deps.bucket?.() ?? null;
     const shas = [...new Set(rows.map((r) => r?.sha256).filter((x): x is string => typeof x === "string" && /^[0-9a-f]{64}$/.test(x)))];
@@ -1780,7 +1781,7 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     // last case the rows stay (uploading the blobs again and repeating this call, an upsert, settles it).
     const before = await missing();
     if (before) return before;
-    const out = await stub.importFiles(shard, rows);
+    const out = await stub.importFiles(shard, rows, ...(Array.isArray(b.deleted) ? [b.deleted as string[]] : []));
     if (!out.ok) return done(out);
     return (await missing()) ?? done(out);
   }

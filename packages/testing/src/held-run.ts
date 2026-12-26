@@ -17,8 +17,8 @@ export const SHARD: unique symbol = Symbol("ember.testing.shard");
 export const AUTH_HOST: unique symbol = Symbol("ember.testing.authHost");
 
 /** What `defineApp({ storage })` says of files. */
-export type FileRules = Required<Pick<AppStorage, "fileIds" | "unreferenced">>;
-/** The option of `emberTest` that says it where the app does not. `told`: it made a difference: some content was stored twice, a file was kept. */
+export type FileRules = Required<Pick<AppStorage, "fileIds" | "unreferenced" | "deleteInUse">>;
+/** The option of `emberTest` that says it where the app does not. `told`: it made a difference: some content was stored twice, a file was kept, one that a document names was deleted. */
 export const FILE_RULES: unique symbol = Symbol("ember.testing.fileRules");
 export interface FileRulesDefault extends FileRules {
   told(rule: keyof FileRules): void;

@@ -1,0 +1,382 @@
+// `defineApp({ storage: { deleteInUse } })` (#242): a file that documents name goes with `ctx.storage.delete`, as in Convex, and stays
+// gone, whoever goes on naming it: writes, the recount, an import, an export, the collector.
+import { describe, expect, test } from "vitest";
+import {
+  createEngine,
+  defineSchema,
+  defineTable,
+  FileStore,
+  makeConvexId,
+  mutationGeneric as mutation,
+  queryGeneric as query,
+  s3Signer,
+  seededRandom,
+  v,
+  type DeleteInUse,
+  type EmberError,
+  type FileStoreOptions,
+  type RowChange,
+} from "../src/index.ts";
+import { recountFiles } from "../src/rebuild.ts";
+import { createNodeSqliteDriver } from "../src/testing.ts";
+
+const T0 = 1_700_000_000_000;
+const DAY = 24 * 3_600_000 + 1;
+const [A, B] = ["a".repeat(64), "b".repeat(64)];
+
+const schema = defineSchema({ tables: { posts: defineTable({ title: v.string(), cover: v.optional(v.file()), gallery: v.optional(v.array(v.file())) }) } });
+const swallowed = (fn: () => void): string => {
+  try {
+    fn();
+    return "ok";
+  } catch (e) {
+    return (e as EmberError).code;
+  }
+};
+const functions = {
+  files: {
+    del: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => ctx.storage.delete(id) }),
+    refuse: mutation({ args: { id: v.string(), inUse: v.unsafeAny() }, handler: (ctx, { id, inUse }) => swallowed(() => ctx.storage.delete(id, { inUse })) }),
+    see: query({ args: { id: v.string() }, handler: (ctx, { id }) => [ctx.storage.getUrl(id) !== null, ctx.storage.getMetadata(id)?.state ?? null] }),
+    /** What each step sees, in one transaction. */
+    steps: mutation({
+      args: { id: v.string(), post: v.string() },
+      handler: (ctx, { id, post }) => {
+        const there = () => [ctx.storage.getUrl(id) !== null, ctx.storage.getMetadata(id) !== null];
+        const before = there();
+        const first = swallowed(() => ctx.storage.delete(id));
+        const after = there();
+        const second = swallowed(() => ctx.storage.delete(id));
+        ctx.db.delete(post as never);
+        return { before, first, after, second, end: there() };
+      },
+    }),
+    undone: mutation({
+      args: { id: v.string() },
+      handler: (ctx, { id }): void => {
+        ctx.storage.delete(id);
+        throw new Error("boom");
+      },
+    }),
+  },
+  posts: {
+    insert: mutation({ args: { doc: v.unsafeAny() }, handler: (ctx, { doc }) => ctx.db.insert("posts", doc) }),
+    patch: mutation({ args: { id: v.string(), doc: v.unsafeAny() }, handler: (ctx, { id, doc }) => ctx.db.patch(id as never, doc as never) }),
+    replace: mutation({ args: { id: v.string(), doc: v.unsafeAny() }, handler: (ctx, { id, doc }) => ctx.db.replace(id as never, doc as never) }),
+    remove: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => ctx.db.delete(id as never) }),
+    covers: query({ args: {}, handler: (ctx) => ctx.db.query("posts").collect().map((p) => p.cover ?? null) }),
+  },
+};
+
+function setup(deleteInUse: DeleteInUse | null = "allow", driver = createNodeSqliteDriver(), more: Partial<FileStoreOptions> = {}) {
+  const now = { t: T0 };
+  const told: string[] = [];
+  const storage: FileStoreOptions = {
+    shard: () => "org:acme",
+    fileIds: "unique",
+    unreferenced: "keep",
+    signer: s3Signer({ accountId: "acct", bucket: "files", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } }),
+    onDelete: (_id, found) => void told.push(found),
+    ...(deleteInUse ? { deleteInUse } : {}),
+    ...more,
+  };
+  const engine = createEngine({ schema, functions, driver, now: () => now.t, storage });
+  engine.migrate();
+  const store = FileStore.ofDriver(driver, storage);
+  const run = (name: string, args: Record<string, unknown> = {}) => engine.runMutation(name, args).value as never;
+  const read = (name: string, args: Record<string, unknown> = {}) => engine.runQuery(name, args).value as never;
+  const code = (fn: () => unknown) => {
+    try {
+      fn();
+      return "ok";
+    } catch (e) {
+      return (e as EmberError).code;
+    }
+  };
+  const add = (sha256 = A) => store.register({ sha256, size: 3, contentType: "text/plain", etag: null }, now.t).id;
+  const row = (id: string) => driver.exec(`SELECT "refcount", "state", "zero_since" AS zero FROM _files WHERE "id" = ?`, id).rows[0] ?? null;
+  const deleted = () => driver.exec(`SELECT "id" FROM _files_deleted ORDER BY "id"`).rows.map((r) => r.id);
+  /** A turn of the collector: the files it took, and the objects. */
+  const collect = (at = now.t) => {
+    const due = store.gcBegin(at);
+    store.gcFinish(due.map((d) => d.id));
+    return due.map((d) => [d.id, d.deleteObject]);
+  };
+  const recount = () => {
+    const out: { missing?: unknown } = {};
+    driver.transaction(() => recountFiles(driver, schema.manifest, { missing: (m) => void (out.missing = m) }));
+    return out;
+  };
+  return { driver, engine, store, now, told, run, read, code, add, row, deleted, collect, recount };
+}
+/** A row with these numbers waits for the next turn of the collector, whatever names it. */
+const GONE = { refcount: 0, state: "ready", zero: 0 };
+
+describe("a file that documents name", () => {
+  for (const rule of [null, "refuse"] as const) {
+    test(`${rule ?? "nothing said"}: it is refused, and of an unknown one nothing is said`, () => {
+      const t = setup(rule);
+      const id = t.add();
+      const post = t.run("posts:insert", { doc: { title: "a", cover: id } });
+      expect(t.code(() => t.run("files:del", { id }))).toBe("FileInUse");
+      expect(t.row(id)).toMatchObject({ refcount: 1, zero: null });
+      t.run("posts:remove", { id: post });
+      t.run("files:del", { id });
+      t.run("files:del", { id });
+      t.run("files:del", { id: "_storage_unknown" });
+      // As before: such a file is there until its turn, and a document that names it before that keeps it.
+      expect(t.read("files:see", { id })).toEqual([true, "ready"]);
+      t.run("posts:insert", { doc: { title: "b", cover: id } });
+      expect([t.row(id), t.deleted(), t.told]).toEqual([{ refcount: 1, state: "ready", zero: null }, [], []]);
+    });
+  }
+
+  test("allow: one transaction sees it go; the second delete throws", () => {
+    const t = setup();
+    const id = t.add();
+    const post = t.run("posts:insert", { doc: { title: "a", cover: id } });
+    expect(t.run("files:steps", { id, post })).toEqual({ before: [true, true], first: "ok", after: [false, false], second: "FileNotFound", end: [false, false] });
+    expect(t.row(id)).toEqual(GONE);
+    expect(t.told).toEqual(["named", "none"]);
+    expect(t.collect()).toEqual([[id, true]]);
+    expect(t.code(() => t.run("files:del", { id }))).toBe("FileNotFound");
+    expect(t.code(() => t.run("files:del", { id: "_storage_unknown" }))).toBe("FileNotFound");
+  });
+
+  test("allow: caught, and the row in a later transaction: the file is gone, not kept for ever", () => {
+    const t = setup();
+    const id = t.add();
+    const post = t.run("posts:insert", { doc: { title: "a", cover: id, gallery: [id, id] } });
+    expect(t.row(id)).toMatchObject({ refcount: 3 });
+    t.run("files:del", { id });
+    expect([t.row(id), t.read("files:see", { id }), t.read("posts:covers")]).toEqual([GONE, [false, null], [id]]);
+    t.now.t += 1;
+    t.run("posts:remove", { id: post });
+    expect(t.row(id)).toEqual(GONE);
+    expect(t.collect()).toEqual([[id, true]]);
+  });
+
+  test("allow: a transaction that fails deletes nothing", () => {
+    const t = setup();
+    const id = t.add();
+    t.run("posts:insert", { doc: { title: "a", cover: id } });
+    expect(() => t.run("files:undone", { id })).toThrow("boom");
+    expect([t.row(id), t.deleted(), t.read("files:see", { id })]).toEqual([{ refcount: 1, state: "ready", zero: null }, [], [true, "ready"]]);
+    expect(t.collect(T0 + 2 * DAY)).toEqual([]);
+  });
+
+  test("allow: whatever is written of it, before and after its turn, works and brings nothing back", () => {
+    for (const taken of [false, true]) {
+      const t = setup();
+      const id = t.add();
+      const [one, two, three] = ["1", "2", "3"].map((title) => t.run("posts:insert", { doc: { title, cover: id } }) as string);
+      t.run("files:del", { id });
+      if (taken) expect(t.collect()).toEqual([[id, true]]);
+      const left = taken ? null : GONE;
+      t.run("posts:patch", { id: one, doc: { title: "x" } });
+      t.run("posts:patch", { id: one, doc: { cover: id } });
+      t.run("posts:replace", { id: two, doc: { title: "y", cover: id } });
+      t.run("posts:replace", { id: two, doc: { title: "y", gallery: [id, id] } });
+      t.run("posts:patch", { id: three, doc: { cover: undefined } });
+      expect(t.row(id), String(taken)).toEqual(left);
+      // Newly named, also beside a file that is there, whose count is right.
+      const alive = t.add(B);
+      const post = t.run("posts:insert", { doc: { title: "n", cover: id, gallery: [alive, id, alive] } });
+      expect([t.row(id), t.row(alive)]).toEqual([left, { refcount: 2, state: "ready", zero: null }]);
+      for (const p of [one, two, three, post]) t.run("posts:remove", { id: p });
+      expect(t.row(id)).toEqual(left);
+      expect(t.read("files:see", { id })).toEqual([false, null]);
+      expect(t.collect(T0 + 2 * DAY)).toEqual(taken ? [] : [[id, true]]);
+      expect(t.deleted()).toEqual([id]);
+      // One that this shard never had is no such id: another shard's, or none.
+      expect(t.code(() => t.run("posts:insert", { doc: { title: "z", cover: "_storage_01HZZZZZZZZZZZZZZZZZZZZZZZ" } }))).toBe("FileNotFound");
+    }
+  });
+
+  test("allow: the object stays while another file has its bytes, and bytes that come again are a new file", () => {
+    const t = setup();
+    const [id, copy] = [t.add(), t.add()];
+    t.run("posts:insert", { doc: { title: "a", cover: id } });
+    t.run("posts:insert", { doc: { title: "b", cover: copy } });
+    t.run("files:del", { id });
+    expect(t.collect()).toEqual([[id, false]]);
+    expect(t.read("files:see", { id: copy })).toEqual([true, "ready"]);
+    // Between the delete and its turn the object is there, and a new file has it.
+    t.run("files:del", { id: copy });
+    expect(t.store.stored(A)).toBe("deleted");
+    const again = t.add();
+    expect(again).not.toBe(copy);
+    expect(t.collect()).toEqual([[copy, false]]);
+    expect([t.row(again), t.store.stored(A)]).toEqual([{ refcount: 0, state: "ready", zero: T0 }, "kept"]);
+  });
+
+  test("allow: an upload that nobody finished, or that failed", () => {
+    const t = setup();
+    const ticket = () => t.store.generateUploadUrl({}, t.now.t).storageId;
+    const [pending, failed, named] = [ticket(), ticket(), ticket()];
+    t.run("posts:insert", { doc: { title: "a", cover: named } });
+    t.store.markFailed(failed, t.now.t);
+    t.store.markFailed(named, t.now.t);
+    t.run("files:del", { id: pending });
+    // The bytes come after all: it stays deleted.
+    t.store.markReady(pending, { size: 3, etag: null, sha256: A }, t.now.t);
+    expect([t.row(pending), t.read("files:see", { id: pending })]).toEqual([GONE, [false, null]]);
+    // An upload that failed is no file; a document that named it before may still let it go.
+    expect(t.code(() => t.run("files:del", { id: failed }))).toBe("FileNotFound");
+    expect(t.code(() => t.run("posts:insert", { doc: { title: "b", cover: failed } }))).toBe("FileNotFound");
+    t.run("files:del", { id: named });
+    expect(t.row(named)).toMatchObject({ refcount: 0, zero: 0 });
+    expect(new Set(t.collect().map(([id]) => id))).toEqual(new Set([pending, failed, named]));
+  });
+
+  test("`inUse: \"refuse\"` is the default's delete, in an app with \"allow\"", () => {
+    const t = setup();
+    const [id, free] = [t.add(), t.add(B)];
+    const post = t.run("posts:insert", { doc: { title: "a", cover: id } });
+    const refuse = (id: string, inUse: unknown = "refuse") => t.run("files:refuse", { id, inUse });
+    expect([refuse(id), t.row(id)]).toEqual(["FileInUse", { refcount: 1, state: "ready", zero: null }]);
+    expect([refuse("_storage_unknown"), refuse(free), refuse(free)]).toEqual(["ok", "ok", "ok"]);
+    // What it deletes is gone as any other.
+    t.run("posts:patch", { id: post, doc: { gallery: [free] } });
+    expect([t.row(free), t.read("files:see", { id: free })]).toEqual([GONE, [false, null]]);
+    for (const x of ["allow", "", null, 1]) expect(refuse(id, x), String(x)).toBe("ValidationError");
+    expect(t.told).toEqual(["unnamed"]);
+  });
+
+  test("a query that reads a file depends on it, only with \"allow\"", () => {
+    const t = setup();
+    const [id, other] = [t.add(), t.add(B)];
+    const moved = (x: string) => [{ table: "_files", id: x, before: { _id: x }, after: { _id: x } } as unknown as RowChange];
+    const { readSet } = t.engine.runQuery("files:see", { id });
+    expect([t.engine.matches(readSet, moved(id)), t.engine.matches(readSet, moved(other))]).toEqual([true, false]);
+    expect(setup("refuse").engine.runQuery("files:see", { id }).readSet).toEqual([]);
+  });
+});
+
+describe("the rule changes, or the release", () => {
+  test("from \"allow\" to \"refuse\": what was deleted stays so, and is named no more", () => {
+    const t = setup();
+    const id = t.add();
+    const post = t.run("posts:insert", { doc: { title: "a", cover: id } });
+    t.run("files:del", { id });
+    const after = setup("refuse", t.driver);
+    expect(after.read("files:see", { id })).toEqual([false, null]);
+    after.run("posts:patch", { id: post, doc: { title: "b" } });
+    for (const gone of [false, true]) {
+      expect(after.code(() => after.run("posts:insert", { doc: { title: "c", cover: id } })), String(gone)).toBe("FileNotFound");
+      after.run("files:del", { id });
+      if (!gone) expect(after.collect()).toEqual([[id, true]]);
+    }
+    after.run("posts:remove", { id: post });
+  });
+
+  test("from \"refuse\" to \"allow\": a file that was deleted, and waits for its turn, is gone too", () => {
+    const t = setup("refuse");
+    const [id, never] = [t.add(), t.add(B)];
+    t.run("files:del", { id });
+    const after = setup("allow", t.driver);
+    expect(after.read("files:see", { id })).toEqual([false, null]);
+    expect(after.code(() => after.run("files:del", { id }))).toBe("FileNotFound");
+    const post = after.run("posts:insert", { doc: { title: "a", cover: id } });
+    expect([after.row(id), after.deleted()]).toEqual([GONE, [id]]);
+    after.collect();
+    after.run("posts:replace", { id: post, doc: { title: "b", cover: id } });
+    after.run("posts:insert", { doc: { title: "c", cover: id } });
+    expect(after.row(never)).toMatchObject({ zero: T0 });
+  });
+
+  test("a shard that an older release made has no such table, and gets it", () => {
+    const driver = setup("refuse").driver;
+    driver.exec(`DROP TABLE _files_deleted`);
+    // (The recount may come before anything makes it.)
+    driver.transaction(() => recountFiles(driver, schema.manifest));
+    const t = setup("allow", driver);
+    const id = t.add();
+    t.run("posts:insert", { doc: { title: "a", cover: id } });
+    t.run("files:del", { id });
+    expect(t.deleted()).toEqual([id]);
+  });
+});
+
+describe("documents that name a deleted file are normal data", () => {
+  test("the recount brings nothing back, and lacks nothing", () => {
+    for (const taken of [false, true]) {
+      const t = setup();
+      const [id, kept] = [t.add(), t.add(B)];
+      t.run("posts:insert", { doc: { title: "a", cover: id, gallery: [kept, id] } });
+      t.run("files:del", { id });
+      if (taken) t.collect();
+      expect(t.recount(), String(taken)).toEqual({});
+      expect([t.row(id), t.row(kept)]).toEqual([taken ? null : GONE, { refcount: 1, state: "ready", zero: null }]);
+      expect(t.collect(T0 + 2 * DAY)).toEqual(taken ? [] : [[id, true]]);
+      // One that is lost, not deleted, is still said.
+      t.driver.exec(`DELETE FROM _files WHERE "id" = ?`, kept);
+      expect(t.recount()).toEqual({ missing: { count: 1, ids: [kept] } });
+    }
+  });
+
+  test("an export says so, and an import of it keeps the id, dead", () => {
+    const from = setup();
+    const [waits, taken, kept] = [from.add(), from.add(), from.add(B)];
+    from.run("posts:insert", { doc: { title: "a", cover: taken, gallery: [kept] } });
+    from.run("files:del", { id: taken });
+    from.collect();
+    from.run("posts:insert", { doc: { title: "b", cover: waits } });
+    from.run("files:del", { id: waits });
+    const page = from.engine.importer.page("posts", 0, 100);
+    expect([page.refs, [...page.deleted!].sort()]).toEqual([[kept], [waits, taken].sort()]);
+    const files = from.engine.importer.page("_storage", 0, 100).docs as Array<{ id: string }>;
+    expect([files.map((f) => f.id), from.engine.importer.describe().files, from.engine.importer.hash("_storage", 0).count]).toEqual([[kept], 1, 1]);
+    // (One that is deleted after its document was read.)
+    expect(from.engine.importer.page("_blobs", 0, 100, [taken, "x"])).toEqual({ docs: [], next: null, deleted: [taken] });
+    expect(from.engine.importer.page("_blobs", 0, 100, ["x"])).toEqual({ docs: [], next: null });
+
+    const to = setup();
+    to.engine.importer.begin({ tables: ["posts"] });
+    to.engine.importer.documents("posts", page.docs as never);
+    to.engine.importer.files(files as never, page.deleted);
+    expect(to.engine.importer.finish().missingFiles).toBeUndefined();
+    expect([to.deleted(), to.row(kept)]).toEqual([[waits, taken].sort(), { refcount: 1, state: "ready", zero: null }]);
+    to.run("posts:insert", { doc: { title: "c", cover: taken } });
+    expect(to.code(() => to.run("files:del", { id: taken }))).toBe("FileNotFound");
+  });
+
+  test("an import does not wait for the collector's turn of it, nor take a file that is here for deleted; with its bytes it is back", () => {
+    const t = setup();
+    const [id, kept] = [t.add(), t.add(B)];
+    t.run("posts:insert", { doc: { title: "a", cover: id, gallery: [kept] } });
+    const docs = t.engine.importer.page("posts", 0, 100).docs;
+    const files = t.engine.importer.page("_storage", 0, 100).docs;
+    t.run("files:del", { id });
+    const load = () => {
+      t.engine.importer.begin({ tables: ["posts"] });
+      t.engine.importer.documents("posts", docs as never);
+    };
+    load();
+    t.engine.importer.files([], [kept]);
+    expect([t.row(id), t.row(kept), t.deleted()]).toEqual([GONE, { refcount: 1, state: "ready", zero: null }, [id]]);
+    // In the middle of its turn.
+    const due = t.store.gcBegin(t.now.t);
+    expect(due.map((d) => d.id)).toEqual([id]);
+    load();
+    expect(t.engine.importer.finish().missingFiles).toBeUndefined();
+    expect(t.row(id)).toMatchObject({ state: "deleting", refcount: 0 });
+    t.store.gcFinish([id]);
+    expect(t.row(id)).toBeNull();
+    t.engine.importer.files(files as never);
+    t.engine.importer.finish();
+    expect([t.row(id), t.deleted(), t.read("files:see", { id })]).toEqual([{ refcount: 1, state: "ready", zero: null }, [], [true, "ready"]]);
+    for (const bad of [[""], [1], [null]]) expect(t.code(() => t.engine.importer.files([], bad as never))).toBe("ValidationError");
+  });
+
+  test("from Convex: ids of files that it had deleted already", () => {
+    const t = setup();
+    const id = makeConvexId(28, seededRandom(3));
+    t.engine.importer.begin({ foreignIds: { convex: { 10021: "posts" } }, tables: ["posts"] });
+    t.engine.importer.documents("posts", [{ _id: makeConvexId(10021, seededRandom(4)), _creationTime: 1, title: "a", cover: id }] as never);
+    t.engine.importer.files([], [id]);
+    expect(t.engine.importer.finish().missingFiles).toBeUndefined();
+    t.run("posts:insert", { doc: { title: "b", cover: id } });
+    expect(t.read("posts:covers")).toEqual([id, id]);
+  });
+});

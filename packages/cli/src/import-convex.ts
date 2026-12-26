@@ -549,6 +549,11 @@ export async function finishImport(admin: AdminClient, shard: string): Promise<s
   return `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${ids}${f.count > f.ids.length ? ", ..." : ""}): import again from a snapshot or an export that has their bytes`;
 }
 
+/** Tells `shard` of files that the source no longer has, whose ids its documents still hold: the shard does not lack them. (An older runtime does not listen, and says that it does.) */
+export async function sendDeleted(admin: AdminClient, shard: string, ids: readonly string[]): Promise<void> {
+  for (let i = 0; i < ids.length; i += 1000) await admin.call("POST", "/api/_ember/import/files", { shard, rows: [], deleted: ids.slice(i, i + 1000) });
+}
+
 /** What an import lacks at its end, in words, from the shards that said so; null: nothing. */
 export function importLacks(shards: readonly string[]): string | null {
   if (!shards.length) return null;
@@ -840,6 +845,14 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     }
 
     await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
+    const deleted = await deletedAtSource(snap, refs);
+    if (deleted.size) log(`${deleted.size} file(s) that documents name were deleted in Convex before the snapshot: the documents keep the ids, which name no file here either`);
+    if (!o.dryRun && admin && state) {
+      const of = new Map<string, string[]>();
+      for (const id of deleted) for (const shard of refs.get(id)!) of.set(shard, of.get(shard) ?? []).get(shard)!.push(id);
+      // (Not to a shard that no document was sent to: `--only`.)
+      for (const [shard, ids] of of) if (begun.has(shard) && !state.finished.includes(shard)) await sendDeleted(admin, shard, ids);
+    }
     report.shards = [...shards].sort();
     if (!o.dryRun && admin && state) {
       const lacking = new Set(state.again);
@@ -1003,6 +1016,13 @@ function storageTargets(config: ImportConfig, refs: Map<string, Set<string>>, do
   const s = config.route("_storage", doc);
   if (s && !SHARD_RE.test(s)) throw new Error(`import.config route: _storage ${doc._id} → ${JSON.stringify(s)} is not a shard name (kind:key)`);
   return s ? [s] : [];
+}
+
+/** What the documents name and the snapshot's list of files does not have. Without a list nobody knows. */
+async function deletedAtSource(snap: ConvexSnapshot, refs: ReadonlyMap<string, unknown>): Promise<Set<string>> {
+  const ids = new Set(snap.storage ? refs.keys() : []);
+  if (ids.size) for await (const text of snap.zip.lines(snap.storage!)) ids.delete((JSON.parse(text) as ImportDoc)._id);
+  return ids;
 }
 
 async function importFiles(

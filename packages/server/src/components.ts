@@ -36,7 +36,7 @@ import { cronFunctionName, cronList, type CronDef, type CronsExport } from "./cr
 import { rewriteComponentDue } from "./due.ts";
 import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
-import type { FileIds, UnreferencedFiles } from "./files.ts";
+import type { DeleteInUse, FileIds, UnreferencedFiles } from "./files.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
 import { appOrigins, type AppOrigins, type OriginsInput } from "./origins.ts";
 import { checkProjections, type ProjectionDefinition } from "./projection.ts";
@@ -458,17 +458,26 @@ export interface AppStorage {
    * any time: what "keep" has kept past its 24 hours stays after a change to "collect" too.
    */
   unreferenced?: UnreferencedFiles;
+  /**
+   * What `ctx.storage.delete(id)` does with a file that a `v.file()` field names. "refuse" (default): it throws `FileInUse`. "allow": it
+   * deletes the file, as in Convex: the documents keep the id, for which `getUrl`, `getMetadata` and `get` answer null from then on, and
+   * a second delete throws `FileNotFound`. `ember migrate convex` sets "allow". Only with `fileIds: "unique"`, where nobody else has
+   * got the id: an app that changes from "shared" has files whose id several owners may hold, and a delete takes such a file from each.
+   */
+  deleteInUse?: DeleteInUse;
 }
 
 function checkStorage(storage: unknown): Readonly<AppStorage> {
   if (storage === undefined) return Object.freeze({});
-  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3, fileIds?: \"shared\" | \"unique\", unreferenced?: \"collect\" | \"keep\" })");
-  for (const k of Object.keys(storage)) if (k !== "compactFormat" && k !== "fileIds" && k !== "unreferenced") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat, fileIds, unreferenced)`);
-  const { compactFormat: f, fileIds, unreferenced } = storage as AppStorage;
+  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3, fileIds?: \"shared\" | \"unique\", unreferenced?: \"collect\" | \"keep\", deleteInUse?: \"refuse\" | \"allow\" })");
+  for (const k of Object.keys(storage)) if (k !== "compactFormat" && k !== "fileIds" && k !== "unreferenced" && k !== "deleteInUse") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat, fileIds, unreferenced, deleteInUse)`);
+  const { compactFormat: f, fileIds, unreferenced, deleteInUse } = storage as AppStorage;
   if (f !== undefined && f !== 2 && f !== 3) throw new Error(`defineApp: storage.compactFormat must be 2 or 3 (got ${JSON.stringify(f) ?? String(f)})`);
   if (fileIds !== undefined && fileIds !== "shared" && fileIds !== "unique") throw new Error(`defineApp: storage.fileIds must be "shared" or "unique" (got ${JSON.stringify(fileIds) ?? String(fileIds)})`);
   if (unreferenced !== undefined && unreferenced !== "collect" && unreferenced !== "keep") throw new Error(`defineApp: storage.unreferenced must be "collect" or "keep" (got ${JSON.stringify(unreferenced) ?? String(unreferenced)})`);
-  return Object.freeze({ ...(f === undefined ? {} : { compactFormat: f }), ...(fileIds === undefined ? {} : { fileIds }), ...(unreferenced === undefined ? {} : { unreferenced }) });
+  if (deleteInUse !== undefined && deleteInUse !== "refuse" && deleteInUse !== "allow") throw new Error(`defineApp: storage.deleteInUse must be "refuse" or "allow" (got ${JSON.stringify(deleteInUse) ?? String(deleteInUse)})`);
+  if (deleteInUse === "allow" && fileIds !== "unique") throw new Error('defineApp: storage.deleteInUse "allow" needs storage.fileIds "unique": with "shared" (the default), whoever stores the same bytes gets the same id, and one delete would take the file from all of them');
+  return Object.freeze({ ...(f === undefined ? {} : { compactFormat: f }), ...(fileIds === undefined ? {} : { fileIds }), ...(unreferenced === undefined ? {} : { unreferenced }), ...(deleteInUse === undefined ? {} : { deleteInUse }) });
 }
 
 /**
@@ -479,7 +488,8 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
  * limits (`DEFAULT_LIMITS` otherwise; each function may set its own), at most `MAX_LIMITS`. `storage.compactFormat`: 2 makes
  * migrations create format 2 compact tables from now on (the rollback lever for format 3; default 3); `storage.fileIds`:
  * "unique" gives each stored file an id of its own, also for bytes that are there (default "shared"); `storage.unreferenced`:
- * "keep" leaves a file that no `v.file()` names until it is deleted (default "collect": it goes after 24 h). `channels`: the
+ * "keep" leaves a file that no `v.file()` names until it is deleted (default "collect": it goes after 24 h); `storage.deleteInUse`: "allow" lets `ctx.storage.delete` take a file
+ * that documents name (default "refuse": `FileInUse`). `channels`: the
  * ephemeral channels sockets may join (`{ "room:*": { authorize: (identity, { param, shard }) => boolean, payload?, state? } }`).
  * `onError`: called with each unhandled function error (`FunctionErrorReport`; not application errors, not refusals),
  * after the caller got its failure: an error tracker's hook (`sentryErrorReporter` of `@freecorps/ember-sentry`).

@@ -257,6 +257,7 @@ const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const FILE_RULE_WARNINGS: Record<keyof FileRules, string> = {
   fileIds: 'convexTest: the same bytes were stored twice, and each `store` gave an id of its own, as in Convex. In production the second gives the id of the first, until ember.config.ts has defineApp({ storage: { fileIds: "unique" } }).',
   unreferenced: 'convexTest: a file that no v.file() field names is still there a day later, as in Convex. In production it is deleted, until ember.config.ts has defineApp({ storage: { unreferenced: "keep" } }).',
+  deleteInUse: 'convexTest: `ctx.storage.delete` took a file that a document still names, or threw for one that is not there, as in Convex. In production it throws FileInUse for the first and nothing for the second, until ember.config.ts has defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } }).',
 };
 
 /** Of whatever `Date` is at the call. (Out here: made in a test's scope it would hold the test, `openTestAuth`.) */
@@ -465,6 +466,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const fileRules: FileRulesDefault = {
       fileIds: "unique",
       unreferenced: "keep",
+      deleteInUse: "allow",
       told: (rule) => {
         if (!warned.has(rule)) console.warn(FILE_RULE_WARNINGS[rule]);
         warned.add(rule);

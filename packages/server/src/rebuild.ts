@@ -6,7 +6,7 @@ import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { deletedUpTo, refsOf, shapeHasRefs } from "./blobs.ts";
-import { FILES_TABLE, IS_BLOB } from "./files.ts";
+import { FILES_TABLE, IS_BLOB, wasDeleted } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
@@ -169,7 +169,8 @@ const COUNTED = 10_000;
  * A body that is gone (`gone`: `goneUpTo`) keeps its count of 0 and its time, whoever names it: a delete of its object may be under way.
  * Without `gone`, it is what this database wrote down before each delete, and not the clock: after a transaction that was saved halfway a
  * document may name a body whose row says that nobody does, and a shard that has slept since then has deleted nothing.
- * `missing` (the end of an import) hears of the files that the schema's tables name and the shard does not have, if there are any: one that is gone is among them.
+ * `missing` (the end of an import) hears of the files that the schema's tables name and the shard does not have, if there are any: one that is gone is among them,
+ * and one that the app deleted is not.
  */
 export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: Introspection; gone?: number; missing?: (f: MissingFiles) => void } = {}): number {
   const { cur = introspect(driver), missing } = o;
@@ -203,6 +204,9 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
   flush();
   for (const table of keptTables(m, cur)) countKept(driver, table, cur.tables.get(table)!.columns);
   const now = Date.now();
+  const has = (table: string) => rows(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).length > 0;
+  /** (`FileStore.delete` with `deleteInUse: "allow"`: whoever names it, its count stays 0.) */
+  const deleted = has("_files_deleted") ? wasDeleted : () => "0";
   const counted = `(SELECT "n" FROM ${COUNTS} AS c WHERE c."id" = ${q(FILES_TABLE)}."id")`;
   for (let after = ""; ; ) {
     const upTo = rows(`SELECT max("id") AS "id" FROM (SELECT "id" FROM ${q(FILES_TABLE)} WHERE "id" > ? ORDER BY "id" LIMIT ${COUNTED})`, after)[0]!.id;
@@ -210,19 +214,19 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
     // Rows that lose every reference here start the GC grace period; files never referenced stay kept.
     driver.exec(
       `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 OR ${IS_BLOB} AND "zero_since" IS NULL THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
-        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL) OR (${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NULL)) AND NOT (${GONE})`,
+        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL) OR (${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NULL)) AND NOT (${GONE}) AND NOT ${deleted(`${q(FILES_TABLE)}."id"`)}`,
       now, after, upTo,
     );
     after = upTo;
   }
   // Files stored with `collect` (`CollectFile`): one that a document names has ended its "abandoned"; one that none names waits for the collector, also after an import, which keeps the others.
-  if (rows(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_files_collect'`).length) {
+  if (has("_files_collect")) {
     driver.exec(`DELETE FROM "_files_collect" WHERE "until_named" = 1 AND EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = "_files_collect"."id" AND f."refcount" > 0)`);
     driver.exec(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ? WHERE "id" IN (SELECT "id" FROM "_files_collect") AND "refcount" = 0 AND "zero_since" IS NULL AND "state" = 'ready'`, now);
   }
   const n = Number(rows(`SELECT count(*) AS n FROM ${COUNTS}`)[0]!.n);
   if (missing) {
-    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id" AND NOT (${GONE}))`;
+    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id" AND NOT (${GONE})) AND NOT ${deleted(`c."id"`)}`;
     const count = Number(rows(`SELECT count(*) AS n ${gone}`)[0]!.n);
     if (count) missing({ count, ids: rows(`SELECT c."id" AS "id" ${gone} ORDER BY c."id" LIMIT ${MISSING_IDS}`).map((r) => String(r.id)) });
   }

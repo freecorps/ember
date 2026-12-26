@@ -46,7 +46,7 @@ const replicas = [
  * paused in between, a commit that throws). A `vault` table (#203) holds `E2eeFileRef`s: `doc` (a reference only),
  * `either` (a bare `v.file()` or a reference) and `plain` (a bare `v.file()`).
  */
-export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean | "no-settle"; storage?: { unreferenced?: "keep"; fileIds?: "unique" }; noCleanup?: () => boolean } = {}) {
+export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean | "no-settle"; storage?: { unreferenced?: "keep"; fileIds?: "unique"; deleteInUse?: "allow" | "refuse" }; noCleanup?: () => boolean } = {}) {
   const app = defineApp(o.storage ? { storage: o.storage } : {}).use(e2eeComponent).use(workpool, { name: "pool" });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi; pool: never };
   const e2ee = new E2ee(components.e2ee);
