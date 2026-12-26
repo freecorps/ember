@@ -863,6 +863,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       record(r.usage);
       logChanges(shard, r.changes);
       queue(shard, r.scheduled, r.cancelled);
+      // The shard's alarm: the object of a file that the mutation deleted goes at once.
+      if (r.files) collect(shard);
       return r.value;
     };
     /** Before anything runs in `global:main`: the tables of its projections, as `ctx.directory.projection` is brought up to date. */

@@ -907,13 +907,18 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   can ignore a list change, which is no weaker than what it already can do (it serves the pages and says when the
   table is done). `decrypt` drops the item's grants. The files a batch wrote for a document it did not commit (a
   `decrypt`'s plaintext copies included) are deleted again, best effort, through `deleteFile` (export it: without
-  it the copies wait for the store's ordinary GC). A delete that succeeds marks an unreferenced file for the GC's
+  it the copies wait for the store's ordinary GC, which takes them also in an app with `storage: { unreferenced: "keep" }`). A delete that succeeds marks an unreferenced file for the GC's
   next sweep, it does not remove it from R2 there and then; the store refuses one any document references, and the
   run waits at most `cleanupTimeoutMs` (15 s) for the cleanup, never letting a hung request hold up the batch's
   outcome (a failed batch still fails with its own error). The server-side `encrypt` does the same with the sealed
   objects its step stored, bounded and best effort: for a document whose write was not committed (a conflict, a
   refusal, a step that failed) it asks the store to delete them (`CLEANUP_TIMEOUT_MS`); a delete that fails or times
   out leaves the object to the store's ordinary GC, and one that succeeds marks it for the GC's next sweep.
+- **The files that a migration replaces** are deleted by the write that replaces them, also in an app with
+  `storage: { unreferenced: "keep" }`, and the job is `done` only once their bytes are gone from the storage. Until then
+  it is `running` and says that it waits. A file that another document names, or whose bytes another file has, stays:
+  the job counts those (`filesHeld`) and names some (`heldFiles`). The bytes go at once, so a point-in-time restore to
+  before the migration has the documents without them.
 - **Files: `EMBERF2` where the schema holds an `E2eeFileRef`.** Both runners read each blob's format from its header
   (`sealedFileFormat`). A reference (`e2eeFileRefValidator`, alone or in a union with `v.file()`; an object adding fields of its own is one
   too, its other fields kept and walked) is written as

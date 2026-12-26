@@ -116,6 +116,8 @@ describe("ctx.storage in actions and HTTP actions", () => {
       args: { size: v.number(), sha256: v.string() },
       handler: async (ctx, { size, sha256 }) => ctx.storage.generateUploadUrl({ contentType: "text/plain", size, sha256 }),
     }),
+    drop: mutation({ args: { id: v.string(), sha256: v.string() }, handler: (ctx, { id, sha256 }) => (ctx.storage.delete(id), ctx.storage.stored(sha256)) }),
+    left: mutation({ args: { sha256: v.string() }, handler: (ctx, { sha256 }) => ctx.storage.stored(sha256) }),
     ticket: mutation({ args: { sha256: v.string() }, handler: (ctx, { sha256 }) => ctx.storage.generateUploadUrl({ sha256 }).storageId }),
     uploadBare: action({ handler: async (ctx) => ctx.storage.generateUploadUrl() }),
     attach: mutation({ args: { name: v.string(), file: v.file() }, handler: (ctx, a) => ctx.db.insert("docs", a) }),
@@ -174,6 +176,15 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.meta, { id })).toBeNull();
     expect(await t.action(api.files.read, { id })).toBeNull();
     expect(await t.action(api.files.meta, { id: "nope" })).toBeNull();
+  });
+
+  it("a file that a mutation deletes is gone with its object once the mutation is over, as by the shard's alarm", async () => {
+    const t = emberTest({ schema, modules: { files } });
+    const id = await t.action(api.files.store, { text: "bytes" });
+    const sha256 = (await t.action(api.files.meta, { id }))!.sha256!;
+    expect(await t.mutation(api.files.left, { sha256 })).toBe("kept");
+    expect(await t.mutation(api.files.drop, { id, sha256 })).toBe("deleted");
+    expect(await t.mutation(api.files.left, { sha256 })).toBeNull();
   });
 
   it.each(["emberTest", "convexTest"])("open: parts of a file, with the runtime's answers (%s)", async (harness) => {

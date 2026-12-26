@@ -3,7 +3,7 @@
 // deployment without Convex. Layout:
 //   ember-export.json                                  { format: "ember-export", version, project, createdAt, shards: [...] }
 //   shards/<base64url(shard)>/<table>/documents.jsonl   one document per line (tagged JSON: bigint, bytes)
-//   shards/<base64url(shard)>/_storage/documents.jsonl  `_files` rows { id, sha256, size, contentType, createdAt }
+//   shards/<base64url(shard)>/_storage/documents.jsonl  `_files` rows { id, sha256, size, contentType, createdAt, collect? }
 //   files/<sha256>                                     bytes, once per content
 //   shards/<base64url(shard)>/_blobs/documents.jsonl    bodies of `v.blob()` fields { id, size, text, table, createdAt }, a small one's `bytes` too
 //   blobs/<base64url(shard)>/<id>                       the bytes of the others

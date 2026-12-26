@@ -215,6 +215,11 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
     );
     after = upTo;
   }
+  // Files stored with `collect` (`CollectFile`): one that a document names has ended its "abandoned"; one that none names waits for the collector, also after an import, which keeps the others.
+  if (rows(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_files_collect'`).length) {
+    driver.exec(`DELETE FROM "_files_collect" WHERE "until_named" = 1 AND EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = "_files_collect"."id" AND f."refcount" > 0)`);
+    driver.exec(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ? WHERE "id" IN (SELECT "id" FROM "_files_collect") AND "refcount" = 0 AND "zero_since" IS NULL AND "state" = 'ready'`, now);
+  }
   const n = Number(rows(`SELECT count(*) AS n FROM ${COUNTS}`)[0]!.n);
   if (missing) {
     const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id" AND NOT (${GONE}))`;

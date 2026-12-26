@@ -189,6 +189,17 @@ describe("ember e2ee", () => {
       expect((await status([job({ state: "running", lastError: "waiting: x" })], () => Response.json(usage()))).lines[0]).toMatch(/  note: waiting: x$/);
     });
 
+    it("`status` says the files that a job replaced, and those whose bytes stay", async () => {
+      const says = async (x: Partial<E2eeJob>) => (await status([job(x)], () => Response.json(usage()))).lines.slice(1).map((l) => l.trim());
+      expect(await says({ filesReplaced: 1204 })).toEqual(["1,204 clear files were replaced, and their bytes are deleted from the storage."]);
+      expect(await says({ state: "running", filesReplaced: 2, direction: "rekey" })).toEqual(["2 old files were replaced: the job is done once their bytes are deleted from the storage."]);
+      expect(await says({ filesReplaced: 9, filesHeld: 3, heldFiles: ["f1", "f2"] })).toEqual([
+        "9 clear files were replaced.",
+        "3 of the clear files are still in the storage, as another file, or another document, has the same bytes: they stay until that one is deleted, or migrated as well (f1, f2, ...).",
+      ]);
+      expect(await says({ filesReplaced: 0 })).toEqual([]);
+    });
+
     it("a shard that does not say them: \"not known\", never \"done\" alone; --json has the dates, or null and why", async () => {
       const no = { deletedFrom: null, restorableUntil: null, urlsUntil: null };
       const old = usage();
