@@ -276,6 +276,7 @@ describe("leaves to a person", () => {
     ["another setting of Convex's", `const key = process.env.CONVEX_DEPLOY_KEY;`, "1 review env", false],
     ["an id by its pattern", `const noteId = z.string().regex(/^[a-z0-9]{32}$/);`, "1 review id-pattern", false],
     ["an id by its length", `if (params.noteId.length !== 32) notFound();`, "1 review id-pattern", false],
+    ["an id by a pattern that takes too long to try", String.raw`const isValidId = (s) => /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/.test(s);`, "1 review id-pattern", false],
     ["an error by its name", `if (e.name === "ConvexError") show(e.data);`, "1 manual error-text", false],
     ["an error by its text", `const m = e.message.replace(/^\\[CONVEX .*\\] /, "");`, "1 manual error-text", false],
     ["an upload", `const url = await convex.mutation(api.files.makeUrl);`, "1 manual upload", false],
@@ -294,6 +295,13 @@ describe("leaves to a person", () => {
     expect(x.items).toEqual(["2 review address", "3 review address", "4 review env"]);
     // By a name of the app's own: nothing else says it.
     expect(one(`import { ConvexReactClient } from "convex/react";\nnew ConvexReactClient(CONVEX_URL);\n`).items).toEqual(["2 review address"]);
+  });
+
+  test("a pattern of something else than an id is not tried on one: it could take minutes", () => {
+    const email = String.raw`/^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/`;
+    const from = performance.now();
+    expect(one(`const EMAIL = ${email};\nexport const emailSchema = z.string().regex(${email});\nexport const ok = (s) => EMAIL.test(s);`).items).toEqual([]);
+    expect(performance.now() - from).toBeLessThan(10_000);
   });
 
   test("a constant with Convex in its name is no setting", () => {

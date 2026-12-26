@@ -122,6 +122,10 @@ describe("a call at the place of a Promise", () => {
     expect(messages[0]).toContain("write `(async () => ...)()` around it");
   });
 
+  it("the name that it gives is one that the test does not have", () => {
+    lines([["const given = 1, given_ = 2;\nawait quote(ctx, await seed(t, given)).catch(f);", "const given = 1, given_ = 2;\nawait (async (given__) => quote(ctx, given__))(await seed(t, given)).catch(f);"]]);
+  });
+
   it("a name that hides the import is no function of the app; a statement without a semicolon before it stays one", () => {
     lines([
       ["function f(total: any) { return total(ctx).catch(g); }"],
@@ -217,10 +221,11 @@ describe("mocks of functions that became synchronous", () => {
   });
 
   it("one that cannot give its value at once is an item, and stays; so is one of a function that says neither", () => {
-    const text = 'vi.spyOn(prices, "total").mockImplementation(async () => { await gate; return 1; });\nvi.spyOn(prices, "total").mockReturnValue(new Promise(() => {}));\nvi.spyOn(prices, "total").mockImplementation(async () => fetch(url));\nvi.spyOn(prices, "via").mockResolvedValue("x");\n';
+    const text = 'vi.spyOn(prices, "total").mockImplementation(async () => { await gate; return 1; });\nvi.spyOn(prices, "total").mockReturnValue(new Promise(() => {}));\nvi.spyOn(prices, "total").mockImplementation(async () => fetch(url));\nvi.spyOn(prices, "via").mockResolvedValue("x");\nvi.spyOn(prices, "via").mockImplementation(async () => "x");\nvi.spyOn(prices, "total").mockImplementation(async () => { for await (const x of rows) use(x); return 1; });\n';
     const { out, items, messages } = one(text);
-    expect([out, items]).toEqual([text, ["1 manual test-mock", "2 manual test-mock", "3 manual test-mock", "4 review test-mock"]]);
+    expect([out, items]).toEqual([text, ["1 manual test-mock", "2 manual test-mock", "3 manual test-mock", "4 review test-mock", "5 review test-mock", "6 manual test-mock"]]);
     expect(messages[0]).toContain("it awaits `gate`");
+    expect(messages[5]).toContain("it awaits `rows`");
   });
 });
 

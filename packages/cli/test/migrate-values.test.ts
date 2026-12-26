@@ -151,6 +151,7 @@ describe("code that knows what an id looks like", () => {
       `${z}export const body = z.object({ name: z.string(), noteId: z.string().length(32) });`,
       `${z}export const body = z.object({ noteId: z.string().trim().min(20).max(34).optional() });`,
       "export const ok = (id: string) => id.length === 32;",
+      `${z}export const key = z.string().trim().regex(/^[a-z0-9]{32}$/);`,
       "export const ok = (a: any) => { if (a.noteId.length !== 32) throw new Error(); };",
       "export const parts = (key: string) => { const [orgId, userId] = key.split(\"_\"); return { orgId, userId }; };",
       "export const isTemp = (id: string) => id.includes(\"_\");",
@@ -160,6 +161,30 @@ describe("code that knows what an id looks like", () => {
     expect(items(typed, { "_generated/dataModel.d.ts": 'export type Id<T extends string> = string & { __tableName: T };\n' })).toHaveLength(1);
     expect(items("export const SHAPE = /^[a-z0-9]+$/;", { "b.ts": 'import { SHAPE } from "./a";\nexport const ok = (noteId: string) => SHAPE.test(noteId);\n' })).toEqual(["a.ts:1 review"]);
   });
+
+  // Each more character without `@` takes it twice as long: minutes for one id.
+  const EMAIL = String.raw`/^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/`;
+  it("a pattern that takes years for a text is run only where it is asked of an id, and stopped there: the item says so", () => {
+    const z = "declare const z: any;\n";
+    for (const text of [
+      `export const EMAIL = ${EMAIL};\nexport const ok = (s: string) => EMAIL.test(s);`,
+      `${z}export const emailSchema = z.string().regex(${EMAIL});`,
+      `${z}export const body = z.object({ id: z.string(), email: z.string().min(3).max(200).regex(${EMAIL}) });`,
+    ]) {
+      const from = performance.now();
+      expect(items(text), text).toEqual([]);
+      expect(performance.now() - from).toBeLessThan(10_000);
+    }
+    const slow = [EMAIL, "/^(a|\\w|\\w\\w)*!$/", `/^${"\\w*".repeat(12)}!$/`, `/^(?:${"\\w?\\w?"}){40}!$/`];
+    for (const re of slow) {
+      for (const text of [`export const isValidId = (s: string) => ${re}.test(s);`, `${z}export const idSchema = z.string().max(64).regex(${re});`]) {
+        const from = performance.now();
+        const found = convert({ "a.ts": `${text}\n` }).r.findings.filter((f) => f.code === "id-pattern");
+        expect(found.map((f) => [f.severity, f.message.includes("was not tried here")]), text).toEqual([["review", true]]);
+        expect(performance.now() - from).toBeLessThan(10_000);
+      }
+    }
+  }, 60_000);
 
   it("has none where Ember's ids get the same answer, and for what is no id", () => {
     for (const text of [

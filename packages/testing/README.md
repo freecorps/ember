@@ -193,9 +193,14 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   error, and so are those two calls while a command waits; what a command may be named by is still what the `ember.shards`
   of the suite's `ember/auth.config.ts` allows, and with no such file among the modules `ctx.authCommands` is an error too.
 - `finishAllScheduledFunctions` ends with the rows of `.replicated()` tables in every shard of the test.
-- `transactionLimits: true` and `false` are accepted, and change nothing: Ember's limits always hold, the app's
-  (`defineApp({ limits })`) or the option `limits`.
-- Not supported, each with an error that says what to do: `transactionLimits` with limits of its own (use `limits`), `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or
+- `transactionLimits`: `true`, `false` and `{}` change nothing, as Ember's limits always hold: the app's
+  (`defineApp({ limits })`), or the option `limits`. With values, `documentsRead`, `bytesRead` and `bytesWritten` are the app's
+  limits in that test, for the error (`TooManyDocumentsRead`, …) and for `ctx.meta.getTransactionMetrics()`; a function's own
+  `limits` go before them, as they do before the app's. `rowsRead` is then at least four times `documentsRead`, so that it does not
+  stop the test first, and a value above `MAX_LIMITS` is that ceiling. Convex's other names (`databaseQueries`, `documentsWritten`,
+  `functionsScheduled`, `scheduledFunctionArgsBytes`, and those of files) check nothing, since Ember has no such limit in
+  production either: one warning names them. Another name is an error. Ember's own (`rowsWritten`) may be given too.
+- Not supported, each with an error that says what to do: `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or
   without modules when a function of the app is called (Convex's finds the `convex/` folder by itself).
 - Options: `defaultShard`, `env`, and as `emberTest`: `app` (the `ember.config.ts` default export, when the modules do
   not have that file or the test wants another; its `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).

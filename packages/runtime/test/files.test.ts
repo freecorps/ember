@@ -223,6 +223,28 @@ describe("files: several files of one object", () => {
     }
   });
 
+  it("deleteInUse allow: what a nested query read of a file is asked again after a delete, with nobody subscribed", async () => {
+    const shard = "org:in-use-unwatched";
+    try {
+      setEmberConfig({ ...config, app: allow } as never);
+      const id = await storage(shard).store(enc.encode("read by nobody"));
+      await mutate(shard, "files:add", { title: "cat", file: id });
+      const c = await connect(shard);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "files:nestedMeta", args: { id, who: "a" } });
+      expect(await c.waitFor(is("snap", (m) => m.qid === 1))).toMatchObject({ value: { state: "ready" } });
+      c.send({ t: "unsub", qid: 1 });
+      await expect.poll(async () => (await shardStub(shard).inspect()).queries).toBe(0);
+      // No document changes, so the shard's version is the same, for which the nested answer was kept.
+      await storage(shard).delete(id);
+      c.send({ t: "sub", qid: 2, fn: "files:nestedMeta", args: { id, who: "b" } });
+      expect(await c.waitFor(is("snap", (m) => m.qid === 2))).toMatchObject({ value: null });
+      c.close();
+    } finally {
+      setEmberConfig(config);
+    }
+  });
+
   it("deleteInUse allow: a file that a document names goes at once for everyone, those who wait on a subscription included", async () => {
     const shard = "org:in-use";
     const stub = shardStub(shard);

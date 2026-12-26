@@ -5,6 +5,7 @@
 // Each pattern is tried on ids of both: it has an item where all of Convex's get one answer and one of Ember's gets another. That alone says
 // little (`/^[a-z0-9-]+$/` is what a slug is), so what is checked has to be called an id (`noteId`, `idSchema`, `isValidId`) or be one by
 // its type. A class of all letters and digits with `{32}` is enough by itself: nothing else is written so often in that way.
+import { Script } from "node:vm";
 import ts from "typescript";
 import { keyOf, skipOuter } from "./analyze.ts";
 
@@ -30,14 +31,29 @@ const FIX = "Leave the check to the validator of the function that is called (`v
 /** Whether a name says that it is an id: `noteId`, `ids`, `ID_PATTERN`, `isValidId`; not `valid`, `width`, `uuid`. */
 export const saysId = (name: string): boolean => name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").split(/[^A-Za-z]+/).some((w) => /^ids?$/i.test(w));
 
-/** All of Convex's get one answer, and one of Ember's another. */
-function differs(takes: (id: string) => boolean): boolean {
-  try {
-    const first = takes(CONVEX[0]!);
-    return CONVEX.every((x) => takes(x) === first) && EMBER.some((x) => takes(x) !== first);
-  } catch {
-    return false; // (`new RegExp` of a text that is none, or with flags that this Node lacks)
+const IDS = [...CONVEX, ...EMBER];
+/** All of Convex's get one answer, and one of Ember's another. `takes`: the answer for each of `IDS`. */
+const differs = (takes: readonly boolean[]): boolean => takes.slice(0, CONVEX.length).every((x) => x === takes[0]) && takes.some((x) => x !== takes[0]);
+const each = (takes: (id: string) => boolean): boolean[] => IDS.map(takes);
+
+// A pattern of the app may take years for a text that it does not fit (`/^(\w+)*@/` tries each way to cut it). No look at how it is written
+// tells them all, so each is run once, in a context whose timeout stops a pattern too, and only where it is asked of an id.
+const ASK = new Script("ids.map((id) => (new RegExp(source, flags).test(id) ? 1 : 0)).join('')");
+const LONGEST_MS = 1000;
+const asked = new Map<string, boolean[] | undefined>();
+/** What `re` says of each of `IDS`; undefined: it does not come to an end in time. */
+function answers(re: RegExp): boolean[] | undefined {
+  const key = String(re);
+  if (!asked.has(key)) {
+    let said: boolean[] | undefined;
+    try {
+      said = [...(ASK.runInNewContext({ ids: IDS, source: re.source, flags: re.flags }, { timeout: LONGEST_MS }) as string)].map((x) => x === "1");
+    } catch {
+      // (Stopped.)
+    }
+    asked.set(key, said);
   }
+  return asked.get(key);
 }
 
 /** The regular expression that `e` is, written there: `/…/`, `new RegExp("…", "i")`. */
@@ -59,7 +75,7 @@ function patternOf(e: ts.Expression): RegExp | undefined {
 /** `[a-z0-9]{32}`, wherever it is in the pattern: a path that has an id, `/^\/notes\/([a-z0-9]{32})$/`. */
 function hasConvexId(source: string): boolean {
   for (const m of source.matchAll(/\[([^\]^]+)\]\{(?:31|32)(?:,\d*)?\}|\\w\{32\}/g)) {
-    if (m[1] !== undefined && differs((id) => new RegExp(`^[${m[1]}]+$`).test(id))) return true;
+    if (m[1] !== undefined && differs(each((id) => new RegExp(`^[${m[1]}]+$`).test(id)))) return true;
   }
   return false;
 }
@@ -131,18 +147,23 @@ export function idPatterns(sf: ts.SourceFile, known: Known = {}): IdPattern[] {
     const uses = known.usesOf?.(name) ?? usesHere(sf, name);
     return uses.some((u) => isAsked(u));
   };
-  const find = (node: ts.Node, message: string) => out.push({ node, message });
+  const find = (node: ts.Node, message: string): void => void out.push({ node, message });
+  const slow = (n: ts.Node) => find(n, `${quiet(n)} is asked of an id, and was not tried here: it takes more than ${LONGEST_MS / 1000} s to refuse one (a repeat in a repeat, as \`(\\w+)*\`). See whether it takes Ember's. ${SHAPE}. ${FIX}`);
   const visit = (n: ts.Node): void => {
     // `z.string().min(10).max(64).regex(/…/)`: all that it asks, together.
     const chain = ts.isCallExpression(n) ? textChain(n) : undefined;
-    if (chain) {
-      if (differs((id) => chain.every((f) => f(id))) && isNamedId(n)) find(n, `${quiet(n)} takes every id of Convex and refuses Ember's. ${SHAPE}. ${FIX}`);
-      return;
+    if (chain && isNamedId(n)) {
+      const all = chain.map((f) => f());
+      if (all.includes(undefined)) return slow(n);
+      if (differs(IDS.map((_, i) => all.every((x) => x![i])))) return find(n, `${quiet(n)} takes every id of Convex and refuses Ember's. ${SHAPE}. ${FIX}`);
     }
     if (ts.isExpression(n)) {
       const re = patternOf(n);
       if (re) {
-        if ((differs((id) => re.test(id)) && (isAsked(n) || isAskedByName(n))) || hasConvexId(re.source)) find(n, `${quiet(n)} tells an id of Convex from another text, and is wrong about Ember's. ${SHAPE}. ${FIX}`);
+        const isShape = hasConvexId(re.source);
+        const said = !isShape && (isAsked(n) || isAskedByName(n)) ? answers(re) : [];
+        if (!said) slow(n);
+        else if (isShape || differs(said)) find(n, `${quiet(n)} tells an id of Convex from another text, and is wrong about Ember's. ${SHAPE}. ${FIX}`);
         return;
       }
     }
@@ -150,7 +171,7 @@ export function idPatterns(sf: ts.SourceFile, known: Known = {}): IdPattern[] {
       const by = COMPARES.get(n.operatorToken.kind);
       const [l, r] = [skipOuter(n.left), skipOuter(n.right)];
       const of = ts.isPropertyAccessExpression(l) && l.name.text === "length" && ts.isNumericLiteral(r) ? l : undefined;
-      if (by && of && differs((id) => by(id.length, Number((r as ts.NumericLiteral).text))) && isId(of.expression)) find(n, `${quiet(n)} counts the characters of an id. ${SHAPE}, so its length depends on the table. ${FIX}`);
+      if (by && of && differs(each((id) => by(id.length, Number((r as ts.NumericLiteral).text)))) && isId(of.expression)) find(n, `${quiet(n)} counts the characters of an id. ${SHAPE}, so its length depends on the table. ${FIX}`);
     }
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && CUTS.has(n.expression.name.text) && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0]) && n.arguments[0].text === "_") {
       const to = n.parent && ts.isVariableDeclaration(n.parent) ? n.parent.name : undefined;
@@ -164,8 +185,8 @@ export function idPatterns(sf: ts.SourceFile, known: Known = {}): IdPattern[] {
 }
 
 /** What `z.string()…` asks of a text, by the calls that are read here; undefined: it is no such chain, or asks nothing of the kind. */
-function textChain(n: ts.CallExpression): Array<(id: string) => boolean> | undefined {
-  const asks: Array<(id: string) => boolean> = [];
+function textChain(n: ts.CallExpression): Array<() => boolean[] | undefined> | undefined {
+  const asks: Array<() => boolean[] | undefined> = [];
   let e: ts.Expression = n;
   while (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
     const [name, arg] = [e.expression.name.text, e.arguments[0] && skipOuter(e.arguments[0])];
@@ -174,8 +195,8 @@ function textChain(n: ts.CallExpression): Array<(id: string) => boolean> | undef
     const num = arg && ts.isNumericLiteral(arg) ? Number(arg.text) : undefined;
     const by = NUMBER.get(name);
     const re = name === "regex" && arg ? patternOf(arg) : undefined;
-    if (by && num !== undefined) asks.push((id) => by(id.length, num));
-    else if (re) asks.push((id) => re.test(id));
+    if (by && num !== undefined) asks.push(() => each((id) => by(id.length, num)));
+    else if (re) asks.push(() => answers(re));
     e = skipOuter(on);
   }
   return undefined;
