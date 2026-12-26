@@ -118,6 +118,7 @@ export interface Asked {
 export function isOwn(a: Analysis, keys: Keys, asked: readonly Asked[], x: Actor): boolean {
   return new OneLoad(a, keys, x, true).isOwn(asked);
 }
+const one = <T,>(x: T | undefined): T[] | undefined => x && [x];
 /** What the call `c` leaves out of what `f` takes, as text: two calls that leave out the same are one for `isOwn`. Undefined: nothing that is seen. */
 export function leftOut(f: FnNode, c: ts.CallExpression): string | undefined {
   const all = paramsOf(f).map((_, i) => {
@@ -146,6 +147,8 @@ export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], lo
 const hasThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || !!ts.forEachChild(n, hasThis);
 /** `.ripe` of `.palate.ripe`, after `palate`; undefined: it is not there. */
 const after = (path: string, name: string): string | undefined => (path === `.${name}` || path.startsWith(`.${name}.`) ? path.slice(name.length + 1) : undefined);
+/** On a path: each element of a list. (No name of a member that is an identifier.) */
+const ITEM = ".[*]";
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 /** A question that is still open; `isAsked`: something has gone by its answer. */
 interface Open {
@@ -522,6 +525,7 @@ class OneLoad {
     if (ts.isExpressionStatement(p) || ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
     if (ts.isAwaitExpression(p)) return this.isLet(p, path);
     if (this.isBeside(x, path)) return true;
+    if (path.startsWith(ITEM) && !ts.isVariableDeclaration(p)) return this.isLetEach(x, path);
     if (ts.isPropertyAccessExpression(p) && p.expression === x) {
       const rest = this.isMember(p) ? after(path, p.name.text) : undefined;
       return rest !== undefined && this.isLet(p, rest);
@@ -541,7 +545,8 @@ class OneLoad {
       return this.a.oneRun.endsOf(f).every(({ at, call }) => {
         if (call && !this.isOfApp && !this.isRun(at)) return true;
         const c = outerOf(at).parent;
-        return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c, path);
+        if (!call || !ts.isCallExpression(c)) return false;
+        return c.expression === outerOf(at) ? this.isLet(c, path) : !!path && c.arguments[0] === outerOf(at) && this.isMapped(c) && this.isLet(c, `${ITEM}${path}`);
       });
     }
     if (!ts.isCallExpression(p)) return false;
@@ -551,12 +556,27 @@ class OneLoad {
     // (`await stream(…).filterWith(isFree).take(3)`)
     if (!path && this.a.checker.getTypeAtLocation(x).getCallSignatures().length && this.a.handedOut.to(x)?.isDone) return true;
     const i = p.arguments.indexOf(x as ts.Expression);
-    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
+    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : (this.a.callers.records.calledAt(p.expression) ?? one(this.a.ofPackage(p.expression)));
     return !!fns?.length && fns.every((f) => {
       const d = paramsOf(f)[i];
       if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
       return !d || this.isLetName(d, d.name, path);
     });
+  }
+  /**
+   * Of a list whose elements have it: `const ready = await Promise.all(rows.map(async (row) => ({ row, how: { palate } })))`, of which
+   * only the length is asked, or each is given to a function that is written there, `ready.map((x) => tasteOf(ctx, x.how))`.
+   */
+  private isLetEach(x: ts.Node, path: string): boolean {
+    const p = x.parent;
+    if (ts.isCallExpression(p)) return p.arguments[0] === x && this.a.callers.records.isAll(p) && this.isLet(p, path);
+    if (!ts.isPropertyAccessExpression(p) || p.expression !== x) return false;
+    if (p.name.text === "length") return !this.a.inProjectDecl(p.name as ts.Identifier);
+    const c = outerOf(p).parent;
+    const f = ts.isCallExpression(c) && c.expression === outerOf(p) && this.isMapped(c) ? skipOuter(c.arguments[0]!) : undefined;
+    if (!f || !isFnNode(f) || f.asteriskToken || usesArguments(f) || paramsOf(f).length > 2 || paramsOf(f).some((q) => q.dotDotDotToken)) return false;
+    const d = paramsOf(f)[0];
+    return !d || this.isLetName(d, d.name, path.slice(ITEM.length));
   }
   /** Whether no method of a literal speaks of the literal as `this`: `{ ripe, self() { return this; } }` lets it out by another member. */
   private isWithoutThis(x: ts.ObjectLiteralExpression): boolean {
@@ -598,6 +618,12 @@ class OneLoad {
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
     if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && to(x.expression, `.${x.name.text}${path}`);
     if (ts.isObjectLiteralExpression(x)) return !!path && !!this.sourcesAt(x, path)?.every((y) => to(y.e, y.path));
+    if (ts.isCallExpression(x) && path.startsWith(ITEM)) {
+      if (this.a.callers.records.isAll(x)) return to(x.arguments[0]!);
+      const f = this.isMapped(x) ? skipOuter(x.arguments[0]!) : undefined;
+      const all = f && isFnNode(f) && !f.asteriskToken ? this.a.returnsOf(f) : [];
+      return all.length > 0 && all.every((y) => !!y && to(y, path.slice(ITEM.length)));
+    }
     if (ts.isCallExpression(x)) {
       const f = this.a.functionOf(x.expression);
       const all = f && !f.asteriskToken && !this.a.callers.isRegistered(f) ? this.a.returnsOf(f) : [];
@@ -616,11 +642,13 @@ class OneLoad {
     if (f.body === this.by.at ? !this.by.by || !this.isLeftOut(of, f, this.by.by, at) : !this.isActive(f)) return false;
     const i = paramsOf(f).indexOf(of);
     const ends = this.a.oneRun.endsOf(f);
-    // (Who calls it but itself?)
-    if (f.body !== this.by.at && ends.every((y) => isIn(y.at, f) || !this.isRun(y.at))) return false;
+    // (Who calls it but itself? A callback is where it is written.)
+    if (f.body !== this.by.at && ends.every((y) => (y.at !== f && isIn(y.at, f)) || !this.isRun(y.at))) return false;
     return ends.every((y) => {
       if (!this.isRun(y.at)) return true;
       const c = outerOf(y.at).parent;
+      // (`ready.map((x) => …)`: each of the list.)
+      if (y.call && !i && ts.isCallExpression(c) && c.arguments[0] === outerOf(y.at) && this.isMapped(c)) return to((skipOuter(c.expression) as ts.PropertyAccessExpression).expression, `${ITEM}${at}`);
       if (!y.call || !ts.isCallExpression(c) || c.expression !== outerOf(y.at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
       return !c.arguments[i] || to(c.arguments[i]!, at);
     });
