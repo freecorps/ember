@@ -1,58 +1,27 @@
 // The tests of the functions (#242): `ember migrate convex` converts those in the functions folder, and `ember migrate
 // convex-client` those beside it. The gym (fixtures/convex-gym) is a suite that passes on `convex-test` 0.0.76 as it is; here
 // it is converted, and passes on Ember with nothing changed but what it imports, loads and installs.
-import { execFile, execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { migrateClient } from "../src/migrate-client/index.ts";
 import { migrateConvex, type MigrateResult, verifyMigration } from "../src/migrate/index.ts";
 import { COMPONENT_ENTRIES } from "../src/migrate/component-entries.ts";
 import { exportsOf, testFiles, testPackage } from "../src/migrate/test-files.ts";
 import { TMP } from "./helpers.ts";
+import { COMPILER, PROJECT, put, REPO, runSuite, typeErrors } from "./suites.ts";
 
 const root = join(TMP, `migrate-tests-${process.pid}`);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
-const REPO = fileURLToPath(new URL("../../..", import.meta.url));
-const COMPILER: ts.CompilerOptions = { customConditions: ["@freecorps/ember-source"], types: ["node"] };
-/** `vite/client`, as far as a test names it (Vite is no dependency of this package). */
-const VITE = "interface ImportMeta { glob(pattern: string | string[]): Record<string, () => Promise<unknown>> }\n";
 
-const put = (dir: string, files: Record<string, string>) => {
-  for (const [path, text] of Object.entries(files)) {
-    mkdirSync(dirname(join(dir, path)), { recursive: true });
-    writeFileSync(join(dir, path), text);
-  }
-};
-/** What a project has around its folders: Vite's types, and Vitest's config. */
-const PROJECT = {
-  "node_modules/vite/package.json": '{ "name": "vite", "version": "0.0.0" }',
-  "node_modules/vite/client.d.ts": VITE,
-  "vitest.config.ts": `import { defineConfig } from "vitest/config";\nimport { sourceResolve } from ${JSON.stringify(join(REPO, "vitest.shared.mjs"))};\nexport default defineConfig({ ...sourceResolve, test: { include: ["ember/**/*.test.ts", "tests/**/*.test.ts"], maxWorkers: 1 } });\n`,
-};
-/** Runs a project's own tests; how many passed. */
-async function runSuite(dir: string, config = "vitest.config.ts"): Promise<{ passed: number; failed: string[] }> {
-  const bin = join(REPO, "node_modules/vitest/vitest.mjs");
-  const { stdout } = await promisify(execFile)(process.execPath, [bin, "run", "--root", dir, "--config", config, "--reporter=json"], { cwd: dir, maxBuffer: 2 ** 26, env: { ...process.env, VITEST: undefined, VITEST_POOL_ID: undefined, VITEST_WORKER_ID: undefined } }).catch((e: { stdout: string }) => e);
-  const r = JSON.parse(stdout.slice(stdout.indexOf("{"))) as { numPassedTests: number; testResults: Array<{ name: string; message: string; status: string; assertionResults: Array<{ status: string; fullName: string; failureMessages: string[] }> }> };
-  return {
-    passed: r.numPassedTests,
-    failed: r.testResults.flatMap((f) => [...(f.message ? [`${f.name}: ${f.message}`] : []), ...f.assertionResults.filter((a) => a.status !== "passed").map((a) => `${a.fullName}: ${a.failureMessages.join("\n")}`)]),
-  };
-}
 /** The lines that two texts do not share, without imports. */
 function changed(before: string, after: string): string[] {
   const lines = (s: string) => s.split("\n").filter((l) => l && !/^import .* from ".*";$/.test(l));
   const [was, is] = [lines(before), lines(after)];
   return [...was.filter((l) => !is.includes(l)).map((l) => `- ${l.trim()}`), ...is.filter((l) => !was.includes(l)).map((l) => `+ ${l.trim()}`)];
 }
-const typeErrors = (dir: string, files: string[]) => {
-  const program = ts.createProgram(files.map((f) => join(dir, f)), { strict: true, noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, skipLibCheck: true, allowImportingTsExtensions: true, noUnusedLocals: true, lib: ["lib.es2023.d.ts", "lib.dom.d.ts"], ...COMPILER });
-  return files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, f))).map((d) => `${f}: ${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`));
-};
 
 describe("the gym", () => {
   const FIXTURE = fileURLToPath(new URL("./fixtures/convex-gym", import.meta.url));
@@ -348,10 +317,10 @@ describe("globs", () => {
   });
 });
 
-it("a trigger of Better Auth called by hand is to be removed: Ember runs it", () => {
+it("a trigger of Better Auth called by hand is removed: Ember runs it", () => {
   const { items, messages } = one('import { internal } from "./_generated/api";\nawait t.mutation(internal.auth.onCreate, { model: "user", doc: {} });\nawait t.mutation(internal.visits.onCreate, {});\n', { ...BETTER_AUTH, "visits.ts": "export const onCreate = 1;\n" });
-  expect(items).toEqual(["2 manual auth-trigger"]);
-  expect(messages[0]).toContain("Remove the call");
+  expect(items).toEqual(["2 review auth-trigger"]);
+  expect(messages[0]).toContain("the call is removed");
 });
 
 it("for await over a query, and over a list", () => {

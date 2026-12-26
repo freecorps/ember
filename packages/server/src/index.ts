@@ -129,7 +129,7 @@ export {
 } from "./triggers.ts";
 export { defineTxnState, type DefineTxnState, type TxnState, type TxnStateOptions, type TxnStateSlot } from "./txn.ts";
 export * from "./components.ts";
-export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
+export { deterministicSection, envDeclarationOf, isUnsetUndefined, moduleEnv, setEnvSource, unsetIsUndefined, type EnvDeclaration, type EnvSource } from "./env.ts";
 export { actionRun, outsideAction, setActionScope, syncRun, syncValue, syncValues, type ActionScope, type SyncValue } from "./sync-value.ts";
 export * from "./channels.ts";
 export type { AppOrigins, OriginProblem, OriginsInput } from "./origins.ts";
@@ -213,7 +213,7 @@ export {
 } from "./directory.ts";
 export * from "./engine.ts";
 /** @internal The copy that crosses from one function to another: the runtime's, the clients' and the test harness's. */
-export { answerOf, handOver, runQueryAsGiven } from "./hand-over.ts";
+export { answerOf, dropUndefined, handOver, runQueryAsGiven } from "./hand-over.ts";
 export * from "./scheduled.ts";
 export * from "./limits.ts";
 export {

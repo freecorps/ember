@@ -34,6 +34,35 @@ export function handOver(x: unknown, isAsked = false): unknown {
   }
 }
 
+/**
+ * `x` without the members that are `undefined`, as over the wire. In place: only for a value that nobody else holds, such as the
+ * structured clone that an RPC gives, which keeps them.
+ */
+export function dropUndefined<T>(x: T): T {
+  try {
+    drop(x);
+  } catch {
+    // It has itself in it: as `handOver` leaves it.
+  }
+  return x;
+}
+
+function drop(x: unknown): void {
+  if (typeof x !== "object" || x === null) return;
+  if (Array.isArray(x)) {
+    for (const v of x) drop(v);
+    return;
+  }
+  // (A clone made in another realm, as in a test runner's, has that one's `Object.prototype`.)
+  const proto = Object.getPrototypeOf(x) as object | null;
+  if (proto !== null && Object.getPrototypeOf(proto) !== null) return;
+  for (const k of Object.keys(x)) {
+    const v = (x as Record<string, unknown>)[k];
+    if (v === undefined) delete (x as Record<string, unknown>)[k];
+    else drop(v);
+  }
+}
+
 function copy(x: unknown, isAsked: boolean, depth: number, above: Set<object> | undefined): unknown {
   if (typeof x !== "object" || x === null) return x;
   // `new Uint8Array(x)` copies: a Node `Buffer`'s `slice()` is a view over the same memory.

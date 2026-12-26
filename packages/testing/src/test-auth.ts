@@ -44,6 +44,9 @@ const STUCK_MS = 2_000;
 const closedError = () => new Error("emberTest: this harness is closed (t.close())");
 type AnyCtx = { runQuery?(ref: unknown, args?: unknown): unknown; runMutation?(ref: unknown, args?: unknown): unknown };
 
+/** What the harness added to an error's message: `convexTest` gives the error Convex's message, and keeps this after it. */
+export const notes = new WeakMap<Error, string>();
+
 export class AuthOfTest {
   private readonly told = new Set<string>();
   private closed = false;
@@ -117,7 +120,9 @@ export class AuthOfTest {
       const failed = this.deliver();
       if (failed) {
         const e = failed.error as Error;
-        e.message += ` (in a trigger, or the copy, of ${failed.shard}. The auth row was kept, and so was the rest of the transaction that wrote it: on Ember the triggers of an auth table run after that write, in the organization's shard. The next auth write of the test delivers the row again, as it is then: change it or delete it, or that write fails too)`;
+        const note = ` (in a trigger, or the copy, of ${failed.shard}. The auth row was kept, and so was the rest of the transaction that wrote it: on Ember the triggers of an auth table run after that write, in the organization's shard. The next auth write of the test delivers the row again, as it is then: change it or delete it, or that write fails too)`;
+        e.message += note;
+        notes.set(e, note);
         throw e;
       }
     },

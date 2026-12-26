@@ -38,6 +38,7 @@ import {
   answerOf,
   checkAnswer,
   sendableError,
+  dropUndefined,
   handOver,
   actionTokens,
   type ActionTokens,
@@ -588,6 +589,8 @@ export class ActionRunner {
     const api = () => this.shardApi(shard);
     // An action job that its own shard runs calls it with no RPC: without copies it would have the shard's cached results.
     const own = <T>(x: T): T => (shard === this.o.local ? (handOver(x) as T) : x);
+    // (An RPC's clone keeps the members that are `undefined`: `{ ...defaults, ...row }` would not be what it is anywhere else.)
+    const answered = (out: MutationOutcome): MutationOutcome => (shard === this.o.local ? own(out) : dropUndefined(out));
     const unwrap = (out: MutationOutcome) => {
       if (!out.ok) throw callError(out.error);
       return out.value;
@@ -614,7 +617,7 @@ export class ActionRunner {
       const t0 = performance.now();
       const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}) });
       recordCall(this.env, kind, fn, shard, out, performance.now() - t0);
-      return unwrap(own(out));
+      return unwrap(answered(out));
     };
     return {
       shard,

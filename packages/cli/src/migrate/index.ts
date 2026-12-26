@@ -545,6 +545,10 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       },
       moved: (spec) => spec,
       glob: (pattern) => pattern,
+      sources: (module) => {
+        const file = all.find((x) => CODE.test(x) && x.replace(CODE, "") === module);
+        return file === undefined || tests.has(file) ? undefined : { was: start(file), now: outputs.get(file) ?? read(file) };
+      },
       components: installs,
     });
     a.findings.push(...r.findings.map((x) => ({ file: f, ...x })));

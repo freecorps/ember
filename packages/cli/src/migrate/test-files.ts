@@ -10,6 +10,7 @@ import { type ComponentEntry, entryOf, installOf, nameIn } from "./component-cal
 import { COMPONENT_ENTRIES } from "./component-entries.ts";
 import { findLocalComponents, type LocalComponent } from "./components.ts";
 import { readConvexAppConfig } from "./env.ts";
+import { syncCalls } from "./test-sync.ts";
 
 /** What gives `components.<Better Auth>` its type in a test. No module of functions: its name has two dots. */
 export const TEST_COMPONENTS = "test.components";
@@ -164,6 +165,8 @@ export interface TestPlace {
   moved(specifier: string): string | undefined;
   /** A pattern of `import.meta.glob`, for the converted folder; undefined: it is not known what it means there. */
   glob(pattern: string): string | undefined;
+  /** The text of a module that the conversion changes, before and after, as far as they are known; undefined for one that only tests have. */
+  sources?(module: string): { was?: string; now?: string } | undefined;
   components: TestComponents;
 }
 export interface TestComponents {
@@ -313,6 +316,35 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
       removed.add(st);
     } else if (held && !held.held) removed.add(held.call);
   }
+  // `await t.mutation(internal.authTriggers.onCreate, ...)`: before the imports, which may lose the last use of a name by it.
+  const isTrigger = (n: ts.Node): boolean => {
+    if (!triggers.size || !ts.isPropertyAccessExpression(n) || !/^on(Create|Update|Delete)$/.test(n.name.text)) return false;
+    const [root, ...path] = n.expression.getText(sf).split(".");
+    return path.length > 0 && triggers.has(path.join("/")) && !!importOf(root!)?.specs.some((s) => s.local === root && (s.imported === "internal" || s.imported === "api"));
+  };
+  const works = (n: ts.Node): boolean => ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isAwaitExpression(n) || ts.isYieldExpression(n) || ts.isTaggedTemplateExpression(n) || (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) || !!ts.forEachChild(n, works);
+  for (const call of calls) {
+    const [fn, ...rest] = call.arguments;
+    if (!fn || !isTrigger(fn) || rest.some(works) || !ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== "mutation") continue;
+    // `t`, or `t.withIdentity({ ... })`.
+    let on = call.expression.expression;
+    while (ts.isCallExpression(on) && ts.isPropertyAccessExpression(on.expression) && on.expression.name.text === "withIdentity" && !on.arguments.some(works)) on = on.expression.expression;
+    const st = (ts.isAwaitExpression(call.parent) ? call.parent : call).parent;
+    if (!ts.isIdentifier(on) || !ts.isExpressionStatement(st) || !(ts.isBlock(st.parent) || ts.isSourceFile(st.parent) || ts.isCaseOrDefaultClause(st.parent))) continue;
+    r.edits.push(wholeLine(sf, st));
+    removed.add(st);
+    const visitGone = (n: ts.Node): void => {
+      if (ts.isIdentifier(n)) gone.add(n);
+      ts.forEachChild(n, visitGone);
+    };
+    visitGone(st);
+    count("calls of Better Auth's triggers by hand, removed");
+    find(st, "review", "auth-trigger", `\`${fn.getText(sf)}\` was called by hand here, and the call is removed: Ember has no such function, and runs the app's triggers itself on each row that the test writes with \`adapter.*\`. If the test writes no such row, make it do so`);
+  }
+  const isRemoved = (n: ts.Node): boolean => {
+    for (let x: ts.Node | undefined = n; x; x = x.parent) if (removed.has(x)) return true;
+    return false;
+  };
   const isLeft = (name: string) => (uses.get(name) ?? []).some((u) => !gone.has(u));
   /** A name that nothing uses once the installs are gone. */
   const isEmptied = (name: string) => (uses.get(name)?.length ?? 0) > 0 && !isLeft(name);
@@ -508,19 +540,40 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
     }
   }
   const byHand = (n: ts.Node): void => {
-    if (ts.isPropertyAccessExpression(n) && /^on(Create|Update|Delete)$/.test(n.name.text)) {
-      const [root, ...path] = n.expression.getText(sf).split(".");
-      const by = importOf(root!);
-      if (path.length && triggers.has(path.join("/")) && by?.specs.some((s) => s.local === root && (s.imported === "internal" || s.imported === "api"))) {
-        find(n, "manual", "auth-trigger", `\`${n.getText(sf)}\` is a trigger of Convex's Better Auth component, called by hand: Ember has no such function, and runs the app's triggers itself on each row that the test writes with \`adapter.*\`. Remove the call`);
-        return;
-      }
-    }
+    if (removed.has(n)) return;
+    if (isTrigger(n)) return find(n, "manual", "auth-trigger", `\`${n.getText(sf)}\` is a trigger of Convex's Better Auth component, called by hand: Ember has no such function, and runs the app's triggers itself on each row that the test writes with \`adapter.*\`. Remove the call`);
     ts.forEachChild(n, byHand);
   };
   if (triggers.size) byHand(sf);
+  const { sources } = place;
+  const moved: Moved[] = [];
+  if (sources)
+    syncCalls(
+      sf,
+      { moduleOf: (specifier) => { const m = place.moduleOf(specifier); return m === undefined || folderOf(m) || (!m.startsWith("_generated/") && !sources(m)) ? undefined : m; }, sources },
+      { edit: (start, end, text) => void r.edits.push({ start, end, text }), move: (nodes, names, at, before, after) => void moved.push({ nodes: nodes.map((n) => ({ start: n.getStart(sf), end: n.end })), names, at, before, after }), find, count },
+      isRemoved,
+    );
+  for (const m of moved) {
+    const texts = m.nodes.map(({ start, end }, i) => {
+      const mine = (e: TestEdit) => e.start >= start && e.end <= end;
+      const text = editText(sf.text.slice(start, end), r.edits.filter(mine).map((e) => ({ ...e, start: e.start - start, end: e.end - start })));
+      r.edits = [...r.edits.filter((e) => !mine(e)), { start, end, text: m.names[i]! }];
+      return text;
+    });
+    r.edits.push({ start: m.at, end: m.at, text: `${m.before}${texts.join(", ")}${m.after}` });
+  }
   r.findings.sort((a, b) => a.line - b.line);
   return r;
+}
+
+/** What goes out of an expression to a place behind it, with the names that stand for it. */
+interface Moved {
+  nodes: Array<{ start: number; end: number }>;
+  names: readonly string[];
+  at: number;
+  before: string;
+  after: string;
 }
 
 /** An identifier that reads a variable (or a type), and does not name a member or a declaration. */
@@ -558,11 +611,12 @@ function renderAll(module: string, specs: readonly Spec[]): string[] {
   const parts = [...(own ? [own.local] : []), ...(whole ? [`* as ${whole.local}`] : []), ...(names.length ? [`{ ${list} }`] : [])];
   return [`import ${isType ? "type " : ""}${parts.length ? `${parts.join(", ")} from ` : ""}${JSON.stringify(module)};`];
 }
-/** A statement with the end of its line, when it is alone there. */
+/** A statement with its line, when it is alone there. */
 function wholeLine(sf: ts.SourceFile, n: ts.Node): TestEdit {
-  const start = n.getStart(sf);
-  const end = /^[ \t]*\r?\n/.exec(sf.text.slice(n.end))?.[0].length ?? 0;
-  return { start, end: start === 0 || sf.text[start - 1] === "\n" ? n.end + end : n.end, text: "" };
+  const at = n.getStart(sf);
+  const start = sf.text.lastIndexOf("\n", at - 1) + 1;
+  const end = /^[ \t]*\r?\n/.exec(sf.text.slice(n.end))?.[0].length;
+  return end === undefined || sf.text.slice(start, at).trim() ? { start: at, end: n.end, text: "" } : { start, end: n.end + end, text: "" };
 }
 
 export const editText = (source: string, edits: readonly TestEdit[]): string => [...edits].sort((a, b) => b.start - a.start || b.end - a.end).reduce((s, e) => s.slice(0, e.start) + e.text + s.slice(e.end), source);
