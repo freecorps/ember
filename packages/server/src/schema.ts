@@ -740,6 +740,8 @@ export type TableInfo = {
   blobs?: true;
 };
 export type GenericDataModel = Record<string, TableInfo>;
+/** What a data model says of one table (`DataModel["books"]`), by the name it has in Convex. */
+export type NamedTableInfo<DM extends GenericDataModel, TableName extends keyof DM> = DM[TableName];
 /** The data model of untyped (generic) builders. */
 export type AnyDataModel = {
   [table: string]: { document: any; fieldPaths: string; indexes: Record<string, string[]>; ext: any };

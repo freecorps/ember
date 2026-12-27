@@ -73,6 +73,8 @@ export interface Expression<T> {
   readonly __expr?: T;
 }
 export type ExprOrValue<T> = Expression<T> | T;
+/** `ExprOrValue`, by the name it has in Convex. */
+export type ExpressionOrValue<T> = ExprOrValue<T>;
 export interface FilterBuilder<TI extends TableInfo> {
   field<P extends TI["fieldPaths"]>(path: P): Expression<FieldTypeFromPath<DocOf<TI>, P>>;
   eq<T>(l: ExprOrValue<T>, r: ExprOrValue<T>): Expression<boolean>;

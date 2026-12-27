@@ -1,11 +1,13 @@
 // Per-table triggers (PLAN §22 L2) through the runtime: `createEmberWorker({ triggers })` reaches every shard's engine,
 // and they run in client mutations, scheduled jobs, actions' runMutation and the dashboard's data edits, in the same
 // transaction (a throwing trigger fails only its own item of a group-committed batch).
-import { runInDurableObject, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { setEmberConfig, type CronDef } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
 
 type Patch = Extract<ServerMessage, { t: "patch" }>;
 
@@ -109,6 +111,42 @@ describe("transaction state (defineTxnState)", () => {
     expect(await log(shard)).toEqual(["txn:job", "txn:act", "txn:dash"]);
     expect((await admin("data/insert", { shard, table: "tallied", doc: { key: "txn:bad" } })).status).toBeGreaterThanOrEqual(400);
     expect(await log(shard)).toEqual(["txn:job", "txn:act", "txn:dash"]);
+  });
+
+  it("is flushed for the dashboard's edit and delete of a row; a flush that throws keeps the row as it was", async () => {
+    const shard = "txn:dash-edits";
+    const edit = (id: string, fields: Record<string, unknown>) => admin("data/patch", { shard, table: "tallied", id, fields });
+    const id = (await admin("data/insert", { shard, table: "tallied", doc: { key: "txn:a" } })).body.value as string;
+    expect((await edit(id, { key: "txn:b" })).status).toBe(200);
+    expect(await log(shard)).toEqual(["txn:a", "txn:b"]);
+    expect((await edit(id, { key: "txn:bad" })).status).toBeGreaterThanOrEqual(400);
+    expect(await log(shard)).toEqual(["txn:a", "txn:b"]);
+    expect(await tally(shard, "txn:bad")).toEqual([]);
+    // The trigger of a delete is given the row that goes: `txn:b`, not `txn:bad`.
+    expect((await admin("data/delete", { shard, table: "tallied", ids: [id] })).status).toBe(200);
+    expect(await log(shard)).toEqual(["txn:a", "txn:b", "txn:b"]);
+    expect(await tally(shard, "txn:b")).toEqual(["update", "delete"]);
+  });
+
+  it("is flushed for a cron, in the commit of what the cron wrote", async () => {
+    const shard = "txn:cron";
+    const c = await connect(shard);
+    await hello(c);
+    c.send({ t: "sub", qid: "own", fn: "tallies:get", args: { key: "txn:cron" } });
+    c.send({ t: "sub", qid: "log", fn: "tallies:get", args: { key: "txn-log" } });
+    for (const qid of ["own", "log"]) await c.waitFor(is("snap", (m) => m.qid === qid));
+    // A `System` of its own: the crons of the test app count what the shared one dispatches.
+    const system = env.SYSTEM.get(env.SYSTEM.idFromName("system-txn"));
+    try {
+      setEmberConfig({ ...config, crons: [{ name: "tallies", schedule: "* * * * *", shard, fn: "tallies:add", args: { key: "txn:cron" } } as CronDef] });
+      expect(await system.tick(Date.now())).toMatchObject({ dispatched: [{ name: "tallies", shard }], errors: [] });
+      // One push has the trigger's row and the flush's: they were committed together.
+      const p = await c.waitFor<Patch>(is("patch"));
+      expect(p.changes.map((x) => [x.qid, x.value]).sort()).toEqual([["log", ["txn:cron"]], ["own", ["insert"]]]);
+    } finally {
+      setEmberConfig(config);
+      c.close();
+    }
   });
 
   it("is each mutation's own in a group commit; a flush that throws fails its item alone, rows and all", async () => {
