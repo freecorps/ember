@@ -26,7 +26,7 @@ import { syncRootLosses } from "../directory-losses.ts";
 import type { AdminTarget } from "../shards.ts";
 import { directoryIntent, envConfig, isDerivedPreview, PREVIEW_BASE, resolveDirectory, type Project, type ResolvedDirectory } from "../config.ts";
 import { SENTINEL_KEY } from "../directory-migrate.ts";
-import type { CfClient } from "./cf.ts";
+import { listed, type CfClient } from "./cf.ts";
 import { VERSION_OVERRIDE_HEADER } from "./preflight.ts";
 import { directFetch } from "../direct-fetch.ts";
 
@@ -405,5 +405,5 @@ export async function verifyDirectory(o: Pick<DirectoryDeployOptions, "exec" | "
 
 async function activeDeployment(client: CfClient, worker: string): Promise<Array<{ version_id: string; percentage: number }>> {
   const d = await client.call<{ deployments?: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
-  return d?.deployments?.[0]?.versions ?? [];
+  return listed(d?.deployments, `GET /workers/scripts/${worker}/deployments`)[0]?.versions ?? [];
 }

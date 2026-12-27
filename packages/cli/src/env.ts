@@ -18,7 +18,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
+import { CloudflareApiError, listed, type CfClient } from "./deploy/cf.ts";
 import { CONFIG_FILE, ConfigError, envConfig, isDerivedPreview, PREVIEW_BASE, type Project } from "./config.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { directFetch } from "./direct-fetch.ts";
@@ -204,7 +204,7 @@ export async function secretNames(t: EnvTarget): Promise<string[] | null> {
   const r = await t.client.request<Array<{ name: string }>>("GET", `/workers/scripts/${t.worker}/secrets`);
   if (r.status === 404 || r.errors.some((e) => e.code === 10007)) return null;
   if (!r.success) throw new CloudflareApiError(`GET /workers/scripts/${t.worker}/secrets`, r.status, r.errors);
-  return (r.result ?? []).map((s) => s.name).sort();
+  return listed(r.result, `GET /workers/scripts/${t.worker}/secrets`).map((s) => s.name).sort();
 }
 
 const varsOf = (t: EnvTarget) => envConfig(t.project, t.env)?.vars ?? {};

@@ -458,7 +458,34 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
   const co: Coordination = { inner: pending, read: reader(pending), onRefused: o.onRefused, calls: new Map(), waiting: new Set(), holds: new Map(), replacing: new WeakMap(), byDocId: new Map(), byMid: new Map() };
   /** The next `load()` is a client's at its start. Any other one (the app's, to show the queue) says nothing of what this client sends. */
   let starts = true;
+  /** The client does not send this one any more. Whether it had it to send. */
+  const ended = async (mid: string): Promise<boolean | undefined> => {
+    const c = [...co.calls.values()].find((x) => x.r.mid === mid);
+    // It ran, or nobody knows: the earlier ones are marked before this one leaves the disk. (Not marked: it stays, and is not acknowledged.)
+    const sent = c?.open;
+    if (c && sent)
+      try {
+        if (!e2ee.refused.has(c.r.args._e2ee as object)) {
+          c.over ??= policyRefused("superseded");
+          await passEarlier(e2ee, co, c.r);
+        }
+      } finally {
+        c.open = false;
+        wake(co.waiting);
+      }
+    if (c) forget(co, c.doc);
+    return sent;
+  };
   const persistPending: PendingStorage = {
+    // (Only read: what `load` does to a stale one would leave the client with an envelope that is not the disk's.)
+    ...(pending.has && {
+      has: async (mids: readonly string[]) => {
+        const there = await pending.has!(mids);
+        // Another tab settled them.
+        for (const mid of mids) if (!there.includes(mid)) await ended(mid).catch(() => {});
+        return there;
+      },
+    }),
     getClientId: () => ((starts = true), pending.getClientId()),
     setClientId: (id) => pending.setClientId(id),
     load: async () => {
@@ -543,20 +570,7 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
     remove: async (mid) => {
       // A refused restored record: removed only once its durable copy is stored (`e2eeRestoredMutations`).
       const k = String(mid);
-      const c = [...co.calls.values()].find((x) => x.r.mid === mid);
-      // It ran, or nobody knows: the earlier ones are marked before this one leaves the disk. (Not marked: it stays, and is not acknowledged.)
-      const sent = c?.open;
-      if (c && sent)
-        try {
-          if (!e2ee.refused.has(c.r.args._e2ee as object)) {
-            c.over ??= policyRefused("superseded");
-            await passEarlier(e2ee, co, c.r);
-          }
-        } finally {
-          c.open = false;
-          wake(co.waiting);
-        }
-      if (c) forget(co, c.doc);
+      const sent = await ended(mid);
       const h = co.holds.get(k);
       if (h) {
         co.holds.delete(k);

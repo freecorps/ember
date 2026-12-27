@@ -251,6 +251,7 @@ export class OfflineStore implements StorageAdapter {
       // Batched (see `queuePending`): a burst of updates queued before them stays open.
       put: (r: PendingMutationRecord) => this.queuePending({ mid: r.mid, record: r }),
       remove: (mid: string) => this.queuePending({ mid }),
+      ...(this.backend.hasPending && { has: (mids: readonly string[]) => this.enqueue(async () => await this.backend.hasPending!(mids)) }),
     };
   }
 

@@ -37,6 +37,43 @@ export class CloudflareApiError extends Error {
   }
 }
 
+/** An answer that says it went well and has no list where one was asked for. */
+export class UnlistedError extends Error {
+  override name = "UnlistedError";
+  constructor(asked: string) {
+    super(
+      `${asked}: the Cloudflare API answered that it went well, without the list it was asked for. What the account has is not known, and to take it for nothing could replace secrets or data. ` +
+        `Run the same command again; if it stays so, look at https://www.cloudflarestatus.com and try later${whenNone(asked)}`,
+    );
+  }
+}
+
+/**
+ * The way on when the answer stays without its list because there is nothing to list. (None is known to do so: contracts.md,
+ * "An answer without its list".) Each step puts one thing in the list, so it does no harm where the list was not empty.
+ */
+function whenNone(asked: string): string {
+  const worker = /\/workers\/scripts\/([^/]+)\/(?:secrets|deployments|settings)$/.exec(asked)?.[1];
+  const database = /\/d1\/database\?name=([^&]+)$/.exec(asked)?.[1];
+  const step = worker
+    ? `the Worker has none, give it one secret of a name that nothing uses, which makes a deployment too: \`wrangler secret put PLACEHOLDER --name ${worker}\``
+    : database
+      ? `the account has no D1 database of this name, make it: \`wrangler d1 create ${decodeURIComponent(database)}\``
+      : asked.endsWith("/workers/durable_objects/namespaces")
+        ? "the account has no Durable Object namespace, deploy any Worker with a Durable Object class to it"
+        : null;
+  return step ? `. If the Cloudflare dashboard shows that ${step}, then run the command again` : "";
+}
+
+/**
+ * The list of an answer that went well. One without it (`UnlistedError`) is an answer that could not be read, never an empty
+ * list: a deploy that took the Worker for one with no secrets would send new ones over them, and every session and link would end.
+ */
+export function listed<T>(list: readonly T[] | null | undefined, asked: string): T[] {
+  if (!Array.isArray(list)) throw new UnlistedError(asked);
+  return list as T[];
+}
+
 /** Known error codes from the remote spike (docs/spikes/remote/RESULTS.md R1/R2). */
 function hint(errors: Array<{ code: number }>): string {
   const codes = new Set(errors.map((e) => e.code));

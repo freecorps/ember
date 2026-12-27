@@ -165,6 +165,7 @@ export async function checkOwner(client: CfClient, project: Project, env: string
   const absent = !s.success && (s.status === 404 || s.errors.some((e) => e.code === 10007));
   if (!s.success && !absent) refuse(`its settings could not be read to check who owns it (GET settings → ${s.status} ${s.errors.map((e) => e.message).join("; ")})`);
   if (s.success) {
+    if (!Array.isArray(s.result?.bindings)) refuse("its settings came without its bindings, so who owns it could not be checked (run the command again; if the Cloudflare dashboard shows that it really has none, `ember deploy` did not make it: delete it there, then run the command again for the rest)");
     const plain = new Map((s.result?.bindings ?? []).filter((b) => b.type === "plain_text").map((b) => [b.name, b.text]));
     const [p, e] = [plain.get("EMBER_PROJECT"), plain.get("EMBER_ENV")];
     if ((p !== undefined && p !== c.project) || (e !== undefined && e !== env)) {

@@ -198,6 +198,9 @@ Rules and reasons: [`blob-fields.md`](https://github.com/freecorps/ember/blob/ma
   default, `"collect"`, deletes one that no `v.file()` field names after 24 hours: an id in a `v.string()` does not count.
 - `defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } })` lets `ctx.storage.delete` take a file that a `v.file()` field
   names (Convex's behaviour): the documents keep the id, which gives null from then on. The default, `"refuse"`, throws `FileInUse`.
+- `defineApp({ storage: { knownUploads: "skip" } })` spares a client the upload of bytes that the shard has already: the ticket says
+  `exists: true`. Within a shard, whoever knows the SHA-256 of a file gets the file then. The default, `"send"`, has the bytes sent,
+  and stores them once.
 - `ctx.storage.store(data, { collect: "unused" })` (and `generateUploadUrl`) stores a file that goes when no `v.file()` field names
   it, also in such an app: for what a component stores for itself. `"abandoned"`: only if no document ever names it.
   `ctx.storage.delete(id, { only: "abandoned" })` takes such a file back, and leaves any other alone.

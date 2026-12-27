@@ -943,21 +943,36 @@ describe("a Worker that Ember was never deployed to", () => {
     const active = unread.w.cf.deployments.get(W)!.versions[0]!.version_id;
     const f = unread.namespaces(unread.other(1));
     await unread.w.run(unread.project, { fetch: ((input: string | URL | Request, init?: RequestInit) => (String(input).endsWith(`/versions/${active}`) ? Promise.resolve(new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: "Authentication error" }], result: null }), { status: 403 })) : f(input, init))) as typeof fetch });
-    // An answer that says it went well and has no list.
-    const missing = [];
-    for (const [path, why] of [[/durable_objects\/namespaces/, "without its list"], [/\/secrets$/, "without its list"], [/\/deployments$/, "lists no version"]] as const) {
-      const m = await old([...ALL]);
-      const only = m.namespaces(m.other(1));
-      const none = instead(m.w, path, () => Response.json({ success: true, errors: [], result: null }));
-      const read = { fetch: ((input: string | URL | Request, init?: RequestInit) => ((init?.method ?? "GET") === "GET" && path.test(String(input)) ? none : only)(input, init)) as typeof fetch };
-      await m.w.run(m.project, read);
-      missing.push([m, why] as const);
-    }
-    for (const [{ w }, why] of [[cut, "longer than one answer"], [unread, "Authentication error"], ...missing] as const) {
+    for (const [{ w }, why] of [[cut, "longer than one answer"], [unread, "Authentication error"]] as const) {
       expect(w.envRow().dir_layout).toBeNull();
       expect(said(w)).toEqual([expect.stringContaining(why)]);
       expect(said(w)[0]).toContain("ember shards directory migrate --env prod --yes");
     }
+  });
+
+  // Taken for empty ones, a deploy of an old environment made new secrets over its own: every session and link ended.
+  it.each([
+    ["the secrets", /\/secrets$/],
+    ["the namespaces", /durable_objects\/namespaces/],
+    ["the deployments", /\/deployments$/],
+    ["the registry's rows", /\/d1\/database\/[^/]+\/query/],
+    ["the databases", /\/d1\/database\?/],
+  ])("an answer that went well without its list ends the deploy: %s", async (_, path) => {
+    const w = world();
+    const project = repo();
+    await w.run(project);
+    const before = new Map(w.cf.secretsOf(W));
+    expect([...before.keys()]).toContain("EMBER_TOKEN_SECRET");
+    const said = path.source.includes("query") ? [{ success: true }] : undefined;
+    for (const result of [said, null]) {
+      const from = w.cf.calls.length;
+      const none = instead(w, path, () => Response.json({ success: true, errors: [], ...(result === undefined ? {} : { result }) }));
+      const fetch = ((input: string | URL | Request, init?: RequestInit) => (path.source.includes("query") || (init?.method ?? "GET") === "GET" ? none : w.fetchImpl)(input, init)) as typeof globalThis.fetch;
+      await expect(w.run(project, { fetch })).rejects.toThrow(/without the list it was asked for\. .*Run the same command again/);
+      expect(w.cf.calls.slice(from).filter((c) => c.method !== "GET" && !c.path.includes("/d1/"))).toEqual([]);
+    }
+    await w.run(project);
+    expect(new Map(w.cf.secretsOf(W))).toEqual(before);
   });
 
   it("an unreadable registry or namespace list ends the deploy: nothing is uploaded", async () => {

@@ -186,6 +186,11 @@ export class SqliteBackend implements OfflineBackend {
     this.db.exec(`DELETE FROM "_ember_local_pending" WHERE "mid" = ?`, mid);
     this.vacuumSoon(this.name, this.db);
   }
+  /** (Tabs share it through the one that opened it: `tabs.ts`.) */
+  hasPending(mids: readonly string[]): string[] {
+    const there = new Set(this.db.exec(`SELECT "mid" FROM "_ember_local_pending"`).rows.map((r) => r.mid));
+    return mids.filter((mid) => there.has(mid));
+  }
   batchPending(ops: ReadonlyArray<PendingOp>) {
     this.db.transaction(() => {
       for (const op of ops) {

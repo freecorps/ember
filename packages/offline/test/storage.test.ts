@@ -302,6 +302,19 @@ describe.each(BACKENDS)("offline storage: %s", (kind) => {
     expect((await s2.runQueryLocally({ ...req("messages:mine"), identity: { subject: "ada" } }))!.value).toBe("ada");
   });
 
+  it("says which queued mutations are still there, where another tab may have settled them", async () => {
+    const { make } = setup();
+    const s = make();
+    await s.load();
+    const p = s.persistPending;
+    if (kind === "memory" || kind === "tinybase") return void expect(p.has).toBeUndefined();
+    for (const mid of ["m1", "m2", "m3"]) await p.put({ mid, shard: SHARD, fn: "messages:send", args: {}, createdAt: 1 });
+    void p.remove("m2");
+    expect(await p.has!(["m3", "never", "m2", "m1"])).toEqual(["m3", "m1"]);
+    expect(await p.has!([])).toEqual([]);
+    expect((await p.load()).map((r) => r.mid)).toEqual(["m1", "m3"]);
+  });
+
   it("evicts the least recently refreshed results and drops expired ones on load", async () => {
     const srv = engineServer();
     srv.m("messages:send", { channel: "a", body: "in a" });

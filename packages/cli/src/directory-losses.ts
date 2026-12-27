@@ -16,7 +16,7 @@
 
 import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
 import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck, type MigrationStatus } from "./directory.ts";
-import type { CfClient } from "./deploy/cf.ts";
+import { listed, type CfClient } from "./deploy/cf.ts";
 import type { VersionDirectory } from "./deploy/directory.ts";
 import { adminRequest, type AdminTarget } from "./shards.ts";
 
@@ -574,9 +574,9 @@ async function occupancyFinding(admin: AdminTarget): Promise<OccupancyFinding> {
 export async function cloudflareHistory(client: CfClient, worker: string): Promise<{ deployments: Array<{ at: number; versions: string[] }>; order: Map<string, number> } | null> {
   const d = await client.call<{ deployments?: Array<{ created_on?: string; versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
   const v = await client.call<{ items?: Array<{ id?: string; number?: number }> }>("GET", `/workers/scripts/${worker}/versions?per_page=100`);
-  const deployments = (d?.deployments ?? []).map((x) => ({ at: Date.parse(x.created_on ?? ""), versions: (x.versions ?? []).map((y) => String(y.version_id)) }));
+  const deployments = listed(d?.deployments, `GET /workers/scripts/${worker}/deployments`).map((x) => ({ at: Date.parse(x.created_on ?? ""), versions: (x.versions ?? []).map((y) => String(y.version_id)) }));
   if (!deployments.length || deployments.some((x) => !Number.isFinite(x.at))) return null;
-  const order = new Map((v?.items ?? []).filter((x) => typeof x.id === "string" && Number.isSafeInteger(x.number)).map((x) => [x.id!, x.number!]));
+  const order = new Map(listed(v?.items, `GET /workers/scripts/${worker}/versions`).filter((x) => typeof x.id === "string" && Number.isSafeInteger(x.number)).map((x) => [x.id!, x.number!]));
   return { deployments, order };
 }
 
@@ -596,7 +596,7 @@ export type Deployment = { id: string | null; versions: string[]; split?: string
 type RawDeployment = { id?: string; versions?: Array<{ version_id?: string; percentage?: number }> };
 async function deploymentsPage(client: CfClient, worker: string, query = ""): Promise<Deployment[]> {
   const d = await client.call<{ deployments?: RawDeployment[] }>("GET", `/workers/scripts/${worker}/deployments${query}`);
-  return (d?.deployments ?? []).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? ""), split: (x.versions ?? []).map((v) => `${v.version_id}:${v.percentage}`).sort().join() }));
+  return listed(d?.deployments, `GET /workers/scripts/${worker}/deployments`).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? ""), split: (x.versions ?? []).map((v) => `${v.version_id}:${v.percentage}`).sort().join() }));
 }
 /** The Worker's newest deployments, the one in service first: one page, which is 10 unless Cloudflare changes it. */
 export const deployments = (client: CfClient, worker: string): Promise<Deployment[]> => deploymentsPage(client, worker);

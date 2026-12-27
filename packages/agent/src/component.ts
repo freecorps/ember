@@ -335,9 +335,9 @@ const nextStep = (ctx: Ctx, m: MessageDoc): number =>
     .order("desc")
     .first()?.stepOrder ?? m.stepOrder) + 1;
 const toolStepId = (m: { _id: MId }) => sibling(m._id, "toolSteps") as GenericId<"toolSteps">;
-/** Deletes what `toolSteps` says of a message, before the message. */
-export function clearToolStep(ctx: Ctx, m: MessageDoc) {
-  if (m.role === "tool" && ctx.db.get(toolStepId(m))) ctx.db.delete(toolStepId(m));
+/** Deletes what `toolSteps` says of a message, before the message: whatever its role is now (`updateMessage` of `/convex` changes it). */
+export function clearToolStep(ctx: Ctx, m: { _id: MId }) {
+  if (ctx.db.get(toolStepId(m))) ctx.db.delete(toolStepId(m));
 }
 /**
  * A turn no generation step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. A

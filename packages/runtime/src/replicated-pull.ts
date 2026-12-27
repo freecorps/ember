@@ -273,10 +273,12 @@ export class HeadSource {
    * targets while in flight: one GET and one decoded copy per key (review A3; the lines are read-only). The cache
    * layer first; a cached copy that fails the check is deleted and read again from R2 in the same call, never served
    * again (A9); only a copy that passed it is put in the cache. `fresh`: R2 only (the check after a missing object).
+   * `step`, in a switch: called as each read it waits for begins, one of its own after another object's was lost too.
    */
-  async object(ref: ObjectRef, fresh = false): Promise<Decoded | null> {
+  async object(ref: ObjectRef, fresh = false, step?: () => void): Promise<Decoded | null> {
     const k = objectSlot(ref, fresh);
     for (;;) {
+      step?.();
       const running = this.objects.get(k);
       if (!running) {
         const p: Promise<Decoded | null> = this.loadObject(ref, fresh).finally(() => {
@@ -294,6 +296,11 @@ export class HeadSource {
   /** The longest a live object takes for one object of R2: the cache's lookup, its delete, the GET, the decoding. */
   private get objectBound(): number {
     return 2 * this.timeouts.head + this.timeouts.object + LOST_SLACK_MS;
+  }
+
+  /** How long a window lasts with no step: past the bound of a read, so a switch that waited for a lost one keeps it. */
+  private get windowBound(): number {
+    return this.objectBound + LOST_SLACK_MS;
   }
 
   private async loadObject(ref: ObjectRef, fresh: boolean): Promise<Decoded | null> {
@@ -340,7 +347,7 @@ export class HeadSource {
       this.dropLostWindow();
       const other = this.window;
       if (!other || other.key === key) break;
-      await joined({ p: other.done, lostAt: other.at + this.objectBound });
+      await joined({ p: other.done, lostAt: other.at + this.windowBound });
     }
     if (!this.window) {
       let release!: () => void;
@@ -364,7 +371,7 @@ export class HeadSource {
 
   private dropLostWindow(): void {
     const w = this.window;
-    if (!w || Date.now() < w.at + this.objectBound) return;
+    if (!w || Date.now() < w.at + this.windowBound) return;
     this.window = null;
     w.release();
   }
@@ -660,7 +667,7 @@ export class Puller {
     // `object`, and one that failed or found nothing by nobody.
     const load = async (ref: ObjectRef): Promise<Decoded | null> => {
       const k = objectSlot(ref, fresh);
-      const o = window?.share.get(k) ?? (await heads.object(ref, fresh));
+      const o = window?.share.get(k) ?? (await heads.object(ref, fresh, window?.step));
       if (o) window?.share.set(k, o);
       window?.step();
       return o;

@@ -35,6 +35,7 @@ const SECRETS = ["quarterly merger plan", "the vault code is 7319", "salary revi
 /** A server whose `messages:send` refuses an envelope older than the scope's current epoch, as `epochTriggers` does. */
 function guardedServer(current: () => number, calls: number[] = []) {
   return new FakeEmberServer({
+    verify: (t) => ({ subject: t.startsWith("user:") ? t.slice(5) : (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub }),
     queries: { "messages:list": (db, { mailboxId }) => db.where("messages", "mailboxId", mailboxId) },
     mutations: {
       "messages:send": (db, { id, ...doc }) => {
@@ -172,11 +173,11 @@ describe("e2eeOfflineStorage: zero plaintext at rest, search feed", () => {
 
 describe("mutations sealed before an epoch rotation, restored after a restart", () => {
   /** A sealed `messages:send` stored as the queue of a client that closed before sending it (epoch 1). */
-  async function queued(e2ee: E2eeClient, backend: MemoryBackend, body: string) {
+  async function queued(e2ee: E2eeClient, backend: MemoryBackend, body: string, identity?: PendingMutationRecord["identity"]) {
     const call = { kind: "mutation", fn: "messages:send", shard: SHARD } as const;
     const m = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body }, call);
     const args = await m.wireArgs;
-    const record: PendingMutationRecord = { mid: `mid-${body.length}`, shard: SHARD, fn: "messages:send", args, createdAt: Date.now() };
+    const record: PendingMutationRecord = { mid: `mid-${body.length}`, shard: SHARD, fn: "messages:send", args, createdAt: Date.now(), ...(identity && { identity }) };
     const storage = memoryStorage({ schema, backend, queries: {} });
     await storage.load();
     await storage.persistPending.put(record);
@@ -280,6 +281,42 @@ describe("mutations sealed before an epoch rotation, restored after a restart", 
     expect(results[0]).toMatchObject({ ok: true });
     expect(calls).toEqual([1, 2]);
     // The parked copy is gone once the new record was stored, and the new one once it ran.
+    await until(() => backend.pending.size === 0);
+    c.close();
+  });
+
+  it.each([false, true])("restored while locked, unlocked before the socket opens: refused as stale, sealed again, and it runs once (a storage of several tabs: %s)", async (tabs) => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    await queued(first, backend, SECRETS[2]!, { subject: "ana" });
+    const sec = rotate(w);
+    const e2ee = e2eeClient({ manifest });
+    const s = guardedServer(() => 2);
+    s.refuseConnections = 1e6;
+    const results: unknown[] = [];
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    const { persistPending } = inner;
+    const load = vi.spyOn(persistPending, "load");
+    if (tabs) persistPending.has = (mids) => mids.filter((mid) => backend.pending.has(mid));
+    const storage = e2eeOfflineStorage(inner, { e2ee });
+    // eslint-disable-next-line prefer-const
+    let c: ReturnType<typeof client>;
+    // (Signed in as who called it: a record with no identity goes another way.)
+    const auth = () => `h.${btoa(JSON.stringify({ sub: "ana", exp: 4e9 })).replace(/=+$/, "")}.s`;
+    c = client(s, [e2ee.plugin], { auth, storage, onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult: (_r, x) => results.push(x) }) });
+    await c.ready();
+    w.fill(e2ee.keyring);
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(load).toHaveBeenCalledTimes(1);
+    s.refuseConnections = 0;
+    await until(() => results.length === 1);
+    expect(results[0]).toMatchObject({ ok: true });
+    expect(s.rows(SHARD, "messages").map((r) => (r._e2ee as { epoch: number }).epoch)).toEqual([2]);
     await until(() => backend.pending.size === 0);
     c.close();
   });

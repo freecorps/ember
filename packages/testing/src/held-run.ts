@@ -27,6 +27,8 @@ export type FileRules = Required<Pick<AppStorage, "fileIds" | "unreferenced" | "
 export const FILE_RULES: unique symbol = Symbol("ember.testing.fileRules");
 export interface FileRulesDefault extends FileRules {
   told(rule: keyof FileRules): void;
+  /** Of the app alone: `convexTest` says nothing of it. */
+  knownUploads?: AppStorage["knownUploads"];
   /** The form of the URLs. */
   signer: FileSigner;
 }

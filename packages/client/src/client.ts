@@ -26,6 +26,7 @@ import {
   type PendingStorage,
   type StorageAdapter,
 } from "./storage.ts";
+import { hashToken } from "./token-hash.ts";
 import { copyArgs, parse, stableStringify, stringify } from "./wire.ts";
 import type { PageHost } from "./paginate.ts";
 import { RoutedStore, type ClaimRoute } from "./route.ts";
@@ -397,6 +398,8 @@ interface Sub {
 
 interface Pending {
   record: PendingMutationRecord;
+  /** Its place in the order of the calls (below 0: restored). */
+  n: number;
   /** Cleared once a `patch` lists the mid: the confirmed state already includes the mutation's effects. */
   update: OptimisticUpdate | undefined;
   /** An `auth_expired` mres was answered by re-auth + resend (done at most once). */
@@ -407,6 +410,12 @@ interface Pending {
   sentAuthSeq: number;
   /** Called while its token source had not said who it is: whose it is, is written with its first answer. */
   unnamed?: boolean;
+  /** `unnamed`, and its source is the first of this session: it may well be who was signed in last (`lastUser`). */
+  guess?: boolean;
+  /** Read from storage: an earlier session called it, or another tab that may still be open. */
+  restored?: boolean;
+  /** It went out on the socket that is open, and has no answer yet. */
+  out?: boolean;
   /** How many times it went out with no answer yet: it may have run. */
   open?: number;
   /** The source (`authGen`), the token (undefined: not known yet) and the `opaqueEra` it was called under. */
@@ -433,7 +442,7 @@ interface Pending {
  */
 const BEFORE_MID = /^(auth_expired|unauthenticated|auth_unavailable|reauth_required|FunctionNotFound|InvalidFunction|MigrationRefused|MigrationFailed|StorageFormatTooNew|RuntimeSchemaTooNew|PartialWrite|TransactionGuardOff)$/;
 /** A send of it had no answer, or it is an earlier session's (whose sends nobody knows). */
-const mayHaveRun = (p: Pending): boolean => !!p.open || !p.by;
+const mayHaveRun = (p: Pending): boolean => !!p.open || p.restored === true;
 
 interface Conn {
   /** RUM: when the current socket was created (until its `ready`), and when the last heartbeat ping went (until its pong). */
@@ -544,6 +553,19 @@ interface Conn {
   epoch: string | null;
   /** Subscriptions registered on the current socket, by qid. */
   qids: Map<string, Sub>;
+  /**
+   * Mutations that went out before the last `auth` of the same user, until the shard has answered them or `past`, and
+   * those refused as `auth_expired` that wait to go again; in the order of the calls. Later ones wait for them, so a
+   * shard runs them in that order.
+   */
+  first?: Set<Pending> | undefined;
+  /** The marker sent after that `auth`: once it is answered, what went out before is handled, also what gets no answer. */
+  past?: string | undefined;
+  /**
+   * The storage is asked which restored mutations it still has, before they go out: nothing goes before it says
+   * (`true`). Then, for the turn in which they go: those.
+   */
+  looking?: true | ReadonlySet<Pending> | undefined;
   /** Subscriptions the shard refused as `auth_expired` with no fresh token yet: sent again with the next `auth`. */
   authRefused?: Set<Sub> | undefined;
   retryTimer: ReturnType<typeof setTimeout> | null;
@@ -971,6 +993,10 @@ export class EmberClient {
   private failureTold = 0;
   /** Opaque tokens refused with nothing newer: what was called under one is not the next one's. */
   private opaqueEra = 0;
+  /** Hashes of the latest opaque tokens, which stored mutations are recorded under. */
+  private readonly hashes = new Map<string, string>();
+  /** Without an offline adapter: who was signed in last with this storage (undefined: not read yet). */
+  private lastUser: LocalIdentity | null | undefined;
   /** The token of the source replaced last, until the new one answers. */
   private tokenBefore: string | null | undefined;
   /** Ends each `reauth` in flight: its source was replaced (it may never answer). */
@@ -1182,6 +1208,16 @@ export class EmberClient {
       this.clientIdValue = id;
     }
     this.tabs?.offerClientId(this.clientIdValue);
+    if (!this.offline) {
+      const user = await Promise.resolve()
+        .then(() => this.storage.getLastUser?.())
+        .catch(() => null);
+      if (this.lastUser === undefined) this.lastUser = user ?? null;
+      // (The source answered meanwhile that nobody is signed in.)
+      else if (user && !this.lastUser && !this.token) this.uncache(user);
+    }
+    // Called before this was known.
+    for (const p of this.pending) if (p.unnamed && p.guess && !p.turn) this.store(p.record);
     let restored: PendingMutationRecord[] = [];
     try {
       restored = await this.storage.load();
@@ -1189,30 +1225,41 @@ export class EmberClient {
       this.report(new EmberError("storage_error", `could not load pending mutations: ${(e as Error).message}`), {});
     }
     const fresh: Pending[] = [];
+    // Not sent again, and may have run before: the app is told, then it goes. The ones after it go on.
+    const forget = (record: PendingMutationRecord, code: string, message: string) =>
+      void Promise.resolve()
+        .then(() => void this.options.onRestoredMutationResult?.(record, { ok: false, error: new EmberError(code, message, undefined, { outcome: "unknown" }) }))
+        .catch((e: unknown) => this.report(new EmberError("listener_failed", `onRestoredMutationResult: ${(e as Error)?.message ?? String(e)}`), { shard: record.shard }))
+        .then(() => this.storage.remove(record.mid))
+        .catch(() => undefined);
     for (const record of restored) {
       // One called since this client started is still pending, or was dropped while this was read: its caller knows, and
       // it must not go out as whoever is signed in now.
       if (record.mid.startsWith(`${this.sessionId}-`) || this.pendingByMid.has(record.mid)) continue;
       const why = unencodable(record.args, "args");
       if (why) {
-        // Queued by a version that sent `{}` for a `Date`, which IndexedDB kept as one. It is not sent again, and may have
-        // run with the `{}`: the app is told, then it goes. The ones after it go on.
-        const error = new EmberError("bad_args", `Invalid arguments for ${record.fn}: ${why}; it was not sent again, and may have run before`, undefined, { outcome: "unknown" });
-        void Promise.resolve()
-          .then(() => void this.options.onRestoredMutationResult?.(record, { ok: false, error }))
-          .catch((e: unknown) => this.report(new EmberError("listener_failed", `onRestoredMutationResult: ${(e as Error)?.message ?? String(e)}`), { shard: record.shard }))
-          .then(() => this.storage.remove(record.mid))
-          .catch(() => undefined);
+        // Queued by a version that sent `{}` for a `Date`, which IndexedDB kept as one. It may have run with the `{}`.
+        forget(record, "bad_args", `Invalid arguments for ${record.fn}: ${why}; it was not sent again, and may have run before`);
         continue;
+      }
+      if (record.lastUser === null) {
+        forget(record, "identity_changed", "called before it was known who was signed in; it was not sent again, and may have run before");
+        continue;
+      }
+      if (record.lastUser) {
+        record.identity = record.lastUser;
+        delete record.lastUser;
       }
       // Plugins: the stored args are the wire's; the update runs with what `restoredArgs` makes of them (or not at all).
       const px = this.px;
       const opt = px?.restoredArgs ? px.restoredArgs(record.args, { kind: "mutation", fn: record.fn, shard: record.shard }) : record.args;
       const p: Pending = {
         record,
+        n: fresh.length - restored.length,
         // Without plugins `opt` is `record.args` (what the update runs with anyway).
         opt,
         update: opt && this.options.optimisticUpdates?.[record.fn],
+        restored: true,
         authRetried: false,
         sentAuthSeq: -1,
         resolve: (value) => this.options.onRestoredMutationResult?.(record, { ok: true, value }),
@@ -1402,6 +1449,7 @@ export class EmberClient {
       this.settingAuth = true;
       try {
         this.rememberIdentity(null);
+        this.keepUser(null);
       } finally {
         this.settingAuth = false;
       }
@@ -1504,10 +1552,9 @@ export class EmberClient {
           this.tokenSeen = true;
           this.tokenError = null;
           this.armRefresh(t);
-          if (t) {
-            const id = jwtIdentity(t);
-            if (id) this.rememberIdentity(id);
-          } else this.rememberIdentity(null);
+          const id = t ? jwtIdentity(t) : null;
+          if (!t || id) this.rememberIdentity(id);
+          this.keepUser(id);
           if (changed) this.recomputeLayers();
           // Sockets that run as someone else since (the source answers for another user, or for nobody), or whose
           // token was refused, get it now: before anyone is told, so nothing said of it is ahead of them.
@@ -1653,6 +1700,47 @@ export class EmberClient {
     return (this.token && jwtIdentity(this.token)) || (this.storedCurrent ? this.storedIdentity : null);
   }
 
+  /** The snapshot cache without what it holds of `id`. */
+  private uncache(id: LocalIdentity): void {
+    try {
+      this.snapshots?.clear(identityCacheKey(id));
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** Remembers who is signed in (null: nobody, or a token that does not say) for a start before the source answers. */
+  private keepUser(id: LocalIdentity | null): void {
+    const last = this.lastUser;
+    if (this.offline || (last !== undefined && (last && id ? sameIdentity(last, id) : last === id))) return;
+    this.lastUser = id;
+    // (After the one stored before was read.)
+    void this.init
+      .then(() => this.lastUser === id && this.storage.setLastUser?.(id && { subject: id.subject, ...(id.issuer !== undefined && { issuer: id.issuer }) }))
+      .catch(() => undefined);
+  }
+
+  /**
+   * The hash of `token` that a stored mutation is recorded under. Made at once: a record never waits for it, so whose it
+   * is stands in storage as soon as it is known here, and is never judged without it.
+   */
+  private hashOf(token: string): string {
+    const { hashes } = this;
+    let hash = hashes.get(token);
+    if (hash === undefined) {
+      hashes.set(token, (hash = hashToken(token)));
+      if (hashes.size > 4) hashes.delete(hashes.keys().next().value!);
+    }
+    return hash;
+  }
+
+  /** `p` was called, or goes out, under `token`: what its record says of it when that is no user's name. */
+  private recordUnder(p: Pending, token: string | null): void {
+    const { record } = p;
+    delete record.lastUser;
+    if (opaque(token)) record.tokenHash = this.hashOf(token);
+  }
+
   /**
    * Who local queries run as: the current token's subject, else the stored identity while it is the current source's
    * (`storedCurrent`); undefined when not known (a replaced source with no token yet, or an opaque one).
@@ -1700,6 +1788,9 @@ export class EmberClient {
     const suspended = !this.storedCurrent;
     this.storedCurrent = true;
     const prev = this.storedIdentity;
+    // Signed out: nothing of the user before stays cached on the device (`setAuth(undefined)` empties it all).
+    const out = id ? null : (prev ?? this.lastUser);
+    if (out) this.uncache(out);
     if (prev === id || (prev && id && prev.subject === id.subject && prev.issuer === id.issuer)) {
       tell();
       // A replaced source answered (maybe after a failed fetch) for the same user: local reads were suspended until it
@@ -1744,8 +1835,9 @@ export class EmberClient {
       p.unnamed = false;
       p.by!.token = token;
       p.record.identity = id;
+      this.recordUnder(p, token);
       // (One a plugin still seals is stored after that.)
-      if (id && !p.turn) this.store(p.record);
+      if (!p.turn) this.store(p.record);
     }
     const before = this.tokenBefore;
     this.tokenBefore = undefined;
@@ -1914,11 +2006,17 @@ export class EmberClient {
     conn.next = renewal || token === null ? undefined : { token, seq: conn.authSeq };
     conn.unsure ||= token !== null;
     conn.doubt = token === null ? undefined : {};
+    // The shard may refuse what went out under the token before: later mutations wait for what it says of those.
+    const first = renewal ? this.pending.filter((p) => p.record.shard === conn.shard && (p.out || conn.first?.has(p))) : [];
+    conn.first = new Set(first);
     const { gen } = conn;
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });
     // (Whether a renewed token is good, nothing else says: no write waits for it.)
-    conn.proof = renewal && this.options.retryRefusedAuth ? [this.marker(conn), token] : undefined;
+    const proof = renewal && this.options.retryRefusedAuth;
+    const mark = proof || first.some((p) => p.out) ? this.marker(conn) : undefined;
+    conn.past = mark;
+    conn.proof = proof ? [mark!, token] : undefined;
     // (A tab's socket through its leader closes itself instead, for another user's.)
     if (gen !== conn.gen) return;
     // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused).
@@ -1946,10 +2044,48 @@ export class EmberClient {
     if (refused) for (const sub of refused) if (this.subs.get(sub.key) === sub && !conn.qids.has(sub.qid)) this.sendSub(conn, sub);
   }
 
-  /** The mutations that waited for the socket's identity. */
-  private sendHeld(conn: Conn): void {
-    // Over a copy: sending can drop a mutation (another identity's), which would skip the next one in a live walk.
-    for (const p of [...this.pending]) if (conn.ready && p.held && p.record.shard === conn.shard) this.sendMut(conn, p);
+  /**
+   * The mutations that waited: for the socket's identity, for one before them (`Conn.first`), or for the storage. `from`:
+   * that one can go now, or is gone: none before it is looked at again.
+   */
+  private sendHeld(conn: Conn, from?: Pending): void {
+    const { pending } = this;
+    let i = 0;
+    if (from) for (let end = pending.length; i < end; ) {
+      const mid = (i + end) >> 1;
+      if (pending[mid]!.n < from.n) i = mid + 1;
+      else end = mid;
+    }
+    while (i < pending.length && conn.ready && conn.looking !== true) {
+      const p = pending[i]!;
+      if (p.record.shard === conn.shard) {
+        if (p.n > (conn.first?.values().next().value?.n ?? Infinity)) return;
+        if (p.held) this.sendMut(conn, p);
+      }
+      // (Dropped instead: the next one has its place.)
+      if (pending[i] === p) i++;
+    }
+  }
+
+  /**
+   * Restored mutations right before they go out: one that the storage does not have any more was settled by another client
+   * over the same storage, maybe long ago, and the shard may not know its `mid` any more. It is that one's.
+   */
+  private async lookUp(conn: Conn): Promise<void> {
+    const { gen } = conn;
+    const ours = this.pending.filter((p) => p.restored && p.held && p.record.shard === conn.shard);
+    conn.looking = true;
+    let stored: ReadonlySet<string> | undefined;
+    try {
+      stored = new Set(await this.storage.has!(ours.map((p) => p.record.mid)));
+    } catch {
+      /* they go as they are here */
+    }
+    if (gen !== conn.gen || this.closed) return;
+    for (const p of ours) if (stored && !stored.has(p.record.mid)) this.drop(p, null);
+    const sure = (conn.looking = new Set(ours));
+    this.sendHeld(conn);
+    if (conn.looking === sure) conn.looking = undefined;
   }
 
   /** The shard answered a frame that went after `next`, and did not refuse it: the socket runs as that. */
@@ -1965,12 +2101,18 @@ export class EmberClient {
 
   /** What a frame with a qid says of the `auth` frames before it. True: it answers a marker. */
   private answered(conn: Conn, id: string, snap: boolean): boolean {
-    const { fence, next, proof } = conn;
+    const { fence, next, proof, past } = conn;
     if (id === proof?.[0]) {
       conn.proof = undefined;
       this.accepted(proof[1]);
-      return true;
     }
+    if (id === past) {
+      // What waits to go again stays ahead.
+      conn.past = undefined;
+      for (const p of conn.first ?? []) if (p.out) conn.first!.delete(p);
+      this.sendHeld(conn);
+    }
+    if (id === proof?.[0] || id === past) return true;
     if (id === fence) conn.fence = undefined;
     else if (next) {
       const sub = conn.qids.get(id);
@@ -3382,14 +3524,20 @@ export class EmberClient {
       identity: this.localIdentity(),
     };
     const by = this.asker();
+    const unnamed = by.token === undefined && !record.identity;
+    if (unnamed) record.lastUser = null;
     return new Promise((resolve, reject) => {
-      const p: Pending = { record, unnamed: by.token === undefined && !record.identity, by: { ...by, era: this.token && this.token === this.refused ? -1 : this.opaqueEra }, update: opts?.optimisticUpdate ?? this.options.optimisticUpdates?.[record.fn], authRetried: false, sentAuthSeq: -1, resolve, reject };
+      const p: Pending = { record, n: this.midCounter, unnamed, guess: this.storedCurrent, by: { ...by, era: this.token && this.token === this.refused ? -1 : this.opaqueEra }, update: opts?.optimisticUpdate ?? this.options.optimisticUpdates?.[record.fn], authRetried: false, sentAuthSeq: -1, resolve, reject };
       this.pending.push(p);
       this.pendingByMid.set(record.mid, p);
+      if (by.token) this.recordUnder(p, by.token);
       const put = () => this.store(record);
       const send = () => {
         const conn = this.ensure(shard);
-        if (conn.ready) this.sendMut(conn, p);
+        if (!conn.ready) return;
+        // Behind the ones that go first.
+        if (conn.first?.size || conn.looking) p.held = true;
+        else this.sendMut(conn, p);
       };
       const px = this.px;
       if (px?.mutationArgs) {
@@ -3423,6 +3571,8 @@ export class EmberClient {
       const no = opts?.veto?.();
       if (no) return this.drop(p, no as EmberError);
       send();
+      // With no network nothing asks whose it is, and the app may be closed before anything does.
+      if (unnamed && !this.online) this.init.then(() => this.fetchToken()).catch(() => undefined);
       this.emitState();
     });
   }
@@ -3436,6 +3586,9 @@ export class EmberClient {
     void Promise.resolve()
       .then(() => {
         this.storing.delete(record);
+        // (The user of a source replaced since is nobody's guess.)
+        const p = record.lastUser === null && this.pendingByMid.get(record.mid);
+        if (p && p.unnamed && p.guess) record.lastUser = (this.offline ? this.storedIdentity : this.lastUser) ?? null;
         return this.storage.put(record);
       })
       .catch((e) => this.report(new EmberError("storage_error", `could not persist mutation: ${(e as Error).message}`), { shard: record.shard }));
@@ -4226,6 +4379,10 @@ export class EmberClient {
       return !now ? "wait" : sameIdentity(record.identity, now) ? "go" : "drop";
     }
     if (as && record.sentSignedOut) return "drop";
+    if (!by && record.tokenHash !== undefined) {
+      // An earlier session's, called under a token that does not say whose it is: only that one is the same user's.
+      return !as ? "wait" : opaque(as) && this.hashOf(as) === record.tokenHash ? "go" : "drop";
+    }
     if (!by?.token) return "go";
     // Called under a token that does not say whose it is: once its source was replaced, or it was refused for good, the
     // next one may be anyone's.
@@ -4240,8 +4397,11 @@ export class EmberClient {
     if (!this.runs(conn)) return this.askNext(conn);
     const fate = this.fate(p, conn.as ?? null);
     if (fate === "drop") this.drop(p);
-    if (fate !== "go") return;
+    if (fate !== "go") return void conn.first?.delete(p);
+    if (p.restored && this.storage.has && !(conn.looking as ReadonlySet<Pending> | undefined)?.has(p)) return void this.lookUp(conn);
     p.held = false;
+    p.out = true;
+    conn.first?.delete(p);
     p.open = (p.open ?? 0) + 1;
     const { record } = p;
     if (!record.identity && !record.sentSignedOut && !p.by?.token) {
@@ -4250,7 +4410,12 @@ export class EmberClient {
       else {
         record.identity = jwtIdentity(conn.as);
         p.by = { gen: this.authGen, token: conn.as, era: this.opaqueEra };
+        this.recordUnder(p, conn.as);
       }
+      this.store(record);
+    } else if (opaque(conn.as) && record.tokenHash !== this.hashOf(conn.as)) {
+      // Another token of the source it was called under: the same user's.
+      this.recordUnder(p, conn.as);
       this.store(record);
     }
     p.sentAuthSeq = conn.authSeq;
@@ -4270,16 +4435,17 @@ export class EmberClient {
 
   /**
    * Takes a pending mutation out for good (never sent again): out of storage, its optimistic effect rolled back. By
-   * default because who called it is not signed in any more.
+   * default because who called it is not signed in any more; null: another tab settled it, nobody is told.
    */
-  private drop(p: Pending, error?: EmberError): void {
+  private drop(p: Pending, error?: EmberError | null): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
     const ran = mayHaveRun(p);
-    error ??= new EmberError("identity_changed", ran ? "called as another identity; it was not sent again, and may have run before" : "called as another identity: it was not sent", undefined, { outcome: ran ? "unknown" : "rejected" });
+    if (error === undefined) error = new EmberError("identity_changed", ran ? "called as another identity; it was not sent again, and may have run before" : "called as another identity: it was not sent", undefined, { outcome: ran ? "unknown" : "rejected" });
     this.pendingByMid.delete(p.record.mid);
     this.rumMutAt.delete(p.record.mid);
     // Still in this turn's frame (not on the socket yet): it never goes out.
-    const q = this.conns.get(p.record.shard)?.out;
+    const conn = this.conns.get(p.record.shard);
+    const q = conn?.out;
     const at = q?.muts.get(p.record.mid);
     if (q && at !== undefined) {
       q.muts.delete(p.record.mid);
@@ -4289,12 +4455,14 @@ export class EmberClient {
     p.turn?.();
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
-    void Promise.resolve()
-      .then(() => this.storage.remove(p.record.mid))
-      .catch(() => undefined);
+    if (error)
+      void Promise.resolve()
+        .then(() => this.storage.remove(p.record.mid))
+        .catch(() => undefined);
     if (p.update) this.recompute();
-    p.reject(error);
+    if (error) p.reject(error);
     this.emitState();
+    conn?.first?.delete(p);
     // Nothing left for this shard: its socket may go, as after a settled mutation.
     this.release(p.record.shard);
   }
@@ -4645,6 +4813,7 @@ export class EmberClient {
           this.rumRecord("ack", conn.shard, conn.colo, sentAt);
         };
         p.open!--;
+        p.out = false;
         if (!m.ok && m.error.code === "auth_expired" && (!p.authRetried || conn.revokedRetry)) {
           this.refusedSince(conn, p.sentAuthSeq);
           // Refused before running (not deduped): re-auth, then resend once with the same mid. Refused while a revocation
@@ -4652,13 +4821,15 @@ export class EmberClient {
           // so the backoff, not the one resend, bounds it.
           const revoked = !!conn.revokedRetry;
           if (!revoked) p.authRetried = true;
-          if (!revoked && conn.authSeq > p.sentAuthSeq) {
-            this.sendMut(conn, p);
-            return;
-          }
+          (conn.first ??= new Set()).add(p);
+          const again = () => {
+            p.held = true;
+            this.sendHeld(conn, p);
+          };
+          if (!revoked && conn.authSeq > p.sentAuthSeq) return again();
           void this.reauth(conn).then((r) => {
             if (this.pendingByMid.get(p.record.mid) !== p) return;
-            if (r === "sent") this.sendMut(conn, p);
+            if (r === "sent") again();
             else if (r === "failed") {
               ackSample();
               this.settle(conn, p, m);
@@ -4730,13 +4901,7 @@ export class EmberClient {
           // shown (its access may have been revoked) and are forgotten.
           const refused = conn.as && jwtIdentity(conn.as);
           conn.as = null;
-          if (refused && this.snapshots) {
-            try {
-              this.snapshots.clear(identityCacheKey(refused));
-            } catch {
-              /* best effort */
-            }
-          }
+          if (refused) this.uncache(refused);
           for (const sub of this.shardSubs(conn.shard)) if (!sub.confirmed && sub.local?.source === "cache") this.forgetCached(sub);
         }
         if (m.code === "bad_frame" && conn.ikRefusals) {
@@ -4868,7 +5033,8 @@ export class EmberClient {
     }
     // The token may have moved while `hello` was on its way: the socket goes on as who that says before anything else is
     // sent. Refused, with another token here since: it starts over. (No mutation is on this socket yet: all wait.)
-    for (const p of this.pending) if (p.record.shard === conn.shard) p.held = true;
+    conn.first = conn.past = conn.looking = undefined;
+    for (const p of this.pending) if (p.record.shard === conn.shard) (p.held = true), (p.out = false);
     this.giveTo(conn, false);
     this.authMoved();
     if (!conn.ready) return;
@@ -4878,8 +5044,7 @@ export class EmberClient {
     conn.httpFirstDone = undefined;
     // Pipelined subscriptions already went out with hello.
     for (const sub of this.shardSubs(conn.shard)) if (!conn.qids.has(sub.qid) && !sub.localPending && !sub.httpFirst) this.sendSub(conn, sub);
-    // Over a copy: sending can drop a mutation (another identity's), which would skip the next one in a live walk.
-    for (const p of [...this.pending]) if (p.record.shard === conn.shard) this.sendMut(conn, p);
+    this.sendHeld(conn);
     // Channels join (again) on this socket.
     this.chans.onReady(conn.shard);
     this.armPing(conn);
@@ -4904,8 +5069,9 @@ export class EmberClient {
     this.rumMutAt.delete(p.record.mid);
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
-    // Feature "ack": once the mutation is out of pending storage (it will never be resent), tell the shard.
-    const ackGen = conn.ack ? conn.gen : undefined;
+    // Feature "ack": once the mutation is out of pending storage (it will never be resent), tell the shard. Not of a
+    // restored one: the tab that called it may still be open, and send it when it is back.
+    const ackGen = conn.ack && !p.restored ? conn.gen : undefined;
     const ackAuth = conn.authGen ?? -1;
     if (ackGen !== undefined) conn.acking = (conn.acking ?? 0) + 1;
     void Promise.resolve()
@@ -4930,6 +5096,7 @@ export class EmberClient {
     // (Of a send before, whose answer never came, such a refusal says nothing: that one may have run. And the shard that
     // finds a `PartialWrite` may have saved this very call, as over HTTP.)
     else p.reject(errorFromWire(m.error, "Error", m.error.kind !== "app" && (m.error.code === "PartialWrite" || (mayHaveRun(p) && BEFORE_MID.test(m.error.code))) ? "unknown" : "rejected"), true);
+    if (conn.first?.delete(p)) this.sendHeld(conn, p);
     this.emitState();
     this.release(conn.shard);
   }
