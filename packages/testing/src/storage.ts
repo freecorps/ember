@@ -37,7 +37,7 @@ export const convexSigner: FileSigner = {
 /** The URLs of `v.blob()` bodies. */
 export const testBlobUrls = blobUrls({ secret: SECRET, base: STORAGE_ORIGIN + BASE_PATH });
 
-/** `sent`: by the client with the ticket for its key (as `WRITTEN_BY_EMBER` of the runtime, the other way round). */
+/** `sent`: by the client with the ticket for its key (as the `ember-written` mark of the runtime, the other way round). */
 type Blob_ = { bytes: Uint8Array; contentType: string; sent?: true };
 
 /** The harness's bucket: object key → bytes (shared by every shard, as one R2 bucket; keys carry the shard). */
@@ -291,7 +291,7 @@ export async function serveStorage(
     if (!shard || !id || !token) return fail(400, "bad_request", "expected {shard, storageId, token}");
     const t = target(shard, id, token);
     if (!t) return fail(404, "FileNotFound", `Upload ${id} not found`);
-    if (t.row.state === "ready") return json({ ok: true, file: fileMetadata(t.row) });
+    if (t.row.state === "ready") return o.bucket.objects.has(t.row.key) ? json({ ok: true, file: fileMetadata(t.row) }) : fail(409, "object_lost", `the bytes of file ${id} are not stored any more: upload them again`);
     if (t.row.state !== "pending") return fail(409, "upload_failed", `upload ${id} is ${t.row.state}`);
     const obj = o.bucket.objects.get(t.row.key);
     if (!obj?.sent) return fail(409, "not_uploaded", "the object has not been uploaded yet");

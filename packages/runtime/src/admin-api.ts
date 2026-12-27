@@ -7,7 +7,7 @@
 
 import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
-import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, WRITTEN_BY_EMBER } from "./files.ts";
+import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import { DUE_PARKED_PAGE, type DueListed, type DueParkedPage } from "./due.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
@@ -1724,7 +1724,9 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     if (!bytes) return deps.error(413, "too_large", `at most ${IMPORT_BLOB_MAX} bytes`);
     const type = url.searchParams.get("contentType");
     try {
-      await bucket.put(key, bytes, { customMetadata: WRITTEN_BY_EMBER, sha256: sha, ...(type ? { httpMetadata: { contentType: type } } : {}) });
+      const put = await putContent(bucket, key, sha, null, async () => bytes, type ? { contentType: type } : {});
+      // Sent by a client meanwhile.
+      if (!put?.wrote) return deps.json({ ok: true, value: { key, exists: true } });
     } catch (e) {
       return putFailed(deps, bytes, sha, e);
     }

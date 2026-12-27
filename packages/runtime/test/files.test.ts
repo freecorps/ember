@@ -862,6 +862,106 @@ describe("files: what a confirmation goes by", () => {
   const storage = (shard: string) => actionStorage(env as never, shard, () => shardStub(shard) as unknown as FileRpc);
   const rpc = (shard: string) => shardStub(shard) as unknown as FileRpc;
   const file = async (r: Response) => (await r.json()) as { file?: Record<string, unknown>; error?: { code: string } };
+  /** The bucket, whose first `head` of `key` is followed by `then` before anybody hears of it; and the calls it got. */
+  const looked = (key: string, then: () => Promise<unknown>) => {
+    const calls: string[] = [];
+    let once = true;
+    const bucket = new Proxy(env.EMBER_FILES, {
+      get(b, p) {
+        const f = (b as unknown as Record<PropertyKey, unknown>)[p];
+        if (typeof f !== "function") return f;
+        return async (...a: unknown[]) => {
+          calls.push(String(p));
+          const out = await Reflect.apply(f, b, a);
+          if (p === "head" && a[0] === key && once) (once = false), await then();
+          return out;
+        };
+      },
+    });
+    return { bucket, calls };
+  };
+  const ticketOf = async (shard: string, data: Uint8Array, hashed = true) => (await mutate(shard, "files:generate", { size: data.length, ...(hashed ? { sha256: await sha(data) } : {}) })) as UploadTicket;
+  const send = (t: UploadTicket, data: Uint8Array) => SELF.fetch(abs(t.url!), { method: "PUT", headers: t.headers ?? {}, body: data });
+  const importBlob = async (e: typeof env, shard: string, data: Uint8Array) => {
+    const ctx = createExecutionContext();
+    const url = `http://ember/api/_ember/import/blob?shard=${shard}&sha256=${await sha(data)}`;
+    const res = await worker.fetch!(new Request(url, { method: "PUT", body: data, headers: { authorization: "Bearer admin-secret", "content-length": String(data.length) } }) as never, e as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    return (await res.json()) as { value: { exists: boolean } };
+  };
+  /** Each way in which Ember itself writes the object of a content: `prepare`, and then the write over a bucket. */
+  const writers: Record<string, (shard: string, data: Uint8Array) => Promise<(bucket: R2Bucket) => Promise<unknown>>> = Object.fromEntries([
+    ...[true, false].map((hashed) => [`the confirmation of another upload${hashed ? "" : " without a hash"}`, async (shard: string, data: Uint8Array) => {
+      const t = await ticketOf(shard, data, hashed);
+      expect((await send(t, data)).status).toBe(200);
+      return async (bucket: R2Bucket) => expect(await confirmUpload(bucket, rpc(shard), shard, t.storageId, t.token)).toMatchObject({ ok: true });
+    }]),
+    ["ctx.storage.store", async (shard: string, data: Uint8Array) => (bucket: R2Bucket) => actionStorage({ ...env, EMBER_FILES: bucket } as never, shard, () => rpc(shard)).store(data)],
+    ["an import", async (shard: string, data: Uint8Array) => (bucket: R2Bucket) => importBlob({ ...env, EMBER_FILES: bucket } as never, shard, data)],
+  ]);
+
+  for (const [n, [name, prepare]] of Object.entries(writers).entries()) {
+    it(`an upload that arrives while ${name} writes the same content is confirmed, also by its event alone`, async () => {
+      // (`other`: something else lies at the key, which is written over.)
+      for (const [i, other] of [false, true].entries()) {
+        const shard = `org:sent-race-${n}-${i}`;
+        const data = enc.encode(`one content, sent twice at a time (${n}, ${i})`);
+        const key = fileKey(shard, await sha(data));
+        const t = await ticketOf(shard, data);
+        const write = await prepare(shard, data);
+        if (other && name !== "an import") await env.EMBER_FILES.put(key, "other", { sha256: await sha(enc.encode("other")) });
+        const out = await write(looked(key, async () => expect((await send(t, data)).status).toBe(200)).bucket);
+        if (name === "an import") expect(out).toMatchObject({ value: { exists: true } });
+        const ctx = createExecutionContext();
+        const body: R2EventMessage = { account: "a", bucket: "b", action: "PutObject", object: { key } };
+        await worker.queue({ queue: "ember-test-files", messages: [{ id: "1", timestamp: new Date(), attempts: 1, body, ack() {}, retry() {} }], ackAll() {}, retryAll() {} } as never, env as never, ctx);
+        await waitOnExecutionContext(ctx);
+        expect(await query(shard, "files:meta", { id: t.storageId })).toMatchObject({ state: "ready" });
+        expect(await file(await confirm(shard, t))).toMatchObject({ file: { state: "ready" } });
+        expect(new Uint8Array(await (await env.EMBER_FILES.get(key))!.arrayBuffer())).toEqual(data);
+      }
+    });
+
+    it(`an upload that was not sent is not confirmed by ${name}; sent after it, it is`, async () => {
+      const shard = `org:unsent-${n}`;
+      const data = enc.encode(`the content of somebody else (${n})`);
+      const t = await ticketOf(shard, data);
+      await (await prepare(shard, data))(env.EMBER_FILES);
+      expect(await file(await confirm(shard, t))).toMatchObject({ error: { code: "not_uploaded" } });
+      // Bytes that are not that content are refused before they are written, and are no upload either.
+      expect((await send(t, enc.encode("x".repeat(data.length)))).status).toBe(400);
+      expect(await file(await confirm(shard, t))).toMatchObject({ error: { code: "not_uploaded" } });
+      expect((await send(t, data)).status).toBe(200);
+      expect(await file(await confirm(shard, t))).toMatchObject({ file: { state: "ready" } });
+    });
+  }
+
+  it("content that the shard has is not read: the put to t/ checks the hash, and the confirmation takes two heads more", async () => {
+    const shard = "org:known-cost";
+    const data = enc.encode("known content");
+    await storage(shard).store(data);
+    const t = await ticketOf(shard, data);
+    const tmp = tmpKey(shard, t.storageId);
+    expect((await send(t, enc.encode("x".repeat(data.length)))).status).toBe(400);
+    expect(await env.EMBER_FILES.head(tmp)).toBeNull();
+    expect((await send(t, data)).status).toBe(200);
+    const { bucket, calls } = looked(tmp, async () => undefined);
+    const again = () => confirmUpload(bucket, rpc(shard), shard, t.storageId, t.token);
+    expect(await again()).toMatchObject({ ok: true });
+    expect(calls).toEqual(["head", "head", "head", "delete"]);
+    // As its R2 event finds it, after the client.
+    calls.length = 0;
+    expect(await again()).toMatchObject({ ok: true });
+    expect(calls).toEqual(["head", "head"]);
+  });
+
+  it("a store whose object others keep writing and deleting gives up, and leaves no file", async () => {
+    const shard = "org:contended";
+    const bucket = new Proxy(env.EMBER_FILES, { get: (_b, p) => (p === "head" || p === "put" ? async () => null : undefined) });
+    await expect(actionStorage({ ...env, EMBER_FILES: bucket } as never, shard, () => rpc(shard)).store("x")).rejects.toThrow(/try again/);
+    expect(await runInDurableObject(shardStub(shard), (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files"`).one().n)).toBe(0);
+  });
 
   it("a ticket is confirmed by what its client sent: not by what a file of the shard has, nor by what another stores afterwards", async () => {
     const shard = "org:sent";
@@ -919,19 +1019,7 @@ describe("files: what a confirmation goes by", () => {
       const t = (await mutate(shard, "files:generate", size === undefined ? {} : { size })) as UploadTicket;
       const tmp = tmpKey(shard, t.storageId);
       await env.EMBER_FILES.put(tmp, enc.encode("ten bytes!"));
-      let once = true;
-      const bucket = new Proxy(env.EMBER_FILES, {
-        get(b, p) {
-          const f = (b as unknown as Record<PropertyKey, unknown>)[p];
-          if (p !== "head") return typeof f === "function" ? (f as (...a: unknown[]) => unknown).bind(b) : f;
-          return async (k: string) => {
-            const h = await b.head(k);
-            if (k === tmp && once) (once = false), await b.put(tmp, large);
-            return h;
-          };
-        },
-      });
-      return confirmUpload(bucket, rpc(shard), shard, t.storageId, t.token);
+      return confirmUpload(looked(tmp, () => env.EMBER_FILES.put(tmp, large)).bucket, rpc(shard), shard, t.storageId, t.token);
     };
     expect(await replaced(10)).toMatchObject({ ok: false, code: "size_mismatch" });
     expect(await env.EMBER_FILES.head(fileKey(shard, await sha(large)))).toBeNull();

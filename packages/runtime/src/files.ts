@@ -237,7 +237,27 @@ async function hashObject(bucket: R2Bucket, key: string): Promise<{ sha: string;
  * On every object that this runtime writes to an `f/` key. One without it was sent by the client that has the ticket for the key: a
  * shard gives one at a time (`FileStore.generateUploadUrl`). No header of a presigned URL, which a bucket's CORS rules would have to name.
  */
-export const WRITTEN_BY_EMBER = { "ember-written": "1" };
+const WRITTEN_BY_EMBER = { "ember-written": "1" };
+/** How often `putContent` looks again when somebody else writes or deletes the object in between. */
+const PUT_TRIES = 5;
+
+/**
+ * The object at the `f/` key of `sha`, written if it is not there (`seen`: what the caller's `head` found). **What this runtime writes never
+ * replaces an object that has the content**: so once the client with the ticket for the key has sent it, its object stays without the mark for
+ * as long as it exists, whoever stores the same content meanwhile, and its confirmation finds it (`sentFor`). The other way round, a PUT of
+ * the client replaces the marked object. Null: `body` had nothing to write.
+ */
+export async function putContent(bucket: R2Bucket, key: string, sha: string, seen: R2Object | null, body: () => Promise<ReadableStream | Uint8Array | null>, httpMetadata: R2HTTPMetadata): Promise<{ object: R2Object; wrote: boolean } | null> {
+  for (let i = 0; i < PUT_TRIES; i++) {
+    if (seen && holds(seen, sha)) return { object: seen, wrote: false };
+    const bytes = await body();
+    if (!bytes) return null;
+    const object = await bucket.put(key, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata, sha256: sha, onlyIf: seen ? { etagMatches: seen.etag } : { etagDoesNotMatch: "*" } });
+    if (object) return { object, wrote: true };
+    seen = await bucket.head(key);
+  }
+  throw new Error(`${key} is written and deleted by others all the time: try again`);
+}
 /** How far R2's clock may be behind the shard's. */
 const CLOCK_SLACK_MS = 5 * 60_000;
 /** Whether the object at the key of `row`'s content is what the client with its ticket sent, and not what was there or somebody else stored. */
@@ -273,7 +293,7 @@ const OBJECT_LOST = "object_lost";
 const notPending = (r: FileRow): ConfirmResult => ({ ok: false, status: 409, code: "upload_failed", message: `upload ${r.id} is ${r.state}` });
 
 /** Whether the object at a content-addressed key is that content, as far as R2 knows (one written without a checksum is taken at its key's word). */
-const holds = (head: R2Object | null, sha: string): head is R2Object => !!head && (checksumHex(head) ?? sha) === sha;
+const holds = (head: R2Object, sha: string): boolean => (checksumHex(head) ?? sha) === sha;
 
 /** `t/` uploads up to this size are read once into memory (hash and copy from the same bytes: one R2 read, not two). */
 const SMALL_UPLOAD = 4 * 1024 * 1024;
@@ -290,12 +310,9 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
     // A confirmation that stopped after `fileReady` (the copy below failed, the Worker died) left its `t/` upload
     // behind, and maybe no object at the row's key: finish it from the upload before answering that it is ready.
     const tmp = tmpKey(shard, id);
-    if (row.key !== tmp && (await bucket.head(tmp))) {
-      await ensureObject(bucket, row.key, async () => {
-        const src = await bucket.get(tmp);
-        if (!src) throw new Error(`the upload ${tmp} disappeared before ${row.key} could be written again`);
-        await bucket.put(row.key, src.body, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: src.httpMetadata ?? {}, ...(row.sha256 ? { sha256: row.sha256 } : {}) });
-      });
+    const left = row.key === tmp ? null : await bucket.head(tmp);
+    if (left) {
+      await ensureObject(bucket, row.key, parseFileKey(row.key)!.rest, async () => (await bucket.get(tmp))?.body ?? null, left.httpMetadata ?? {});
       await bucket.delete(tmp);
     } else if (!(await bucket.head(row.key))) {
       // (A restore to a time before the file was collected leaves such a row. An upload without the ticket's `sha256` brings the object back.)
@@ -343,24 +360,18 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   if (!sha) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
   if (row.sha256 && sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
   const final = fileKey(shard, sha);
-  let target = await bucket.head(final);
-  const wrote = !holds(target, sha);
-  if (wrote) {
-    if (bytes) target = await bucket.put(final, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
-    else {
-      const src = await bucket.get(row.key);
-      if (!src) return { ok: false, status: 409, code: "not_uploaded", message: "the object disappeared" };
-      target = await bucket.put(final, src.body, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
-    }
-  }
+  const sent = async () => bytes ?? (await bucket.get(row.key))?.body ?? null;
+  const put = await putContent(bucket, final, sha, await bucket.head(final), sent, head.httpMetadata ?? {});
+  if (!put) return { ok: false, status: 409, code: "not_uploaded", message: "the object disappeared" };
+  const { object: target, wrote } = put;
   // The size of the bytes that have this hash. (Those that `head` saw may have been replaced before they were read: a URL can be used more than once.)
-  const size = target?.size ?? bytes?.byteLength ?? head.size;
+  const size = target.size;
   const wrong = badSize(size);
   if (wrong) {
     if (wrote) await dropUnreferenced(rpc, bucket, shard, final);
     return wrong;
   }
-  const r = await rpc.fileReady(shard, id, { size, etag: target?.etag ?? head.etag, sha256: sha, key: final, ...contentType });
+  const r = await rpc.fileReady(shard, id, { size, etag: target.etag, sha256: sha, key: final, ...contentType });
   if (!r.ok) return { ok: false, status: 503, code: r.code, message: r.message };
   if (r.value.state !== "ready") {
     // The upload ended meanwhile (an abort): its row does not name the copy made above.
@@ -370,15 +381,7 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   // The `final` object seen above may have been an orphan that a GC turn or the orphan sweep deleted before the row
   // existed (`fileReady` is refused only while their tombstone is there). The row protects it from now on: copy again.
   // Also when this call wrote `final` itself: a deleter that decided before the put (see `store`) may have removed it.
-  await ensureObject(bucket, final, async () => {
-    if (bytes) {
-      await bucket.put(final, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
-      return;
-    }
-    const src = await bucket.get(row.key);
-    if (!src) throw new Error(`the upload ${row.key} disappeared before ${final} could be written again`);
-    await bucket.put(final, src.body, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
-  });
+  await ensureObject(bucket, final, sha, sent, head.httpMetadata ?? {});
   await bucket.delete(row.key);
   return { ok: true, file: metaOf(r.value) };
 }
@@ -707,8 +710,8 @@ async function toBytes(data: StorableData): Promise<Uint8Array> {
 }
 
 /** Writes `key` again when it is missing (after the row that references it exists). */
-async function ensureObject(bucket: R2Bucket, key: string, write: () => Promise<unknown>): Promise<void> {
-  if (!(await bucket.head(key))) await write();
+async function ensureObject(bucket: R2Bucket, key: string, sha: string, body: () => Promise<ReadableStream | Uint8Array | null>, httpMetadata: R2HTTPMetadata): Promise<void> {
+  if (!(await putContent(bucket, key, sha, await bucket.head(key), body, httpMetadata))) throw new Error(`the upload disappeared before ${key} could be written again`);
 }
 
 /**
@@ -841,14 +844,13 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       const key = fileKey(shard, sha);
       const contentType = opts?.contentType ?? (data instanceof Blob && data.type ? data.type : null);
       const b = bucket();
-      const put = () => b.put(key, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: { contentType: contentType ?? "application/octet-stream" }, sha256: sha });
-      let head = await b.head(key);
-      const wrote = !holds(head, sha);
-      const there = head?.httpMetadata?.contentType;
-      if (wrote) head = await put();
+      const body = async () => bytes;
+      const http = { contentType: contentType ?? "application/octet-stream" };
+      const { object: head, wrote } = (await putContent(b, key, sha, await b.head(key), body, http))!;
+      const there = wrote ? undefined : head.httpMetadata?.contentType;
       let r: FileResult<string>;
       try {
-        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head?.etag ?? null, ...(there !== undefined ? { objectType: there } : {}), ...(opts?.collect !== undefined ? { collect: opts.collect } : {}) };
+        const info = { sha256: sha, size: bytes.byteLength, contentType, etag: head.etag, ...(there !== undefined ? { objectType: there } : {}), ...(opts?.collect !== undefined ? { collect: opts.collect } : {}) };
         r = await rpc().fileRegister(shard, info);
         // The shard is deleting an earlier file of these bytes: soon over, and the object is written again below.
         for (const ms of BUSY_WAITS_MS) {
@@ -870,7 +872,7 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       // decided before this put (a GC retry of a stale tombstone, a sweep working from an older listing) may remove
       // it and drop its tombstone before `fileRegister` runs.
       try {
-        await ensureObject(b, key, put);
+        await ensureObject(b, key, sha, body, http);
       } catch (e) {
         // Else the shard would say that it has bytes that are nowhere, for good in an app that keeps its files.
         await rpc()

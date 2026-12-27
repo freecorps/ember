@@ -1,6 +1,8 @@
 // PR 5b (v0.10): ctx.storage in memory, measure / lastStats, close / dispose, advance syncing replicas between jobs,
 // and convexTest forwarding app / triggers / replicas / limits.
 import { describe, expect, it, vi } from "vitest";
+import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
+import { MemoryBucket, serveStorage } from "../src/storage.ts";
 import {
   actionGeneric as action,
   anyApi,
@@ -12,6 +14,7 @@ import {
   defineTable,
   defineTriggers,
   defineTxnState,
+  FileStore,
   httpAction,
   httpRouter,
   internalMutationGeneric as internalMutation,
@@ -233,6 +236,22 @@ describe("ctx.storage in actions and HTTP actions", () => {
       expect(new Set([first, ...ids]).size).toBe(fileIds === "unique" ? 3 : 1);
       for (const id of ids) expect(await t.action(api.files.meta, { id })).toMatchObject({ state: "ready", contentType: fileIds === "unique" ? "application/octet-stream" : "image/png" });
     }
+  });
+
+  it("the confirmation of a file whose object is gone says so, as the runtime's", async () => {
+    const driver = createNodeSqliteDriver();
+    FileStore.ensureTable(driver);
+    const row = FileStore.ofDriver(driver, { shard: () => "s" }).register({ sha256: await sha256("ok"), size: 2, contentType: null, etag: null }, 1);
+    const bucket = new MemoryBucket();
+    const confirm = async () => {
+      const url = new URL("http://test/api/storage/confirm");
+      const r = await serveStorage(new Request(url, { method: "POST", body: JSON.stringify({ shard: "s", storageId: row.id, token: row.token }) }), url, { bucket, byHash: false, driverOf: () => driver, now: () => 1, collect() {} });
+      return [r!.status, ((await r!.json()) as { error?: { code: string } }).error?.code];
+    };
+    expect(await confirm()).toEqual([409, "object_lost"]);
+    bucket.objects.set(row.key, { bytes: new TextEncoder().encode("ok"), contentType: "text/plain" });
+    expect(await confirm()).toEqual([200, undefined]);
+    driver.close();
   });
 
   it("a ticket for bytes that are there asks for them all the same, and the upload is a file of its own", async () => {
