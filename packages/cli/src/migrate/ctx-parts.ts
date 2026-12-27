@@ -15,6 +15,7 @@ const CONVEX = /\/(node_modules\/(convex|convex-helpers|@convex-dev\/[^/]+)|_gen
 
 /** A ctx of `convex/server`: what it is of (`GenericQueryCtx<DataModel>`) is the app's tables. */
 const CTX = /^Generic(Query|Mutation|Action)Ctx$/;
+const SERVER = /\/node_modules\/convex\//;
 /** The types of TypeScript's own that say which members of another type a value has. */
 const PICKS = new Set(["Pick", "Omit", "Partial", "Required", "Readonly"]);
 
@@ -49,7 +50,10 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
   };
   /** Whether the app says what a member is: where it writes it, or by a type that makes it (`{ [K in "a" | "b"]: R }`). */
   const isOurs = (p: ts.Symbol, of: ts.Type): boolean =>
-    p.declarations?.length ? p.declarations.some((d) => a.inProject(d)) : isPick(of) ? argumentsOf(of).some((x) => typesOf(x).some((y) => isOurs(p, y))) : !!of.symbol?.declarations?.some((d) => a.inProject(d));
+    p.declarations?.length
+      ? p.declarations.some((d) => a.inProject(d))
+      : // (`type Ctxs = Record<"near" | "far", QueryCtx>`: by its name in the app.)
+        [of.symbol, of.aliasSymbol].some((x) => x?.declarations?.some((d) => a.inProject(d))) || (isPick(of) && argumentsOf(of).some((x) => typesOf(x).some((y) => isOurs(p, y))));
   /** The types that a value of a type gives: its elements, its members, what it returns, what it calls a function with. */
   const inside = (t: ts.Type): readonly ts.Type[] =>
     typesOf(t).flatMap((x) => [
@@ -63,13 +67,12 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
   const argumentsOf = (t: ts.Type): readonly ts.Type[] => (isReference(t) ? checker.getTypeArguments(t as ts.TypeReference) : (t.aliasTypeArguments ?? []));
   /**
    * The types of the values that one of a type may have in it, for those that are not read out of it: `R` of an `R[]`, a `Set<R>`, a
-   * `Box<R>`. A ctx has the app's tables only. `Pick<R, "db">` has no `R`: it has members of one, and in them what an `R` has.
+   * `Box<R>`. Two are not taken for that: a ctx has the app's tables only, and `Pick<QueryCtx, "db">` has no ctx, but members of one.
    */
-  const heldBy = (t: ts.Type): readonly ts.Type[] => {
-    // (A tuple has no name.)
-    if (isReference(t)) return CTX.test(t.symbol?.name ?? "") && !!t.symbol.declarations?.every(isConvex) ? [] : argumentsOf(t);
-    return isPick(t) ? argumentsOf(t).flatMap((x) => (x.flags & ts.TypeFlags.Instantiable ? [x] : typesOf(x).flatMap(heldBy))) : argumentsOf(t);
-  };
+  const heldBy = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : isPick(t) ? argumentsOf(t).flatMap(pickedOf) : argumentsOf(t));
+  const pickedOf = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : t.isUnionOrIntersection() ? t.types.flatMap(pickedOf) : isPick(t) ? heldBy(t) : [t]);
+  // (A tuple has no name.)
+  const isCtx = (t: ts.Type): boolean => isReference(t) && CTX.test(t.symbol?.name ?? "") && !!t.symbol.declarations?.every((d) => SERVER.test(d.getSourceFile().fileName));
   const isPick = (t: ts.Type): boolean => !isReference(t) && !!t.aliasSymbol && PICKS.has(t.aliasSymbol.name) && !!t.aliasSymbol.declarations?.every((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   /** The same, of what it has in it too: `{ ctx: QueryCtx; ids: ItemId[] }`, `R[]`, `Record<string, R>`, `() => R`. */
   const holding = new Map<ts.Type, readonly string[]>();
@@ -109,7 +112,8 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
   const isKnown = (t: ts.Type, name: string): boolean =>
     typesOf(t).every((x) => {
       const has = checker.getPropertyOfType(x, name);
-      if (!has) return isTold(x);
+      // (An `any` that was given for `Pick<QueryCtx, "db">` may have the rest of a ctx too.)
+      if (!has) return isTold(x) && !isPick(x);
       const by = has.declarations;
       return !!by?.length && by.every((d) => isConvex(d) || (a.inProject(d) && (ts.isPropertySignature(d) || ts.isMethodSignature(d) || ts.isPropertyAssignment(d))));
     });
@@ -143,16 +147,17 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       for (const y of typesOf(to)) {
         // (`any[]` for `Iterable<R>`: each with each, where they are not the same thing.)
         const [has, of] = [heldBy(x), heldBy(y)];
-        const same = !isPick(x) && has.length === of.length && ((x as ts.TypeReference).target === (y as ts.TypeReference).target || (!!x.aliasSymbol && x.aliasSymbol === y.aliasSymbol));
+        const same = has.length === of.length && ((x as ts.TypeReference).target === (y as ts.TypeReference).target || (!!x.aliasSymbol && x.aliasSymbol === y.aliasSymbol));
         has.forEach((h, i) => (same ? [of[i]!] : of).forEach((o) => meets(h, o)));
         const [listed, index] = [y.getNumberIndexType() ?? y.getStringIndexType(), x.getNumberIndexType() ?? x.getStringIndexType()];
-        if (listed) for (const h of index ? [index] : checker.getPropertiesOfType(x).filter((p) => p.declarations?.some((d) => a.inProject(d))).map((p) => checker.getTypeOfSymbol(p))) meets(h, listed);
+        if (listed) for (const h of index ? [index] : checker.getPropertiesOfType(x).filter((p) => !p.declarations?.length || isOurs(p, x)).map((p) => checker.getTypeOfSymbol(p))) meets(h, listed);
         for (const p of y.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(y) : []) {
           // (One of a `Record<"a", R>` is declared nowhere.)
           if (p.declarations?.length && !isOurs(p, y)) continue;
           const h = checker.getPropertyOfType(x, p.name);
           const by = h ? checker.getTypeOfSymbol(h) : index;
           if (by) meets(by, checker.getTypeOfSymbol(p));
+          else if (isPick(x)) lose(holds(checker.getTypeOfSymbol(p)));
         }
         const [gives, wants] = [x, y].map((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => checker.getReturnTypeOfSignature(c)));
         gives!.forEach((h) => wants!.forEach((o) => meets(h, o)));
@@ -261,7 +266,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     // What a package gives.
     if ((ts.isCallExpression(n) && n.expression.kind !== ts.SyntaxKind.SuperKeyword) || ts.isNewExpression(n)) {
       // (`new Triggers<DataModel>()`: a class that writes no constructor.)
-      const by = checker.getResolvedSignature(n)?.declaration ?? (ts.isNewExpression(n) ? typeOf(n).symbol?.declarations?.find((d) => ts.isClassDeclaration(d) && isConvex(d)) : undefined);
+      const by = checker.getResolvedSignature(n)?.declaration ?? (ts.isNewExpression(n) ? classAt(n.expression) : undefined);
       if (!by || (!a.inProject(by) && !isConvex(by))) lose(fits(typeOf(n)));
       // (`as<R>(value)`: what the call says it gives, that nothing it is given has.)
       const isOpen = !by || (!isConvex(by) && (!a.inProject(by) || !!(by as ts.SignatureDeclaration).typeParameters?.length));
@@ -290,6 +295,12 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       else lose(holds(typeOf(n.initializer)));
     }
     ts.forEachChild(n, visit);
+  };
+  /** The class of Convex's that a name is: not a variable that is said to have one (`const T: typeof Triggers = other`). */
+  const classAt = (e: ts.Expression): ts.ClassDeclaration | undefined => {
+    const x = skipOuter(e);
+    const by = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(x) ? x.name : x);
+    return (by && by.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(by) : by)?.declarations?.find((d): d is ts.ClassDeclaration => ts.isClassDeclaration(d) && isConvex(d));
   };
   /** The names that the parameters from `at` on ask for. */
   const askedAfter = (call: ts.CallExpression | ts.NewExpression, at: number): readonly string[] => {

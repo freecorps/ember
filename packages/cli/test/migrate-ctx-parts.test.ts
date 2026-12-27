@@ -24,9 +24,8 @@ const FILES = {
   "_generated/api.js": 'import { anyApi } from "convex/server";\nexport const internal = anyApi;\n',
   "../node_modules/@convex-dev/sowing/package.json": '{ "name": "@convex-dev/sowing", "version": "0.0.0", "type": "module", "main": "index.js", "types": "index.d.ts" }',
   "../node_modules/@convex-dev/sowing/index.js": "export const abortSowing = async () => true;\n",
-  "../node_modules/@convex-dev/sowing/index.d.ts": 'import type { GenericDataModel, GenericMutationCtx } from "convex/server";\nexport declare function abortSowing(ctx: Pick<GenericMutationCtx<GenericDataModel>, "runMutation" | "runQuery">, id: string): Promise<boolean>;\n',
-  // (Classes that write no constructor.)
-  "../node_modules/racks/index.d.ts": "export declare class Rack<T> { get(): T }\nexport declare class Rail { runQuery(ref: any, args: object): Promise<any> }\n",
+  "../node_modules/@convex-dev/sowing/index.d.ts": 'import type { GenericDataModel, GenericMutationCtx } from "convex/server";\nexport declare function abortSowing(ctx: Pick<GenericMutationCtx<GenericDataModel>, "runMutation" | "runQuery">, id: string): Promise<boolean>;\n/** Has the name of a ctx, and is none. */\nexport interface GenericQueryCtx<T> { each(run: (c: T) => void): void }\n',
+  "../node_modules/racks/index.d.ts": "export declare class Rack<T> { get(): T }\nexport declare class Rail { runQuery(ref: any, args: object): Promise<any> }\nexport interface Shelf<T> { ctx: T }\nexport declare class Crate<T> { ctx: T; n: number }\n/** A copy with members of its own. */\nexport declare function counted(ctx: unknown): any;\n",
 };
 const f = (body: string) => `export const f = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body} } });\n`;
 const PLAIN = f("return await seedsOf(ctx, [id]);");
@@ -82,6 +81,8 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
 
   // (Each has something under `runQuery` that nothing shows to be the ctx's, by a type that says which members of another it has.)
   const EACH = "const all: Array<Promise<string[]>> = []; g.each((c) => { all.push(seedsOf(c, [id])); }); return await Promise.all(all);";
+  const RACKS = 'import { counted, type Crate, type Shelf } from "racks";\n';
+  const CTXS = 'type Ctxs = Record<"near" | "far", QueryCtx>;\n';
   const HOLDER = "type Holder<T> = { each(f: (c: T) => void): void; n: number };\n";
   it.each<[string, string]>([
     ["what a function of a picked object is called with", `${HOLDER}const h: Pick<Holder<any>, "each"> = loose;\n${f(`const g: Pick<Holder<QueryCtx>, "each"> = h; ${EACH}`)}`],
@@ -99,6 +100,7 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
     ["a member picked of a type parameter", `async function mid<T extends { ctx: QueryCtx }>(i: Pick<T, "ctx">) { return await seedsOf(i.ctx, []); }\nconst h: { ctx: any } = { ctx: 1 };\n${f("return [id, await mid(h)];")}`],
     ["what a function is called with, of a type of the app's that has the name of one of TypeScript's", `namespace Own { export type Pick<T> = { each(run: (c: T) => void): void }; export type Omit<T> = { each(run: (c: T) => void): void; n?: 1 }; }\nconst h: Own.Omit<any> = loose;\n${f(`const g: Own.Pick<QueryCtx> = h; ${EACH}`)}`],
     ["what a function is called with, of a type of the app's that has the name of a ctx's", `namespace Own { export interface GenericQueryCtx<T> { each(run: (c: T) => void): void } }\nconst h: Own.GenericQueryCtx<any> = loose;\n${f(`const g: Own.GenericQueryCtx<QueryCtx> = h; ${EACH}`)}`],
+    ["what a function is called with, of a type of another package of Convex's that has the name of a ctx's", `import type { GenericQueryCtx as Theirs } from "@convex-dev/sowing";\nconst h: Theirs<any> = loose;\n${f(`const g: Theirs<QueryCtx> = h; ${EACH}`)}`],
     ["what an object of a package's class gives", `import { Rack } from "racks";\n${f("return await seedsOf(new Rack<QueryCtx>().get(), [id]);")}`],
     ["an object of a class of the app's over a package's", `import { Rail } from "racks";\nclass Own extends Rail {}\n${f("return await seedsOf(new Own(), [id]);")}`],
     ["the member itself, picked of any", `declare const h: Pick<any, "runQuery">;\n${f("return await seedsOf(h, [id]);")}`],
@@ -112,6 +114,31 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
     ["a member by a type that makes its name", `const h: { a: any; b: any } = { a: 1, b: 1 };\n${f('const g: { [K in "a" | "b"]: QueryCtx } = h; return await seedsOf(g.a, [id]);')}`],
     ["a member picked of a type that makes its name", `const h: { a: any; b: any } = { a: 1, b: 1 };\n${f('const g: Pick<{ [K in "a" | "b"]: QueryCtx }, "a"> = h; return await seedsOf(g.a, [id]);')}`],
     ["a member of a record", `const h: Record<string, any> = {};\n${f("const g: { a?: QueryCtx } = h; return await seedsOf(g.a!, [id]);")}`],
+    // (A type that says which members of others a value has, where what it says it of is no ctx itself.)
+    ["a member of a package's type, without one of the app's", `${RACKS}async function mid(g: Omit<Shelf<QueryCtx> & { n: number }, "n">) { return await seedsOf(g.ctx, []); }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["a member of a package's class, that nobody writes to", `${RACKS}async function mid(g: Readonly<Crate<QueryCtx> & { at: 1 }>) { return await seedsOf(g.ctx, []); }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["a member of what a Promise gives", `${RACKS}async function mid(g: Promise<Omit<Shelf<QueryCtx> & { n: number }, "n">>) { return await seedsOf((await g).ctx, []); }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["a member of a package's type, of a type parameter", `${RACKS}async function mid<T extends QueryCtx>(g: Omit<Shelf<T> & { at: 1 }, "at">) { return await seedsOf(g.ctx, []); }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["a member picked of any, for one of a package's type", `${RACKS}async function mid(h: Pick<any, "ctx">) { const g: Pick<Shelf<QueryCtx>, "ctx"> = h; return await seedsOf(g.ctx, []); }\n${f("return [id, await mid({ ctx: counted(ctx) })];")}`],
+    ["a member picked of any, for a record", `${RACKS}async function mid(h: Pick<any, "a">) { const g: Record<string, QueryCtx> = h; return await seedsOf(g.a!, []); }\n${f("return [id, await mid({ a: counted(ctx) })];")}`],
+    ["any, all of whose members may be missing", `${RACKS}async function mid(h: Partial<any>) { const g: Partial<Shelf<QueryCtx>> = h; return await seedsOf(g.ctx!, []); }\n${f("return [id, await mid({ ctx: counted(ctx) })];")}`],
+    ["a member picked of a type that makes its name, for a record", `${RACKS}async function mid(h: Pick<{ [K in "a" | "b"]: any }, "a">) { const g: Record<string, QueryCtx> = h; return await seedsOf(g.a!, []); }\n${f("return [id, await mid({ a: counted(ctx) })];")}`],
+    ["a member of a type that makes its name, for a record", `${RACKS}async function mid(h: { [K in "a" | "b"]: any }) { const g: Record<string, QueryCtx> = h; return await seedsOf(g.a!, []); }\n${f("return [id, await mid({ a: counted(ctx), b: 1 })];")}`],
+    ["a member of a record of one name, for a record", `${RACKS}async function mid(h: Record<"a", any>) { const g: { [k: string]: QueryCtx } = h; return await seedsOf(g.a!, []); }\n${f("return [id, await mid({ a: counted(ctx) })];")}`],
+    // (A database, by its type, that is taken for more of a ctx where nothing is cast.)
+    ["what may be of a ctx, of what is given for its database", `${RACKS}async function mid(c: Pick<QueryCtx, "db">) { const o: Partial<QueryCtx> = c; return o.runQuery ? await seedsOf({ runQuery: o.runQuery }, []) : []; }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["a database or a ctx, that is asked which", `${RACKS}async function mid(c: Pick<QueryCtx, "db"> | QueryCtx) { return "runQuery" in c ? await seedsOf(c, []) : []; }\n${f('const c: Pick<QueryCtx, "db"> = counted(ctx); return [id, await mid(c)];')}`],
+    ["a database, cast to it or a ctx", `${RACKS}async function mid(c: Pick<QueryCtx, "db">) { const o = c as Pick<QueryCtx, "db"> | QueryCtx; return "runQuery" in o ? await seedsOf(o, []) : []; }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["all of a ctx but the member, and then what may be of one", `${RACKS}async function mid(c: Omit<QueryCtx, "runQuery">) { const o: Partial<QueryCtx> = c; return o.runQuery ? await seedsOf({ runQuery: o.runQuery }, []) : []; }\n${f("return [id, await mid(counted(ctx))];")}`],
+    ["an object without its ctx, for one that may have it", `${RACKS}async function mid(c: Omit<{ ctx: QueryCtx; at: number }, "ctx">) { const o: { at: number; ctx?: QueryCtx } = c; return o.ctx ? await seedsOf(o.ctx, []) : []; }\n${f("return [id, await mid(counted({ at: 1, ctx }))];")}`],
+    ["a database, for an object that may have a ctx", `${RACKS}async function mid(c: Pick<QueryCtx, "db">) { const o: { db: QueryCtx["db"]; near?: QueryCtx } = c; return o.near ? await seedsOf(o.near, []) : []; }\n${f("return [id, await mid(counted({ db: ctx.db, near: ctx }))];")}`],
+    // (A record of the names of ctxs, that goes by a name of its own.)
+    ["any, for a record with a name", `${RACKS}${CTXS}async function mid(g: Ctxs) { return await seedsOf(g.near, []); }\n${f("return [id, await mid(counted({ near: ctx, far: ctx }))];")}`],
+    ["a member picked of a record with a name", `${RACKS}${CTXS}async function mid(g: Pick<Ctxs, "near">) { return await seedsOf(g.near, []); }\n${f("return [id, await mid(counted({ near: ctx }))];")}`],
+    ["a member of a record with a name, that nobody writes to", `${RACKS}${CTXS}async function mid(g: Readonly<Ctxs>) { return await seedsOf(g.near, []); }\n${f("return [id, await mid(counted({ near: ctx, far: ctx }))];")}`],
+    ["a member of a record with a name, in an object", `${RACKS}${CTXS}async function mid(i: { all: Ctxs }) { return await seedsOf(i.all.near, []); }\n${f("return [id, await mid(counted({ all: { near: ctx, far: ctx } }))];")}`],
+    ["an object of any, for a record with a name", `${RACKS}${CTXS}async function mid(h: { near: any; far: any }) { const g: Ctxs = h; return await seedsOf(g.near, []); }\n${f("return [id, await mid({ near: counted(ctx), far: 1 })];")}`],
+    ["triggers of a class that is anything", `${RACKS}const T: typeof Triggers = counted(1);\nconst made: Triggers<DataModel, MutationCtx> = new T<DataModel, MutationCtx>();\nmade.register("docs", async (c, change) => { await seedsOf(c, [change.id]); });\n${PLAIN}`],
   ])("%s: stays", async (_, source) => {
     const { isSync, said } = await converted(source);
     expect(isSync).toBe(false);
