@@ -58,7 +58,8 @@ if (r.status === "granted") {
   `@freecorps/ember-offline/expo-sqlite`) and `connectivity` (`createExpoConnectivity()` by default; sockets close
   `backgroundGraceMs`, 15 s by default, after the app goes to the background and resume on foreground). With an
   `EmberAuthClient` as `auth` the client follows its sign-in/sign-out by itself (`bindEmberAuth`, undone by `close()`).
-  Signed out is `setAuth(undefined)`, which also empties the snapshot cache.
+  Signed out is `setAuth(undefined)`, which also empties the snapshot cache. A SecureStore that cannot be read is not
+  signed out: the state stays `loading` while it is read again, `fetchToken()` rejects, and a sign-in works meanwhile.
   Until NetInfo's first answer the network is taken as online (the cold start connects at once); after it,
   `isOnline()` is what NetInfo last said.
 - Redirects are not answers, in both clients: `url` has to be the final address (`AuthError` with `code: "REDIRECTED"`
