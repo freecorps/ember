@@ -10,6 +10,8 @@ export const auth = {
   /** Session tokens (`sess:<name>`): whose, and how long (seconds) an answer about one holds (#651). */
   sessions: new Map<string, { subject: string; ttl: number }>(),
   asked: 0,
+  /** How long a check takes (ms). */
+  takes: 0,
 };
 
 /** What `lists:page` reads by: a deploy that changes the code of a paginated query (cursors.workerd.test.ts). */
@@ -36,8 +38,9 @@ export default createEmberWorker({
   },
   auth: {
     renews: () => true,
-    verify: (token) => {
+    verify: async (token) => {
       auth.asked++;
+      if (auth.takes) await new Promise((r) => setTimeout(r, auth.takes));
       if (auth.down) throw new Error("injected: ember.claims failed");
       // JWT-shaped, so the client can tell whose it is (it caches nothing for an opaque token): `x.<payload>.good`.
       const jwt = /^x\.(.+)\.good$/.exec(token);
