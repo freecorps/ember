@@ -97,6 +97,14 @@ beforeEach(() => {
 });
 
 describe("mode \"worker\" at N = 4 (c1-9 lifted)", () => {
+  it("a sign-in asks once for the session that its client had on another shard", async () => {
+    const [former, u] = [await userOn(0), await userOn(1)];
+    SHARDS_REFRESH_REMOTES.length = 0;
+    const r = await viaWorker("/sign-in/email", { bearer: former.token, body: { email: u.email, password: PASSWORD } });
+    expect([r.status, r.json.user?.id]).toEqual([200, u.id]);
+    expect(SHARDS_REFRESH_REMOTES.map((m) => [m.to, m.op])).toEqual([[0, "findOne"], [0, "findOne"]]); // (the session and its user)
+  });
+
   it("a session homed on each shard is refreshed in the Worker from its own shard only, full and lazy", async () => {
     for (const which of ["shards-refresh", "shards-refresh-lazy"]) {
       const stats = which === "shards-refresh" ? () => shardsRefreshAuth.workerStats() : () => shardsRefreshLazy.workerStats();

@@ -5,7 +5,7 @@
  * each way in which a session ends, at one Auth object and at N = 4.
  */
 import { env, runInDurableObject } from "cloudflare:test";
-import { createEmailVerificationToken } from "better-auth/api";
+import { createEmailVerificationToken, getSessionFromCtx } from "better-auth/api";
 import { afterEach, describe, expect, it } from "vitest";
 import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
 import { DEVICE_CLIENT, ember, linkedAccounts, magicLinks, otps } from "./auth.config.ts";
@@ -469,6 +469,24 @@ describe("a sign-in at N = 4 while the Auth shard of the browser's former sessio
     expect((await b.req(jar, "GET", "/get-session")).json.user.id).toBe(next.u.id);
     expect(asked).toBe(1);
   });
+});
+
+it("a sign-in at N = 4 from a browser whose session ends while a hook runs before it: the hook finds it ended, whatever was read first", async () => {
+  const b = browserOf(worlds["organizations, N = 4"]!);
+  const former = await b.signUp();
+  const old = await b.another(former.id, null);
+  let u = await b.signUp();
+  while (b.home(u.id) === b.home(former.id)) u = await b.signUp();
+  const found: unknown[] = [];
+  ember.before = async (ctx) => {
+    if (ctx.path !== "/sign-in/email") return;
+    await b.sql(former.id, `DELETE FROM "session" WHERE "id" = ?`, old.id);
+    found.push(await getSessionFromCtx(ctx as never));
+  };
+  let asked = 0;
+  tenantHooks.remote = async (_op, model) => void (asked += Number(model === "session"));
+  await b.req(old.jar, "POST", "/sign-in/email", { email: u.email, password });
+  expect([asked, found]).toEqual([2, [null]]);
 });
 
 it.each([["a key of the app's own", "Bearer app-service-key-123"], ["another scheme", "Basic YTpi"]])("an `authorization` that is no session's reaches the app on a sign-in: %s", async (what, authorization) => {

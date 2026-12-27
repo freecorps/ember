@@ -1863,21 +1863,13 @@ export function createRouter(h: RouterHost) {
     },
     /**
      * Runs `fn`, a read that the running request can do without, for `ms` at most: what fails in it is this call's rejection
-     * and not the request's failure, which would replace the answer. What it read is kept for the request as `remember` does.
+     * and not the request's failure, which would replace the answer. Nothing that it read is kept for the request either: a
+     * slow step may come first (a provider's answer, a hook of the app's), and a revocation meanwhile must be seen.
      */
     async aside<R>(fn: () => Promise<R>, ms: number): Promise<R> {
-      const memo: NonNullable<RequestState["memo"]> = new Map();
-      const out = await within(
-        inRequest(() => {
-          getRequest()!.memo = memo;
-          return recording.run(true, fn);
-        }),
-        ms,
-      );
+      const out = await within(inRequest(fn), ms);
       if ("error" in out) throw out.error;
       if (out.failure) throw out.failure; // (Better Auth may have made an answer of it)
-      const r = getRequest();
-      if (r) for (const [k, v] of memo) (r.memo ??= new Map()).set(k, v);
       return out.value;
     },
     /** The active organization the running request's session update set (null: cleared; undefined: none, #217 c5b3). */

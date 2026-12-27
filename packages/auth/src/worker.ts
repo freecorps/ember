@@ -2024,17 +2024,23 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return { name: ctx.authCookies.sessionData.name, token: ctx.authCookies.sessionToken.name, strategy: cc.strategy === "jwe" ? "jwe" : "compact", secret: ctx.secret, secretConfig: ctx.secretConfig };
     }
 
+    /** What `#fromRow` answered: a request that comes through it again (`#handleRefresh`, then `#authHandler`) is ready. */
+    readonly #ready = new WeakSet<Request>();
+
     async #fromRow(request: Request): Promise<Request> {
+      if (this.#ready.has(request)) return request;
       const cache = request.headers.has("cookie") ? await this.#cookieCache() : null;
       const own = await this.#withoutEndedSession(request);
-      return cache ? sessionFromRow(own, basePath, cache.name, cache.token) : strictSessionRequest(own, basePath);
+      const ready = cache ? sessionFromRow(own, basePath, cache.name, cache.token) : strictSessionRequest(own, basePath);
+      this.#ready.add(ready);
+      return ready;
     }
 
     /**
      * A request that may sign in (`signsIn`), without the session that it came with when that one has ended: as from a
      * browser that has none. Better Auth expires "the" session's cookies when it reads one that ended, and a hook that reads
      * it after the sign-in (`anonymous()`'s, to link the one before; an app's own) would take the new session's cookies out
-     * of the answer. The same object when there is nothing to take out, so a second time changes nothing.
+     * of the answer. The same object when there is nothing to take out.
      *
      * The sign-in does not depend on this read: with no answer from the session's home (`aside`), Better Auth gets the request
      * as it is, and reads that session only if a hook asks for it.
