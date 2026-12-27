@@ -285,6 +285,21 @@ describe("useBetterAuthToken", () => {
     expect(auth.refetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])("also on a page rendered for nobody, once there was a signal (Better Auth had answered before it: %s)", (answered) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: null }));
+    if (answered) auth.set(NONE);
+    auth.signal();
+    auth.set(PENDING);
+    auth.set(failed(503));
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    vi.advanceTimersByTime(250);
+    expect(auth.refetch).toHaveBeenCalledTimes(1);
+    auth.set(session("s1"));
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: true });
+  });
+
   it.each([["somebody", session("s1")], ["nobody", NONE]])("once it is known (%s), the waits begin anew", (_, answer) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const auth = fake();

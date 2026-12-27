@@ -60,7 +60,7 @@ const madeOf = (data: object) => JSON.stringify(data, (key, value: unknown) => (
 /** Auth clients whose page's token was taken: a provider mounted later does not start from it again. */
 const started = new WeakSet<object>();
 /** What auth clients last said of who is signed in, or that nobody is; `over`: a signal came after it. */
-const told = new WeakMap<object, { answer: object; over: boolean }>();
+const told = new WeakMap<object, { answer: object | undefined; over: boolean }>();
 /** Of those that could not say yet: how often they were asked again, the next time, and how many components wait for it. */
 const retries = new WeakMap<object, { n: number; users: number; timer?: ReturnType<typeof setTimeout> | undefined }>();
 /**
@@ -89,7 +89,8 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     if (tried) tried.n = 0;
   }
   // A question that failed says nothing: what was known before it still is, and with nothing known it is asked again.
-  const unknown = !known && told.get(authClient)?.over !== false && initialToken !== null;
+  // (A page rendered for nobody is known to be nobody's, until a signal.)
+  const unknown = !known && told.get(authClient)?.over !== false && (initialToken !== null || told.get(authClient)?.over === true);
   useEffect(() => {
     if (!unknown || isPending) return;
     const tried = retries.get(authClient) ?? { n: 0, users: 0 };
@@ -127,8 +128,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     }
     return signal?.listen(() => {
       doubt.current = true;
-      const last = told.get(authClient);
-      if (last) last.over = true;
+      told.set(authClient, { answer: told.get(authClient)?.answer, over: true });
       setFirst(undefined);
     });
   }, [authClient]);
