@@ -422,6 +422,10 @@ Object.assign(EFFECTS, {
   "a `Proxy` of any type, by `for (const k in …)`": log(`for (const k in client) void k;`, "const client: any = new Proxy({} as any, { ownKeys: (x: any) => (LOG.n++, Reflect.ownKeys(x)) });\n"),
   "a `Proxy` of any type behind another, by `in`": log(`void ("size" in told({ client }.client));`, `${CLIENT_TYPE}const client: any = new Proxy({} as any, ${ASKED});\nconst told = (x: Client): Client => x;\n`),
   "a `Proxy` of any type, by `Object.hasOwn`": log(`void Object.hasOwn(client, "a");`, `const client: any = new Proxy({} as any, ${ASKED});\n`),
+  // (The same questions by their other names.)
+  "a `Proxy` of any type, by `Reflect.has`": log(`void Reflect.has(client, "a");`, `const client: any = new Proxy({} as any, ${ASKED});\n`),
+  "a `Proxy` of any type, by `Object.getOwnPropertyDescriptor`": log(`void Object.getOwnPropertyDescriptor(client, "a");`, `const client: any = new Proxy({} as any, ${ASKED});\n`),
+  ...Object.fromEntries(["Object.getOwnPropertyNames", "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptors", "Reflect.ownKeys"].map((by) => [`a \`Proxy\` of any type, by \`${by}\``, log(`void ${by}(client);`, "const client: any = new Proxy({} as any, { ownKeys: (x: any) => (LOG.n++, Reflect.ownKeys(x)) });\n")])),
 });
 for (const [k, of] of Object.entries(THIS)) {
   EFFECTS[`a parameter that ${k}`] = of("");
