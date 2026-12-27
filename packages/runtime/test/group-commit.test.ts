@@ -102,9 +102,11 @@ describe("group commit", () => {
     expect(ok).toHaveLength(N - 1);
     expect(results[7]).toMatchObject({ ok: false, error: { code: "Error", message: expect.stringContaining("may not be") } });
     const info = await shardStub(shard).inspect();
-    // Delivery timing decides how many batches form; every batch is one version and one patch.
-    const versions = [...new Set(ok.map((r) => r.version))].sort();
-    expect(versions).toEqual(Array.from({ length: info.stats.batches }, (_, i) => i + 1));
+    // Delivery timing decides how many batches form; every batch that commits is one version and one patch. (The failing item may
+    // have a batch of its own: it commits nothing, and has no version.)
+    const versions = [...new Set(ok.map((r) => r.version))].sort((x, y) => x - y);
+    expect(versions).toEqual(Array.from({ length: info.version }, (_, i) => i + 1));
+    expect([versions.length, ...(info.stats.batchSizes.includes(1) ? [versions.length + 1] : [])]).toContain(info.stats.batches);
     expect(info.stats.batches).toBeLessThan(N / 2);
     await sleep(20);
     const patches = watcher.frames.filter((f) => f.t === "patch") as Array<Extract<ServerMessage, { t: "patch" }>>;

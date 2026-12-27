@@ -198,13 +198,19 @@ describe("elements that all read and write one row", () => {
   });
 
   it.each([
-    ["the element's own row", "  await Promise.all(\n    ids.map(async (id) => {\n      const d = (await ctx.db.get(id))!;\n      await ctx.db.patch(id, { n: d.n + 1 });\n    }),\n  );"],
+    ["the element's own row, of ids that are there once", "  await Promise.all(\n    [...new Set(ids)].map(async (id) => {\n      const d = (await ctx.db.get(id))!;\n      await ctx.db.patch(id, { n: d.n + 1 });\n    }),\n  );"],
     ["a shared row that is only read", '  await Promise.all(\n    ids.map(async (id) => {\n      const c = await ctx.db.query("counters").first();\n      await ctx.db.patch(id, { n: c!.n });\n    }),\n  );'],
     ["in a query", "  await Promise.all(ids.map((id) => item(ctx, id)));"],
   ])("negative: %s: no item", (_, body) => {
     const s = snippet({ "a.ts": `${HEAD}${handler("mutation", body)}` });
     expect(s.manual).toEqual([]);
     expect(s.of("parallel-writes")).toEqual([]);
+  });
+
+  it("the element's own row is listed where the caller gives the ids: one may be there twice", () => {
+    const s = snippet({ "a.ts": `${HEAD}${handler("mutation", "  await Promise.all(\n    ids.map(async (id) => {\n      const d = (await ctx.db.get(id))!;\n      await ctx.db.patch(id, { n: d.n + 1 });\n    }),\n  );")}` });
+    expect(s.manual).toEqual([]);
+    expect(s.of("parallel-writes").map((f) => [f.severity, f.message])).toEqual([["review", expect.stringContaining("reads its own row (`ctx.db.get(id)`), and writes it by what it read (`ctx.db.patch(id, { n: d.n + 1 })`), or answers by it: if `ids` has one id twice")]]);
   });
 
   it("a row found through the element is listed too: two of them may have the same", () => {
