@@ -22,6 +22,7 @@ import {
   type CollectFile,
   type EmberError,
   type FileIds,
+  type KnownUploads,
   type UnreferencedFiles,
   type UploadTicket,
 } from "../src/index.ts";
@@ -67,8 +68,8 @@ const functions = {
 
 const S3 = { accountId: "acct", bucket: "ember-app-prod", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } };
 
-function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_000 }, fileIds?: FileIds, driver = createNodeSqliteDriver(), unreferenced?: UnreferencedFiles) {
-  const ids = { ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}) };
+function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_000 }, fileIds?: FileIds, driver = createNodeSqliteDriver(), unreferenced?: UnreferencedFiles, knownUploads?: KnownUploads) {
+  const ids = { ...(knownUploads ? { knownUploads } : {}), ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}) };
   const engine = createEngine({
     schema,
     functions,
@@ -89,6 +90,9 @@ function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_00
   const stored = (contentType: string | null = null, objectType?: string) => store.register({ sha256: SHA, size: 3, contentType, etag: "e", ...(objectType ? { objectType } : {}) }, now.t);
   return { driver, engine, store, upload, ready, refs, now, stored };
 }
+
+/** An app whose tickets say what the shard has (`knownUploads: "skip"`). */
+const skipping = (fileIds?: FileIds, now = { t: 1_700_000_000_000 }, driver = createNodeSqliteDriver()) => setup("s3", now, fileIds, driver, undefined, "skip");
 
 const code = (fn: () => unknown) => {
   try {
@@ -503,7 +507,7 @@ describe("content that the shard has already (`fileIds`)", () => {
   const KEY = fileKey("org:acme", SHA);
 
   test("shared: the id of the file that has it, whose grace period starts again", () => {
-    const { store, stored, upload, engine, now } = setup();
+    const { store, stored, upload, engine, now } = skipping();
     const first = stored("image/png");
     for (const again of [() => stored("text/plain").id, () => upload({ sha256: SHA }).storageId]) {
       now.t += 900;
@@ -516,7 +520,7 @@ describe("content that the shard has already (`fileIds`)", () => {
   });
 
   test("shared: a deleted file does not come back, though its object does; one that is there is found before it", () => {
-    const { store, stored, upload, engine, now } = setup();
+    const { store, stored, upload, engine, now } = skipping();
     const deleted = stored("image/png").id;
     engine.runMutation("files:del", { id: deleted });
     now.t += 1;
@@ -534,7 +538,7 @@ describe("content that the shard has already (`fileIds`)", () => {
   });
 
   test("unique: an id, a time and a type of its own each time, over one object, which goes with the last", () => {
-    const { store, stored, upload, engine, now } = setup("s3", undefined, "unique");
+    const { store, stored, upload, engine, now } = skipping("unique");
     const a = stored("image/png");
     now.t += 5;
     const b = stored("text/plain");
@@ -570,7 +574,7 @@ describe("content that the shard has already (`fileIds`)", () => {
     const two = setup("s3", one.now, "unique", one.driver);
     const b = two.stored("text/plain").id;
     expect(b).not.toBe(a);
-    const three = setup("s3", one.now, "shared", one.driver);
+    const three = skipping("shared", one.now, one.driver);
     // (The oldest one.)
     expect([three.stored().id, three.upload({ sha256: SHA }).storageId]).toEqual([a, a]);
     expect([a, b].map((id) => three.store.get(id))).toMatchObject([{ id: a, refcount: 1, contentType: "image/png" }, { id: b, refcount: 0, contentType: "text/plain" }]);
@@ -600,7 +604,7 @@ describe("content that the shard has already (`fileIds`)", () => {
   });
 
   test("a store or a ticket without a type does not take that of the object that was there", () => {
-    const { store, stored, upload } = setup("s3", undefined, "unique");
+    const { store, stored, upload } = skipping("unique");
     expect(stored("image/png").contentType).toBe("image/png");
     expect(stored(null, "image/png").contentType).toBe("application/octet-stream");
     expect(stored(null, "application/octet-stream").contentType).toBeNull();
@@ -653,8 +657,29 @@ describe("ctx.storage.generateUploadUrl", () => {
     expect(store.get(m.storageId)).toMatchObject({ multipart: true, key: tmpKey("org:acme", m.storageId) });
   });
 
-  test("dedup: same sha256 already ready returns it with exists", () => {
-    const { upload, ready } = setup();
+  test("bytes that a file of the shard has, waits for or lets go: a ticket like any other, to a key of its own, with the checksum signed", () => {
+    const { upload, ready, store, now, engine } = setup();
+    const a = upload({ sha256: SHA, size: 3 });
+    const own = (what: string) => {
+      const t = upload({ sha256: SHA, size: 3 });
+      expect(t.exists, what).toBeUndefined();
+      expect(new URL(t.url!).pathname, what).toBe(`/ember-app-prod/${tmpKey("org:acme", t.storageId)}`);
+      expect(t.headers, what).toEqual(a.headers);
+      expect(store.get(t.storageId), what).toMatchObject({ state: "pending", key: tmpKey("org:acme", t.storageId) });
+    };
+    own("one waits for them");
+    ready(a.storageId);
+    own("one has them");
+    engine.runMutation("files:del", { id: a.storageId });
+    own("one that has them was deleted");
+    expect(store.gcBegin(now.t).map((x) => x.id)).toEqual([a.storageId]);
+    own("their object is being deleted");
+    store.gcFinish([a.storageId]);
+    expect(store.get(upload({ sha256: SHA, size: 3 }).storageId)!.key).toBe(fileKey("org:acme", SHA));
+  });
+
+  test("knownUploads skip: the ticket for content that is ready says so, and there is nothing to send", () => {
+    const { upload, ready } = skipping();
     const a = upload({ sha256: SHA, size: 3 });
     ready(a.storageId);
     const b = upload({ sha256: SHA, size: 3 });

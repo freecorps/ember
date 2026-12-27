@@ -438,14 +438,14 @@ describe("migration status", () => {
       await rejects(rpc.extLocalSearch(shard, "messages", "by_x", { text: "t", topK: 1 }));
       await rejects(rpc.revokeSockets(shard, { subject: "other" }));
       expect(await rpc.checkIdentity(shard, { subject: "u", issuer: "t" })).toMatchObject(refusal);
-      // Files: the `{ ok: false }` / null / [] answers their callers already handle.
+      // Files: the `{ ok: false }` answers their callers already handle.
       expect(await rpc.fileGenerateUpload(shard, {})).toMatchObject({ ok: false, ...refusal });
       expect(await rpc.fileRegister(shard, { sha256: "0".repeat(64), size: 1, contentType: null, etag: null })).toMatchObject({ ok: false, ...refusal });
       expect(await rpc.fileDelete(shard, "nope")).toMatchObject({ ok: false, ...refusal });
       expect(await rpc.fileReady(shard, "nope", { size: 1, etag: null })).toMatchObject({ ok: false, ...refusal });
       await rpc.fileFail(shard, "nope");
       await rejects(rpc.fileMeta(shard, "nope"));
-      expect(await rpc.filesByKey(shard, "k")).toEqual([]);
+      await rejects(rpc.filesByKey(shard, "k"));
       await rejects(rpc.fileUrl(shard, "nope", {}));
       // The file admin endpoints map the refusal to 409 (the object an upload wrote stays in R2: not the shard's state).
       const fileAdmin = async (path: string) => {

@@ -60,8 +60,9 @@ export interface UploadFileOptions {
   concurrency?: number;
   /**
    * Hex SHA-256, or false to skip hashing. Default: computed with WebCrypto for single uploads when available (the
-   * object then goes straight to its content-addressed key and identical content is not uploaded twice); otherwise
-   * the server hashes it while confirming.
+   * server then checks what arrives against it and does not read it again); otherwise the server hashes it while
+   * confirming. Identical content is stored once either way, but sent each time, unless the app has
+   * `storage: { knownUploads: "skip" }`.
    */
   sha256?: string | false;
   /** Default `globalThis.fetch`. One of your own has to pass `init.redirect` on (no redirect is followed). */
@@ -206,6 +207,13 @@ export class ClientFiles implements FilesApi {
     const auth = { shard, storageId: ticket.storageId, token: ticket.token };
 
     if (ticket.exists) {
+      try {
+        await post("/api/storage/confirm", auth);
+      } catch (e) {
+        // The shard has the file and R2 has lost its bytes (after a restore, say). Without the hash the upload is one like any other, and brings them back.
+        if ((e as Partial<EmberError> | null)?.code !== "object_lost") throw e;
+        return this.upload(data, { ...opts, args, sha256: false });
+      }
       progress(size);
       return { storageId: ticket.storageId, sha256, size, contentType, state: "ready" };
     }
