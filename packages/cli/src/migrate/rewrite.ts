@@ -12,7 +12,7 @@ import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } fr
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import type { Said } from "./inner-db.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
-import { readsOfState, type State } from "./states.ts";
+import { buildersThatAdd, isFlushed, namesOf, readsOfState, readText, type Kept, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { type Packaged, packageFunctions } from "./package-functions.ts";
@@ -717,8 +717,8 @@ export class FileRewriter {
     const extra = plan.form === "base" || !plan.takes.extra ? undefined : freshName(this.a, "extra", [plan.form === "ctx" ? (plan.name ?? plan.fn) : (plan.custom.name ?? plan.custom.input)]);
     this.e.replace(n.getStart(sf), base.getStart(sf), `${extra && plan.form !== "base" ? `(${extra}: ${this.extraType(plan)}) => ` : ""}${open}`);
     if (plan.form === "base" && plan.of === "states") {
-      this.e.rearrange(base.end, n.end, [close]);
-      this.dropped.set(n.arguments[1]!, undefined);
+      this.e.rearrange(base.end, n.end, [close + this.alwaysAsked(plan.states.states)]);
+      this.dropped.set(n.arguments[1]!, this.keptIn(n.arguments[1]!));
       this.count("customMutation(…, { args, input }) that keeps values for its triggers → builder");
       return this.keptItem(n, plan.states.states);
     }
@@ -783,76 +783,139 @@ export class FileRewriter {
         this.e.replace(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
       }
     }
-    if (plan.states) this.keptItem(n, plan.states.states);
+    if (plan.states) {
+      // (After it: what makes one does nothing else.)
+      this.e.insert(n.end, this.alwaysAsked(plan.states.states));
+      this.keptItem(n, plan.states.states);
+    }
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
   }
 
+  /** `.use((ctx) => { ctx.txn.get(touchedState); })`: each is there in every mutation of the builder, and so its flush runs, as `onSuccess` did. */
+  private alwaysAsked(states: readonly State[]): string {
+    const asked = states.filter(isFlushed);
+    for (const s of asked) if (s.at.getSourceFile() !== this.sf) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
+    return asked.length ? `.use((ctx) => { ${namesOf(asked).map((x) => `ctx.txn.get(${x});`).join(" ")} })` : "";
+  }
+  /** The function in `n` whose `onSuccess` becomes a flush: it is taken out, and what it does is not. */
+  private keptIn(n: ts.Node): ts.Node | undefined {
+    return appStates(this.a).states.find((s) => s.of && n.getSourceFile() === s.of.input.getSourceFile() && n.pos <= s.of.input.pos && s.of.input.end <= n.end)?.of?.input;
+  }
   private keptItem(n: ts.CallExpression, states: readonly State[]): void {
-    const flushed = states.filter((s) => s.flush);
-    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${flushed.length ? "; one that puts nothing in it flushes nothing, where `onSuccess` ran each time: check that a flush of an empty value did nothing" : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
+    const flushed = states.filter(isFlushed);
+    const kept = states[0]?.of;
+    const names = namesOf(states).map((x) => `\`${x}\``).join(", ");
+    const what = kept ? `${names} (defineTxnState, \`keep: true\`): one object with ${states.map((s) => `\`${s.key}\``).join(", ")}, made on the first \`ctx.txn.get\` of a mutation${flushed.length ? ", written out before it commits by what `onSuccess` did," : ""} and the same one until then` : `${names} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}`;
+    this.find(n, "review", "txn-state", `what it kept for its triggers became ${what}. ${flushed.length ? "This builder asks for it in each of its mutations (`.use()`), as `onSuccess` ran in each. " : ""}In Ember it is there in every mutation, also in one built without this builder${flushed.length ? ", where it is flushed only when something asked for it" : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled it and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
+  }
+  /** A trigger reads what builders keep for it (`by`): one item for each trigger, and one change for all of them. */
+  private addedItem(fn: FnNode, on: string, names: string, by: readonly string[]): void {
+    const many = by.length > 1;
+    const who = by.length ? `the builder${many ? "s" : ""} ${some(by)}` : "a function builder";
+    this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which ${who} added to the \`ctx\` given to \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it. This item, those of the other triggers that read what ${many ? "they" : "it"} added, and the one of ${many ? "each builder" : "the builder"} are one change: keep that in a \`defineTxnState("runs", { create, flush, keep: true })\` whose \`flush\` does what \`onSuccess\` did, read it in the triggers with \`ctx.txn.get(runsState)\`, and make ${many ? "each" : "the"} builder \`mutation.use((ctx) => { ctx.txn.get(runsState); })\` (docs/migrate-from-convex.md "A builder that keeps what its triggers add"). For who is calling, a trigger has \`ctx.auth\``);
+  }
+  /** `// @ts-expect-error` before one of them → `@ts-ignore`: the error may be gone with what made it. */
+  private ignores(...before: ReadonlyArray<ts.Node | undefined>): void {
+    const WORD = "@ts-expect-error";
+    const { text } = this.sf;
+    for (const n of new Set(before)) {
+      for (const c of (n && ts.getLeadingCommentRanges(text, n.pos)) ?? []) {
+        const i = text.slice(c.pos, c.end).indexOf(WORD);
+        if (i >= 0) this.e.replace(c.pos + i, c.pos + i + WORD.length, "@ts-ignore");
+      }
+    }
   }
   /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
   private txnStates(): void {
     const sf = this.sf;
-    const { states, gone } = appStates(this.a);
+    const { states, gone, moved, tests } = appStates(this.a);
     if (!states.length) return;
     const here = (n: ts.Node): boolean => n.getSourceFile() === sf;
     const made = new Map<ts.Statement, string[]>();
     for (const s of states) {
-      if (here(s.at)) {
-        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.key)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
+      if (here(s.at) && !s.of) {
+        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.label)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
         made.set(s.at, [...(made.get(s.at) ?? []), text]);
         this.count("a value kept for triggers → defineTxnState");
       }
       for (const r of readsOfState(this.a, s.key).reads.filter(here)) {
-        this.e.replace(r.expression.end, r.name.end, `${r.questionDotToken ? "?." : "."}txn.get(${s.name})`);
+        const get = `${r.questionDotToken ? "?." : "."}${readText(s)}`;
+        const on = skipOuter(r.expression);
+        // (`(ctx as { touched?: Set<string> }).touched`: of that type it has no `txn`.)
+        if (this.isMutationCtx(r.expression)) this.e.replace(r.expression.end, r.name.end, get);
+        else this.e.rearrange(r.expression.getStart(sf), r.name.end, ["(", [on.getStart(sf), on.end], ` as unknown as ${this.importHere("_generated/server", "MutationCtx", true)})${get}`]);
         if (!here(s.at)) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
         this.count("ctx.<value> → ctx.txn.get(…)");
       }
     }
-    // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
-    const typed = new Map<ts.ParameterDeclaration, string[]>();
-    for (const s of states) for (const p of readsOfState(this.a, s.key).params.filter(here)) typed.set(p, [...(typed.get(p) ?? []), s.key]);
+    for (const { at, ctx, fn } of tests.filter((x) => here(x.at))) {
+      this.e.rearrange(at.getStart(sf), at.end, [[ctx.getStart(sf), ctx.end]]);
+      // (`: LibraryCtx`, or a Promise of it: it answers what it is given, which has none of them.)
+      if (fn.type) this.e.rearrange(fn.type.pos - 1, fn.type.end, []);
+      this.ignores(ts.findAncestor(at, ts.isStatement), ts.findAncestor(fn, ts.isStatement));
+      const keys = states.map((s) => `\`ctx.${s.key}\` is \`ctx.${readText(s)}\``).join(", ");
+      this.find(at, "review", "txn-state", `${this.a.nameOf(fn)} gives back the \`ctx\` it is given: no code of the app calls it, and its tests may. In Ember the triggers run for every write, also for those of \`t.run\`, and what they fill is flushed at the end, which this function did not do: a test that counts rows may see those of the flush. There ${keys}`);
+    }
+    // A type that has them (`MutationCtx & { touched: Set<string> }`) is that of a `ctx` that has none. (A trigger's is `TriggerCtx`.)
+    const typed = new Map<ts.TypeNode, string[]>();
+    for (const s of states) for (const t of readsOfState(this.a, s.key).types) if (here(t)) typed.set(t, [...(typed.get(t) ?? []), s.key]);
     const ofTriggers = new Set<ts.Node>([...this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])), ...this.a.innerDb.all().keys()]);
-    for (const [p, keys] of typed) {
-      if (ofTriggers.has(p.parent)) continue;
-      this.e.insert(p.type!.getStart(sf), "Omit<");
-      this.e.insert(p.type!.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
+    for (const [t, keys] of typed) {
+      if (ts.findAncestor(t.parent, (p) => typed.has(p as ts.TypeNode) || (ts.isParameter(p) && ofTriggers.has(p.parent)))) continue;
+      // (In code that is taken out, or written anew, it is gone: `new Triggers<DataModel, LoanCtx>()`.)
+      this.e.wrap(t.getStart(sf), t.end, "Omit<", `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
     }
     // (What is written right after a statement that is taken out goes with that edit, whose place it would share.)
     const cuts = new Map<number, ts.Node>();
-    for (const n of gone) {
-      if (!here(n)) continue;
-      this.dropped.set(n, undefined);
+    const out = new Set([...gone, ...moved].filter(here));
+    for (const n of out) {
+      if (gone.has(n)) this.dropped.set(n, this.keptIn(n));
       if (ts.isStatement(n)) {
         const texts = made.get(n as ts.Statement);
         made.delete(n as ts.Statement);
         if (texts) this.e.rearrange(n.getStart(sf), n.end, [texts.join("\n")]);
-        else cuts.set(this.afterStatement(n), n);
+        else if (!states.some((s) => s.of?.at === n)) cuts.set(this.afterStatement(n), n);
       }
     }
-    for (const o of new Set([...gone].filter((n) => here(n) && ts.isObjectLiteralExpression(n.parent)).map((n) => n.parent as ts.ObjectLiteralExpression))) this.removeProperties(o, gone);
+    for (const o of new Set([...out].filter((n) => ts.isObjectLiteralExpression(n.parent)).map((n) => n.parent as ts.ObjectLiteralExpression))) this.removeProperties(o, out);
     for (const [st, texts] of made) {
-      const after = states.find((s) => s.at === st)!.after;
-      if (after) this.e.insert(st.end, `\n${texts.map((t) => `\n${t}`).join("\n")}`);
-      else {
-        const at = this.above(st);
-        const text = `${texts.join("\n")}\n\n`;
-        const cut = cuts.get(at);
-        if (cut) this.e.rearrange(cut.getStart(sf), at, [text]);
-        else this.e.insert(at, text);
-        cuts.delete(at);
-      }
+      const at = this.above(st);
+      const text = `${texts.join("\n")}\n\n`;
+      const cut = cuts.get(at);
+      if (cut) this.e.rearrange(cut.getStart(sf), at, [text]);
+      else this.e.insert(at, text);
+      cuts.delete(at);
     }
     for (const [end, n] of cuts) this.e.rearrange(n.getStart(sf), end, []);
+    for (const kept of new Set(states.flatMap((s) => (s.of && here(s.of.at) ? [s.of] : [])))) this.keptObject(kept, gone.has(kept.at));
+  }
+  /** `const runs = createRuns()` and `onSuccess` → `defineTxnState("runs", { create, flush, keep: true })`, before the statement they are in: what makes it and what writes it out are moved as they are, with their own edits. */
+  private keptObject({ name, label, at, made, type, flush }: Kept, isGone: boolean): void {
+    const range = (n: ts.Node) => [n.getStart(this.sf), n.end] as const;
+    const isLiteral = ts.isObjectLiteralExpression(skipOuter(made));
+    const start = isGone ? at.getStart(this.sf) : this.above(at);
+    this.e.rearrange(start, at.end, [
+      `/** What the triggers of a mutation fill, and what writes it out: one object per transaction, until it ends (contracts.md "Transaction state"). */\nexport const ${name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(label)}, {\n  create: ()`,
+      ...(type ? [": ", range(type)] : []),
+      ` => ${isLiteral ? "(" : ""}`,
+      range(made),
+      isLiteral ? ")" : "",
+      ...(flush ? [`,\n  flush: (${flush.names.join(", ")}) => `, range(flush.body)] : []),
+      ",\n  keep: true,\n});",
+      ...(isGone ? [] : ["\n\n", [start, at.end] as const]),
+    ]);
+    this.count("a value kept for triggers → defineTxnState");
   }
   /** A name of `_generated/server`, imported here: typed with the app's tables. */
   private generatedName(name: string): string {
-    const module = `${this.prefix}_generated/server`;
-    const local = this.freeName(module, name);
-    this.addImport(module, name, false, local);
-    return local;
+    return this.importHere("_generated/server", name, false);
+  }
+  /** Whether what a `ctx` is by its type may have `txn`, once that type is Ember's. */
+  private isMutationCtx(e: ts.Expression): boolean {
+    const t = this.a.checker.getNonNullableType(this.a.checker.getTypeAtLocation(e));
+    // (JavaScript says no types.)
+    return /\.[cm]?jsx?$/.test(e.getSourceFile().fileName) || !!(t.flags & ts.TypeFlags.Any) || !!this.a.checker.getPropertyOfType(this.a.checker.getApparentType(t), "scheduler");
   }
   /** `./lib/loans`, of a file of the app as this one imports it. */
   private modulePath(of: ts.SourceFile): string {
@@ -1227,7 +1290,7 @@ export class FileRewriter {
         }
         if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on where it is not followed${lost ? ` (\`${norm(lost, 60)}\`, ${this.a.where(lost)})` : ""}, and it fires no triggers in Convex.${also ? ` It writes to ${also} through it too, where a trigger writes through \`ctx.db\`.` : ""} In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
-        if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
+        if (missing.length) this.addedItem(fn, on, names, buildersThatAdd(this.a, r.registry, missing));
       }
       if (isJs(sf)) continue;
       // (Of several tables, a field that only one has is an error in Ember's type: what had none by `any` keeps it.)

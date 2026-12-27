@@ -123,11 +123,12 @@ describe("the replication applier's limits (#809)", () => {
 
   describe("a transaction state that triggers fill (defineTxnState)", () => {
     /** One row of `seen` per copied row, written by the flush; `sizes`: of each flush, and `there`: the rows of the copy it saw. */
-    const batched = (limits?: Partial<Limits>) => {
+    const batched = (limits?: Partial<Limits>, keep = false) => {
       const sizes: number[] = [];
       const there: number[] = [];
       const skus = defineTxnState("skus", {
         create: () => [] as string[],
+        keep,
         flush: (ctx, all) => {
           sizes.push(all.length);
           there.push(s.count("prices"));
@@ -147,8 +148,9 @@ describe("the replication applier's limits (#809)", () => {
       expect(s.there).toEqual(Array.from({ length: 100 }, (_, i) => 200 * (i + 1)));
     });
 
-    test("the last rows are flushed too, and rows deleted by a switch or a delta count", () => {
-      const s = batched();
+    // (With `keep` too: the value ends with each flush, or the rows after the first 200 would never be written out.)
+    test.each([false, true])("the last rows are flushed too, and rows deleted by a switch or a delta count (keep: %s)", (keep) => {
+      const s = batched(undefined, keep);
       s.apply(snapshot(450, 5));
       expect(s.sizes).toEqual([200, 200, 50]);
       const fewer = snapshot(100, 9, 2) as Extract<ReplicaApplyArgs, { pull: unknown }>;

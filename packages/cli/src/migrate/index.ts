@@ -37,6 +37,7 @@ import { Routes } from "./routes.ts";
 import { shareDeclarations } from "../shared-sources.ts";
 import { streamItems } from "./streams.ts";
 import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, testFiles, type TestResult } from "./test-files.ts";
+import { keptCachesItems } from "./states.ts";
 import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, triggersOrderItem, unloadedTriggersItems } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
@@ -468,6 +469,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     triggersOrderItem(a);
     survivedTriggersItems(a);
     stateReadsItems(a);
+    keptCachesItems(a);
     dbUsesItem(a);
     claimsItem(a);
     unconvertedItems(a);

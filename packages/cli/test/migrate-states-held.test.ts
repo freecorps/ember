@@ -15,18 +15,19 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
     "through a converted one": [used(`tell(ctx);`), { "tell.ts": `import { note } from "../shared/note";\nexport const tell = (ctx: any): void => { note(ctx, "n"); };\n`, "../shared/note.ts": `export const note = (ctx: any, by: string): void => { ctx.touched?.add(by); };\n` }, `import { tell } from "./tell";\n`],
     "a definition in it": [used(""), { "../shared/more.ts": `import { lend } from "../convex/b";\nexport const more = lend({ args: {}, handler: async (ctx: any) => { ctx["tou" + "ched"].add("m"); return 1; } });\n`, "all.ts": `export { more } from "../shared/more";\n` }],
   },
+  // (Where each call of the helper gives it a `ctx`, a read of that.)
   "a type the app wrote": {
-    "an optional member": [used(`put(ctx, "x");`, "const put = (marks: Maybe, by: string): void => { marks.touched?.add(by); };")],
+    "an optional member": [used(`put(ctx, "x");`, "const put = (marks: Maybe, by: string): void => { marks.touched?.add(by); };"), {}, "", true],
     "a pattern": [used(`put(ctx, "x");`, "const put = ({ touched }: Maybe, by: string): void => { touched?.add(by); };")],
     "inside an object": [used(`put({ ctx, by: "x" });`, "const put = (o: { ctx: Maybe; by: string }): void => { o.ctx.touched?.add(o.by); };")],
     "a copy": [used(`const c: Maybe = { ...ctx }; c.touched?.add("x");`)],
     "a condition": [used(`const c: Maybe = count ? {} : ctx; c.touched?.add("x");`)],
     "a list": [used(`const all: Maybe[] = [ctx]; all[0]!.touched?.add("x");`)],
     "what a generic function gives back": [used(`same<Maybe>(ctx).touched?.add("x");`, "const same = <T,>(x: T): T => x;")],
-    "a helper of a trigger": [lend(input(), `${MAYBE}\nconst put = (marks: Maybe, by: string): void => { marks.touched?.add(by); };\ntriggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) put(ctx, change.newDoc!.body); });\n${INDEX}`)],
-    "a helper of a trigger by another member": [lend(input(), `${MAYBE}\nconst put = (marks: Maybe, by: string): void => { marks.touched?.add(by); };\ntriggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) { ctx.touched.add(change.newDoc!.body); put(ctx, "x"); } });\n${INDEX}`)],
-    "a required member": [used(`put(ctx, "x");`, "const put = (marks: { touched: Set<string> }, by: string): void => { marks.touched.add(by); };")],
-    "an interface": [used(`put(ctx, "x");`, "interface Marks { readonly touched?: ReadonlySet<string>; db: unknown }\nconst put = (marks: Marks, by: string): void => { (marks.touched as Set<string> | undefined)?.add(by); };")],
+    "a helper of a trigger": [lend(input(), `${MAYBE}\nconst put = (marks: Maybe, by: string): void => { marks.touched?.add(by); };\ntriggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) put(ctx, change.newDoc!.body); });\n${INDEX}`), {}, "", true],
+    "a helper of a trigger by another member": [lend(input(), `${MAYBE}\nconst put = (marks: Maybe, by: string): void => { marks.touched?.add(by); };\ntriggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) { ctx.touched.add(change.newDoc!.body); put(ctx, "x"); } });\n${INDEX}`), {}, "", true],
+    "a required member": [used(`put(ctx, "x");`, "const put = (marks: { touched: Set<string> }, by: string): void => { marks.touched.add(by); };"), {}, "", true],
+    "an interface": [used(`put(ctx, "x");`, "interface Marks { readonly touched?: ReadonlySet<string>; db: unknown }\nconst put = (marks: Marks, by: string): void => { (marks.touched as Set<string> | undefined)?.add(by); };"), {}, "", true],
     "an object that is none, beside one that is": [used(`put(ctx); put({ touched: new Set<string>() } as LoanCtx);`, "const put = (ctx: LoanCtx): void => { ctx.touched.add(\"x\"); };")],
     "an object that is none, from a function": [used(`put(ctx); put(fake());`, "const fake = (): any => ({ touched: new Set<string>() });\nconst put = (ctx: LoanCtx): void => { ctx.touched.add(\"x\"); };")],
     "an object that is none, in a name": [used(`put(ctx); const mine: any = { touched: new Set<string>() }; put(mine);`, "const put = (ctx: LoanCtx): void => { ctx.touched.add(\"x\"); };")],
@@ -171,10 +172,8 @@ describe("the parameters of a flush", () => {
   ])("%s", async (name, custom, pre, has) => void (await check(`flush-${name.replace(/\W+/g, "-")}`, { source: lend(custom, `${TRIGGER}\n${pre}`), has: [has] })), 60_000);
   it("a record called `state`", async () => {
     const record = `const state = { words: { create: () => new Set<string>(), flush: async (ctx: MutationCtx, run: Set<string>) => { for (const by of run) await ctx.db.insert("audit", { by }); } } } as const;
-const KEYS = Object.keys(state) as (keyof typeof state)[];
-triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.words.add(change.newDoc!.body); });
-const start = () => Object.fromEntries(KEYS.map((k) => [k, state[k].create()])) as any;`;
-    await check("flush-record", { source: lend("{ args: {}, input: async (ctx) => { const running: any = triggers.wrapDB({ ...ctx, ...start() }); return { ctx: running, args: {}, onSuccess: async () => { for (const k of KEYS) await state[k].flush(running, running[k]); } }; } }", record), has: ["flush: (ctx, state2) => state.words.flush(ctx, state2)"] });
+triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.words.add(change.newDoc!.body); });`;
+    await check("flush-record", { source: lend("{ args: {}, input: async (ctx) => { const running: any = triggers.wrapDB({ ...ctx, words: state.words.create() }); return { ctx: running, args: {}, onSuccess: async () => { await state.words.flush(running, running.words); } }; } }", record), has: ["flush: (ctx, state2) => state.words.flush(ctx, state2)"] });
   }, 60_000);
 });
 

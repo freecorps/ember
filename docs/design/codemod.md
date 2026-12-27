@@ -90,7 +90,7 @@ In Convex a load starts where it is called and answers where it is awaited; sync
 |---|---|
 | `migrate/started.ts` | A Promise that is not awaited where it is made keeps its function async, unless the way it is written is on the list (`judge`) and `touches.ts` shows that the calls beside it do not mind (`test/migrate-started.test.ts`, `-again` what a second run does, `-table` every way by everything done with it) |
 | `migrate/held.ts` | A kept Promise, and a caught `Promise.all` of writes, which becomes server `runAll`: `tells` for what a cache or a slot holds, `early` for an element (`test/migrate-held-forms.test.ts` also makes random ones; `migrate-held.test.ts`, `migrate-promise-all.test.ts`, `migrate-early-throw.test.ts`, `migrate-insert-order.test.ts`) |
-| `migrate/caches.ts` | A cache of Promises, in a variable, in a field of a per-call object, or in a module's `WeakMap` keyed by `ctx`. The last rests on a new `ctx` per call: `packages/server/test/ctx-identity.test.ts` (`test/migrate-caches.test.ts`, `migrate-cache-shapes.test.ts`, `migrate-rule-records.test.ts`, `migrate-once.test.ts`) |
+| `migrate/caches.ts` | A cache of Promises, in a variable, in a field of a per-call object, or in a module's `WeakMap` keyed by `ctx`, or by a value that a builder keeps for its triggers. The last rests on a new `ctx` per call: `packages/server/test/ctx-identity.test.ts` (`test/migrate-caches.test.ts`, `migrate-cache-shapes.test.ts`, `migrate-rule-records.test.ts`, `migrate-once.test.ts`) |
 | `migrate/kept.ts` | Where a failed load may be asked for again: the cache holds `keep(...)` of `packages/server/src/keep.ts` (`test/migrate-kept-*.test.ts`) |
 | `migrate/one-load.ts`, `migrate/set-again.ts` | Whether calls that take turns ask for the same load, and whether a member may be set in between (`test/migrate-one-load.test.ts`) |
 | `migrate/given-away.ts` | An object that a package has too, before it is full (`test/migrate-given-away.test.ts`) |
@@ -145,12 +145,14 @@ The design is [txn-state.md](txn-state.md) (#240).
 | `migrate/trigger-writes.ts` | Writes that fired no trigger in Convex and do in Ember, and where a `ctx` with a builder's value goes (`strayUse`; `test/migrate-trigger-registry.test.ts`) |
 | `migrate/caught.ts` | Where an error is caught while the mutation goes on (`test/migrate-caught-triggers.test.ts`) |
 | `migrate/claims.ts` | What is done once in a transaction by a mark on the `ctx` (`test/migrate-trigger-queue.test.ts`) |
-| `migrate/states.ts` | What a builder keeps for its triggers becomes `defineTxnState` |
+| `migrate/states.ts` | What a builder keeps for its triggers becomes `defineTxnState`: one per value, or one with `keep` for an object that has several, whose `onSuccess` moves as it is written. What makes a value and what reads its record are closed lists (`isFresh`, `Uses.isOnlyRead`); `readsOf` finds the reads and the types of a `ctx` that lose the key (`placeOf`: the closed list of places, any other refuses), `nameStates` names them |
 | `migrate/streams.ts` | `stream(ctx.db, schema)` and `mergedStream`: one that is used again, or a merge of a merge, is an item (`test/migrate-streams.test.ts`) |
 
 The tests of `states.ts`, by what a new row is about: an accepted form and its variations, `test/migrate-states-forms.test.ts`; how a `ctx` gets to a read, how it
 is read and in which file, `-ways`; case by case, `-held`; what a package is given, `-packages`; shapes that no type tells, `-unseen`; what is built without the
-builder, `-beside`.
+builder, `-beside`; several values in one object, what may change its record, and where the type of a `ctx` is written, `-registry`; a flush of what nothing
+used, `-unused`; the worked example of docs/migrate-from-convex.md, read from that file, `-by-hand`. `test/migrate-states-app.ts` type-checks what was written for
+all the apps of a test file, in one program.
 
 ## Identity and Better Auth
 

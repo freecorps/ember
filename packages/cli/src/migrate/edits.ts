@@ -16,6 +16,8 @@ export interface Edit {
   seq: number;
   /** A rearrange: literal text and source ranges `[start, end)` (inside this edit's range), in output order. */
   parts?: ReadonlyArray<string | readonly [number, number]>;
+  /** One of the two of a `wrap`: the piece they go around. */
+  around?: readonly [number, number];
 }
 
 /** Insertion order across every `Edits` (edits of two sets merged by `renderWith` keep the order they were made in). */
@@ -55,6 +57,11 @@ export class Edits {
   insert(at: number, text: string): void {
     this.replace(at, at, text);
   }
+  /** Puts `open` and `close` around `[start, end)`. Where another edit, made before or after, writes something else for a piece with all of it, there is nothing to go around: they go too. */
+  wrap(start: number, end: number, open: string, close: string): void {
+    const around = [start, end] as const;
+    this.list.push({ start, end: start, text: open, seq: seq++, around }, { start: end, end, text: close, seq: seq++, around });
+  }
   /** Replaces `[start, end)` with `parts`: literal text, or source ranges inside it rendered with their own edits. */
   rearrange(start: number, end: number, parts: ReadonlyArray<string | readonly [number, number]>): void {
     if (start >= end || start < 0 || end > this.text.length) throw new Error(`bad rearrange range ${start}..${end}`);
@@ -83,7 +90,8 @@ export class Edits {
 
   /** `[start, end)` with the edits of `pool` inside it (a rearrange owns the edits inside its range). */
   private render(start: number, end: number, pool: readonly Edit[]): string {
-    const inside = pool.filter((e) => e.start >= start && e.end <= end);
+    const within = pool.filter((e) => e.start >= start && e.end <= end);
+    const inside = within.filter(({ around }) => !around || !within.some((r) => !r.parts && r.end > r.start && r.start <= around[0] && around[1] <= r.end));
     const owner = (e: Edit) => inside.some((r) => r !== e && r.parts && r.start <= e.start && e.end <= r.end && (r.start < e.start || e.end < r.end || r.seq < e.seq || !e.parts));
     const top = inside.filter((e) => !owner(e)).sort((a, b) => a.start - b.start || a.end - b.end || a.seq - b.seq);
     for (let i = 1; i < top.length; i++) {

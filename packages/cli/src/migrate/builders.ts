@@ -27,7 +27,7 @@ import { dbArgs, dbTable } from "./db-call.ts";
 import { replacedMember } from "./own-ctx.ts";
 import { BUILDERS, CUSTOM_BUILDERS, isServerModule, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
-import { keepsData, statesOf, type BuilderStates, type State } from "./states.ts";
+import { isFlushed, keepsData, nameStates, statesOf, type BuilderStates, type State } from "./states.ts";
 import { isOwn, isTest } from "./references.ts";
 
 export type BuilderPlan =
@@ -93,8 +93,12 @@ const ACTION_CALLS = new Set(["runMutation", "runAction"]);
 const JOBS = new Set(["scheduler.runAfter", "scheduler.runAt", "scheduler.cancel", "runMutation"]);
 /** Writes: in Ember each fires the triggers of its table (`Reader.write`). */
 const WRITES = new Set(["db.insert", "db.patch", "db.replace", "db.delete"]);
+/** What of its `ctx` it may give a function of the app by itself. */
+const HANDED = new Set(["db", "scheduler"]);
 /** What of a trigger's `ctx` writes to no table there. (`innerDb`: inner-db.ts reads it.) */
 const NO_WRITES = new Set(["auth", "storage", "scheduler", "innerDb"]);
+/** Whether a name is one that `ctx` has in Convex, or in Ember: no value of a builder is under it. */
+export const isCtxMember = (name: string): boolean => OWN_CTX.includes(name) || EMBER_CTX.includes(name);
 /** What Convex gives a trigger besides what a builder added to `ctx`. */
 export const TRIGGER_CTX: ReadonlySet<string> = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation"]);
 /** What Ember's identity has as Convex's does; the other claims are in its `claims`. */
@@ -124,7 +128,7 @@ const HOW = {
   triggersSome: "in Convex only some of what it returns has the `ctx.db` that fires triggers (another `return`, or a `...ctx` after it), and in Ember every write does: return `triggers.wrapDB(ctx)` each time, last",
   cycle: "it is made from itself",
   overCycle: "it is made from a builder that is made from itself",
-  triggerReads: (names: string) => `a trigger reads ${names} of the \`ctx\` a builder made: in Ember triggers run for every write, with a \`ctx\` of their own (docs/design/txn-state.md)`,
+  triggerReads: (names: string) => `a trigger reads ${names} of the \`ctx\` a builder made: in Ember triggers run for every write, with a \`ctx\` of their own. What the builder keeps for them goes in a \`defineTxnState\` (docs/migrate-from-convex.md "A builder that keeps what its triggers add")`,
   states: (why: string) => `what it keeps for them does not become a \`defineTxnState\`: ${why}`,
   writes: (what: string) => `\`${what}\` writes through a \`ctx.db\` that fires no triggers in Convex, and in Ember every write does: the app has triggers, and the table it writes to is one of theirs, or is not written there as a string`,
   writesOther: (what: string, table: string) => `\`${what}\` writes, or may write, to \`${table}\`, which has a trigger of another \`Triggers\` than the one that wraps its \`ctx.db\`. In Convex that trigger does not run for it, and in Ember every write runs those of all`,
@@ -402,9 +406,9 @@ export function madeWith(a: Analysis, fn: FnNode): ReadonlySet<ts.Node> | undefi
 }
 /**
  * A use of a function given to builders as their `input` that is something else, `undefined` when there is none: what calls it by itself
- * (`(await withRuns(ctx)).ctx`) writes through the `ctx` it answers, and calls its `onSuccess` or leaves it out.
+ * (`(await withRuns(ctx)).ctx`) writes through the `ctx` it answers, and calls its `onSuccess` or leaves it out. `isFine`: one that is read.
  */
-export function usedApart(a: Analysis, fn: FnNode): ts.Node | undefined {
+export function usedApart(a: Analysis, fn: FnNode, isFine: (u: ts.Identifier) => boolean): ts.Node | undefined {
   if (ts.isMethodDeclaration(fn)) return undefined;
   const held = outer(fn).parent;
   const name = ts.isFunctionDeclaration(fn) ? fn.name : ts.isVariableDeclaration(held) ? held.name : undefined;
@@ -421,7 +425,7 @@ export function usedApart(a: Analysis, fn: FnNode): ts.Node | undefined {
   a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   const uses = usesOf(a, name);
   // (`ReturnType<typeof withRuns>` calls nothing.)
-  return uses ? uses.find((u) => !inputs.has(u) && !ts.isTypeQueryNode(u.parent)) : name;
+  return uses ? uses.find((u) => !inputs.has(u) && !ts.isTypeQueryNode(u.parent) && !isFine(u)) : name;
 }
 const statesIn = (plan: BuilderPlan): BuilderStates | undefined => (plan.form === "base" && plan.of === "states" ? plan.states : plan.form === "object" ? plan.states : undefined);
 
@@ -508,7 +512,7 @@ function makePlan(a: Analysis, n: ts.CallExpression, which: string): BuilderPlan
   if (kept && "why" in kept) reasons.add(HOW.states(kept.why));
   else if (kept) {
     reader.states = kept;
-    if (kept.flushes.length && below.onSuccess) reasons.add(HOW.onSuccessUnder);
+    if (kept.states.some(isFlushed) && below.onSuccess) reasons.add(HOW.onSuccessUnder);
   }
   const extra = reader.builder(fn, 2, (r) => r.inputResult());
   if (extra) checkExtra(a, n, reasons);
@@ -601,7 +605,7 @@ export function usesOf(a: Analysis, d: ts.Node): ts.Identifier[] | undefined {
 const isDeclaredName = (n: ts.Identifier): boolean =>
   ts.isImportSpecifier(n.parent) || ts.isExportSpecifier(n.parent) || ts.isImportClause(n.parent) || ts.isNamespaceImport(n.parent) || ((ts.isVariableDeclaration(n.parent) || ts.isFunctionDeclaration(n.parent) || ts.isParameter(n.parent) || ts.isBindingElement(n.parent)) && n.parent.name === n);
 /** `x.name`, `{ name: ... }`: a member's name, not a reference. */
-const isMemberName = (n: ts.Identifier): boolean => ((ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent)) && n.parent.name === n) || (ts.isBindingElement(n.parent) && n.parent.propertyName === n);
+export const isMemberName = (n: ts.Identifier): boolean => ((ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent)) && n.parent.name === n) || (ts.isBindingElement(n.parent) && n.parent.propertyName === n);
 const isNamespaceMember = (a: Analysis, n: ts.Identifier): boolean => {
   const p = n.parent;
   return ts.isPropertyAccessExpression(p) && ts.isIdentifier(p.expression) && !!a.symbolOf(p.expression)?.declarations?.some(ts.isNamespaceImport);
@@ -676,7 +680,7 @@ export const triggerFns = (a: Analysis, d: ts.VariableDeclaration): FnNode[] => 
  * The members of its `ctx` a trigger reads that Convex does not give it: a builder added them (`wrapDB({ ...ctx, viewer })`),
  * and in Ember they are not there. `ctx` itself: it goes where it is not followed.
  */
-export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<string>(), has = TRIGGER_CTX): string[] {
+export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<string>(), has = TRIGGER_CTX, byRecord = false): string[] {
   const key = `${fn.getSourceFile().fileName}:${fn.pos}:${at}`;
   const own = seen.size === 0;
   const p = paramsOf(fn)[at];
@@ -685,31 +689,35 @@ export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<str
   if (!p || seen.has(key)) return usesArguments(fn) ? ["ctx"] : [];
   seen.add(key);
   if (p.dotDotDotToken || p.initializer || usesArguments(fn)) return ["ctx"];
+  if (ts.isObjectBindingPattern(p.name)) return patternReads(p.name).filter((x) => !given(x));
+  return ctxReads(a, fn, a.checker.getSymbolAtLocation(p.name), seen, has, given, byRecord);
+}
+const patternReads = (name: ts.ObjectBindingPattern): string[] =>
+  name.elements.map((x) => {
+    const field = x.propertyName ?? x.name;
+    return !x.dotDotDotToken && (ts.isIdentifier(field) || ts.isStringLiteral(field)) ? field.text : "ctx";
+  });
+/** The same of what `root` does with a `ctx` of that name. `byRecord`: a member of a record may be each function that it has there. */
+export function ctxReads(a: Analysis, root: ts.Node, ctx: ts.Symbol | undefined, seen = new Set<string>(["ctx"]), has = TRIGGER_CTX, given = (name: string) => has.has(name), byRecord = true): string[] {
   const out: string[] = [];
-  const pattern = (name: ts.ObjectBindingPattern) => {
-    for (const x of name.elements) {
-      const field = x.propertyName ?? x.name;
-      const text = !x.dotDotDotToken && (ts.isIdentifier(field) || ts.isStringLiteral(field)) ? field.text : "ctx";
-      if (!given(text)) out.push(text);
-    }
-  };
-  if (ts.isObjectBindingPattern(p.name)) return pattern(p.name), out;
-  const param = a.checker.getSymbolAtLocation(p.name);
+  const read = (name: string) => void (given(name) || out.push(name));
   const visit = (n: ts.Node): void => {
     if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
-    if (ts.isIdentifier(n) && n !== p.name && !isMemberName(n) && a.symbolOf(n) === param) {
+    if (ts.isIdentifier(n) && !isMemberName(n) && !isDeclaredName(n) && a.symbolOf(n) === ctx) {
       const x = outer(n);
       const up = x.parent;
-      if (ts.isPropertyAccessExpression(up) && up.expression === x) return void (given(up.name.text) || out.push(up.name.text));
-      if (ts.isElementAccessExpression(up) && up.expression === x && ts.isStringLiteralLike(up.argumentExpression)) return void (given(up.argumentExpression.text) || out.push(up.argumentExpression.text));
-      if (ts.isVariableDeclaration(up) && ts.isObjectBindingPattern(up.name)) return pattern(up.name);
+      if (ts.isPropertyAccessExpression(up) && up.expression === x) return read(up.name.text);
+      if (ts.isElementAccessExpression(up) && up.expression === x && ts.isStringLiteralLike(up.argumentExpression)) return read(up.argumentExpression.text);
+      if (ts.isVariableDeclaration(up) && ts.isObjectBindingPattern(up.name)) return patternReads(up.name).forEach(read);
       const i = ts.isCallExpression(up) ? up.arguments.indexOf(x as ts.Expression) : -1;
-      const f = i >= 0 && !(up as ts.CallExpression).arguments.slice(0, i).some(ts.isSpreadElement) ? readFn(a, (up as ts.CallExpression).expression) : undefined;
-      out.push(...(f ? triggerReads(a, f, i, seen, has) : ["ctx"]));
+      const callee = i >= 0 && !(up as ts.CallExpression).arguments.slice(0, i).some(ts.isSpreadElement) ? (up as ts.CallExpression).expression : undefined;
+      const f = callee && readFn(a, callee);
+      const fns = f ? [f] : callee && byRecord ? a.callers.records.calledAt(callee) : undefined;
+      out.push(...(fns ? fns.flatMap((g) => triggerReads(a, g, i, seen, has, byRecord)) : ["ctx"]));
     }
     ts.forEachChild(n, visit);
   };
-  visit(fn);
+  visit(root);
   return [...new Set(out)];
 }
 
@@ -867,11 +875,7 @@ class Reader {
       this.seen.clear();
       this.read(fn, 0, ["ctx"]);
       for (const hook of this.hooks) if (!isWithin(hook, fn)) this.read(hook);
-      for (const f of this.states?.flushes ?? []) {
-        const s = f.fires ? this.a.checker.getSymbolAtLocation(paramsOf(f.fn)[f.at]!.name) : undefined;
-        if (s) this.firing.set(s, f.fires);
-        this.read(f.fn, f.at, ["ctx"]);
-      }
+      for (const f of this.states?.flushes ?? []) this.read(f.fn, f.at, ["ctx"], f.fires);
     }
     const isRead = (n: ts.Node): boolean => (isFnNode(n) && this.seen.has(n)) || (!!n.parent && isRead(n.parent));
     for (const call of this.identities) for (const u of identityUses(this.a, call, isRead)) if (!isKept(this.a, u)) this.reasons.add(HOW.identity(norm(u.node, 60), u.field));
@@ -934,6 +938,12 @@ class Reader {
     }
     for (const p of o.properties) {
       if (this.states?.gone.has(p)) continue;
+      // (It becomes the flush: read as it is, and no `onSuccess` of the builder any more.)
+      if (this.states?.moved.has(p)) {
+        const own = ts.isMethodDeclaration(p) ? p : skipOuter((p as ts.PropertyAssignment).initializer);
+        if (isFnNode(own)) this.hooks.add(own);
+        continue;
+      }
       const name = keyOf(p.name);
       const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
       if (name === "ctx" && value) this.keys([value], true);
@@ -985,7 +995,7 @@ class Reader {
       if (top) this.added.add(o);
       const before = this.wrapping.at(-1);
       for (const p of o.properties) {
-        if (this.states?.gone.has(p)) continue;
+        if (this.states?.gone.has(p) || this.states?.moved.has(p)) continue;
         if (ts.isSpreadAssignment(p)) {
           // Its own `...ctx` adds nothing (`use` checks what is done with it), but puts Convex's `db` back.
           if (top && this.ctx && this.a.symbolOf(skipOuter(p.expression)) === this.ctx) {
@@ -1014,9 +1024,9 @@ class Reader {
     return o && ts.isObjectLiteralExpression(o) && usesOf(this.a, x)?.every((u) => u === x) ? o : undefined;
   }
 
-  /** Reads a function whose parameter `at` is `path` (none: it gets nothing of `ctx`). */
-  read(fn: FnNode, at = -1, path: readonly string[] = []): void {
-    const key = `${at}:${path.join(".")}`;
+  /** Reads a function whose parameter `at` is `path` (none: it gets nothing of `ctx`), of a `ctx` that fires those triggers. */
+  read(fn: FnNode, at = -1, path: readonly string[] = [], fires: Fires = false): void {
+    const key = `${at}:${path.join(".")}${fires ? "!" : ""}`;
     const seen = this.seen.get(fn) ?? new Set();
     if (seen.has(key)) return;
     this.seen.set(fn, seen.add(key));
@@ -1034,6 +1044,9 @@ class Reader {
       const bind = (n: ts.Node, p: readonly string[]) => {
         const s = this.a.checker.getSymbolAtLocation(n);
         if (s) ctx.set(s, p);
+        // (Another call may give it one that fires none.)
+        if (s && fires) this.firing.set(s, fires);
+        else if (s) this.firing.delete(s);
       };
       if (ts.isIdentifier(param.name)) bind(param.name, path);
       else if (ts.isObjectBindingPattern(param.name) && param.name.elements.every((x) => !x.dotDotDotToken && !x.initializer && ts.isIdentifier(x.name) && (!x.propertyName || ts.isIdentifier(x.propertyName)))) {
@@ -1068,6 +1081,8 @@ class Reader {
     const visit = (n: ts.Node): void => {
       // (`f(ctx)<T>` is one of its types too, with a call in it.)
       if ((ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) || this.states?.gone.has(n)) return;
+      // (What makes them was read: it makes new values, and does nothing else.)
+      if (this.states?.moved.has(n) && (ts.isStatement(n) || ts.isSpreadAssignment(n))) return;
       if (isIdentityCall(n)) this.identities.add(n);
       if (n.kind === ts.SyntaxKind.ThisKeyword) this.reasons.add(HOW.calls("this"));
       if (ts.isIdentifier(n) && !isMemberName(n) && !isDeclaredName(n)) {
@@ -1125,9 +1140,9 @@ class Reader {
     if (ts.isSpreadAssignment(p)) return path.length === 1 && this.added.has(p.parent) ? undefined : bad();
     const given = (e: ts.Node, call: ts.CallExpression, of: readonly string[]): void => {
       const i = call.arguments.indexOf(e as ts.Expression);
-      const f = readFn(this.a, call.expression);
-      if (i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || of.length > 2) return bad();
-      this.read(f, i, of);
+      const fns = this.fnsOf(call.expression);
+      if (i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement) || !fns || fns.some((f) => !paramsOf(f)[i]) || of.length > 2) return bad();
+      for (const f of fns) this.read(f, i, of, fires === this.fires ? false : fires);
     };
     if (ts.isCallExpression(p) && p.expression !== at) return given(at, p, path);
     let members = path.slice(1);
@@ -1136,8 +1151,8 @@ class Reader {
       if (this.values.has(at.parent)) return;
       at = outer(at.parent);
     }
-    // `has(ctx.db, id)`: as where it is a name of its own.
-    if (members.length === 1 && members[0] === "db" && path.length === 1 && ts.isCallExpression(at.parent) && at.parent.expression !== at) return given(at, at.parent, [...path, "db"]);
+    // `has(ctx.db, id)`, `book(ctx.scheduler, run)`: as where it is a name of its own.
+    if (members.length === 1 && HANDED.has(members[0]!) && ts.isCallExpression(at.parent) && at.parent.expression !== at) return given(at, at.parent, ["ctx", members[0]!]);
     // A field the builder it is made from added (`ctx.user.role`): read, or a method of the language's own on it.
     const [first] = members;
     if (first !== undefined && !OWN_CTX.includes(first) && !EMBER_CTX.includes(first)) return this.isPlainRead(at) ? undefined : bad();
@@ -1188,12 +1203,20 @@ class Reader {
     if (f && (this.isAction ? this.a.becomesSync(f) : isAsync(f) || this.a.sync.has(f))) this.reasons.add(HOW.calls(n.text));
   }
 
+  /** The functions a callee may be. `RUNS[key].flush`, in what becomes a flush: all that the record has there. */
+  private fnsOf(callee: ts.Expression): readonly FnNode[] | undefined {
+    const f = readFn(this.a, callee);
+    if (f || !this.states?.moved.size) return f && [f];
+    const x = skipOuter(callee);
+    const all = (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && !x.questionDotToken ? this.a.callers.records.calledAt(x) : undefined;
+    return all?.every((y) => y.body && !y.asteriskToken) ? all : undefined;
+  }
   private call(fn: FnNode, n: ts.CallExpression): void {
     const callee = skipOuter(n.expression);
-    const f = readFn(this.a, callee);
-    if (f) {
-      this.read(f);
-      if (this.promises.has(f)) this.settled(fn, n);
+    const fns = this.fnsOf(callee);
+    if (fns) {
+      for (const f of fns) this.read(f);
+      if (fns.some((f) => this.promises.has(f))) this.settled(fn, n);
       return;
     }
     // Something of the app that is not one function: a method, a member, a `let`, a parameter, or a member of an object of
@@ -1229,7 +1252,7 @@ class Reader {
     const x = skipOuter(e);
     if (!ts.isCallExpression(x)) return false;
     if (promiseAll(x)) return (x.arguments[0] as ts.ArrayLiteralExpression).elements.every((y) => this.known(y));
-    if (readFn(this.a, x.expression)) return true;
+    if (this.fnsOf(x.expression)) return true;
     // The start of the chain is a name `use` has checked, or will: `ctx.db.query(...).first()`, `db.get(...)`.
     let at: ts.Expression = x;
     while (ts.isCallExpression(at) || ts.isPropertyAccessExpression(at)) at = skipOuter(ts.isCallExpression(at) && this.a.isWrapDB(at) ? at.arguments[0]! : at.expression);
@@ -1526,7 +1549,9 @@ export function addedCtxType(a: Analysis, n: ts.CallExpression): string | undefi
 export interface AppStates {
   states: State[];
   gone: ReadonlySet<ts.Node>;
+  moved: ReadonlySet<ts.Node>;
   flushes: BuilderStates["flushes"];
+  tests: BuilderStates["tests"];
 }
 const kept = new WeakMap<Analysis, AppStates>();
 /** The states of the transaction that the converted builders' values became, and what goes with them (states.ts). */
@@ -1535,7 +1560,9 @@ export function appStates(a: Analysis): AppStates {
   if (out) return out;
   const states = new Set<State>();
   const gone = new Set<ts.Node>();
+  const moved = new Set<ts.Node>();
   const flushes: BuilderStates["flushes"] = [];
+  const tests = new Set<BuilderStates["tests"][number]>();
   const visit = (n: ts.Node): void => {
     const which = ts.isCallExpression(n) ? a.importOf(n.expression)?.name : undefined;
     if (which && CUSTOM_BUILDERS.has(which)) {
@@ -1543,7 +1570,9 @@ export function appStates(a: Analysis): AppStates {
       const of = statesIn(plan);
       flushes.push(...(of?.flushes ?? []));
       for (const s of of?.states ?? []) states.add(s);
+      for (const t of of?.tests ?? []) tests.add(t);
       for (const x of of?.gone ?? []) gone.add(x);
+      for (const x of of?.moved ?? []) moved.add(x);
       // The constant that held it: nothing is left of it.
       const held = plan.form === "base" && plan.of === "states" && plan.name ? onlyDecl(a, plan.name as ts.Identifier)?.parent.parent : undefined;
       if (held) gone.add(held);
@@ -1551,6 +1580,7 @@ export function appStates(a: Analysis): AppStates {
     ts.forEachChild(n, visit);
   };
   a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
-  kept.set(a, (out = { states: [...states], gone, flushes }));
+  nameStates(a, [...states]);
+  kept.set(a, (out = { states: [...states], gone, moved, flushes, tests: [...tests] }));
   return out;
 }

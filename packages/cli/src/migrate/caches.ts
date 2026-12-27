@@ -14,6 +14,7 @@ import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 import { ownMember } from "./records.ts";
+import { keptKey } from "./states.ts";
 import { OF_CONVEX } from "./touches.ts";
 import { planKeep, waitsForItself, type KeepPlan } from "./kept.ts";
 
@@ -906,7 +907,11 @@ export class Caches {
       const settle = this.settler(p, f);
       if (settle && !inner) return fail(`the \`.${settle}\` at ${a.where(call)} changes it when a load ends (\`${norm(call, 40)}\`). Once synchronous the load ends before it is put in the cache, so that runs first: remove it, the cache lives as long as the call`);
       const key = call.arguments[0];
-      if (key && this.isWeak(p.expression) && !c.problem && !this.isCtx(key)) weak.push(p);
+      if (key && this.isWeak(p.expression) && !c.problem && !this.isCtx(key)) {
+        const run = this.keptIn(key);
+        if (run) runs.set(p, run);
+        else weak.push(p);
+      } else if (key && this.isWeak(p.expression)) byCtx = true;
       if (m === "get" || m === "set" || m === "has") this.used.set(call, c);
       if (m === "delete" || m === "clear") c.resets = true;
       if (HARMLESS.has(m)) return;
@@ -933,6 +938,8 @@ export class Caches {
       lost(call);
     };
     const weak: ts.Node[] = [];
+    const runs = new Map<ts.Node, string>();
+    let byCtx = false;
 
     if (ts.isPropertySignature(root)) {
       c.fields.set(root, []);
@@ -964,7 +971,8 @@ export class Caches {
     const home1 = shared && fnOf(shared);
     if (home1 && this.unseen.has(home1)) c.problem ??= `it is made in \`${a.nameOf(home1)}\` (${a.where(home1)}), which is handed over, so not every call of it can be followed. Call it by its name in the function that uses what it makes`;
     else if (shared) c.problem = `it ${home1 ? "lives as long as the isolate" : "is at module level"}${weak.length ? ` and \`${norm(weak[0]!.parent, 50)}\` keys it by something other than \`ctx\`` : ""}: ${MODULE_WHY}. (\`${norm(shared, 50)}\`, ${a.where(shared)})`;
-    const trigger = !c.problem && vars.some((v) => this.atModule(v)) ? [...c.touches.keys()].map((f) => this.inTrigger(f)).find(Boolean) : undefined;
+    if (runs.size && !c.problem) this.byKept.push({ keys: new Set(runs.values()), at: c.at, name: c.name, use: [...runs.keys()][0]! });
+    const trigger = !c.problem && (byCtx || !runs.size) && vars.some((v) => this.atModule(v)) ? [...c.touches.keys()].map((f) => this.inTrigger(f)).find(Boolean) : undefined;
     if (trigger) c.problem = this.triggerWhy(trigger);
     // (`new Map()` where a variable, a parameter, a function or a field says what it is.)
     if (!values.length)
@@ -1492,10 +1500,23 @@ export class Caches {
         if (trigger) this.keep(s.refs, { k: "promise", why: `\`${s.name}\` (${where}), ${this.triggerWhy(trigger)}`, root });
         continue;
       }
+      if (s.refs.length && this.isWeak(s.refs[0]!)) {
+        // (Keyed by what the mutation keeps for its triggers: the same one for all of them, there and in Ember.)
+        const keys = s.refs.map((r) => this.keyGiven(r)).map((key) => key && this.keptIn(key));
+        if (keys.every((k) => k !== undefined)) {
+          this.byKept.push({ keys: new Set(keys as string[]), at: s.at, name: s.name, use: s.use, s });
+          continue;
+        }
+      }
       this.states.push(s);
       if (s.promise) continue; // (Its item is at the declaration. Who awaits it is async for that alone.)
       this.keep([...s.refs, ...(s.whole ?? []), s.use], { k: "promise", why: `\`${s.name}\` (${where}), which outlives a call, and ${use} may change it: ${MODULE_WHY}`, root });
     }
+  }
+  /** The `WeakMap`s keyed by what a mutation keeps for its triggers: right when that became a state of the transaction, which is known later. */
+  readonly byKept: Array<{ keys: ReadonlySet<string>; at: ts.Node; name: string; use: ts.Node; s?: State }> = [];
+  private keptIn(e: ts.Expression): string | undefined {
+    return this.a.triggerRegistrations.length ? keptKey(this.a, e) : undefined;
   }
   private readonly once = new Map<FnNode, boolean>();
   /** The functions `atModule` answers for only because some use of them is out of sight. */
@@ -1571,6 +1592,11 @@ export class Caches {
   }
   private triggerWhy(trigger: string): string {
     return `keyed by \`ctx\` and used by ${trigger}: in Convex each change that fires a trigger has a \`ctx\` of its own, and in Ember the triggers of a mutation share one, so a change would be answered with what an earlier one read. Read without it in the trigger`;
+  }
+  /** `seen.get(key)` */
+  private keyGiven(r: ts.Expression): ts.Expression | undefined {
+    const p = outer(r).parent;
+    return ts.isPropertyAccessExpression(p) && ts.isCallExpression(p.parent) && p.parent.expression === p ? p.parent.arguments[0] : undefined;
   }
   /** `orAction`: also by that of an action, which has one for each call too. */
   private keyedByCtx(r: ts.Expression, orAction = false): boolean {

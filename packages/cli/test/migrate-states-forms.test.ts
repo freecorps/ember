@@ -129,7 +129,8 @@ const KEYS = Object.keys(RUNS) as (keyof typeof RUNS)[];
 triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) { ctx.words.add(change.newDoc!.body); ctx.totals.n++; } });
 const start = () => Object.fromEntries(KEYS.map((k) => [k, RUNS[k].create()])) as any;
 let count = 0;`;
-const loop = (body: string) => lend(`{ args: {}, input: async (ctx) => { const running: any = triggers.wrapDB({ ...ctx, ...start() }); return { ctx: running, args: {}, onSuccess: async () => { ${body} } }; } }`, RUNS);
+/** One object with all of them: what flushes it is not read, but moved as it is. */
+const loop = (body: string) => lend(`{ args: {}, input: async (ctx) => { const runs = start(); const running: any = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: running, args: {}, onSuccess: async () => { ${body} } }; } }`, RUNS);
 const two = (body: string, pre = "") =>
   lend(
     `{ args: {}, input: async (ctx) => { const touched = new Set<string>(); const totals = { n: 0 }; return { ctx: triggers.wrapDB({ ...ctx, touched, totals }), args: {}, onSuccess: ${body} }; } }`,
@@ -187,23 +188,23 @@ table(
       },
     },
     loop: {
-      accepted: loop("for (const k of KEYS) { const run = RUNS[k]; await run.flush(running, running[k]); } for (const k of KEYS) if (RUNS[k].late(running[k] as never)) throw new Error(`late ${k}`);"),
+      accepted: loop("for (const k of KEYS) { const run = RUNS[k]; await run.flush(running, runs[k]); } for (const k of KEYS) if (RUNS[k].late(runs[k] as never)) throw new Error(`late ${k}`);"),
       variations: {
-        "a return": loop("for (const k of KEYS) { return await RUNS[k].flush(running, running[k]); }"),
-        "a break": loop("for (const k of KEYS) { await RUNS[k].flush(running, running[k]); break; }"),
-        "a continue": loop(`for (const k of KEYS) { if (k === "words") continue; await RUNS[k].flush(running, running[k]); }`),
-        "a condition": loop(`for (const k of KEYS) if (k !== "words") await RUNS[k].flush(running, running[k]);`),
-        "a filter": loop(`for (const k of KEYS.filter((x) => x !== "words")) await RUNS[k].flush(running, running[k]);`),
-        "backwards": loop("for (const k of [...KEYS].reverse()) await RUNS[k].flush(running, running[k]);"),
-        "a check in it": loop("for (const k of KEYS) { await RUNS[k].flush(running, running[k]); if (RUNS[k].late(running[k] as never)) throw new Error(k); }"),
-        "a check before": loop("for (const k of KEYS) { if (RUNS[k].late(running[k] as never)) throw new Error(k); await RUNS[k].flush(running, running[k]); }"),
-        "the other's value": loop("for (const k of KEYS) await RUNS.words.flush(running, running[k] as never);"),
-        "a count": loop("for (const k of KEYS) { count++; await RUNS[k].flush(running, running[k]); }"),
-        "a forEach": loop("await Promise.all(KEYS.map(async (k) => { await RUNS[k].flush(running, running[k]); }));"),
+        "a return": loop("for (const k of KEYS) { return await RUNS[k].flush(running, runs[k]); }"),
+        "a break": loop("for (const k of KEYS) { await RUNS[k].flush(running, runs[k]); break; }"),
+        "a continue": loop(`for (const k of KEYS) { if (k === "words") continue; await RUNS[k].flush(running, runs[k]); }`),
+        "a condition": loop(`for (const k of KEYS) if (k !== "words") await RUNS[k].flush(running, runs[k]);`),
+        "a filter": loop(`for (const k of KEYS.filter((x) => x !== "words")) await RUNS[k].flush(running, runs[k]);`),
+        "backwards": loop("for (const k of [...KEYS].reverse()) await RUNS[k].flush(running, runs[k]);"),
+        "a check in it": loop("for (const k of KEYS) { await RUNS[k].flush(running, runs[k]); if (RUNS[k].late(runs[k] as never)) throw new Error(k); }"),
+        "a check before": loop("for (const k of KEYS) { if (RUNS[k].late(runs[k] as never)) throw new Error(k); await RUNS[k].flush(running, runs[k]); }"),
+        "the other's value": loop("for (const k of KEYS) await RUNS.words.flush(running, runs[k] as never);"),
+        "a count": loop("for (const k of KEYS) { count++; await RUNS[k].flush(running, runs[k]); }"),
+        "a forEach": loop("await Promise.all(KEYS.map(async (k) => { await RUNS[k].flush(running, runs[k]); }));"),
       },
     },
   },
-  ["helper, a default", "block, a check after", "block, a check between", "block, only one", "block, the other way round", "loop, a check in it"],
+  ["helper, a default", "block, a check after", "block, a check between", "block, a check for none after", "block, a check for none between", "block, only one", "block, the other way round", "loop, a check in it", ...["a return", "a break", "a continue", "a condition", "a filter", "backwards", "a check before", "the other's value"].map((x) => `loop, ${x}`)],
 );
 
 // ------------------------------------------------------------------------------------------------ what is done with a `ctx`
@@ -277,4 +278,4 @@ table("what is done with a `ctx` that has it", {
       inAFlush: lend(input({ made: "const touched = new Set<string>(); const c = triggers.wrapDB({ ...ctx, touched });", ctx: "c", hook: "async () => { await flush(c, touched); }" }), `${TRIGGER}\n${K}const flush = async (ctx: any, t: Set<string>) => { for (const by of ctx[K] ?? t) await ctx.db.insert("audit", { by }); };`),
     },
   },
-});
+}, ["argument, plainFile"]);

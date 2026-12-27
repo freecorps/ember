@@ -49,3 +49,4 @@ export const refused = async (source: string) => {
   const { r } = await app(`registry-${++n}`, `${HEAD}${source}${DEFS}`, {}, true);
   return { text: r.outputs["b.ts"]!, manual: r.findings.filter((f) => f.severity === "manual").map((f) => f.message) };
 };
+export { typeErrors };

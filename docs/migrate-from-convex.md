@@ -373,9 +373,84 @@ What stays asynchronous, with an item that names the call or the use that keeps 
 
 **A user with no name.** In Convex a claim the token lacks is `undefined`, never `null`. In Ember, a user whose `name` is `null` in the auth tables (Better Auth declares it `NOT NULL`, so only a table made elsewhere has one) has `claims.name === null` in a JWT and in the cookie cache, and no `name` (`undefined`) with a session token (in an app with `ember.claims`, `null` with every credential). `if (!name)` and `name ?? "…"` answer the same in all of them. Code that tells the two apart (`=== undefined`, `=== null`, `typeof`, a default in a pattern) keeps its claim where it was, with its item.
 
-**Function builders.** A builder usually checks who is calling, so one made with convex-helpers converts whole or not at all (#240). It converts when all of it is in a small set of forms the codemod reads completely ([the list](design/txn-state.md)): `customCtx(fn)`, `customCtxAndArgs`, `NoOp` or `{ args, input }`, inline or in a constant, with one plain function that returns an object literal with its keys written out. An `onSuccess` it returns becomes the middleware's. What it keeps for its triggers while a mutation runs (`triggers.wrapDB({ ...ctx, touched })`, written out by `onSuccess`) becomes a `defineTxnState`, and `ctx.touched` becomes `ctx.txn.get(touchedState)` ([the rule](design/txn-state.md#codemod-mapping)). What makes it must be a plain value (literals, `new Set()`, a function that only returns one), `onSuccess` must do nothing but flush, and a check it makes of a value after its flush stays in that flush; a `ctx` that has the value may only be read by a member's name or handed to functions the codemod follows, in files it converts, whatever their types say; a package may be given it when it says that it answers plain data and all that the app gives it anywhere is a primitive, or a literal in place or in a constant that nothing else touches (`await limiter.limit(ctx, "lend")`; no type is enough), and any other call of one refuses. Every mutation has that value in Ember, so a helper that does without it (`ctx.touched?.add(id)`) gets a manual item that names the functions built without the builder that call it, or may. A write that may fill it inside a `try` with a `catch` gets one too: when its trigger throws there, Ember undoes the write and the mutation fails (`TxnStateRolledBack`). What each definition passes besides `args` and `handler` (`extra`: the third parameter of `input`, the second of a `customCtx` function) makes the builder a function of it: `staffQuery({ role: "admin", args, handler })` becomes `staffQuery({ role: "admin" })({ args, handler })`. A function that actions call too gets a synchronous copy for the builder. Anything else refuses, such as an `input` that returns arguments; one that wraps `ctx.db` with triggers in one `return` and not in another; one that writes to its `extra`; one that replaces `ctx.db` (`wrapDatabaseReader`) or whose result is made elsewhere; and the zod builders. Two common ones: an action builder whose check is a helper that queries and mutations use too (that helper became synchronous: give the action a copy), and a builder with `args` when a handler uses its own `args` as a whole (convex-helpers takes the builder's away, Ember does not). The codemod then writes `mutation.use(notMigrated("orgMutation"))`, with the original in a comment above it. Its functions are registered and typed, so codegen goes on and the rest of the app can be tested, and every call to them throws `InvalidFunction` before any of your code runs. Each one is a manual item (`custom-builder`) that says what stopped it, what to write instead, and which functions are behind it. `ember codegen`, `ember dev` and `ember deploy` print one warning while any is left; they do not fail.
+**Function builders.** A builder usually checks who is calling, so one made with convex-helpers converts whole or not at all (#240). It converts when all of it is in a small set of forms the codemod reads completely ([the list](design/txn-state.md)): `customCtx(fn)`, `customCtxAndArgs`, `NoOp` or `{ args, input }`, inline or in a constant, with one plain function that returns an object literal with its keys written out. An `onSuccess` it returns becomes the middleware's. What it keeps for its triggers while a mutation runs (`triggers.wrapDB({ ...ctx, touched })`, written out by `onSuccess`) becomes a `defineTxnState`, and `ctx.touched` becomes `ctx.txn.get(touchedState)` ([the rule](design/txn-state.md#codemod-mapping)). What makes it must be a plain value (literals, `new Set()`, a function that only returns one), `onSuccess` must do nothing but flush, and a check it makes of a value after its flush stays in that flush. Several values in one object (`wrapDB({ ...ctx, ...runs })`) become one state with `keep: true`, whose `flush` is the body of `onSuccess` as it is written, loops and checks included. A `ctx` that has the value may only be read by a member's name or handed to functions the codemod follows, in files it converts, whatever their types say; a package may be given it when it says that it answers plain data and all that the app gives it anywhere is a primitive, or a literal in place or in a constant that nothing else touches (`await limiter.limit(ctx, "lend")`; no type is enough), and any other call of one refuses. Every mutation has that value in Ember, so a helper that does without it (`ctx.touched?.add(id)`) gets a manual item that names the functions built without the builder that call it, or may. A write that may fill it inside a `try` with a `catch` gets one too: when its trigger throws there, Ember undoes the write and the mutation fails (`TxnStateRolledBack`). What each definition passes besides `args` and `handler` (`extra`: the third parameter of `input`, the second of a `customCtx` function) makes the builder a function of it: `staffQuery({ role: "admin", args, handler })` becomes `staffQuery({ role: "admin" })({ args, handler })`. A function that actions call too gets a synchronous copy for the builder. Anything else refuses, such as an `input` that returns arguments; one that wraps `ctx.db` with triggers in one `return` and not in another; one that writes to its `extra`; one that replaces `ctx.db` (`wrapDatabaseReader`) or whose result is made elsewhere; and the zod builders. Two common ones: an action builder whose check is a helper that queries and mutations use too (that helper became synchronous: give the action a copy), and a builder with `args` when a handler uses its own `args` as a whole (convex-helpers takes the builder's away, Ember does not). The codemod then writes `mutation.use(notMigrated("orgMutation"))`, with the original in a comment above it. Its functions are registered and typed, so codegen goes on and the rest of the app can be tested, and every call to them throws `InvalidFunction` before any of your code runs. Each one is a manual item (`custom-builder`) that says what stopped it, what to write instead, and which functions are behind it. `ember codegen`, `ember dev` and `ember deploy` print one warning while any is left; they do not fail.
 
 An app's own function that takes a builder and gives one back (`const query = timed(baseQuery)`, where `timed` calls the builder it is given with the same definition and a handler of its own around the definition's) is a builder of the same kind, not converted: what is built with it refuses every call too, and there is one manual item, at the function. That holds when the codemod can prove that the builder only gets definitions and nothing else gets their handlers. One it cannot prove stays as it is, and its handlers count as functions anything may call. One made from an action's builder is left as it is in both cases: it goes on working, since its handlers stay async.
+
+**A builder that keeps what its triggers add (#240).** Some builders put an object of accumulators on the `ctx` they give `wrapDB`. The triggers add to it on every write, and `onSuccess` writes it out once:
+
+```ts
+// convex/library.ts
+type Runs = { readers: Map<string, number>; shelves: Set<string> };
+const createRuns = (): Runs => ({ readers: new Map(), shelves: new Set() });
+
+const triggers = new Triggers<DataModel, MutationCtx & Runs>();
+triggers.register("loans", async (ctx, change) => {
+  if (change.operation === "insert") ctx.readers.set(change.newDoc.reader, (ctx.readers.get(change.newDoc.reader) ?? 0) + 1);
+});
+triggers.register("books", async (ctx, change) => {
+  ctx.shelves.add((change.newDoc ?? change.oldDoc).shelf);
+});
+
+export const libraryMutation = customMutation(mutation, {
+  args: {},
+  input: async (ctx) => {
+    const runs = createRuns();
+    const wrapped = triggers.wrapDB({ ...ctx, ...runs });
+    return {
+      ctx: wrapped,
+      args: {},
+      onSuccess: async () => {
+        for (const [reader, loans] of runs.readers) await wrapped.db.insert("notices", { reader, loans });
+        for (const shelf of runs.shelves) await wrapped.db.insert("stocktakes", { shelf });
+      },
+    };
+  },
+});
+```
+
+The codemod converts such a builder when each function that writes them out is one it can read. It refuses this one, whose `onSuccess` writes to tables itself. The report then has a `custom-builder` item for the builder and a `trigger` item for each trigger that reads such a value. All of them are one change, by hand:
+
+```ts
+// ember/library.ts
+import { defineTxnState, mutation } from "./_generated/server";
+
+type Runs = { readers: Map<string, number>; shelves: Set<string> };
+const createRuns = (): Runs => ({ readers: new Map(), shelves: new Set() });
+
+export const runsState = defineTxnState("runs", {
+  create: createRuns,
+  flush: (ctx, runs) => {                                   // the body of `onSuccess`, without `await`
+    for (const [reader, loans] of runs.readers) ctx.db.insert("notices", { reader, loans });
+    for (const shelf of runs.shelves) ctx.db.insert("stocktakes", { shelf });
+  },
+  keep: true,                                               // one object until the mutation ends
+});
+
+export const libraryMutation = mutation.use((ctx) => { ctx.txn.get(runsState); });
+
+// ember/triggers.ts
+import { defineTriggers } from "./_generated/server";
+import { runsState } from "./library";
+
+export default defineTriggers({
+  loans: (ctx, change) => {
+    const { readers } = ctx.txn.get(runsState);             // `ctx.readers`
+    if (change.operation === "insert") readers.set(change.newDoc.reader, (readers.get(change.newDoc.reader) ?? 0) + 1);
+  },
+  books: (ctx, change) => {
+    ctx.txn.get(runsState).shelves.add((change.newDoc ?? change.oldDoc).shelf);
+  },
+});
+```
+
+- **`flush`** has the `ctx` of the mutation and the object, and neither its `args` nor its `result`. What needs those goes in the handler.
+- **`keep: true`** is what an object that lives until `onSuccess` ends was. A trigger that a write of the flush runs gets the same object, and the flush runs once: what is added behind a loop that is done is not written out, as in Convex, so keep the check the app has for that at the end of the flush. Without `keep`, that trigger gets a new object, which has a flush of its own.
+- **The builder asks for the object** so that the flush runs in each of its mutations, as `onSuccess` did. When a flush of an empty object does nothing, `mutation` itself is enough.
+- **Triggers run for every write in Ember**: those of a job, a cron, the dashboard, and a mutation that did not use the builder. Each has an object of its own and a flush, where Convex wrote nothing out. Look for a place that wrote with plain `mutation` on purpose.
+- **Any other `ctx.readers`** in a mutation is `ctx.txn.get(runsState).readers`. A query and an action have no `ctx.txn`.
+
+`packages/cli/test/migrate-states-by-hand.test.ts` runs both blocks and holds that they leave the same rows.
 
 **Official components (#239).** `@convex-dev/agent`, `@convex-dev/migrations`, `@convex-dev/rate-limiter` and `@convex-dev/workpool` go to the `/convex` entry of `@freecorps/ember-agent`, `ember-migrations`, `ember-rate-limit` and `ember-workpool`, which has their API:
 
