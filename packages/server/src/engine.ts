@@ -792,6 +792,12 @@ const storesAsIs = (s: string): boolean => !LOSSY_TEXT.test(s);
 /** What a lossy string (`storesAsIs`) may have read back as: its key was written from what it was before. */
 const MAYBE_LOSSY = /[\u0000\ufffd]/;
 
+/**
+ * What `openIn` and `noticeOlder` go by. Every instance of a shard asks at its first arm, so it reads no row that is not there: an `IN` counts
+ * one per key, and `sqlite_master` one per table and index of the shard.
+ */
+const WINDOW_SQL = [...WINDOW_METAS.map(() => `SELECT "key", "value" FROM "_ember_meta" WHERE "key" = ?`), "SELECT ?, NULL WHERE EXISTS (SELECT 1 FROM pragma_table_info(?))"].join(" UNION ALL ");
+
 class EngineImpl implements Engine {
   readonly manifest: SchemaManifest;
   private readonly replicaKinds: Readonly<Record<string, string>>;
@@ -996,10 +1002,7 @@ class EngineImpl implements Engine {
   }
 
   openImport(): OpenImport | null {
-    const rows = this.driver.exec(
-      `SELECT "key", "value" FROM "_ember_meta" WHERE "key" IN (${WINDOW_METAS.map(() => "?").join(", ")}) UNION ALL SELECT ?, NULL FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`,
-      ...WINDOW_METAS, BLOBS_KEPT, BLOBS_KEPT,
-    ).rows;
+    const rows = this.driver.exec(WINDOW_SQL, ...WINDOW_METAS, BLOBS_KEPT, BLOBS_KEPT).rows;
     const meta = new Map(rows.map((r) => [String(r.key), String(r.value)]));
     const hadBodies = meta.delete(BLOBS_KEPT);
     return this.noticeOlder(meta, hadBodies) ? openImport((sql, ...p) => this.driver.exec(sql, ...p).rows) : openIn(meta);
