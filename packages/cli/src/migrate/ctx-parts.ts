@@ -47,13 +47,16 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     if (!out) fitting.set(t, (out = [...names].filter((m) => typesOf(t).some((x) => !!checker.getPropertyOfType(x, m)))));
     return out;
   };
+  /** Whether the app says what a member is: where it writes it, or by a type that makes it (`{ [K in "a" | "b"]: R }`). */
+  const isOurs = (p: ts.Symbol, of: ts.Type): boolean =>
+    p.declarations?.length ? p.declarations.some((d) => a.inProject(d)) : isPick(of) ? argumentsOf(of).some((x) => typesOf(x).some((y) => isOurs(p, y))) : !!of.symbol?.declarations?.some((d) => a.inProject(d));
   /** The types that a value of a type gives: its elements, its members, what it returns, what it calls a function with. */
   const inside = (t: ts.Type): readonly ts.Type[] =>
     typesOf(t).flatMap((x) => [
       ...(x.isIntersection() ? x.types : []),
-      ...argumentsOf(x),
+      ...heldBy(x),
       ...[x.getStringIndexType(), x.getNumberIndexType()].filter((y) => !!y),
-      ...(x.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(x).filter((p) => p.declarations?.some((d) => a.inProject(d))).map((p) => checker.getTypeOfSymbol(p)) : []),
+      ...(x.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(x).filter((p) => isOurs(p, x)).map((p) => checker.getTypeOfSymbol(p)) : []),
       ...checker.getSignaturesOfType(x, ts.SignatureKind.Call).flatMap((c) => [checker.getReturnTypeOfSignature(c), ...c.parameters.flatMap((p) => typesOf(checker.getTypeOfSymbol(p)).flatMap((y) => checker.getSignaturesOfType(y, ts.SignatureKind.Call))).flatMap((f) => f.parameters.map((p) => checker.getTypeOfSymbol(p)))]),
     ]);
   const isReference = (t: ts.Type): boolean => !!(((t as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Reference);
@@ -145,8 +148,11 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
         const [listed, index] = [y.getNumberIndexType() ?? y.getStringIndexType(), x.getNumberIndexType() ?? x.getStringIndexType()];
         if (listed) for (const h of index ? [index] : checker.getPropertiesOfType(x).filter((p) => p.declarations?.some((d) => a.inProject(d))).map((p) => checker.getTypeOfSymbol(p))) meets(h, listed);
         for (const p of y.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(y) : []) {
-          const h = p.declarations?.some((d) => a.inProject(d)) ? checker.getPropertyOfType(x, p.name) : undefined;
-          if (h) meets(checker.getTypeOfSymbol(h), checker.getTypeOfSymbol(p));
+          // (One of a `Record<"a", R>` is declared nowhere.)
+          if (p.declarations?.length && !isOurs(p, y)) continue;
+          const h = checker.getPropertyOfType(x, p.name);
+          const by = h ? checker.getTypeOfSymbol(h) : index;
+          if (by) meets(by, checker.getTypeOfSymbol(p));
         }
         const [gives, wants] = [x, y].map((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => checker.getReturnTypeOfSignature(c)));
         gives!.forEach((h) => wants!.forEach((o) => meets(h, o)));

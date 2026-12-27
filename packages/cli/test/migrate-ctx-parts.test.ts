@@ -56,6 +56,7 @@ describe("a helper that takes one member of the ctx, with the types that Convex 
     ["beside a cast to less", near("QueryCtx", 'return !!(ctx as Partial<Pick<AnyOf<DataModel>, "runQuery">>).runQuery;')],
     ["beside a builder that adds nothing to the ctx", `const own = customQuery(query, customCtx(async (ctx) => { await ctx.auth.getUserIdentity(); return {}; }));\n${SOIL}export const g = own({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => await soilOf(ctx, id) });\n`],
     ["beside a ctx with more in it, by a type of the app's", `type With<T> = QueryCtx & { of: T };\n${SOIL}${near('With<Doc<"docs">>', "return await soilOf(ctx, id);")}`],
+    ["beside any that is given for a database", `${SOIL}export const g = async (id: Id<"docs">) => await soilOf(loose, id);\n`],
   ])("%s: converts", async (_, source) => {
     expect(await converted(source + PLAIN)).toEqual({ isSync: true, said: [] });
   });
@@ -105,6 +106,12 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
     ["what a builder gives, by any", `const own = customQuery(query, customCtx(async (_ctx): Promise<any> => ({ at: 1 })));\nexport const f = own({ args: {}, handler: async (ctx: any) => await seedsOf(ctx, []) });\n`],
     ["what a builder puts on the ctx", `const own = customQuery(query, customCtx(async (_ctx) => ({ runQuery: loose })));\nexport const f = own({ args: {}, handler: async (ctx) => await seedsOf(ctx, []) });\n`],
     ["a whole ctx, by a cast of a database's", `async function up(c: Pick<QueryCtx, "db">, id: string) { return await seedsOf(c as QueryCtx, [id]); }\n${f("return await up(loose, id);")}`],
+    // (These were taken for a ctx before too.)
+    ["a whole ctx, by a cast of an object that has a database", `async function up(c: Pick<QueryCtx, "db">, id: string) { return await seedsOf(c as QueryCtx, [id]); }\nconst o: { db: QueryCtx["db"]; more?: any } = loose;\n${f("return await up(o, id);")}`],
+    ["a member by a record of its name", `const h: { a: any } = { a: 1 };\n${f('const g: Record<"a", QueryCtx> = h; return await seedsOf(g.a, [id]);')}`],
+    ["a member by a type that makes its name", `const h: { a: any; b: any } = { a: 1, b: 1 };\n${f('const g: { [K in "a" | "b"]: QueryCtx } = h; return await seedsOf(g.a, [id]);')}`],
+    ["a member picked of a type that makes its name", `const h: { a: any; b: any } = { a: 1, b: 1 };\n${f('const g: Pick<{ [K in "a" | "b"]: QueryCtx }, "a"> = h; return await seedsOf(g.a, [id]);')}`],
+    ["a member of a record", `const h: Record<string, any> = {};\n${f("const g: { a?: QueryCtx } = h; return await seedsOf(g.a!, [id]);")}`],
   ])("%s: stays", async (_, source) => {
     const { isSync, said } = await converted(source);
     expect(isSync).toBe(false);
