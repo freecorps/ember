@@ -196,6 +196,33 @@ describe("transports", () => {
     await expect(temp.send(msg)).rejects.toMatchObject({ code: "E_RATE_LIMIT_EXCEEDED", permanent: false });
   });
 
+  // Cloudflare's binding sends a string as the file's text (measured): with base64 the receiver got the base64.
+  test("attachments: bytes to the binding, base64 to the REST API", async () => {
+    const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const content = btoa(String.fromCharCode(...bytes));
+    const file = { filename: "a.bin", contentType: "application/octet-stream", content };
+    const logo = { filename: "logo.png", contentType: "image/png", content: "", bytes: new Uint8Array([0, 1, 2, 3]).subarray(1, 3), disposition: "inline" as const, contentId: "logo" };
+
+    const calls: any[] = [];
+    const binding = bindingTransport({ send: async (m) => (calls.push(m), { messageId: "m" }) });
+    await binding.send({ ...msg, attachments: [file, logo] });
+    for (const a of calls[0].attachments) expect(a.content).toBeInstanceOf(ArrayBuffer);
+    expect(calls[0].attachments.map((a: { content: ArrayBuffer }) => ({ ...a, content: [...new Uint8Array(a.content)] }))).toEqual([
+      { filename: "a.bin", type: "application/octet-stream", disposition: "attachment", content: [...bytes] },
+      { filename: "logo.png", type: "image/png", disposition: "inline", contentId: "logo", content: [1, 2] },
+    ]);
+    await expect(binding.send({ ...msg, attachments: [{ ...file, content: "not base64!" }] })).rejects.toMatchObject({ code: "E_ATTACHMENT", permanent: true });
+    expect(calls).toHaveLength(1);
+
+    const bodies: any[] = [];
+    const rest = restTransport({ accountId: "a", apiToken: "t", fetch: (async (_: string, init: RequestInit) => (bodies.push(JSON.parse(String(init.body))), Response.json({ success: true, result: { message_id: "m" } }))) as typeof fetch });
+    await rest.send({ ...msg, attachments: [file, { ...logo, content: "AQI=" }] });
+    expect(bodies[0].attachments).toEqual([
+      { filename: "a.bin", type: "application/octet-stream", disposition: "attachment", content },
+      { filename: "logo.png", type: "image/png", disposition: "inline", content_id: "logo", content: "AQI=" },
+    ]);
+  });
+
   test("REST: snake_case reply_to, bearer token, message_id; 429 is transient", async () => {
     const seen: any[] = [];
     const t = restTransport({

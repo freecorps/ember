@@ -4,7 +4,7 @@
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
 import { actionGeneric, createFunctionHandle, defineApp, defineSchema, defineTable, internalQueryGeneric, mutationGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { email, setEmailZeroAccess } from "../src/index.ts";
 import { zeroAccessInbound } from "../src/e2ee.ts";
 import { schema } from "./given-app.ts";
@@ -81,4 +81,28 @@ test("an attachment that the app names in a `v.file()` field of its own stays fo
   await call("invoices:drop", { id: invoice });
   await t.advance(2 * DAY);
   expect(files()).toEqual([]);
+});
+
+test.each(["binding", "rest"] as const)("a stored file reaches the provider as it is (%s)", async (transport) => {
+  const got: Array<{ content: unknown }> = [];
+  const def = email as unknown as { functions: { lib: Record<string, { handler: Handler }> } };
+  const env = {
+    EMAIL: { send: async (m: { attachments: typeof got }) => (got.push(...m.attachments), { messageId: "m" }) },
+    CLOUDFLARE_ACCOUNT_ID: "acc",
+    CLOUDFLARE_API_TOKEN: "tok",
+  };
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => (got.push(...JSON.parse(String(init.body)).attachments), Response.json({ success: true, result: { message_id: "m" } })));
+  try {
+    const deliver = { ...def.functions.lib.deliver!, handler: (ctx: object, a: unknown) => def.functions.lib.deliver!.handler({ ...ctx, env }, a) };
+    const component = { ...email, functions: { ...def.functions, lib: { ...def.functions.lib, deliver } } } as unknown as typeof email;
+    const t = emberTest({ schema, modules, app: defineApp().use(component, { config: { transport } }) });
+    const file = await t.action(unsafeRef<"action">("app:store"), {});
+    await t.mutation(unsafeRef<"mutation">("@email/lib:send"), { from: "a@mail.test", to: "b@user.test", subject: "s", text: "t", attachments: [{ filename: "f.bin", contentType: "application/octet-stream", file }] });
+    await t.finishScheduled();
+    // The app stored the bytes 1, 2 and 3.
+    const seen = got.map((a) => (a.content instanceof ArrayBuffer ? { ...a, content: [...new Uint8Array(a.content)] } : a));
+    expect(seen).toEqual([{ filename: "f.bin", type: "application/octet-stream", disposition: "attachment", content: transport === "rest" ? "AQID" : [1, 2, 3] }]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
