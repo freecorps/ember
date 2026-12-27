@@ -5170,7 +5170,7 @@ export class Database {
   }
   /**
    * What the elements of a list are, each another one: the rows that the database gave, their ids, or ids that the query or the
-   * mutation was given, or a row holds. (That such a list has one twice is not seen: docs/migrate-from-convex.md.) Undefined of
+   * mutation was given, or a row holds. (Of ids that are given, one may be there twice: `mayRepeat`.) Undefined of
    * any other list, which may be made of what is one for all of them: `ids.map((i) => ({ _id: id, i }))`, `ids.map(() => id)`.
    */
   private elementsOf(list: ts.Expression, seen = new Set<ts.Node>()): Its | undefined {

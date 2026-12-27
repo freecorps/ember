@@ -197,6 +197,13 @@ describe("a list of ids that the caller gives, with one id twice", () => {
     const [convex, ember] = await show(r);
     expect(ember).toEqual(convex);
   });
+  // ("What is not seen", in docs/migrate-from-convex.md.)
+  it("a row that is written first and read after has none, though the answer is another", async () => {
+    const r = run("ids.map(async (x, i) => { await ctx.db.patch(x, { n: i }); return ((await ctx.db.get(x)) as Item).n; })");
+    expect(r.said).toEqual([]);
+    const [convex, ember] = await show(r);
+    expect(ember).not.toEqual(convex);
+  });
   it.each(NO_DOUBLES)("%s: none", async (_, list) => {
     const r = run(list);
     expect(r.said).toEqual([]);
