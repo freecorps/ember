@@ -39,6 +39,8 @@ let renews: boolean | undefined = true;
 let placed: unknown[] = [];
 /** Runs in `shardOf`, which is asked as a check begins: in the turn of the frame that is due for one, before it runs. */
 let onPlace: (() => void) | null = null;
+/** How often `app:list` ran. */
+let lists = 0;
 const verify = async (token: string, o?: { renewal?: TokenRenewal }): Promise<Identity | null> => {
   asked.push(token);
   known.push(o?.renewal);
@@ -56,7 +58,7 @@ const bodies = (ctx: unknown) => (ctx as Ctx).db.query("notes").collect().map((n
 const byOrg = { org: fromAuth("org") } as never;
 const functions = {
   app: {
-    list: query({ handler: (ctx) => bodies(ctx) }),
+    list: query({ handler: (ctx) => (lists++, bodies(ctx)) }),
     org: query({ handler: (ctx) => ({ org: org(ctx), notes: bodies(ctx).length }) }),
     mine: query({ shard: byOrg, handler: (ctx: unknown) => bodies(ctx) } as never),
     add: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => (void (ctx as unknown as Ctx).db.insert("notes", { body }), org(ctx)) }),
@@ -700,7 +702,7 @@ describe("each kind of frame that waits for a renewal", () => {
       x.send({ t: "join", ch: "room:1", ref: 1 } as ClientMessage);
       await x.waitFor((m) => m.t === "joined");
     }
-    return { c, sid: (await attachments(shard)).find((a) => a.token === token)!.sid };
+    return { c, other, sid: (await attachments(shard)).find((a) => a.token === token)!.sid };
   }
   const setTime = (shard: string, sid: string, exp: number, renew?: number) =>
     inside(shard, (i, st) => {
@@ -755,8 +757,10 @@ describe("each kind of frame that waits for a renewal", () => {
         await c.waitFor(is("qres"));
       }
       asked = [];
+      c.frames.length = 0;
       c.send(frame);
       expect(await c.waitFor(isAnswer as never), how).toMatchObject(bad);
+      if (how === "a JWT") expect(c.frames.filter(is("authExpired"))).toEqual([{ t: "authExpired" }]);
       expect(asked).toEqual([]);
       expect(await wrote(shard)).toEqual([]);
     }
@@ -777,6 +781,78 @@ describe("each kind of frame that waits for a renewal", () => {
       expect(onPlace).toBeNull();
       expect(await wrote(shard)).toEqual([]);
     }
+  });
+
+  it.each(FRAMES)("%s: does not run on a socket that is closed after the frame was let through", async (_t, frame) => {
+    const shard = newShard();
+    const { c, other, sid } = await joined(shard);
+    await setTime(shard, sid, Date.now() / 1000 + 60, 1);
+    await inside(shard, (i) => {
+      i.tokenChecks.forget(() => true);
+      onPlace = () => ((onPlace = null), void (i as unknown as Shard).revokeSockets(shard, { claim: "org", value: "a" }, { forMs: 0, close: true }));
+    });
+    // (Not reached by the revocation: it would hear a message.)
+    await inside(shard, (i, st) => {
+      for (const ws of st.getWebSockets()) {
+        const att = ws.deserializeAttachment() as Attachment;
+        if (att.sid !== sid) i.saveAttachment(ws, { ...att, identity: { ...att.identity!, claims: { org: "b" } } });
+      }
+    });
+    other.frames.length = 0;
+    lists = 0;
+    const closed = closing(c);
+    c.send(frame);
+    expect(await closed).toBe(4401);
+    expect(lists).toBe(0);
+    expect(await wrote(shard)).toEqual([]);
+    expect(other.frames.filter(is("msg"))).toEqual([]);
+  });
+
+  // Not reached by `revokeSockets`, which ends the access of every socket itself: the last word is still the revocation's.
+  describe("an access that a remembered revocation reaches, and that was not ended", () => {
+    /** The answer to `frame`; the revocation is remembered for `looks` more looks at the clock. */
+    async function revoked(frame: ClientMessage, isAnswer: (m: Any) => boolean, ended: boolean, looks: number) {
+      const shard = newShard();
+      const { c, sid } = await joined(shard);
+      const start = Date.now();
+      await setTime(shard, sid, ended ? 1 : start / 1000 + HOUR, ended ? 1 : start + HOUR * 1000);
+      await inside(shard, (i, st) => {
+        st.storage.sql.exec("INSERT INTO _ember_revoked(k, at, until) VALUES (?, ?, ?)", 'claim:org="a"', start, start + looks);
+        (i as unknown as { revocations: null }).revocations = null;
+        i.tokenChecks.forget(() => true);
+      });
+      asked = [];
+      c.frames.length = 0;
+      let now = start;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now++);
+      try {
+        c.send(frame);
+        const m = await c.waitFor(isAnswer as never);
+        return { m, looked: now - start, checked: asked.length > 0, told: c.frames.filter(is("authExpired")), rows: await wrote(shard) };
+      } finally {
+        clock.mockRestore();
+      }
+    }
+
+    it.each(FRAMES)("%s: refused, and the client is told once", async (_t, frame, isAnswer, _good, bad) => {
+      for (const ended of [true, false]) {
+        const r = await revoked(frame, isAnswer, ended, 60_000);
+        expect(r.m, `ended: ${ended}`).toMatchObject(bad);
+        expect(r.told, `ended: ${ended}`).toEqual([{ t: "authExpired", revoked: true }]);
+        expect([r.checked, r.rows], `ended: ${ended}`).toEqual([false, []]);
+      }
+    });
+
+    it.each(FRAMES)("%s: when it lapses at any look at the clock, never run under the identity that ended", async (_t, frame, isAnswer, good, bad) => {
+      const seen = new Set<boolean>();
+      for (let left = 0, { looked } = await revoked(frame, isAnswer, true, 60_000); left <= looked; left++) {
+        const r = await revoked(frame, isAnswer, true, left);
+        // Good only under an identity that the token was asked for again.
+        expect(r.m, `it lapses ${left} looks away`).toMatchObject(r.checked ? good : bad);
+        seen.add(r.checked);
+      }
+      expect(seen).toEqual(new Set([true, false]));
+    });
   });
 });
 

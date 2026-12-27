@@ -8347,7 +8347,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * Whether a frame of a socket that has `att` now is refused, once its turn came (`handleOne`). The end of an identity that the
-   * shard renews itself is not asked for here: the loop in `handleOne` did, and let the frame through because it had not come. Read
+   * shard renews itself is not asked for here: the loop in `handleOne` did, and leaves `renew` only where it had not come. Read
    * again, a clock that moved in between (it does in local workerd, also without I/O) would refuse a frame of a session with which
    * nothing is wrong, and tell its client `authExpired`. A revocation counts until the last moment.
    */
@@ -8368,22 +8368,32 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // An identity that the shard renews itself: the frame runs under the renewed one, in its place. Whether it ended is decided
     // here, once for the frame (`frameRefused`).
+    let told = false;
     if (att.renew !== undefined && (msg.t === "sub" || msg.t === "mut" || msg.t === "q" || msg.t === "join" || msg.t === "pub")) {
       if (att.token) this.tokenChecks.used(att.token);
-      while (att.renew !== undefined && isExpired(att.identity) && !this.isRevoked(att.identity)) {
+      while (att.renew !== undefined && isExpired(att.identity)) {
+        // Revoked too: over for good, and not by asking again below, when the revocation may be remembered no more.
+        if (this.isRevoked(att.identity)) {
+          this.endAccess(ws, att, true);
+          if (this.cut.has(ws)) return;
+          told = true;
+          att = this.attachmentOf(ws);
+          break;
+        }
         await this.renew(ws, att.sid);
         // Closed meanwhile, by either side: the frame was not answered, so its client sends it again.
         if (this.cut.has(ws) || this.sockets.get(att.sid) !== ws) return;
         att = this.attachmentOf(ws);
       }
       this.renewEarly(ws, att);
+      if (this.cut.has(ws)) return; // (closed in this turn)
       // As it is now: a revocation in this turn took `renew` out of it, whether or not it is remembered (`revokeSockets`).
       att = this.attachments.get(att.sid) ?? att;
     }
     // An expired (or revoked) token never runs anything anonymously: the frame is refused until the client sends `auth`.
     if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && this.frameRefused(att)) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
-      this.send(ws, this.authExpiredFrame(att.identity));
+      if (!told) this.send(ws, this.authExpiredFrame(att.identity));
       if (msg.t === "mut") this.send(ws, { t: "mres", mid: msg.mid, ok: false, error });
       else if (msg.t === "q") this.send(ws, { t: "qres", qid: msg.qid, ok: false, error });
       else this.send(ws, { t: "err", ...error, qid: msg.qid });
