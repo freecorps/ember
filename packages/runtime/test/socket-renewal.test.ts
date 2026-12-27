@@ -1183,39 +1183,64 @@ for (const frame of ["hello", "auth"] as const) {
   });
 
   describe(`frames behind the check of the token in \`${frame}\``, () => {
-    /** A socket whose `hello` or `auth` is being checked, until `release`. */
-    async function checking() {
+    /** A socket whose `hello` or `auth` is being checked, until `release`. `first`: the token that it was opened with. */
+    async function checking({ first, then: token = session(), prepare }: { first?: string; then?: string; prepare?: (shard: string, c: Client) => Promise<void> } = {}) {
       const shard = newShard();
-      const c = await dial(shard);
+      const c = await dial(shard, first ? { token: first } : {});
       opened.push(c);
-      if (frame === "auth") await hello(c, "c1");
+      const features = ["ident", "ephemeral"];
+      if (frame === "auth") await hello(c, "c1", undefined, features);
+      await prepare?.(shard, c);
       c.frames.length = 0;
+      asked = [];
       const release = held();
-      const token = session();
       const again = () => c.send({ t: "auth", token } as ClientMessage);
-      if (frame === "hello") c.send({ t: "hello", clientId: "c1", protocol: 1, token } as ClientMessage);
+      if (frame === "hello") c.send({ t: "hello", clientId: "c1", protocol: 1, token, features } as ClientMessage);
       else again();
       await until(() => asked.length === 1, "asked");
       return { shard, c, release, again };
     }
 
-    it("256 wait in order, and run as who the token says", async () => {
+    /** The shard has `n` frames of some socket waiting: sent is not arrived. */
+    const arrived = (shard: string, n: number) =>
+      until(() => inside(shard, (i, st) => st.getWebSockets().some((ws) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number }> }).waiting.get(ws)?.frames === n)), `${n} waiting`);
+    /** `n` small frames that do nothing. */
+    const idle = (c: Client, n: number) => {
+      for (let i = 0; i < n; i++) c.send({ t: "unsub", qid: "none" } as ClientMessage);
+    };
+
+    it("4,096 wait in order, and run as who the token says", async () => {
       const { shard, c, release } = await checking();
-      const mids = Array.from({ length: 256 }, (_, i) => `m${i}`);
-      for (const m of mids) add(c, m);
+      add(c, "first");
+      idle(c, 4_094);
+      add(c, "last");
+      await arrived(shard, 4_096);
       release();
-      expect(await answer(c, "m255")).toMatchObject({ ok: true, value: "a" });
-      expect(await wrote(shard)).toEqual(mids);
+      expect(await answer(c, "last")).toMatchObject({ ok: true, value: "a" });
+      expect(await wrote(shard)).toEqual(["first", "last"]);
     });
 
-    for (const [what, frames] of [
-      ["the 257th", Array.from({ length: 257 }, (_, i) => `f${i}`)],
-      ["over 1 MiB", Array.from({ length: 4 }, (_, i) => String(i).repeat(300_000))],
+    it("15 MiB wait, and one frame over 1 MiB is refused as ever: the socket goes on", async () => {
+      const { shard, c, release } = await checking();
+      add(c, "long", "x".repeat(1024 * 1024));
+      const mids = Array.from({ length: 15 }, (_, i) => `m${i}`);
+      for (const m of mids) add(c, m, m + "x".repeat(1_000_000));
+      await arrived(shard, 16);
+      release();
+      expect(await answer(c, "m14")).toMatchObject({ ok: true, value: "a" });
+      expect(c.frames.filter((m) => m.t === "err")).toEqual([expect.objectContaining({ code: "frame_too_large" })]);
+      expect((await wrote(shard)).map((b) => String(b).slice(0, 3))).toEqual(mids.map((m) => `${m}x`.slice(0, 3)));
+    });
+
+    for (const [what, fill] of [
+      ["the 4,097th", (c: Client) => (add(c, "m0"), idle(c, 4_096))],
+      ["over 16 MiB", (c: Client) => { for (let i = 0; i < 17; i++) add(c, `m${i}`, String(i).padStart(1_000_000, "x")); }],
     ] as const) {
       it(`${what}: closed with 1013, none ran and none is answered, nor what comes after`, async () => {
         const { shard, c, release } = await checking();
         const code = closing(c);
-        for (const [i, f] of [...frames, "late"].entries()) add(c, `m${i}`, f);
+        fill(c);
+        add(c, "late");
         expect(await code).toBe(1013);
         release();
         await sleep(20);
@@ -1229,14 +1254,88 @@ for (const frame of ["hello", "auth"] as const) {
       const { c, release, again } = await checking();
       const code = closing(c);
       for (let i = 0; i < 200; i++) again();
-      // One check ends and the next one begins: 199 still wait.
+      // One check ends and the next one begins: 199 still wait, and 3,897 more may.
       release();
       const next = held();
       await until(() => asked.length === 2, "the second check");
-      for (let i = 0; i < 58; i++) add(c, `m${i}`);
+      idle(c, 3_898);
       expect(await code).toBe(1013);
       next();
     });
+
+    /** Someone else in `room:1`, whom no revocation here reaches, and what the shard holds. */
+    async function onlooker(shard: string) {
+      const b = await open(shard, session({ org: "z" }));
+      b.send({ t: "join", ch: "room:1" } as ClientMessage);
+      await b.waitFor((m) => m.t === "joined");
+      const holds = () =>
+        inside(shard, (i, st) => {
+          const s = i as unknown as { sockets: Map<string, unknown>; attachments: Map<string, unknown>; subs: Map<string, Map<string, unknown>>; eph: { counts(): { members: number } } };
+          return { open: st.getWebSockets().length, sockets: s.sockets.size, attachments: s.attachments.size, subs: [...s.subs.values()].reduce((n, m) => n + m.size, 0), members: s.eph.counts().members };
+        });
+      return { b, holds };
+    }
+    const alone = { open: 1, sockets: 1, attachments: 1, subs: 0, members: 1 };
+    /** A socket of `org: "a"` that asks to be of `org: "b"`, and behind the check a mutation and what registers something. */
+    async function waits() {
+      // (A frame of a token that the shard renews itself stops elsewhere, too.)
+      renews = false;
+      let room!: Awaited<ReturnType<typeof onlooker>>;
+      const x = await checking({
+        first: session({ org: "a" }),
+        then: session({ org: "b" }),
+        prepare: async (shard, c) => {
+          room = await onlooker(shard);
+          if (frame === "hello") return;
+          c.send({ t: "join", ch: "room:1" } as ClientMessage);
+          await c.waitFor((m) => m.t === "joined");
+          await room.b.waitFor((m) => m.t === "members" && "join" in m);
+        },
+      });
+      add(x.c, "m1");
+      x.c.send({ t: "sub", qid: "q", fn: "app:list", args: {} });
+      x.c.send({ t: "join", ch: "room:1" } as ClientMessage);
+      x.c.send({ t: "auth", token: session({ org: "c" }) } as ClientMessage);
+      add(x.c, "m2");
+      await arrived(x.shard, 5);
+      return { ...x, ...room };
+    }
+    /** Out of the room once if it was in it, and never in it again. */
+    const told = (b: Client) => expect(b.frames.filter((m) => m.t === "members")).toEqual(frame === "auth" ? [expect.objectContaining({ leave: [expect.any(String)] })] : []);
+
+    it("the client leaves meanwhile: its mutations run as who the tokens say, and nothing is registered for it", async () => {
+      const { shard, c, release, b, holds } = await waits();
+      c.close();
+      await until(async () => (await holds()).open === 1, "closed");
+      release();
+      await until(async () => (await wrote(shard)).length === 2, "both written");
+      expect(await wrote(shard)).toEqual(["m1", "m2"]);
+      expect(await holds()).toEqual(alone);
+      told(b);
+    });
+
+    for (const [how, end] of [
+      ["a revocation that closes it", (shard: string) => shardStub(shard).revokeSockets(shard, { claim: "org", value: "a" }, { forMs: 0, close: true })],
+      ["the end of a wait for the catalog", (shard: string) => inside(shard, (i, st) => {
+        const s = i as unknown as { closeHolder(ws: WebSocket): void };
+        for (const ws of st.getWebSockets()) if ((ws.deserializeAttachment() as Attachment).identity?.claims?.org === "a") s.closeHolder(ws);
+      })],
+    ] as const) {
+      it(`${how}, meanwhile: nothing that waited runs`, async () => {
+        const { shard, c, release, b, holds } = await waits();
+        const code = closing(c);
+        await end(shard);
+        // (Before the client has answered the close.)
+        release();
+        expect(await code).toBe(how.startsWith("a rev") ? 4401 : 1013);
+        await sleep(30);
+        expect(await wrote(shard)).toEqual([]);
+        expect(await holds()).toEqual(alone);
+        told(b);
+        // (The second token is not even asked about.)
+        expect(asked).toHaveLength(1);
+      });
+    }
   });
 }
 

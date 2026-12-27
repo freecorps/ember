@@ -329,12 +329,16 @@ const JOB_GC_MAX = 20_000;
  */
 const RUNNING_RECOVERY_MS = 5 * 60_000;
 const MAX_ATTACHMENT_BYTES = 16_000;
-/**
- * What may wait behind a socket's renewal (`Shard.renew`), or behind the check of the token in its `hello` or `auth`
- * (`Shard.waitingOf`): over it the socket is closed, and its client sends all of it again.
- */
+/** What may wait behind a socket's renewal (`Shard.renew`): over it the socket is closed, and its client sends all of it again. */
 const MAX_WAITING_FRAMES = 256;
 const MAX_WAITING_BYTES = 1024 * 1024;
+/**
+ * What may wait behind the check of the token in a `hello` or an `auth` (`Shard.waitingOf`), for the object's memory. Far
+ * more than behind a renewal: a client sends all its subscriptions behind each `hello`, so one that is over this comes back
+ * and is over it again, where one closed behind a renewal comes back through a `hello`.
+ */
+const MAX_CHECK_FRAMES = 4096;
+const MAX_CHECK_BYTES = 16 * 1024 * 1024;
 /** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
 const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity does not fit in this WebSocket: its claims and the channels the socket is in share 16 KB. Make the claims smaller, leave channels, or call over HTTP" };
 /**
@@ -1256,9 +1260,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly chains = new Map<string, Promise<void>>();
   /**
    * Of each socket: its frames that wait for their turn, whether the one that has it is a `hello` or an `auth` whose token
-   * is being checked, and whether the socket was closed for good (`closeForGood`), after which none of its frames runs.
+   * is being checked, whether the shard closed it so that none of its frames runs any more (`over`), and whether it is
+   * closed on the client's side (`gone`), after which its mutations still run and nothing is registered for it.
    */
-  private readonly waiting = new WeakMap<WebSocket, { frames: number; bytes: number; check: boolean; over: boolean }>();
+  private readonly waiting = new WeakMap<WebSocket, { frames: number; bytes: number; check: boolean; over: boolean; gone: boolean }>();
   /** What the opaque tokens of this shard's sockets answer now: one check per token (#651). */
   private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
     const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
@@ -3554,6 +3559,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const sid = this.attachmentOf(ws)?.sid;
     if (sid) this.pending = this.pending.filter((p) => p.origin?.sid !== sid);
     this.cut.add(ws);
+    this.waitingOf(ws).over = true;
     this.holders.delete(ws);
     this.closeNow(ws, 1013, "ember: registration pending");
     if (sid) this.dropSocket(sid);
@@ -8355,7 +8361,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private waitingOf(ws: WebSocket) {
     let w = this.waiting.get(ws);
-    if (!w) this.waiting.set(ws, (w = { frames: 0, bytes: 0, check: false, over: false }));
+    if (!w) this.waiting.set(ws, (w = { frames: 0, bytes: 0, check: false, over: false, gone: false }));
     return w;
   }
 
@@ -8371,7 +8377,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Behind a check, what waits is counted and not what came since it began: an `auth` may wait behind another one.
     if (
       (waiting && att.renew === 0 && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += size) > MAX_WAITING_BYTES)) ||
-      (w.check && (w.frames >= MAX_WAITING_FRAMES || w.bytes + size > MAX_WAITING_BYTES))
+      (w.check && (w.frames >= MAX_CHECK_FRAMES || w.bytes + size > MAX_CHECK_BYTES))
     ) {
       return this.closeToRetry(ws, att, "ember: too much waits for the session's check");
     }
@@ -8419,6 +8425,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } finally {
       w.check = false;
       this.flushSubs(ws);
+      // What a `hello`, an `auth` or an `ack` stored for it goes again: its close came before.
+      if (w.gone) this.dropSocket(this.attachmentOf(ws).sid);
     }
   }
 
@@ -8436,9 +8444,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Before a message that may await (token checks): other events can run meanwhile and read the attachment.
     if (msg.t === "hello" || msg.t === "auth" || msg.t === "mut") this.flushSubs(ws);
     let att = this.attachmentOf(ws);
-    this.sockets.set(att.sid, ws);
-    this.attachments.set(att.sid, att);
-    if (att.acks?.length) this.ackedSockets.add(att.sid);
+    // Its client left while this waited: who it is still counts, for the mutations it sent, and so does what it acknowledged.
+    // A subscription or a channel would be a socket's that nobody closes any more.
+    if (this.waitingOf(ws).gone) {
+      if (msg.t !== "hello" && msg.t !== "auth" && msg.t !== "mut" && msg.t !== "ack") return;
+    } else {
+      this.sockets.set(att.sid, ws);
+      this.attachments.set(att.sid, att);
+      if (att.acks?.length) this.ackedSockets.add(att.sid);
+    }
     if (msg.t !== "hello" && !att.hello) {
       this.send(ws, { t: "err", code: "no_hello", message: "send hello first" });
       return;
@@ -8494,7 +8508,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
           const v = await this.verifyToken(msg.token, this.addressOf(ws));
-          if (this.waitingOf(ws).over) return; // (closed meanwhile: too much waited)
+          if (this.waitingOf(ws).over) return; // (closed meanwhile, by the shard)
           if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
@@ -8612,7 +8626,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let identity: Identity | null = null;
         if (msg.token !== null) {
           const v = await this.verifyToken(msg.token, this.addressOf(ws));
-          if (this.waitingOf(ws).over) return; // (closed meanwhile: too much waited)
+          if (this.waitingOf(ws).over) return; // (closed meanwhile, by the shard)
           if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
@@ -9193,6 +9207,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     if (this.unarmed) this.armUnarmed();
     const att = ws.deserializeAttachment() as Attachment | null;
+    this.waitingOf(ws).gone = true;
     if (att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
     this.outbox.delete(ws);
@@ -9209,6 +9224,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   override async webSocketError(ws: WebSocket): Promise<void> {
     if (this.unarmed) this.armUnarmed();
     const att = ws.deserializeAttachment() as Attachment | null;
+    this.waitingOf(ws).gone = true;
     if (att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
     // Frames queued for a broken socket are never sent: as on close, nothing of it is kept.
@@ -9378,8 +9394,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!att?.sid || !att.identity || !revokeMatches(match, att.identity)) continue;
       reached++;
       if (opts.close) {
-        // Its frames still waiting (behind a session check or a pull) queue nothing: they were never answered.
+        // Its frames still waiting (behind a session check or a pull) do nothing: they were never answered.
         this.cut.add(ws);
+        this.waitingOf(ws).over = true;
         this.closeNow(ws, 4401, "ember: access revoked");
         this.dropSocket(att.sid);
         continue;

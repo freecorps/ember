@@ -1,7 +1,7 @@
 // A session token whose answers hold for a while (#651, `EmberAuthHook.renews`), with the real client against the real
 // Shard: the shard asks again by itself, and the client goes on with the same token as it does in every release.
 import { env, runInDurableObject, SELF } from "cloudflare:test";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, unsafeRef, type QuerySnapshot } from "../../src/index.ts";
 import { SelfWebSocket } from "./socket.ts";
 import { auth } from "./worker.ts";
@@ -35,6 +35,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   auth.down = false;
+  auth.takes = 0;
   client.close();
   vi.restoreAllMocks();
 });
@@ -109,4 +110,39 @@ it("the shard's object dies while a mutation waits for the answer: it is sent ag
   await expect.poll(last).toEqual(["ann:before", "ann:meanwhile"]);
   expect(frames("mut").filter((m) => m.args.body === "meanwhile").length).toBeGreaterThan(1);
   expect(frames("authExpired")).toEqual([]);
+});
+
+// The client sends all its subscriptions behind `hello`, before `ready`: closed for them, it would come back with the same.
+describe.each([
+  ["1,100 subscriptions with 1 KB of arguments", 1_100, 1_000],
+  ["3 with 400 KB", 3, 400_000],
+])("%s, behind the check of a token", (_what, n, size) => {
+  const watchAll = () => {
+    const seen = new Set<number>();
+    for (let i = 0; i < n; i++) client.subscribe(list, { channel: String(i).padStart(size, "c") }, {}, (s: QuerySnapshot<Row[]>) => void (s.value !== undefined && seen.add(i)));
+    return seen;
+  };
+
+  it("the first socket is the only one, and every one has its value", async () => {
+    auth.takes = 100;
+    const seen = watchAll();
+    await expect.poll(() => seen.size, { timeout: 10_000 }).toBe(n);
+    expect(SelfWebSocket.log).toHaveLength(1);
+    expect(frames("ready")).toHaveLength(1);
+    expect(errors).toEqual([]);
+  });
+
+  it("another user on the open socket, and all of them asked for anew behind it", async () => {
+    const seen = watchAll();
+    await expect.poll(() => seen.size, { timeout: 10_000 }).toBe(n);
+    const before = SelfWebSocket.log.length;
+    auth.takes = 100;
+    seen.clear();
+    client.setAuth(() => "good:bob");
+    await expect.poll(() => seen.size, { timeout: 10_000 }).toBe(n);
+    await say("as bob");
+    // One socket more at most: a change of user may open its own.
+    expect(SelfWebSocket.log.length - before).toBeLessThanOrEqual(1);
+    expect(errors).toEqual([]);
+  });
 });
