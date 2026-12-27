@@ -293,6 +293,35 @@ describe("while an import is open (contracts.md \"Files\", \"While an import is 
     expect(await shardStub(shard).fileStuckCollect(shard, [file], { graceMs: 0 })).toMatchObject({ ok: true, value: { queued: [], refused: [{ id: file, reason: "referenced" }] } });
   });
 
+  it.each([
+    ["a batch of a table that was not begun", "ImportNotBegun", (shard: string) => post("batch", { shard, table: "messages", docs: [{ _id: makeConvexId(MESSAGES, rnd), _creationTime: 1, channel: "c", body: "b" }] }).then((r) => r.body.error.code)],
+    ["a begin with another table for a number", "ImportConflict", (shard: string) => post("begin", { shard, foreignIds: { convex: { [MESSAGES]: "photos" } }, tables: [] }).then((r) => r.body.error.code)],
+    [
+      "a job whose commit fails",
+      "refused",
+      (shard: string) =>
+        runInDurableObject(shardStub(shard), (i) => {
+          const { committing, driver, engine } = i as unknown as { committing(fn: () => void): void; driver: { transaction(fn: () => void): void }; engine: { runMutationBatch(items: object[]): unknown } };
+          try {
+            committing.call(i, () => driver.transaction(() => {
+              engine.runMutationBatch([{ name: "files:remove", args: { id: makeConvexId(PHOTOS, rnd) }, ctx: { identity: null } }]);
+              throw new Error("refused");
+            }));
+          } catch (e) {
+            return (e as Error).message;
+          }
+        }),
+    ],
+  ] as const)("the same, and the first call fails (%s): the delete after it asks the documents all the same", async (what, code, first) => {
+    const shard = `global:import-open-older-fails-${what.length}`;
+    const { file, there } = await opened(shard);
+    await byOlder(shard);
+    expect(await first(shard)).toBe(code);
+    expect((await api("mutation", { fn: "files:deleteFile", args: { id: file }, shard })).body.error).toMatchObject({ code: "FileInUse" });
+    await muchLater(shard);
+    expect(await there()).toBe(true);
+  });
+
   it("a shard without one asks once, and no alarm or `inspect` after it", async () => {
     const shard = "global:import-open-none";
     await post("begin", { shard, foreignIds, tables: ["photos"] });

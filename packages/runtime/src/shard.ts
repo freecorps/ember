@@ -5691,6 +5691,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** Runs the transaction that ends in `recordCommit`: the transaction guard sits on the change record's slot (turn-guard.ts). */
   private committing<T>(fn: () => T): T {
+    // Outside of the transaction, and before each one that may delete a file: the engine notices what 0.11 left once, at its first call, and that
+    // may have been in a transaction that was rolled back (an import's call, a job).
+    this.importNow();
     return this.driver.guard.commit((this.version + 1) % ringSize(this.cfg), fn);
   }
 
