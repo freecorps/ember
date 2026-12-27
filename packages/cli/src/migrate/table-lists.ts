@@ -16,12 +16,12 @@
 // is taken out of a list by its place may be any of it, and an object that is put together of a constant and other things has members
 // that are not known, so nothing may be called on it but an arrow that is written there. A function is followed when it is a plain one.
 //
-// Nor may the module be run before what it reads is there (`Loads.reaches`), or the code be in another file than TypeScript reads (run-file.ts).
+// Nor may the module be run before what it reads is there, or the code be in another file than TypeScript reads: that is asked of esbuild (runs.ts),
+// once, and only when another file has a part of it.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
-import { Loads } from "./loads.ts";
 import { isInNamespace, isOwn } from "./references.ts";
-import { RunFiles } from "./run-file.ts";
+import { Runs } from "./runs.ts";
 
 /** What is not read, and why. */
 export class Unread extends Error {
@@ -125,26 +125,26 @@ const MOST_DEEP = 100;
 export class TableLists {
   private readonly a: Analysis;
   /** What each constant is, or why it is not read; and the uses that may change it, or what it is made of. */
-  private readonly known = new Map<ts.VariableDeclaration, { v: Exclude<Value, Opaque> | Unread; uses: readonly Unread[] }>();
+  private readonly known = new Map<ts.VariableDeclaration, { v: Exclude<Value, Opaque> | Unread; uses: readonly Unread[]; files: ReadonlySet<ts.SourceFile> }>();
+  /** The files that give what is followed to others, or that have a function that is given it. */
+  private files = new Set<ts.SourceFile>();
   /** Those uses, of all that is being read. */
   private uses: Unread[] = [];
   private readonly open = new Set<ts.VariableDeclaration>();
   private steps = 0;
   private depth = 0;
-  private readonly loads: Loads;
-  private readonly routes: Routes;
+  private runs?: Runs;
 
   constructor(a: Analysis) {
     this.a = a;
-    this.loads = new Loads(a);
-    this.routes = new Routes(a);
   }
 
   /** The names in the list `e`; or what of it is not read, up to `MOST_NAMED`. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.) */
   of(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): { names: readonly string[] } | { unread: readonly Unread[] } {
     this.uses = [];
     const names = this.names(e, each, where);
-    if (names instanceof Unread) this.note(names);
+    const other = names instanceof Unread || this.uses.length ? names : this.notRun(e, where);
+    if (other instanceof Unread) this.note(other);
     return names instanceof Unread || this.uses.length ? { unread: this.uses.slice(0, MOST_NAMED) } : { names };
   }
   private names(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): readonly string[] | Unread {
@@ -165,17 +165,36 @@ export class TableLists {
       throw x;
     }
   }
+  /** Whether other code runs than what is read here, or a constant may not be there yet when it is read. */
+  private notRun(e: ts.Expression, where?: ts.Expression): Unread | undefined {
+    const home = e.getSourceFile();
+    const all = new Map([...this.constants(e), ...(where ? this.constants(where) : [])].map(([d, at]) => [d, [at]]));
+    for (const [d] of all) for (const [to, at] of this.constants(d.initializer!)) all.set(to, [...(all.get(to) ?? []), at]);
+    // (A constant of another file is one that its file gives.)
+    const files = new Set([...all.keys()].flatMap((d) => [...this.known.get(d)!.files]));
+    if (!files.size) return undefined;
+    const runs = (this.runs ??= new Runs(this.a));
+    for (const [d, ats] of all) for (const at of ats) {
+      const [by, of] = [at.getSourceFile(), d.getSourceFile()];
+      if (by !== of && runs.reaches(of, by)) return new Unread(at, `its file (${this.a.where(d)}) loads this one too, so it may not be there yet when this one runs`);
+    }
+    const why = [runs.otherThanRead(home), ...[...files].map((sf) => runs.otherThanHas(sf))].find((x) => x !== undefined);
+    return why === undefined ? undefined : new Unread(e, why);
+  }
   /** The constants that `e` names. */
   constantsIn(e: ts.Expression): ts.VariableDeclaration[] {
-    const out = new Set<ts.VariableDeclaration>();
+    return [...this.constants(e).keys()];
+  }
+  private constants(e: ts.Expression): Map<ts.VariableDeclaration, ts.Node> {
+    const out = new Map<ts.VariableDeclaration, ts.Node>();
     const visit = (n: ts.Node): void => {
       if (ts.isTypeNode(n)) return;
       const d = ts.isIdentifier(n) ? this.a.declOf(n) : undefined;
-      if (d && ts.isVariableDeclaration(d) && this.known.has(d)) out.add(d);
+      if (d && ts.isVariableDeclaration(d) && this.known.has(d) && !out.has(d)) out.set(d, n);
       ts.forEachChild(n, visit);
     };
     visit(e);
-    return [...out];
+    return out;
   }
 
   // --------------------------------------------------------------------------------------------- what it is
@@ -330,9 +349,7 @@ export class TableLists {
     if (!isOwn(d.getSourceFile()) || !d.initializer) throw new Unread(x, "only its type is there, not its value");
     if (isInNamespace(d)) throw new Unread(x, "it is a constant of a `namespace`");
     const [by, of] = [x.getSourceFile(), d.getSourceFile()];
-    if (by === of ? d.pos > x.pos : this.loads.reaches(of, by)) throw new Unread(x, by === of ? "it is made further down" : `its file (${this.a.where(d)}) loads this one too, so it may not be there yet when this one runs`);
-    const run = this.routes.other(id);
-    if (run) throw new Unread(x, `the code that runs for it is in another file (${run}) than its types say`);
+    if (by === of && d.pos > x.pos) throw new Unread(x, "it is made further down");
     const v = this.constant(d, x);
     // (`["loans", LAST]`: a text is written where it is.)
     if (isPlain(v)) throw new Unread(x, "it is a name of a text, or of no list");
@@ -345,7 +362,11 @@ export class TableLists {
       const before = this.uses;
       this.uses = [];
       this.open.add(d);
-      hit = { v: this.made(d), uses: this.uses };
+      const files = this.files;
+      this.files = new Set();
+      const v = this.made(d);
+      hit = { v, uses: this.uses, files: this.files };
+      this.files = files;
       this.open.delete(d);
       this.uses = before;
       this.known.set(d, hit);
@@ -378,6 +399,7 @@ export class TableLists {
     if (!all.length) return;
     for (const v of all) done.add(v);
     if (isInNamespace(d)) return this.note(new Unread(d, "it is in a `namespace`, which may be taken whole"));
+    if (this.isGiven(d)) this.files.add(d.getSourceFile());
     const { references } = this.a;
     const whole = references.exposed(d);
     if (whole) this.note(new Unread(whole, `it has the whole module of \`${norm(d.name, 40)}\`, which it may change`));
@@ -539,6 +561,7 @@ export class TableLists {
     }
     const d = ts.isFunctionDeclaration(f) ? f : up;
     if (isInNamespace(d) || !(ts.isFunctionDeclaration(d) || (ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const)))) throw this.lost(p);
+    if (this.isGiven(d)) this.files.add(d.getSourceFile());
     const { references } = this.a;
     const whole = references.exposed(d);
     if (whole) throw this.lost(whole);
@@ -548,17 +571,36 @@ export class TableLists {
       this.use(x.parent, vs);
     }
   }
-  /** The function of the app, or of a package of its repository, that a name is of. */
+  /** Whether other files may have it, by a name that its own exports. */
+  private isGiven(d: ts.Declaration): boolean {
+    const { checker } = this.a;
+    const m = checker.getSymbolAtLocation(d.getSourceFile());
+    return !!m && checker.getExportsOfModule(m).some((s) => (s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s).declarations?.includes(d));
+  }
+  /** The function of the app, or of a package of its repository, that a name is of. (One that is written twice is not known.) */
   private fnNamed(e: ts.Expression): FnNode | undefined {
     const x = skipOuter(e);
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : ts.isPropertyAccessExpression(x) && this.isModule(x.expression) ? this.a.declOf(x.name) : undefined;
-    const id = ts.isPropertyAccessExpression(x) ? x.name : x;
-    return d && isOwn(d.getSourceFile()) && !this.a.reassigned(d) && (ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d)) && !this.routes.other(id as ts.Identifier) ? this.a.bodyOf(d) : undefined;
+    if (!d || !isOwn(d.getSourceFile()) || !(ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d)) || !d.name || this.a.reassigned(d)) return undefined;
+    if (this.a.symbolOf(d.name)?.declarations?.length !== 1) return undefined;
+    if (d.getSourceFile() !== x.getSourceFile()) this.files.add(d.getSourceFile());
+    return this.a.bodyOf(d);
   }
-  /** (Before any cast: that may say it of an object of the app.) */
+  /** Whether it is a list of the language: one that is written there, or made of such a one. A type is no proof. */
   private isArray(e: ts.Expression): boolean {
-    const t = this.a.checker.getTypeAtLocation(skipOuter(e));
-    return this.a.checker.isArrayType(t) || this.a.checker.isTupleType(t);
+    const x = skipOuter(e);
+    if (ts.isArrayLiteralExpression(x)) return true;
+    if (ts.isConditionalExpression(x)) return this.isArray(x.whenTrue) && this.isArray(x.whenFalse);
+    if (ts.isIdentifier(x) || (ts.isPropertyAccessExpression(x) && this.isModule(x.expression))) {
+      const d = this.a.declOf(ts.isIdentifier(x) ? x : x.name);
+      return !!d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !!d.initializer && !!(d.parent.flags & ts.NodeFlags.Const) && isOwn(d.getSourceFile()) && !isInNamespace(d) && this.isArray(d.initializer);
+    }
+    const on = ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;
+    if (!on || !ts.isPropertyAccessExpression(on)) return false;
+    const name = on.name.text;
+    if (this.isOfLanguage(on.expression, "Object")) return name === "keys" || name === "values" || name === "entries";
+    if (this.isOfLanguage(on.expression, "Array")) return name === "from";
+    return (COPIES.has(name) || name === "map" || name === "flatMap") && this.isArray(on.expression);
   }
   /** The `i`th of what a call is given: to the language, or to a function that is in sight. */
   private givenTo(p: ts.CallExpression | ts.NewExpression, i: number, vs: readonly Value[]): void {
@@ -602,65 +644,5 @@ export class TableLists {
   /** `Shelves` of `import * as Shelves from "./shelves"`. */
   private isModule(e: ts.Expression): boolean {
     return ts.isIdentifier(e) && !!this.a.symbolOf(e)?.declarations?.some(ts.isNamespaceImport);
-  }
-}
-
-/** The files that a name comes through, from where it is used to where it is declared: `import`, and `export … from`. */
-class Routes {
-  private readonly a: Analysis;
-  private runs?: RunFiles;
-  private readonly known = new Map<ts.Symbol, string | undefined>();
-  constructor(a: Analysis) {
-    this.a = a;
-  }
-  /** The file that runs for one of the imports, when it is not the one that is read. */
-  other(id: ts.Identifier | ts.MemberName): string | undefined {
-    const { checker } = this.a;
-    const on = ts.isPropertyAccessExpression(id.parent) && id.parent.name === id && ts.isIdentifier(id.parent.expression) ? checker.getSymbolAtLocation(id.parent.expression)?.declarations?.find(ts.isNamespaceImport) : undefined;
-    // (`Shelves.STOCK`)
-    if (on) return this.from(on.parent.parent.moduleSpecifier, id.text, new Set());
-    const s = ts.isShorthandPropertyAssignment(id.parent) ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
-    if (!s) return undefined;
-    if (!this.known.has(s)) this.known.set(s, this.of(s, new Set()));
-    return this.known.get(s);
-  }
-  private of(s: ts.Symbol, seen: Set<ts.Symbol>): string | undefined {
-    if (seen.has(s)) return undefined;
-    seen.add(s);
-    const { checker } = this.a;
-    for (const d of s.declarations ?? []) {
-      let next: string | undefined;
-      if (ts.isImportSpecifier(d)) next = this.from(d.parent.parent.parent.moduleSpecifier, (d.propertyName ?? d.name).text, seen);
-      else if (ts.isImportClause(d)) next = this.from(d.parent.moduleSpecifier, "default", seen);
-      else if (ts.isExportSpecifier(d)) {
-        const by = d.parent.parent.moduleSpecifier;
-        const own = by ? undefined : checker.getExportSpecifierLocalTargetSymbol(d);
-        next = by ? this.from(by, (d.propertyName ?? d.name).text, seen) : own && this.of(own, seen);
-      } else if (ts.isExportAssignment(d) && ts.isIdentifier(d.expression)) {
-        const own = checker.getSymbolAtLocation(d.expression);
-        next = own && this.of(own, seen);
-      }
-      if (next) return next;
-    }
-    return undefined;
-  }
-  /** `import { name } from "spec"` */
-  private from(spec: ts.Expression, name: string, seen: Set<ts.Symbol>): string | undefined {
-    const { checker } = this.a;
-    const m = checker.getSymbolAtLocation(spec);
-    const file = m?.valueDeclaration;
-    if (!m || !file || !ts.isSourceFile(file) || !ts.isStringLiteral(spec)) return undefined;
-    const run = (this.runs ??= new RunFiles(this.a.program.getCompilerOptions())).other(spec.getSourceFile().fileName, spec.text, file.fileName);
-    if (run) return this.a.rel(run);
-    const has = (x: ts.Symbol): ts.Symbol | undefined => checker.getExportsOfModule(x).find((e) => e.name === name);
-    const s = has(m);
-    if (!s || s.declarations?.some((d) => d.getSourceFile() === file)) return s && this.of(s, seen);
-    // (`export * from "./lists"`)
-    for (const st of file.statements) {
-      const to = ts.isExportDeclaration(st) && !st.exportClause && st.moduleSpecifier ? checker.getSymbolAtLocation(st.moduleSpecifier) : undefined;
-      const next = to && has(to) ? this.from((st as ts.ExportDeclaration).moduleSpecifier!, name, seen) : undefined;
-      if (next) return next;
-    }
-    return undefined;
   }
 }

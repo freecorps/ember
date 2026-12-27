@@ -324,6 +324,7 @@ export class FileRewriter {
     this.imports();
     this.helperModules();
     this.packaged = packageFunctions(this.a, this.sf).filter(({ at }) => !this.e.consumed(at.getStart(this.sf), at.end));
+    for (const [at, [end, text]] of this.said) if (!this.e.consumed(at, end)) this.e.replace(at, end, text);
     // (The imports it removes are statements too.)
     this.separate(this.sf);
     if (!this.e.size) return null;
@@ -1146,6 +1147,7 @@ export class FileRewriter {
     const used = new Set<string>();
     const registries = new Set<ts.Symbol>();
     this.dropRegistryExports();
+    if (regs.length) this.uncheck();
     const looped: string[] = [];
     let made = "";
     for (const r of regs) {
@@ -1172,7 +1174,9 @@ export class FileRewriter {
         looped.push(`export const ${name} = ${wrap}${made}(${JSON.stringify(r.table)})${nested ? "" : ", { nested: false })"};`);
         if (own.at(-1) === r) {
           const { loop } = r.loop;
-          const said = this.commentsOf(r.loop.loop, make ? undefined : fnExpr);
+          this.commentsAsText(r.loop.loop);
+          if (make) this.commentsAsText(ts.isFunctionDeclaration(make) ? make : ts.findAncestor(make, ts.isVariableStatement)!);
+          const said = this.commentsOf(r.loop.loop, loop.end, make ? undefined : fnExpr);
           const all = looped.splice(0).join("\n");
           if (make) this.e.replace(loop.getStart(sf), loop.end, said + all);
           else {
@@ -1182,7 +1186,8 @@ export class FileRewriter {
           }
         }
       } else {
-        this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `${this.commentsOf(stmt, fnExpr)}export const ${name} = ${wrap}`);
+        this.commentsAsText(stmt);
+        this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `${this.commentsOf(stmt, stmt.end, fnExpr)}export const ${name} = ${wrap}`);
         this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
       }
       if (!nested) this.find(r.call, "review", "trigger", `the trigger on ${r.table} became \`trigger(fn, { nested: false })\`: what the app's triggers write to ${r.table} goes through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember the others of the table (\`auditTriggers\`, an \`.e2ee()\` table's guard) do see those writes`);
@@ -1193,7 +1198,7 @@ export class FileRewriter {
         if (regs.find((x) => x.call === r.call) !== r) continue;
         if (make) {
           if (make.type) this.e.replace(make.parameters.end, make.type.end, ")");
-          this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), `${this.commentsOf(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt : r.call, fn)}${make.body === r.call ? "" : "return "}`);
+          this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), `${this.commentsOf(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt : r.call, r.call.end, fn)}${make.body === r.call ? "" : "return "}`);
           this.e.replace(fn.end, r.call.end, "");
         }
       }
@@ -1251,6 +1256,7 @@ export class FileRewriter {
         this.find(d, "manual", "trigger", `the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand${ts.isVariableDeclaration(d) && !this.goes(d) ? `. ${this.a.unmovedText(d)}` : ""}`);
         continue;
       }
+      this.commentsAsText(stmt, true);
       this.deleteLine(stmt);
     }
   }
@@ -1265,17 +1271,47 @@ export class FileRewriter {
     ].join(". ");
     this.find(loop, "review", "trigger", `the loop over \`${norm(loop.expression, 60)}\` became one trigger for each table that it goes over now: ${tables.join(", ")}. ${from}`);
   }
-  /** The comments in what is written anew, but for those of the function that stays (`but`): they go before what becomes of it. */
-  private commentsOf(n: ts.Node, but?: ts.Node): string {
+  /** The comments before `n` and in it, to `end`, but for those of the function that stays (`but`). */
+  private commentsIn(n: ts.Node, end = n.end, but?: ts.Node): ts.CommentRange[] {
     const { sf } = this;
-    const from = n.getStart(sf);
-    const out = new Map<number, string>();
+    const out = new Map<number, ts.CommentRange>();
     const visit = (x: ts.Node): void => {
-      for (const c of [...(ts.getLeadingCommentRanges(sf.text, x.pos) ?? []), ...(ts.getTrailingCommentRanges(sf.text, x.end) ?? [])]) if (c.pos >= from && c.end <= n.end) out.set(c.pos, `${sf.text.slice(c.pos, c.end)}\n`);
+      for (const c of [...(ts.getLeadingCommentRanges(sf.text, x.pos) ?? []), ...(ts.getTrailingCommentRanges(sf.text, x.end) ?? [])]) if (c.end <= end) out.set(c.pos, c);
       if (x !== but) for (const y of x.getChildren(sf)) visit(y);
     };
     visit(n);
-    return [...out].sort(([x], [y]) => x - y).map(([, c]) => c).join("");
+    return [...out.values()].sort((x, y) => x.pos - y.pos);
+  }
+  /** Those in what is written anew: they go before what becomes of it. */
+  private commentsOf(n: ts.Node, end: number, but?: ts.Node): string {
+    return this.commentsIn(n, end, but).filter((c) => c.pos >= n.getStart(this.sf)).map((c) => `${this.asText(this.sf.text.slice(c.pos, c.end))}\n`).join("");
+  }
+  /** What a comment says to TypeScript is said of the code that was there. */
+  private asText(comment: string): string {
+    const said = comment.replace(/@ts-expect-error\b/, "@ts-ignore");
+    // (`/** @type {…} */`, in a file of JavaScript.)
+    return isJs(this.sf) ? said.replace(/^\/\*\*(?!\/)/, "/*") : said;
+  }
+  /** The same for the comments that stay where they are: before a statement that is written anew, and in it. */
+  private commentsAsText(n: ts.Node, goes = false): void {
+    for (const c of this.commentsIn(n)) {
+      const is = this.sf.text.slice(c.pos, c.end);
+      // (Before one that goes, it would be said of the next.)
+      const to = this.asText(is).replace(goes ? /@ts-ignore\b[: ]*/ : /(?!)/, "");
+      if (to !== is) this.said.set(c.pos, [c.end, to]);
+    }
+  }
+  /** (Written last, for a part of them is in what goes.) */
+  private readonly said = new Map<number, readonly [end: number, text: string]>();
+  /** In a file of JavaScript that is checked, a trigger's `ctx` would need a type. */
+  private uncheck(): void {
+    const { sf } = this;
+    if (!isJs(sf)) return;
+    const on = (ts.getLeadingCommentRanges(sf.text, 0) ?? []).find((c) => /^\/\/\/?\s*@ts-check\b/.test(sf.text.slice(c.pos, c.end)));
+    if (!on && !this.a.program.getCompilerOptions().checkJs) return;
+    if (on) this.e.replace(on.pos, on.end, "// @ts-nocheck");
+    else this.e.insert(0, "// @ts-nocheck\n");
+    this.find(sf, "review", "trigger", "this file of JavaScript was checked, and a trigger in it has no types for its `ctx` and `change`: it says `@ts-nocheck` now. Give them their types (`@param {import(\"./_generated/server\").TriggerCtx} ctx`), or make it a file of TypeScript, and check it again");
   }
   /** The variable of a loop as the parameter of a function. */
   private eachText(e: ts.Expression): string {

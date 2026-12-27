@@ -164,9 +164,9 @@ export function skipOuter(e: ts.Expression): ts.Expression {
 
 export const isAsync = (fn: FnNode) => !!ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
 const PROMISE_TYPES = new Set(["Promise", "PromiseLike"]);
-/** Source text on one line, cut at `max` characters (names in messages). */
 /** Whether it is in a file that has no types. */
 export const isJs = (n: ts.Node): boolean => /\.[cm]?jsx?$/.test(n.getSourceFile().fileName);
+/** Source text on one line, cut at `max` characters (names in messages). */
 export const norm = (n: ts.Node, max = 80): string => {
   const t = n.getText().replace(/\s+/g, " ");
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
@@ -528,6 +528,8 @@ export class Analysis {
   /** The claims of the user's row that the app's own `ember.claims` returns (identity.ts). */
   replacedClaims: ReadonlySet<string> = new Set();
 
+  /** The functions folder. */
+  folder = "";
   /** What only tests use, which is not in the program (test-files.ts). */
   tests: Tests | undefined;
 

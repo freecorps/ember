@@ -40,7 +40,7 @@ export const converts = async (source: string, files?: Record<string, string>, f
     expect(x.original[1]).toHaveProperty("value");
   }
   expect(r.text).not.toMatch(gone);
-  expect(typeErrors(r.a.dir, ["b.ts", "triggers.ts", ...Object.keys(files ?? {}).filter((f) => /^\w+\.js$/.test(f))])).toEqual([]);
+  expect(typeErrors(r.a.dir, ["b.ts", "triggers.ts", ...Object.keys(files ?? {}).filter((f) => /^\w+\.(m?js|mts)$/.test(f))])).toEqual([]);
   return r;
 };
 

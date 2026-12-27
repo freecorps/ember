@@ -40,18 +40,12 @@ export class Loads {
     return [...out];
   }
 
-  /** Whether `from` comes to load `to`, by any import that is there when it runs: then `to` may be run after a part of `from`, in a cycle. */
-  reaches(from: ts.SourceFile, to: ts.SourceFile): boolean {
-    let hit = this.reached.get(from);
-    if (!hit) {
-      hit = new Set<ts.SourceFile>();
-      for (const x of this.valuesOf(from)) hit.add(x);
-      for (const f of hit) for (const x of this.valuesOf(f)) hit.add(x);
-      this.reached.set(from, hit);
-    }
-    return hit.has(to);
+  /** The files that `sf` may load, itself too, also those that a bundler leaves out when nothing is taken from them. */
+  from(sf: ts.SourceFile): ReadonlySet<ts.SourceFile> {
+    const out = new Set([sf]);
+    for (const f of out) for (const to of this.valuesOf(f)) out.add(to);
+    return out;
   }
-  private readonly reached = new Map<ts.SourceFile, Set<ts.SourceFile>>();
 
   private importsOf(sf: ts.SourceFile): readonly ts.SourceFile[] {
     let hit = this.next.get(sf);

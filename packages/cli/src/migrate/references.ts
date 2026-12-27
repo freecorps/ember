@@ -216,7 +216,15 @@ export class References {
       if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return this.renames(n);
       if (ts.isImportEqualsDeclaration(n)) {
         if (ts.isExternalModuleReference(n.moduleReference)) this.open(n.moduleReference.expression, n);
-        else this.rename(ts.isIdentifier(n.moduleReference) ? n.moduleReference : n.moduleReference.right, n.name);
+        else {
+          this.rename(ts.isIdentifier(n.moduleReference) ? n.moduleReference : n.moduleReference.right, n.name);
+          // (`import * as K from "./k"; import Q = K;`, also `import at = K.LIST` in a namespace: what is done to `Q`, or by it, is not looked for.)
+          let of: ts.EntityName = n.moduleReference;
+          while (ts.isQualifiedName(of)) of = of.left;
+          const s = this.symbolOf(of);
+          const m = s && this.target(s);
+          if (m && m.flags & ts.SymbolFlags.Module) this.expose(m, n);
+        }
         return;
       }
       if (ts.isExportAssignment(n) && ts.isIdentifier(skipOuter(n.expression))) this.rename(skipOuter(n.expression) as ts.Identifier, "default");
