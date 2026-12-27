@@ -31,6 +31,7 @@ The suite is large: run one or two files at a time. Shared worlds: `test/fake-ac
 - **`ember import convex`** (contracts.md "Importing from Convex"): `src/import-convex.ts` and `src/import-convex-delta.ts` (`--from-deployment`). Where each document went is kept in `src/import-record.ts`, on disk before each batch; the lock of a run and the flushed replacement of its state file are `src/import-files.ts`; an import writes no copy of a replicated table (`isCopy`). `test/import-convex-stops.test.ts` and `test/import-convex-delta-stops.test.ts` stop a run at every request, in memory.
 - **The bodies of `v.blob()`** in an import and an export: `src/import-bodies.ts` (`test/import-bodies.test.ts`). `ember export` says what its documents name and it did not write, and exits 1 (`--allow-missing`).
 - `ember migrations run|status|cancel` in `src/migrations.ts` drives the migrations component across shards; `ember migrate convex` is the unrelated codemod.
+- Going back to the last release over the official components' tables: `test/component-rollback.test.ts`, with the release's tables from `scripts/component-schemas.ts` (docs/RELEASING.md "After a release").
 - `ember e2ee migrate|status|pause|resume|cancel` in `src/e2ee.ts`, over the app's `E2eeMigrations` functions; the client side loads `@freecorps/ember-e2ee` from the project (`test/e2ee.test.ts`).
 
 ## Operating

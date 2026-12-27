@@ -1312,7 +1312,7 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
 /**
  * Converts a compact table back to classic storage (an `_id` index and a `by_creation_time` index; ids that do not
  * carry the rowid can then live in it) and pins it there. Rows keep their `_rowid`, ids and documents; owned
- * objects are rebuilt (aggregates are kept). No-op for a table that is classic already. One transaction.
+ * objects are rebuilt whole, which ends a backfill of theirs (aggregates are kept, and go on with theirs). No-op for a table that is classic already. One transaction.
  */
 export function toClassic(driver: SqlDriver, table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>): boolean {
   return driver.transaction(() => {
@@ -1340,7 +1340,11 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
       if (keep.has(index.name)) continue;
       for (const o of objects) driver.exec(o.sql);
       const fill = index.kind === "db" || !objects.length ? undefined : kinds.get(index.kind)?.backfill?.(layout, index);
-      if (fill && have.hasData) driver.exec(fill, -SAFE, SAFE);
+      if (!fill) continue;
+      if (have.hasData) driver.exec(fill, -SAFE, SAFE);
+      // Every row is in it now. A backfill still under way would add the rest once more, and until then the triggers
+      // would leave out what is written to those rows.
+      driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index.name);
     }
     return true;
   });

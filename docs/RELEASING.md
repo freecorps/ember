@@ -105,6 +105,20 @@ You can also start the workflow by hand (Actions → release → Run workflow). 
 
 Both options publish with provenance.
 
+## After a release
+
+Record the tables of the official components as the release has them, and commit the file:
+
+```sh
+git worktree add ../ember-released v0.1.0 && (cd ../ember-released && bun install)
+bun --conditions=@freecorps/ember-source packages/cli/scripts/component-schemas.ts "$(cd ../ember-released && pwd)"
+```
+
+`packages/cli/test/component-rollback.test.ts` opens a shard that `main` wrote with these tables: an app must be able to go
+back to the last release. Its list `ADDED` is empty again after this. A field that `main` adds to a table of the release
+fails there until it has a line in that list, which only one that no app comes to write by upgrading alone may have; what
+every app writes goes into a table of its own, which an older release leaves as it is.
+
 ## Publishing by hand (fallback)
 
 Collect the "Operator notes" first, as in step 1 above.
