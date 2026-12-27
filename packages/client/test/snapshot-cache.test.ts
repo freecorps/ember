@@ -171,6 +171,19 @@ describe("snapshot cache storage", () => {
     expect(keyValueSnapshotCache(store).get("anon", "q")).toMatchObject({ value: ["older"], version: 2, epoch: "E2" });
   });
 
+  it("a zero that changed its sign is another value: it is stored, and the one held is not vouched for", () => {
+    const { store } = kv();
+    const c = keyValueSnapshotCache(store);
+    c.set("anon", "q", snap(0, 3));
+    c.flush!();
+    c.touch!("anon", "q", snap(-0, 5));
+    c.flush!();
+    expect(keyValueSnapshotCache(store).get("anon", "q")).toMatchObject({ value: 0, version: 3 });
+    c.set("anon", "q", snap(-0, 6));
+    c.flush!();
+    expect(keyValueSnapshotCache(store).get("anon", "q")).toMatchObject({ value: -0, version: 6 });
+  });
+
   it("out of space: the oldest entries make room; what still does not fit is not indexed", () => {
     const { m, store } = kv({ quota: 6000 });
     const c = keyValueSnapshotCache(store, { maxBytes: 1024 * 1024 });

@@ -2,7 +2,7 @@
 // group-moving updates and deletes, reactive per group, staged backfill on migration.
 
 import { describe, expect, test } from "vitest";
-import { compareValues } from "@freecorps/ember-values";
+import { compareValues, encodeKey } from "@freecorps/ember-values";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
   createEngine,
@@ -286,6 +286,44 @@ describe("aggregates: migration backfill", () => {
     // removing the aggregates (and by_shop) drops their tables
     expect(open(v1).migrate().steps.filter((s) => s.op === "dropIndex").length).toBe(4);
     expect(driver.exec(`SELECT name FROM sqlite_master WHERE name LIKE 'orders__per%'`).rows).toEqual([]);
+  });
+
+  describe("a zero that only changes its sign (`0` and `-0` are two keys)", () => {
+    const lines = defineSchema({ tables: { lines: defineTable({ acc: v.string(), amount: v.number() }).aggregate("per", { by: ["acc"], count: true, min: ["amount"], max: ["amount"] }) } });
+    const start = () => {
+      const { engine, driver } = fresh({ schema: lines });
+      const tx = <T>(h: (db: any) => T) => engine.runMutation(mutationGeneric({ handler: (ctx: any) => h(ctx.db) } as any) as any).value as T;
+      const per = () => engine.runQuery(Q((db) => db.aggregate("lines", "per").get(["a"]))).value as any;
+      const entries = () => driver.exec(`SELECT "key", "n" FROM "lines__per__mm"`).rows.length;
+      return { driver, tx, per, entries };
+    };
+
+    test.each([["0 to -0", 0, -0], ["-0 to 0", -0, 0]])("%s: the old one leaves min and max with it", (_, from, to) => {
+      const { tx, per, entries } = start();
+      const id = tx((db) => db.insert("lines", { acc: "a", amount: from }));
+      tx((db) => db.patch(id, { amount: to }));
+      expect(per().min.amount).toBe(to);
+      const five = tx((db) => (db.delete(id), db.insert("lines", { acc: "a", amount: 7 }), db.insert("lines", { acc: "a", amount: 5 })));
+      expect(per()).toMatchObject({ count: 2, min: { amount: 5 }, max: { amount: 7 } });
+      tx((db) => db.delete(five));
+      expect(per()).toMatchObject({ count: 1, min: { amount: 7 }, max: { amount: 7 } });
+      expect(entries()).toBe(1);
+    });
+
+    test("an entry that a version before 0.12 left under the other sign goes with its document", () => {
+      const { driver, tx, per, entries } = start();
+      const [id, five] = tx((db) => [db.insert("lines", { acc: "a", amount: -0 }), db.insert("lines", { acc: "a", amount: 5 })]);
+      // As 0.11.2 left it: the document says -0, the entries and the row say 0.
+      const key = (x: number) => encodeKey([0, "a", x]);
+      driver.exec(`UPDATE "lines__per__mm" SET "key" = ? WHERE "key" = ?`, key(0), key(-0));
+      driver.exec(`UPDATE "lines__per" SET "v" = replace("v", '{"$float":"-0"}', '0')`);
+      expect(per().min.amount).toBe(0);
+      tx((db) => db.patch(id, { amount: 9 }));
+      expect(per()).toMatchObject({ min: { amount: 5 }, max: { amount: 9 } });
+      tx((db) => db.delete(five));
+      expect(per().min.amount).toBe(9);
+      expect(entries()).toBe(1);
+    });
   });
 
   test("schema validation", () => {

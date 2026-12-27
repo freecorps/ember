@@ -17,6 +17,7 @@ import {
   type DuePolicy,
   type RowChange,
 } from "../src/index.ts";
+import { sameDueFields } from "../src/due-state.ts";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "../src/testing.ts";
 import { mutationGeneric } from "../src/functions.ts";
 
@@ -203,6 +204,14 @@ describe("the write rules and leases", () => {
     expect(store.onWrite(ttl, patch(a!, { at: 2 }), true)).toEqual({ dueChanged: true, entryChanged: true });
     expect(store.onWrite(ttl, del(b!), true)).toEqual({ dueChanged: true, entryChanged: true });
     expect(store.hasEntries(ttl) || store.hasEntries(lease)).toBe(false);
+  });
+
+  test("a due field is the same when its key is: `0` and `-0` are not, every NaN is", () => {
+    const { ttl, store, put, patch } = open();
+    const same = (x: unknown, y: unknown) => sameDueFields(ttl, { _id: "a", _creationTime: 1, at: x }, { _id: "a", _creationTime: 1, at: y });
+    expect([same(0, -0), same(-0, 0), same(-0, -0), same(NaN, NaN), same(NaN, 0), same(null, undefined), same(null, null), same("1", 1)]).toEqual([false, false, true, true, false, false, true, false]);
+    const [a] = put("ttl", [{ at: 0 }]);
+    expect(store.onWrite(ttl, patch(a!, { at: -0 }), true).dueChanged).toBe(true);
   });
 
   test("the time after a write: none out of the binding, parked or leased; a retry entry's time if later", () => {

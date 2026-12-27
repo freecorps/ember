@@ -102,11 +102,13 @@ describe("email + password, sessions, tokens", () => {
     expect(auth.verifier().stats().jwksFetches).toBe(1);
 
     const cookieValue = alice.jar.get("acme.session_data")!;
-    const b = await auth.verifyDetailed(cookieValue);
+    const b = await auth.verifyRequestDetailed(new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } }));
     expect(b?.via).toBe("cookie-cache");
     expect(b?.identity.subject).toBe(a?.identity.subject);
-    const viaReq = await auth.verifyRequestDetailed(new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } }));
-    expect(viaReq?.via).toBe("cookie-cache");
+    // Shown as a token: its session is asked, and says the same (and the `ember.claims` of the object behind this verifier).
+    const shown = await auth.verifyDetailed(cookieValue);
+    expect(shown?.via).toBe("session");
+    expect(shown?.identity).toMatchObject(b!.identity);
 
     const c = await auth.verifyDetailed(sessionToken);
     expect(c?.via).toBe("session");
@@ -269,12 +271,13 @@ describe("email + password, sessions, tokens", () => {
     expect(body).toContain("'emailVerified', CASE WHEN");
   });
 
-  it("revocation: after sign-out the DO path rejects; JWT/cookie cache stay valid until exp unless sensitive", async () => {
+  it("revocation: after sign-out the DO path rejects, a cached value shown as a token too; a JWT and the cache among a request's cookies stay valid until exp unless sensitive", async () => {
     const cookieValue = alice.jar.get("acme.session_data")!;
     expect((await alice.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
     expect(await auth.verify(sessionToken)).toBeNull();
     expect((await auth.verifyDetailed(jwt))?.via).toBe("jwt");
-    expect((await plainVerifier.verifyDetailed(cookieValue))?.via).toBe("cookie-cache");
+    expect(await plainVerifier.verifyDetailed(cookieValue)).toBeNull();
+    expect((await plainVerifier.verifyRequestDetailed(new Request(`${ORIGIN}/x`, { headers: { cookie: `acme.session_data=${cookieValue}` } })))?.via).toBe("cookie-cache");
     expect(await auth.verify(cookieValue)).toBeNull();
     expect(await auth.verify(jwt, { sensitive: true })).toBeNull();
     expect(await auth.verify(cookieValue, { sensitive: true })).toBeNull();

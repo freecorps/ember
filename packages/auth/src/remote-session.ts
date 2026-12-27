@@ -6,7 +6,7 @@
  * negative ones until the JWT expires (a dead session does not come back). No Cloudflare APIs here.
  */
 import type { JWTPayload } from "jose";
-import { authUnavailable } from "./verify-core.ts";
+import { authUnavailable, until } from "./verify-core.ts";
 import {
   isSessionAlive,
   parseSessionLookupAnswer,
@@ -46,6 +46,8 @@ export type SessionLookupSettings =
 export const DEFAULT_SESSION_LOOKUP_TIMEOUT_MS = 2000;
 /** A lookup that got no answer (logged): why. */
 type Failed = { failed: string };
+/** How long after its deadline a lookup without an answer counts as lost. */
+const LOST_SLACK_MS = 250;
 /** Most cached answers per isolate. */
 export const MAX_CACHED_SESSIONS = 10_000;
 const MAX_CACHED = MAX_CACHED_SESSIONS;
@@ -68,7 +70,8 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
   const cacheMs = Math.max(0, common.cacheMs ?? 0);
   const target = sessionLookupTarget(settings);
   const cache = new Map<string, { alive: boolean; until: number }>();
-  const inflight = new Map<string, Promise<SessionLookupAnswer | Failed>>();
+  /** The lookups under way, by session. `answer`: what the one that asks publishes for those that joined it. */
+  const inflight = new Map<string, { at: number; answer: SessionLookupAnswer | Failed | null }>();
   const stats = { lookups: 0, failures: 0, cacheHits: 0 };
 
   const fail = (why: string): Failed => {
@@ -134,6 +137,28 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
   }
 
   /**
+   * One question at a time per session: a call during one joins it by its answer, looked at on the call's own timers,
+   * never by its promise. A request that ends (or an object that is reset) while it asks runs nothing any more, not
+   * even its deadline, and its entry would hold every later sensitive call of that session. Past the deadline it is
+   * lost, and one of those that waited asks for them.
+   */
+  async function askOnce(key: string, claims: SessionLookupClaims): Promise<SessionLookupAnswer | Failed> {
+    for (let running = inflight.get(key); running; running = inflight.get(key)) {
+      const r = running;
+      await until(() => r.answer !== null, r.at + timeoutMs + LOST_SLACK_MS - Date.now());
+      if (r.answer) return r.answer;
+      if (inflight.get(key) === r) inflight.delete(key);
+    }
+    const mine: { at: number; answer: SessionLookupAnswer | Failed | null } = { at: Date.now(), answer: null };
+    inflight.set(key, mine);
+    try {
+      return (mine.answer = await ask(claims));
+    } finally {
+      if (inflight.get(key) === mine) inflight.delete(key);
+    }
+  }
+
+  /**
    * Bounded cache, O(1) per insert: a full cache drops its oldest entry (Map order is insertion order; a renewed entry
    * moves to the end). Expired entries are dropped when read.
    */
@@ -152,12 +177,7 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
       return hit.alive;
     }
     if (hit) cache.delete(key);
-    let p = inflight.get(key);
-    if (!p) {
-      p = ask(claims).finally(() => inflight.delete(key));
-      inflight.set(key, p);
-    }
-    const answer = await p;
+    const answer = await askOnce(key, claims);
     // An error: never cached (the next call asks again), and never an ended session: the check could not be made.
     if ("failed" in answer) throw authUnavailable(`session lookup (${target}) failed: ${answer.failed}`);
     const t = now();
