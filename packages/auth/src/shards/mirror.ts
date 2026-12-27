@@ -39,6 +39,8 @@ import { QUEUE_TABLE, queuedTargets, SQL_NOW_MS, type QueueMsg } from "./queues.
 import { REF_TABLES } from "./refs.ts";
 
 const ORGS = "_ember_auth_memberships";
+/** A deleted row of it is a membership that ended, of a user homed here (`active-org.ts`). */
+export const MEMBERSHIPS = ORGS;
 const TEAMS = "_ember_auth_team_memberships";
 /** The kinds that change one user's rows: what a request flushes. */
 const FLUSHED = ["mUp", "mDel", "tUp", "tDel"];

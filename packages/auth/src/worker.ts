@@ -21,6 +21,7 @@ import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
 import { doubledMembers } from "./import-members.ts";
+import { activeOrgDDL } from "./active-org.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, usesNumericIds, type MigrateOptions } from "./ddl.ts";
 import { bootIdFloors, idFloor, idFloorDDL } from "./id-floor.ts";
@@ -1395,7 +1396,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // One `member` row per person and organization (#611), and no `team` moved to another one (#605), on every Auth shard:
       // each holds its organizations' rows.
       // `migrate()` made them with the tables; here for a database whose tables are older than they are.
-      const guards = organizationGuardDDL(this.options);
+      // And whoever stops being a member no longer has the organization active (`active-org.ts`), at N > 1 through the mirror above.
+      const guards = [...organizationGuardDDL(this.options), ...activeOrgDDL(this.options, !!this.#directory)];
       // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
       // table of a subscription that ended).
       const session = this.#sessionSource && sessionSub ? sessionJournalDDL(this.options, sessionSub.kinds) : sessionJournalDropDDL();

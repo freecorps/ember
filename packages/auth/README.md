@@ -38,7 +38,7 @@ export default defineAuth({
 // in a function
 const me = ctx.auth.getUserIdentity();   // { subject, ... } or null (in actions: await it)
 const user = ctx.auth.require();         // throws Unauthenticated when signed out
-// a function keyed by the active organization: shard: { org: fromAuth("org") }
+// a function keyed by the active organization: shard: { org: fromAuth("org") } (routing: check membership in the shard)
 // a mutation that rechecks the live session: mutation({ sensitive: true, ... })
 ```
 
@@ -714,8 +714,13 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   A tab that stays open renews its JWT every `jwtTtl` (5 minutes by default), and each time is one such request.
   Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
   `org` shard, or `ember: { prewarm: false }` to turn it off.
-- A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
-  loss of access use `revokeSockets` or a membership check in the shard.
+- **`fromAuth("org")` is routing, not a proof of membership.** It takes the caller to the organization that was active
+  when their token was made. Somebody who is removed loses the active organization on all their sessions, so their next
+  token has no `org`, but the token they hold works until it expires (5 minutes by default). In a function that only
+  members may use, read the caller's `auth:member` row, as `rename` does above; to end their access at once, use
+  `revokeSockets`.
+- **After `ember restore` of an organization's shard**, its `auth:*` rows are those of the bookmark until the `Auth` object
+  has sent them again, normally moments later. The command waits for them, and warns when they did not come.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
   `input: false`; `ember codegen` refuses one that a user can write (not a value made from another one:
   `user.tier === "staff" ? "support" : null` is not seen, so make sure that no user can write `tier`). The role is in

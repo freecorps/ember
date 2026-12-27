@@ -26,6 +26,7 @@ The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plai
 
 - **What never leaves the object**: `hidden.ts`. A field that a plugin's `init` hides, while rows go to the app's shards, refuses every call (`init-fields.ts`, `AuthFieldHidden`; `AUTH_HIDDEN_USER` in `own-alarm.ts`; #507, `test/plugins/init-hides.test.ts`).
 - **One `member` row per person and organization** (#611): `one-member.ts`, and `import-members.ts` for an import.
+- **The end of a membership** clears the active organization on the person's sessions: `active-org.ts` (`test/plugins/active-org.test.ts`).
 - **An integer id is never given twice**: `id-floor.ts` (`test/node/id-floor.test.ts`, `test/plugins/id-floor.test.ts`). `canonicalInteger` of server `ids.ts` is the one rule for how one is written.
 - **Session events** ([auth-commands.md](../design/auth-commands.md) §9): the option and the hook in `session-events.ts`, the triggers in `session-journal.ts` (`test/app-sync/session-events.test.ts`, a random walk over both sides; `test/plugins/session-events.test.ts`).
 - **Origins**: `defineApp({ origins })` joins `trustedOrigins` in `options.ts` (`test/node/origins.test.ts`).
