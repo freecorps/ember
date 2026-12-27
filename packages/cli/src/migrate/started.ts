@@ -838,6 +838,10 @@ export class StartedCalls {
   touches(n: ts.Node): Touches {
     return this.db.of(n);
   }
+  /** Where a method of every `Map` may get another in its place. */
+  changesMaps(): ts.Node | undefined {
+    return this.db.changesMaps();
+  }
   /** The same, without the variables that each run of it has for itself. */
   outside(n: ts.Node): Touches {
     return this.db.outside(n);

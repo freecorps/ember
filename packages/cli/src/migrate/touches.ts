@@ -179,6 +179,8 @@ interface Written {
   handlers: Handler[];
   /** So may a read of what the database made or of a literal: a prototype of the language is changed, or is where that is not followed. */
   everywhere: boolean;
+  /** The first place where the prototype of `Map` may be changed, by any way that leads to it: `Object.assign(Map.prototype, { set })`, `Object.getPrototypeOf(at).set = …`. */
+  maps?: ts.Node;
   /** `new Proxy(...)`, `Object.defineProperty(...)`: a read of what may be that object may run code. */
   trapped: Trap[];
   /** What a function gives for a name of a member, `if (k === "insert") return insert;`, by that name: what a `Proxy` has under it. */
@@ -2191,6 +2193,7 @@ export class Database {
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set(), true);
       if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined, true);
       if ((ts.isPropertyAccessExpression(n) && TRAPS.has(n.name.text) && !this.defines(n, all)) || name === "__proto__") all.traps = all.everywhere = true;
+      if (this.leadsToMaps(n)) all.maps ??= n;
       // (`Object.defineProperty(Object.prototype, "x", ...)`, `Object.assign(Array.prototype, ...)`: not `Array.prototype.slice.call(xs)`.)
       if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype") {
         const [of] = ofLibrary(n);
@@ -2211,6 +2214,39 @@ export class Database {
       all.handlers.splice(0, Infinity, ...all.handlers.map((h) => (this.listed.has(h) ? { ...h, gives: "any" as const } : h)));
     }
     return all;
+  }
+  /** Where a method of every `Map` may get another in its place. */
+  changesMaps(): ts.Node | undefined {
+    return this.written.maps;
+  }
+  /** Whether what `n` gives may be the prototype of `Map`, and more is done with it than to read a member of it or to see which one it is. */
+  private leadsToMaps(n: ts.Node): boolean {
+    const { a } = this;
+    const name = ts.isPropertyAccessExpression(n) ? n.name.text : ts.isElementAccessExpression(n) ? memberOf(n) : ts.isBindingElement(n) ? keyOf(n.propertyName ?? n.name) : undefined;
+    if (name !== "prototype" && name !== "__proto__" && name !== "getPrototypeOf") return false;
+    if (ts.isBindingElement(n)) return true;
+    const e = n as ts.PropertyAccessExpression;
+    const of = skipOuter(e.expression);
+    const call = outerOf(n).parent;
+    // (`Object.getPrototypeOf([])`, `rows.__proto__`: of what is no `Map`, by its type.)
+    const from = name === "getPrototypeOf" ? (ts.isCallExpression(call) ? call.arguments[0] : undefined) : name === "__proto__" ? of : ts.isPropertyAccessExpression(of) && of.name.text === "constructor" ? of.expression : undefined;
+    if (from && partsOf(a.checker.getTypeAtLocation(skipOuter(from))).every((t) => !isOpen(t) && !["Map", "WeakMap", "Object"].includes(t.symbol?.name ?? "") && !t.isIntersection() && this.isOfLibrary(t))) return false;
+    if (name === "prototype") {
+      // (`Object.setPrototypeOf(this, Missing.prototype)`, `new.target.prototype`: that of a class.)
+      const d = ts.isIdentifier(of) ? a.declOf(of) : undefined;
+      if (ts.isMetaProperty(of) || (d && ts.isIdentifier(of) && (ts.isClassLike(d) || (this.isLibrary(d) && !["Map", "WeakMap"].includes(of.text))))) return false;
+    }
+    const isRead = (x: ts.Node, depth: number): boolean => {
+      const at = outerOf(x);
+      const p = at.parent;
+      if (isWrittenTo(p) && p.expression === at) return writeOf(p) === undefined && memberOf(p) !== undefined && memberOf(p) !== "constructor";
+      if (ts.isBinaryExpression(p)) return [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken].includes(p.operatorToken.kind);
+      // (`Object.create(Object.getPrototypeOf(x))`: another object, that has it.)
+      if (ts.isCallExpression(p) && p.arguments[0] === at && memberName(skipOuter(p.expression)) === "create") return true;
+      return depth < 2 && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && !a.reassigned(p) && a.references.of(p).every((r) => inType(r) || r === p.name || isRead(r, depth + 1));
+    };
+    if (name !== "getPrototypeOf") return !isRead(n, 0);
+    return !(ts.isCallExpression(call) && call.expression === outerOf(n) && isRead(call, 0));
   }
   /** Those that ask a list for the key (`askedOf`). */
   private readonly listed = new Set<Handler>();

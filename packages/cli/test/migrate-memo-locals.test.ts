@@ -98,6 +98,43 @@ ${f("fails", "mutation", `${FILL}await ctx.db.delete(id); await ctx.db.insert("a
     expect((await converted(source)).isSync).toBe(false);
   });
 
+  // What says that it was put there, while the load runs. (Of a load that gathers nothing too.)
+  const SAYS = "{ set(k: unknown) { console.log(k); return undefined; } }";
+  const PLAIN = 'async function sluicesOf(ctx: Any) { const d = await ctx.db.query("docs").first(); return { open: [d?.body ?? ""], many: false }; }\n';
+  it.each<[string, string]>([
+    ["by `Object.assign`", `Object.assign(Map.prototype, ${SAYS});\n`],
+    ["of its `get`", `Object.assign(Map.prototype, { get(k: unknown) { console.log(k); return undefined; } });\n`],
+    ["by `Reflect`", `Reflect.set(Map.prototype, "set", ${SAYS}.set);\n`],
+    ["by a name of the prototype", `const its: any = Map.prototype;\nits.set = ${SAYS}.set;\n`],
+    ["by a pattern", `const { prototype } = Map;\nObject.assign(prototype, ${SAYS});\n`],
+    ["by a name of `Map`", `const Kept = Map;\nObject.assign(Kept.prototype, ${SAYS});\n`],
+    ["by `globalThis`", `Object.assign(globalThis.Map.prototype, ${SAYS});\n`],
+    ["by the text of its name", `Object.assign(Map["prototype"], ${SAYS});\n`],
+    ["by a map's own", `Object.assign(Object.getPrototypeOf(new Map()), ${SAYS});\n`],
+    ["by the prototype of a list's, which a map has too", `Object.assign(Object.getPrototypeOf(Object.getPrototypeOf([])), ${SAYS});\n`],
+    ["by one that is called a list", `Object.assign(Object.getPrototypeOf(new Map() as unknown as unknown[]), ${SAYS});\n`],
+    ["by `__proto__`", `Object.assign((new Map() as any).__proto__, ${SAYS});\n`],
+    ["by the constructor of a map", `Object.assign((new Map() as any).constructor.prototype, ${SAYS});\n`],
+    ["by a function that is given it", `const swap = (its: any) => { its.set = ${SAYS}.set; };\nswap(Map.prototype);\n`],
+  ])("a method of every `Map` that is changed %s: the cache stays, and says so", async (_, swaps) => {
+    for (const load of [sluices(), PLAIN]) {
+      const { isSync, said } = await converted(swaps + ONCE + load + wet() + WRITES);
+      expect(isSync).toBe(false);
+      expect(said.join("\n")).toMatch(/the app may have changed what every `Map` does \(b\.ts:\d+\)/);
+    }
+  });
+
+  it.each<[string, string]>([
+    ["a method of it that is called", "export const has = (all: object, k: string): boolean => Map.prototype.has.call(all, k);\n"],
+    ["what a list has", "Object.assign(Object.getPrototypeOf([]), { last(this: unknown[]) { return this[this.length - 1]; } });\n"],
+    ["which one an object has", "export const isPlain = (x: object): boolean => { const its = Object.getPrototypeOf(x); return its === null || its === Object.prototype; };\n"],
+    ["that of a class of the app", 'export class Dry extends Error { constructor() { super("dry"); Object.setPrototypeOf(this, Dry.prototype); } }\n'],
+    ["that of another of the language", 'Object.assign(String.prototype, { asked: 1 });\n'],
+    ["an object that is made of one", "export const like = (x: object): object => Object.create(Object.getPrototypeOf(x));\n"],
+  ])("a prototype that is only read, %s: converts", async (_, reads) => {
+    expect(await converted(reads + APP + WRITES)).toEqual({ isSync: true, said: [] });
+  });
+
   // In Convex the first to fail in time is heard of, and once synchronous the first of the list.
   const FAILS = ONCE + sluices().replaceAll("true; return;", "true; throw new Error(d._id);") + wet();
   const errors = async (source: string) => {
