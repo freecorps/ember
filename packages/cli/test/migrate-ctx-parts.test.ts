@@ -56,7 +56,7 @@ describe("a helper that takes one member of the ctx, with the types that Convex 
     ["beside a part of a ctx with more in it", `type With<T> = QueryCtx & { of: T };\nasync function soil(ctx: Pick<With<Doc<"docs">>, "db">) { return await ctx.db.query("docs").first(); }\n${near('With<Doc<"docs">>', "void id; return await soil(ctx);")}`],
     ["beside a builder that adds nothing to the ctx", `const own = customQuery(query, customCtx(async (ctx) => { await ctx.auth.getUserIdentity(); return {}; }));\n${SOIL}export const g = own({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => await soilOf(ctx, id) });\n`],
     ["beside a ctx with more in it, by a type of the app's", `type With<T> = QueryCtx & { of: T };\n${SOIL}${near('With<Doc<"docs">>', "return await soilOf(ctx, id);")}`],
-    ["beside any that is given for a database", `${SOIL}export const g = async (id: Id<"docs">) => await soilOf(loose, id);\n`],
+    ["beside a cast that says less of an object that has a database", `${SOIL}${near('{ db: QueryCtx["db"]; at: number }', 'return await soilOf(ctx as Pick<QueryCtx, "db">, id);')}`],
     ["beside a type that extends one of the language's", 'interface Named<T> extends Set<T> { at?: number }\nconst sizeOf = (g: Named<string> | Map<string, QueryCtx>) => g.size;\nexport const add = (g: Named<string>, c: QueryCtx, by: Named<QueryCtx>) => { g.add("a"); by.add(c); return sizeOf(g); };\n'],
     ["beside a function that says more of what it gives in another place", 'function same(c: QueryCtx): QueryCtx;\nfunction same(c: Any): Any { return c; }\n' + near("QueryCtx", "return await same(ctx).db.get(id);")],
   ])("%s: converts", async (_, source) => {
@@ -142,6 +142,15 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
     ["a member of a record with a name, that nobody writes to", `${RACKS}${CTXS}async function mid(g: Readonly<Ctxs>) { return await seedsOf(g.near, []); }\n${f("return [id, await mid(counted({ near: ctx, far: ctx }))];")}`],
     ["a member of a record with a name, in an object", `${RACKS}${CTXS}async function mid(i: { all: Ctxs }) { return await seedsOf(i.all.near, []); }\n${f("return [id, await mid(counted({ all: { near: ctx, far: ctx } }))];")}`],
     ["an object of any, for a record with a name", `${RACKS}${CTXS}async function mid(h: { near: any; far: any }) { const g: Ctxs = h; return await seedsOf(g.near, []); }\n${f("return [id, await mid({ near: counted(ctx), far: 1 })];")}`],
+    // (An `any` that is given for a database may be a whole ctx, and be taken for one where no type is compared.)
+    ["any that is given for a database", `${SOIL}export const g = async (id: Id<"docs">) => await soilOf(loose, id);\n${PLAIN}`],
+    ["any that is given for a database that may be missing", `export const g = () => { const c: Partial<Pick<QueryCtx, "db"> & { at: 1 }> = loose; return c.db; };\n${PLAIN}`],
+    ["any that is given for a list of databases", `export const g = async () => { const all: Array<Pick<Any, "db" | "auth">> = loose; return all.length; };\n${PLAIN}`],
+    ["a list of any that is given for one of databases", `export const g = async () => { const those: any[] = []; const all: Array<Pick<QueryCtx, "db">> = those; return all.length; };\n${PLAIN}`],
+    ["any that is cast to a database", `${SOIL}export const g = async (id: Id<"docs">) => await soilOf(loose as Pick<QueryCtx, "db">, id);\n${PLAIN}`],
+    ["any that is given for a ctx without the member", `export const g = () => { const c: Omit<QueryCtx, "runQuery"> = loose; return c.db; };\n${PLAIN}`],
+    ["what an overload says is a ctx, given a database", `${RACKS}function up(c: Pick<QueryCtx, "db">): QueryCtx;\nfunction up(c: any): any { return c; }\n${f("return [id, await seedsOf(up(counted(ctx)), [])];")}`],
+    ["what a method that says that it takes a database is", `${RACKS}const o: { go(c: Pick<QueryCtx, "db">): Promise<string[]> } = { go: async (c: QueryCtx) => await seedsOf(c, []) };\n${f("return [id, await o.go(counted(ctx))];")}`],
     // (These were taken for a ctx before too.)
     ["a member of an object of any, for one of a package's type", `${RACKS}async function mid(g: Shelf<QueryCtx>) { return await seedsOf(g.ctx, []); }\n${f("const h: { ctx: any; n: number } = { ctx: counted(ctx), n: 1 }; return [id, await mid(h)];")}`],
     ["any, for a set of ctxs with a name", `${RACKS}${KEPT}${f("return [id, await mid(counted(ctx))];")}`],

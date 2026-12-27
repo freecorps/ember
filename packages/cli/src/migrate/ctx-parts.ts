@@ -81,26 +81,33 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
   const isCtx = (t: ts.Type): boolean => isReference(t) && CTX.test(t.symbol?.name ?? "") && !!t.symbol.declarations?.every((d) => SERVER.test(d.getSourceFile().fileName));
   const isPick = (t: ts.Type): boolean => !isReference(t) && !!t.aliasSymbol && PICKS.has(t.aliasSymbol.name) && !!t.aliasSymbol.declarations?.every((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   /** The same, of what it has in it too: `{ ctx: QueryCtx; ids: ItemId[] }`, `R[]`, `Record<string, R>`, `() => R`. */
-  const holding = new Map<ts.Type, readonly string[]>();
+  const holding = new Map<ts.Type, { has: readonly string[]; asks: readonly string[] }>();
   /** What a cast says that a value of a type parameter is (`isHandedOn`): who gives one is asked for that. */
   const said = new Map<ts.Type, Set<ts.Type>>();
-  const holds = (t: ts.Type): readonly string[] => {
+  const holds = (t: ts.Type): readonly string[] => holdsOf(t).has;
+  /** The same, and what the ctx has that a `Pick` in it is of: an `any` that is given for `Pick<QueryCtx, "db">` may be a whole one, and be taken for it later. */
+  const asks = (t: ts.Type): readonly string[] => holdsOf(t).asks;
+  const namesPicked = (t: ts.Type): readonly string[] =>
+    isPick(t) ? argumentsOf(t).flatMap((x) => [...fits(x), ...namesPicked(x)]) : t.isUnionOrIntersection() ? t.types.flatMap(namesPicked) : [];
+  const holdsOf = (t: ts.Type): { has: readonly string[]; asks: readonly string[] } => {
     const known = holding.get(t);
     if (known) return known;
     const seen = new Set([t]);
-    const out = new Set<string>();
+    const [out, picked] = [new Set<string>(), new Set<string>()];
     for (const x of seen) {
       for (const y of said.get(x) ?? []) seen.add(y);
       const has = holding.get(x);
-      for (const m of has ?? fits(x)) out.add(m);
+      for (const m of has?.has ?? fits(x)) out.add(m);
+      for (const m of has?.asks ?? namesPicked(x)) picked.add(m);
       if (!has) for (const y of inside(x)) seen.add(y);
       // (A type that grows as it is read: not known.)
       if (seen.size > MOST_TYPES) for (const m of names) out.add(m);
       if ([...names].every((m) => out.has(m))) break;
     }
-    holding.set(t, [...out]);
-    if (!out.size) for (const x of seen) holding.set(x, []);
-    return holding.get(t)!;
+    const all = { has: [...out], asks: [...new Set([...out, ...picked])] };
+    holding.set(t, all);
+    if (!all.asks.length) for (const x of seen) holding.set(x, all);
+    return all;
   };
   const isConvex = (d: ts.Node): boolean => CONVEX.test(d.getSourceFile().fileName);
   /** Whether a type says all that a value of it has: no `any`, no `object`, no `{}`, nothing by any name, nothing of a package's. */
@@ -144,7 +151,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     }
   };
   const compare = (from: ts.Type, to: ts.Type, meets: (from: ts.Type, to: ts.Type) => void): void => {
-    const asked = holds(to);
+    const asked = asks(to);
     if (!asked.length || isNothing(from)) return;
     if (isAny(from)) return lose(asked);
     lose(fits(to).filter((m) => !isKnown(from, m)));
@@ -163,7 +170,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
           const h = checker.getPropertyOfType(x, p.name);
           const by = h ? checker.getTypeOfSymbol(h) : index;
           if (by) meets(by, checker.getTypeOfSymbol(p));
-          else if (isPick(x)) lose(holds(checker.getTypeOfSymbol(p)));
+          else if (isPick(x)) lose(asks(checker.getTypeOfSymbol(p)));
         }
         const [gives, wants] = [x, y].map((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => checker.getReturnTypeOfSignature(c)));
         gives!.forEach((h) => wants!.forEach((o) => meets(h, o)));
@@ -180,7 +187,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     if (!calls.length) return;
     for (const f of checker.getSignaturesOfType(typeOf(x), ts.SignatureKind.Call))
       f.parameters.forEach((p, at) => {
-        const which = holds(checker.getTypeOfSymbol(p));
+        const which = asks(checker.getTypeOfSymbol(p));
         if (which.length && calls.some((c) => !!c.parameters[at] && isAny(checker.getTypeOfSymbolAtLocation(c.parameters[at]!, x)))) lose(which);
       });
   };
@@ -264,9 +271,12 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     if ((ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) && !isHandedOn(n)) {
       const to = checker.getTypeFromTypeNode(n.type);
       const from = typeOf(skipOuter(n.expression));
-      const has = isAny(from) ? [] : holds(from);
-      lose(holds(to).filter((m) => !has.includes(m)));
-      if (!isAny(from)) meets(from, to);
+      if (isAny(from)) lose(asks(to));
+      else {
+        const has = holds(from);
+        lose(holds(to).filter((m) => !has.includes(m)));
+        meets(from, to);
+      }
     }
     // `function up(c: QueryCtx): QueryCtx; function up(c: any): any { … }`: what the body gives, for what each of the others says.
     if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body) {
@@ -276,7 +286,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
         if (by && says) meets(checker.getReturnTypeOfSignature(by), checker.getReturnTypeOfSignature(says));
       }
     }
-    if (ts.isTypePredicateNode(n)) lose(n.type ? holds(checker.getTypeFromTypeNode(n.type)) : []);
+    if (ts.isTypePredicateNode(n)) lose(n.type ? asks(checker.getTypeFromTypeNode(n.type)) : []);
     // What a package gives.
     if ((ts.isCallExpression(n) && n.expression.kind !== ts.SyntaxKind.SuperKeyword) || ts.isNewExpression(n)) {
       // (`new Triggers<DataModel>()`: a class that writes no constructor.)
@@ -284,11 +294,11 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       if (!by || (!a.inProject(by) && !isConvex(by))) lose(fits(typeOf(n)));
       // (`as<R>(value)`: what the call says it gives, that nothing it is given has.)
       const isOpen = !by || (!isConvex(by) && (!a.inProject(by) || !!(by as ts.SignatureDeclaration).typeParameters?.length));
-      const gives = isOpen ? holds(typeOf(n)) : [];
+      const gives = isOpen ? asks(typeOf(n)) : [];
       if (gives.length) {
         const callee = skipOuter(n.expression);
         const from = [...(n.arguments ?? []), ...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : [])].map((x) => typeOf(ts.isSpreadElement(x) ? x.expression : x));
-        lose(gives.filter((m) => !from.some((t) => !isAny(t) && holds(t).includes(m))));
+        lose(gives.filter((m) => !from.some((t) => !isAny(t) && asks(t).includes(m))));
       }
       n.arguments?.forEach((e, at) => {
         if (ts.isSpreadElement(e)) lose(isAny(typeOf(e.expression)) ? askedAfter(n, at) : []);
@@ -306,7 +316,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       const all = typeOf(n.expression);
       const each = isAny(all) ? all : (all.getNumberIndexType() ?? argumentsOf(all)[0]);
       if (each) meets(each, typeOf(n.initializer));
-      else lose(holds(typeOf(n.initializer)));
+      else lose(asks(typeOf(n.initializer)));
     }
     ts.forEachChild(n, visit);
   };
@@ -319,7 +329,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
   /** The names that the parameters from `at` on ask for. */
   const askedAfter = (call: ts.CallExpression | ts.NewExpression, at: number): readonly string[] => {
     const by = checker.getResolvedSignature(call)?.declaration;
-    return by && a.inProject(by) && !ts.isJSDocSignature(by) ? by.parameters.slice(at).flatMap((p) => [...holds(typeOf(p))]) : [];
+    return by && a.inProject(by) && !ts.isJSDocSignature(by) ? by.parameters.slice(at).flatMap((p) => [...asks(typeOf(p))]) : [];
   };
   a.eachFile((sf) => ts.forEachChild(sf, visit));
   return names;
