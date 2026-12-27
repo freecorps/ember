@@ -21,7 +21,7 @@ import { adminTokenKey } from "@freecorps/ember-dashboard/projects";
 import { ensureAccessApp } from "./access.ts";
 import { isDerivedPreview, writeConfigKey, workerName, type Project } from "./config.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard, type DashboardDeployResult } from "./dashboard.ts";
-import type { CfClient } from "./deploy/cf.ts";
+import { listed, type CfClient } from "./deploy/cf.ts";
 import type { Prompter } from "./prompt.ts";
 import type { D1Registry } from "./registry.ts";
 
@@ -74,14 +74,15 @@ async function dashboardSettings(client: CfClient, name: string): Promise<Settin
     throw new Error(`dashboard: GET /workers/scripts/${name}/settings → ${s.status} ${s.errors.map((e) => e.message).join("; ")}`);
   }
   const vars: Record<string, string> = {};
-  for (const b of s.result?.bindings ?? []) if (b.type === "plain_text" && typeof b.text === "string") vars[b.name] = b.text;
-  const secrets = new Set((s.result?.bindings ?? []).filter((b) => b.type === "secret_text").map((b) => b.name));
+  const bindings = listed(s.result?.bindings, `GET /workers/scripts/${name}/settings`);
+  for (const b of bindings) if (b.type === "plain_text" && typeof b.text === "string") vars[b.name] = b.text;
+  const secrets = new Set(bindings.filter((b) => b.type === "secret_text").map((b) => b.name));
   return { exists: true, vars, secrets };
 }
 
 async function secretNames(client: CfClient, worker: string): Promise<Set<string>> {
   const r = await client.request<Array<{ name: string }>>("GET", `/workers/scripts/${worker}/secrets`);
-  if (r.success) return new Set((r.result ?? []).map((x) => x.name));
+  if (r.success) return new Set(listed(r.result, `GET /workers/scripts/${worker}/secrets`).map((x) => x.name));
   if (r.status === 404 || r.errors.some((e) => e.code === 10007)) return new Set();
   throw new Error(`dashboard: GET /workers/scripts/${worker}/secrets → ${r.status} ${r.errors.map((e) => e.message).join("; ")}`);
 }

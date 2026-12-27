@@ -750,7 +750,8 @@ describe("what was in service decides `ready`", () => {
     const ask = (deployments: unknown, version: unknown = { resources: { bindings: [] } }, since = ["d1"]) =>
       servedVersions({ call: async (_: string, path: string) => (path.includes("/deployments") ? { deployments } : version) } as never, WORKER, since);
     const one = { id: "d1", versions: [{ version_id: "v1" }] };
-    for (const none of [undefined, [], [{ id: "d1" }], [{ id: "d1", versions: [] }, one], [{ versions: one.versions }]]) await expect(ask(none)).rejects.toThrow("Cloudflare names no deployment in service, or no version of it");
+    for (const none of [undefined, null]) await expect(ask(none)).rejects.toThrow("GET /workers/scripts/ember-chat-prod/deployments: the Cloudflare API answered that it went well, without the list it was asked for");
+    for (const none of [[], [{ id: "d1" }], [{ id: "d1", versions: [] }, one], [{ versions: one.versions }]]) await expect(ask(none)).rejects.toThrow("Cloudflare names no deployment in service, or no version of it");
     // Also one in between, which may have been without the index.
     for (const versions of [undefined, [], [{}]]) await expect(ask([{ ...one, id: "d3" }, { id: "d2", versions }, one])).rejects.toThrow("Cloudflare names no version of the deployment d2");
     for (const v of [null, {}, { resources: {} }, { resources: { bindings: "x" } }]) await expect(ask([one], v)).rejects.toThrow("version v1 of ember-chat-prod: no bindings in the answer");

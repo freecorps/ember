@@ -13,7 +13,7 @@ import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
-import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
+import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
 import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
@@ -303,7 +303,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     const d = await deployments;
     if (d.status === 404 || d.errors.some((e) => e.code === 10007)) return { exists: false, provisionedClasses: [], activeVersions: [] };
     if (!d.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/deployments`, d.status, d.errors);
-    return { exists: true, provisionedClasses: [], activeVersions: d.result?.deployments?.[0]?.versions ?? [] };
+    return { exists: true, provisionedClasses: [], activeVersions: listed(d.result?.deployments, `GET /workers/scripts/${worker}/deployments`)[0]?.versions ?? [] };
   }
   const [d, ns, secrets, sub, set] = await Promise.all([
     deployments,
@@ -318,17 +318,20 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   if (!d.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/deployments`, d.status, d.errors);
   if (!ns.success) throw new CloudflareApiError("GET /workers/durable_objects/namespaces?per_page=1000", ns.status, ns.errors);
   if (!secrets.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/secrets`, secrets.status, secrets.errors);
-  // A list that is missing from its answer, or may go on after it, shows what the Worker has, not what it has not.
-  const unlisted = !Array.isArray(ns.result) || !Array.isArray(secrets.result) ? "an answer of the Cloudflare API came without its list" : ns.result.length >= NAMESPACES_PAGE ? "the account's list of Durable Object namespaces is longer than one answer" : null;
-  const provisionedClasses = (ns.result ?? []).filter((n) => n.script === worker && n.class).map((n) => n.class!);
-  const shardNs = shardNamespaceOf(ns.result ?? [], worker);
+  const history = listed(d.result?.deployments, `GET /workers/scripts/${worker}/deployments`);
+  const namespaces = listed(ns.result, "GET /workers/durable_objects/namespaces");
+  const secretList = listed(secrets.result, `GET /workers/scripts/${worker}/secrets`);
+  // A list that may go on after its answer shows what the Worker has, not what it has not.
+  const unlisted = namespaces.length >= NAMESPACES_PAGE ? "the account's list of Durable Object namespaces is longer than one answer" : null;
+  const provisionedClasses = namespaces.filter((n) => n.script === worker && n.class).map((n) => n.class!);
+  const shardNs = shardNamespaceOf(namespaces, worker);
   const s = sub?.success ? sub.result : null;
   const st = set?.success ? set.result : null;
   return {
     exists: true,
     provisionedClasses,
-    activeVersions: d.result?.deployments?.[0]?.versions ?? [],
-    secrets: (secrets.result ?? []).map((x) => x.name),
+    activeVersions: history[0]?.versions ?? [],
+    secrets: secretList.map((x) => x.name),
     shardNamespace: shardNs,
     ...(unlisted ? { unlisted } : {}),
     ...(s && typeof s.enabled === "boolean" ? { subdomain: { enabled: s.enabled, previews_enabled: s.previews_enabled === true } } : {}),
@@ -655,7 +658,10 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   }
 
 
-  let current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {});
+  let current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {}).catch((e: unknown) => {
+    if (e instanceof UnlistedError) e.message = `${worker} was not deployed, and no secret of it was made or changed. ${e.message}`;
+    throw e;
+  });
   const readVersion = versionReader(client, worker);
   // One that Ember was never deployed to (bare-worker.ts) is no Worker for every step below: its secrets are all that stays.
   if (current.exists && !opts.directory && !opts.replicas && "exec" in registry) {
