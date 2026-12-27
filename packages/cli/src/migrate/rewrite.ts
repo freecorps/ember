@@ -5,7 +5,7 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, keyOf, norm, outerOf, paramsOf, type RegisterLoop, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, isJs, keyOf, norm, outerOf, paramsOf, type RegisterLoop, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { errorClassOf, isConvexError, isLostUse } from "./error-classes.ts";
 import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
@@ -39,7 +39,7 @@ export interface MigrationState {
   /** A class of the app extends the `ErrorBase` of that file (error-classes.ts). */
   errorBase?: boolean;
   /** `<module>:<export>` of each extracted trigger, by table. */
-  triggers: Array<{ module: string; name: string; table: string }>;
+  triggers: Array<{ module: string; file: string; name: string; table: string }>;
   /** The app's Better Auth component, when it uses one. */
   auth?: BetterAuth;
   /** The convex-helpers builders not converted: each refuses every call (builders.ts). */
@@ -324,6 +324,7 @@ export class FileRewriter {
     this.imports();
     this.helperModules();
     this.packaged = packageFunctions(this.a, this.sf).filter(({ at }) => !this.e.consumed(at.getStart(this.sf), at.end));
+    for (const [at, [end, text]] of this.said) if (!this.e.consumed(at, end)) this.e.replace(at, end, text);
     // (The imports it removes are statements too.)
     this.separate(this.sf);
     if (!this.e.size) return null;
@@ -1209,7 +1210,9 @@ export class FileRewriter {
     const used = new Set<string>();
     const registries = new Set<ts.Symbol>();
     this.dropRegistryExports();
+    if (regs.length) this.uncheck();
     const looped: string[] = [];
+    let made = "";
     for (const r of regs) {
       const stmt = r.call.parent;
       const fnExpr = r.call.arguments[1] && skipOuter(r.call.arguments[1]);
@@ -1221,27 +1224,46 @@ export class FileRewriter {
       used.add(name);
       const nested = !nesting(this.a).not.has(r.table);
       const wrap = nested ? "" : `${this.generatedName("trigger")}(`;
-      this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
+      this.st.triggers.push({ module: this.rel.replace(/\.[cm]?[jt]sx?$/, ""), file: this.rel, name, table: r.table });
       this.count("triggers.register → export (ember/triggers.ts)");
       if (r.loop) {
         const { make } = r.loop;
-        const made = this.a.nameOf(make);
         const own = regs.filter((x) => x.call === r.call);
+        if (own[0] === r) {
+          made = make ? this.a.nameOf(make) : this.unusedName("triggerOn", used);
+          used.add(made);
+          this.listItem(r.loop);
+        }
         looped.push(`export const ${name} = ${wrap}${made}(${JSON.stringify(r.table)})${nested ? "" : ", { nested: false })"};`);
-        if (own.at(-1) === r) this.e.replace(r.loop.loop.getStart(sf), r.loop.loop.end, looped.splice(0).join("\n"));
+        if (own.at(-1) === r) {
+          const { loop } = r.loop;
+          this.commentsAsText(r.loop.loop);
+          if (make) this.commentsAsText(ts.isFunctionDeclaration(make) ? make : ts.findAncestor(make, ts.isVariableStatement)!);
+          const said = this.commentsOf(r.loop.loop, loop.end, make ? undefined : fnExpr);
+          const all = looped.splice(0).join("\n");
+          if (make) this.e.replace(loop.getStart(sf), loop.end, said + all);
+          else {
+            // `for (const table of TABLES) triggers.register(table, fn);` → `const triggerOn = (table: "a" | "b") => fn;`, and its calls.
+            this.e.replace(loop.getStart(sf), fnExpr.getStart(sf), `${said}const ${made} = (${this.eachText(r.call.arguments[0]!)}) => `);
+            this.e.replace(fnExpr.end, loop.end, `;\n${all}`);
+          }
+        }
       } else {
-        this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = ${wrap}`);
+        this.commentsAsText(stmt);
+        this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `${this.commentsOf(stmt, stmt.end, fnExpr)}export const ${name} = ${wrap}`);
         this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
       }
       if (!nested) this.find(r.call, "review", "trigger", `the trigger on ${r.table} became \`trigger(fn, { nested: false })\`: what the app's triggers write to ${r.table} goes through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember the others of the table (\`auditTriggers\`, an \`.e2ee()\` table's guard) do see those writes`);
       const fn = fnExpr as FnNode;
       if (r.loop) {
         // `(table) => triggers.register(table, fn)` → `(table) => fn`: one function for all of them, edited once.
-        if (r.loop.tables[0] !== r.table || this.e.consumed(r.call.getStart(sf), fn.getStart(sf))) continue;
         const { make } = r.loop;
-        if (make.type) this.e.replace(make.parameters.end, make.type.end, ")");
-        this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), make.body === r.call ? "" : "return ");
-        this.e.replace(fn.end, r.call.end, "");
+        if (regs.find((x) => x.call === r.call) !== r) continue;
+        if (make) {
+          if (make.type) this.e.replace(make.parameters.end, make.type.end, ")");
+          this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), `${this.commentsOf(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt : r.call, r.call.end, fn)}${make.body === r.call ? "" : "return "}`);
+          this.e.replace(fn.end, r.call.end, "");
+        }
       }
       const tables = [...new Set(r.loop?.tables ?? [r.table])];
       const on = tables.join(" and ");
@@ -1260,7 +1282,7 @@ export class FileRewriter {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
         const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : []), ...(who ? ["it asks who is calling, by a ctx.auth that may be another in Convex"] : [])].join(", and ");
         // (`if`: TypeScript does not narrow `change` by its operation in code that nothing reaches.)
-        const refuse = `${/\.[cm]?jsx?$/.test(sf.fileName) ? "" : "if (true as boolean) "}throw new Error(${JSON.stringify(`the trigger on ${on} is not migrated yet: ${why}`)});`;
+        const refuse = `${isJs(sf) ? "" : "if (true as boolean) "}throw new Error(${JSON.stringify(`the trigger on ${on} is not migrated yet: ${why}`)});`;
         if (ts.isBlock(fn.body)) this.e.insert(fn.body.getStart(sf) + 1, ` ${refuse}`);
         else {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
@@ -1270,8 +1292,9 @@ export class FileRewriter {
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
         if (missing.length) this.addedItem(fn, on, names, buildersThatAdd(this.a, r.registry, missing));
       }
+      if (isJs(sf)) continue;
       // (Of several tables, a field that only one has is an error in Ember's type: what had none by `any` keeps it.)
-      const isLoose = tables.length > 1 && this.isAnyChange(paramsOf(fn)[1]);
+      const isLoose = (r.loop || tables.length > 1) && this.isAnyChange(paramsOf(fn)[1]);
       const types = [this.ownType("TriggerCtx"), isLoose ? "any" : paramsOf(fn).length < 2 ? "" : `${this.ownType("Change")}<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
       paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
@@ -1293,11 +1316,72 @@ export class FileRewriter {
       const stmt = d?.parent?.parent;
       if (!d || !stmt || !ts.isVariableStatement(stmt) || stmt.declarationList.declarations.length !== 1) continue;
       if (!this.goes(d) || this.refsOutside(s, stmt)) {
-        this.find(d, "manual", "trigger", "the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand");
+        this.find(d, "manual", "trigger", `the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand${ts.isVariableDeclaration(d) && !this.goes(d) ? `. ${this.a.unmovedText(d)}` : ""}`);
         continue;
       }
+      this.commentsAsText(stmt, true);
       this.deleteLine(stmt);
     }
+  }
+
+  /** The item about the names of a list that are written out: in Convex, one that is added there has the trigger too. */
+  private listItem({ loop, tables, lists, asks }: RegisterLoop): void {
+    const all = (ds: readonly ts.VariableDeclaration[]) => ds.map((d) => `\`${d.name.getText()}\` (${this.a.where(d)})`).join(" and ");
+    if (!lists.length && !asks.length) return;
+    const from = [
+      ...(lists.length ? [`The names come from ${all(lists)}. A table that is added there later has no trigger in Ember: write its \`export const\` here too, and put it in ember/triggers.ts`] : []),
+      ...(asks.length ? [`Which of them have it is asked of ${all(asks)}, and a change there changes nothing here`] : []),
+    ].join(". ");
+    this.find(loop, "review", "trigger", `the loop over \`${norm(loop.expression, 60)}\` became one trigger for each table that it goes over now: ${tables.join(", ")}. ${from}`);
+  }
+  /** The comments before `n` and in it, to `end`, but for those of the function that stays (`but`). */
+  private commentsIn(n: ts.Node, end = n.end, but?: ts.Node): ts.CommentRange[] {
+    const { sf } = this;
+    const out = new Map<number, ts.CommentRange>();
+    const visit = (x: ts.Node): void => {
+      for (const c of [...(ts.getLeadingCommentRanges(sf.text, x.pos) ?? []), ...(ts.getTrailingCommentRanges(sf.text, x.end) ?? [])]) if (c.end <= end) out.set(c.pos, c);
+      if (x !== but) for (const y of x.getChildren(sf)) visit(y);
+    };
+    visit(n);
+    return [...out.values()].sort((x, y) => x.pos - y.pos);
+  }
+  /** Those in what is written anew: they go before what becomes of it. */
+  private commentsOf(n: ts.Node, end: number, but?: ts.Node): string {
+    return this.commentsIn(n, end, but).filter((c) => c.pos >= n.getStart(this.sf)).map((c) => `${this.asText(this.sf.text.slice(c.pos, c.end))}\n`).join("");
+  }
+  /** What a comment says to TypeScript is said of the code that was there. */
+  private asText(comment: string): string {
+    const said = comment.replace(/@ts-expect-error\b/, "@ts-ignore");
+    // (`/** @type {…} */`, in a file of JavaScript.)
+    return isJs(this.sf) ? said.replace(/^\/\*\*(?!\/)/, "/*") : said;
+  }
+  /** The same for the comments that stay where they are: before a statement that is written anew, and in it. */
+  private commentsAsText(n: ts.Node, goes = false): void {
+    for (const c of this.commentsIn(n)) {
+      const is = this.sf.text.slice(c.pos, c.end);
+      // (Before one that goes, it would be said of the next.)
+      const to = this.asText(is).replace(goes ? /@ts-ignore\b[: ]*/ : /(?!)/, "");
+      if (to !== is) this.said.set(c.pos, [c.end, to]);
+    }
+  }
+  /** (Written last, for a part of them is in what goes.) */
+  private readonly said = new Map<number, readonly [end: number, text: string]>();
+  /** In a file of JavaScript that is checked, a trigger's `ctx` would need a type. */
+  private uncheck(): void {
+    const { sf } = this;
+    if (!isJs(sf)) return;
+    const on = (ts.getLeadingCommentRanges(sf.text, 0) ?? []).find((c) => /^\/\/\/?\s*@ts-check\b/.test(sf.text.slice(c.pos, c.end)));
+    if (!on && !this.a.program.getCompilerOptions().checkJs) return;
+    if (on) this.e.replace(on.pos, on.end, "// @ts-nocheck");
+    else this.e.insert(0, "// @ts-nocheck\n");
+    this.find(sf, "review", "trigger", "this file of JavaScript was checked, and a trigger in it has no types for its `ctx` and `change`: it says `@ts-nocheck` now. Give them their types (`@param {import(\"./_generated/server\").TriggerCtx} ctx`), or make it a file of TypeScript, and check it again");
+  }
+  /** The variable of a loop as the parameter of a function. */
+  private eachText(e: ts.Expression): string {
+    const type = this.a.checker.getTypeAtLocation(e);
+    const all = type.isUnion() ? type.types : [type];
+    const text = all.every((t) => t.isStringLiteral()) ? all.map((t) => JSON.stringify((t as ts.StringLiteralType).value)).join(" | ") : "string";
+    return isJs(e) ? e.getText() : `${e.getText()}: ${text}`;
   }
 
   /** The helpers that are given the `ctx` of a trigger, by triggers alone, and read `innerDb` on it. */

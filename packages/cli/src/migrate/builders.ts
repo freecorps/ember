@@ -123,7 +123,7 @@ const HOW = {
   base: "what it is built on is not one of Convex's builders, or a constant made from one",
   zod: "it validates with zod: use `v` validators and their refinements",
   named: "its customization is not `customCtx(fn)` or `{ args, input }`, written there or in a constant that is used for nothing else",
-  triggers: "not every trigger of its `Triggers` was converted: each must be a `register(\"table\", (ctx, change) => ...)` at the top level, or in a function that one loop calls for each of a list of tables, which gives its `innerDb` only to functions of the app that read and write with it and do not keep it, and the builder one of mutations (docs/design/txn-state.md)",
+  triggers: "not every trigger of its `Triggers` was converted: each must be a `register(\"table\", (ctx, change) => ...)` at the top level, or in a loop over a list of tables that are known for sure (there, or in a function that one loop calls), which gives its `innerDb` only to functions of the app that read and write with it and do not keep it, and the builder one of mutations (docs/design/txn-state.md)",
   triggersTwice: "what it is built on wraps `ctx.db` with triggers already (in Convex a write through both never ends): wrap it once",
   triggersSome: "in Convex only some of what it returns has the `ctx.db` that fires triggers (another `return`, or a `...ctx` after it), and in Ember every write does: return `triggers.wrapDB(ctx)` each time, last",
   cycle: "it is made from itself",
@@ -668,6 +668,11 @@ function triggersConverted(a: Analysis, e: ts.Expression): boolean {
   if (!d || !ts.isIdentifier(id) || constantOf(a, id) !== d.initializer || !a.registrationsMove(d)) return false;
   return triggerFns(a, d).every((f) => (!isAsync(f) || a.becomesSync(f)) && !a.innerDb.lost(f) && !nesting(a).mixed.has(f) && !readsClaims(a, f));
 }
+/** The uses of a `Triggers` that are not converted, when it is that. */
+function notMoved(a: Analysis, e: ts.Expression): string {
+  const d = a.registryOf(skipOuter(e));
+  return d && !a.registrationsMove(d) ? `. ${a.unmovedText(d)}` : "";
+}
 /** The functions registered on a `Triggers`. */
 export const triggerFns = (a: Analysis, d: ts.VariableDeclaration): FnNode[] => a.triggerRegistrations.filter((r) => r.registry.declarations?.includes(d)).flatMap((r) => (r.fn ? [r.fn] : []));
 
@@ -879,7 +884,7 @@ class Reader {
 
   /** The `Triggers` whose `wrapDB` it uses: each trigger must be one that Ember fires as well. */
   triggers(of: ts.Expression): void {
-    if (this.kind !== "mutation" || !triggersConverted(this.a, of)) return void this.reasons.add(HOW.triggers);
+    if (this.kind !== "mutation" || !triggersConverted(this.a, of)) return void this.reasons.add(HOW.triggers + notMoved(this.a, of));
     const reads = [...new Set(triggerFns(this.a, this.a.registryOf(of)!).flatMap((f) => triggerReads(this.a, f)))].filter((x) => !this.states?.states.some((s) => s.key === x));
     if (reads.length) this.reasons.add(HOW.triggerReads(reads.map((x) => (x === "ctx" ? "what is not known" : `\`ctx.${x}\``)).join(", ")));
   }

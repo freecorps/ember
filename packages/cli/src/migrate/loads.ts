@@ -40,8 +40,23 @@ export class Loads {
     return [...out];
   }
 
+  /** The files that `sf` may load, itself too, also those that a bundler leaves out when nothing is taken from them. */
+  from(sf: ts.SourceFile): ReadonlySet<ts.SourceFile> {
+    const out = new Set([sf]);
+    for (const f of out) for (const to of this.valuesOf(f)) out.add(to);
+    return out;
+  }
+
   private importsOf(sf: ts.SourceFile): readonly ts.SourceFile[] {
-    const hit = this.next.get(sf);
+    let hit = this.next.get(sf);
+    // (`"sideEffects": false`: it is left out when nothing that is kept takes a value from it.)
+    if (!hit) this.next.set(sf, (hit = this.valuesOf(sf).filter((to) => this.hasEffects(to))));
+    return hit;
+  }
+  private readonly values = new Map<ts.SourceFile, readonly ts.SourceFile[]>();
+  /** What a file imports that is not only types. */
+  private valuesOf(sf: ts.SourceFile): readonly ts.SourceFile[] {
+    const hit = this.values.get(sf);
     if (hit) return hit;
     const { verbatimModuleSyntax, preserveValueImports } = this.a.program.getCompilerOptions();
     const keepsAll = !!verbatimModuleSyntax || !!preserveValueImports || /\.[cm]?jsx?$/.test(sf.fileName);
@@ -53,10 +68,9 @@ export class Loads {
       const names = ts.isImportDeclaration(st) ? namesOf(st) : ts.isImportEqualsDeclaration(st) ? [st.name] : undefined;
       const isType = ts.isImportDeclaration(st) ? !!st.importClause?.isTypeOnly : (st as ts.ExportDeclaration | ts.ImportEqualsDeclaration).isTypeOnly;
       if (isType || (names && !keepsAll && !names.some((n) => this.isUsed(n, sf)))) continue;
-      // (`"sideEffects": false`: it is left out when nothing that is kept takes a value from it.)
-      if (this.hasEffects(to)) out.push(to);
+      out.push(to);
     }
-    this.next.set(sf, out);
+    this.values.set(sf, out);
     return out;
   }
 
