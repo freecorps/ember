@@ -13,7 +13,7 @@
 // is judged by started.ts alone.
 import ts from "typescript";
 import { forEachDirect, inType, isAsync, isFnNode, isForOver, isNone, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
-import { dbTable, dbTables } from "./db-call.ts";
+import { dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 import { isMerge } from "./claims.ts";
 import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
@@ -2723,8 +2723,8 @@ export class Held {
       if (segs?.[0] === "ctx") {
         const [, x, y] = segs;
         if (x === "db" && y !== undefined && segs.length === 3) {
-          if (DB_READS.has(y)) for (const t of dbTables(this.a.checker, y, args) ?? ["*"]) out.reads.add(t);
-          else if (DB_WRITES.has(y)) write(this.tableOf(y, args));
+          if (DB_READS.has(y)) for (const t of this.tablesOf(y, args)) out.reads.add(t);
+          else if (DB_WRITES.has(y)) this.tablesOf(y, args).forEach(write);
         } else if (x === "db") out.reads.add("_system");
         else if (x === "storage") (y === "getUrl" || y === "getMetadata" ? out.reads : out.writes).add("_storage");
         else if (x === "scheduler") (y === "get" || y === "list" ? out.reads : out.writes).add("_scheduled_functions");
@@ -2812,9 +2812,9 @@ export class Held {
     if (ts.isObjectLiteralExpression(x)) return x.properties.some((p) => (ts.isPropertyAssignment(p) ? this.holdsCtx(p.initializer) : ts.isShorthandPropertyAssignment(p) ? !!this.a.ctxPath(p.name) : ts.isSpreadAssignment(p) ? this.holdsCtx(p.expression) : false));
     return false;
   }
-  /** The table of `ctx.db.<op>(...)`: named by its first argument, or by the type of the id. */
-  private tableOf(op: string, args: readonly ts.Expression[]): string {
-    return dbTable(this.a.checker, op, args) ?? "*";
+  /** Each table that `ctx.db.<op>(...)` may be of: named by its first argument, or by the type of the id. `*`: any. */
+  private tablesOf(op: string, args: readonly ts.Expression[]): readonly string[] {
+    return dbTables(this.a.checker, op, args) ?? ["*"];
   }
 
   /** What each function does up to its first step, with what that starts, and past it (`laterFn`). */
@@ -2866,7 +2866,7 @@ export class Held {
           else {
             // A write that fires a trigger: it reads the row first, then writes it, then runs the trigger.
             const segs = this.a.ctxPath(n.expression)!;
-            if (segs[1] === "db" && segs.length === 3 && DB_WRITES.has(segs[2]!) && this.a.triggersOf(this.tableOf(segs[2]!, n.arguments)).length) merge(out, this.ofCall(n));
+            if (segs[1] === "db" && segs.length === 3 && DB_WRITES.has(segs[2]!) && this.tablesOf(segs[2]!, n.arguments).some((t) => this.a.triggersOf(t).length)) merge(out, this.ofCall(n));
           }
           for (const a of n.arguments) {
             if (!isFnNode(skipOuter(a))) for (const g of this.a.eachFns(a) ?? []) merge(out, this.laterFn(g));

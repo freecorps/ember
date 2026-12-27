@@ -14,7 +14,7 @@
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, isGiven as isThere, keyOf, LOGICAL, outerOf, skipOuter, usesArguments, writeOf, paramsOf } from "./analyze.ts";
-import { dbArgs, dbTable, dbTables } from "./db-call.ts";
+import { dbArgs, dbTables } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { claimOf } from "./claims.ts";
 import { Knots } from "./knots.ts";
@@ -1836,7 +1836,7 @@ export class Database {
     if (!ts.isCallExpression(n)) return false;
     const segs = this.a.ctxPath(n.expression);
     const isWrite = segs?.[1] === "db" && segs.length === 3 && !READS.has(segs[2]!);
-    return (this.a.isSyncCtxCall(n) && !(isWrite && this.a.triggersOf(this.tableOf(n)).length)) || this.a.isQueryTerminal(n);
+    return (this.a.isSyncCtxCall(n) && !(isWrite && this.tablesOf(n).some((t) => this.a.triggersOf(t).length))) || this.a.isQueryTerminal(n);
   }
   /** Two writes that wait for each other's triggers, and are given nothing that these change. */
   takeTurns(x: ts.Expression, y: ts.Expression): boolean {
@@ -1853,7 +1853,7 @@ export class Database {
     const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
     if (!ts.isCallExpression(x)) return undefined;
     const segs = this.a.ctxPath(x.expression);
-    if (segs) return segs[1] === "db" && segs.length === 3 && !READS.has(segs[2]!) && this.a.hasTriggers(this.tableOf(x)) ? x.arguments : undefined;
+    if (segs) return segs[1] === "db" && segs.length === 3 && !READS.has(segs[2]!) && this.tablesOf(x).every((t) => this.a.hasTriggers(t)) ? x.arguments : undefined;
     const callee = skipOuter(x.expression);
     const each = ts.isPropertyAccessExpression(callee) && callee.name.text === "map" && x.arguments.length === 1 ? skipOuter(x.arguments[0]!) : undefined;
     return each && ts.isArrowFunction(each) && !ts.isBlock(each.body) ? this.lockedWrite(ts.isAwaitExpression(each.body) ? each.body.expression : each.body) : undefined;
@@ -3574,16 +3574,15 @@ export class Database {
       if (member === "auth" || op === "normalizeId") return;
       if ((member === "db" || member === "innerDb") && op && segs.length === 3) {
         if (a.passesOn.has(x)) return; // (what `ctx.db.insert("logs", …)` asked for, which is counted there)
-        const t = this.tableOf(x as ts.CallExpression);
-        // (`ctx.db.get(mark.id)`, an id of one of several tables: it reads any of them.)
-        const each = t === ALL && READS.has(op) ? dbTables(a.checker, op, x.arguments ?? []) : undefined;
-        if (each) return each.forEach((y) => own.reads.add(y));
-        if (t === ALL) own.unknown ??= x;
-        if (READS.has(op)) return void own.reads.add(t);
-        own.writes.add(t);
-        if (op !== "insert") own.reads.add(t); // (which of two that write one row is the last)
+        // (`ctx.db.get(mark.id)`, `ctx.db.patch(mark.id, ...)`, an id of one of several tables: it reads any of them, and writes any.)
+        const each = this.tablesOf(x as ts.CallExpression);
+        if (each.includes(ALL)) own.unknown ??= x;
+        for (const t of each) {
+          if (!READS.has(op)) own.writes.add(t);
+          if (op !== "insert") own.reads.add(t); // (which of two that write one row is the last)
+        }
         // (`innerDb`, that a trigger has: the database without them.)
-        for (const f of member === "db" ? a.triggersOf(t) : []) f ? run(f) : all();
+        for (const f of READS.has(op) || member !== "db" ? [] : new Set(each.flatMap((t) => a.triggersOf(t)))) f ? run(f) : all();
       } else if (member === "db") own.reads.add("_system");
       else if ((member === "scheduler" || member === "storage") && op) (ASKS.has(op) ? own.reads : own.writes).add(`_${member}`);
       else if (member === "runQuery") own.reads.add(ALL);
@@ -4672,11 +4671,11 @@ export class Database {
     for (const t of made.reads) own.reads.add(t);
     own.runs.push(...made.runs);
   }
-  /** The table of `ctx.db.<op>(...)`: named by its first argument, or by the type of the id. */
-  tableOf(x: ts.CallExpression): string {
+  /** Each table that `ctx.db.<op>(...)` may be of: named by its first argument, or by the type of the id. `ALL`: any. */
+  private tablesOf(x: ts.CallExpression): readonly string[] {
     const segs = this.a.ctxPath(x.expression);
-    if (segs?.[1] !== "db" && segs?.[1] !== "innerDb") return ALL;
-    return dbTable(this.a.checker, segs[2]!, x.arguments) ?? ALL;
+    if (segs?.[1] !== "db" && segs?.[1] !== "innerDb") return [ALL];
+    return dbTables(this.a.checker, segs[2]!, x.arguments) ?? [ALL];
   }
 
   /** Whether the rest parameter `p` is only read, there and then, so that it has what it was given all along: each use of it is `p[i]` or `p.length`, read, `for (const x of p)`, or `f(...p)`. */
@@ -4748,8 +4747,8 @@ export class Database {
           const segs = this.a.ctxPath(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;
           if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !its(dbArgs(this.a.checker, op, n.arguments).id))) {
-            const table = this.tableOf(n);
-            if (isShared(new Set([table]), writes)) hits.set(by, { read: n, table, isWrite: !READS.has(op) });
+            const table = this.tablesOf(n).find((t) => isShared(new Set([t]), writes));
+            if (table !== undefined) hits.set(by, { read: n, table, isWrite: !READS.has(op) });
           } else if (!segs && !this.targets(n.expression) && !this.a.mayRun(n.expression)) hits.set(by, { read: n, table: [...writes][0]!, isWrite: false }); // (not seen: it may)
           else if (!segs) {
             const isGiven = !this.functionOf(n.expression) && !!this.a.handedTo(n.expression)?.length;
@@ -4940,9 +4939,9 @@ export class Database {
       if (own) return void all.push({ at: n, what: own.what });
       const segs = this.a.ctxPath(n.expression);
       if (segs?.[1] === "db" && segs.length === 3 && !READS.has(segs[2]!)) {
-        const t = this.tableOf(n);
-        if (segs[2] === "insert") all.push({ at: n, what: rowsOf(t) });
-        const by = this.a.triggersOf(t).filter((f) => !!f);
+        const each = this.tablesOf(n);
+        if (segs[2] === "insert") for (const t of each) all.push({ at: n, what: rowsOf(t) });
+        const by = [...new Set(each.flatMap((t) => this.a.triggersOf(t)))].filter((f) => !!f);
         if (by.length) all.push({ at: n, by });
       }
       if (segs) return;
