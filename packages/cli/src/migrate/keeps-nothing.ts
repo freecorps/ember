@@ -53,6 +53,19 @@ const KNOWN: readonly Known[] = [
 /** Whether what `module` made keeps nothing of what `method` of it is given (`undefined`: a method whose name is not known; "": it is called itself). */
 export const keepsNothing = (module: string, method: string | undefined): boolean => KNOWN.some((x) => x.of.test(module) && (!x.only || (method !== undefined && x.only.has(method))));
 
+/**
+ * Functions of packages that are known to keep what a call gives the function that they make, or its answer, by the last name or the
+ * module they go by: `once(f)`, `_.memoize(f)`, `pMemoize(f)`, the default of `lodash/debounce`. And a class: a `DataLoader` answers
+ * from the rows that it has loaded.
+ */
+const KEEPERS = /(^|[/.-])(once|onetime|once-fn|memo|mem|moize|debounce|throttle|memoize-one|createSelector|createSelectorCreator|DataLoader|dataloader)$|memoi[sz]/i;
+export const isKeeper = ({ module, name }: { module: string; name: string }): boolean => !/^(node:)?events$|^react$/.test(module) && KEEPERS.test(name === "default" || !name ? module : name);
+
+/** What gives a schema a value to answer with: `.catch([])`, `v.fallback(schema, {})`. */
+export const ANSWERS = names("_default catch _catch default defaulted exactOptional fallback nullable nullish optional undefinedable");
+/** Those of them whose value goes through the schema first, or is copied: an empty list or object of a schema of one is made anew. */
+export const ANSWERS_ANEW = names("_default default exactOptional nullable nullish optional undefinedable");
+
 /** Methods that ask an object for what is there: what put it there has an item of its own. */
 export const ASKED = names("get has includes is of peek");
 /** Methods that, waited for, say that what they are given goes elsewhere. (Not `load`, `fetch`, `run`, `wrap`: a loader has the same names.) */

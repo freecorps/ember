@@ -42,12 +42,6 @@ const REFUSED: Record<string, string> = {
   "a field of an enum, by a parameter": `enum Kind { A = "a" }\nconst kept = (of: any, to: string) => (of.last ??= to);\n${q("return [Kind.A, kept(Kind, b.title)];")}`,
   "a field of a namespace": `namespace Kinds { export const a = "a"; }\n${q("const own = Kinds as any; own.last ??= b.title; return [Kinds.a, own.last];")}`,
   // 3. An object that a package made.
-  "an object of a package, by a method whose result is used": `${PKG}const shelf = new Shelf();\n${q("const n = shelf.addAll([b]); return n;")}`,
-  "an object of a package, by one that loads": `${PKG}const shelf = new Shelf();\n${q("return await shelf.load(id, b.title);")}`,
-  "a part of an object of a package": `${PKG}const shelf = new Shelf();\n${q("return shelf.top.swap(b.title);")}`,
-  "an object of a package, in a function that is given it": `${PKG}const shelf = new Shelf();\nconst fill = (to: Shelf, x: unknown) => to.addAll([x]);\n${q("return fill(shelf, b);")}`,
-  "a method of an object of a package, by a name of its own": `${PKG}const { swap } = new Shelf().top;\n${q("return swap(b.title);")}`,
-  "what a package's object answers for all": `${PKG}const shelf = new Shelf();\n${q("const all = shelf.list(); all.push(b); return all.length;")}`,
   "a registry of schemas, which is no schema": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\nconst about = z.registry();\n${q("if (!about.has(Title)) about.add(Title, { title: b.title }); return about.get(Title)!.title;")}`,
   // 4. A function that a package made.
   "a function made by `once`": `${PKG}const title = once((x: Book) => x.title);\n${q("return title(b);")}`,
@@ -79,16 +73,75 @@ const REFUSED: Record<string, string> = {
   "a function made by `once`, of the global object": `${PKG}(globalThis as any).titleOf = once((x: Book) => x.title);\n${q("const { titleOf } = globalThis as any; return titleOf(b);")}`,
   "a method of an object of a package, bound to it": `${PKG}const shelf = new Shelf();\nconst add = shelf.addAll.bind(shelf);\n${q("return add([b]);")}`,
   "what a package answers by a method that asks": `${PKG}const shelf = new Shelf();\nshelf.set("books:0", { all: [] });\n${q("const at = shelf.get(id)!; at.all.push(b.title); return at.all.length;")}`,
+  // The same function, by another name of what makes it.
+  "a function made by `once`, which has another name": `${PKG}const keep = once;\nconst title = keep((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, taken out of the package": `import * as lib from "some-shelf";\nconst { once: keep } = lib;\nconst title = keep((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, of an object of the app": `${PKG}const util = { once };\nconst title = util.once((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, of an object of the app by a string": `${PKG}const util = { keep: once };\nconst title = util["keep"]((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, of a static field": `${PKG}class Util { static keep = once; }\nconst title = Util.keep((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, bound": `${PKG}const keep = once.bind(null);\nconst title = keep((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, which a function of the app is given": `${PKG}const make = (by: typeof once) => by((x: Book) => x.title);\nconst title = make(once);\n${q("return title(b);")}`,
+  "a function made by `once` of `require`": `declare const require: any;\nconst { once } = require("some-shelf");\nconst title = once((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by the module `lodash/once`": `import first from "lodash/once";\nconst title = first((x: Book) => x.title);\n${q("return title(b);")}`,
+  // The same function, called by something else than the app.
+  "a function made by `once`, given to `Array.from`": `${PKG}const title = once((x: Book) => x.title);\n${q("return Array.from([b], title);")}`,
+  "a function made by `once`, given to `replace`": `${PKG}const upper = once((s: string) => s.toUpperCase());\n${q("return b.title.replace(/^.*$/, upper);")}`,
+  "a function made by `once`, given to `JSON.stringify`": `${PKG}const only = once((_key: string, x: any) => x);\n${q("return JSON.stringify(b.title, only);")}`,
+  "a function made by `once`, of a type that may be undefined": `${PKG}const title: ((x: Book) => string) | undefined = once((x: Book) => x.title);\n${q("return title!(b);")}`,
+  "a function made by `once`, asked whether it is there": `${PKG}const title: ((x: Book) => string) | undefined = "a" + 1 ? once((x: Book) => x.title) : undefined;\n${q("return title?.(b);")}`,
+  "a function made by `once`, that a function of the app has": `${PKG}const make = (g: (x: Book) => string) => ({ of: (x: Book) => g(x) });\nconst title = make(once((x: Book) => x.title));\n${q("return title.of(b);")}`,
+  "a function made by `once`, in a schema": `import { z } from "zod";\n${PKG}const Title = z.string().transform(once((s: string) => s.toUpperCase()));\n${q("return Title.parse(b.title);")}`,
+  "a function made by `once`, in a schema that a function of the package is given": `import * as v from "valibot";\n${PKG}const Title = v.transform(once((s: string) => s.toUpperCase()));\n${q("return v.parse(Title, b.title);")}`,
+  "a function made by `once`, that is given what a getter answers": `${PKG}const at = { get now() { return Math.random(); } };\nconst first = once((n: number) => n);\n${q("return first(at.now);")}`,
+  // An object that a schema answers with for all.
+  "the list of a `catch`": `import { z } from "zod";\nconst Tags = z.object({ tags: z.array(z.string()).catch([]) });\n${q("const all = Tags.parse(b); all.tags.push(b.title); return all.tags.length;")}`,
+  "the list of a `catch`, sorted": `import { z } from "zod";\nconst Tags = z.object({ tags: z.array(z.string()).catch(["b", "c"]) });\n${q('const was = Tags.parse(b).tags.join(); Tags.parse(b).tags.reverse(); return was;')}`,
+  "the list of a `catch`, which has a name": `import { z } from "zod";\nconst none: string[] = [];\nconst Tags = z.object({ tags: z.array(z.string()).catch(() => none) });\n${q("const all = Tags.parse(b); all.tags.push(b.title); return all.tags.length;")}`,
+  "the list of a `default` that nothing reads again": `import { z } from "zod";\nconst Tags = z.any().default([]);\n${q("const all = Tags.parse(undefined); all.push(b.title); return all.length;")}`,
+  "the list in the object of a `default`": `import { z } from "zod";\nconst Tags = z.object({ tags: z.array(z.string()) }).default({ tags: [] });\n${q("const all = Tags.parse(undefined); all.tags.push(b.title); return all.tags.length;")}`,
+  "the list of a `fallback`": `import * as v from "valibot";\nconst Tags = v.object({ tags: v.fallback(v.array(), []) });\n${q("const all = v.parse(Tags, b); all.tags.push(b.title); return all.tags.length;")}`,
+  // A value of the module, by a name with no type.
+  "a set of the module, in a parameter with no type": `const seen = new Set<string>();\nfunction remember(to: any, x: string) { to.add(x); }\n${q("remember(seen, b.title); return seen.size;")}`,
+  "a list of the module, in a parameter with no type": `const seen: string[] = [];\nfunction remember(to: any, x: string) { to.push(x); }\n${q("remember(seen, b.title); return seen.length;")}`,
+  "a list in a list of the module, in a parameter with no type": `const all: string[][] = [[]];\nfunction remember(to: any, x: string) { to[0].push(x); }\n${q("remember(all, b.title); return all[0]!.length;")}`,
+  "a list in an object of the module that holds a set too, in a parameter with no type": `const last = { of: new Set<string>(), all: [] as string[] };\nfunction remember(to: any, x: string) { to.all.push(x); }\n${q("remember(last, b.title); return last.all.length;")}`,
+  "a list in a list in an object of the module, by the callback of a method with no type": `const last = { at: new Date(0), all: [[]] as string[][] };\nfunction remember(to: any, x: string) { to.all.forEach((of: any) => { of.push(x); }); }\n${q("remember(last, b.title); return last.all[0]!.length;")}`,
+  "a list in a list of the module, by the callback of a method with no type": `const all: string[][] = [[]];\nfunction remember(to: any, x: string) { to.forEach((of: any) => of.push(x)); }\n${q("remember(all, b.title); return all[0]!.length;")}`,
+  "a set of the module, by a cast": `const seen = new Set<string>();\n${q("(seen as any).add(b.title); return seen.size;")}`,
+  "a map in an object of the module, in a parameter with no type": `const last = { of: new Map<string, string>() };\nfunction remember(to: any, x: string) { to.of.set(x, x); }\n${q("remember(last, b.title); return last.of.size;")}`,
   // 5. A function that a builder puts in `ctx`: what cannot be frozen.
+  "a set of the module, given to a function of `ctx` as `any`": by("const seen = new Set<string>();", "{ mark: (to: any, x: string) => { to.add(x); } }", "ctx.mark(seen, b.title); return seen.size;"),
+  "a set of the module, in an object that a function of `ctx` is given as `any`": by("const seen = new Set<string>();", "{ mark: (x: any) => x.to.add(x.is) }", "ctx.mark({ to: seen, is: b.title }); return seen.size;"),
+  "a map of the module, in an object that a function of `ctx` takes apart": by("const seen = new Map<string, string>();", "{ mark: ({ to, is }: any) => { to.set(is, is); } }", "ctx.mark({ to: seen, is: b.title }); return seen.size;"),
+  "a set of the module, given to a function that has the place of one of Convex's": by("const seen = new Set<string>();", "{ meta: { mark: (to: Set<string>, x: string) => { to.add(x); } } }", "ctx.meta.mark(seen, b.title); return seen.size;"),
+  "a set of the module, given to a function that `ctx.db` has not in Convex": by("const seen = new Set<string>();", "{ db: Object.assign(Object.create(_.db), { mark: (to: Set<string>, x: string) => { to.add(x); } }) }", "ctx.db.mark(seen, b.title); return seen.size;", "ctx: any"),
   "a set of the module, given to a function of `ctx`": by("const seen = new Set<string>();", "{ mark: (to: Set<string>, x: string) => { to.add(x); } }", "ctx.mark(seen, b.title); return seen.size;"),
   "a set of the module, given to one that is taken out of `ctx`": by("const seen = new Set<string>();", "{ mark: (to: Set<string>, x: string) => { to.add(x); } }", "const { mark } = ctx; mark(seen, b.title); return seen.size;"),
   "a set of the module, given to a function of a part of `ctx`": by("const seen = new Set<string>();", "{ tools: { mark: (to: Set<string>, x: string) => { to.add(x); } } }", "ctx.tools.mark(seen, b.title); return seen.size;"),
   "a set of the module, given to a function of a `ctx` without a type": by("const seen = new Set<string>();", "{ mark: (to: Set<string>, x: string) => { to.add(x); } }", "ctx.mark(seen, b.title); return seen.size;", "ctx: any"),
   "an object of the module, in what a function of `ctx` is given": by("const last = { of: new Set<string>() };", "{ mark: (x: { to: { of: Set<string> }; is: string }) => { x.to.of.add(x.is); } }", "ctx.mark({ to: last, is: b.title }); return last.of.size;"),
 };
+/** Nothing says that the package keeps what it is given, or answers one object to all: it converts, with one item to look at. */
+const REVIEW: Record<string, string> = {
+  "an object of a package, by a method whose result is used": `${PKG}const shelf = new Shelf();\n${q("const n = shelf.addAll([b]); return n;")}`,
+  "an object of a package, by one that loads": `${PKG}const shelf = new Shelf();\n${q("return await shelf.load(id, b.title);")}`,
+  "a part of an object of a package": `${PKG}const shelf = new Shelf();\n${q("return shelf.top.swap(b.title);")}`,
+  "an object of a package, in a function that is given it": `${PKG}const shelf = new Shelf();\nconst fill = (to: Shelf, x: unknown) => to.addAll([x]);\n${q("return fill(shelf, b);")}`,
+  "a method of an object of a package, by a name of its own": `${PKG}const { swap } = new Shelf().top;\n${q("return swap(b.title);")}`,
+  "what a package's object answers for all": `${PKG}const shelf = new Shelf();\n${q("const all = shelf.list(); all.push(b); return all.length;")}`,
+  "a function of a package that is given something of the call": `import { limitTo } from "some-api";\nconst limit = limitTo(2);\n${q("return limit(() => b.title);")}`,
+  "a function of a package, given to `map`": `import { limitTo } from "some-api";\nconst limit = limitTo(2);\n${q("return [() => b.title].map(limit);")}`,
+  "an object of a package that is asked, and may fill it": `${PKG}const shelf = new Shelf();\n${q("return shelf.find(id, () => b.title);").replace("find", "get")}`,
+  "a function of a package, beside one that keeps nothing": `import { customAlphabet } from "nanoid";\nimport { limitTo } from "some-api";\nconst ALL = { code: customAlphabet("a", 4), limit: limitTo(2) };\n${q("const { limit } = ALL; return limit(() => b.title);")}`,
+  "an object of a package that is asked by a function": `${PKG}const shelf = new Shelf();\n${q("return shelf.of(() => b.title);")}`,
+  "what an object of a package answers, given something of the call": `${PKG}const shelf = new Shelf();\n${q("return shelf.part().addAll([b]);")}`,
+  "a number of a package": `import { Decimal } from "some-api";\nconst whole = new Decimal(100);\n${q("return [b.title, whole.mul(b.pages).toNumber()];")}`,
+  "a schema, by a method that puts it somewhere": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\nconst about = z.registry();\n${q("return !!Title.register(about, { title: b.title });")}`,
+};
 /** Plain data that a function of `ctx` changes: frozen, so the call that writes throws, and says so. */
 const THROWS: Record<string, string> = {
   "an object of the module, given to a function of `ctx` that is not followed": by("const last = { title: \"\" };", "{ mark: (to: { title: string }, x: string) => { to.title ||= x; } }", "ctx.mark(last, b.title); return last.title;", "ctx: any"),
+  "a list in a map of the module, in a parameter with no type": `const all = new Map<string, string[]>([["books:0", []]]);\nfunction remember(to: any, id: string, x: string) { to.get(id).push(x); return x; }\n${q("return remember(all, id, b.title);")}`,
 };
 /** Each of these answers from what its own call gave, in one isolate too. */
 const LEFT: Record<string, string> = {
@@ -105,22 +158,33 @@ const LEFT: Record<string, string> = {
   "a schema": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\n${q("return Title.parse({ title: b.title });")}`,
   "a schema, in a function that is given it": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\nconst check = (of: typeof Title, x: unknown) => of.parse(x);\n${q("return check(Title, { title: b.title });")}`,
   "a schema that the call makes of one of the module": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\n${q("return Title.extend({ [b.title]: z.string() }).parse({ title: b.title });")}`,
+  "a schema that answers with a text of its own": `import { z } from "zod";\nconst Tags = z.object({ title: z.string().catch("none"), tags: z.array(z.string()).default([]), more: z.array(z.string()).catch(() => []) });\n${q("const all = Tags.parse({}); all.tags.push(b.title); all.more.push(b.title); return all;")}`,
+  "a schema that has a list for all, which is only read": `import { z } from "zod";\nconst Tags = z.object({ tags: z.array(z.string()).catch([]) });\n${q("return [...Tags.parse(b).tags, b.title];")}`,
+  "a set and a list of the module that are read, in a parameter with no type": `const all = new Set(["a"]);\nconst list = ["a"];\nconst has = (of: any, in_: any, x: string) => of.has(x) || in_.includes(x) || in_.at(0);\n${q("return [b.title, has(all, list, b.title)];")}`,
+  "a function of a package that keeps nothing, in an object of the module": `import { customAlphabet } from "nanoid";\nconst ALL = { code: customAlphabet("a", 4) };\n${q("const { code } = ALL; return code(b.title.length);")}`,
+  "an object of a package that is filled as the module loads": `${PKG}const shelf = new Shelf();\nconst fill = (x: unknown) => shelf.addAll([x]);\nfill("a");\n${q("return [b.title, shelf.count(\"a\")];")}`,
+  "what the language has, by the global object": `const { structuredClone: copy } = globalThis;\n${q("return [copy({ title: b.title }), globalThis.JSON.stringify(b.title), globalThis.encodeURIComponent(b.title)];")}`,
+  "a parser whose types are in a package of their own": `import { TurndownService } from "turndown";\nconst service = new TurndownService();\n${q("return service.turndown(b.title);")}`,
   "an id drawn by a function of a package": `import { customAlphabet } from "nanoid";\nconst code = customAlphabet("a", 4);\n${q("return code(b.title.length);")}`,
   "a logger": `import { createLogger } from "some-log";\nconst log = createLogger();\n${q("log.info(b.title); return b.title;")}`,
   "a value of the module, given to a function of `ctx` that reads it": by('const last = { title: "x" };', "{ is: (of: { title: string }, x: string) => of.title === x }", "return [ctx.is(last, b.title), b.title];"),
 };
 /** The types of the packages, where an app has them. */
 const TYPES: Record<string, string> = {
-  "some-shelf/index": `export declare class Shelf { addAll(all: unknown[]): number; load(k: string, x: string): Promise<string>; count(k: string): number; has(k: string): boolean; get(k: string): { all: string[] } | undefined; set(k: string, x: { all: string[] }): void; list(): unknown[]; top: { swap(x: string): string } }
+  "some-shelf/index": `export declare class Shelf { addAll(all: unknown[]): number; part(): Shelf; of(f: () => unknown): unknown; load(k: string, x: string): Promise<string>; count(k: string): number; has(k: string): boolean; get(k: string, make?: () => unknown): { all: string[] } | undefined; set(k: string, x: { all: string[] }): void; list(): unknown[]; top: { swap(x: string): string } }
 type Fn = <A extends unknown[], R>(f: (...a: A) => R) => (...a: A) => R;
 export declare const once: Fn;
 export declare const memoize: <A extends unknown[], R>(f: (...a: A) => R) => ((...a: A) => R) & { cache: Map<unknown, R> };
 export declare function upper(s: string): string;
 declare const lib: { once: Fn }; export default lib;`,
   "some-log/index": "export declare function createLogger(): { info(x: string): void };",
-  "zod/index": `export interface Schema { parse(x: unknown): { title: string }; extend(s: unknown): Schema }
+  "zod/index": `export interface Schema<T = any> { parse(x: unknown): T; extend(s: unknown): Schema; transform(f: (x: any) => any): Schema; catch(x: unknown): Schema<T>; default(x: unknown): Schema<T>; register(in_: Registry, about: { title: string }): Schema<T> }
 export interface Registry { has(of: Schema): boolean; get(of: Schema): { title: string } | undefined; add(of: Schema, about: { title: string }): Registry }
-export declare const z: { object(s: unknown): Schema; string(): unknown; registry(): Registry };`,
+export declare const z: { object(s: unknown): Schema<{ title: string; tags: string[]; more: string[] }>; string(): Schema<string>; array(of: unknown): Schema<string[]>; any(): Schema; registry(): Registry };`,
+  "valibot/index": "interface S { type: string } export declare const object: (x: unknown) => S; export declare const array: () => S; export declare const transform: (f: (x: any) => unknown) => S; export declare const fallback: (of: S, x: unknown) => S; export declare const parse: (of: S, x: unknown) => { tags: string[] };",
+  "lodash/once": "export default function once<A extends unknown[], R>(f: (...a: A) => R): (...a: A) => R;",
+  "@types/turndown/index": "export declare class TurndownService { turndown(x: string): string }",
+  "some-api/index": "export declare class Decimal { constructor(n: number); mul(n: number): Decimal; toNumber(): number } export declare function limitTo(n: number): (<R>(f: () => R) => R) & { active: number }",
   "nanoid/index": "export declare function customAlphabet(from: string, size: number): (size?: number) => string;",
   "convex-helpers/server/customFunctions": "export declare function customCtx<O>(f: (ctx: any) => Promise<O>): { of: O };\nexport declare function customQuery<O>(base: unknown, by: { of: O }): (def: { args: unknown; handler: (ctx: { db: unknown; auth: unknown } & O, args: any) => unknown }) => unknown;",
 };
@@ -143,12 +207,26 @@ const PACKAGES = () => {
     async load(k: string, x: string) { return this.by.get(k) ?? (this.by.set(k, x), x); }
     count(k: string) { return k.length; }
     at = new Map<string, unknown>();
-    get(k: string) { return this.at.get(k); }
+    get(k: string, make?: Fn) { return this.at.get(k) ?? (make && (this.at.set(k, make()), this.at.get(k))); }
     set(k: string, x: unknown) { this.at.set(k, x); }
+    part() { return this; }
+    of(f: Fn) { return f(); }
     has(k: string) { return this.by.has(k); }
     list() { return this.all; }
   }
-  const schema = (): object => ({ parse: (x: unknown) => x, extend: schema });
+  /** A schema: `read` gives what it makes of a value, or `undefined` where it is not one. (`default`: a list goes through the schema, as in zod 3; an object is the one that is there but for its first level, as in zod 4.) */
+  const schema = (read: Fn): Record<string, Fn> => ({
+    parse: read,
+    extend: () => schema((x) => x),
+    transform: (f: Fn) => schema((x) => f(read(x))),
+    catch: (of: unknown) => schema((x) => read(x) ?? (typeof of === "function" ? of() : of)),
+    default: (of: object) => schema((x) => (x !== undefined ? read(x) : Array.isArray(of) ? read(of) : of)),
+    register: () => schema(read),
+  });
+  const list = (x: unknown) => (Array.isArray(x) ? [...x] : undefined);
+  const fields = (all: Record<string, { parse: Fn }>) => (x: any) => x && Object.fromEntries(Object.entries(all).map(([k, of]) => [k, of.parse(x[k])]));
+  const text = (x: unknown) => (typeof x === "string" ? x : undefined);
+  const registry = () => { const all = new Map(); return { has: (of: unknown) => all.has(of), get: (of: unknown) => all.get(of), add: (of: unknown, about: unknown) => all.set(of, about) }; };
   const base = Object.assign((def: unknown) => def, {
     use: (mw: Fn) => (def: { handler: Fn }) => ({ handler: (ctx: object, args: unknown) => def.handler({ ...ctx, ...mw(ctx).ctx }, args) }),
   });
@@ -156,7 +234,11 @@ const PACKAGES = () => {
     "./_generated/server": { query: base, action: base },
     "some-shelf": { once, memoize, Shelf, upper: (s: string) => s.toUpperCase(), default: { once } },
     "some-log": { createLogger: () => ({ info: () => undefined }) },
-    zod: { z: { object: schema, string: () => 0, registry: () => { const all = new Map(); return { has: (of: unknown) => all.has(of), get: (of: unknown) => all.get(of), add: (of: unknown, about: unknown) => all.set(of, about) }; } } },
+    zod: { z: { object: (all: never) => schema(fields(all)), string: () => schema(text), array: () => schema(list), any: () => schema((x) => x), registry } },
+    valibot: { object: (all: never) => schema(fields(all)), array: () => schema(list), transform: (f: Fn) => schema(f), fallback: (of: { catch: Fn }, x: unknown) => of.catch(x), parse: (of: { parse: Fn }, x: unknown) => of.parse(x) },
+    "lodash/once": { default: once },
+    turndown: { TurndownService: class { turndown(x: string) { return x; } } },
+    "some-api": { limitTo: () => (f: Fn) => f(), Decimal: class { n: number; constructor(n: number) { this.n = n; } mul(n: number) { return { toNumber: () => this.n * n }; } } },
     nanoid: { customAlphabet: (from: string) => (n: number) => from.repeat(n) },
     "convex-helpers/server/customFunctions": { customCtx: (f: Fn) => f, customQuery: (_: unknown, f: Fn) => (def: { handler: Fn }) => ({ handler: async (ctx: object, args: unknown) => def.handler({ ...ctx, ...(await f(ctx)) }, args) }) },
   };
@@ -167,7 +249,7 @@ const args = { id: "books:0" };
 /** The module, loaded once: every call of it is in one isolate. */
 const isolate = (source: string) => load(source, "f", PACKAGES());
 const files = (kind: string, all: Record<string, string>) => Object.values(all).map((src, i) => [`${kind}${i}.ts`, HEAD + src] as const);
-const APP = Object.fromEntries([...files("refused", REFUSED), ...files("throws", THROWS), ...files("left", LEFT)]);
+const APP = Object.fromEntries([...files("refused", REFUSED), ...files("review", REVIEW), ...files("throws", THROWS), ...files("left", LEFT)]);
 const typed = Object.fromEntries(Object.entries(TYPES).map(([k, text]) => [`../node_modules/${k}.d.ts`, text]));
 
 describe.each([["with the types of the packages", typed], ["with none of them installed", {}]] as const)("kept between two calls, %s", (_, types) => {
@@ -187,11 +269,19 @@ describe.each([["with the types of the packages", typed], ["with none of them in
     expect(r.outputs[file] ?? APP[file]).toContain("handler: async (ctx");
   });
 
+  it.each(Object.keys(REVIEW).map((k, i) => [k, `review${i}.ts`] as const))("to look at: %s", (name, file) => {
+    // (What the app writes besides may keep a function as it was.)
+    if (!name.endsWith("loads")) expect(items(file)).toEqual([]);
+    expect(items(file).map((x) => x.code)).not.toContain("module-state");
+    expect(r.findings.filter((x) => x.file === file && x.severity === "review").map((x) => x.code)).toEqual(["package-state"]);
+    if (!name.endsWith("loads")) expect(r.outputs[file]).toContain("handler: (ctx");
+  });
+
   it.each(Object.keys(THROWS).map((k, i) => [k, `throws${i}.ts`] as const))("frozen: %s", async (_, file) => {
     expect(items(file)).toEqual([]);
     const run = isolate(r.outputs[file]!);
     const all: Outcome[] = [runEmber(run, args, FIRST), runEmber(run, args, SECOND)];
-    for (const x of all) expect(x.error).toMatch(/Cannot assign to read only property/);
+    for (const x of all) expect(x.error).toMatch(/Cannot assign to read only property|object is not extensible/);
     expect((await runConvex(isolate(APP[file]!), args, SECOND)).value).toBe("the second's");
   });
 
@@ -206,32 +296,90 @@ describe.each([["with the types of the packages", typed], ["with none of them in
 });
 
 describe("what a package made, by its name", () => {
-  const states = (file: string) => migrateFiles({ "a.ts": HEAD + file }).findings.filter((x) => x.code === "module-state").map((x) => x.message);
-  it("the item says that the package may keep what it is given, and names the call", () => {
-    expect(states(`${PKG}const title = once((x: Book) => x.title);\n${q("return title(b);")}`)).toEqual([expect.stringMatching(/^`title` outlives a call: .* `title\(b\)` \(a\.ts:6\) gives it something of a call, which the package may keep, and answer to a later one\. Make it inside the function/)]);
+  const of = (files: Record<string, string>) => migrateFiles(files).findings.filter((x) => x.code === "module-state" || x.code === "package-state");
+  const states = (file: string) => of({ "a.ts": HEAD + file });
+  const codes = (file: string) => states(file).map((x) => `${x.severity} ${x.code}`);
+  const [KEPT, MAY] = [["manual module-state"], ["review package-state"]];
+  it("the item says whether the package is known to keep what it is given, and names the call", () => {
+    expect(states(`${PKG}const title = once((x: Book) => x.title);\n${q("return title(b);")}`).map((x) => x.message)).toEqual([expect.stringMatching(/^`title` outlives a call: .* `title\(b\)` \(a\.ts:6\) gives it something of a call, which the package keeps, and may answer to a later one\. Make it inside the function/)]);
+    expect(states(`${PKG}const shelf = new Shelf();\n${q("return shelf.addAll([b]) + shelf.addAll([1]);")}`).map((x) => x.message)).toEqual([expect.stringMatching(/^`shelf` is made by a package as the module loads, and `shelf\.addAll\(\[b\]\)` \(a\.ts:6\) gives it something of a call, .* look in the package whether it keeps what it is given/)]);
   });
   it("one that a module exports as its default, without a name", () => {
-    const of = (made: string, use: string) => migrateFiles({ "kept.ts": `${PKG}export default ${made};\n`, "a.ts": `import kept from "./kept";\n${HEAD}${q(use)}` }).findings.filter((x) => x.code === "module-state").map((x) => x.file);
-    expect(of("new Shelf()", "return kept.addAll([b]);")).toEqual(["kept.ts"]);
-    expect(of("once((x: any) => x.title)", "return kept(b);")).toEqual(["kept.ts"]);
-    expect(of("new Shelf()", 'return [b.title, kept.count("a")];')).toEqual([]);
+    const by = (made: string, use: string) => of({ "kept.ts": `${PKG}export default ${made};\n`, "a.ts": `import kept from "./kept";\n${HEAD}${q(use)}` }).map((x) => `${x.severity} ${x.code} ${x.file}`);
+    expect(by("new Shelf()", "return kept.addAll([b]);")).toEqual(["review package-state kept.ts"]);
+    expect(by("new Shelf()", 'kept.set("a", { all: [b.title] }); return 1;')).toEqual(["manual module-state kept.ts"]);
+    expect(by("once((x: any) => x.title)", "return kept(b);")).toEqual(["manual module-state kept.ts"]);
+    expect(by("new Shelf()", 'return [b.title, kept.count("a")];')).toEqual([]);
+  });
+  it.each([
+    ["an object of another module", 'import { once } from "some-shelf";\nexport const util = { once };\n', "{ util }", "util.once"],
+    ["the default of another module", 'import { once } from "some-shelf";\nexport default { once };\n', "util", "util.once"],
+    ["a constant of another module", 'import { once } from "some-shelf";\nexport const keep = once;\n', "{ keep }", "keep"],
+    ["a constant of another module, by its namespace", 'import { once } from "some-shelf";\nexport const keep = once;\n', "* as util", "util.keep"],
+    ["a name that another module exports again", 'export { once as keep } from "some-shelf";\n', "{ keep }", "keep"],
+    ["a name of all that another module exports again", 'export * from "some-shelf";\n', "{ once }", "once"],
+  ])("a function made by `once`: %s", (_, util, names, keep) => {
+    for (const more of [typed, {}]) {
+      const all = of({ ...more, "util.ts": util, "a.ts": `import ${names} from "./util";\n${HEAD}const title = ${keep}((x: Book) => x.title);\n${q("return title(b);")}` });
+      expect(all.filter((x) => x.file === "a.ts").map((x) => x.severity)).toEqual(["manual"]);
+    }
   });
   it("a client that is waited for is left alone in a part of it, and by a method that says that it sends", () => {
     const act = (body: string) => `import { Api } from "some-api";\nconst api = new Api("key");\nexport const g = action({ args: {}, handler: async (_ctx: any, { id }: any) => { ${body} } });\n`;
-    for (const body of ["await api.users.create({ id });", "await api.send({ id });", "return await api.request(id);", "await api.users.of(id).update({ id });"]) expect(states(act(body)), body).toEqual([]);
-    for (const body of ["await api.load(id);", "return await api.wrap(id, () => id);", "return api.users.sign(id);"]) expect(states(act(body)), body).toHaveLength(1);
+    for (const body of ["await api.users.create({ id });", "await api.send({ id });", "return await api.request(id);", "await api.users.of(id).update({ id });"]) expect(codes(act(body)), body).toEqual([]);
+    for (const body of ["await api.load(id);", "return await api.wrap(id, () => id);", "return api.users.sign(id);"]) expect(codes(act(body)), body).toEqual(MAY);
+    // (An object of the app that holds one is no part of a client; and of a chain it is the last call that is waited for.)
+    const types = { "../node_modules/some-api/index.d.ts": "export declare class Api { constructor(key?: string); load(x: string): Promise<string> }" };
+    expect(of({ ...types, "a.ts": HEAD + act("await all.api.load(id);").replace(");\n", ");\nconst all = { api: new Api() };\n") }).map((x) => `${x.severity} ${x.code}`)).toEqual(MAY);
+    expect(codes(act("await api.with([1]).load(id);"))).toEqual(MAY);
   });
   it("one that sends is waited for by whoever it is given back to, unless its type says that it gives its answer at once", () => {
     const types = { "../node_modules/some-post/index.d.ts": "export declare class Post { send(x: unknown): string; mail: { send(x: unknown): Promise<string> } }" };
-    const of = (body: string, more: Record<string, string>) => migrateFiles({ ...more, "a.ts": `import { Post } from "some-post";\nconst post = new Post();\nexport const hooks = { go: ${body} };\n` }).findings.filter((x) => x.code === "module-state");
-    for (const body of ["(x: string) => post.mail.send(x)", "(x: string) => { return post.mail.send(x); }", "() => post.mail.send(0)"]) for (const more of [types, {}]) expect(of(body, more), body).toEqual([]);
-    expect(of("(x: string) => post.send(x)", {})).toEqual([]);
-    expect(of("(x: string) => post.send(x)", types)).toHaveLength(1);
-    for (const more of [types, {}]) for (const body of ["(x: string) => post.query(x)", "(x: string) => { const all = post.send(x) as any; all.push(x); }"]) expect(of(body, more), body).toHaveLength(1);
+    const by = (body: string, more: Record<string, string>) => of({ ...more, "a.ts": `import { Post } from "some-post";\nconst post = new Post();\nexport const hooks = { go: ${body} };\n` }).map((x) => `${x.severity} ${x.code}`);
+    for (const body of ["(x: string) => post.mail.send(x)", "(x: string) => { return post.mail.send(x); }", "() => post.mail.send(0)"]) for (const more of [types, {}]) expect(by(body, more), body).toEqual([]);
+    expect(by("(x: string) => post.send(x)", {})).toEqual([]);
+    expect(by("(x: string) => post.send(x)", types)).toEqual(MAY);
+    for (const more of [types, {}]) for (const body of ["(x: string) => post.query(x)", "(x: string) => { const all = post.send(x) as any; all.push(x); }"]) expect(by(body, more), body).toEqual(MAY);
   });
   it("only the methods that are known of a package: a request's signature is checked, and nothing else is asked at once", () => {
     const act = (body: string) => `import { Stripe } from "stripe";\nconst stripe = new Stripe("key");\nexport const g = action({ args: {}, handler: async (_ctx: any, { id }: any) => { ${body} } });\n`;
-    expect(states(act('return stripe.webhooks.constructEvent(id, "a", "b").id;'))).toEqual([]);
-    expect(states(act("return stripe.webhooks.remember(id);"))).toHaveLength(1);
+    expect(codes(act('return stripe.webhooks.constructEvent(id, "a", "b").id;'))).toEqual([]);
+    expect(codes(act("return stripe.webhooks.remember(id);"))).toEqual(MAY);
+    expect(codes(act("stripe.webhooks.remember(id);"))).toEqual(KEPT);
+  });
+  it("a part of an object goes by the package that its type is of", () => {
+    const types = { "../node_modules/markdown-it/index.d.ts": "export default class MarkdownIt { render(x: string): string; remember(x: string): string }", "../node_modules/some-kit/index.d.ts": 'import MarkdownIt from "markdown-it"; export declare class Kit { md: MarkdownIt }' };
+    const by = (use: string) => of({ ...types, "a.ts": `import { Kit } from "some-kit";\n${HEAD}const kit = new Kit();\n${q(use)}` }).map((x) => `${x.severity} ${x.code}`);
+    expect(by("return kit.md.render(b.title);")).toEqual([]);
+    expect(by("return kit.md.remember(b.title);")).toEqual(MAY);
+  });
+  it("what is the language's has the item of the name that it is given, and no other for the global object", () => {
+    const by = (from: string) => states(`const { crypto: platform } = ${from};\n${q("return [b.title, platform.getRandomValues(new Uint8Array(1))];")}`).map((x) => x.message.split(" ")[0]);
+    expect(by("globalThis")).toEqual(["`platform`"]);
+  });
+  it("a field of a function that only a test sets", () => {
+    const test = 'import { setLast } from "./a";\nit("runs", () => setLast("x"));\n';
+    const by = (more: Record<string, string>) => of({ ...more, "a.ts": `${HEAD}const label = () => "x";\nexport function setLast(x: string) { (label as any).last = x; }\n${q("return [b.title, (label as any).last];")}` }).map((x) => `${x.severity} ${x.code}`);
+    expect(by({ "a.test.ts": test })).toEqual([]);
+    expect(by({ "more.ts": test })).toEqual(KEPT);
+  });
+  it.each([
+    ["a client that is asked by a method of its own", 'import { Search } from "some-clients";\nconst web = new Search("key");\n', "const all = await web.search(id); return all.results;"],
+    ["a model that is called by a method of its own", 'import { Chat } from "some-clients";\nconst chat = new Chat();\n', "return (await chat.invoke(id)).text;"],
+    ["a function that runs so many at a time", 'import pLimit from "p-limit";\nconst limit = pLimit(3);\n', "return await Promise.all([id].map((x: string) => limit(() => fetch(x))));"],
+    ["a number that is reckoned with", 'import Decimal from "decimal.js";\nconst whole = new Decimal(100);\n', "return whole.mul(id.length).toNumber();"],
+    ["a hook of an auth package, given by a function that has `ctx`", 'import { authHook, betterAuth } from "better-auth";\nconst before = authHook(async (c) => c);\nexport const createAuthOptions = (ctx: QueryCtx) => ({ hooks: { before }, more: ctx });\nexport const createAuth = (ctx: QueryCtx) => betterAuth(createAuthOptions(ctx));\n', "return createAuth(ctx).api;"],
+    ["a handler of an auth package, given the context of a request", 'import { authHook } from "better-auth";\nconst before = authHook(async (c) => c);\nexport const plugin = () => ({ handler: async (authCtx: unknown) => await before(authCtx) });\n', "return id;"],
+  ])("at most one item to look at, and it converts: %s", (_, made, body) => {
+    const types = {
+      "../node_modules/some-clients/index.d.ts": "export declare class Search { constructor(key: string); search(x: string): Promise<{ results: string[] }> } export declare class Chat { invoke(x: string): Promise<{ text: string }> }",
+      "../node_modules/p-limit/index.d.ts": "export default function pLimit(n: number): (<R>(f: () => Promise<R>) => Promise<R>) & { activeCount: number };",
+      "../node_modules/decimal.js/index.d.ts": "export default class Decimal { constructor(n: number); mul(n: number): Decimal; toNumber(): number }",
+      "../node_modules/better-auth/index.d.ts": "export declare function betterAuth(of: unknown): { api: unknown }; export declare function authHook(f: (ctx: unknown) => Promise<unknown>): (ctx: unknown) => Promise<unknown>;",
+    };
+    const src = `${made}${HEAD}export const g = action({ args: {}, handler: async (ctx: any, { id }: any) => { ${body} } });\n`;
+    const r = migrateFiles({ ...types, "a.ts": src });
+    expect(r.findings.filter((x) => x.severity === "manual")).toEqual([]);
+    expect(["", "package-state"]).toContain(r.findings.filter((x) => /-state$/.test(x.code)).map((x) => x.code).join());
   });
 });
