@@ -1197,7 +1197,9 @@ export class ModuleState {
     if (!f && !isLoad && !own && ts.isCallExpression(p) && p.arguments.length === 1 && !!a.importOf(callee) && !this.isApps(callee) && !this.isConvex(callee) && this.isMadeByPackage(x)) return to("");
     // (`v.parse(Title, row)`: what a package's function does with it is what a method of it would.)
     if (!f && !isLoad && !own && h.made !== undefined && !this.isConvex(callee)) {
-      if (h.keeps && !p.arguments!.every((y) => y === x || this.isOfModule(y))) return this.gives(q, p);
+      const isOfCall = !p.arguments!.every((y) => y === x || this.isOfModule(y));
+      if (h.keeps && isOfCall) return this.gives(q, p);
+      if (isOfCall && this.isAny(x) && !keepsNothing(h.made, "")) q.may ??= p; // (it may be a function, which is called there)
       if (h.isShared) return to("");
     }
     if (!f) return (isLoad && !this.isApps(callee)) || (this.isConvex(callee) && !isGivenToo) || h.made !== undefined || this.isPackagesAt(x, own) ? undefined : this.refuse(q, p);

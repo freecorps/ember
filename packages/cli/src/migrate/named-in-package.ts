@@ -58,7 +58,7 @@ export function namedInPackage(a: Analysis, e: ts.Expression, isOne: (x: InPacka
       if (isLoad) return ofModule(x.arguments[0], "");
       return of(ts.isPropertyAccessExpression(callee) && callee.name.text === "bind" ? callee.expression : callee); // (`lib.of(1).once`)
     }
-    if (ts.isPropertyAccessExpression(x)) return member(x.expression, x.name.text) ?? ofSymbol(a.symbolOf(x.name));
+    if (ts.isPropertyAccessExpression(x)) return member(x.expression, x.name.text);
     if (ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression)) return member(x.expression, x.argumentExpression.text);
     return ts.isIdentifier(x) ? ofSymbol(a.symbolOf(x)) : undefined;
   };
