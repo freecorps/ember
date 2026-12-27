@@ -51,7 +51,8 @@ import { isAPIError } from "better-auth/api";
 import { getAuthTables, getWithHooks } from "better-auth/db";
 import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransaction } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
+import { endedSessions } from "./active-org.ts";
+import { askedOf, checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
 import { addressWhere, asStored, oneRow, onlyOne } from "./command-members.ts";
 import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
@@ -331,6 +332,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     for (const ddl of SEEN_DDL) sql.exec(ddl);
     ready = true;
   };
+  const ended = (org: string) => endedSessions(sql, org);
   const seenGet = (source: string, id: string): { stored: Stored; rr: number; print?: Print } | null => {
     const r = sql.exec(`SELECT "result", "rr" FROM "_ember_auth_cmd_seen" WHERE "source" = ? AND "id" = ?`, source, id).toArray()[0];
     if (!r) return null;
@@ -584,8 +586,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       if (!created) throw refusedBy("create");
       return written(data, created);
     }
-    const asked = whereToDb(ctx.options, c.model, c.where);
-    const own = await ownRows(a, db, c);
+    const asked = askedOf(a, c, whereToDb(ctx.options, c.model, c.where));
+    const own = await ownRows(a, db, c, asked, ended);
     // The command's clauses first: at N > 1 the router routes by the placement field, or else by the id, and by the first
     // clause on that field, which is then the command's own: this shard's.
     const where = own && [...asked, ...own];
@@ -797,7 +799,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       throw new Permanent("CommandNotRoutable", `with more than one Auth shard a ${q.model} row is named by its id`);
     }
     const db = ctx.adapter;
-    const own = await ownRows(a, db, c);
+    const own = await ownRows(a, db, c, asked, ended);
     const none = q.op === "count" ? 0 : q.op === "findMany" ? [] : null;
     if (!own) return none;
     // The source's clause first: the router goes by the first clause on a field, and this one always names the shard.

@@ -38,7 +38,7 @@ export default defineAuth({
 // in a function
 const me = ctx.auth.getUserIdentity();   // { subject, ... } or null (in actions: await it)
 const user = ctx.auth.require();         // throws Unauthenticated when signed out
-// a function keyed by the active organization: shard: { org: fromAuth("org") }
+// a function keyed by the active organization: shard: { org: fromAuth("org") } (routing: check membership in the shard)
 // a mutation that rechecks the live session: mutation({ sensitive: true, ... })
 ```
 
@@ -714,8 +714,18 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   A tab that stays open renews its JWT every `jwtTtl` (5 minutes by default), and each time is one such request.
   Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
   `org` shard, or `ember: { prewarm: false }` to turn it off.
-- A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
-  loss of access use `revokeSockets` or a membership check in the shard.
+- **`fromAuth("org")` is routing, not a proof of membership.** It takes the caller to the organization that was active
+  when their token was made. Somebody who is removed loses the active organization on all their sessions, so what is
+  made from the session after that has no `org`. What was made before still has it: a token until it expires (5 minutes by
+  default), and a request with cookies only while the cookie cache holds the session (`session_data`, 5 minutes by default).
+  With `ember.refresh` mode `"worker"` one more token with it can be made for up to `feedMaxAge` + 1 s (11 s by default).
+  In a function that only members may use, read the caller's `auth:member` row, as `rename` does above; to end their
+  access at once, use `revokeSockets`.
+- **To sign out somebody the organization's shard has just removed**, name their sessions by `userId`
+  (`ctx.authCommands.session.deleteMany`): it ends those that had the organization active, also after the member's row is
+  gone. Code outside that shard which looks for sessions by `activeOrganizationId` after a removal finds none.
+- **After `ember restore` of an organization's shard**, its `auth:*` rows are those of the bookmark until the `Auth` object
+  has sent them again, normally moments later. The command waits for them, and warns when they did not come.
 - **How long a revocation holds.** A shard that was told of one (`auth/revoke`, `revokeSockets`) refuses the tokens issued
   before it for `ember.jwtTtl` and a minute more, 10 minutes at least and 24 hours at most, so an older JWT is not good
   again before it ends. Your own `forMs` in `revokeSockets` goes first: give at least `jwtTtl`. Keep `jwtTtl` to minutes;

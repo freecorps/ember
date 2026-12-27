@@ -219,7 +219,7 @@ Completeness by writer (Better Auth 1.7.28 and Ember):
 | `Shard.revokeSockets` | no Auth DO write | — (§5) |
 | API-key enable, disable, delete | no grant is ever issued for a key (§2.2, R8) | — |
 
-An organization removal behaves as today: Better Auth clears `activeOrganizationId` only when you leave yourself (`BA:plugins/organization/routes/crud-members.mjs:221`), and both paths mint the same `org` claim.
+When a membership ends, a trigger clears `activeOrganizationId` on that person's sessions (`src/active-org.ts`; Better Auth does so only when you leave yourself, `BA:plugins/organization/routes/crud-members.mjs:221`). That is an update of the session, so its grants end as with any other, and both paths mint a token without `org`: the Worker's from the moment it sees the change, up to `feedMaxAge` + 1 s later (§3.5).
 
 ### 3.2 Safe point, epoch, and who serves the mode
 

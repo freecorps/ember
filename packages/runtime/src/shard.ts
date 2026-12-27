@@ -11,6 +11,7 @@ import {
   sendableError,
   argsKey,
   kindReceivesReplicated,
+  forgetReplicas,
   readReplicaStatus,
   replicaTablesOf,
   replicatedGroupOf,
@@ -102,7 +103,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { heldBack, renewalTime, TokenChecks, within, type Asker, type Checked } from "./token-checks.ts";
+import { heldBack, renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -194,7 +195,8 @@ import { CMD_KEYS_PAIR, cmdBackoff, cmdCallFailed, cmdFailedLine, cmdKeysAt, cmd
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditAlso, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBehind, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionForget, sessionHead, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
-import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
+import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreCopies, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
+import { settled, within } from "./slow-sends.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -217,6 +219,10 @@ const PUSH_ROWS_PAGE = 10_000;
 const REFUSED_ALARM_MS = 5 * 60_000;
 /** How long `restoreFinish` waits for the index buckets to hear of the restore; the alarm goes on with the rest. */
 const RESTORE_OPENINGS_MS = 10_000;
+/** How long `restoreCopies` waits for the sources of this shard's copies; they arrive later all the same. */
+const RESTORE_COPIES_MS = 10_000;
+/** A replica source that has not answered `replicaResync` by then is asked again later. */
+const COPIES_CALL_MS = 10_000;
 /** A shard whose entries may be wrong, and which has no proof of an open layout, asks for it this often. */
 const OPEN_INDEXES_RETRY_MS = 60_000;
 /** Meta of `global:main`, beside its marker: the layout record that is open. The secret may name another one later. */
@@ -3110,16 +3116,29 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return Object.entries(this.cfg.replicas?.sources ?? {}).filter(([source]) => source !== REPLICATED_SOURCE);
   }
 
+  /** Those of them that copy rows into a shard of this kind (Better Auth's organizations: into an organization's shard). */
+  private sourcesFor(name: string): string[] {
+    const { manifest, replicaKinds } = this.cfg.schema;
+    return this.otherSources()
+      .map(([source]) => source)
+      .filter((source) => replicaTablesOf(manifest, source).some((t) => (replicaKinds?.[t] ?? shardKindOf(name)) === shardKindOf(name)));
+  }
+
   /** `COPIES_OWED`: each source sends its rows for this shard again, also one that had given up on it. Retried like `announcePending`. */
   private askForCopies(name: string): Promise<void> {
     return (this.askingCopies ??= (async () => {
       try {
-        for (const [source, of] of this.otherSources()) {
-          // N Auth shards (D-95): the target's home. An answer that is not `ok` is a source with nothing for this shard.
-          const family = source === "auth" ? this.cfg.auth?.appSync?.replicas : undefined;
-          await (family ? family.at(this.env as EmberEnv, name) : of(this.env as EmberEnv)).replicaResync(name);
+        // Owed again while the sources were asked (a restore finished meanwhile): what they sent may be from before it.
+        for (let owed = this.getMeta(COPIES_OWED); owed !== null; owed = this.getMeta(COPIES_OWED)) {
+          for (const [source, of] of this.otherSources()) {
+            // N Auth shards (D-95): the target's home. An answer that is not `ok` is a source with nothing for this shard.
+            const family = source === "auth" ? this.cfg.auth?.appSync?.replicas : undefined;
+            const asked = await within(settled(async () => (family ? family.at(this.env as EmberEnv, name) : of(this.env as EmberEnv)).replicaResync(name)), COPIES_CALL_MS);
+            if (!asked) throw new Error(`${source}: no answer within ${COPIES_CALL_MS} ms`);
+            if (!asked.ok) throw asked.error;
+          }
+          if (this.getMeta(COPIES_OWED) === owed) this.deleteMeta(COPIES_OWED);
         }
-        this.deleteMeta(COPIES_OWED);
       } catch (e) {
         console.error(`ember: ${name} could not ask its replica sources for a fresh copy (retried at boot and hourly)`, e);
         this.armTick();
@@ -10138,6 +10157,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // them: every Auth shard is asked for them, from the marks recorded with the bookmark (owed in this transaction).
         // Session events' audit is their own, from their own marks (#235): neither answers for the other.
         this.oweInboxAudit(info);
+        // The copies of other sources' rows (`auth:*`) are the bookmark's too, and their sources believe that this shard has all
+        // they sent: each is asked for its rows again. Until they come a copy reads as `pending`, no longer as `ready`.
+        if (this.sourcesFor(shard).length) {
+          forgetReplicas(this.driver, REPLICATED_SOURCE);
+          this.readyReplicas.clear();
+          this.setMeta(COPIES_OWED, info.nonce);
+        }
       });
       this.epoch = epoch;
       this.kickDirReports();
@@ -10148,6 +10174,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.closeNow(ws, 1012, "ember restore");
     }
     this.replicatedAfterRestore();
+    if (this.getMeta(COPIES_OWED) !== null) this.ctx.waitUntil(this.askForCopies(shard));
     this.lastArmed = undefined;
     this.due.resetStore();
     this.resetAlarmCache();
@@ -10179,6 +10206,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.openIndexes(RESTORE_OPENINGS_MS);
     await this.gidx.opened(Math.max(0, until - Date.now()));
     return state();
+  }
+
+  /**
+   * After `restoreFinish`, for whoever asked for the restore: whether the copies of other sources' rows (`auth:*`) came again.
+   * Waits up to `RESTORE_COPIES_MS`, and not at all for a source that could not be asked. Null: this shard has no such copy.
+   */
+  async restoreCopies(shard: string): Promise<RestoreCopies | null> {
+    this.setShardName(shard);
+    const sources = this.readOnlyStop ? [] : this.sourcesFor(shard);
+    if (!sources.length) return null;
+    const until = Date.now() + RESTORE_COPIES_MS;
+    for (;;) {
+      const owed = this.getMeta(COPIES_OWED) !== null;
+      if (!owed && sources.every((s) => this.replicaReady(s))) return "fresh";
+      if (Date.now() >= until || (owed && !this.askingCopies)) return "waiting";
+      await new Promise((r) => setTimeout(r, 25));
+    }
   }
 
   // ------------------------------------------------------------------ import (admin: `ember import`, contracts "Importing from Convex")
@@ -10691,6 +10735,7 @@ export const SHARD_ENTRY_POINTS = [
   "restorePrepare",
   "restoreAbort",
   "restoreFinish",
+  "restoreCopies",
   "acceptPartialWrite",
   "importBegin",
   "importBatch",

@@ -292,7 +292,7 @@ The Auth shard derives the source's class from its name and the config:
 | Class | Source | May write |
 |---|---|---|
 | system | `global:main`, or a shard of a kind listed in `ember.commands.system` | any row of the nine models below, never a credential row (§7.3); a session's new active org or team still passes `set-active`'s checks (§7.2) |
-| org | `<kind>:X` with `kind` = `ember.replicate.organization.shard` (default `org`) | X's org-tier rows (§7.2), through §7.3's field filter; sessions whose stored `activeOrganizationId` is X: delete, or clear that field (with `activeTeamId`), never set it; with `ember.commands.orgMemberUsers`, the user rows of X's members (§7.2) |
+| org | `<kind>:X` with `kind` = `ember.replicate.organization.shard` (default `org`) | X's org-tier rows (§7.2), through §7.3's field filter; sessions whose stored `activeOrganizationId` is X, or was when their user's membership in X ended (§7.2): delete, or clear that field (with `activeTeamId`), never set it; with `ember.commands.orgMemberUsers`, the user rows of X's members (§7.2) |
 | user | `<kind>:U` with `kind` = `ember.commands.userShard` | U's user row (§7.3's fields), U's sessions (delete; `activeOrganizationId`/`activeTeamId` update through `set-active`'s checks) |
 | none | any other shard | nothing: every command answers `CommandRefused` |
 
@@ -321,6 +321,7 @@ Each check runs on the target, against **authoritative** rows (A11), never again
   - Residual: a removal at O that commits between that read and H's write lets one in-flight command through, the one already admitted. Closing it would need a lock across two shards. §17 lists it.
   - If O is down, the command answers `retry`. It is never authorized from a stale copy.
 - **Sessions**, checked on H against the stored session row: its `userId`, for user authority, or its `activeOrganizationId`, for org authority. Org authority may only clear `activeOrganizationId` (and `activeTeamId` with it).
+  - **After the end of a membership** a trigger clears the field on H (`active-org.ts`), and writes the session and its organization to `_ember_active_org_ended`, in the same statement. Org authority over X also covers a session whose active organization is null and that has such a row of X, so an organization still signs out whom it has just removed. The row goes with the session, and with any later write of the session's active organization: another organization, none, or X's own clear. The rule is `orgSessions` in `command-authority.ts`; it answers one clause joined by AND, the ids of X's sessions among those the command names, since an OR would join the command's own. A clause of the command `activeOrganizationId = X` says no more than the authority itself, and is left out.
 - **`set-active`'s checks**, for every source, system included. A session's `activeOrganizationId` becomes the JWT's `org` claim (`packages/auth/src/options.ts:360-366`), which app functions read as tenant access, so a command may set it only where Better Auth's `/organization/set-active` would:
   - a non-null new `activeOrganizationId` needs the member row of (the session's `userId`, the new org), read at O, the new org's home, by the org's tag, exactly as `set-active` reads it (auth-sharding.md §6.4: "The mirror is not authoritative for access"). The read is made like the user-row check above: outside the transaction, in the prepare step, after the command committed at its source, with the same residual;
   - a non-null new `activeTeamId` needs a team of that org (its `organizationId`, read at O) and a `teamMember` row of the user in that team, read with it, as `/organization/set-active-team` checks;
@@ -395,7 +396,7 @@ The issue's count, from a large multi-tenant B2B app: `updateOne` ×8, `create` 
 | 12 | `create user` | random home, email reserved from there | system | rewritten |
 | 13 | `create team` or `subscription` (org-referenced) | O | org for a team; a subscription, system only (§7.3) | rewritten |
 | 14 | `deleteOne member where id` | O | org | rewritten |
-| 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X (§7.1); or system | reported: one page of Convex's may leave rows (§13) |
+| 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X, or was when the membership ended (§7.1); or system | reported: one page of Convex's may leave rows (§13) |
 | 16 | `deleteMany invitation where organizationId` | O | org | reported: one page of Convex's may leave rows (§13) |
 | 17 | a custom component mutation (an app function inside the Better Auth component, e.g. a multi-row write) | — | — | reported: its body runs inside Convex's component and has no Auth-side counterpart; the app ports it as commands or as an Auth hook. Decision 15 |
 

@@ -10,6 +10,7 @@ import type { AuthAdminHost, SqlDriver } from "@freecorps/ember-server";
 import { authReplicaSpec, replicaTablesOf, codegenOptions } from "./codegen.ts";
 import { migrate, replicaJournalDDL, ssoGuardDDL } from "./ddl.ts";
 import { isEmberAuthConfig, resolveAuthConfig, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { activeOrgDDL } from "./active-org.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { appClaimsOf } from "./app-claims.ts";
 import { sessionClaims } from "./options.ts";
@@ -98,7 +99,7 @@ function openOver(config: EmberAuthConfig | EmberAuthFactory, runtime: RuntimeEn
   };
   const storage = sql as unknown as SqlStorage;
   migrate(sql, options);
-  for (const s of [...organizationGuardDDL(options), ...ssoGuardDDL(options)]) sql.exec(s);
+  for (const s of [...organizationGuardDDL(options), ...activeOrgDDL(options, false), ...ssoGuardDDL(options)]) sql.exec(s);
   const reader = spec && authReplicaReader(spec as unknown as RuntimeSpec);
   if (spec) {
     ensureReplicationTables(storage);

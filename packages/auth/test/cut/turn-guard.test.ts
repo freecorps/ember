@@ -9,7 +9,7 @@ import { cutObject, freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "..
 import type { DeferredAuthClass } from "../../src/worker.ts";
 import { importPlaceKey, place } from "../../src/routing.ts";
 import { mergeStatus, type AuthShardStatus } from "../../src/shards/admin.ts";
-import { auth, refreshAuth, shardsAuth, SHARDS_PLACE_KEY } from "../worker.ts";
+import { auth, refreshAuth, shardsAuth, shardsOffAuth, SHARDS_PLACE_KEY } from "../worker.ts";
 
 const box = () => freshOf(env.SQLBOX as never);
 const bindings = env as unknown as Record<string, unknown>;
@@ -81,6 +81,43 @@ it("a boot stopped at any of its writes leaves no `member` or `team` table witho
     expect(cuts).toBeGreaterThan(3);
     if (older) expect(without).toBeGreaterThan(0);
     else expect(without).toBe(0);
+  }
+});
+
+// `src/active-org.ts`: its trigger is on `member`, or at N > 1 on the mirror's rows, and comes with that table.
+it.each([
+  ["at N = 1", "member", (s: DurableObjectState) => booted(authOn(shardsOffAuth, s))],
+  ["on an Auth shard", "_ember_auth_memberships", (s: DurableObjectState) => booted(shardOn(s))],
+] as const)("the trigger that clears the active organization, %s: a boot stopped at any write leaves no new table without it, the next one makes it, and the one after writes nothing", async (_n, table, boot) => {
+  const TRIGGER = "_ember_active_org";
+  // With what it writes down, and the two triggers that keep that: all of them or none.
+  const PARTS = [["TRIGGER", `${TRIGGER}_u`], ["TRIGGER", `${TRIGGER}_d`], ["TABLE", `${TRIGGER}_ended`]] as const;
+  const on = (s: DurableObjectState) => {
+    const has = (name: string) => s.storage.sql.exec("SELECT tbl_name AS t FROM sqlite_master WHERE name = ?", name).toArray().map((r) => r.t);
+    const parts = PARTS.filter(([, name]) => has(name).length).length;
+    return parts === (has(TRIGGER).length ? PARTS.length : 0) ? has(TRIGGER) : ["torn"];
+  };
+  for (const older of [false, true]) {
+    let cuts = 0;
+    for (let at = 0; ; at++) {
+      const stub = box();
+      // As a version before it left the object.
+      if (older) await runInDurableObject(stub(), async (_i, s) => {
+        await boot(s);
+        for (const [kind, name] of [["TRIGGER", TRIGGER], ...PARTS]) s.storage.sql.exec(`DROP ${kind} "${name}"`);
+      });
+      const { cut } = await cutObject(stub, (_i, s) => boot(s), at);
+      await runInDurableObject(stub(), async (_i, s) => {
+        const there = s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table).toArray().length > 0;
+        if (!older || !cut) expect(on(s), `stopped at write ${at}`).toEqual(there ? [table] : []);
+        await boot(s); // before any request
+        expect(on(s)).toEqual([table]);
+        expect(await rowsWrittenBy(s.storage, () => boot(s))).toBe(0);
+      });
+      if (!cut) break;
+      cuts++;
+    }
+    expect(cuts).toBeGreaterThan(3);
   }
 });
 
