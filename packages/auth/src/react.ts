@@ -8,7 +8,7 @@ import { tokenEnd } from "@freecorps/ember-values/token-end";
 
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
 export interface BetterAuthReactClient {
-  useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; isRefetching?: boolean; error?: unknown; refetch?(): unknown };
+  useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; isRefetching?: boolean; error?: unknown; refetch(): unknown };
   $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false; redirect?: "manual" }): Promise<{ data?: unknown; error?: unknown }>;
   /** Better Auth's own: `$sessionSignal` changes when a call of this client (a sign-out, a sign-in) touched the session. */
   $store?: { notify(signal: string): void; atoms: Record<string, unknown> };
@@ -60,8 +60,8 @@ const madeOf = (data: object) => JSON.stringify(data, (key, value: unknown) => (
 const started = new WeakSet<object>();
 /** Auth clients that have said who is signed in, or that nobody is. */
 const told = new WeakSet<object>();
-/** Of those that could not say yet: how often they were asked again, and after which error the last time. */
-const retries = new WeakMap<object, { n: number; after?: unknown }>();
+/** Of those that could not say yet: how often they were asked again, the next time, and how many components wait for it. */
+const retries = new WeakMap<object, { n: number; users: number; timer?: ReturnType<typeof setTimeout> | undefined }>();
 
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
@@ -79,28 +79,48 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const unknown = !known && !told.has(authClient) && initialToken !== null;
   useEffect(() => {
     if (!unknown || isPending) return;
-    const tried = retries.get(authClient) ?? { n: 0 };
+    const tried = retries.get(authClient) ?? { n: 0, users: 0 };
     retries.set(authClient, tried);
-    const timer = setTimeout(
-      () => {
-        // (Once for all the components that use this.)
-        if (tried.after === error) return;
-        tried.after = error;
-        tried.n++;
-        void refetch?.();
-      },
-      Math.min(250 * 2 ** tried.n, 30_000),
-    );
-    return () => clearTimeout(timer);
+    // (One question for all the components that use this. Also when it failed again and nothing was rendered in between.)
+    const later = () => {
+      if (tried.users) tried.timer ??= setTimeout(ask, Math.min(250 * 2 ** tried.n, 30_000));
+    };
+    const ask = async () => {
+      tried.timer = undefined;
+      tried.n++;
+      try {
+        await refetch();
+      } catch {
+        /* `useSession` says it */
+      }
+      later();
+    };
+    tried.users++;
+    later();
+    return () => {
+      if (--tried.users) return;
+      clearTimeout(tried.timer);
+      tried.timer = undefined;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authClient, unknown, isPending, error]);
+  }, [authClient, unknown, isPending]);
   // Nor after a sign-out of this page, whose next answer may never come. (A signal before the first answer that is no
   // sign-out clears the client too, and sets it again for the same user when the answer comes.)
   const doubt = useRef(false);
+  const held = useRef(first?.held);
+  const calls = useRef(0);
+  /** The last call of `/token` before a signal: what it says is of the session before it. */
+  const over = useRef(-1);
+  const asked = useRef<{ turn: number; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
   useEffect(() => {
     const signal = authClient.$store?.atoms.$sessionSignal as { listen(listener: () => void): () => void } | undefined;
     return signal?.listen(() => {
       doubt.current = true;
+      told.delete(authClient);
+      // (It stays for its times: `tokenEnd`.)
+      if (held.current) held.current = { ...held.current, turn: -1 };
+      over.current = calls.current;
+      asked.current = undefined;
       setFirst(undefined);
     });
   }, [authClient]);
@@ -122,9 +142,6 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1 }));
   }, [data, error, isRefetching]);
 
-  const held = useRef(first?.held);
-  const calls = useRef(0);
-  const asked = useRef<{ turn: number; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
   const fetchToken = useCallback(
     async ({ fresh = false }: { fresh?: boolean } = {}): Promise<string | null> => {
       const mine = now.turn;
@@ -149,7 +166,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
             throw new Error("auth: /token answered for another session");
           }
           // (Not over the answer of a later call.)
-          if (!held.current || held.current.call < call) held.current = { turn: mine, call, token: got, end: endOf(got, held.current) };
+          if (call > over.current && (!held.current || held.current.call < call)) held.current = { turn: mine, call, token: got, end: endOf(got, held.current) };
           return got;
         }
         const status = statusOf(error);
@@ -197,12 +214,17 @@ function waiting() {
   return { source, answer: (is: Source | null) => ((to = is), asked.forEach((go) => go()), asked.clear()) };
 }
 
+interface Given {
+  source: Source | null;
+  /** It waits (`waiting`). */
+  answer?(is: Source | null): void;
+  /** The provider that gave it. */
+  by: object;
+}
 /** The token source each client has from a provider. One given twice is another user to the client, and empties it. */
-const given = new WeakMap<object, Source | null | ReturnType<typeof waiting>>();
-const waits = (client: object) => {
-  const is = given.get(client);
-  return is && "answer" in is ? is : undefined;
-};
+const given = new WeakMap<object, Given>();
+/** The providers on the page, by client. */
+const mounted = new WeakMap<object, Set<object>>();
 
 export interface EmberAuthProviderProps {
   client: TokenClient;
@@ -222,45 +244,53 @@ export function EmberAuthProvider({ client, authClient, initialToken, children }
   return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken }), children);
 }
 
-/** `source`: null is nobody, undefined not known. `wait`: what is called while it is not known waits, and is not nobody's. */
-function Token({ client, source, wait, fetchToken }: { client: TokenClient; source: Source | null | undefined; wait: boolean; fetchToken: Source }) {
-  const gave = useRef(false);
+interface TokenProps {
+  client: TokenClient;
+  /** Null: nobody. Undefined: not known. */
+  source: Source | null | undefined;
+  /** What is called while it is not known waits, and is not nobody's. */
+  wait: boolean;
+  fetchToken: Source;
+}
+function Token({ client, source, wait, fetchToken }: TokenProps) {
+  const [me] = useState(() => ({ knew: false }));
   useEffect(() => {
     const before = given.get(client);
-    const w = waits(client);
     if (source === undefined) {
       // What the client has stays: nobody, or the source of a provider that was here before this one.
-      if (w || (before === undefined ? !wait : !before || !gave.current)) return;
+      if (before ? before.answer || !before.source || !me.knew : !wait) return;
       // (A sign-out of this page, maybe, while its first token was in use: that one is over at once.)
       if (before) client.clearAuth();
       const next = waiting();
-      given.set(client, next);
+      given.set(client, { ...next, by: me });
       return client.setAuth(next.source);
     }
-    gave.current = source !== null;
-    given.set(client, source);
+    me.knew = source !== null;
+    // Another provider on the page gave its own, and gives the next one too.
+    if (source && before?.source && !before.answer && before.by !== me && mounted.get(client)?.has(before.by)) return;
+    given.set(client, { source, by: me });
     // The same source goes on: with another one the client would take what was called meanwhile for somebody else's.
-    if (w) return w.answer(source);
-    if ((before ?? null) === source) return;
+    if (before?.answer) return before.answer(source);
+    if ((before?.source ?? null) === source) return;
     if (source) client.setAuth(source);
     else client.clearAuth();
-  }, [client, source, wait]);
+  }, [client, source, wait, me]);
 
-  // Gone while it waits: nobody here hears Better Auth's answer any more, and `/token` says it too.
-  const on = useRef<object>(undefined);
   useEffect(() => {
-    on.current = client;
+    const all = mounted.get(client) ?? new Set();
+    mounted.set(client, all.add(me));
     return () => {
-      on.current = undefined;
-      // (Not in StrictMode, which takes it out and puts it back at once; nor for another `fetchToken`.)
+      all.delete(me);
+      // The last one is gone while it waits: nobody hears Better Auth's answer any more, and `/token` says it too. (Not
+      // when another one is there by now: this one again in StrictMode or with another `fetchToken`, or one in its place.)
       queueMicrotask(() => {
-        const w = on.current === client ? undefined : waits(client);
-        if (!w) return;
+        const before = given.get(client);
+        if (all.size || !before?.answer) return;
         const alone: Source = () => fetchToken({ fresh: true });
-        given.set(client, alone);
-        w.answer(alone);
+        given.set(client, { source: alone, by: me });
+        before.answer(alone);
       });
     };
-  }, [client, fetchToken]);
+  }, [client, fetchToken, me]);
   return null;
 }

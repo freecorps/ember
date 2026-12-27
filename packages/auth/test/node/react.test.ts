@@ -2,7 +2,7 @@
 /** `@freecorps/ember-auth/react`: the token that a page came with, then the session's own. */
 import { act, cleanup, render } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
-import { createElement, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { createElement, Fragment, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmberAuthProvider, useBetterAuthToken, type BetterAuthReactClient, type BetterAuthToken } from "../../src/react.ts";
@@ -20,6 +20,7 @@ const jwt = (sid: string, seconds = 300) => `h.${btoa(JSON.stringify({ sid, n: +
 function fake(first: Session = PENDING) {
   const refetch = vi.fn();
   let now = { ...first, refetch };
+  const pending = { ...PENDING, refetch };
   const listeners = new Set<() => void>();
   const answers: ((query: unknown) => unknown)[] = [];
   const asked: unknown[] = [];
@@ -32,7 +33,7 @@ function fake(first: Session = PENDING) {
       useSyncExternalStore(
         (l) => (listeners.add(l), () => void listeners.delete(l)),
         () => now,
-        () => PENDING,
+        () => pending,
       ),
     async $fetch(path, options) {
       redirects.push(options?.redirect);
@@ -239,6 +240,47 @@ describe("useBetterAuthToken", () => {
     expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
   });
 
+  it("the same error again, and one that nothing was rendered for in between: still asked again", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const auth = fake();
+    // (Another component that waited for it leaves.)
+    const other = render(createElement(Probe, { auth: auth.client }));
+    const { unmount } = render(createElement(Probe, { auth: auth.client }));
+    const error = failed(503);
+    auth.set(error);
+    other.unmount();
+    auth.set(PENDING);
+    auth.set(error);
+    render(createElement(Probe, { auth: auth.client })).unmount();
+    for (let i = 1; i <= 3; i++) {
+      auth.set(error);
+      vi.advanceTimersByTime(250 * 2 ** (i - 1));
+      expect(auth.refetch).toHaveBeenCalledTimes(i);
+      auth.set(PENDING);
+    }
+    auth.set(error);
+    for (let i = 4; i <= 6; i++) {
+      await vi.advanceTimersByTimeAsync(250 * 2 ** (i - 1));
+      expect(auth.refetch).toHaveBeenCalledTimes(i);
+    }
+    unmount();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(auth.refetch).toHaveBeenCalledTimes(6);
+  });
+
+  it("signed out, then a sign-in whose question for the session fails: not known, and asked again", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const auth = fake(NONE);
+    render(createElement(Probe, { auth: auth.client }));
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    auth.signal();
+    auth.set(PENDING);
+    auth.set(failed(503));
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    vi.advanceTimersByTime(250);
+    expect(auth.refetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([["Better Auth", undefined], ["the server that rendered the page", null]])("a later question that fails changes nothing: signed out, as %s had said", (_, token) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const auth = fake();
@@ -406,6 +448,78 @@ describe("EmberAuthProvider", () => {
     expect(log).toEqual(["setAuth"]);
     auth.set(NONE);
     expect(log).toEqual(["setAuth", "clearAuth"]);
+  });
+
+  describe("two providers for one client", () => {
+    const two = (client: ReturnType<typeof target>, auth: BetterAuthReactClient, of: string[], initialToken?: string) => createElement(Fragment, null, ...of.map((key) => createElement(EmberAuthProvider, { key, client, authClient: auth, initialToken })));
+    const source = (client: ReturnType<typeof target>) => client.setAuth.mock.calls.at(-1)![0] as BetterAuthToken["fetchToken"];
+
+    it.each([
+      ["both stay", ["a", "b"], ["a", "b"]],
+      ["the first one leaves", ["a", "b"], ["b"]],
+      ["the second one leaves", ["a", "b"], ["a"]],
+      ["one takes the place of the other", ["a"], ["b"]],
+    ])("while it is not known who is signed in, %s: one source, which waits for the answer", async (_, before, after) => {
+      const auth = fake();
+      const client = target();
+      const { rerender } = render(two(client, auth.client, before));
+      const asked = source(client)();
+      rerender(two(client, auth.client, after));
+      await act(() => new Promise((done) => setTimeout(done, 5)));
+      expect(auth.asked).toEqual([]);
+      auth.set(session("s1"));
+      expect(await asked).toMatch(/^h\./);
+      expect(log).toEqual(["setAuth"]);
+    });
+
+    it("a source for each session, given once, and by the one that is left", () => {
+      const auth = fake(session("s1"));
+      const client = target();
+      const { rerender } = render(two(client, auth.client, ["a", "b"]));
+      expect(log).toEqual(["setAuth"]);
+      auth.set(session("s1", { session: { activeOrganizationId: "o2" } }));
+      auth.set(session("s2"));
+      expect(log).toEqual(["setAuth", "setAuth", "setAuth"]);
+      rerender(two(client, auth.client, ["b"]));
+      expect(log).toHaveLength(3);
+      auth.set(session("s2", { session: { activeOrganizationId: "o2" } }));
+      expect(log).toHaveLength(4);
+      auth.set(NONE);
+      expect(log.slice(4)).toEqual(["clearAuth"]);
+    });
+
+    it.each([["both", ["a", "b"]], ["the second", ["b"]]])("a sign-out while the page's token is in use ends it once (%s on the page)", (_, left) => {
+      const auth = fake();
+      const client = target();
+      const token = jwt("s1");
+      const { rerender } = render(two(client, auth.client, ["a", "b"], token));
+      rerender(two(client, auth.client, left, token));
+      auth.signal();
+      expect(log).toEqual(["setAuth", "clearAuth", "setAuth"]);
+    });
+  });
+
+  it.each([true, false])("taken out after a sign-out, with a question for the page's session still on its way (%s): nobody gets its token", async (fresh) => {
+    const auth = fake();
+    const client = target();
+    const old = jwt("s1");
+    const { unmount } = render(createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: old }));
+    const give = (i: number) => client.setAuth.mock.calls[i]![0] as BetterAuthToken["fetchToken"];
+    let answer!: () => void;
+    if (fresh) {
+      auth.answers.push(() => new Promise((done) => (answer = () => done({ data: { token: old } }))));
+      void give(0)({ fresh: true });
+    }
+    auth.answers.push(() => ({ data: null, error: { status: 401 } }), () => ({ data: null, error: { status: 401 } }));
+    auth.signal();
+    const asked = give(1)();
+    unmount();
+    await Promise.resolve();
+    answer?.();
+    expect(await asked).toBeNull();
+    // (Nor from what that answer left behind.)
+    expect(await give(1)()).toBeNull();
+    expect(await give(0)().catch(() => null)).not.toBe(old);
   });
 
   it("a second client, for which the page's token is not used any more: what it is asked for waits", async () => {

@@ -29,7 +29,9 @@ const jwt = (id: string) => `h.${Buffer.from(JSON.stringify({ sub: id, sid: id, 
 
 /** Better Auth's React client with `convexClient()`, and its server. */
 function fakeAuth(first: State) {
-  let now = first;
+  const refetch = () => {};
+  let now = { ...first, refetch };
+  const pending = { ...PENDING, refetch };
   const listeners = new Set<() => void>();
   const asked: string[] = [];
   const answers: (() => unknown)[] = [];
@@ -43,11 +45,11 @@ function fakeAuth(first: State) {
     useSyncExternalStore(
       (l) => (listeners.add(l), () => void listeners.delete(l)),
       () => now,
-      () => PENDING,
+      () => pending,
     );
   const signals = new Set<() => void>();
   const $store = { notify: () => signals.forEach((l) => l()), atoms: { $sessionSignal: { listen: (l: () => void) => (signals.add(l), () => void signals.delete(l)) } } };
-  return { client: { useSession, getSession, $fetch: token, convex: { token }, $store }, signOut: () => act($store.notify), getSession, asked, answers, set: (s: State) => act(() => ((now = s), listeners.forEach((l) => l()))) };
+  return { client: { useSession, getSession, $fetch: token, convex: { token }, $store }, signOut: () => act($store.notify), getSession, asked, answers, set: (s: State) => act(() => ((now = { ...s, refetch }), listeners.forEach((l) => l()))) };
 }
 type Auth = ReturnType<typeof fakeAuth>;
 
@@ -503,6 +505,24 @@ test("`convexClient()`: the token's call is Better Auth's own, to Ember's `/toke
   expect(redirects).toEqual(["manual", "manual", "manual"]);
   await mine.convex.token({ fetchOptions: { redirect: "error" } });
   expect(redirects.at(-1)).toBe("error");
+});
+
+test.each([["two of them", true], ["one in the place of another", false]])("`EmberAuthProvider`, %s for one client: what was called while Better Auth loads runs, once", async (_, both) => {
+  const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
+  const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false });
+  const auth = fakeAuth(PENDING);
+  // (`/token` answers after `/get-session`.)
+  auth.answers.push(() => tick(30).then(() => ({ data: { token: jwt("ana") } })));
+  const tree = (...keys: string[]) => keys.map((key) => <EmberAuthProvider key={key} client={client} authClient={auth.client} />);
+  const { rerender } = render(<>{both ? tree("a", "b") : tree("a")}</>);
+  const add = client.mutation(unsafeRef<"mutation">("notes:add"), {});
+  rerender(<>{tree("b")}</>);
+  await act(() => tick(10));
+  auth.set(session("ana"));
+  await add;
+  expect(s.rows(HOME, "notes").map((r) => r.by)).toEqual(["ana"]);
+  cleanup();
+  client.close();
 });
 
 /** Ember's own provider, over a real client: what the children call before it is known who is signed in. */
