@@ -25,6 +25,7 @@ export {
   authSchemaSQL,
   authReplicaSpec,
   authRefreshNotes,
+  authTokenNotes,
   authRefreshOptions,
   authReplicaTables,
   authSessionEvents,

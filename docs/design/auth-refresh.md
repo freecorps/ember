@@ -334,7 +334,7 @@ The Worker builds what `sign.mjs:112-132` builds: protected header `{ alg, kid }
 
 ## 5. The `iat` rule
 
-`Shard.revokeSockets(shard, match, { forMs })` (`packages/runtime/src/shard.ts:4731-4770`) refuses, for `forMs` (default 10 min), every token of the identity with `iat × 1000 ≤ r.at`, where `r.at` is the **shard's** clock at the revocation (`isRevoked`, `shard.ts:4776-4799`; contracts.md "Auth": "Server-side revocation"). An app's session-end hook (Better Auth `databaseHooks.session.delete.after`, the dashboard's revoke) calls it after the Auth DO's write.
+`Shard.revokeSockets(shard, match, { forMs })` (`packages/runtime/src/shard.ts:4731-4770`) refuses, for `forMs` (default: `jwtTtl` + 1 min, 10 min at least), every token of the identity with `iat × 1000 ≤ r.at`, where `r.at` is the **shard's** clock at the revocation (`isRevoked`, `shard.ts:4776-4799`; contracts.md "Auth": "Server-side revocation"). An app's session-end hook (Better Auth `databaseHooks.session.delete.after`, the dashboard's revoke) calls it after the Auth DO's write.
 
 **Claim.** In `worker` mode, every token minted after a session-end commit `c` is refused by every shard that recorded the hook's revocation, for `forMs ≥ jwtTtl`. A DO token's mint time is its final check (§2.2 step 6); a Worker token's is its signing.
 
@@ -348,7 +348,7 @@ The Worker builds what `sign.mjs:112-132` builds: protected header `{ alg, kid }
 2. *Worker path:* by lemma L and check 8, `seq_r > E.head`, so by lemma M, `c ≥ E.at`.
 3. The Worker sets `iat' = floor((E.at − S)/1000)`, so `iat' × 1000 ≤ E.at − S ≤ c − S`.
 4. The hook's RPC leaves the DO only after the commit is durable (output gate), so on the DO's clock `r.at` is taken after `c`; with shard and DO clocks within `S` (§3.5), `r.at ≥ c − S ≥ iat' × 1000`. The shard refuses the token.
-5. The token's `exp = iat' + jwtTtl ≤ (c − S)/1000 + jwtTtl`, and the revocation is remembered until `r.at + forMs`. With `forMs ≥ jwtTtl` it outlives the token. (Default 10 min ≥ 5 min; an app with `jwtTtl > forMs` is exposed today too.)
+5. The token's `exp = iat' + jwtTtl ≤ (c − S)/1000 + jwtTtl`, and the revocation is remembered until `r.at + forMs`. With `forMs ≥ jwtTtl` it outlives the token. A revocation whose call gives no `forMs`, and `POST auth/revoke`, hold for `jwtTtl` + 1 min, 10 min at least and 24 h at most (`EmberAuthHook.tokenTtl`, `revokeMsOf`). So the condition holds by itself for every `jwtTtl` below 24 h; codegen warns about a longer one. It is the caller's to meet with a `forMs` of its own, and with `remoteAuth`, where the origin's `jwtTtl` is not known and the default is 10 min.
 
 The same two lemmas give §3.5's bound (a mint needs `now − E.at ≤ A`) and §6.2's (every `at` of the old regime precedes `t_off`, grants' included). Using the grant's own point when `seq > P.head` is what removes the rev-3 failure: right after a DO renewal every isolate's snapshot is older than the grant, and the old rule sent every such refresh to the DO (`feed-floor` for `seq > P.head`, else `iat-behind`), pinning a session refreshed more often than about A to the DO for good.
 

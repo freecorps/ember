@@ -274,7 +274,7 @@ Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2
 
 ## 9. Auth (first-party Better Auth)
 
-- ✅ **Server-side revocation** (Brigade G8): an app's session-end hook calls `revokeSockets(shard, { claim: "sid", value } | { subject })`; sockets for that session receive `authExpired` immediately (or close), and for 10 min the shard rejects any token issued before that point, over both WebSocket and HTTP (contracts.md "Auth").
+- ✅ **Server-side revocation** (Brigade G8): an app's session-end hook calls `revokeSockets(shard, { claim: "sid", value } | { subject })`; sockets for that session receive `authExpired` immediately (or close), and for as long as a token lives (`ember.jwtTtl`; 10 min at least, 24 h at most) the shard rejects any token issued before that point, over both WebSocket and HTTP (contracts.md "Auth").
 
 Proven in the spike ✅:
 - DO SQLite adapter passes **460/460** tests from the official suite.
@@ -292,7 +292,7 @@ Proven in the spike ✅:
 - **Password hashing in the Worker**, not the DO, before the request reaches the DO (`PasswordPlan`). ✅🌐 Load-tested on 2026-12-06 (`docs/spikes/remote/auth-r7.md`): 200 sign-ups and 200 sign-ins at concurrency 20 ran at 74/s and 67/s, with 0 errors. The Auth DO spends 2.8 ms of CPU (p50) on a sign-up (one DO call) and 1.3–1.5 ms per call on a sign-in (two DO calls, `credentialHash` and `handle`); the Worker spends about 72 ms (scrypt).
 - **`ctx.auth`:** verification order in the Worker:
   1. short-lived JWT, verified in ~0.04 ms with cached JWKS;
-  2. signed session cookie (not in an app with `ember.claims`, which the cookie cache lacks: it goes to 3);
+  2. signed session cookie, among a request's cookies (not in an app with `ember.claims`, which the cookie cache lacks, nor its value shown as a token: these go to 3);
   3. lookup against the `Auth` DO, which answers the claims a JWT minted now would have, for as long as that JWT would hold; a socket on a session token has its shard ask again before that (#651).
 - **5-minute JWT TTL.** Mutations marked `sensitive: true` always check the session in the DO, guaranteeing immediate revocation. A check that cannot be made (the Auth DO out of reach) fails closed as a retryable 503 `auth_unavailable`, never as a 401 a client could take for a sign-out (#424; contracts.md "Platform failures"). In `worker` mode (`ember.refresh`, #217 b5) a revoked session can be refreshed for at most the feed bound B (`feedMaxAge` + 1 s, default 11 s), and every token the Worker mints sets `iat` no later than the safe point it checked minus 1 s (the snapshot's or the grant's own), so `revokeSockets`' "issued before" rule still refuses it (docs/design/auth-refresh.md §3.5, §5). The cookie cache's own window (`session_data`, re-issued by the Worker from b7) grows from `cookieCacheMaxAge` to `cookieCacheMaxAge + B`.
 - **Measured ceilings of the single `Auth` DO** (2026-12-06, `docs/spikes/remote/auth-r7.md`, measured with Better Auth's rate limiter off, as every deploy ran before #285's fix; with it on, each request the limiter lets through also writes a row in the DO):

@@ -49,6 +49,7 @@ a comment that says more.
 
 - **`POST auth/revoke`**: its targets per `fromAuth` kind in `revoke-targets.ts` (`test/revoke-derived.test.ts`).
 - **Checks of open sockets' tokens** (#670) in `token-checks.ts`: 16 at once per Auth object, 64 in all (`test/socket-renewal.test.ts`).
+- **A revocation while a token is checked, and how long one is remembered**: `Shard.verifyToken` and `revokeMsOf` in `shard.ts` (`test/revoke-meanwhile.test.ts`).
 - **Pre-warm** (#243): `mintedFor` in `worker.ts` wakes a tenant's shard when its token is minted, never `global` (`test/prewarm.test.ts`).
 - **CORS** of the functions' HTTP routes in `origins.ts` (#729, `test/origins.test.ts`). **The secrets of `ctx.tokens`** in `tokens.ts`.
 - **Auth commands'** sender and `ctx.authAdmin`: [auth.md](auth.md).

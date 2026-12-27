@@ -12,7 +12,7 @@ import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import { DUE_PARKED_PAGE, type DueListed, type DueParkedPage } from "./due.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
-import { revokeMatchError, type RevokeMatch } from "./shard.ts";
+import { revokeMatchError, revokeMsOf, type RevokeMatch } from "./shard.ts";
 import { STUCK_LISTED, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import type { SessionSkipAnswer } from "./auth-session-inbox.ts";
 import { handleIndexAdmin, INDEX_ADMIN_FEATURES } from "./index-admin.ts";
@@ -1963,6 +1963,8 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       // cut as soon as it is found, so the fan-out reaches every shard it can derive whatever list a dashboard sends.
       // What it cannot reach or check is reported, never dropped in silence.
       const budget = invocationBudget();
+      // Said here, so that a shard on an older build (a deploy under way) remembers it for as long too.
+      const forMs = await revokeMsOf(deps.config.auth);
       const tried = new Set<string>();
       let sockets = 0;
       const failed: string[] = [];
@@ -1971,7 +1973,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
         tried.add(s);
         if (!budget.take()) return void failed.push(s);
         try {
-          const n = (await deps.revokeSockets(s, match)).sockets; // read after the await: concurrent cuts all count
+          const n = (await deps.revokeSockets(s, match, { forMs })).sockets; // read after the await: concurrent cuts all count
           sockets += n;
         } catch {
           failed.push(s);
