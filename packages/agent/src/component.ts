@@ -138,13 +138,6 @@ export const schema = defineSchema({
        * no index. (`"files"` since 0.12: widening a `_json` field, no migration.)
        */
       unsealable: v.optional(unsealableValidator),
-      /**
-       * Set on a message that has not ended when another reply to the same prompt puts one after it: the next step of its
-       * run goes after the last message of the `order`, which only such a run has to read (`nextStep`).
-       */
-      crowded: v.optional(v.boolean()),
-      /** On a tool message: the step (`_id`) whose calls it answers. Absent on one that the app saved, or from before it (#637). */
-      answers: v.optional(v.string()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -159,8 +152,17 @@ export const schema = defineSchema({
     deltas: defineTable({ thread: v.id("threads"), message: v.id("messages"), seq: v.number(), text: v.string(), reasoning: v.optional(v.string()) })
       // One index serves both a message's deltas (thread + message) and a thread's purge (thread alone).
       .index("by_thread", ["thread", "message", "seq"]),
+    /**
+     * Of a tool message that another reply to its prompt keeps from coming right after its step (#637): that step. Its
+     * `_id` is the message's with this table's prefix (`sibling`), so there is no index. Not a field of `messages`: a
+     * release from before it refuses a shard in which a message has a field it does not know, and leaves a table it does
+     * not know as it is (`packages/cli/test/component-rollback.test.ts`).
+     */
+    toolSteps: defineTable({ step: v.id("messages") }),
   },
 });
+/** The id of `table` with the end of `id`, or with `end`: an id of a component starts with the component's name. */
+export const sibling = (id: string, table: string, end = id.slice(id.lastIndexOf("_") + 1)) => id.replace(/[A-Za-z]+_[^_]+$/, `${table}_${end}`);
 
 export type AgentInstallConfig = {
   /**
@@ -322,16 +324,21 @@ const lastOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number):
     .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
     .order("desc")
     .first();
-/** The `stepOrder` after `last`, for a message of another run: `last` is no longer the last of its order (`crowded`). */
-function stepAfter(ctx: Ctx, last: MessageDoc | null): number {
-  if (last && !last.crowded && (last.status === "pending" || last.status === "streaming")) ctx.db.patch(last._id, { crowded: true });
-  return (last?.stepOrder ?? 0) + 1;
-}
 /**
- * Where the run of `m` puts its next step: right after `m`, which is the last of its order unless another reply says that
- * it is not (`crowded`). So a prompt with one reply at a time costs no read, and two replies never share a `stepOrder` (#637).
+ * Where the run of `m` puts its next step: after the last message of the order, which is `m` unless another reply to the
+ * prompt (or the app) put one there since. So two replies never share a `stepOrder` (#637), and one at a time reads no row.
  */
-const nextStep = (ctx: Ctx, m: MessageDoc): number => (m.crowded ? stepAfter(ctx, lastOfOrder(ctx, m.thread, m.order)) : m.stepOrder + 1);
+const nextStep = (ctx: Ctx, m: MessageDoc): number =>
+  (ctx.db
+    .query("messages")
+    .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).gt("stepOrder", m.stepOrder))
+    .order("desc")
+    .first()?.stepOrder ?? m.stepOrder) + 1;
+const toolStepId = (m: { _id: MId }) => sibling(m._id, "toolSteps") as GenericId<"toolSteps">;
+/** Deletes what `toolSteps` says of a message, before the message. */
+export function clearToolStep(ctx: Ctx, m: MessageDoc) {
+  if (m.role === "tool" && ctx.db.get(toolStepId(m))) ctx.db.delete(toolStepId(m));
+}
 /**
  * A turn no generation step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. A
  * saved message is always step 0 of its own turn (`send` with a prompt opens a new `order`), whatever its role; a
@@ -683,18 +690,33 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const resultsIn = (x: MessageDoc): string[] => x.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
 
 /**
- * What a model takes of these, where two replies to one prompt took turns (#637): the results of a step (`answers`) right
+ * The step whose calls a tool message answers: the one that `toolSteps` names, or else the one right before it. Null: it is
+ * not among `xs`. Undefined: nothing says. The app saved the message (it has no `action`), or it is one of a release that
+ * put two replies on one `stepOrder`, and either could be meant.
+ */
+function stepOf(ctx: ReadCtx, t: MessageDoc, xs: readonly MessageDoc[]): string | null | undefined {
+  if (t.role !== "tool" || t.action === undefined) return undefined;
+  const named = ctx.db.get(toolStepId(t));
+  if (named) return named.step;
+  const at = (stepOrder: number) => xs.filter((x) => x.order === t.order && x.stepOrder === stepOrder);
+  const before = at(t.stepOrder - 1);
+  if (before.length > 1 || at(t.stepOrder).length > 1) return undefined;
+  return before[0]?._id ?? null;
+}
+
+/**
+ * What a model takes of these, where two replies to one prompt took turns (#637): the results of a step (`stepOf`) right
  * after it, never without it, and no call of a step (it has an `action`) that has no result, as another reply is still at
  * it, or it was stopped. Providers reject both. (The app may have saved one since, also after another message of the user:
- * the call stays then.) All else stays as it is and where it is: which call a result without `answers` is of, that the app
- * saved or that is from before it, nothing says.
+ * the call stays then.) All else stays as it is and where it is.
  */
-function paired(xs: readonly MessageDoc[]): MessageDoc[] {
+function paired(ctx: ReadCtx, xs: readonly MessageDoc[]): MessageDoc[] {
+  const steps = new Map(xs.map((x) => [x, stepOf(ctx, x, xs)]));
   return xs.flatMap((x) => {
-    if (x.answers !== undefined) return []; // with its step
+    if (steps.get(x) !== undefined) return []; // with its step
     if (x.role !== "assistant" || x.action === undefined) return [x];
-    const results = xs.filter((t) => t.answers === x._id);
-    const has = new Set([x, ...results, ...xs.filter((t) => t.role === "tool" && t.answers === undefined && t.order >= x.order)].flatMap(resultsIn));
+    const results = xs.filter((t) => steps.get(t) === x._id);
+    const has = new Set([x, ...results, ...xs.filter((t) => t.role === "tool" && steps.get(t) === undefined && t.order >= x.order)].flatMap(resultsIn));
     const parts = x.parts.filter((p) => p.type !== "tool-call" || has.has(p.toolCallId));
     if (parts.length === x.parts.length) return [x, ...results];
     // (Reasoning alone is no message.)
@@ -723,7 +745,7 @@ function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text:
     }
     earlier.reverse();
   }
-  let window = paired([...earlier, ...sameTurn]);
+  let window = paired(ctx, [...earlier, ...sameTurn]);
   // A window never starts in the middle of a tool exchange (providers reject a tool result without its call).
   while (window.length && (window[0]!.role === "tool" || (window[0]!.role === "assistant" && window[0]!.parts.some((p) => p.type === "tool-call") && window[0]!.order !== m.order))) window = window.slice(1);
   const out: ContextMessage[] = [];
@@ -760,7 +782,10 @@ export function deleteSome(ctx: Ctx, t: TId, also?: (m: MessageDoc) => void, max
         table === "deltas" ? ctx.db.query("deltas").withIndex("by_thread", (q) => q.eq("thread", t)).take(k) : ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t)).take(k);
       for (const x of rows) {
         if ("job" in x && x.job) ctx.scheduler.cancel(x.job);
-        if ("parts" in x) also?.(x);
+        if ("parts" in x) {
+          also?.(x);
+          clearToolStep(ctx, x);
+        }
         ctx.db.delete(x._id);
         n++;
       }
@@ -947,7 +972,7 @@ export const functions = {
           // After a prompt inserted here, the turn holds only it (step 0): no read for the next step. A prompt opens
           // order `lastOrder + 1`, which nothing holds yet: only `send` creates orders, and it always moves
           // `lastOrder` to them; a response without a prompt, tool messages and next steps use an existing order.
-          const stepOrder = messageId ? 1 : stepAfter(ctx, lastOfOrder(ctx, t._id, order));
+          const stepOrder = messageId ? 1 : (lastOfOrder(ctx, t._id, order)?.stepOrder ?? 0) + 1;
           const action = a.generate.action;
           const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: t._id, order, stepOrder, role: "assistant", parts: [], text: "", status: "pending", action };
           if (userId !== undefined) doc.userId = userId;
@@ -1118,10 +1143,8 @@ export const functions = {
         // A message whose content was dropped (`unsealable`, `sealedAt` without `sealed`) is no different.
         if (isSealedRow(m) || turnOf(ctx, m).some(isSealedRow)) return false;
         clearDeltas(ctx, m);
-        // (Another reply may have come after it since, whose sender saw no running message here: `crowded`.)
-        const crowded = lastOfOrder(ctx, m.thread, m.order)!._id !== m._id || undefined;
         // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
-        ctx.db.patch(m._id, { status: "pending", crowded, parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
+        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
     }),
@@ -1386,13 +1409,15 @@ export const functions = {
         recordUsage(ctx, m, a.usage, a.model, a.provider, { updatedAt: ctx.now });
         if (refused) return { ok: false, failed: true };
         if (!a.parts.some((p) => p.type === "tool-call")) return { ok: true };
-        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "tool", parts: [], text: "", status: "streaming", runId: a.runId, answers: m._id };
+        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "tool", parts: [], text: "", status: "streaming", runId: a.runId };
         if (m.userId !== undefined) tool.userId = m.userId;
         if (m.agentName !== undefined) tool.agentName = m.agentName;
         // Carried for the next assistant step (`toolResults`), so it does not read this step back.
         if (m.action !== undefined) tool.action = m.action;
         if (m.onUsage !== undefined) tool.onUsage = m.onUsage;
-        return { ok: true, toolMessageId: ctx.db.insert("messages", tool) };
+        const _id = ctx.db.insert("messages", tool);
+        if (tool.stepOrder !== m.stepOrder + 1) ctx.db.insert("toolSteps", { step: m._id }, { id: toolStepId({ _id }) });
+        return { ok: true, toolMessageId: _id };
       },
     }),
 

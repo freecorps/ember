@@ -1,13 +1,13 @@
 // The component of `/convex`: the main one's tables, functions and dashboard, a table beside them for what an AI SDK
 // message has and Ember's parts do not, and `@convex-dev/agent` 0.7.14's functions under its own module paths, so that
 // `ctx.runQuery(components.agent.threads.getThread, ...)` keeps working.
-import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, unsafeRef, v, type ComponentApi, type Infer, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
+import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, unsafeRef, v, type ComponentApi, type GenericId, type Infer, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
 import { decodeJson, encodeJson, encodeJsonStable } from "@freecorps/ember-values";
 import * as main from "../component.ts";
-import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
+import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, sibling, thread, type Ctx, type ReadCtx } from "../component.ts";
 import { LOOKUP, planAnswers, stepWaits } from "./approvals.ts";
 import { extractText, isTool, joinContent, sortedByThread, splitContent, storedMessage, type Overlay } from "./content.ts";
-import { append, deleteChunks, endStream, heartbeat, listDeltas, moveStream, openStream, rearm, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
+import { append, deleteChunks, endStream, heartbeat, listDeltas, moveStream, openStream, rearm, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
 import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vProviderOptions, vThreadStatus, vToolResultOutput, vToolResultPart, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type StreamDelta, type StreamMessage, type ThreadDoc, type Usage } from "./validators.ts";
 
 type Row = main.MessageDoc;
@@ -455,6 +455,7 @@ function deleteMessage(ctx: Ctx, m: Row) {
   main.clearDeltas(ctx, m);
   dropStream(ctx, m);
   deleteDetails(ctx, m);
+  main.clearToolStep(ctx, m);
   ctx.db.delete(m._id);
 }
 const running = (ctx: ReadCtx, t: Row["thread"], status: "pending" | "streaming") => ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect();
@@ -616,19 +617,6 @@ const failsUnsealed = <F extends object>(f: F, refused: unknown): F =>
     call(lib.fail, ctx, defined({ messageId, runId, usage, model, provider, error: NO_SEAL }));
     return refused;
   });
-/**
- * A step `f` opened, after the last message of its order: the app may have saved one there (`promptMessageId`) since
- * the step before it began.
- */
-const afterLast = <F extends object>(f: F): F =>
-  over(f, (ctx, a) => {
-    const r = call(f, ctx, a) as { toolMessageId?: string; nextMessageId?: string };
-    const m = message(ctx, r.toolMessageId ?? r.nextMessageId ?? "");
-    const other = m && ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).gte("stepOrder", m.stepOrder)).order("desc").take(2).find((x) => x._id !== m._id);
-    if (other) ctx.db.patch(m._id, { stepOrder: other.stepOrder + 1 });
-    return r;
-  });
-
 /** `f` of the main entry's component, which may stop the row `messageId`, or the ones of a thread: their streams end too. */
 function keeping(ctx: Ctx, messageId: string, threadId: string, seal: boolean | undefined, f: () => unknown): unknown {
   const one = message(ctx, messageId);
@@ -645,7 +633,7 @@ function keeping(ctx: Ctx, messageId: string, threadId: string, seal: boolean | 
 const threadId = v.string();
 const deleteThreadArgs = { threadId, limit: v.optional(v.number().int().min(1)) };
 
-const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"), v.literal("approvalClaims"));
+const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"), v.literal("approvalClaims"), v.literal("toolSteps"));
 const functions = {
   lib: {
     ...lib,
@@ -679,8 +667,8 @@ const functions = {
       ctx.db.patch(m._id, { status: "failed", error: NO_SEAL, job: undefined });
       return { failed: true };
     }),
-    finishStep: failsUnsealed(afterLast(lib.finishStep), { ok: false, failed: true }),
-    toolResults: failsUnsealed(afterLast(lib.toolResults), { ok: false, failed: true }),
+    finishStep: failsUnsealed(lib.finishStep, { ok: false, failed: true }),
+    toolResults: failsUnsealed(lib.toolResults, { ok: false, failed: true }),
     fail: failsUnsealed(lib.fail, true),
     turnToSeal: unsealed(lib.turnToSeal, () => true),
     sealTurn: unsealed(lib.sealTurn, () => true),
@@ -1176,8 +1164,8 @@ const functions = {
 
     /**
      * Deletes the details of messages deleted, or given another content, by a component that does not know them: the
-     * main entry's, or an earlier release's, after a rollback; and the streams of replies such a one ended. Those that go
-     * on get their timeout again. A batch per job, over every message of the shard with details.
+     * main entry's, or an earlier release's, after a rollback; and the streams of replies such a one ended, and the `toolSteps` of
+     * messages it deleted. Those that go on get their timeout again. A batch per job, over every message of the shard with any.
      */
     purgeOrphans: mutation({ args: {}, handler: (ctx) => purge(ctx, { cursor: "", all: false }) }),
     /**
@@ -1204,9 +1192,9 @@ function whyStopped(ctx: ReadCtx, streamId: string): string {
   return last?.error ?? "The stream has ended";
 }
 
-/** The tables only this entry's component knows, in the order they are purged. */
-const PURGED = ["messageDetails", "streams", "streamChunks", "approvalClaims"] as const;
-type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string }; approvalClaims: object };
+/** The tables with something beside a message, in the order they are purged: only `toolSteps` is of the main entry's component too. */
+const PURGED = ["messageDetails", "streams", "streamChunks", "approvalClaims", "toolSteps"] as const;
+type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string }; approvalClaims: object; toolSteps: object };
 type Purge = { cursor: string; all: boolean; table?: (typeof PURGED)[number] | undefined };
 /** Deletes a row, with `all` or when nothing needs it. False: it stays. */
 const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }, all: boolean) => boolean } = {
@@ -1232,6 +1220,11 @@ const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }
   approvalClaims(ctx, c, all) {
     if (!all && message(ctx, messageId(c._id))) return false;
     claimsDb(ctx).delete(c._id);
+    return true;
+  },
+  toolSteps(ctx, s) {
+    if (message(ctx, messageId(s._id))) return false;
+    ctx.db.delete(s._id as GenericId<"toolSteps">);
     return true;
   },
 };
