@@ -330,7 +330,7 @@ export const spines = query({ args: {}, handler: async (ctx) => (await ctx.db.qu
     expect(manual[0]!.message).toMatch(/in Ember it does: `inlineFn` \(b\.ts:\d+\)\. Decide/);
     const out = await compare(a, ["lendFn", "leveledFn", "methodsFn", "hookedFn", "hookedBothFn"].map((fn): Call => ({ fn, kind: ["leveledFn", "methodsFn"].includes(fn) ? "query" : "mutation", ...(fn === "lendFn" ? { args: { card: "c1", note: "soon" } } : {}) })));
     expect(holes(out)).toEqual({});
-    for (const line of [`type Books = DataModel["docs"];`, `type ExprOrValue as ExpressionOrValue, type IndexRange,`]) expect(a.text).toContain(line);
+    for (const line of [`type Books = NamedTableInfo<DataModel, "docs">;`, `type ExpressionOrValue, type IndexRange, type NamedTableInfo`]) expect(a.text).toContain(line);
     const files = ["b.ts", "triggers.ts"].map((f) => join(a.dir, "ember", f));
     const program = ts.createProgram(files, { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] });
     const errors = files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(f)).map((d) => `${d.file!.text.slice(0, d.start).split("\n").length}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));

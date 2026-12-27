@@ -584,16 +584,6 @@ export class FileRewriter {
   private typeRef(n: ts.TypeReferenceNode): void {
     const name = n.typeName.getText(this.sf);
     const arg = n.typeArguments?.[0];
-    const table2 = n.typeArguments?.[1];
-    // `NamedTableInfo<DM, "t">` is `DM["t"]` in Convex too.
-    if (arg && table2 && ts.isIdentifier(n.typeName) && this.a.importOf(n.typeName)?.name === "NamedTableInfo" && this.a.importOf(n.typeName)?.module === "convex/server") {
-      const open = ts.isTypeReferenceNode(arg) ? "" : "(";
-      this.e.replace(n.getStart(this.sf), arg.getStart(this.sf), open);
-      this.e.replace(arg.end, table2.getStart(this.sf), `${open && ")"}[`);
-      this.e.replace(table2.end, n.end, "]");
-      this.count("NamedTableInfo<DM, T> → DM[T]");
-      return;
-    }
     if (!arg || !ts.isLiteralTypeNode(arg) || !ts.isStringLiteral(arg.literal)) return;
     const table = arg.literal.text;
     if ((name === "Id" || name === "GenericId") && table === "_storage") {

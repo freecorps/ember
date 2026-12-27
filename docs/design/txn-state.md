@@ -17,8 +17,9 @@ codemod does with each piece, and adds the two things Ember lacks: state for one
 | **C** | `mergeStreams` | nothing | **Yes**: cursor and read ranges |
 
 I split the expected A in two, and put D (the types) in A2. A1 is small and closes a hole that exists today, so it should not wait
-for the conversions. D is three names: `IndexRange` joins `SAME_NAME`; `ExpressionOrValue` becomes Ember's `ExprOrValue`;
-`NamedTableInfo<DM, "t">` becomes `DM["t"]`. A1 and A2 ship without B or C.
+for the conversions. D is three names, which `@freecorps/ember-server` exports as Convex does and the codemod keeps
+(`SAME_NAME`): `IndexRange`, `ExpressionOrValue` (Ember's `ExprOrValue`) and `NamedTableInfo<DM, "t">` (`DM["t"]`). A1 and A2
+ship without B or C.
 
 ## 2. A: the builders
 
