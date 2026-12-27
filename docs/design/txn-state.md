@@ -282,6 +282,10 @@ list of what is accepted, and anything else refuses.
 - **A check of one value after its flush stays**: `if (touched.size > 100) throw new Error("...")` goes, word for word, to the end of that slot's
   `flush`. It asks about that value alone (its `size`, `length` or fields against literals, or a function whose whole body is that), and must not hold for a
   value that nothing used, which Ember does not flush. Any other check refuses. None is deleted.
+- **The flush of a value that nothing used is run by the codemod**, on what `create` makes (`packages/cli/src/migrate/fresh.ts`): in Convex `onSuccess` flushes in every mutation of the
+  builder, in Ember only a slot that something asked for is flushed. When it does nothing then (a loop over nothing, an `if` that says no, an early `return`), the two are the same and the
+  builder becomes its base. When it does something (a heartbeat, a check of who calls), or the codemod cannot tell, the builder asks for the slot itself:
+  `mutation.use((ctx) => { ctx.txn.get(touchedState); })`. What it can run is a closed list; anything else counts as doing something, which is right in both cases.
 - **A flush reads nothing of `ctx` that a builder added**, but for the slots: it gets the `ctx` of every mutation.
 - **No flush uses what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out, and in Ember
   every such call fails with `TxnStateFlushed`. It refuses with a check after both or without one, and the item names the value and the flush.
@@ -323,8 +327,7 @@ list of what is accepted, and anything else refuses.
   an enum, but is an object when it runs; and a `ctx` that the app makes up from entries and casts
   (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 
-Three things change, and the items say them. Every mutation has the slot, also one built without this builder. A value that nothing used is not flushed, where
-`onSuccess` ran each time. And when the trigger that fills it throws and the handler catches that, Convex goes on, and Ember undoes the write and fails with
+Two things change, and the items say them. Every mutation has the slot, also one built without this builder. And when the trigger that fills it throws and the handler catches that, Convex goes on, and Ember undoes the write and fails with
 `TxnStateRolledBack`: a write that may fill one inside a `try` with a `catch` is a `manual` item with the functions that do it.
 
 The first matters where code asks for the value: a helper with an optional field (`ctx.touched?.add(id)`, `if (ctx.touched) ... else ...`,

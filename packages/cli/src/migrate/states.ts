@@ -14,6 +14,8 @@
 //   that makes them (`await RUNS[k].flush(ctx, ctx[k])`). A check of one value after its flush (`if (touched.size) throw …`)
 //   stays, word for word, at the end of that flush.
 // - A flush reads nothing of `ctx` that a builder added, but for these.
+// - Where the flush of a value that nothing used may do something (fresh.ts), the builder asks for it itself, in a `.use()`: in Convex
+//   `onSuccess` ran in each of its mutations.
 // - Every `ctx.<key>` of the app is a read, in a converted file, and a `ctx` that has them is only used by a member's name, or handed to
 //   functions that are followed (trigger-writes.ts, `strayUse`). Two answers to one question: that one follows the values, and
 //   `readsOf` looks at every member of that name in the app, where a type may say that it could be one, and never that a value is none.
@@ -23,6 +25,7 @@
 import ts from "typescript";
 import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
+import { isIdle, type Fresh } from "./fresh.ts";
 import { Packaged } from "./packaged.ts";
 import { readsOutside, strayUse } from "./trigger-writes.ts";
 import { constantOf, freshName, isAssigned, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usedApart, usesOf, writtenBy } from "./builders.ts";
@@ -38,6 +41,8 @@ export interface State {
   /** `(ctx, value) => …` */
   flush?: string;
   order?: number;
+  /** Its flush does something also when nothing used it: the builder asks for it, so that it runs in each of its mutations. */
+  always?: boolean;
 }
 export interface BuilderStates {
   states: State[];
@@ -101,9 +106,6 @@ const wholeOf = (fn: FnNode): ts.Expression | undefined => {
   const [only, more] = fn.body.statements;
   return only && !more && ts.isReturnStatement(only) ? only.expression : undefined;
 };
-/** A value of the language, as what makes it says: the one that nothing used yet. */
-type Fresh = string | number | boolean | null | undefined | Set<Fresh> | Map<Fresh, Fresh> | Fresh[] | { [key: string]: Fresh };
-
 /** What a name or an expression is, while `onSuccess` is read. */
 type Value =
   | { is: "ctx"; fires: boolean }
@@ -723,7 +725,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
     const flushed = m.order[i];
     if (flushed && flushed.at.getSourceFile() !== made.at.getSourceFile()) return { why: WHY.files(key) };
     // (After the record that makes it, or before the builder: a flush only runs once every module is there.)
-    states.push({ key, name: "", at: made.at, after: made.after, create: made.create, ...(flushed ? { flush: flushText(a, flushed), ...(m.order.length > 1 ? { order: i + 1 } : {}) } : {}) });
+    states.push({ key, name: "", at: made.at, after: made.after, create: made.create, ...(flushed ? { flush: flushText(a, flushed), ...(m.order.length > 1 ? { order: i + 1 } : {}), ...(isIdle(a, flushed.fn, flushed.args, made.fresh) ? {} : { always: true }) } : {}) });
   }
   const left = given.properties.filter((p) => !m.gone.has(p));
   const whole = isEmpty && left.every((p) => ts.isSpreadAssignment(p) && a.symbolOf(skipOuter(p.expression)) === (paramsOf(fn)[0] && a.checker.getSymbolAtLocation(paramsOf(fn)[0]!.name))) && isOnly(fn, m.gone, answer!);

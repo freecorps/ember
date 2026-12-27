@@ -1,0 +1,255 @@
+// What code does with a value that nothing used yet, found by running it on that value (`ember migrate convex`, #240): a value that a
+// builder keeps for its triggers is flushed in every mutation in Convex, and in Ember only once something asked for it. The two are the
+// same when the flush of an unused one does nothing (`isIdle`).
+//
+// It runs the function as it is written, on a copy of the value, with a closed list of statements and calls: a loop over nothing, a
+// test that says no, an early `return`. All else stops it (`Stop`), and then the answer is that it may do something. What it changes is
+// its own: the copy, and what the function makes.
+
+import ts from "typescript";
+import { keyOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { constantOf, readFn } from "./builders.ts";
+
+/** A value of the language, as what makes it says: the one that nothing used yet. */
+export type Fresh = string | number | boolean | null | undefined | Set<Fresh> | Map<Fresh, Fresh> | Fresh[] | { [key: string]: Fresh };
+
+/** Something that it does not run. */
+class Stop extends Error {}
+const stop = (): never => {
+  throw new Stop();
+};
+/** The `ctx`, and what is read of it: it may be handed on, and nothing else is known of it. */
+const CTX = Symbol("ctx");
+class Closure {
+  readonly fn: FnNode;
+  readonly names: Names;
+  constructor(fn: FnNode, names: Names) {
+    this.fn = fn;
+    this.names = names;
+  }
+}
+type Names = Map<ts.Symbol, unknown>;
+type End = { returned: unknown } | undefined;
+
+const LOOPS = 100;
+const STEPS = 2000;
+const isPrimitive = (v: unknown): boolean => v === null || (typeof v !== "object" && typeof v !== "symbol" && typeof v !== "function");
+/** The methods it calls, by what they are on: of the language, and with no function given to them. */
+const METHODS: ReadonlyArray<readonly [abstract: abstract new (...args: never) => object, names: ReadonlySet<string>]> = [
+  [Set, new Set(["has", "add", "delete", "clear", "keys", "values", "entries"])],
+  [Map, new Set(["has", "get", "set", "delete", "clear", "keys", "values", "entries"])],
+  [Array, new Set(["includes", "indexOf", "slice", "concat", "join", "push", "keys", "values", "entries"])],
+];
+/** Those that are given one, and call it with each. */
+const EACH = new Set(["map", "filter", "forEach", "some", "every", "flatMap"]);
+const BINARY: { readonly [kind: number]: (l: never, r: never) => unknown } = {
+  [ts.SyntaxKind.GreaterThanToken]: (l, r) => l > r,
+  [ts.SyntaxKind.GreaterThanEqualsToken]: (l, r) => l >= r,
+  [ts.SyntaxKind.LessThanToken]: (l, r) => l < r,
+  [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => l <= r,
+  [ts.SyntaxKind.PlusToken]: (l, r) => l + r,
+  [ts.SyntaxKind.MinusToken]: (l, r) => l - r,
+  [ts.SyntaxKind.AsteriskToken]: (l, r) => l * r,
+};
+
+class Run {
+  private readonly a: Analysis;
+  private steps = 0;
+  constructor(a: Analysis) {
+    this.a = a;
+  }
+
+  call(fn: FnNode, args: readonly unknown[], around: Names = new Map(), depth = 0): unknown {
+    if (depth > 12 || !fn.body || fn.asteriskToken || usesArguments(fn)) return stop();
+    const names: Names = new Map(around);
+    paramsOf(fn).forEach((p, i) => {
+      if (p.dotDotDotToken) stop();
+      this.bind(p.name, args[i] === undefined && p.initializer ? this.value(p.initializer, names, depth) : args[i], names);
+    });
+    if (!ts.isBlock(fn.body)) return this.value(fn.body, names, depth);
+    return this.block(fn.body.statements, names, depth)?.returned;
+  }
+
+  // ------------------------------------------------------------------------------------------------ statements
+
+  private block(all: readonly ts.Statement[], names: Names, depth: number): End {
+    for (const s of all) {
+      const end = this.statement(s, names, depth);
+      if (end) return end;
+    }
+    return undefined;
+  }
+  private statement(s: ts.Statement, names: Names, depth: number): End {
+    if (++this.steps > STEPS) return stop();
+    if (ts.isBlock(s)) return this.block(s.statements, new Map(names), depth);
+    if (ts.isEmptyStatement(s)) return undefined;
+    if (ts.isExpressionStatement(s)) return void this.value(s.expression, names, depth);
+    if (ts.isReturnStatement(s)) return { returned: s.expression && this.value(s.expression, names, depth) };
+    if (ts.isVariableStatement(s) && s.declarationList.flags & ts.NodeFlags.Const) {
+      for (const d of s.declarationList.declarations) this.bind(d.name, d.initializer ? this.value(d.initializer, names, depth) : stop(), names);
+      return undefined;
+    }
+    if (ts.isIfStatement(s)) {
+      const next = this.test(s.expression, names, depth) ? s.thenStatement : s.elseStatement;
+      return next && this.statement(next, new Map(names), depth);
+    }
+    if (ts.isWhileStatement(s)) {
+      for (let i = 0; this.test(s.expression, names, depth); i++) {
+        const end = i < LOOPS ? this.statement(s.statement, new Map(names), depth) : stop();
+        if (end) return end;
+      }
+      return undefined;
+    }
+    if (ts.isForOfStatement(s) && !s.awaitModifier && ts.isVariableDeclarationList(s.initializer) && s.initializer.flags & ts.NodeFlags.Const) {
+      for (const x of this.list(this.value(s.expression, names, depth))) {
+        const inner: Names = new Map(names);
+        this.bind(s.initializer.declarations[0]!.name, x, inner);
+        const end = this.statement(s.statement, inner, depth);
+        if (end) return end;
+      }
+      return undefined;
+    }
+    return stop();
+  }
+  private bind(name: ts.BindingName, v: unknown, names: Names): void {
+    if (ts.isIdentifier(name)) {
+      const s = this.a.checker.getSymbolAtLocation(name);
+      return s ? void names.set(s, v) : stop();
+    }
+    for (const x of name.elements) {
+      const key = ts.isBindingElement(x) && !x.dotDotDotToken && !x.initializer && ts.isObjectBindingPattern(name) ? keyOf(x.propertyName ?? x.name) : undefined;
+      if (key === undefined) stop();
+      else this.bind((x as ts.BindingElement).name, this.member(v, key), names);
+    }
+  }
+  /** Each thing of a list, as it is now. */
+  private list(v: unknown): unknown[] {
+    const all = Array.isArray(v) || v instanceof Set || v instanceof Map ? [...v] : stop();
+    return all.length <= LOOPS ? all : stop();
+  }
+
+  // ------------------------------------------------------------------------------------------------ expressions
+
+  private test(e: ts.Expression, names: Names, depth: number): boolean {
+    const v = this.value(e, names, depth);
+    return v === CTX ? stop() : !!v;
+  }
+  private member(on: unknown, key: string): unknown {
+    if (on === CTX) return CTX;
+    if (on instanceof Set || on instanceof Map) return key === "size" ? on.size : stop();
+    if (Array.isArray(on)) return key === "length" ? on.length : stop();
+    return typeof on === "object" && on !== null && !(on instanceof Closure) && Object.hasOwn(on, key) ? (on as Record<string, unknown>)[key] : stop();
+  }
+  private value(e: ts.Expression, names: Names, depth: number): unknown {
+    const x = skipOuter(e);
+    if (++this.steps > STEPS) return stop();
+    const of = (y: ts.Expression) => this.value(y, names, depth);
+    if (ts.isAwaitExpression(x)) return of(x.expression);
+    if (ts.isStringLiteralLike(x)) return x.text;
+    if (ts.isNumericLiteral(x)) return Number(x.text);
+    if (x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return x.kind === ts.SyntaxKind.TrueKeyword;
+    if (x.kind === ts.SyntaxKind.NullKeyword) return null;
+    if (ts.isArrowFunction(x) || ts.isFunctionExpression(x)) return new Closure(x, names);
+    if (ts.isIdentifier(x)) {
+      const s = this.a.symbolOf(x);
+      if (s && names.has(s)) return names.get(s);
+      if (x.text === "undefined") return undefined;
+      const init = constantOf(this.a, x);
+      const own = init && skipOuter(init);
+      return own && (ts.isStringLiteralLike(own) || ts.isNumericLiteral(own)) ? of(own) : stop();
+    }
+    if (ts.isTemplateExpression(x)) return x.head.text + x.templateSpans.map((y) => this.text(of(y.expression)) + y.literal.text).join("");
+    if (ts.isConditionalExpression(x)) return of(this.test(x.condition, names, depth) ? x.whenTrue : x.whenFalse);
+    if (ts.isArrayLiteralExpression(x)) return x.elements.flatMap((y) => (ts.isSpreadElement(y) ? this.list(of(y.expression)) : [ts.isOmittedExpression(y) ? stop() : of(y)]));
+    if (ts.isPropertyAccessExpression(x)) {
+      const on = of(x.expression);
+      return x.questionDotToken && (on === undefined || on === null) ? undefined : this.member(on, x.name.text);
+    }
+    if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) return !this.test(x.operand, names, depth);
+    if (ts.isBinaryExpression(x)) return this.binary(x, names, depth);
+    if (ts.isNewExpression(x) && this.isGlobal(x.expression, "Set", "Map")) return x.arguments?.length ? this.from(x.expression.getText(), this.list(of(x.arguments[0]!))) : this.from(x.expression.getText(), []);
+    return ts.isCallExpression(x) && !x.questionDotToken && !x.arguments.some(ts.isSpreadElement) ? this.answer(x, names, depth) : stop();
+  }
+  private text(v: unknown): string {
+    return isPrimitive(v) ? String(v) : stop();
+  }
+  private from(name: string, all: unknown[]): unknown {
+    if (name === "Set") return new Set(all);
+    return all.every((y) => Array.isArray(y) && y.length === 2) ? new Map(all as Array<[unknown, unknown]>) : stop();
+  }
+  private binary(x: ts.BinaryExpression, names: Names, depth: number): unknown {
+    const op = x.operatorToken.kind;
+    const of = (y: ts.Expression) => this.value(y, names, depth);
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) return this.test(x.left, names, depth) === (op === ts.SyntaxKind.AmpersandAmpersandToken) ? of(x.right) : of(x.left);
+    if (op === ts.SyntaxKind.EqualsToken) {
+      // `run.count = 0`
+      const to = skipOuter(x.left);
+      const on = ts.isPropertyAccessExpression(to) ? of(to.expression) : stop();
+      this.member(on, (to as ts.PropertyAccessExpression).name.text);
+      if (on === CTX || on instanceof Set || on instanceof Map || Array.isArray(on)) return stop();
+      return ((on as Record<string, unknown>)[(to as ts.PropertyAccessExpression).name.text] = of(x.right));
+    }
+    const [l, r] = [of(x.left), of(x.right)];
+    if (l === CTX || r === CTX) return stop();
+    if (op === ts.SyntaxKind.QuestionQuestionToken) return l ?? r;
+    if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) return l === r;
+    if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return l !== r;
+    return BINARY[op] && isPrimitive(l) && isPrimitive(r) ? BINARY[op](l as never, r as never) : stop();
+  }
+  /** What a call answers. */
+  private answer(x: ts.CallExpression, names: Names, depth: number): unknown {
+    const callee = skipOuter(x.expression);
+    const args = () => x.arguments.map((y) => this.value(y, names, depth));
+    const given = (f: Closure | FnNode, xs: readonly unknown[]) => (f instanceof Closure ? this.call(f.fn, xs, f.names, depth + 1) : this.call(f, xs, undefined, depth + 1));
+    if (!ts.isPropertyAccessExpression(callee)) {
+      const s = ts.isIdentifier(callee) ? this.a.symbolOf(callee) : undefined;
+      const held = s && names.get(s);
+      const f = held instanceof Closure ? held : readFn(this.a, callee);
+      return f ? given(f, args()) : stop();
+    }
+    const name = callee.name.text;
+    if (callee.questionDotToken) return stop();
+    if (this.isGlobal(callee.expression, "Object", "Array", "Promise")) {
+      const [v, more] = args();
+      const of = `${callee.expression.getText()}.${name}`;
+      if (more !== undefined) return stop();
+      if (of === "Array.from" || of === "Promise.all") return this.list(v);
+      if (typeof v !== "object" || v === null || v instanceof Closure || v instanceof Set || v instanceof Map) return stop();
+      return of === "Object.keys" ? Object.keys(v) : of === "Object.values" ? Object.values(v) : of === "Object.entries" ? Object.entries(v) : stop();
+    }
+    const on = this.value(callee.expression, names, depth);
+    if (on === CTX) return stop();
+    const xs = args();
+    const [f] = xs;
+    if (f instanceof Closure) {
+      if (!EACH.has(name) || xs.length !== 1 || !(Array.isArray(on) || (name === "forEach" && (on instanceof Set || on instanceof Map)))) return stop();
+      const each = Array.isArray(on) ? on.map((y, i) => [y, i]) : on instanceof Map ? [...on].map(([k, v]) => [v, k]) : [...(on as Set<unknown>)].map((y) => [y, y]);
+      const all = this.list(each).map((y) => given(f, y as unknown[]));
+      if (name === "forEach") return undefined;
+      if (name === "map") return all;
+      if (name === "flatMap") return all.flat(1);
+      const is = all.map((y) => (y === CTX ? stop() : !!y));
+      return name === "some" ? is.includes(true) : name === "every" ? !is.includes(false) : (on as unknown[]).filter((_, i) => is[i]);
+    }
+    if (!METHODS.some(([type, names]) => on instanceof type && names.has(name))) return stop();
+    const out = (on as Record<string, (...args: unknown[]) => unknown>)[name]!(...xs);
+    return ["keys", "values", "entries"].includes(name) ? [...(out as Iterable<unknown>)] : out;
+  }
+  /** A name of the language: `Object`, that no declaration of the app or import is. */
+  private isGlobal(e: ts.Expression, ...names: string[]): boolean {
+    const x = skipOuter(e);
+    const s = ts.isIdentifier(x) && names.includes(x.text) ? this.a.checker.getSymbolAtLocation(x) : undefined;
+    return !!s && !(s.flags & ts.SymbolFlags.Alias) && !!s.declarations?.length && s.declarations.every((d) => d.getSourceFile().isDeclarationFile && !this.a.inProject(d));
+  }
+}
+
+/** Whether a function given a `ctx` and a value that nothing used does nothing. `args`: which of the two each argument is. */
+export function isIdle(a: Analysis, fn: FnNode, args: ReadonlyArray<"ctx" | "state">, fresh: Fresh): boolean {
+  try {
+    new Run(a).call(fn, args.map((x) => (x === "ctx" ? CTX : structuredClone(fresh))));
+    return true;
+  } catch (e) {
+    if (e instanceof Stop) return false;
+    throw e;
+  }
+}

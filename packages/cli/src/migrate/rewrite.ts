@@ -699,7 +699,7 @@ export class FileRewriter {
     const extra = plan.form === "base" || !plan.takes.extra ? undefined : freshName(this.a, "extra", [plan.form === "ctx" ? (plan.name ?? plan.fn) : (plan.custom.name ?? plan.custom.input)]);
     this.e.replace(n.getStart(sf), base.getStart(sf), `${extra && plan.form !== "base" ? `(${extra}: ${this.extraType(plan)}) => ` : ""}${open}`);
     if (plan.form === "base" && plan.of === "states") {
-      this.e.rearrange(base.end, n.end, [close]);
+      this.e.rearrange(base.end, n.end, [close + this.alwaysAsked(plan.states.states)]);
       this.dropped.set(n.arguments[1]!, undefined);
       this.count("customMutation(…, { args, input }) that keeps values for its triggers → builder");
       return this.keptItem(n, plan.states.states);
@@ -765,14 +765,26 @@ export class FileRewriter {
         this.e.replace(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
       }
     }
-    if (plan.states) this.keptItem(n, plan.states.states);
+    if (plan.states) {
+      // (After it: what makes one does nothing else.)
+      this.e.insert(n.end, this.alwaysAsked(plan.states.states));
+      this.keptItem(n, plan.states.states);
+    }
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
   }
 
+  /** `.use((ctx) => { ctx.txn.get(touchedState); })`: a value whose flush does something also when nothing used it is there in each mutation of the builder. */
+  private alwaysAsked(states: readonly State[]): string {
+    const asked = states.filter((s) => s.always);
+    for (const s of asked) if (s.at.getSourceFile() !== this.sf) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
+    return asked.length ? `.use((ctx) => { ${asked.map((s) => `ctx.txn.get(${s.name});`).join(" ")} })` : "";
+  }
   private keptItem(n: ts.CallExpression, states: readonly State[]): void {
     const flushed = states.filter((s) => s.flush);
-    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${flushed.length ? "; one that puts nothing in it flushes nothing, where `onSuccess` ran each time: check that a flush of an empty value did nothing" : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
+    const always = flushed.filter((s) => s.always).map((s) => `\`${s.name}\``);
+    const some = flushed.length > always.length;
+    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${some ? `; one that puts nothing in it flushes nothing, where \`onSuccess\` ran each time${always.length ? "" : ": the flush of a value that nothing used was read, and does nothing"}` : ""}${always.length ? `. ${always.join(", ")}: the flush may do something also with a value that nothing used, so this builder asks for it in each mutation (\`.use()\`), as \`onSuccess\` did; a mutation built without it does not` : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
   }
   /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
   private txnStates(): void {
