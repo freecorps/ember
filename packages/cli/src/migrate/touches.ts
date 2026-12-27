@@ -3278,9 +3278,9 @@ export class Database {
   private over(e: ts.Expression | ts.Declaration, own: Own, all: () => void, t = this.a.checker.getTypeAtLocation(e)): void {
     if (ts.isExpression(e)) {
       const x = skipOuter(e);
-      if (this.a.givenQueries.argsOf(e)) return this.query(e, own);
+      if (this.a.isQueryValue(e)) return this.query(e, own);
       // (A generator that is called there: read with the call. And what the language gives.)
-      if (this.a.isQueryValue(e) || (ts.isCallExpression(x) && (this.functionOf(x.expression)?.asteriskToken || this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration)))) return;
+      if (ts.isCallExpression(x) && (this.functionOf(x.expression)?.asteriskToken || this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration))) return;
       // (One that was called elsewhere runs here.)
       const { calls, isAll } = this.a.generators.given(e);
       if (isAll) return calls.forEach((c) => this.call(c, own, e, all));
@@ -4827,15 +4827,11 @@ export class Database {
     const call = d && ts.isParameter(d) && isFnNode(d.parent) ? outerOf(d.parent).parent : undefined;
     return !!call && ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && ["withIndex", "withSearchIndex", "filter"].includes(call.expression.name.text) && this.isQuery(call.expression.expression);
   }
-  /** What a query that has a name reads: the table is where it is made. */
+  /** What a query that has a name reads: the table is where it is made. (One that is made in `e` is walked, or the function that makes it is.) */
   private query(e: ts.Expression, own: Own): void {
-    let x = skipOuter(e);
-    while (ts.isCallExpression(x) && ts.isPropertyAccessExpression(skipOuter(x.expression)) && !this.a.ctxPath(x.expression) && !this.functionOf(x.expression)) x = skipOuter((skipOuter(x.expression) as ts.PropertyAccessExpression).expression);
-    if (ts.isCallExpression(x)) return; // (walked, or the function that makes it is)
-    const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
-    const made = init ? [init] : (this.a.givenQueries.argsOf(x) ?? []);
-    if (!made.length) return void own.reads.add(ALL);
-    for (const { reads, runs } of made.map((y) => this.ownOf(y))) {
+    const made = this.a.givenQueries.sourcesOf(e);
+    if (!made) return void own.reads.add(ALL);
+    for (const { reads, runs } of [...made].map((y) => this.ownOf(y))) {
       for (const t of reads) own.reads.add(t);
       own.runs.push(...runs);
     }
@@ -4912,6 +4908,10 @@ export class Database {
         if (is) named(n as ts.VariableDeclaration, mine, is);
         const ofRest = ts.isForOfStatement(n) && !n.awaitModifier && ts.isVariableDeclarationList(n.initializer) ? inRest(n.expression) : undefined;
         if (ofRest) named(((n as ts.ForOfStatement).initializer as ts.VariableDeclarationList).declarations[0]!, mine, ofRest);
+        // (`q.collect()`, of a query that was made elsewhere.)
+        const made = ts.isCallExpression(n) || ts.isForOfStatement(n) ? this.a.givenQueries.readBy(n) : undefined;
+        if (made === "unknown") return void hits.set(by, { read: n, table: [...writes][0]!, isWrite: false });
+        made?.forEach(visit);
         if (ts.isCallExpression(n)) {
           const segs = this.a.ctxPath(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;

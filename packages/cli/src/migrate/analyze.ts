@@ -28,6 +28,7 @@ import { inOrder } from "./type-order.ts";
 import type { State } from "./module-state.ts";
 import { Generators } from "./generators.ts";
 import { GivenQueries } from "./given-queries.ts";
+import type { Tests } from "./tested.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -506,6 +507,9 @@ export class Analysis {
 
   /** The claims of the user's row that the app's own `ember.claims` returns (identity.ts). */
   replacedClaims: ReadonlySet<string> = new Set();
+
+  /** What only tests use, which is not in the program (test-files.ts). */
+  tests: Tests | undefined;
 
   constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string, name = rel) {
     this.program = program;
@@ -4337,8 +4341,8 @@ export class Analysis {
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
           const sites = new Set(t.refs.map((r) => `${this.name(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
           this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} ${c.callbacks ? `runs a function it is given (\`${norm(c.mixed!.param, 60)}\`), synchronous in some calls and not in others` : `takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`)`}`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); ${c.callbacks ? "the other calls" : "actions"} keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
-        } else if (c.pure && this.converts(c) && !c.parent) {
-          this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (${c.callbacks ? "every call hands it functions that are" : "its WebCrypto calls have synchronous forms, or it awaits only functions that do"}): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
+        } else if ((c.pure || this.givenQueries.isGiven(c.node)) && this.converts(c) && !c.parent) {
+          this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (${!c.pure ? "every call gives it a query" : c.callbacks ? "every call hands it functions that are" : "its WebCrypto calls have synchronous forms, or it awaits only functions that do"}): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
         }
         continue;
       }
