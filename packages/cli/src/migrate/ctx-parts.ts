@@ -13,6 +13,12 @@ import { isNew, writes } from "./own-ctx.ts";
 /** Those whose types and values are Convex's: what they give under `runQuery` is the ctx's. */
 const CONVEX = /\/(node_modules\/(convex|convex-helpers|@convex-dev\/[^/]+)|_generated)\//;
 
+/** A ctx of `convex/server`: what it is of (`GenericQueryCtx<DataModel>`) is the app's tables. */
+const CTX = /^Generic(Query|Mutation|Action)Ctx$/;
+const SERVER = /\/node_modules\/convex\//;
+/** The types of TypeScript's own that say which members of another type a value has. */
+const PICKS = new Set(["Pick", "Omit", "Partial", "Required", "Readonly"]);
+
 /** The errors and validators of `convex/values`. */
 const VALUES = /\/node_modules\/convex\/dist\/[^/]+\/values\//;
 /** The most types that one is followed to, and the most pairs of them that one value is compared by. */
@@ -42,37 +48,66 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     if (!out) fitting.set(t, (out = [...names].filter((m) => typesOf(t).some((x) => !!checker.getPropertyOfType(x, m)))));
     return out;
   };
+  /** Whether the app says what a member is: where it writes it, or by a type that makes it (`{ [K in "a" | "b"]: R }`). */
+  const isOurs = (p: ts.Symbol, of: ts.Type): boolean =>
+    p.declarations?.length
+      ? p.declarations.some((d) => a.inProject(d))
+      : // (`type Ctxs = Record<"near" | "far", QueryCtx>`: by its name in the app.)
+        [of.symbol, of.aliasSymbol].some((x) => x?.declarations?.some((d) => a.inProject(d))) || (isPick(of) && argumentsOf(of).some((x) => typesOf(x).some((y) => isOurs(p, y))));
   /** The types that a value of a type gives: its elements, its members, what it returns, what it calls a function with. */
   const inside = (t: ts.Type): readonly ts.Type[] =>
     typesOf(t).flatMap((x) => [
       ...(x.isIntersection() ? x.types : []),
-      ...argumentsOf(x),
+      ...heldBy(x),
       ...[x.getStringIndexType(), x.getNumberIndexType()].filter((y) => !!y),
-      ...(x.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(x).filter((p) => p.declarations?.some((d) => a.inProject(d))).map((p) => checker.getTypeOfSymbol(p)) : []),
+      ...(x.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(x).filter((p) => isOurs(p, x)).map((p) => checker.getTypeOfSymbol(p)) : []),
       ...checker.getSignaturesOfType(x, ts.SignatureKind.Call).flatMap((c) => [checker.getReturnTypeOfSignature(c), ...c.parameters.flatMap((p) => typesOf(checker.getTypeOfSymbol(p)).flatMap((y) => checker.getSignaturesOfType(y, ts.SignatureKind.Call))).flatMap((f) => f.parameters.map((p) => checker.getTypeOfSymbol(p)))]),
     ]);
-  const argumentsOf = (t: ts.Type): readonly ts.Type[] => (((t as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : (t.aliasTypeArguments ?? []));
+  const isReference = (t: ts.Type): boolean => !!(((t as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Reference);
+  const argumentsOf = (t: ts.Type): readonly ts.Type[] => (isReference(t) ? checker.getTypeArguments(t as ts.TypeReference) : (t.aliasTypeArguments ?? []));
+  /**
+   * The types of the values that one of a type may have in it, for those that are not read out of it: `R` of an `R[]`, a `Set<R>`, a
+   * `Box<R>`. Two are not taken for that: a ctx has the app's tables only, and `Pick<QueryCtx, "db">` has no ctx, but members of one.
+   */
+  const heldBy = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : isPick(t) ? argumentsOf(t).flatMap(pickedOf) : [...argumentsOf(t), ...basesOf(t)]);
+  const pickedOf = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : t.isUnionOrIntersection() ? t.types.flatMap(pickedOf) : isPick(t) ? heldBy(t) : [t]);
+  /** What a type of the app's has by the one that it extends: `interface Kept extends Set<QueryCtx>`. (`Set<T>`, of its own `T`: it has that by itself.) */
+  const basesOf = (t: ts.Type): readonly ts.Type[] => {
+    const of = (t as ts.TypeReference).target ?? t;
+    if (!of.isClassOrInterface?.() || !of.symbol.declarations?.some((d) => a.inProject(d))) return [];
+    return checker.getBaseTypes(of).flatMap(heldBy).filter((x) => !(x.flags & ts.TypeFlags.TypeParameter));
+  };
+  // (A tuple has no name.)
+  const isCtx = (t: ts.Type): boolean => isReference(t) && CTX.test(t.symbol?.name ?? "") && !!t.symbol.declarations?.every((d) => SERVER.test(d.getSourceFile().fileName));
+  const isPick = (t: ts.Type): boolean => !isReference(t) && !!t.aliasSymbol && PICKS.has(t.aliasSymbol.name) && !!t.aliasSymbol.declarations?.every((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   /** The same, of what it has in it too: `{ ctx: QueryCtx; ids: ItemId[] }`, `R[]`, `Record<string, R>`, `() => R`. */
-  const holding = new Map<ts.Type, readonly string[]>();
+  const holding = new Map<ts.Type, { has: readonly string[]; asks: readonly string[] }>();
   /** What a cast says that a value of a type parameter is (`isHandedOn`): who gives one is asked for that. */
   const said = new Map<ts.Type, Set<ts.Type>>();
-  const holds = (t: ts.Type): readonly string[] => {
+  const holds = (t: ts.Type): readonly string[] => holdsOf(t).has;
+  /** The same, and what the ctx has that a `Pick` in it is of: an `any` that is given for `Pick<QueryCtx, "db">` may be a whole one, and be taken for it later. */
+  const asks = (t: ts.Type): readonly string[] => holdsOf(t).asks;
+  const namesPicked = (t: ts.Type): readonly string[] =>
+    isPick(t) ? argumentsOf(t).flatMap((x) => [...fits(x), ...namesPicked(x)]) : t.isUnionOrIntersection() ? t.types.flatMap(namesPicked) : [];
+  const holdsOf = (t: ts.Type): { has: readonly string[]; asks: readonly string[] } => {
     const known = holding.get(t);
     if (known) return known;
     const seen = new Set([t]);
-    const out = new Set<string>();
+    const [out, picked] = [new Set<string>(), new Set<string>()];
     for (const x of seen) {
       for (const y of said.get(x) ?? []) seen.add(y);
       const has = holding.get(x);
-      for (const m of has ?? fits(x)) out.add(m);
+      for (const m of has?.has ?? fits(x)) out.add(m);
+      for (const m of has?.asks ?? namesPicked(x)) picked.add(m);
       if (!has) for (const y of inside(x)) seen.add(y);
       // (A type that grows as it is read: not known.)
       if (seen.size > MOST_TYPES) for (const m of names) out.add(m);
       if ([...names].every((m) => out.has(m))) break;
     }
-    holding.set(t, [...out]);
-    if (!out.size) for (const x of seen) holding.set(x, []);
-    return holding.get(t)!;
+    const all = { has: [...out], asks: [...new Set([...out, ...picked])] };
+    holding.set(t, all);
+    if (!all.asks.length) for (const x of seen) holding.set(x, all);
+    return all;
   };
   const isConvex = (d: ts.Node): boolean => CONVEX.test(d.getSourceFile().fileName);
   /** Whether a type says all that a value of it has: no `any`, no `object`, no `{}`, nothing by any name, nothing of a package's. */
@@ -90,7 +125,8 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
   const isKnown = (t: ts.Type, name: string): boolean =>
     typesOf(t).every((x) => {
       const has = checker.getPropertyOfType(x, name);
-      if (!has) return isTold(x);
+      // (An `any` that was given for `Pick<QueryCtx, "db">` may have the rest of a ctx too.)
+      if (!has) return isTold(x) && !isPick(x);
       const by = has.declarations;
       return !!by?.length && by.every((d) => isConvex(d) || (a.inProject(d) && (ts.isPropertySignature(d) || ts.isMethodSignature(d) || ts.isPropertyAssignment(d))));
     });
@@ -115,7 +151,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     }
   };
   const compare = (from: ts.Type, to: ts.Type, meets: (from: ts.Type, to: ts.Type) => void): void => {
-    const asked = holds(to);
+    const asked = asks(to);
     if (!asked.length || isNothing(from)) return;
     if (isAny(from)) return lose(asked);
     lose(fits(to).filter((m) => !isKnown(from, m)));
@@ -123,14 +159,18 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     for (const x of typesOf(from))
       for (const y of typesOf(to)) {
         // (`any[]` for `Iterable<R>`: each with each, where they are not the same thing.)
-        const [has, of] = [argumentsOf(x), argumentsOf(y)];
+        const [has, of] = [heldBy(x), heldBy(y)];
         const same = has.length === of.length && ((x as ts.TypeReference).target === (y as ts.TypeReference).target || (!!x.aliasSymbol && x.aliasSymbol === y.aliasSymbol));
         has.forEach((h, i) => (same ? [of[i]!] : of).forEach((o) => meets(h, o)));
         const [listed, index] = [y.getNumberIndexType() ?? y.getStringIndexType(), x.getNumberIndexType() ?? x.getStringIndexType()];
-        if (listed) for (const h of index ? [index] : checker.getPropertiesOfType(x).filter((p) => p.declarations?.some((d) => a.inProject(d))).map((p) => checker.getTypeOfSymbol(p))) meets(h, listed);
+        if (listed) for (const h of index ? [index] : checker.getPropertiesOfType(x).filter((p) => !p.declarations?.length || isOurs(p, x)).map((p) => checker.getTypeOfSymbol(p))) meets(h, listed);
         for (const p of y.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(y) : []) {
-          const h = p.declarations?.some((d) => a.inProject(d)) ? checker.getPropertyOfType(x, p.name) : undefined;
-          if (h) meets(checker.getTypeOfSymbol(h), checker.getTypeOfSymbol(p));
+          // (Those of the language's own and of Convex's have no other's in them, and one of a `Record<"a", R>` is declared nowhere.)
+          if (p.declarations?.length && p.declarations.every((d) => isConvex(d) || a.program.isSourceFileDefaultLibrary(d.getSourceFile()))) continue;
+          const h = checker.getPropertyOfType(x, p.name);
+          const by = h ? checker.getTypeOfSymbol(h) : index;
+          if (by) meets(by, checker.getTypeOfSymbol(p));
+          else if (isPick(x)) lose(asks(checker.getTypeOfSymbol(p)));
         }
         const [gives, wants] = [x, y].map((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => checker.getReturnTypeOfSignature(c)));
         gives!.forEach((h) => wants!.forEach((o) => meets(h, o)));
@@ -147,7 +187,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     if (!calls.length) return;
     for (const f of checker.getSignaturesOfType(typeOf(x), ts.SignatureKind.Call))
       f.parameters.forEach((p, at) => {
-        const which = holds(checker.getTypeOfSymbol(p));
+        const which = asks(checker.getTypeOfSymbol(p));
         if (which.length && calls.some((c) => !!c.parameters[at] && isAny(checker.getTypeOfSymbolAtLocation(c.parameters[at]!, x)))) lose(which);
       });
   };
@@ -231,22 +271,34 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     if ((ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) && !isHandedOn(n)) {
       const to = checker.getTypeFromTypeNode(n.type);
       const from = typeOf(skipOuter(n.expression));
-      const has = isAny(from) ? [] : holds(from);
-      lose(holds(to).filter((m) => !has.includes(m)));
-      if (!isAny(from)) meets(from, to);
+      if (isAny(from)) lose(asks(to));
+      else {
+        const has = holds(from);
+        lose(holds(to).filter((m) => !has.includes(m)));
+        meets(from, to);
+      }
     }
-    if (ts.isTypePredicateNode(n)) lose(n.type ? holds(checker.getTypeFromTypeNode(n.type)) : []);
+    // `function up(c: QueryCtx): QueryCtx; function up(c: any): any { … }`: what the body gives, for what each of the others says.
+    if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body) {
+      const by = checker.getSignatureFromDeclaration(n);
+      for (const d of (n.name && checker.getSymbolAtLocation(n.name)?.declarations) ?? []) {
+        const says = d !== n && isFnNode(d) && !d.body ? checker.getSignatureFromDeclaration(d) : undefined;
+        if (by && says) meets(checker.getReturnTypeOfSignature(by), checker.getReturnTypeOfSignature(says));
+      }
+    }
+    if (ts.isTypePredicateNode(n)) lose(n.type ? asks(checker.getTypeFromTypeNode(n.type)) : []);
     // What a package gives.
     if ((ts.isCallExpression(n) && n.expression.kind !== ts.SyntaxKind.SuperKeyword) || ts.isNewExpression(n)) {
-      const by = checker.getResolvedSignature(n)?.declaration;
+      // (`new Triggers<DataModel>()`: a class that writes no constructor.)
+      const by = checker.getResolvedSignature(n)?.declaration ?? (ts.isNewExpression(n) ? classAt(n.expression) : undefined);
       if (!by || (!a.inProject(by) && !isConvex(by))) lose(fits(typeOf(n)));
       // (`as<R>(value)`: what the call says it gives, that nothing it is given has.)
       const isOpen = !by || (!isConvex(by) && (!a.inProject(by) || !!(by as ts.SignatureDeclaration).typeParameters?.length));
-      const gives = isOpen ? holds(typeOf(n)) : [];
+      const gives = isOpen ? asks(typeOf(n)) : [];
       if (gives.length) {
         const callee = skipOuter(n.expression);
         const from = [...(n.arguments ?? []), ...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : [])].map((x) => typeOf(ts.isSpreadElement(x) ? x.expression : x));
-        lose(gives.filter((m) => !from.some((t) => !isAny(t) && holds(t).includes(m))));
+        lose(gives.filter((m) => !from.some((t) => !isAny(t) && asks(t).includes(m))));
       }
       n.arguments?.forEach((e, at) => {
         if (ts.isSpreadElement(e)) lose(isAny(typeOf(e.expression)) ? askedAfter(n, at) : []);
@@ -264,14 +316,20 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       const all = typeOf(n.expression);
       const each = isAny(all) ? all : (all.getNumberIndexType() ?? argumentsOf(all)[0]);
       if (each) meets(each, typeOf(n.initializer));
-      else lose(holds(typeOf(n.initializer)));
+      else lose(asks(typeOf(n.initializer)));
     }
     ts.forEachChild(n, visit);
+  };
+  /** The class of Convex's that a name is: not a variable that is said to have one (`const T: typeof Triggers = other`). */
+  const classAt = (e: ts.Expression): ts.ClassDeclaration | undefined => {
+    const x = skipOuter(e);
+    const by = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(x) ? x.name : x);
+    return (by && by.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(by) : by)?.declarations?.find((d): d is ts.ClassDeclaration => ts.isClassDeclaration(d) && isConvex(d));
   };
   /** The names that the parameters from `at` on ask for. */
   const askedAfter = (call: ts.CallExpression | ts.NewExpression, at: number): readonly string[] => {
     const by = checker.getResolvedSignature(call)?.declaration;
-    return by && a.inProject(by) && !ts.isJSDocSignature(by) ? by.parameters.slice(at).flatMap((p) => [...holds(typeOf(p))]) : [];
+    return by && a.inProject(by) && !ts.isJSDocSignature(by) ? by.parameters.slice(at).flatMap((p) => [...asks(typeOf(p))]) : [];
   };
   a.eachFile((sf) => ts.forEachChild(sf, visit));
   return names;

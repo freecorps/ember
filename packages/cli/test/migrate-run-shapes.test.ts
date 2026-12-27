@@ -7,6 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
+import { convexGenerated } from "./convex-oracle.ts";
 import { load, loadModule, runConvex, runEmber } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
 
@@ -37,13 +38,29 @@ export declare function counted<T>(ctx: T): T;
 export declare class Counted { constructor(ctx: unknown); runQuery(ref: any, args: object): Promise<any> }
 export declare const theirs: Theirs;
 `;
+/** A module with the ctx given by parts of its type. */
+const NEAR = `import { Triggers } from "convex-helpers/server/triggers";
+import type { DataModel, Id } from "./_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "./_generated/server";
+type Ctx = QueryCtx | MutationCtx;
+async function nameOf(ctx: Pick<QueryCtx, "db">, id: Id<"items">) { return (await ctx.db.get(id))?.name; }
+async function asked(ctx: Pick<Ctx, "runQuery" | "db">, id: Id<"items">) { return await nameOf(ctx, id); }
+export async function both(ctx: Ctx, own: MutationCtx, id: Id<"items">) { return [await nameOf(ctx, id), await asked(own, id)]; }
+export const triggers = new Triggers<DataModel, MutationCtx & { seen: string[] }>();
+`;
 const ARGS = "{ ids, id }: { ids: ItemId[]; id: ItemId }";
 const f = (body: string, kind = "mutation", name = "f") => `export const ${name} = ${kind}({ args: {}, handler: async (ctx: ${kind === "query" ? "QueryCtx" : "MutationCtx"}, ${ARGS}) => {\n  ${body}\n} });\n`;
+const SCHEMA = `import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+export default defineSchema({ items: defineTable({ name: v.string() }), logs: defineTable({ name: v.string() }) });
+`;
 let seq = 0;
-function run(source: string) {
+/** `real`: the types are those that Convex generates of a schema, and this other file is in the app. */
+function run(source: string, real?: string) {
   const dir = join(TMP, `migrate-run-shapes-${process.pid}-${seq++}`, "convex");
   mkdirSync(join(dir, "_generated"), { recursive: true });
-  for (const [file, text] of [["a.ts", HEAD + source], ["_generated/server.d.ts", GEN], ["../package.json", "{}"], ["../node_modules/counted/index.d.ts", COUNTED]] as const) {
+  if (real !== undefined) convexGenerated(join(dir, ".."));
+  for (const [file, text] of [["a.ts", HEAD + source], ...(real === undefined ? [["_generated/server.d.ts", GEN]] : [["schema.ts", SCHEMA], ["near.ts", real]]), ["../package.json", "{}"], ["../node_modules/counted/index.d.ts", COUNTED]] as Array<[string, string]>) {
     mkdirSync(dirname(join(dir, file)), { recursive: true });
     writeFileSync(join(dir, file), text);
   }
@@ -53,7 +70,7 @@ function run(source: string) {
   } finally {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
-  const said = (is: (x: MigrateResult["findings"][number]) => boolean) => r.findings.filter(is).map((x) => x.message).join("\n");
+  const said = (is: (x: MigrateResult["findings"][number]) => boolean) => r.findings.filter((x) => x.file !== "near.ts" && is(x)).map((x) => x.message).join("\n");
   return { out: r.outputs["a.ts"] ?? HEAD + source, errors: r.outputs["errors.ts"], why: said((x) => x.severity === "manual"), kept: said((x) => x.code === "kept-load") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
@@ -260,7 +277,7 @@ export function hidden<Ctx, Args extends unknown[], R>(handler: (ctx: Ctx, ...ar
       expect(runEmber(ready(out, errors ? { "./errors": loadModule(errors) } : {}), { ids }, rows)).toEqual(answer);
     }
   };
-  it.each<[string, string, ((names: string[]) => unknown)?, string?]>([
+  const ONLY: ReadonlyArray<[string, string, ((names: string[]) => unknown)?, string?]> = [
     ["an object that has the ctx's own", RUNS + f("return await labelsOf({ runQuery: ctx.runQuery }, ids);", "query")],
     ["a copy of the ctx", RUNS + f("return await labelsOf({ ...ctx, runQuery: ctx.runQuery }, ids);", "query")],
     ["the ctx of a helper", `${RUNS}async function named(ctx: Pick<QueryCtx, "runQuery">, ids: ItemId[]) { return await labelsOf(ctx, ids); }\n${f("return await named(ctx, ids);", "query")}`],
@@ -276,8 +293,12 @@ export const g = mutation({ args: {}, handler: async (ctx) => { await told(ctx);
     ["a list of any, and an object of any that is made there", `${RUNS}${f("const out: any = {}; for (const k of ids) out[k] = 1; const rows: any[] = await labelsOf(ctx, ids); return rows.map((r) => [r, out]);", "query")}`, (names) => names.map((name) => [name, Object.fromEntries(names.map((x) => [`items:${x}`, 1]))])],
     ["a ctx in an object of its own kind, and in what that has", `${RUNS}type Near = { ctx: QueryCtx; more?: Near };\ntype Far = { ctx: QueryCtx; more?: Far; at?: number };\nasync function mid(i: Near, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("const far: Far = { ctx, more: { ctx } }; return await mid(far, ids);", "query")}`],
     ["a class and a cast that have no such member", `${RUNS}class Names { all: string[] = []; add(n: any) { this.all.push(n as string); } }\n${f("const n = new Names(); n.add((ctx as { by?: string }).by); return [n.all, await labelsOf(ctx, ids)];", "query")}`, (names) => [[undefined], names]],
-  ])("only %s: converts", async (_, source, gives = (names) => names, none) => {
-    const { out, why, errors } = run(source);
+  ];
+  /** Two apps: one whose ctx has types of its own, and one with Convex's, that gives its ctx to others by parts of its type (migrate-ctx-parts.test.ts). */
+  const APPS = [["types of its own", undefined], ["Convex's types", NEAR]] as const;
+  const inEach = <T extends readonly [string, ...unknown[]]>(rows: readonly T[]) => APPS.flatMap(([app, real]) => rows.map((row) => [app, row[0], real, row] as const));
+  it.each(inEach(ONLY))("%s, only %s: converts", async (_, __, real, [, source, gives = (names) => names, none]) => {
+    const { out, why, errors } = run(source, real);
     expect(why).toBe("");
     expect(out).toContain("export function labelsOf(");
     await compared(source, out, gives, none, errors);
@@ -305,7 +326,7 @@ export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, ha
     await compared(RUNS + source, out, (names) => names);
   });
   // (Each as before this rule: the type is no ctx's, and the helper stays async with what calls it.)
-  it.each<[string, string]>([
+  const OTHERS: ReadonlyArray<[string, string]> = [
     ["an object of a class", Q + f("return await labelsOf(new Q(ctx), ids);", "query")],
     ["a class that nobody gives it", Q + plain],
     ["a class with a field of that name", `class Q { runQuery: any; }\n${plain}`],
@@ -376,8 +397,9 @@ export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, ha
     ["a value of a package, by its type", `${PKG}async function mid(c: Theirs, ids: ItemId[]) { return await labelsOf(c, ids); }\n${f("return await mid(theirs, ids);", "query")}`],
     ["a proxy of the ctx", f("return await labelsOf(new Proxy(ctx, {}), ids);", "query")],
     ["what a map has", `const kept = new Map<string, QueryCtx>();\n${f('return await labelsOf(kept.get("a")!, ids);', "query")}`],
-  ])("%s: stays", (_, source) => {
-    const { out, why } = run(RUNS + source);
+  ];
+  it.each(inEach(OTHERS))("%s, %s: stays", (_, __, real, [, source]) => {
+    const { out, why } = run(RUNS + source, real);
     expect(why).toMatch(/stays async/);
     expect(out).toContain("export async function labelsOf(");
     expect(out).toContain("await ctx.runQuery(refs.byIds, { ids })");
