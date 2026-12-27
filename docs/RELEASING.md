@@ -69,7 +69,7 @@ created for the tag, whoever creates it copies that section into the Release's b
 4. `.github/workflows/release.yml` runs the whole of `ci.yml` (types, every test suite, `verify-pack` on Node 24)
    and `verify-pack` on Node 22, then `build` and
    `bun scripts/release.ts publish --provenance --expect-version v0.1.0`. The job fails if the tag does not match
-   the package versions. Versions already on npm are skipped, so a partially failed release can be re-run. A package that fails to publish does not stop the others: everything that does not depend on it still goes out, and the job fails at the end naming what is left. The usual cause is a new package: its first publish needs `NPM_TOKEN` (see below), because trusted publishing is set up per package that already exists.
+   the package versions. Versions already on npm are skipped, so a partially failed release can be re-run. A package that fails to publish does not stop the others: everything that does not depend on it still goes out, and the job fails at the end naming what is left. The usual cause is a new package: trusted publishing is set up per package that already exists, so publish an empty `0.0.0` before the release (see below), or have `NPM_TOKEN` set.
 
 You can also start the workflow by hand (Actions → release → Run workflow). It is a dry run by default. Pick a
 `dist_tag` (for example `next`) for prereleases.
@@ -95,6 +95,13 @@ You can also start the workflow by hand (Actions → release → Run workflow). 
    `npm trust github <package> --file release.yml --repo freecorps/ember --allow-publish --allow-stage-publish -y`.
    After a package's first token publish, set up its trusted publisher and let the next release confirm it, or
    recreate it before that release.
+
+   **A new package before its first release.** Its first publish needs a token, and trusted publishing needs a package
+   that exists. So publish it by hand as an empty `0.0.0` (a `package.json` with its name, version and repository, and a
+   short README) with the token, and then set up its trusted publisher as above: the next release publishes it as every
+   other package. Done on 2026-12-27 for `@freecorps/ember-xlsx` and `@freecorps/ember-convex-compat`. A token that
+   bypasses 2FA cannot set a trusted publisher (`403`): sign in with `npm login` for that step. npm shows a new package
+   only after some minutes, so a `404` right after the publish is not a failure.
 
 Both options publish with provenance.
 
