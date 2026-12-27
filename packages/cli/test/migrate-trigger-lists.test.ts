@@ -5,7 +5,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { app, HEAD } from "./migrate-app.ts";
 import { converts, DEFS, NEW } from "./migrate-registry-app.ts";
-import { named, reading, READS, REFUSED, says, SHELVES } from "./migrate-trigger-lists-forms.ts";
+import { filesOf, named, reading, READS, REFUSED, says, SHELVES } from "./migrate-trigger-lists-forms.ts";
 
 const DB = `MutationCtx["db"]`;
 /** The same, of `docs` alone. */
@@ -55,21 +55,58 @@ describe("the tables of a loop that registers triggers", () => {
   it.each<[form: string, source: string]>([
     ["a `Set`", each(`const LIST = new Set(["docs", "audit"] as const);\nexport const has = (x: any) => LIST.has(x);`)],
     ["the keys of an object, by its values", each(`const RANKS = { docs: 1, audit: 2, gone: 0 } as const;\nconst LIST = Object.entries(RANKS).filter(([, rank]) => rank !== 0).map(([name]) => name as "docs" | "audit");`)],
+    ["the keys of an object of objects, by what these have", each(`const BY = { docs: { on: true }, audit: { on: true }, gone: { on: false } } as const;\nconst LIST = Object.entries(BY).filter(([, x]) => x.on).map(([k]) => k as "docs" | "audit");\nexport const also = Object.entries(BY).map((e) => e[0].length);`)],
     ["the values of an object", each(`const BY = { a: { to: "docs" }, b: { to: "audit" } } as const;\nconst LIST = Object.values(BY).map(({ to }) => to);`)],
     ["those with a member", each(`const BY = { a: { to: "docs" }, b: { to: "audit" }, c: { to: "gone", old: true } } as const;\nconst LIST = (Object.keys(BY) as (keyof typeof BY)[]).filter((k) => (BY[k] as { old?: boolean }).old !== true && (k as string) !== "d").map((k) => BY[k].to) as ("docs" | "audit")[];`)],
     ["a member of an object that has it", each(`const FIRST = ["docs"] as const;\nconst ALL = { first: FIRST, all: [...FIRST, "audit"], tell: (x: string) => x } as const;\nexport const n = [ALL.all.length, ALL.tell("x")];`, "ALL.all")],
     ["an object with a list that is changed, which no name comes from", each(`const LOOKS = ["a"] as const;\n(LOOKS as unknown as string[]).push("b");\nconst BY = { a: { to: "docs", looks: LOOKS }, b: { to: "audit", looks: LOOKS } } as const;\nconst LIST = Object.values(BY).map((x) => x.to);`)],
+    ["those that a list leaves", `const LIST = ["docs", "audit"] as const;\nconst SKIP = ["audit"] as const;\nfor (const table of LIST) if (!(SKIP as readonly string[]).includes(table)) triggers.register(table, ${says("x")});\nfor (const table of LIST) if ((SKIP as readonly string[]).includes(table)) triggers.register(table, ${says("y")});\n`],
     ["a list written there, with a spread", each(`const FIRST = ["docs"] as const;`, `[...FIRST, "audit"] as const`)],
   ])("from %s", async (_, source) => {
     const { a } = await converts(`${NEW}${source}`);
     expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger\],\n {2}audit: \[auditTrigger\]/);
+  }, 60_000);
+
+  it("in a condition that asks another list, which the item names too", async () => {
+    const { a } = await converts(`import { NOTED } from "./lists";\n${NEW}const SKIP = new Set(["audit"]);\nconst KINDS = { docs: { on: true }, audit: { on: false } } as const;\nfor (const table of NOTED) if (!SKIP.has(table)) triggers.register(table, ${says("x")});\nfor (const table of NOTED) {\n  if (KINDS[table].on == true) triggers.register(table, ${says("y")});\n}\n`, { "lists.ts": FIRST });
+    expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger, docsTrigger2\],?\n/);
+    expect(said(a)).toEqual([expect.stringMatching(/ now: docs\. The names come from `NOTED` \(lists\.ts:2\)\..* Which of them have it is asked of `SKIP` \(b\.ts:\d+\), and a change there changes nothing here$/), expect.stringMatching(/ Which of them have it is asked of `KINDS` \(b\.ts:\d+\), and a change there changes nothing here$/)]);
+  }, 60_000);
+
+  it("of files that name each other's types alone, and of a package whose types and code are one file", async () => {
+    const index = `import type { Row } from "./rows";\nimport { type Other } from "./rows";\nexport const FIRST = { docs: 1 } as const;\nexport type Of = Row | Other;\n`;
+    await converts(`import { ALL } from "@acme/own/lists";\n${NEW}const LIST = Object.keys(ALL) as (keyof typeof ALL)[];\nfor (const table of LIST) triggers.register(table, ${says("x")});\n`, {
+      "../own/package.json": JSON.stringify({ name: "@acme/own", version: "0.0.0", type: "module", exports: { "./*": { types: "./src/*.ts", default: "./src/*.ts" } } }),
+      "../own/src/first.ts": index,
+      "../own/src/rows.ts": `import { FIRST } from "./first";\nexport interface Row { of: keyof typeof FIRST }\nexport type Other = string;\nexport const ROWS = { ...FIRST, audit: 2 } as const;\n`,
+      "../own/src/lists.ts": `export { ROWS as ALL } from "./rows";\n`,
+    });
+  }, 60_000);
+
+  it("in a file of JavaScript, whose output has no types", async () => {
+    const js = (list: string) => `import { Triggers } from "convex-helpers/server/triggers";\n${list}export const triggers = new Triggers();\n`;
+    const fn = says("x").replaceAll(": any", "").replace("newDoc?.by", "newDoc?.by");
+    const { a } = await converts(`import { triggers } from "./t";\n`, {
+      "lists.ts": FIRST,
+      "t.js": `${js(`import { NOTED } from "./lists";\n`)}const index = (table) => triggers.register(table, ${fn});\nfor (const table of NOTED) index(table);\nfor (const table of NOTED) if (table === "docs") triggers.register(table, ${fn});\ntriggers.register("docs", async (ctx, change) => { if (change.newDoc?.body === "new") await ctx.innerDb.insert("audit", { by: "s plain" }); });\n`,
+    });
+    const text = a.r.outputs["t.js"]!;
+    expect(text).toMatch(/const triggerOn = \(table\) => \(ctx, change\) => \{[^]*export const docsTrigger3 = \(ctx, change\) => \{/);
+    expect(text).not.toMatch(/TriggerCtx|Change<|register/);
+    expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger, docsTrigger2, docsTrigger3\],\n {2}audit: \[auditTrigger\]/);
+  }, 60_000);
+
+  it("and every comment that is outside the function stays", async () => {
+    const { text } = await converts(`${NEW}const LIST = ["docs", "audit"] as const;\nfunction index(table: "docs" | "audit") {\n  // c1\n  triggers.register(/* c2 */ table, // c3\n    /* c4 */ ${says("a")} /* c5 */,\n  ); // c6\n}\nconst make = (table: "docs" | "audit") => /* d1 */ triggers.register(table, /* d2 */ ${says("b")}); // d3\nfor (const table of LIST) { // e1\n  index(table); // e2\n  // e3\n}\nfor (const table of /* f1 */ LIST) {\n  /* f2 */ if (table !== "audit") { // f3\n    make(table);\n  } // f4\n}\nfor (const table of LIST) { // g1\n  triggers.register(table, /* g2 */ ${says("c")}, /* g3 */); // g4\n} // g5\ntriggers.register( // h1\n  "docs", /* h2 */ async (ctx: any, change: any) => { /* h3 */ if (change.newDoc?.body === "new") await ctx.innerDb.insert("audit", { by: "s plain" }); } // h4\n); // h5\n`);
+    for (const c of ["c1", "c2", "c3", "c4", "c5", "c6", "d1", "d2", "d3", "e1", "e2", "e3", "f1", "f2", "f3", "f4", "g1", "g2", "g3", "g4", "g5", "h1", "h2", "h3", "h4", "h5"]) expect([c, text.split(new RegExp(`(?:// |/\\* )${c}\\b`)).length - 1]).toEqual([c, 1]);
   }, 60_000);
 });
 
 describe("a list that is not known for sure refuses, and the item says what is not read", () => {
   let r: Awaited<ReturnType<typeof app>>["r"];
   beforeAll(async () => {
-    const files = [...Object.values(REFUSED).map(([source]) => source), ...Object.values(READS).map(reading)].flatMap((source, i) => [[`f${i}.ts`, `${HEAD}${source.replaceAll('"./k"', `"./k${i}"`).replaceAll('"./self"', `"./f${i}"`)}${DEFS}`], [`k${i}.ts`, SHELVES]]);
+    const rows = [...Object.values(REFUSED).map(([source, , , more]) => [source, more] as const), ...Object.values(READS).map((use) => [reading(use), undefined] as const)];
+    const files = rows.flatMap(([source, more], i) => Object.entries(filesOf(i, `${HEAD}${source}${DEFS}`, more)));
     ({ r } = await app("trigger-lists", `${HEAD}export const one = query({ args: {}, handler: async () => 1 });\n`, { ...Object.fromEntries(files), "three.ts": `${HEAD}${reading(`export const all = () => [KINDS.sort(), STOCK.pop(), delete (SHELVES as any).late, STOCK.shift()];\n`)}${DEFS}`, "k.ts": SHELVES, "two.ts": `${HEAD}${NEW}const FIRST = ["docs"] as const;\n(FIRST as unknown as string[]).pop();\nconst stock = () => "audit" as const;\nconst LIST = [...FIRST, stock()] as const;\nfor (const table of LIST) triggers.register(table, ${says("x")});\n${DEFS}`, "../node_modules/guards/lists.d.ts": `export declare const LIST: readonly ["docs", "audit"];\n` }, true));
   }, 120_000);
   it.each(Object.entries(REFUSED).map(([form, [, at, why]], i) => [form, `f${i}.ts`, at, why] as const))("%s", (_, file, at, why) => {

@@ -411,11 +411,17 @@ export const KINDS = Object.keys(DEFS) as Kind[];
 export const STOCK = Array.from(new Set(KINDS.map((kind) => DEFS[kind].table))) as StockTable[];
 ```
 
-- **What is read** is a closed list: texts, numbers, objects and lists under `as const`, spreads of these, `Object.keys`, `values` and `entries`, `map` and `filter` with an arrow that reads members and compares (`===`, `!==`, `!`, `&&`, `||`), `Set` and `Array.from`. A call of anything else, `process.env`, a name that
+- **What is read** is a closed list: texts, numbers, objects and lists under `as const`, spreads of these, `Object.keys`, `values` and `entries`, `map` and `filter` with an arrow that reads members and compares (`===`, `!==`, `==` and `!=` of one type, `!`, `&&`, `||`), `includes` and `has` (`if (!SKIP.includes(table))`), `Set` and `Array.from`. A call of anything else, `process.env`, a name that
   stands for a text, a key that is worked out: the item names it. A type is no proof, for a cast may say anything.
 - **Nothing may change it, or what it is made of**, in any file. Each use of these constants is one that is known to change nothing: a read, `includes`, a callback, a helper of the app that does no more, the default of a parameter (`asked = KINDS`), an object that has it and is only read. A list that `filter`, `slice`, a spread or
   `Object.values` makes is a new one: with only texts and numbers in it, anything may be done to it. Any other use, such as `sort`, a package that is given it, or its module taken whole (`import()`), keeps the triggers manual. The item names up to three. `[...LIST]` gives such code a copy.
-- The names are written out, so **a table that is added to the list later has no trigger in Ember**. An item to review names the list and its file.
+- **How it is followed** is coarse on purpose. What is taken out of a list by its place may be any of it. An object or a list that is put together of a constant and other things has members that are not known, and nothing may be called on it but an arrow that is written there. A function is followed when it is a
+  plain one: not a generator, not async, not a function expression with a name of its own, not in a `namespace`. `export default` is read only of the bare name.
+- **It must be there when the loop runs, and be the code that runs.** Refused: a constant of a `namespace`, one that is made further down, one whose file loads (by imports that are not only types) the file that reads it, since in Convex's bundle it may still be `undefined` then, and one of a package whose entry
+  for Convex (`exports` under the conditions `convex`, `module`, `import`; or `module`, `main`) is another file than the one its types name. `exports` that lead to the `.ts` file are fine.
+- **Its type must have all the names**: `Object.keys(BY) as "docs"[]`, of an object with `audit` too, refuses, for `watch("audit")` would not type-check.
+- The names are written out, so **a table that is added to the list later has no trigger in Ember**. An item to review names the list and its file, and the constants that the condition asks.
+- Comments of the loop, and of what is around the function in `register(...)`, go before what becomes of it. In a file of JavaScript the output has no types.
 
 Any other loop, `forEach`, or a loop or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
 

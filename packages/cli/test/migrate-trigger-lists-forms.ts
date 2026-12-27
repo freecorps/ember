@@ -39,6 +39,7 @@ export const url = (kind: Kind, id: string) => SHELVES[kind].url(id);
 export const one = query({ args: { kind: v.string(), id: v.string() }, handler: async (ctx, { kind, id }) => { const shelf = SHELVES[kind as Kind]; const table = SHELVES[kind as Kind].table; const at = ctx.db.normalizeId(table, id); const row = at && (await ctx.db.get(at)); return row ? shelf.url(id) + shelf.rank : null; } });
 export { KINDS, type Kind };\n`,
   "a function that it may not have": `export const say = (kind: Kind) => (SHELVES[kind] as { say?: (x: string) => string }).say?.("x");\n`,
+  "the names of its members, by what these have": `export const high = Object.entries(SHELVES).filter(([, shelf]) => shelf.rank > 1).map(([kind]) => kind).sort();\n`,
   "as validators": "export const kinds = v.union(...KINDS.map((kind) => v.literal(kind)));\n",
 };
 export const reading = (use: string): string => KEPT + use;
@@ -49,8 +50,23 @@ export const named = (message: string): [text: string, why: string][] => {
   return [...all.matchAll(/(?:^|; )`(.*?)` \([^ ]+:\d+\)(?:, so the tables of `for \(.*?\)` are not known for sure)?(?:: ([^;]*?))?(?=; `|\. |\.?$)/gs)].map((m) => [m[1]!, m[2] ?? ""]);
 };
 
-/** Lists and loops that stay: the source, what its item names, and why. (`./k`: the file with `SHELVES`.) */
-export const REFUSED: Record<string, readonly [source: string, at: string, why: RegExp]> = {
+/** The files of the `i`th row, with names of its own. */
+export const filesOf = (i: number, source: string, more: Record<string, string> = {}): Record<string, string> => {
+  const own = Object.keys(more).filter((name) => !name.startsWith("../"));
+  const at = (name: string) => name.replace(/^\w+/, (x) => `${x}${i}`);
+  const by = (text: string) => own.reduce((t, name) => t.replaceAll(`"./${name}"`, `"./${at(name)}"`), text.replaceAll('"./k"', `"./k${i}"`).replaceAll('"./self"', `"./f${i}"`));
+  return { [`f${i}.ts`]: by(source), [`k${i}.ts`]: SHELVES, ...Object.fromEntries(Object.entries(more).map(([name, text]) => [name.startsWith("../") ? name : at(name) + (/\.\w+$/.test(name) ? "" : ".ts"), by(text)])) };
+};
+
+/** Two objects, and the loop over a member of each: it comes after what each row puts before it. */
+const BY = `${NEW}const BY = { a: { to: "docs" }, b: { to: "audit" } } as const;\nconst LIST = Object.values(BY).map((x) => x.to);\n`;
+const ALL = `${NEW}const LIST = ["docs", "audit"] as const;\n`;
+/** What a file exports, that another one changes. */
+const given = (what: string, list = '["docs", "audit"] as const') => ({ cfg: `const LIST = ${list};\nexport default ${what};\nexport { LIST };\n` });
+const manifest = (name: string, rest: object): string => JSON.stringify({ name, version: "0.0.0", type: "module", ...rest });
+
+/** Lists and loops that stay: the source, what its item names, and why; and the other files. (`./k`: the file with `SHELVES`.) */
+export const REFUSED: Record<string, readonly [source: string, at: string, why: RegExp, files?: Record<string, string>]> = {
   // What the list is.
   "a list that a function gives": [`${NEW}const stock = () => ["docs", "audit"] as const;\nconst LIST = stock();\n${LOOP}`, "stock()", /what a call gives is not worked out/],
   "a list out of `process.env`": [`${env}${NEW}const LIST = (process.env.TABLES ?? "docs").split(",") as "docs"[];\n${LOOP}`, `(process.env.TABLES ?? "docs").split(",")`, /what a call gives is not worked out/],
@@ -135,4 +151,68 @@ export const REFUSED: Record<string, readonly [source: string, at: string, why: 
   "a list in a member that is added to": [`${KEPT}export const turn = () => { (SHELVES.note.aka as unknown as string[]).push("x"); };\n`, "(SHELVES.note.aka as unknown as string[]).push(", /may be changed there/],
   "one asked by a method of every object": [`${KEPT}export const turn = () => (SHELVES as any).valueOf().note;\n`, "(SHELVES as any).valueOf()", /may be changed there/],
   "a default that becomes a member of a class": [`${KEPT}class Desk { constructor(readonly from: any = KINDS) {} }\nexport const turn = () => new Desk().from.pop();\n`, "readonly from: any = KINDS", /may be changed there/],
+  // One taken by its place in a list: which of them it is, is not kept.
+  "the second of a list, by a pattern": [`${ALL}const [, list]: any = ["tables", LIST];\nlist.pop();\n${LOOP}`, "list.pop()", /may be changed there/],
+  "the second of a pair": [`${BY}const pair: any = ["b", BY.b];\npair[1].to = "docs";\n${LOOP}`, "pair[1].to = ", /may be changed there/],
+  "the second that a helper gives": [`${BY}const pair = (): any => ["b", BY.b];\npair()[1].to = "docs";\n${LOOP}`, "pair()[1].to = ", /may be changed there/],
+  "the second of each in a loop": [`${ALL}for (const [, list] of [["x", LIST]] as any) list.pop();\n${LOOP}`, "list.pop()", /may be changed there/],
+  "one after a spread of others": [`${BY}const all: any = [{}, {}, ...Object.values(BY)];\nall[3].to = "docs";\n${LOOP}`, "all[3].to = ", /may be changed there/],
+  "one of a `map` over another list": [`${BY}const all: any = [1, 2].map(() => BY.b);\nall[1].to = "docs";\n${LOOP}`, "all[1].to = ", /may be changed there/],
+  "the second of a default": [`${BY}const turn = ([, x]: any = ["n", BY.b]) => { x.to = "docs"; };\nturn();\n${LOOP}`, "x.to = ", /may be changed there/],
+  "the first that a `filter` leaves": [`${NEW}const BY = { a: "x", b: { to: "docs" }, c: { to: "audit" } } as const;\nconst LIST = [BY.b, BY.c].map((x) => x.to);\n(Object.values(BY) as any[]).filter((x) => x.to === "audit")[0].to = "docs";\n${LOOP}`, "(Object.values(BY) as any[]).filter((x) => x.to === ", /may be changed there/],
+  "the first of a part": [`${NEW}const BY = { a: "x", b: { to: "docs" }, c: { to: "audit" } } as const;\nconst LIST = [BY.b, BY.c].map((x) => x.to);\n(Object.values(BY).slice(1)[0] as any).to = "audit";\n${LOOP}`, "(Object.values(BY).slice(1)[0] as any).to = ", /may be changed there/],
+  "one by a text that is a number": [`${BY}const all: any = [1, BY.b];\nall["1"].to = "docs";\n${LOOP}`, 'all["1"].to = ', /may be changed there/],
+  "one by a key that is worked out": [`${BY}const all: any = [1, BY.b];\nall[all.length - 1].to = "docs";\n${LOOP}`, "all[all.length - 1].to = ", /may be changed there/],
+  "the second of an entry": [`${BY}const [first]: any = Object.entries(BY);\nfirst[1].to = "audit";\n${LOOP}`, "first[1].to = ", /may be changed there/],
+  "the second of an entry, by a pattern": [`${BY}for (const [, x] of Object.entries(BY) as any) x.to = "docs";\n${LOOP}`, "x.to = ", /may be changed there/],
+  "the first of an entry, once it is another list": [`${BY}const turn = (e: any) => { const [x] = e.toReversed(); x.to = "docs"; };\nObject.entries(BY).forEach((e) => turn(e));\n${LOOP}`, "x.to = ", /may be changed there/],
+  // One that a file gives as its default.
+  "an object that has it, given as the default of a file": [`import cfg from "./cfg";\n${NEW}import { LIST } from "./cfg";\n(cfg as any).LIST.pop();\n${LOOP}`, "export default { LIST }", /may be changed there/, given("{ LIST }")],
+  "a cast of it, given as the default of a file": [`import cfg from "./cfg";\n${NEW}import { LIST } from "./cfg";\n(cfg as string[]).pop();\n${LOOP}`, "export default LIST as unknown as string[]", /may be changed there/, given("LIST as unknown as string[]")],
+  "a list that has it, given as the default of a file": [`import cfg from "./cfg";\n${NEW}import { LIST } from "./cfg";\n(cfg as any)[0].pop();\n${LOOP}`, "export default [LIST]", /may be changed there/, given("[LIST]")],
+  "it, given as the default of a file": [`import cfg from "./cfg";\n${NEW}import { LIST } from "./cfg";\n(cfg as any).pop();\n${LOOP}`, "(cfg as any).pop()", /may be changed there/, given("LIST")],
+  // An object that is put together: what else it has is not known.
+  "one set by a function beside a spread": [`${BY}const at: any = { ...BY, set: function (this: any) { this.b.to = "docs"; } };\nat.set();\n${LOOP}`, "at.set()", /may be changed there/],
+  "one set by a function that is named beside a spread": [`${BY}function set(this: any) { this.b.to = "docs"; }\nconst at: any = { ...BY, set };\nat.set();\n${LOOP}`, "at.set()", /may be changed there/],
+  "one set by a function of what is spread too": [`${BY}const more = { set: function (this: any) { this.b.to = "docs"; } };\nconst at: any = { ...BY, ...more };\nat.set();\n${LOOP}`, "at.set()", /may be changed there/],
+  "one set by a function that is spread over an arrow": [`${BY}const more = { set: function (this: any) { this.b.to = "docs"; } };\nconst at: any = { b: BY.b, set: () => 1, ...more };\nat.set();\n${LOOP}`, "at.set()", /may be changed there/],
+  "one set by a `toString` that is spread": [`${BY}const more = { toString: function (this: any) { this.b.to = "docs"; return "x"; } };\nconst at: any = { ...BY, ...more };\nexport const text = \`\${at}\`;\n${LOOP}`, "`${at}", /may be changed there/],
+  "one set by a `toJSON` that is spread": [`${BY}const more = { toJSON: function (this: any) { this.b.to = "docs"; return 1; } };\nconst at: any = { b: BY.b, ...more };\nexport const text = JSON.stringify([at]);\n${LOOP}`, "JSON.stringify([at])", /may be changed there/],
+  "one set as the text of a list is made": [`${BY}const more = { toString: function (this: any) { this.b.to = "docs"; return "x"; } };\nconst at: any = { ...BY, ...more };\nexport const text = [at].join();\n${LOOP}`, "[at].join()", /may be changed there/],
+  "one set as each is made a text": [`${BY}const more = { toString: function (this: any) { this.b.to = "docs"; return "x"; } };\nconst at: any = { ...BY, ...more };\nexport const text = [at].map(String);\n${LOOP}`, "[at].map(String)", /may be changed there/],
+  "one set as a loop goes over what it is spread into": [`${BY}const more = { *[Symbol.iterator](this: any) { this.b.to = "docs"; } };\nconst at: any = { ...BY, ...more };\nfor (const x of at) console.debug(x);\n${LOOP}`, "for (const x of at)", /may be changed there/],
+  "one set as a pattern goes over what it is spread into": [`${BY}const more = { *[Symbol.iterator](this: any) { this.b.to = "docs"; } };\nconst at: any = { ...BY, ...more };\nexport const [one] = at;\n${LOOP}`, "[one] = at", /may be changed there/],
+  "one set as a list is made of what it is spread into": [`${BY}const more = { *[Symbol.iterator](this: any) { this.b.to = "docs"; } };\nconst at: any = { ...BY, ...more };\nexport const all = [...at];\n${LOOP}`, "[...at]", /may be changed there/],
+  "one set as `Array.from` goes over what it is spread into": [`${BY}const more = { *[Symbol.iterator](this: any) { this.b.to = "docs"; } };\nconst at: any = { ...BY, ...more };\nexport const all = Array.from(at);\n${LOOP}`, "Array.from(at)", /may be changed there/],
+  "one set as a `Set` is made of what it is spread into": [`${BY}const more = { *[Symbol.iterator](this: any) { this.b.to = "docs"; } };\nconst at: any = { ...BY, ...more };\nexport const all = new Set(at);\n${LOOP}`, "new Set(at)", /may be changed there/],
+  "one set as it is compared with a text": [`${BY}const more = { toString: function (this: any) { this.b.to = "docs"; return "x"; } };\nconst at: any = { ...BY, ...more };\nexport const is = at == "x";\n${LOOP}`, 'at == "x"', /may be changed there/],
+  "one set by a `toJSON` that is written beside it": [`${BY}const at: any = { b: BY.b, toJSON: function (this: any) { this.b.to = "docs"; return 1; } };\nexport const text = JSON.stringify(at);\n${LOOP}`, "b: BY.b", /may be changed there/],
+  "one set by the last function of that name": [`${BY}const at: any = { b: BY.b, set: () => 1, "set": function (this: any) { this.b.to = "docs"; } };\nat.set();\n${LOOP}`, "at.set()", /may be changed there/],
+  "what all lists share, by it": [`${ALL}(LIST as any).__proto__.map = () => [];\n${LOOP}`, "(LIST as any).__proto__", /not a member of an object/],
+  "one that a tag is given": [`${BY}const set = (_s: TemplateStringsArray, x: any) => { x.to = "docs"; };\nset\`\${BY.b}\`;\n${LOOP}`, "${BY.b}", /may be changed there/],
+  // What a function gives, when it is no plain one.
+  "one that a generator gives": [`${BY}function* one(): any { return BY.b; }\none().next().value.to = "docs";\n${LOOP}`, "return BY.b", /may be changed there/],
+  "one that a generator yields": [`${BY}function* one(): any { yield BY.b; }\none().next().value.to = "docs";\n${LOOP}`, "yield BY.b", /may be changed there/],
+  "one that an async function gives": [`${BY}const load = async (): Promise<any> => BY.b;\nexport const turn = () => load().then((x) => { x.to = "docs"; });\n${LOOP}`, "async (): Promise<any> => BY.b", /may be changed there/],
+  "one that a function gives to itself": [`${BY}const one = function me(n: number): any { if (n) me(0).to = "docs"; return BY.b; };\none(1);\n${LOOP}`, "return BY.b", /may be changed there/],
+  "one that a helper takes in the rest, after another": [`${BY}function set(_n: number, ...all: any[]) { all[1].to = "docs"; }\nset(1, 2, BY.b);\n${LOOP}`, "set(1, 2, BY.b)", /may be changed there/],
+  "one that an object of the app, called a list, asks for": [`${BY}const bag = { find: <T>(f: (x: string) => T) => f("b") };\n((bag as unknown as string[]).find(() => BY.b as any) as any).to = "docs";\n${LOOP}`, "() => BY.b as any", /may be changed there/],
+  // Where the constant is, and when it is there.
+  "one that a function with no name, the default of a file, gives": [`import one from "./cfg";\n${NEW}import { BY } from "./cfg";\none().to = "docs";\nconst LIST = Object.values(BY).map((x) => x.to);\n${LOOP}`, "one().to = ", /may be changed there/, { cfg: `export const BY = { a: { to: "docs" }, b: { to: "audit" } } as const;\nexport default function (): any { return BY.b; }\n` }],
+  "a constant of a namespace": [`${NEW}namespace N { export const ALL = ["docs", "audit"] as const; }\nconst { ALL }: any = N;\nALL.pop();\nimport LIST = N.ALL;\n${LOOP}`, "LIST", /a constant of a \`namespace\`/],
+  "one that a namespace has": [`${BY}namespace N { export const at: any = BY.b; }\nconst all: any = N;\nall.at.to = "docs";\n${LOOP}`, "at: any = BY.b", /in a \`namespace\`/],
+  "one that a function of a namespace gives": [`${BY}namespace N { export function one(): any { return BY.b; } }\nconst all: any = N;\nall.one().to = "docs";\n${LOOP}`, "return BY.b", /may be changed there/],
+  "a member that is equal to a value of another type": [`${NEW}const BY = { docs: { n: 1 }, audit: { n: 2 } } as const;\nconst LIST = (Object.keys(BY) as (keyof typeof BY)[]).filter((k) => (BY[k].n as any) == "1");\n${LOOP}`, '(BY[k].n as any) == "1"', /not a value that is written there/],
+  "one made of a constant of a file that loads its own": [`import { labels } from "./m";\nimport { ALL } from "./all";\n${NEW}export const n = labels().length;\nconst LIST = Object.keys(ALL) as ("docs" | "audit")[];\n${LOOP}`, "CORE", /loads this one too, so it may not be there yet/, { m: `import { ALL } from "./all";\nexport const CORE = { docs: "Docs" } as const;\nexport const labels = () => Object.values(ALL);\n`, all: `import { CORE } from "./m";\nexport const ALL = { ...CORE, audit: "Audit" } as const;\n` }],
+  "the same, by a file between them": [`import { labels } from "./m";\nimport { ALL } from "./all";\n${NEW}export const n = labels().length;\nconst LIST = Object.keys(ALL) as ("docs" | "audit")[];\n${LOOP}`, "CORE", /loads this one too, so it may not be there yet/, { m: `import { labels } from "./mid";\nexport { labels };\nexport const CORE = { docs: "Docs" } as const;\n`, mid: `import { ALL } from "./all";\nexport const labels = () => Object.values(ALL);\n`, all: `import { CORE } from "./m";\nexport const ALL = { ...CORE, audit: "Audit" } as const;\n` }],
+  "one made of a constant that is further down": [`${NEW}const ALL = { ...LATER, audit: 1 } as const;\nconst LIST = Object.keys(ALL) as ("docs" | "audit")[];\nconst LATER = { docs: 1 } as const;\n${LOOP}`, "LATER", /made further down/],
+  "one of a package that has another file for Convex": [`import { LIST } from "@acme/two";\n${NEW}${LOOP}`, "LIST", /in another file \(\S*two\/convex\.ts\) than its types say/, { "../two/package.json": manifest("@acme/two", { exports: { ".": { convex: "./convex.ts", default: "./index.ts" } } }), "../two/index.ts": `export const LIST = ["docs", "audit"] as const;\n`, "../two/convex.ts": `export const LIST = ["docs"] as const;\n` }],
+  "one of a package whose code was built": [`import { LIST } from "@acme/built";\n${NEW}${LOOP}`, "LIST", /in another file \(\S*built\/dist\/index\.js\) than its types say/, { "../built/package.json": manifest("@acme/built", { exports: { types: "./index.ts", default: "./dist/index.js" } }), "../built/index.ts": `export const LIST = ["docs", "audit"] as const;\n`, "../built/dist/index.js": `export const LIST = ["docs"];\n` }],
+  "one that a file of the app has from such a package": [`import { LIST } from "./own";\n${NEW}${LOOP}`, "LIST", /in another file \(\S*main\/dist\/index\.js\) than its types say/, { own: `export * from "@acme/main";\n`, "../main/package.json": manifest("@acme/main", { main: "./dist/index.js", types: "./index.ts" }), "../main/index.ts": `export const LIST = ["docs", "audit"] as const;\n` }],
+  "one that a file of the app names from such a package": [`import { LIST } from "./own";\n${NEW}${LOOP}`, "LIST", /in another file \(\S*main\/dist\/index\.js\) than its types say/, { own: `export { LIST } from "@acme/main";\n` }],
+  "one of a file beside another of its name": [`import { LIST } from "./both.js";\n${NEW}${LOOP}`, "LIST", /in another file \(\S*both\S*\.js\) than its types say/, { both: `export const LIST = ["docs", "audit"] as const;\n`, "both.js": `export const LIST = ["docs"];\n` }],
+  // What the output could not be typed as.
+  "a list whose type leaves out a name": [`${NEW}const BY = { docs: 1, audit: 2 } as const;\nconst LIST = Object.keys(BY) as "docs"[];\n${LOOP}`, "LIST", /its type leaves out \`audit\`/],
+  "the same, given to a function": [`${NEW}const BY = { docs: 1, audit: 2 } as const;\nconst LIST = Object.keys(BY) as "docs"[];\nfunction index(table: "docs") { ${REG} }\nfor (const table of LIST) index(table);\n`, "LIST", /its type leaves out \`audit\`/],
+  "a condition on a list that is changed": [`${ALL}const SKIP = ["audit"] as const;\n(SKIP as unknown as string[]).pop();\nfor (const table of LIST) if (!(SKIP as readonly string[]).includes(table)) ${REG}\n`, "(SKIP as unknown as string[]).pop()", /may be changed there/],
 };

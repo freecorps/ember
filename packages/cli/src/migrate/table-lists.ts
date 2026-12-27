@@ -12,10 +12,16 @@
 // not read, and the item names it. A type is no proof: a cast may say anything.
 //
 // The names are those of the moment the modules load, so nothing may change what they are made of, in any file: each use of such a
-// constant is one of those listed in `use`, which change nothing and leave it with code that is seen.
+// constant is one of those listed in `goes`, which change nothing and leave it with code that is seen. That is followed coarsely: what
+// is taken out of a list by its place may be any of it, and an object that is put together of a constant and other things has members
+// that are not known, so nothing may be called on it but an arrow that is written there. A function is followed when it is a plain one.
+//
+// Nor may the module be run before what it reads is there (`Loads.reaches`), or the code be in another file than TypeScript reads (run-file.ts).
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
-import { isOwn } from "./references.ts";
+import { Loads } from "./loads.ts";
+import { isInNamespace, isOwn } from "./references.ts";
+import { RunFiles } from "./run-file.ts";
 
 /** What is not read, and why. */
 export class Unread extends Error {
@@ -27,6 +33,7 @@ export class Unread extends Error {
     this.why = why;
   }
 }
+const NO_MEMBER = "it is not a member of an object that is written there";
 /** An item names this many. */
 export const MOST_NAMED = 3;
 /** A member that is not one of these values: no matter until something looks at it. */
@@ -53,23 +60,42 @@ class List {
     this.items = items;
   }
 }
+/** One that `Object.entries` makes: its first is a text. (What makes another list of it gives a `List`, and what changes it refuses.) */
+class Pair extends List {}
 class Rec {
   /** (An object without a prototype: its keys are in the order JavaScript has them, numbers first.) */
   readonly of: Readonly<Record<string, Value>>;
-  /** It may have members that are not here. */
-  readonly isPart: boolean;
-  constructor(of: Record<string, Value>, isPart = false) {
+  constructor(of: Record<string, Value>) {
     this.of = of;
-    this.isPart = isPart;
+  }
+}
+/** An object that is put together of a value and of other things: `{ kind, shelf: SHELVES[kind] }`, `{ ...SHELVES, ...more }`. */
+class Mix {
+  /** Where the value is: under this name, or, of one that is spread, under any. */
+  readonly key: string | undefined;
+  readonly has: readonly Value[];
+  /** The names of the arrows that are written there, and stay. */
+  readonly arrows: ReadonlySet<string>;
+  /** Whether what is spread there may have a `toString`, or a `toJSON`. */
+  readonly isOpen: boolean;
+  constructor(key: string | undefined, has: readonly Value[], arrows: ReadonlySet<string>, isOpen: boolean) {
+    this.key = key;
+    this.has = has;
+    this.arrows = arrows;
+    this.isOpen = isOpen;
   }
 }
 type Plain = string | number | boolean | null | undefined;
-type Value = Plain | Opaque | List | Rec;
+type Value = Plain | Opaque | List | Rec | Mix;
 type Env = ReadonlyMap<ts.Declaration, Value>;
 
-const isHolder = (v: Value): v is List | Rec => v instanceof List || v instanceof Rec;
+const isHolder = (v: Value): v is List | Rec | Mix => v instanceof List || v instanceof Rec || v instanceof Mix;
 const isPlain = (v: Value): v is Plain => !isHolder(v) && !(v instanceof Opaque);
-const inside = (v: Value): readonly Value[] => (v instanceof Rec ? Object.values(v.of) : v instanceof List ? v.items : []);
+const inside = (v: Value): readonly Value[] => (v instanceof Rec ? Object.values(v.of) : v instanceof List ? v.items : v instanceof Mix ? v.has : []);
+/** Whether to make a text of it may run a function that has it as its `this`. */
+const isOpen = (v: Value): boolean => (v instanceof Mix && v.isOpen) || inside(v).some(isOpen);
+/** Whether it is no list, and what goes over it may be a function that has it as its `this`: a `[Symbol.iterator]` that is spread into it. */
+const isNoList = (v: Value): boolean => v instanceof Mix;
 /** The object, or the list, that a cast is written on: under `as const` or not. */
 function isConst(e: ts.Expression): boolean {
   for (let x = e; ; x = x.expression) {
@@ -80,7 +106,7 @@ function isConst(e: ts.Expression): boolean {
 const isWritten = (e: ts.Expression): boolean => ts.isArrayLiteralExpression(skipOuter(e)) || ts.isObjectLiteralExpression(skipOuter(e));
 
 const set = (names: string): ReadonlySet<string> => new Set(names.split(" "));
-/** Methods of a list, or of a `Set`, that are given nothing of it. */
+/** Methods of a list, or of a `Set`, that are given nothing of it. (`join` makes a text of each that is in it.) */
 const ASKS = set("has includes indexOf lastIndexOf join");
 /** Those that give what is in it to a function. */
 const GOES_OVER = set("some every find findIndex findLast findLastIndex filter map flatMap forEach");
@@ -90,6 +116,8 @@ const ONE_OF = set("find findLast at");
 const COMPARES = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 /** Members that JavaScript calls by itself: with the object as their `this`. */
 const IMPLIED = set("toJSON toString valueOf");
+/** Members that lead to what all objects share. */
+const SHARED = set("constructor __proto__");
 /** More uses than this, or one that goes further, are not followed. */
 const MOST = 5000;
 const MOST_DEEP = 100;
@@ -103,9 +131,13 @@ export class TableLists {
   private readonly open = new Set<ts.VariableDeclaration>();
   private steps = 0;
   private depth = 0;
+  private readonly loads: Loads;
+  private readonly routes: Routes;
 
   constructor(a: Analysis) {
     this.a = a;
+    this.loads = new Loads(a);
+    this.routes = new Routes(a);
   }
 
   /** The names in the list `e`; or what of it is not read, up to `MOST_NAMED`. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.) */
@@ -199,6 +231,11 @@ export class TableLists {
       // (Of an object too: a constant has the same one each time.)
       if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) return this.value(x.left, env) === this.value(x.right, env);
       if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return this.value(x.left, env) !== this.value(x.right, env);
+      if (op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken) {
+        const [left, right] = [this.value(x.left, env), this.value(x.right, env)];
+        // (Of two types, one is made another first.)
+        if (typeof left === typeof right) return (left === right) === (op === ts.SyntaxKind.EqualsEqualsToken);
+      }
       if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
         const left = this.value(x.left, env);
         return this.isTrue(left) === (op === ts.SyntaxKind.BarBarToken) ? left : this.value(x.right, env);
@@ -244,7 +281,7 @@ export class TableLists {
       if (!(key in Object.prototype)) return undefined;
     }
     if (on instanceof List && typeof key === "number" && key in on.items) return this.seen(on.items[key]);
-    throw new Unread(x, "it is not a member of an object that is written there");
+    throw new Unread(x, NO_MEMBER);
   }
   private called(x: ts.CallExpression, env: Env): Exclude<Value, Opaque> {
     const callee = skipOuter(x.expression);
@@ -257,6 +294,11 @@ export class TableLists {
         return new List(name === "keys" ? Object.keys(on.of) : name === "values" ? Object.values(on.of) : Object.entries(on.of).map((x) => new List(x)));
       }
       if (this.isOfLanguage(callee.expression, "Array") && name === "from") return new List(this.list(arg!, env).items);
+      // (`!SKIP.includes(table)`)
+      if (name === "includes" || name === "has") {
+        const on = this.list(callee.expression, env).items.map((v) => this.seen(v));
+        return on.includes(this.value(arg!, env));
+      }
       const fn = skipOuter(arg!);
       if ((name === "map" || name === "filter") && ts.isArrowFunction(fn)) {
         const on = this.list(callee.expression, env);
@@ -286,6 +328,11 @@ export class TableLists {
     if (d && env.has(d)) return this.seen(env.get(d));
     if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !ts.isVariableDeclarationList(d.parent) || !(d.parent.flags & ts.NodeFlags.Const)) throw new Unread(x, "it is not a constant of a module");
     if (!isOwn(d.getSourceFile()) || !d.initializer) throw new Unread(x, "only its type is there, not its value");
+    if (isInNamespace(d)) throw new Unread(x, "it is a constant of a `namespace`");
+    const [by, of] = [x.getSourceFile(), d.getSourceFile()];
+    if (by === of ? d.pos > x.pos : this.loads.reaches(of, by)) throw new Unread(x, by === of ? "it is made further down" : `its file (${this.a.where(d)}) loads this one too, so it may not be there yet when this one runs`);
+    const run = this.routes.other(id);
+    if (run) throw new Unread(x, `the code that runs for it is in another file (${run}) than its types say`);
     const v = this.constant(d, x);
     // (`["loans", LAST]`: a text is written where it is.)
     if (isPlain(v)) throw new Unread(x, "it is a name of a text, or of no list");
@@ -330,6 +377,7 @@ export class TableLists {
     const all = vs.filter((v) => isHolder(v) && !done.has(v));
     if (!all.length) return;
     for (const v of all) done.add(v);
+    if (isInNamespace(d)) return this.note(new Unread(d, "it is in a `namespace`, which may be taken whole"));
     const { references } = this.a;
     const whole = references.exposed(d);
     if (whole) this.note(new Unread(whole, `it has the whole module of \`${norm(d.name, 40)}\`, which it may change`));
@@ -346,18 +394,23 @@ export class TableLists {
   /** The names that a value is taken out by. */
   private bind(name: ts.BindingName, d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, vs: readonly Value[]): void {
     if (ts.isIdentifier(name)) return this.follow(d, vs);
+    if (ts.isArrayBindingPattern(name) && vs.some(isNoList)) throw this.lost(d);
     for (const [i, x] of name.elements.entries()) {
       if (ts.isOmittedExpression(x)) continue;
       const key = x.propertyName ?? x.name;
       const known = ts.isArrayBindingPattern(name) ? i : ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
       if (x.dotDotDotToken) this.copied(x, vs);
-      else this.bind(x.name, x, vs.flatMap((v) => this.under(v, known)));
+      else this.bind(x.name, x, vs.flatMap((v) => this.under(v, known, x)));
     }
   }
-  /** What is under a key, or under any. */
-  private under(v: Value, key: string | number | undefined): readonly Value[] {
-    if (key === undefined) return inside(v);
-    return v instanceof Rec ? (Object.hasOwn(v.of, key) ? [v.of[key]] : []) : v instanceof List ? (typeof key === "number" ? [v.items[key]] : v.items) : [];
+  /** What may be under a key, or under any. In a list, that is any of it: where each of them is, is not kept. */
+  private under(v: Value, key: string | number | undefined, at: ts.Node): readonly Value[] {
+    if (key === undefined || !isHolder(v)) return inside(v);
+    if (typeof key === "string" && SHARED.has(key)) throw new Unread(at, NO_MEMBER);
+    if (v instanceof Pair && Number(key) === 0) return [];
+    if (v instanceof List) return typeof key === "number" || /^\d+$/.test(key) ? v.items : [];
+    if (v instanceof Mix) return v.key === undefined || v.key === String(key) ? v.has : [];
+    return Object.hasOwn(v.of, key) ? [v.of[key]] : [];
   }
   /** A list of its own, that the language makes of what is in another: what is done to it is no matter, but what is in it may be the same object. */
   private listed(call: ts.Expression, items: readonly Value[]): void {
@@ -367,13 +420,24 @@ export class TableLists {
   private copied(at: ts.Node, vs: readonly Value[]): void {
     if (vs.some((v) => inside(v).some(isHolder))) throw this.lost(at);
   }
-  /** `{ kind, shelf: SHELVES[kind] }`, `[KINDS, 1]`: where the object that has it goes. (`vs`: what is known of that.) */
-  private held(member: ts.Node, vs: readonly Value[]): void {
+  /** `{ kind, shelf: SHELVES[kind] }`, `{ ...SHELVES, more }`: where the object that has it goes. */
+  private held(member: ts.PropertyAssignment | ts.ShorthandPropertyAssignment | ts.SpreadAssignment, vs: readonly Value[]): void {
     const by = member.parent;
-    // (What has the object as its `this` may be called with nothing here that says so.)
-    if (ts.isObjectLiteralExpression(by) && !by.properties.every((m) => ts.isSpreadAssignment(m) || ((ts.isPropertyAssignment(m) || ts.isShorthandPropertyAssignment(m)) && keyOf(m.name) !== undefined && !IMPLIED.has(keyOf(m.name)!)))) throw this.lost(member);
-    if (!ts.isObjectLiteralExpression(by) && !ts.isArrayLiteralExpression(by)) throw this.lost(by);
-    this.use(by, vs);
+    const arrows = new Set<string>();
+    for (const m of by.properties) {
+      if (ts.isSpreadAssignment(m)) {
+        // (It may have another of the same name.)
+        arrows.clear();
+        continue;
+      }
+      const key = ts.isPropertyAssignment(m) || ts.isShorthandPropertyAssignment(m) ? keyOf(m.name) : undefined;
+      // (What has the object as its `this` may be called with nothing here that says so.)
+      if (key === undefined || key === "__proto__" || IMPLIED.has(key)) throw this.lost(member);
+      if (ts.isPropertyAssignment(m) && ts.isArrowFunction(skipOuter(m.initializer))) arrows.add(key);
+      else arrows.delete(key);
+    }
+    const isSpread = ts.isSpreadAssignment(member);
+    this.use(by, [new Mix(isSpread ? undefined : keyOf(member.name), isSpread ? vs.flatMap(inside) : vs, arrows, by.properties.some(ts.isSpreadAssignment))]);
   }
   private lost(at: ts.Node): Unread {
     return new Unread(at, "it may be changed there");
@@ -396,31 +460,34 @@ export class TableLists {
     const p = x.parent;
     if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) return this.read(p, vs);
     if (ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) {
+      if (ts.isSpreadElement(p) && vs.some(isNoList)) throw this.lost(p.parent);
       if (!vs.some((v) => inside(v).some(isHolder))) return;
-      return this.held(p, ts.isSpreadElement(p) ? [new List(vs.flatMap(inside))] : vs);
+      if (ts.isSpreadAssignment(p)) return this.held(p, vs);
+      if (!ts.isArrayLiteralExpression(p.parent)) throw this.lost(p.parent);
+      return this.use(p.parent, [new List(vs.flatMap(inside))]);
     }
-    if (ts.isArrayLiteralExpression(p)) return this.held(x, [new List(vs)]);
-    if ((ts.isPropertyAssignment(p) && p.initializer === x) || ts.isShorthandPropertyAssignment(p)) {
-      // (What else it has is not looked at, but for a function that may be called on it.)
-      const rest = p.parent.properties.flatMap((m) => (ts.isPropertyAssignment(m) && m !== p ? [[keyOf(m.name) ?? "", new Opaque(this.lost(skipOuter(m.initializer)))] as const] : []));
-      return this.held(p, vs.map((v) => new Rec(Object.assign(Object.create(null) as Record<string, Value>, Object.fromEntries(rest), { [keyOf(p.name) ?? ""]: v }), true)));
-    }
-    if (ts.isExpressionStatement(p) || ts.isTemplateSpan(p) || ts.isTypeOfExpression(p) || ts.isExportAssignment(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken)) return;
+    if (ts.isArrayLiteralExpression(p)) return this.use(p, [new List(vs)]);
+    if ((ts.isPropertyAssignment(p) && p.initializer === x) || (ts.isShorthandPropertyAssignment(p) && p.name === x)) return this.held(p, vs);
+    if (ts.isExpressionStatement(p) || ts.isTypeOfExpression(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken)) return;
+    // (A text is made of it, where the template has no tag: that is given the object itself.)
+    if (ts.isTemplateSpan(p) && !ts.isTaggedTemplateExpression(p.parent.parent) && !vs.some(isOpen)) return;
+    // (`export default LIST`: who imports it has a name of the same constant, which `references` has.)
+    if (ts.isExportAssignment(p) && !p.isExportEquals && p.expression === e && ts.isIdentifier(e)) return;
     if (ts.isConditionalExpression(p)) return p.condition === x ? undefined : this.use(p, vs);
-    if (ts.isIfStatement(p)) return;
+    if (ts.isIfStatement(p) && p.expression === x) return;
     if (ts.isBinaryExpression(p)) {
       const op = p.operatorToken.kind;
-      if (COMPARES.has(op) || (op === ts.SyntaxKind.InKeyword && p.right === x)) return;
+      if ((COMPARES.has(op) && !vs.some(isOpen)) || (op === ts.SyntaxKind.InKeyword && p.right === x)) return;
       if ([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(op)) return this.use(p, vs);
     }
     // (`asked = KINDS`, of a function or in a pattern: a name like any other. `constructor(readonly asked = KINDS)` makes a member of it.)
     if (ts.isParameter(p) && ts.isParameterPropertyDeclaration(p, p.parent)) throw this.lost(p);
     if ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p)) && p.initializer === x) return this.bind(p.name, p, vs);
-    if (ts.isForInStatement(p)) return;
-    if (ts.isForOfStatement(p) && !p.awaitModifier && ts.isVariableDeclarationList(p.initializer)) return this.bind(p.initializer.declarations[0]!.name, p.initializer.declarations[0]!, vs.flatMap(inside));
+    if (ts.isForInStatement(p) && p.expression === x) return;
+    if (ts.isForOfStatement(p) && p.expression === x && !p.awaitModifier && !vs.some(isNoList) && ts.isVariableDeclarationList(p.initializer)) return this.bind(p.initializer.declarations[0]!.name, p.initializer.declarations[0]!, vs.flatMap(inside));
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) return this.returned(p, vs);
     if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== x) return this.givenTo(p, p.arguments!.indexOf(x), vs);
-    throw this.lost(p);
+    throw this.lost(ts.isTemplateSpan(p) ? p.parent : p);
   }
   /** `x.table`, `x[kind]`, `x.includes(name)`. */
   private read(p: ts.PropertyAccessExpression | ts.ElementAccessExpression, vs: readonly Value[]): void {
@@ -428,25 +495,26 @@ export class TableLists {
     const callee = outerOf(p);
     const call = ts.isCallExpression(callee.parent) && callee.parent.expression === callee ? callee.parent : undefined;
     if (ts.isTaggedTemplateExpression(callee.parent)) throw this.lost(callee.parent);
-    if (!call) {
-      return this.use(p, vs.flatMap((v) => this.under(v, key)));
-    }
+    if (!call) return this.use(p, vs.flatMap((v) => this.under(v, key, p)));
     for (const v of vs) {
-      if (v instanceof Rec) {
-        // (Its `this` is the object, but for an arrow.)
-        const all = this.under(v, key);
-        // (`SHELVES[kind].link?.(id)`, of one that has none.)
-        if (!all.length && !v.isPart && typeof key === "string" && !(key in Object.prototype)) continue;
-        if (!all.length || !all.every((f) => f instanceof Opaque && ts.isArrowFunction(f.by.at))) throw this.lost(call);
-      } else if (v instanceof List) this.method(call, ts.isPropertyAccessExpression(p) ? p.name.text : "", v);
+      if (v instanceof List) this.method(call, ts.isPropertyAccessExpression(p) ? p.name.text : "", v);
+      else if (isHolder(v) && !this.isNoThis(v, key)) throw this.lost(call);
     }
+  }
+  /** Whether what is called there has no `this`, which would be `v`: an arrow, or nothing at all (`SHELVES[kind].link?.(id)`, of one that has none). */
+  private isNoThis(v: Rec | Mix, key: string | number | undefined): boolean {
+    if (typeof key !== "string") return false;
+    if (v instanceof Mix) return v.arrows.has(key);
+    if (!Object.hasOwn(v.of, key)) return !(key in Object.prototype);
+    const f = v.of[key];
+    return f instanceof Opaque && ts.isArrowFunction(f.by.at);
   }
   private method(call: ts.CallExpression, name: string, v: List): void {
     const [fn] = call.arguments;
-    if (ASKS.has(name)) return;
+    if (ASKS.has(name) && !(name === "join" && isOpen(v))) return;
     if (GOES_OVER.has(name)) {
       const x = fn && skipOuter(fn);
-      if (!x || !["Boolean", "String", "Number"].some((name) => this.isOfLanguage(x, name))) {
+      if (!x || !(this.isOfLanguage(x, "Boolean") || (!isOpen(v) && (this.isOfLanguage(x, "String") || this.isOfLanguage(x, "Number"))))) {
         const f = x && (isFnNode(x) ? x : this.fnNamed(x));
         // (One with three parameters is given the list itself.)
         if (!f || paramsOf(f).length > 2 || paramsOf(f).some((q) => q.dotDotDotToken) || usesArguments(f)) throw this.lost(call);
@@ -460,15 +528,17 @@ export class TableLists {
   /** What a function gives back goes to each of its calls. */
   private returned(p: ts.Node, vs: readonly Value[]): void {
     const f = ts.findAncestor(p, ts.isFunctionLike) as FnNode | undefined;
-    const up = f && outerOf(f).parent;
-    const on = up && ts.isCallExpression(up) && up.arguments[0] === outerOf(f) ? skipOuter(up.expression) : undefined;
-    if (f && on && ts.isPropertyAccessExpression(on) && GOES_OVER.has(on.name.text) && this.isArray(on.expression)) {
+    // (What others give is a Promise, or an iterator, that has it. One with a name of its own may be called by that.)
+    if (!f || !isFnNode(f) || isAsync(f) || f.asteriskToken || (ts.isFunctionExpression(f) && f.name)) throw this.lost(p);
+    const up = outerOf(f).parent;
+    const on = ts.isCallExpression(up) && up.arguments[0] === outerOf(f) ? skipOuter(up.expression) : undefined;
+    if (on && ts.isPropertyAccessExpression(on) && GOES_OVER.has(on.name.text) && this.isArray(on.expression)) {
       // (`KINDS.map((kind) => SHELVES[kind])`: the others ask it, or drop it.)
       if (on.name.text === "map") return this.use(up as ts.CallExpression, [new List(vs)]);
       if (on.name.text !== "flatMap") return;
     }
-    const d = f && (ts.isFunctionDeclaration(f) ? f : outerOf(f).parent);
-    if (!f || !isFnNode(f) || !d || !(ts.isFunctionDeclaration(d) || (ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const)))) throw this.lost(p);
+    const d = ts.isFunctionDeclaration(f) ? f : up;
+    if (isInNamespace(d) || !(ts.isFunctionDeclaration(d) || (ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const)))) throw this.lost(p);
     const { references } = this.a;
     const whole = references.exposed(d);
     if (whole) throw this.lost(whole);
@@ -482,10 +552,12 @@ export class TableLists {
   private fnNamed(e: ts.Expression): FnNode | undefined {
     const x = skipOuter(e);
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : ts.isPropertyAccessExpression(x) && this.isModule(x.expression) ? this.a.declOf(x.name) : undefined;
-    return d && isOwn(d.getSourceFile()) && !this.a.reassigned(d) && (ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d)) ? this.a.bodyOf(d) : undefined;
+    const id = ts.isPropertyAccessExpression(x) ? x.name : x;
+    return d && isOwn(d.getSourceFile()) && !this.a.reassigned(d) && (ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d)) && !this.routes.other(id as ts.Identifier) ? this.a.bodyOf(d) : undefined;
   }
+  /** (Before any cast: that may say it of an object of the app.) */
   private isArray(e: ts.Expression): boolean {
-    const t = this.a.checker.getTypeAtLocation(e);
+    const t = this.a.checker.getTypeAtLocation(skipOuter(e));
     return this.a.checker.isArrayType(t) || this.a.checker.isTupleType(t);
   }
   /** The `i`th of what a call is given: to the language, or to a function that is in sight. */
@@ -503,19 +575,18 @@ export class TableLists {
       if (name === "keys" || name === "hasOwn") return;
       if (name === "values") return this.listed(p, vs.flatMap(inside));
       // (The pairs are new ones too.)
-      if (name === "entries") return vs.flatMap(inside).every(isPlain) ? undefined : this.listed(p, vs.flatMap(inside).map((x) => new List(["", x])));
+      if (name === "entries") return vs.flatMap(inside).every(isPlain) ? undefined : this.listed(p, vs.flatMap(inside).map((x) => new Pair(["", x])));
     }
     if (on && this.isOfLanguage(on, "Array") && i === 0) {
       if (name === "isArray") return;
-      if (name === "from" && p.arguments.length === 1) return this.listed(p, vs.flatMap(inside));
+      if (name === "from" && p.arguments.length === 1 && !vs.some(isNoList)) return this.listed(p, vs.flatMap(inside));
     }
-    if (on && this.isOfLanguage(on, "JSON") && name === "stringify" && p.arguments.length === 1) return;
+    if (on && this.isOfLanguage(on, "JSON") && name === "stringify" && p.arguments.length === 1 && !vs.some(isOpen)) return;
     const f = this.fnNamed(callee);
+    if (!f || usesArguments(f) || paramsOf(f).some((q) => q.dotDotDotToken)) throw this.lost(p);
     const q = paramsOf(f)[i];
-    if (!f || usesArguments(f)) throw this.lost(p);
-    if (!q) return;
-    if (q.dotDotDotToken) throw this.lost(p);
-    this.bind(q.name, q, vs);
+    // (One that it has no parameter for goes nowhere.)
+    if (q) this.bind(q.name, q, vs);
   }
 
   // -------------------------------------------------------------------------------------------------- names
@@ -531,5 +602,65 @@ export class TableLists {
   /** `Shelves` of `import * as Shelves from "./shelves"`. */
   private isModule(e: ts.Expression): boolean {
     return ts.isIdentifier(e) && !!this.a.symbolOf(e)?.declarations?.some(ts.isNamespaceImport);
+  }
+}
+
+/** The files that a name comes through, from where it is used to where it is declared: `import`, and `export … from`. */
+class Routes {
+  private readonly a: Analysis;
+  private runs?: RunFiles;
+  private readonly known = new Map<ts.Symbol, string | undefined>();
+  constructor(a: Analysis) {
+    this.a = a;
+  }
+  /** The file that runs for one of the imports, when it is not the one that is read. */
+  other(id: ts.Identifier | ts.MemberName): string | undefined {
+    const { checker } = this.a;
+    const on = ts.isPropertyAccessExpression(id.parent) && id.parent.name === id && ts.isIdentifier(id.parent.expression) ? checker.getSymbolAtLocation(id.parent.expression)?.declarations?.find(ts.isNamespaceImport) : undefined;
+    // (`Shelves.STOCK`)
+    if (on) return this.from(on.parent.parent.moduleSpecifier, id.text, new Set());
+    const s = ts.isShorthandPropertyAssignment(id.parent) ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
+    if (!s) return undefined;
+    if (!this.known.has(s)) this.known.set(s, this.of(s, new Set()));
+    return this.known.get(s);
+  }
+  private of(s: ts.Symbol, seen: Set<ts.Symbol>): string | undefined {
+    if (seen.has(s)) return undefined;
+    seen.add(s);
+    const { checker } = this.a;
+    for (const d of s.declarations ?? []) {
+      let next: string | undefined;
+      if (ts.isImportSpecifier(d)) next = this.from(d.parent.parent.parent.moduleSpecifier, (d.propertyName ?? d.name).text, seen);
+      else if (ts.isImportClause(d)) next = this.from(d.parent.moduleSpecifier, "default", seen);
+      else if (ts.isExportSpecifier(d)) {
+        const by = d.parent.parent.moduleSpecifier;
+        const own = by ? undefined : checker.getExportSpecifierLocalTargetSymbol(d);
+        next = by ? this.from(by, (d.propertyName ?? d.name).text, seen) : own && this.of(own, seen);
+      } else if (ts.isExportAssignment(d) && ts.isIdentifier(d.expression)) {
+        const own = checker.getSymbolAtLocation(d.expression);
+        next = own && this.of(own, seen);
+      }
+      if (next) return next;
+    }
+    return undefined;
+  }
+  /** `import { name } from "spec"` */
+  private from(spec: ts.Expression, name: string, seen: Set<ts.Symbol>): string | undefined {
+    const { checker } = this.a;
+    const m = checker.getSymbolAtLocation(spec);
+    const file = m?.valueDeclaration;
+    if (!m || !file || !ts.isSourceFile(file) || !ts.isStringLiteral(spec)) return undefined;
+    const run = (this.runs ??= new RunFiles(this.a.program.getCompilerOptions())).other(spec.getSourceFile().fileName, spec.text, file.fileName);
+    if (run) return this.a.rel(run);
+    const has = (x: ts.Symbol): ts.Symbol | undefined => checker.getExportsOfModule(x).find((e) => e.name === name);
+    const s = has(m);
+    if (!s || s.declarations?.some((d) => d.getSourceFile() === file)) return s && this.of(s, seen);
+    // (`export * from "./lists"`)
+    for (const st of file.statements) {
+      const to = ts.isExportDeclaration(st) && !st.exportClause && st.moduleSpecifier ? checker.getSymbolAtLocation(st.moduleSpecifier) : undefined;
+      const next = to && has(to) ? this.from((st as ts.ExportDeclaration).moduleSpecifier!, name, seen) : undefined;
+      if (next) return next;
+    }
+    return undefined;
   }
 }

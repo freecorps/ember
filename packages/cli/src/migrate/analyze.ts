@@ -165,6 +165,8 @@ export function skipOuter(e: ts.Expression): ts.Expression {
 export const isAsync = (fn: FnNode) => !!ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
 const PROMISE_TYPES = new Set(["Promise", "PromiseLike"]);
 /** Source text on one line, cut at `max` characters (names in messages). */
+/** Whether it is in a file that has no types. */
+export const isJs = (n: ts.Node): boolean => /\.[cm]?jsx?$/.test(n.getSourceFile().fileName);
 export const norm = (n: ts.Node, max = 80): string => {
   const t = n.getText().replace(/\s+/g, " ");
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
@@ -416,6 +418,8 @@ export interface RegisterLoop {
   tables: readonly string[];
   /** The constants that the loop has them of. */
   lists: readonly ts.VariableDeclaration[];
+  /** The others that its condition asks: `if (!SKIP.includes(table))`. */
+  asks: readonly ts.VariableDeclaration[];
 }
 interface LoopAt {
   loop: ts.ForOfStatement;
@@ -1627,7 +1631,7 @@ export class Analysis {
     if (call.arguments.length !== 2 || !ts.isIdentifier(table!) || !isFnNode(fn!)) return none;
     const named = this.symbolOf(table)?.valueDeclaration;
     const own = ts.isExpressionStatement(call.parent) ? this.loopAt(call.parent) : undefined;
-    if (own) return own.each === named ? this.tablesOf(own) : none;
+    if (own) return own.each === named ? this.tablesOf(own, table) : none;
     // `(table) => triggers.register(table, fn)`, or that as the one statement of a body.
     const block = (ts.isExpressionStatement(call.parent) || ts.isReturnStatement(call.parent)) && ts.isBlock(call.parent.parent) && call.parent.parent.statements.length === 1 ? call.parent.parent : undefined;
     const make = (block ?? call).parent;
@@ -1643,7 +1647,7 @@ export class Analysis {
     const at = this.loopAt(run.parent);
     const given = run.arguments[0]!;
     if (!at || at.loop.getSourceFile() !== call.getSourceFile() || !ts.isIdentifier(given) || this.symbolOf(given)?.valueDeclaration !== at.each) return none;
-    return this.tablesOf(at, make);
+    return this.tablesOf(at, table, make);
   }
   /** `for (const table of TABLES) …`, at the top level, that does `s` and nothing else; `where`: for those that a condition says. */
   private loopAt(s: ts.Statement): LoopAt | undefined {
@@ -1657,10 +1661,17 @@ export class Analysis {
     return each && ts.isIdentifier(each.name) ? { loop, each, does: s, ...(when ? { where: when.expression } : {}) } : undefined;
   }
   private readonly lists = new TableLists(this);
-  private tablesOf({ loop, each, does, where }: LoopAt, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
+  /** (`table`: the first of what `register` is given.) */
+  private tablesOf({ loop, each, does, where }: LoopAt, table: ts.Expression, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
     const of = this.lists.of(loop.expression, each, where);
     if ("unread" in of) return of.unread.map(({ at, why }) => ({ at, loop, why }));
-    return { loop, does, tables: of.names, lists: this.lists.constantsIn(loop.expression), ...(make ? { make } : {}) };
+    // (`Object.keys(BY) as "docs"[]`: `triggerOn("audit")` would not type-check.)
+    const type = this.checker.getTypeAtLocation(table);
+    const may = this.checker.getBaseConstraintOfType(type) ?? type;
+    const out = isJs(loop) ? undefined : of.names.find((name) => !this.checker.isTypeAssignableTo(this.checker.getStringLiteralType(name), may));
+    if (out !== undefined) return [{ at: loop.expression, loop, why: `its type leaves out \`${out}\`` }];
+    const lists = this.lists.constantsIn(loop.expression);
+    return { loop, does, tables: of.names, lists, asks: where ? this.lists.constantsIn(where).filter((d) => !lists.includes(d)) : [], ...(make ? { make } : {}) };
   }
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {

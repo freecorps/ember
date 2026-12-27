@@ -67,9 +67,11 @@ export async function app(name: string, b: string, files: Record<string, string>
   for (const [path, text] of Object.entries(PACKAGES)) write(`node_modules/${path}`, text);
   for (const p of ["guards", "rules", "tally", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p !== "zod" ? { types: "index.d.ts" } : {}) }));
   // (`../shared/...`: a package of the same repository, by a workspace link.)
-  if (files["../shared/package.json"]) {
+  for (const at of Object.keys(files)) {
+    const own = /^\.\.\/([\w-]+)\/package\.json$/.exec(at)?.[1];
+    if (!own) continue;
     mkdirSync(join(dir, "node_modules/@acme"), { recursive: true });
-    symlinkSync(join(dir, "shared"), join(dir, "node_modules/@acme/shared"), "dir");
+    symlinkSync(join(dir, own), join(dir, "node_modules/@acme", own), "dir");
   }
   convexGenerated(dir);
   // The index of who calls what misses nothing that TypeScript's own finds, in any app here.

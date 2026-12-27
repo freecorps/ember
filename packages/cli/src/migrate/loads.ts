@@ -40,8 +40,29 @@ export class Loads {
     return [...out];
   }
 
+  /** Whether `from` comes to load `to`, by any import that is there when it runs: then `to` may be run after a part of `from`, in a cycle. */
+  reaches(from: ts.SourceFile, to: ts.SourceFile): boolean {
+    let hit = this.reached.get(from);
+    if (!hit) {
+      hit = new Set<ts.SourceFile>();
+      for (const x of this.valuesOf(from)) hit.add(x);
+      for (const f of hit) for (const x of this.valuesOf(f)) hit.add(x);
+      this.reached.set(from, hit);
+    }
+    return hit.has(to);
+  }
+  private readonly reached = new Map<ts.SourceFile, Set<ts.SourceFile>>();
+
   private importsOf(sf: ts.SourceFile): readonly ts.SourceFile[] {
-    const hit = this.next.get(sf);
+    let hit = this.next.get(sf);
+    // (`"sideEffects": false`: it is left out when nothing that is kept takes a value from it.)
+    if (!hit) this.next.set(sf, (hit = this.valuesOf(sf).filter((to) => this.hasEffects(to))));
+    return hit;
+  }
+  private readonly values = new Map<ts.SourceFile, readonly ts.SourceFile[]>();
+  /** What a file imports that is not only types. */
+  private valuesOf(sf: ts.SourceFile): readonly ts.SourceFile[] {
+    const hit = this.values.get(sf);
     if (hit) return hit;
     const { verbatimModuleSyntax, preserveValueImports } = this.a.program.getCompilerOptions();
     const keepsAll = !!verbatimModuleSyntax || !!preserveValueImports || /\.[cm]?jsx?$/.test(sf.fileName);
@@ -53,10 +74,9 @@ export class Loads {
       const names = ts.isImportDeclaration(st) ? namesOf(st) : ts.isImportEqualsDeclaration(st) ? [st.name] : undefined;
       const isType = ts.isImportDeclaration(st) ? !!st.importClause?.isTypeOnly : (st as ts.ExportDeclaration | ts.ImportEqualsDeclaration).isTypeOnly;
       if (isType || (names && !keepsAll && !names.some((n) => this.isUsed(n, sf)))) continue;
-      // (`"sideEffects": false`: it is left out when nothing that is kept takes a value from it.)
-      if (this.hasEffects(to)) out.push(to);
+      out.push(to);
     }
-    this.next.set(sf, out);
+    this.values.set(sf, out);
     return out;
   }
 
