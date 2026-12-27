@@ -89,6 +89,34 @@ const GIVEN = (cache: string, other: string) => `${cache} return await Promise.a
 const MARKED = `type Of = { unit: string; mark?: number };
 async function marked(ctx: QueryCtx, notes: Notes, id: TankId, by: Of) { return await level(ctx, notes, id, by.unit); }
 `;
+/** An object with a `unit`, that something else sets when the line runs. `[the object, the line, what is declared]` */
+const SETTERS: Record<string, [by: string, run: string, more?: string]> = {
+  "a setter": ['{ unit: "l", set to(x: string) { this.unit = x; } }', 'by.to = "pt";'],
+  "a setter, in a helper,": ['{ unit: "l", set to(x: string) { this.unit = x; } }', "turn(by);", 'const turn = (x: { to: string }) => { x.to = "pt"; };\n'],
+  "a getter": ['{ unit: "l", get flip() { this.unit = "pt"; return 1; } }', "void by.flip;"],
+  "a getter, by a spread,": ['{ unit: "l", get flip() { this.unit = "pt"; return 1; } }', "void { ...by };"],
+  "a getter, by a pattern,": ['{ unit: "l", get flip() { this.unit = "pt"; return 1; } }', "const { flip } = by; void flip;"],
+  "a method, by a text,": ['{ unit: "l", put(x: string) { this.unit = x; } }', 'by["put"]("pt");'],
+  "a method, by any type,": ['{ unit: "l", put(x: string) { this.unit = x; } }', '(by as any).put("pt");'],
+  "a method, by a template,": ['{ unit: "l", put(x: TemplateStringsArray) { this.unit = x[0]!; } }', "by.put`pt`;"],
+  "a `valueOf`": ['{ unit: "l", valueOf() { this.unit = "pt"; return 1; } }', "void +by;"],
+  "a `toString`": ['{ unit: "l", toString() { this.unit = "pt"; return "x"; } }', 'void ((by as unknown) == "x");'],
+  "a setter, by a name that is worked out,": ['{ unit: "l", set to(x: string) { this[KEY] = x; } }', 'by.to = "pt";', 'const KEY = ["un", "it"].join("") as "unit";\n'],
+  "a setter, by what it gives a package,": ['{ unit: "l", set to(x: string) { put(this, "unit", x); } }', 'by.to = "pt";', "declare const put: (of: object, name: string, x: unknown) => void;\n"],
+  "a setter, by `Object.assign`,": ['{ unit: "l", set to(x: string) { Object.assign(this, { unit: x }); } }', 'by.to = "pt";'],
+};
+/** The same, of what a function makes. */
+const DIALS: typeof SETTERS = {
+  ...Object.fromEntries(Object.entries(SETTERS).map(([what, [by, run, more = ""]]) => [`${what} of what a function gives`, ["dial()", run, `${more}const dial = () => (${by});\n`]])),
+  "a setter of a class": ["new Dial()", 'by.to = "pt";', 'class Dial { unit = "l"; set to(x: string) { this.unit = x; } }\n'],
+  "a setter that a constructor writes": ["new Panel().dial", 'by.to = "pt";', 'class Panel { dial: { unit: string; to: string }; constructor() { this.dial = { unit: "l", set to(x: string) { this.unit = x; } }; } }\n'],
+  "an arrow that a constructor writes": ["new Panel()", '["pt"].forEach(by.put);', 'class Panel { unit = "l"; put: (x: string) => void; constructor() { this.put = (x) => { this.unit = x; }; } }\n'],
+  "a function that has the object by another name, by `Object.assign`,": ["dial()", '["pt"].forEach(by.put);', 'const dial = () => { const own = { unit: "l", put: (x: string) => { Object.assign(own, { unit: x }); } }; return own; };\n'],
+  "a function that has the object by another name, by `Reflect.set`,": ["dial()", '["pt"].forEach(by.put);', 'const dial = () => { const own = { unit: "l", put: (x: string) => { Reflect.set(own, "unit", x); } }; return own; };\n'],
+  "a method of a package's": ["kit()", "by.turn();", "declare const kit: () => { unit: string; turn(): void };\n"],
+  "a method of a package's, by a text,": ["kit()", 'by["turn"]();', "declare const kit: () => { unit: string; turn(): void };\n"],
+  "a function that has the object by another name": ["dial()", 'by["put"]("pt");', 'const dial = () => { const own = { unit: "l", mark: 1, put: (x: string) => { own.unit = x; } }; return own; };\n'],
+};
 /** One whose key has a member of what it is given, with `then` between the key and the load. */
 const VATS = (then: string) => `type Vat = { big: boolean }; type Vats = { by: Map<string, Promise<string>> };
 function vat(ctx: QueryCtx, all: Vats, id: TankId, of: Vat, turns: boolean): Promise<string> { const key = \`\${id}:\${of.big}\`; ${then} const known = all.by.get(key); if (known) return known; const asked = measure(ctx, id, of.big ? "hl" : "l"); all.by.set(key, asked); return asked; }
@@ -116,6 +144,9 @@ const SAME: Array<[what: string, body: string, more?: string]> = [
   ["a member of one object, whose other member is set again", `${NEW}const by: Of = { unit: "l", mark: 1 }; by.mark = 2; const unit = by.unit; return await Promise.all([later(ctx, notes, id, unit), marked(ctx, notes, id, by)]);`, MARKED],
   ["a unit in an object that a helper makes, and leaves as it is", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, "l")]);`, `${MARKED}async function pints(ctx: QueryCtx, notes: Notes, id: TankId, of: string) { const by: Of = { unit: of }; const { unit } = by; return [await marked(ctx, notes, id, by), await level(ctx, notes, id, unit)]; }\n`],
   ["another size, that the key has from an object", `const all: Vats = { by: new Map() }; return await Promise.all([slowly(ctx, all, id, { big: true }), vat(ctx, all, id, { big: false }, false)]);`, VATS("")],
+  ["a unit that a helper takes from an object of data only, spread and compared", `${NEW}const by: Of = { unit: "l", mark: 1 }; const { mark } = by; const next: Of = { ...by, mark: 3 }; if (by == null || !by || mark === 9) return []; return await Promise.all([later(ctx, notes, id, "l"), marked(ctx, notes, id, by), marked(ctx, notes, id, next)]);`, MARKED],
+  ["a unit, where a record of anything is filled that is made there", `${NEW}const by: Of = { unit: "l" }; const all: Record<string, unknown> = {}; for (const x of ids) all[x] = 1; return await Promise.all([later(ctx, notes, id, "l"), marked(ctx, notes, id, by)]);`, MARKED],
+  ["a unit, where an object of another kind has one that is set", `${NEW}const by: Of = { unit: "l" }; const cup = cupOf(); cup.fill = 3; return await Promise.all([later(ctx, notes, id, "l"), marked(ctx, notes, id, by)]);`, `${MARKED}const cupOf = () => ({ unit: 1, set fill(x: number) { this.unit = x; } });\n`],
   ["what a member was, though it is set again", `${NEW}const by: Of = { unit: "l" }; const unit = by.unit; by.unit = "pt"; return await Promise.all([later(ctx, notes, id, unit), level(ctx, notes, id, unit)]);`, MARKED],
   // What differs, where it does not show.
   ["another unit for each of two caches, one of which has another member set", `const [x, y] = [newNotes(), newNotes()]; const wet = newNotes(); const dry = newNotes(); wet.last = x.last ?? y.last; return await Promise.all([each(ctx, id, "l", { notes: wet }), each(ctx, id, "pt", { notes: dry }), each(ctx, id, "cl")]);`, EACH],
@@ -204,6 +235,12 @@ export const act = action({ handler: async (ctx, { id }: { id: string }) => { aw
   ["a size that a helper sets again when the key has it", `const all: Vats = { by: new Map() }; return await Promise.all([slowly(ctx, all, id, { big: true }), vat(ctx, all, id, { big: true }, false)]);`, /`of\.big` is not in its key, and is not known to be the same for all who ask/, `${VATS("if (turns) shrink(of);")}const shrink = (of: Vat) => { of.big = false; };\n`],
   ["a unit that a helper sets again in an object of its own", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, "l")]);`, NOT_ONE, `${MARKED}async function pints(ctx: QueryCtx, notes: Notes, id: TankId, unit: string) { const by: Of = { unit }; by.unit = "pt"; return await marked(ctx, notes, id, by); }\n`],
   ["a unit that a helper sets again in what it is given", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, { unit: "l" })]);`, NOT_ONE, `${MARKED}async function pints(ctx: QueryCtx, notes: Notes, id: TankId, by: Of) { by.unit = "pt"; return await marked(ctx, notes, id, by); }\n`],
+  // What sets it is not named there: it runs by another member, or by what the language does with the object.
+  ...Object.entries(SETTERS).map(([what, [by, run, more = ""]]): [string, string, RegExp, string] => [`a unit that ${what} sets`, `${NEW}const by = ${by}; ${run} return await Promise.all([later(ctx, notes, id, "l"), level(ctx, notes, id, by.unit)]);`, NOT_ONE, more]),
+  ...Object.entries({ ...SETTERS, ...DIALS }).map(([what, [by, run, more = ""]]): [string, string, RegExp, string] => [`a unit that was taken before ${what} sets it`, `${NEW}const by = ${by}; const unit = by.unit; ${run} return await Promise.all([later(ctx, notes, id, unit), level(ctx, notes, id, by.unit)]);`, NOT_ONE, more]),
+  ["a size that a setter sets when the key has it", `const all: Vats = { by: new Map() }; const vatOf = () => ({ big: true, set wide(x: boolean) { this.big = x; } }); return await Promise.all([slowly(ctx, all, id, vatOf()), vat(ctx, all, id, vatOf(), false)]);`, /`of\.big` is not in its key, and is not known to be the same for all who ask/, VATS("if (turns) of.wide = false;").replace("type Vat = { big: boolean }", "type Vat = { big: boolean; wide: boolean }")],
+  ["a unit of an object in another, that is set there", `${NEW}const at: Of = { unit: "l" }; const by = { at }; const { at: of } = by; const unit = of.unit; at.unit = "pt"; return await Promise.all([later(ctx, notes, id, unit), marked(ctx, notes, id, of)]);`, NOT_ONE, MARKED],
+  ["a unit that is set by another name of the object", `${NEW}const all: Of = { unit: "l" }; const by = same(all); const unit = by.unit; all.unit = "pt"; return await Promise.all([later(ctx, notes, id, unit), marked(ctx, notes, id, by)]);`, NOT_ONE, `${MARKED}const same = (of: Of): Of => of;\n`],
   // One that asks for what it does not load.
   ["one that asks whether it is there", `${NEW}${LOOK("const known = notes.said.get(id); return known ? await known : \"not yet\";")}`, /`notes\.said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
   ["one that asks by `has`", `${NEW}${LOOK("if (notes.said.has(id)) return await notes.said.get(id)!; return \"not yet\";")}`, /`notes\.said\.has\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],

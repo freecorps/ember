@@ -27,6 +27,7 @@ import { inType, isAsync, isFnNode, isGiven, keyOf, LOGICAL, norm, outerOf, para
 import { fnOf, isIn, type Part } from "./held.ts";
 import { MOST_HANDED, WORK } from "./records.ts";
 import { fnAt, has } from "./run-by.ts";
+import { SetAgain } from "./set-again.ts";
 import { isValue } from "./uses.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
@@ -152,6 +153,13 @@ const after = (path: string, name: string): string | undefined => (path === `.${
 /** On a path: each element of a list. (No name of a member that is an identifier.) */
 const ITEM = ".[*]";
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
+const STRICT = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
+/** `by.put("pt")`, `by["put"]("pt")`, `new by.Put()`, a template: the method has the object as its `this`. */
+const isRun = (e: ts.Expression): boolean => {
+  const x = outerOf(e);
+  const p = x.parent;
+  return ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === x) || (ts.isTaggedTemplateExpression(p) && p.tag === x);
+};
 /** A question that is still open; `isAsked`: something has gone by its answer. */
 interface Open {
   isAsked: boolean;
@@ -729,7 +737,10 @@ class OneLoad {
   /** (Whoever asks: it goes by the app alone.) */
   private static readonly steady = new WeakMap<Analysis, Asks<string>>();
   private readonly steady: Asks<string>;
-  /** Whether what `d` has at `path` is what it was made with: whoever has it reads it, or hands it to a function that does. */
+  /**
+   * Whether what `d` has at `path` is what it was made with: whoever has it reads it, or hands it to a function that does, and nothing
+   * else in the app sets a member of that name on what may be the same object: a setter of its own, by `this`.
+   */
   private isSteady(d: ts.Declaration, path: string): boolean {
     if (!path) return true;
     if (this.isOver(d)) return false;
@@ -742,7 +753,21 @@ class OneLoad {
         return el.dotDotDotToken ? !path.slice(1).includes(".") || this.isSteady(el, path) : key !== undefined && (rest === undefined || this.isSteady(el, rest));
       });
     const key = `${d.getSourceFile().fileName}:${d.pos}${path}`;
-    return this.once(this.steady, key, () => !!name && ts.isIdentifier(name) && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || this.isRead(r, path)));
+    return this.once(this.steady, key, () => !!name && ts.isIdentifier(name) && !SetAgain.of(this.a).may(d, path, this.isOwnMade(d)) && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || this.isRead(r, path)));
+  }
+  /** Whether no name that is not followed has what `d` has: a parameter, whose calls are followed, or a constant that it was made for, or read. */
+  private isOwnMade(d: ts.Declaration): boolean {
+    if (ts.isParameter(d)) return true;
+    if (!ts.isVariableDeclaration(d) || !d.initializer || this.isSetAgain(d)) return false;
+    const made = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
+      if (ts.isAwaitExpression(x)) return made(x.expression);
+      if (ts.isConditionalExpression(x)) return made(x.whenTrue) && made(x.whenFalse);
+      if (ts.isBinaryExpression(x)) return LOGICAL.has(x.operatorToken.kind) && made(x.left) && made(x.right);
+      return SetAgain.of(this.a).isNew(x);
+    };
+    return made(d.initializer);
   }
   /** Of one use of it. What is not listed may set it. */
   private isRead(e: ts.Node, path: string): boolean {
@@ -750,16 +775,16 @@ class OneLoad {
     const p = x.parent;
     if (ts.isPropertyAccessExpression(p) && p.expression === x) {
       const rest = after(path, p.name.text);
-      // (A method of the app's has the object as its `this`.)
-      if (ts.isCallExpression(outerOf(p).parent) && (outerOf(p).parent as ts.CallExpression).expression === outerOf(p) && this.a.inProjectDecl(p.name as ts.Identifier)) return false;
+      if (isRun(p) && !this.a.ctxPath(x as ts.Expression)) return false;
       return rest === undefined || (writeOf(p) === undefined && !ts.isDeleteExpression(outerOf(p).parent) && (!rest || this.isRead(p, rest)));
     }
-    if (ts.isElementAccessExpression(p) && p.expression === x) return writeOf(p) === undefined && !ts.isDeleteExpression(outerOf(p).parent) && !path.slice(1).includes(".");
+    if (ts.isElementAccessExpression(p) && p.expression === x) return writeOf(p) === undefined && !isRun(p) && !ts.isDeleteExpression(outerOf(p).parent) && !path.slice(1).includes(".");
     if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isSteady(p, path);
     if (ts.isParameter(p) && p.initializer === x) return this.isSteady(p, path);
-    if (ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
+    if (ts.isIfStatement(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) || ts.isTypeOfExpression(p)) return true;
     if (ts.isConditionalExpression(p)) return p.condition === x || this.isRead(p, path);
-    if (ts.isBinaryExpression(p)) return SAME.has(p.operatorToken.kind) || (LOGICAL.has(p.operatorToken.kind) && this.isRead(p, path));
+    // (`by == "l"` may make a text of it.)
+    if (ts.isBinaryExpression(p)) return (SAME.has(p.operatorToken.kind) && (STRICT.has(p.operatorToken.kind) || [p.left, p.right].some((y) => y.kind === ts.SyntaxKind.NullKeyword || !isGiven(y)))) || (LOGICAL.has(p.operatorToken.kind) && this.isRead(p, path));
     if (ts.isShorthandPropertyAssignment(p)) return this.isRead(p.parent, `.${p.name.text}${path}`);
     if (ts.isPropertyAssignment(p) && p.initializer === x) {
       const name = keyOf(p.name);
