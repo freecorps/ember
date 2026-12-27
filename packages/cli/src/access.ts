@@ -45,7 +45,10 @@ export async function ensureAccessApp(client: CfClient, o: AccessOptions): Promi
       );
     }
   }
-  const apps = listed(await client.call<App[]>("GET", "/access/apps?per_page=1000"), "GET /access/apps");
+  const answer = await client.call<App[] | null>("GET", "/access/apps?per_page=1000");
+  // How this API writes "none" is not known, and a stop here would last for ever: `null` is an empty list. The worst of a wrong
+  // one is a second application for the host, with the same people.
+  const apps = answer === null ? [] : listed(answer, "GET /access/apps");
   const existing = apps.find((a) => a.domain === o.host || a.domain === `${o.host}/`);
   if (existing) {
     log(`  access: reusing application ${existing.name} for ${o.host}`);

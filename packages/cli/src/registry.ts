@@ -241,7 +241,7 @@ const rowsOf = (r: { results?: Row[] } | undefined, sql: string): Row[] => (/^\s
 
 export async function findDatabase(client: CfClient, name: string): Promise<string | null> {
   const list = await client.call<Array<{ uuid: string; name: string }>>("GET", `/d1/database?name=${encodeURIComponent(name)}&per_page=100`);
-  return listed(list, "GET /d1/database").find((d) => d.name === name)?.uuid ?? null;
+  return listed(list, `GET /d1/database?name=${encodeURIComponent(name)}`).find((d) => d.name === name)?.uuid ?? null;
 }
 
 /** The project's fingerprint from ember.json, generating and saving one (first deploy) when missing. */
