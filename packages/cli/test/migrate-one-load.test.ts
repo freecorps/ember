@@ -75,6 +75,7 @@ const CARDS = (by: string) => `${by} return await Promise.all([...ids, ...ids].m
 /** Two that ask at a time of their own. */
 const TOLD = `${NEW}return await Promise.all([told(ctx, notes, id), told(ctx, notes, id)]);`;
 const told = (now: string) => `async function told(ctx: QueryCtx, notes: Notes, id: TankId, at: number = ${now}) { return await later(ctx, notes, id, at > 9 ? "l" : "pt"); }\n`;
+const NOT_ONE = /`unit` is not in its key, and is not (known to be )?the same for all who ask/;
 const UNKNOWN = /`unit` is not in its key, and is not known to be the same for all who ask/;
 
 /** Asks the cache that it is given, or one of its own; `g` does it without one, for something else. */
@@ -83,6 +84,19 @@ async function each(ctx: QueryCtx, id: TankId, unit: string, given: { notes?: No
 export const g = query({ handler: async (ctx: QueryCtx, { id }: { id: TankId }) => await each(ctx, id, "cl") });
 `;
 const GIVEN = (cache: string, other: string) => `${cache} return await Promise.all([each(ctx, id, "l", { notes }), each(ctx, id, ${other}, { notes })]);`;
+
+/** A unit that comes in an object. */
+const MARKED = `type Of = { unit: string; mark?: number };
+async function marked(ctx: QueryCtx, notes: Notes, id: TankId, by: Of) { return await level(ctx, notes, id, by.unit); }
+`;
+/** One whose key has a member of what it is given, with `then` between the key and the load. */
+const VATS = (then: string) => `type Vat = { big: boolean }; type Vats = { by: Map<string, Promise<string>> };
+function vat(ctx: QueryCtx, all: Vats, id: TankId, of: Vat, turns: boolean): Promise<string> { const key = \`\${id}:\${of.big}\`; ${then} const known = all.by.get(key); if (known) return known; const asked = measure(ctx, id, of.big ? "hl" : "l"); all.by.set(key, asked); return asked; }
+async function slowly(ctx: QueryCtx, all: Vats, id: TankId, of: Vat) { await ctx.db.query("tanks").collect(); return await vat(ctx, all, id, of, true); }
+`;
+/** Two that `wet` and `dry` are given to, each with a unit of its own. */
+const BOTH = (before: string, wet = "{ notes: wet }", dry = "{ notes: dry }") => `const wet = newNotes(); const dry = newNotes(); ${before} return await Promise.all([each(ctx, id, "l", ${wet}), quick(ctx, id, "pt", ${dry})]);`;
+const QUICK = `${EACH}async function quick(ctx: QueryCtx, id: TankId, unit: string, given: { notes?: Notes } = {}) { const notes = given.notes ?? newNotes(); return await level(ctx, notes, id, unit); }\n`;
 
 /** `[what, the handler, what is declared beside it]` */
 const SAME: Array<[what: string, body: string, more?: string]> = [
@@ -99,7 +113,12 @@ const SAME: Array<[what: string, body: string, more?: string]> = [
   ["the items of a list, and one id twice", `${NEW}return await Promise.all([...ids, ...ids].map(async (x) => await level(ctx, notes, x, "l")));`],
   ["a function that calls itself for each and hands on what it has", `${NEW}return await down(ctx, notes, id, "l", 2);`, "async function down(ctx: QueryCtx, notes: Notes, id: TankId, unit: string, more: number): Promise<unknown> { const own = await level(ctx, notes, id, unit); return more ? [own, await Promise.all([id, id].map(async (x) => await down(ctx, notes, x, unit, more - 1)))] : own; }\n"],
   ["a variable that the first to ask fills", `let one: Promise<string> | undefined; const get = () => (one ??= measure(ctx, id, "l")); const slow = async () => { await ctx.db.get(id); return await get(); }; return await Promise.all([slow(), get()]);`],
+  ["a member of one object, whose other member is set again", `${NEW}const by: Of = { unit: "l", mark: 1 }; by.mark = 2; const unit = by.unit; return await Promise.all([later(ctx, notes, id, unit), marked(ctx, notes, id, by)]);`, MARKED],
+  ["a unit in an object that a helper makes, and leaves as it is", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, "l")]);`, `${MARKED}async function pints(ctx: QueryCtx, notes: Notes, id: TankId, of: string) { const by: Of = { unit: of }; const { unit } = by; return [await marked(ctx, notes, id, by), await level(ctx, notes, id, unit)]; }\n`],
+  ["another size, that the key has from an object", `const all: Vats = { by: new Map() }; return await Promise.all([slowly(ctx, all, id, { big: true }), vat(ctx, all, id, { big: false }, false)]);`, VATS("")],
+  ["what a member was, though it is set again", `${NEW}const by: Of = { unit: "l" }; const unit = by.unit; by.unit = "pt"; return await Promise.all([later(ctx, notes, id, unit), level(ctx, notes, id, unit)]);`, MARKED],
   // What differs, where it does not show.
+  ["another unit for each of two caches, one of which has another member set", `const [x, y] = [newNotes(), newNotes()]; const wet = newNotes(); const dry = newNotes(); wet.last = x.last ?? y.last; return await Promise.all([each(ctx, id, "l", { notes: wet }), each(ctx, id, "pt", { notes: dry }), each(ctx, id, "cl")]);`, EACH],
   ["another unit, that is in the key", "const sizes: Sizes = { by: new Map() }; return await Promise.all([by(ctx, sizes, id, true), by(ctx, sizes, id, false)]);", "type Sizes = { by: Map<string, Promise<string>> };\nfunction by(ctx: QueryCtx, sizes: Sizes, id: TankId, big: boolean): Promise<string> { const key = `${id}:${big}`; const known = sizes.by.get(key); if (known) return known; const asked = measure(ctx, id, big ? \"hl\" : \"l\"); sizes.by.set(key, asked); return asked; }\n"],
   ["another unit in a list that starts when the first is done", `${NEW}const first = await Promise.all(ids.map((x) => level(ctx, notes, x, "l"))); return [first, await Promise.all(ids.map((x) => later(ctx, notes, x, "pt")))];`],
   ["another unit for each round, of which one waits for the other", `${NEW}const out: string[][] = []; for (const unit of ["l", "pt"]) out.push(await Promise.all(ids.map((x) => level(ctx, notes, x, unit)))); return out;`],
@@ -167,6 +186,24 @@ export const act = action({ handler: async (ctx, { id }: { id: string }) => { aw
   ["a cache that is given or made, asked for two things", GIVEN("const notes = newNotes();", '"pt"'), /`unit` is not in its key, and is not the same/, EACH],
   ["a cache that is given or made, where a variable may have none", GIVEN("let notes: Notes | undefined; if (ids.length > 1) notes = newNotes();", '"pt"'), /`unit` is not in its key, and is not the same/, EACH],
   ["a cache that is given or made, where a constant may have none", GIVEN("const notes = ids.length > 1 ? newNotes() : undefined;", '"pt"'), /`unit` is not in its key, and is not the same/, EACH],
+  // What is put in the place of what it was made with, and is then the other's.
+  ["a map that is put in the place of another", BOTH("dry.said = wet.said;"), NOT_ONE, QUICK],
+  ["a map that a helper puts in the place of another", BOTH("pour(wet, dry);"), NOT_ONE, `${QUICK}const pour = (from: Notes, to: Notes) => { to.said = from.said; };\n`],
+  ["a cache that is put where an option had another", BOTH("const cup: { notes?: Notes } = { notes: newNotes() }; cup.notes = wet;", "{ notes: wet }", "cup"), NOT_ONE, QUICK],
+  ["a cache that an option gets later, where it had none", BOTH("const cup: { notes?: Notes } = {}; cup.notes = wet;", "{ notes: wet }", "cup"), NOT_ONE, QUICK],
+  ["a cache that an option gets later, asked for by who calls", `const wet = newNotes(); const cup: { notes?: Notes } = { notes: newNotes() }; cup.notes = wet; return await Promise.all([later(ctx, wet, id, "l"), level(ctx, cup.notes ?? newNotes(), id, "pt")]);`, NOT_ONE, QUICK],
+  ["a cache that an option gets later, in another option", BOTH("const cup: { notes?: Notes } = { notes: newNotes() }; cup.notes = wet;", "{ notes: wet }", "{ notes: cup.notes }"), NOT_ONE, QUICK],
+  ["a map that is put in the place of another, and handed straight on", `const wet = newNotes(); const dry = newNotes(); dry.said = wet.said; return await Promise.all([later(ctx, wet, id, "l"), level(ctx, dry, id, "pt")]);`, NOT_ONE, QUICK],
+  ["a map that is put there by who is given a new cache", `const wet = newNotes(); return await Promise.all([filled(ctx, id, wet, { said: new Map() }), level(ctx, wet, id, "pt")]);`, NOT_ONE, `${QUICK}async function filled(ctx: QueryCtx, id: TankId, from: Notes, notes: Notes) { notes.said = from.said; return await later(ctx, notes, id, "l"); }\n`],
+  ["a map by a variable that is given another", `let wet = new Map<string, Promise<string>>(); const dry = new Map<string, Promise<string>>(); wet = dry; return await Promise.all([later(ctx, { said: wet }, id, "l"), level(ctx, { said: dry }, id, "pt")]);`, NOT_ONE],
+  ["a unit that was taken before it is set again", `${NEW}const by: Of = { unit: "l" }; const unit = by.unit; by.unit = "pt"; return await Promise.all([later(ctx, notes, id, unit), marked(ctx, notes, id, by)]);`, NOT_ONE, MARKED],
+  ["a unit that was taken before it is deleted", `${NEW}const by: Partial<Of> = { unit: "l" }; const was = by.unit; delete by.unit; return await Promise.all([later(ctx, notes, id, was), level(ctx, notes, id, by.unit)]);`, NOT_ONE, MARKED],
+  ["a unit that an object was made with, and has no more", `${NEW}const unit = String(ids.length); const by: Of = { unit }; by.unit = "pt"; return await Promise.all([later(ctx, notes, id, unit), marked(ctx, notes, id, by)]);`, NOT_ONE, MARKED],
+  ["a unit that a helper sets again", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, "l")]);`, NOT_ONE, `async function pints(ctx: QueryCtx, notes: Notes, id: TankId, unit: string) { unit = "pt"; return await level(ctx, notes, id, unit); }\n`],
+  ["a size that is set again when the key has it", `const all: Vats = { by: new Map() }; return await Promise.all([slowly(ctx, all, id, { big: true }), vat(ctx, all, id, { big: true }, false)]);`, /`of\.big` is not in its key, and is not known to be the same for all who ask/, VATS("if (turns) of.big = false;")],
+  ["a size that a helper sets again when the key has it", `const all: Vats = { by: new Map() }; return await Promise.all([slowly(ctx, all, id, { big: true }), vat(ctx, all, id, { big: true }, false)]);`, /`of\.big` is not in its key, and is not known to be the same for all who ask/, `${VATS("if (turns) shrink(of);")}const shrink = (of: Vat) => { of.big = false; };\n`],
+  ["a unit that a helper sets again in an object of its own", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, "l")]);`, NOT_ONE, `${MARKED}async function pints(ctx: QueryCtx, notes: Notes, id: TankId, unit: string) { const by: Of = { unit }; by.unit = "pt"; return await marked(ctx, notes, id, by); }\n`],
+  ["a unit that a helper sets again in what it is given", `${NEW}return await Promise.all([later(ctx, notes, id, "l"), pints(ctx, notes, id, { unit: "l" })]);`, NOT_ONE, `${MARKED}async function pints(ctx: QueryCtx, notes: Notes, id: TankId, by: Of) { by.unit = "pt"; return await marked(ctx, notes, id, by); }\n`],
   // One that asks for what it does not load.
   ["one that asks whether it is there", `${NEW}${LOOK("const known = notes.said.get(id); return known ? await known : \"not yet\";")}`, /`notes\.said\.get\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],
   ["one that asks by `has`", `${NEW}${LOOK("if (notes.said.has(id)) return await notes.said.get(id)!; return \"not yet\";")}`, /`notes\.said\.has\(id\)` \(a\.ts:\d+\) asks whether it has been loaded, and does not load it/],

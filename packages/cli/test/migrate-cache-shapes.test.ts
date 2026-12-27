@@ -1426,8 +1426,10 @@ async function load(ctx: QueryCtx, id: ItemId): Promise<number> { const row = aw
 export function lengthOf(tag: Tag): number { ${reads} }
 ${f("const trip: Trip = { lengths: new Map() }; const out: unknown[] = []; for (const k of [...ids, id]) out.push(await known(ctx, trip, k)); return out;", "query")}`;
   const over = (handler: string, more = "") => `${more}const view = <T extends object>(of: T): T => new Proxy(of, ${handler});\nexport const viewed = (of: unknown) => view(of as object);\n`;
-  /** One that counts the calls of two members, and wraps a third, once. */
-  const counting = ({ calls = "view(of as object)", key = 'key === "system" && ' } = {}) => `export function counting(of: unknown) {
+  /** The database is one of Convex's, as in an app: of what else is there, nothing says that its `system` has no `system`. */
+  const COUNTED = TYPED.replace("type Reader = {", "type Reader = GenericDatabaseReader;\nexport interface GenericDatabaseReader { system: { get(id: string): Promise<object | null> };");
+  /** One that counts the calls of two members, and wraps a third, once. It goes by any type, so what is read may be it. */
+  const counting = ({ calls = "view(of) as any", key = 'key === "system" && ', of = 'QueryCtx["db"]' } = {}) => `export function counting(of: ${of}) {
   let calls = 0;
   let inner: object | undefined;
   const view = <T extends object>(at: T): T => new Proxy(at, {
@@ -1454,7 +1456,7 @@ ${f("const trip: Trip = { lengths: new Map() }; const out: unknown[] = []; for (
     ["that gives a function of its own for some names, and what was thrown", app(counting(), 'try { return (tag.text ?? "").length; } catch (e) { return (e as { data?: { n?: number } } | null)?.data?.n ?? 0; }')],
     ["that gives a function of its own, and a member that is none", app(over('{ get(to, key) { const has = Reflect.get(to, key) as unknown; return typeof has === "function" ? () => 1 : has; } }'))],
   ])("%s: converts", async (_, source) => {
-    await converts(source, undefined, undefined, undefined, TYPED);
+    await converts(source, undefined, undefined, undefined, COUNTED);
   });
   const ANYTHING = /starts what `trip\.lengths` holds, and it is waited for later \(a\.ts:\d+\): it changes something/;
   it.each<[string, string]>([
@@ -1473,7 +1475,9 @@ ${f("const trip: Trip = { lengths: new Map() }; const out: unknown[] = []; for (
     ["whose `get` is async", app(over("{ get: async (to, key) => Reflect.get(to, key) }"))],
     ["whose `get` has a `this`", app(over("{ get(to, key) { void this; return Reflect.get(to, key); } }"))],
     ["that keeps one `Proxy` for each name", app(counting({ key: "" }))],
-    ["that keeps one `Proxy` for two targets", app(counting({ calls: "[view(of as object), view({})]" }))],
+    ["that keeps one `Proxy` for two targets", app(counting({ calls: "[view(of) as any, view({})]" }))],
+    ["that keeps one `Proxy` of a member of what goes by no type", app(counting({ of: "unknown", calls: "view(of as object) as any" }))],
+    ["that keeps one `Proxy` of a member of what an object of the app has", app(counting({ of: "{ system: { at: number } }" }))],
     ["that gives a function of its own, which is called", app(counting(), 'return tag.print ? tag.print().length : 0;')],
     // By its handler.
     ["whose handler has a name", app("const HANDLER: ProxyHandler<object> = { get: (to, key) => Reflect.get(to, key) };\nexport const viewed = (of: unknown) => new Proxy(of as object, HANDLER);\n")],
@@ -1485,15 +1489,23 @@ ${f("const trip: Trip = { lengths: new Map() }; const out: unknown[] = []; for (
     ["that can be revoked", app(`export const viewed = (of: unknown) => Proxy.revocable(of as object, ${PLAIN});\n`)],
     ["beside one that is not known", app(`${over(PLAIN)}export const made = (of: object) => Object.create(of, {}) as unknown;\n`)],
   ])("%s: stays", (_, source) => {
-    stays(source, ANYTHING, TYPED);
+    stays(source, ANYTHING, COUNTED);
   });
   const KEEPS = `const wrap = <R extends object>(of: R): R => new Proxy(of, { get(to, key) { const has = Reflect.get(to, key) as unknown; if (key === "at" && typeof has === "object" && has !== null) { kept ??= wrap(has); return kept; } return has; } });`;
+  /** The same, and another member that has a `Proxy` by the same function: `at` of that one is kept in the same place. */
+  const ALSO = KEEPS.replace("return has; }", 'if (key === "by" && typeof has === "object" && has !== null) return wrap(has); return has; }');
+  const PAIR = (all: string, one: string, two: string) => `let kept: object | undefined; ${all} const one = async () => { await ctx.db.get(id); return ${one}; }; const two = async () => ${two}; return await Promise.all([one(), two()]);`;
   it.each<[string, string, string?]>([
     // (By the type of a row it is no `Proxy` of anything.)
     ["a row, whose `get` counts, and the count is read there", 'const row = await ctx.db.get(id); const seen = { n: 0 }; const at = new Proxy(row!, { get(to, key) { seen.n++; return Reflect.get(to, key); } }); const name = async () => { await ctx.db.get(id); return at.name; }; const count = async () => { await ctx.db.get(id); await ctx.db.get(id); return seen.n; }; return await Promise.all([count(), name()]);'],
     ["an object, which is changed through it", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); at.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return box.n; }; return await Promise.all([see(), put()]);"],
     ["an object, which one changes that is read through it", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); box.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return at.n; }; return await Promise.all([see(), put()]);"],
     ["an object, of which one takes a text", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); box.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return JSON.stringify(at); }; return await Promise.all([see(), put()]);"],
+    ["an object, of which two members keep theirs in one place", PAIR(`${ALSO} const all = wrap({ at: { n: 1 }, by: { at: { n: 2 } } });`, "all.at.n", "all.by.at.n")],
+    ["an object of any type, of which two members keep theirs in one place", PAIR(`${ALSO} const all = wrap({ at: { n: 1 }, by: { at: { n: 2 } } } as any);`, "all.at.n", "all.by.at.n")],
+    ["an object of any type, of which two members keep theirs in one place, in a text", PAIR(`${ALSO} const all = wrap({ at: { n: 1 }, by: { at: { n: 2 } } } as any);`, "JSON.stringify(all.at)", "JSON.stringify(all.by.at)")],
+    ["an object, of which the member that is kept has one of that name", PAIR(`${KEEPS} const all = wrap({ at: { n: 1, at: { n: 2 } } });`, "all.at.n", "all.at.at.n")],
+    ["an object, of which nothing says what the member that is kept has", PAIR(`${KEEPS} const all = wrap({ at: { n: 1, at: { n: 2 } } } as any);`, "all.at.n", "all.at.at.n")],
     // (Who reads `at` first keeps what is there then.)
     ["an object, of which one member has a `Proxy` that is kept, and is set again", `const box = { at: { n: 0 } }; let kept: object | undefined; ${KEEPS} const all = wrap(box); const put = async () => { await ctx.db.get(id); box.at = { n: 1 }; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return all.at.n; }; return await Promise.all([see(), put()]);`],
     ["an object, of which one member has a `Proxy` that is kept, and is set through it", `const box = { at: { n: 0 } }; let kept: object | undefined; ${KEEPS} const all = wrap(box); const put = async () => { await ctx.db.get(id); all.at = { n: 1 }; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return all.at.n; }; return await Promise.all([see(), put()]);`],

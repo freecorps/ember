@@ -49,6 +49,7 @@ const READS: Record<string, string> = {
   "whether it has a name": 'return "depth" in row ? 0 : 1;',
   "a line of the log with it, or with what was thrown": 'try { if (row.depth === undefined) throw new Error("dry"); } catch (error) { console.warn("no depth", error); return 1; } console.warn("deep", row); return 0;',
   "a member of what was thrown": 'try { if (row.depth === undefined) throw new Error("dry"); } catch (error) { const { data } = error as { data?: { code?: string } }; return data && "code" in data ? 2 : 1; } return 0;',
+  "what class it is of, or what was thrown": 'if (row instanceof Map) return 2; try { if (row.depth === undefined) throw new Error("dry"); } catch (error) { return error instanceof Error ? 1 : 2; } return 0;',
   "its entries": "return Object.entries(row).length > 2 ? 0 : 1;",
 };
 const app = (reads: string, more = "") => `${HEAD}import { gauged } from "./gauges";
@@ -89,6 +90,9 @@ const HELD: Array<[what: string, was: string, is: string, reads?: string]> = [
   // The one that is kept.
   ["one is kept for each name", 'name === "system" && ', ""],
   ["one is kept for two targets", "counting(ctx.db), [", "counting(counting(ctx.db)), ["],
+  ["another member has one by the same function", 'return typeof has === "function" ? has.bind(from) : has;', 'if (name === "innerDb" && typeof has === "object" && has !== null) return counting(has);\n        return typeof has === "function" ? has.bind(from) : has;'],
+  ["one is kept of what may have a member of that name again", "counting(ctx.db), [", "counting({ ...ctx.db, system: { system: ctx.db.system } }), ["],
+  ["one is kept of what goes by no type", "counting(ctx.db), [", "counting(Object(ctx.db)), ["],
   ["what is kept is another each time", "below ??= counting(has)", "below = counting(has)"],
   ["the one that is kept outlives the call", "  let below: object | undefined;\n", "", MEMBER],
   ["it is asked whether one is kept", "seen.isWet, asked,", "seen.isWet, below === undefined,"],

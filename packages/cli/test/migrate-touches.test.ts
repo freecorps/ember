@@ -263,6 +263,7 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy`, spread": log("void { ...client };", CLIENT),
   "a `Proxy`, written to": log('client.name = "b";', CLIENT),
   "a `Proxy`, asked for a name": log('void ("name" in client);', CLIENT),
+  "a `Proxy`, asked what class it is of": log("void (client instanceof Map);", CLIENT),
   "a `Proxy`, gone over by its names": log("for (const k in client) void k;", CLIENT),
   "a `Proxy`, by `Object.entries`": log("Object.entries(client);", CLIENT),
   "a `Proxy`, by `Object.keys`": log("Object.keys(client);", CLIENT),

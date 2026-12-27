@@ -1869,8 +1869,10 @@ export class Database {
       } else if (ts.isBinaryExpression(x)) {
         const op = x.operatorToken.kind;
         if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment) this.write(x.left, howOf(x), own, n, all, op === ts.SyntaxKind.EqualsToken ? x.right : undefined);
-        else if (op === ts.SyntaxKind.InstanceOfKeyword) this.turned(x.right, ["@@hasInstance"], own, all);
-        else if (op === ts.SyntaxKind.InKeyword) this.asked(x.right, all);
+        else if (op === ts.SyntaxKind.InstanceOfKeyword) {
+          this.turned(x.right, ["@@hasInstance"], own, all);
+          this.asked(x.left, all);
+        } else if (op === ts.SyntaxKind.InKeyword) this.asked(x.right, all);
         else if (!SAME.has(op)) for (const y of [x.left, x.right]) this.turned(y, TO_TEXT, own, all);
       } else if (ts.isTemplateExpression(x)) for (const y of x.templateSpans) this.turned(y.expression, TO_TEXT, own, all);
       else if (ts.isTemplateSpan(x)) void 0;
@@ -2218,6 +2220,9 @@ export class Database {
   /**
    * `inner ??= wrap(value); return inner;` in the `get` of the `Proxy` that `n` makes: a variable that it alone has, for one name
    * of one target. Whoever reads that member first makes it, and it is the same for all.
+   *
+   * Where `wrap` makes them all, what it makes of the member has that `get` too, and would keep its own member of that name in the same
+   * variable. So nothing else in the `get` calls it, and the target is a database of Convex's, of which `system` has no `system`.
    */
   private isKeptIn(x: ts.Identifier, n: ts.NewExpression, get: FnNode, isWrap: (e: ts.Expression) => boolean, quiet: ts.Node[]): boolean {
     const { a } = this;
@@ -2230,10 +2235,17 @@ export class Database {
       return true;
     };
     if (!isOnce(d)) return false;
+    let root: ts.Node | undefined;
     if (!isOnce(n)) {
       const f = this.fnAround(n);
-      const by = f && isFnNode(f) && this.isMaker(f) ? this.callsTo(f)?.filter((c) => this.fnAround(c) !== get) : undefined;
+      const calls = f && isFnNode(f) && this.isMaker(f) ? this.callsTo(f) : undefined;
+      const isPut = (c: ts.Node): boolean => {
+        const p = outerOf(c).parent;
+        return this.fnAround(c) === get && ts.isBinaryExpression(p) && p.right === outerOf(c) && p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken && ts.isIdentifier(skipOuter(p.left)) && a.declOf(skipOuter(p.left) as ts.Identifier) === d;
+      };
+      const by = calls?.filter((c) => !isPut(c));
       if (by?.length !== 1 || !isOnce(by[0]!)) return false;
+      if (by.length !== calls!.length) root = by[0]!;
     }
     const keys = new Set<string>();
     const is = a.references.of(d).every((r) => {
@@ -2246,7 +2258,17 @@ export class Database {
       const up = ts.isBinaryExpression(p) ? outerOf(p).parent : undefined;
       return !!up && (ts.isExpressionStatement(up) || ts.isReturnStatement(up)) && (p as ts.BinaryExpression).left === e && (p as ts.BinaryExpression).operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken && isWrap((p as ts.BinaryExpression).right) && !!quiet.push(p);
     });
-    return is && keys.size === 1;
+    const of = root && ts.isCallExpression(root) ? root.arguments[0] : undefined;
+    return is && keys.size === 1 && (!root || (!!of && this.isDatabaseWithout(of, [...keys][0]!)));
+  }
+  /** Whether `e` is a database of Convex's, by its own type and not by a cast, of which the member `key` has no member of that name. */
+  private isDatabaseWithout(e: ts.Expression, key: string): boolean {
+    const { checker } = this.a;
+    const all = this.parts(checker.getTypeAtLocation(skipOuter(e)));
+    return all.length > 0 && all.every((t) => {
+      const at = t.getProperty(key);
+      return /^GenericDatabase(Reader|Writer)/.test(t.symbol?.name ?? "") && !!t.symbol.declarations?.every((d) => OF_SERVER.test(d.getSourceFile().fileName)) && !!at && this.parts(checker.getTypeOfSymbol(at)).every((p) => !this.isAnything(p) && !p.getProperty(key));
+    });
   }
   /** Whether such a `Proxy` may give a function of its own for one of the names (undefined: for any). `by`: of those that go by a type (`handlersAt`). */
   private mayGive(names: readonly (string | undefined)[], by: readonly Handler[] = this.written.handlers): boolean {
@@ -3027,7 +3049,7 @@ export class Database {
       return [...args, ...(this.isKnown(p) && !p.getProperty("_creationTime") ? [] : [...p.getProperties().map((q) => checker.getTypeOfSymbol(q)), ...checker.getIndexInfosOfType(p).map((i) => i.type)])].some((x) => this.isTrappedIn(x, quiet, seen));
     });
   }
-  /** `"name" in e`, `e[0]`, `for (const k in e)`: nothing of the language's own runs code there. */
+  /** `"name" in e`, `e instanceof C`, `e[0]`, `for (const k in e)`: nothing of the language's own runs code there. */
   private asked(e: ts.Expression, all: () => void): void {
     if (this.a.ctxPath(e)) return;
     const { traps, everywhere } = this.written;
