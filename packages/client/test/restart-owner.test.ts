@@ -116,6 +116,74 @@ describe("a token that does not say whose it is", () => {
   });
 });
 
+describe("a token whose hash takes a while", () => {
+  /** 40 ms each. */
+  function slowly() {
+    const { subtle } = crypto;
+    const digest = subtle.digest.bind(subtle);
+    return vi.spyOn(subtle, "digest").mockImplementation(async (a, b) => (await tick(40), digest(a, b)));
+  }
+
+  it.each(["at once", "after the token is known", "once the socket is open"])("what was called before goes first, also when the next call is made %s", async (when) => {
+    const t = setup();
+    t.network(false);
+    await t.session(() => "session:ana", "one");
+    t.network(true);
+    const slow = slowly();
+    try {
+      const c = t.open(() => "session:ana");
+      if (when !== "at once") await c.ready();
+      if (when === "once the socket is open") {
+        c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+        await until(() => t.server.open(SHARD).length);
+      }
+      const two = c.mutation(add, { body: "two" });
+      await two;
+      expect(t.notes()).toEqual(["one:ana", "two:ana"]);
+      c.close();
+    } finally {
+      slow.mockRestore();
+    }
+  });
+
+  it("nor does it go last when the token is known before the storage is read", async () => {
+    const t = setup();
+    t.network(false);
+    await t.session(() => "session:ana", "one");
+    t.network(true);
+    const load = t.storage.load.bind(t.storage);
+    t.storage.load = async () => (await tick(20), load());
+    const slow = slowly();
+    try {
+      const c = t.open(() => "session:ana");
+      await c.query(unsafeRef<"query">("messages:count"), {}).catch(() => {});
+      await c.mutation(add, { body: "two" });
+      expect(t.notes()).toEqual(["one:ana", "two:ana"]);
+      c.close();
+    } finally {
+      slow.mockRestore();
+    }
+  });
+
+  it("a source that is set while the storage is read, too", async () => {
+    const t = setup();
+    t.network(false);
+    await t.session(() => "session:ana", "one");
+    t.network(true);
+    const slow = slowly();
+    try {
+      const c = t.open(() => "session:eve");
+      await tick(20);
+      c.setAuth(() => "session:ana");
+      await c.mutation(add, { body: "two" });
+      expect(t.notes()).toEqual(["one:ana", "two:ana"]);
+      c.close();
+    } finally {
+      slow.mockRestore();
+    }
+  });
+});
+
 describe("a source that had not answered", () => {
   it("one user, a start with no network, a write, the app killed: it goes out once they are back", async () => {
     const t = setup();
@@ -189,6 +257,39 @@ describe("a source that had not answered", () => {
     await tick(20);
     a.close();
     expect((await t.storage.load()).map((r) => [r.args.body, r.identity?.subject, r.lastUser])).toEqual([["zero", "ana", undefined], ["one", undefined, null]]);
+  });
+
+  it("one that fails says nothing of who is signed in: the last user stays, for as long as it does", async () => {
+    const t = setup();
+    await t.session(() => jwt("ana"));
+    for (let i = 0; i < 2; i++) await t.session(offline);
+    expect(await t.storage.getLastUser!()).toEqual({ subject: "ana" });
+    const down = t.open(async () => {
+      throw new Error("503");
+    });
+    await tick(30);
+    down.close();
+    expect(await t.storage.getLastUser!()).toEqual({ subject: "ana" });
+  });
+
+  it("it says that nobody is signed in, and the app is closed: called signed out, so it goes as who signs in next", async () => {
+    const t = setup();
+    await t.session(() => jwt("ana"));
+    t.network(false);
+    const c = t.open(async () => (await tick(20), null));
+    c.mutation(add, { body: "one" }).catch(() => {});
+    await tick(5);
+    expect((await t.storage.load()).map((r) => r.lastUser)).toEqual([{ subject: "ana" }]);
+    c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    await tick(40);
+    c.close();
+    expect((await t.storage.load()).map((r) => [r.identity, "lastUser" in r])).toEqual([[null, false]]);
+    t.told.length = 0;
+    t.network(true);
+    const next = t.open(() => jwt("bob"));
+    await until(() => t.told.length === 1);
+    expect([t.told, t.notes()]).toEqual([["one ok"], ["one:bob"]]);
+    next.close();
   });
 
   it("a storage that keeps no last user: it is dropped", async () => {

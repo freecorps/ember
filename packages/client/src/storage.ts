@@ -42,6 +42,12 @@ export interface PendingStorage {
   put(record: PendingMutationRecord): void | Promise<void>;
   remove(mid: string): void | Promise<void>;
   /**
+   * Optional, for a storage that more than one client writes to (tabs of one browser): which of these mutations are
+   * still stored. It only reads. Asked right before mutations of an earlier session are sent: one that is gone was
+   * settled by another client, and is not sent again. A storage without it is never asked.
+   */
+  has?(mids: readonly string[]): readonly string[] | Promise<readonly string[]>;
+  /**
    * Optional: who was signed in last (from their JWT; null after a sign-out). A mutation called before the token source
    * answers (a start with no network) is that user's if the app is closed before it does. Without these two it is
    * dropped then. (An offline `StorageAdapter` has `setIdentity` for it.)
@@ -98,7 +104,7 @@ type Entry = [at: number, record: PendingMutationRecord];
  * Each mutation has a key of its own (`<prefix>:pending:<mid>`), so tabs over one `localStorage` never write over each
  * other's. A store that cannot list its keys (`KeyValueStore`) holds them all under `<prefix>:pending`, read again before
  * each write: enough for tabs of a synchronous store, and for an asynchronous one that a single client uses. That one key
- * is also what clients before 0.12 wrote: what it holds is moved when the queue is loaded.
+ * is also what clients before 0.12 wrote: what it holds is moved when the queue is loaded, and stays there too until all of it is.
  *
  * Writes are serialized, so an async store never sees them out of order. Every `put`/`remove` made while the previous
  * write runs (or in the same microtask) goes with the next one, only the last of each mutation. Each call resolves when
@@ -112,6 +118,8 @@ export class KeyValuePendingStorage implements PendingStorage {
   /** The place of each mutation seen here, and the last one given. */
   private readonly places = new Map<string, number>();
   private last = 0;
+  /** What the one key still holds after a load that found no room to move it: also taken out there when it goes. */
+  private left = new Set<string>();
   private readonly lists: boolean;
   constructor(
     private readonly kv: KeyValueStore,
@@ -149,6 +157,12 @@ export class KeyValuePendingStorage implements PendingStorage {
   }
   remove(mid: string) {
     return this.write(mid, null);
+  }
+  async has(mids: readonly string[]): Promise<string[]> {
+    // (The one key first: another tab that moves it writes the others before it removes that one.)
+    const old = new Set((await this.blob()).map((r) => r.mid));
+    const there = await Promise.all(mids.map(async (mid) => old.has(mid) || (this.lists && !!(await this.kv.getItem(this.at(mid))))));
+    return mids.filter((_, i) => there[i]);
   }
 
   private parse(raw: string | null): unknown {
@@ -188,38 +202,64 @@ export class KeyValuePendingStorage implements PendingStorage {
       const e = this.parse(await kv.getItem(key)) as Entry | undefined;
       if (e?.[1]) all.push(e);
     }
-    all.sort((a, b) => a[0] - b[0]);
     for (const [at, { mid }] of all) {
       this.places.set(mid, at);
       this.last = Math.max(this.last, at);
     }
-    const old = (await this.blob()).filter((r) => !this.places.has(r.mid));
-    // (Older than all of them, unless a client before 0.12 is still open in another tab.)
-    const first = Math.min(Date.now(), all[0]?.[0] ?? Infinity) - old.length;
-    old.forEach((r, i) => this.places.set(r.mid, first + i));
+    const blob = await this.blob();
+    const moved = new Set(all.map((e) => e[1].mid));
+    const old = blob.filter((r) => !moved.has(r.mid));
+    // (Older than all of them, unless a client before 0.12 is still open in another tab; and behind the ones that a move
+    // cut short did take.)
+    let at = Math.min(Date.now(), ...all.map((e) => e[0])) - old.length - 1;
+    for (const { mid } of blob) {
+      if (!this.places.has(mid)) this.places.set(mid, at + 1);
+      at = this.places.get(mid)!;
+    }
     try {
       for (const r of old) await kv.setItem(this.at(r.mid), this.codec.stringify([this.place(r.mid), r]));
       if (await kv.getItem(`${this.prefix}:pending`)) await this.drop(`${this.prefix}:pending`);
+      this.left.clear();
     } catch {
       // No room for them twice: they stay where they are, and the next load tries again.
+      this.left = new Set(blob.map((r) => r.mid));
     }
-    return [...old, ...all.map((e) => e[1])];
+    return [...all, ...old.map((r): Entry => [this.place(r.mid), r])].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+  }
+
+  /** (Read and written in one go when the store is synchronous: no other writer comes in between.) */
+  private async rewrite(f: (list: PendingMutationRecord[]) => PendingMutationRecord[]): Promise<void> {
+    const key = `${this.prefix}:pending`;
+    const raw = this.kv.getItem(key);
+    const list = f(this.list(typeof raw === "string" || !raw ? raw : await raw));
+    await (list.length || !this.lists ? this.kv.setItem(key, this.codec.stringify(list)) : this.drop(key));
   }
 
   private async flush(batch: Map<string, PendingMutationRecord | null>): Promise<Map<string, unknown>> {
     const failed = new Map<string, unknown>();
     if (!this.lists) {
-      // (Read and written in one go when the store is synchronous: no other writer comes in between.)
-      const raw = this.kv.getItem(`${this.prefix}:pending`);
-      let list = this.list(typeof raw === "string" || !raw ? raw : await raw);
-      for (const [mid, r] of batch) {
-        const i = list.findIndex((x) => x.mid === mid);
-        if (!r) list = list.filter((x) => x.mid !== mid);
-        else if (i < 0) list.push(r);
-        else list[i] = r;
-      }
-      await this.kv.setItem(`${this.prefix}:pending`, this.codec.stringify(list));
+      await this.rewrite((list) => {
+        for (const [mid, r] of batch) {
+          const i = list.findIndex((x) => x.mid === mid);
+          if (!r) list = list.filter((x) => x.mid !== mid);
+          else if (i < 0) list.push(r);
+          else list[i] = r;
+        }
+        return list;
+      });
       return failed;
+    }
+    const gone = [...batch.keys()].filter((mid) => batch.get(mid) === null && this.left.has(mid));
+    if (gone.length) {
+      try {
+        await this.rewrite((list) => list.filter((x) => !gone.includes(x.mid)));
+        for (const mid of gone) this.left.delete(mid);
+      } catch (e) {
+        for (const mid of gone) {
+          failed.set(mid, e);
+          batch.delete(mid);
+        }
+      }
     }
     for (const [mid, r] of batch) {
       try {

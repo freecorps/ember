@@ -1536,16 +1536,20 @@ describe("snapshot cache: a source that answers for nobody", () => {
     server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "private" });
     const { m, store } = kv();
     const storage = new MemoryPendingStorage();
-    let who: string | null = "ana";
+    let who: string | null | Error = "ana";
     const open = () => {
-      const c = makeClient(server, { auth: () => who && jwt(who), storage, snapshotCache: keyValueSnapshotCache(store, { tabs: null }), onError: () => {} });
+      const auth = () => {
+        if (who instanceof Error) throw who;
+        return who && jwt(who);
+      };
+      const c = makeClient(server, { auth, storage, snapshotCache: keyValueSnapshotCache(store, { tabs: null }), onError: () => {} });
       c.subscribe(unsafeRef<"query">("messages:list"), { channel: "a" }, {}, () => {});
       return c;
     };
     const kept = () => [...m].some(([, v]) => v.includes("private") && v.includes("ana"));
     const first = open();
     await until(kept);
-    return { server, open, kept, first, answer: (x: string | null) => void (who = x) };
+    return { server, storage, open, kept, first, answer: (x: string | null | Error) => void (who = x) };
   }
 
   it("the same client, after its user signed out elsewhere: nothing of theirs stays stored", async () => {
@@ -1570,6 +1574,36 @@ describe("snapshot cache: a source that answers for nobody", () => {
     t.answer(null);
     const c = t.open();
     await until(() => !t.kept());
+    c.close();
+  });
+
+  it("the first answer after a restart, before the storage was read", async () => {
+    const t = await cached();
+    t.first.close();
+    const { storage } = t;
+    const last = storage.getLastUser.bind(storage);
+    storage.getLastUser = (async () => (await tick(5), last())) as never;
+    storage.getClientId = (async () => (await tick(5), null)) as never;
+    t.answer(null);
+    const c = t.open();
+    await c.query(unsafeRef<"query">("messages:count"), {}).catch(() => {});
+    await until(() => !t.kept());
+    await until(() => last() === null);
+    c.close();
+  });
+
+  it("one that fails is no answer: it stays", async () => {
+    const t = await cached();
+    t.first.close();
+    t.answer(new Error("503"));
+    const c = t.open();
+    await tick(40);
+    expect(t.kept()).toBe(true);
+    c.setAuth(() => {
+      throw new Error("503");
+    });
+    await tick(40);
+    expect(t.kept()).toBe(true);
     c.close();
   });
 

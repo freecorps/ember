@@ -284,6 +284,40 @@ describe("mutations sealed before an epoch rotation, restored after a restart", 
     c.close();
   });
 
+  it.each([false, true])("restored while locked, unlocked before the socket opens: refused as stale, sealed again, and it runs once (a storage of several tabs: %s)", async (tabs) => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    await queued(first, backend, SECRETS[2]!);
+    const sec = rotate(w);
+    const e2ee = e2eeClient({ manifest });
+    const s = guardedServer(() => 2);
+    s.refuseConnections = 1e6;
+    const results: unknown[] = [];
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    const { persistPending } = inner;
+    const load = vi.spyOn(persistPending, "load");
+    if (tabs) persistPending.has = (mids) => mids.filter((mid) => backend.pending.has(mid));
+    const storage = e2eeOfflineStorage(inner, { e2ee });
+    // eslint-disable-next-line prefer-const
+    let c: ReturnType<typeof client>;
+    c = client(s, [e2ee.plugin], { storage, onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult: (_r, x) => results.push(x) }) });
+    await c.ready();
+    w.fill(e2ee.keyring);
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(load).toHaveBeenCalledTimes(1);
+    s.refuseConnections = 0;
+    await until(() => results.length === 1);
+    expect(results[0]).toMatchObject({ ok: true });
+    expect(s.rows(SHARD, "messages").map((r) => (r._e2ee as { epoch: number }).epoch)).toEqual([2]);
+    await until(() => backend.pending.size === 0);
+    c.close();
+  });
+
   it("resealed at load but the store of it fails: the record kept as it was on disk (never lost, never handed out unstored)", async () => {
     const w = world();
     const first = e2eeClient({ manifest });

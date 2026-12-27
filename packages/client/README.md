@@ -229,8 +229,9 @@ last value: a tab that subscribes later gets it at once). The leader's own tab t
   from its dedup, so nothing is lost or run twice while the shard still holds that mid's outcome. It holds it at least
   7 days and at most 14 (an outcome still in the change-log ring, with feature `ack`, stays answerable while its ring
   slot exists, even past 14 days); a resend after the outcome is gone (a tab back from a freeze or an offline queue
-  older than that) counts as a new mutation and runs again. A tab that read another's queue looks in the storage again
-  before it sends any of it, and leaves what was answered meanwhile.
+  older than that) counts as a new mutation and runs again. A tab that read another's queue asks the storage
+  right before it sends any of it, and leaves what was answered meanwhile (a `PendingStorage` of your own that several
+  tabs share needs `has` for it).
 - **Fallback.** Without Web Locks or BroadcastChannel (React Native, older Node, old browsers) it does nothing; a socket
   the leader does not take within `openTimeoutMs` (default 1 s) opens on its own.
 - Options: `{ name, openTimeoutMs, clientIdTimeoutMs, lifecycle, locks, BroadcastChannel, onRoleChange }`;
@@ -270,6 +271,8 @@ identity that issued it: signed out it waits, another identity signing in drops 
   is not sent, and `onRestoredMutationResult` is told `identity_changed` with `outcome: "unknown"`. A `PendingStorage` of
   your own needs `getLastUser` and `setLastUser` for it.
 - Signed out (`setAuth(undefined)`, or a source that answers null), what the snapshot cache holds of that user is removed.
+- **A token source that cannot tell must throw, not return null.** Null says that nobody is signed in. One that fails says
+  nothing: it is asked again, and until it answers everything stays as it is.
 - **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
   for the same user's, and a mutation that waits runs under it. Call `setAuth` when the user changes.
 

@@ -3,7 +3,7 @@
 // microtask) goes out as one setItem of the resulting queue, in order; a failed write rejects its callers and keeps the
 // stored queue.
 import { describe, expect, it, vi } from "vitest";
-import { KeyValuePendingStorage, unsafeRef, type PendingMutationRecord } from "../src/index.ts";
+import { KeyValuePendingStorage, MemoryPendingStorage, unsafeRef, type EmberClientOptions, type PendingMutationRecord, type PendingStorage } from "../src/index.ts";
 import type { ConnectivityEvent } from "../src/connectivity.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
@@ -24,6 +24,15 @@ function store(opts: { async?: boolean; fail?: () => boolean } = {}) {
 }
 
 describe("KeyValuePendingStorage, one key", () => {
+  it("`has`: which of them are still there", async () => {
+    const { kv } = store();
+    const p = new KeyValuePendingStorage(kv);
+    await p.put(rec("a"));
+    await p.put(rec("b"));
+    await p.remove("a");
+    expect(await p.has(["a", "b"])).toEqual(["b"]);
+  });
+
   it("a burst of puts and removes is one write, in order", async () => {
     const { writes, kv } = store();
     const p = new KeyValuePendingStorage(kv);
@@ -184,6 +193,49 @@ describe.each([false, true])("KeyValuePendingStorage, a key per mutation (async:
     expect([...m.keys()]).toEqual(["ember:pending:old-1", "ember:pending:old-2"]);
   });
 
+  it("no room for them, loaded twice by one instance: they are all still there, `has` finds them, and one that is removed is gone", async () => {
+    let full = true;
+    const { m, kv } = listing({ async, fail: (k) => full && k.includes(":pending:") });
+    m.set("ember:pending", JSON.stringify([rec("old-1"), rec("old-2")]));
+    const p = new KeyValuePendingStorage(kv);
+    for (let i = 0; i < 2; i++) expect(mids(await p.load())).toEqual(["old-1", "old-2"]);
+    expect(await p.has(["old-1", "never", "old-2"])).toEqual(["old-1", "old-2"]);
+    await p.remove("old-1");
+    expect(await p.has(["old-1", "old-2"])).toEqual(["old-2"]);
+    // Also one stored again since (its key was written then).
+    full = false;
+    await p.put(rec("old-2"));
+    await p.remove("old-2");
+    expect(mids(await new KeyValuePendingStorage(kv).load())).toEqual([]);
+    expect(m.size).toBe(0);
+  });
+
+  it("room for the first of them only: the order stays, and one that was moved and removed does not come back", async () => {
+    let full = true;
+    const { m, kv } = listing({ async, fail: (k) => full && /:old-[23]$/.test(k) });
+    m.set("ember:pending", JSON.stringify([rec("old-1"), rec("old-2"), rec("old-3")]));
+    const first = new KeyValuePendingStorage(kv);
+    expect(mids(await first.load())).toEqual(["old-1", "old-2", "old-3"]);
+    await first.put(rec("new"));
+    const next = new KeyValuePendingStorage(kv);
+    expect(mids(await next.load())).toEqual(["old-1", "old-2", "old-3", "new"]);
+    await next.remove("old-1");
+    full = false;
+    for (let i = 0; i < 2; i++) expect(mids(await new KeyValuePendingStorage(kv).load())).toEqual(["old-2", "old-3", "new"]);
+    expect(m.has("ember:pending")).toBe(false);
+  });
+
+  it("`has` only reads, one key for each it is asked of", async () => {
+    const { m, kv } = listing({ async });
+    const p = new KeyValuePendingStorage(kv);
+    for (const x of ["a", "b", "c", "d"]) await p.put(rec(x));
+    const before = [...m];
+    const get = vi.spyOn(kv, "getItem");
+    expect(await p.has(["b", "gone", "d"])).toEqual(["b", "d"]);
+    expect(get).toHaveBeenCalledTimes(4);
+    expect([...m]).toEqual(before);
+  });
+
   it("a write that fails rejects its own caller only", async () => {
     const { kv } = listing({ async, fail: (k) => k.endsWith(":b") });
     const p = new KeyValuePendingStorage(kv);
@@ -289,5 +341,157 @@ describe("two tabs over one `localStorage`", () => {
     expect(t.notes()).toEqual(["once", "next"]);
     expect(t.frames("mut").map((x) => (x as unknown as { args: { body: string } }).args.body)).toEqual(["next"]);
     b.client.close();
+  });
+});
+
+describe("mutations of an earlier session, right before they go out", () => {
+  const add = unsafeRef<"mutation">("notes:add");
+  const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub, exp: 4e9 })).replace(/=+$/, "")}.s`;
+  function setup(storage: PendingStorage, opts: Partial<EmberClientOptions> = {}) {
+    const server = messagesServer({
+      verify: (t) => ({ subject: (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub }),
+      mutations: { "notes:add": (db, { body }) => db.insert("notes", { body }) },
+    });
+    const told: string[] = [];
+    const errors: string[] = [];
+    const open = (more: Partial<EmberClientOptions> = {}) => {
+      const c = makeClient(server, { storage, onError: (e) => void errors.push(e.message), onRestoredMutationResult: (r, x) => void told.push(`${String(r.args.body)} ${x.ok ? "ok" : x.error.code}`), ...opts, ...more });
+      c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+      return c;
+    };
+    return { server, told, errors, open, notes: () => server.rows(SHARD, "notes").map((r) => r.body), sent: () => server.history.flatMap((s) => s.sent.filter((x) => x !== "ping" && x.t === "mut")).length };
+  }
+  const old = (mid: string, more: Partial<PendingMutationRecord> = {}): PendingMutationRecord => ({ ...rec(mid), shard: SHARD, fn: "notes:add", ...more });
+  /** One whose `has` answers when it is told to. */
+  class Asked extends MemoryPendingStorage {
+    asked: Array<{ mids: readonly string[]; answer: (e?: Error) => void }> = [];
+    has(mids: readonly string[]) {
+      return new Promise<string[]>((resolve, reject) => {
+        const answer = (e?: Error) => (e ? reject(e) : resolve(mids.filter((m) => this.load().some((r) => r.mid === m))));
+        this.asked.push({ mids, answer });
+      });
+    }
+  }
+
+  it("no room to move the older queue: they run, and are gone after", async () => {
+    const { m, kv } = listing({ fail: (k) => k.includes(":pending:") });
+    m.set("ember:pending", JSON.stringify([old("old-1"), old("old-2")]));
+    const t = setup(new KeyValuePendingStorage(kv));
+    const c = t.open();
+    await until(() => t.told.length === 2);
+    expect([t.told, t.notes()]).toEqual([["old-1 ok", "old-2 ok"], ["old-1", "old-2"]]);
+    await until(() => ![...m.keys()].some((k) => k.includes("pending")));
+    c.close();
+  });
+
+  it("the storage is read once, and asked once for each shard, on every socket", async () => {
+    const { kv } = listing();
+    const p = new KeyValuePendingStorage(kv);
+    for (let i = 0; i < 60; i++) await p.put(old(`m${i}`, { shard: `org:${i % 3}` }));
+    const [load, has, get] = [vi.spyOn(p, "load"), vi.spyOn(p, "has"), vi.spyOn(kv, "getItem")];
+    const t = setup(p);
+    const c = t.open();
+    await until(() => t.told.length === 60);
+    expect([load.mock.calls.length, has.mock.calls.length]).toEqual([1, 3]);
+    // One for each to load it, one to ask of it, and a few of the client's own.
+    expect(get.mock.calls.length).toBeLessThan(130);
+    c.close();
+  });
+
+  it("a storage that does not know the question is not asked, nor read again", async () => {
+    const p = new MemoryPendingStorage();
+    p.put(old("one"));
+    const load = vi.spyOn(p, "load");
+    const t = setup(p);
+    const c = t.open();
+    await until(() => t.told.length === 1);
+    expect([t.told, load.mock.calls.length]).toEqual([["one ok"], 1]);
+    c.close();
+  });
+
+  it("nothing goes before the storage has answered, and then in the order of the calls", async () => {
+    const p = new Asked();
+    for (const mid of ["one", "two", "three"]) p.put(old(mid));
+    const t = setup(p);
+    const c = t.open();
+    await until(() => p.asked.length);
+    const four = c.mutation(add, { body: "four" });
+    // (The socket is told of a user meanwhile: what waited for that looks again.)
+    c.setAuth(() => jwt("ana"));
+    const who = vi.fn();
+    c.subscribe(unsafeRef<"query">("users:me"), {}, {}, who);
+    await tick(20);
+    expect(who.mock.lastCall?.[0]).toMatchObject({ value: "ana" });
+    expect([t.sent(), p.asked.map((a) => a.mids)]).toEqual([0, [["one", "two", "three"]]]);
+    p.remove("two");
+    p.asked[0]!.answer();
+    await four;
+    expect([t.notes(), t.told]).toEqual([["one", "three", "four"], ["one ok", "three ok"]]);
+    expect(t.errors).toEqual([]);
+    c.close();
+  });
+
+  it("it cannot say: they go", async () => {
+    const p = new Asked();
+    p.put(old("one"));
+    const t = setup(p);
+    const c = t.open();
+    await until(() => p.asked.length);
+    p.asked[0]!.answer(new Error("busy"));
+    await until(() => t.told.length === 1);
+    expect(t.notes()).toEqual(["one"]);
+    c.close();
+  });
+
+  it("the socket is gone when it answers: the next one asks again", async () => {
+    const p = new Asked();
+    p.put(old("one"));
+    const t = setup(p);
+    const c = t.open();
+    await until(() => p.asked.length);
+    t.server.dropAll();
+    await until(() => p.asked.length === 2);
+    p.asked[0]!.answer();
+    await tick(10);
+    expect(t.sent()).toBe(0);
+    p.asked[1]!.answer();
+    await until(() => t.told.length === 1);
+    expect(t.notes()).toEqual(["one"]);
+    c.close();
+  });
+
+  it("let go on an open socket, as its user signs in: one that another tab settled meanwhile is not sent", async () => {
+    const p = new Asked();
+    for (const mid of ["one", "two"]) p.put(old(mid, { identity: { subject: "ana" } }));
+    const t = setup(p, { auth: () => null });
+    const c = t.open();
+    await until(() => t.server.open(SHARD).length && c.connectionState().pendingMutations === 2);
+    await tick(20);
+    expect([t.sent(), p.asked.length]).toEqual([0, 0]);
+    p.remove("one");
+    c.setAuth(() => jwt("ana"));
+    await until(() => p.asked.length);
+    p.asked[0]!.answer();
+    await until(() => t.told.length === 1);
+    expect([t.notes(), t.told, c.connectionState().pendingMutations]).toEqual([["two"], ["two ok"], 0]);
+    c.close();
+  });
+
+  it("refused as its token expired, and settled by another tab before it goes again: not sent, and the next one goes on", async () => {
+    const p = new Asked();
+    p.put(old("one", { identity: { subject: "ana" } }));
+    let minted = 0;
+    const t = setup(p, { auth: async () => (await tick(10), `${jwt("ana")}${++minted}`) });
+    const c = t.open();
+    await until(() => p.asked.length === 1);
+    t.server.expireAuth(SHARD, false);
+    p.asked[0]!.answer();
+    await until(() => p.asked.length === 2);
+    const two = c.mutation(add, { body: "two" });
+    p.remove("one");
+    p.asked[1]!.answer();
+    await two;
+    expect([t.notes(), t.told]).toEqual([["two"], []]);
+    c.close();
   });
 });
