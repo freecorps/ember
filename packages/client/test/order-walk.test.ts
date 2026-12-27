@@ -2,9 +2,11 @@
 // refuses each `mut` that reaches it under an expired one by itself, so those behind them wait until they went out again.
 // A seeded walk with a network that takes its time: tokens that expire with and without notice, renewals (also by another
 // tab over the same socket), sources that fail for a while, sockets that drop, answers that are lost.
+// A second one ends the app and opens it again, over a slow disk: what was called goes out as who called it, or not at all.
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectivityEvent } from "../src/connectivity.ts";
-import { unsafeRef, type EmberError } from "../src/index.ts";
+import { KeyValuePendingStorage, unsafeRef, type EmberError, type PendingMutationRecord } from "../src/index.ts";
 import { multiTab } from "../src/multitab.ts";
 import { FakeBrowser } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, slowSockets } from "./helpers.ts";
@@ -361,5 +363,121 @@ const [from, to] = (process.env.EMBER_ORDER_SEEDS ?? "1-60").split("-").map(Numb
 it.each([0, 2, 3])("each once and in the order of the calls, at random (%s tabs over one socket)", async (tabs) => {
   const wrong: string[] = [];
   for (let seed = from; seed <= to && wrong.length < 3; seed++) wrong.push(...(await walk(seed, tabs)));
+  expect(wrong.join("\n")).toBe("");
+}, 60_000);
+
+/** What takes its time, by itself and with the others. */
+const slow = (rnd: () => number) => ({ token: [0, 5, 60][Math.floor(rnd() * 3)]!, disk: [0, 3, 15][Math.floor(rnd() * 3)]!, hash: [0, 10, 40][Math.floor(rnd() * 3)]! });
+
+async function restarts(seed: number, opaque: boolean): Promise<string[]> {
+  const rnd = random(seed);
+  const int = (n: number) => Math.floor(rnd() * n);
+  const late = (ms: number) => (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+  const server = messagesServer({
+    verify: (t) => ({ subject: t.startsWith("session:") ? t.slice(8) : (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub }),
+    mutations: { "notes:add": (db, { n }, ctx) => db.insert("notes", { n, by: ctx.identity?.subject ?? null }) },
+  });
+  const WebSocket = slowSockets(server, [1, 10, 30][int(3)]!);
+  const disk = new Map<string, string>();
+  const stored = () => [...disk].filter(([k]) => k.includes(":pending:")).map(([, v]) => (JSON.parse(v) as [number, PendingMutationRecord])[1]);
+  const calls: { who: string; at: number; known: boolean }[] = [];
+  const log: string[] = [];
+  const wrong: string[] = [];
+  let hash = 0;
+  let last = "";
+  // (The client makes its hashes itself. One that waited for the platform's would leave records with none on the disk.)
+  const digest = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, data) => {
+    const made = createHash("sha256").update(data as Uint8Array).digest();
+    await late(hash);
+    return new Uint8Array(made).buffer;
+  });
+
+  async function session(who: string, online: boolean, fails: boolean, steps: number, ms: number) {
+    const takes = slow(rnd);
+    hash = takes.hash;
+    const before = new Map(stored().map((r) => [r.args.n as number, r]));
+    const first = calls.length;
+    let alive = true;
+    let answered = Infinity;
+    let up = online;
+    const io = async <T>(f: () => T): Promise<T> => {
+      await late(takes.disk);
+      // (Ended before the disk had it.)
+      return alive ? f() : new Promise<T>(() => {});
+    };
+    const kv = { getItem: (k: string) => io(() => disk.get(k) ?? null), setItem: (k: string, v: string) => io(() => void disk.set(k, v)), removeItem: (k: string) => io(() => void disk.delete(k)), getAllKeys: () => io(() => [...disk.keys()]) };
+    const listeners = new Set<(e: ConnectivityEvent) => void>();
+    server.refuseConnections = up ? 0 : 1e6;
+    const client = makeClient(server, {
+      WebSocket,
+      storage: new KeyValuePendingStorage(kv, "e"),
+      connectivity: { subscribe: (f) => (listeners.add(f), () => listeners.delete(f)) },
+      onError: () => {},
+      onRestoredMutationResult: (r, x) => {
+        if (x.ok || !alive) return;
+        const n = r.args.n as number;
+        // Dropped as another's: it is, or the disk said that nobody knew whose it was.
+        if (x.error.code !== "identity_changed" || (calls[n]!.who === who && before.get(n)?.lastUser !== null)) wrong.push(`${n} of ${calls[n]!.who}, as ${who}: ${x.error.code}`);
+      },
+      auth: async () => {
+        await late(takes.token);
+        if (fails && !up) throw new Error("no network");
+        answered = Math.min(answered, Date.now());
+        return opaque ? `session:${who}` : jwt(who, 1);
+      },
+    });
+    log.push(`${who} ${JSON.stringify(takes)}${online ? "" : fails ? ", offline, no token" : ", offline"}: from ${first}`);
+    if (!up) for (const f of listeners) f("offline");
+    client.subscribe(count, {}, {}, () => {});
+    // (Somebody else signs in, then calls: before an answer the last user is who it must be.)
+    if (who !== last) await pass(takes.token + takes.hash + (disk.size + 6) * takes.disk + 50);
+    last = who;
+    for (let i = 0; i < steps; i++) {
+      for (let k = int(3); k >= 0; k--) {
+        client.mutation(add, { n: calls.length }).catch(() => {});
+        calls.push({ who, at: Date.now(), known: Date.now() > answered });
+      }
+      await pass(int(25));
+      if (!up && rnd() < 0.2) {
+        up = true;
+        server.refuseConnections = 0;
+        for (const f of listeners) f("online");
+        log.push("  online");
+      }
+    }
+    await pass(ms);
+    // The app ends as it is, with whatever is on its way.
+    alive = false;
+    client.close();
+    for (const r of stored()) {
+      const n = r.args.n as number;
+      const { known } = calls[n]!;
+      // Whose it is was known as it was called, or has been since for as long as the disk takes to write it again.
+      if (n >= first && !r.identity && !r.tokenHash && (r.tokenHash === "" || known || Date.now() - answered > (disk.size + 6) * takes.disk + 1)) wrong.push(`${n} of ${who} is on the disk as nobody's: ${JSON.stringify(r)}`);
+    }
+    log.push(`  ends, with ${stored().map((r) => r.args.n as number).join(" ") || "nothing"} left`);
+  }
+
+  for (let i = 0; i < 8; i++) {
+    const who = rnd() < 0.2 ? "bob" : "ana";
+    const same = who === last;
+    await session(who, !same || rnd() < 0.5, same && rnd() < 0.5, 1 + int(3), rnd() < 0.5 ? 0 : int(80));
+  }
+  await session("ana", true, false, 1, 3_000);
+  if (stored().length) wrong.push(`left at the end: ${stored().map((r) => r.args.n as number).join()}`);
+  const rows = server.rows(SHARD, "notes");
+  for (const r of rows) if (r.by !== calls[r.n as number]!.who) wrong.push(`${String(r.n)} of ${calls[r.n as number]!.who} ran as ${String(r.by)}`);
+  // (Those of the other one wait for them to come back.)
+  for (const who of ["ana", "bob"]) {
+    const ran = rows.filter((r) => r.by === who).map((r) => r.n as number);
+    if (!ascending(ran)) wrong.push(`ran for ${who} as ${ran.join(" ")}`);
+  }
+  digest.mockRestore();
+  return wrong.map((w) => `seed ${seed}: ${w}\n  ${log.join("\n  ")}`);
+}
+
+it.each([["opaque tokens", true], ["JWTs", false]])("over restarts, each goes out as who called it, once and in order (%s)", async (_, opaque) => {
+  const wrong: string[] = [];
+  for (let seed = from; seed <= to && wrong.length < 3; seed++) wrong.push(...(await restarts(seed, opaque)));
   expect(wrong.join("\n")).toBe("");
 }, 60_000);

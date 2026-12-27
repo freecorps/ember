@@ -1,4 +1,4 @@
-// SHA-256 (FIPS 180-4) for platforms without `crypto.subtle`. Loaded with `import()` (token-hash.ts).
+// SHA-256 (FIPS 180-4), at once: `crypto.subtle` answers later, and is not everywhere (token-hash.ts).
 
 const frac = (x: number): number => ((x - Math.floor(x)) * 2 ** 32) | 0;
 const K: number[] = [];

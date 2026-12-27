@@ -412,8 +412,6 @@ interface Pending {
   unnamed?: boolean;
   /** `unnamed`, and its source is the first of this session: it may well be who was signed in last (`lastUser`). */
   guess?: boolean;
-  /** The token whose hash its record waits for. */
-  hashing?: string | undefined;
   /** Read from storage: an earlier session called it, or another tab that may still be open. */
   restored?: boolean;
   /** It went out on the socket that is open, and has no answer yet. */
@@ -995,8 +993,8 @@ export class EmberClient {
   private failureTold = 0;
   /** Opaque tokens refused with nothing newer: what was called under one is not the next one's. */
   private opaqueEra = 0;
-  /** Hashes of the latest opaque tokens (none yet: on its way), which stored mutations are recorded under. */
-  private readonly hashes = new Map<string, { hash?: string; done: Promise<void> }>();
+  /** Hashes of the latest opaque tokens, which stored mutations are recorded under. */
+  private readonly hashes = new Map<string, string>();
   /** Without an offline adapter: who was signed in last with this storage (undefined: not read yet). */
   private lastUser: LocalIdentity | null | undefined;
   /** The token of the source replaced last, until the new one answers. */
@@ -1538,7 +1536,6 @@ export class EmberClient {
       try {
         // Called with no argument unless fresh: a fetcher written before the option sees what it always saw.
         const t = (await (fresh ? fetcher({ fresh: true }) : fetcher())) ?? null;
-        if (opaque(t) && this.pending.some((p) => p.restored && p.record.tokenHash !== undefined)) await this.hashed(t);
         // A fetch started later answered first (a fresh one overtaking a plain one): its token stays.
         if (gen === this.authGen && seq > this.tokenApplied) {
           this.tokenApplied = seq;
@@ -1724,49 +1721,24 @@ export class EmberClient {
   }
 
   /**
-   * The hash of `token` that a stored mutation is recorded under, `""` if there can be none; undefined while it is on its
-   * way (what waits for it goes on then).
+   * The hash of `token` that a stored mutation is recorded under. Made at once: a record never waits for it, so whose it
+   * is stands in storage as soon as it is known here, and is never judged without it.
    */
-  private hashOf(token: string): string | undefined {
+  private hashOf(token: string): string {
     const { hashes } = this;
-    const known = hashes.get(token);
-    if (known) return known.hash;
-    const h: { hash?: string; done: Promise<void> } = {
-      done: hashToken(token)
-        .catch(() => "")
-        .then((hash) => {
-          h.hash = hash;
-          if (this.closed) return;
-          for (const p of this.pending) {
-            if (p.hashing !== token) continue;
-            this.recordUnder(p, token);
-            // (One a plugin still seals is stored after that.)
-            if (!p.turn) this.store(p.record);
-          }
-          if (!this.pending.some((p) => p.restored && p.record.tokenHash !== undefined)) return;
-          this.recompute();
-          for (const conn of this.conns.values()) this.sendHeld(conn);
-        }),
-    };
-    hashes.set(token, h);
-    if (hashes.size > 4) hashes.delete(hashes.keys().next().value!);
-    return undefined;
-  }
-
-  /** Before `token` counts: whether a restored mutation is of its user is known by its hash (shown or not, sent in its turn). */
-  private async hashed(token: string): Promise<void> {
-    this.hashOf(token);
-    await this.hashes.get(token)?.done;
+    let hash = hashes.get(token);
+    if (hash === undefined) {
+      hashes.set(token, (hash = hashToken(token)));
+      if (hashes.size > 4) hashes.delete(hashes.keys().next().value!);
+    }
+    return hash;
   }
 
   /** `p` was called, or goes out, under `token`: what its record says of it when that is no user's name. */
   private recordUnder(p: Pending, token: string | null): void {
     const { record } = p;
     delete record.lastUser;
-    if (!opaque(token)) return;
-    const hash = this.hashOf(token);
-    p.hashing = hash === undefined ? token : undefined;
-    record.tokenHash = hash ?? "";
+    if (opaque(token)) record.tokenHash = this.hashOf(token);
   }
 
   /**
@@ -4409,8 +4381,7 @@ export class EmberClient {
     if (as && record.sentSignedOut) return "drop";
     if (!by && record.tokenHash !== undefined) {
       // An earlier session's, called under a token that does not say whose it is: only that one is the same user's.
-      const hash = opaque(as) ? this.hashOf(as) : "";
-      return !as || hash === undefined ? "wait" : hash && hash === record.tokenHash ? "go" : "drop";
+      return !as ? "wait" : opaque(as) && this.hashOf(as) === record.tokenHash ? "go" : "drop";
     }
     if (!by?.token) return "go";
     // Called under a token that does not say whose it is: once its source was replaced, or it was refused for good, the
@@ -4442,7 +4413,7 @@ export class EmberClient {
         this.recordUnder(p, conn.as);
       }
       this.store(record);
-    } else if (opaque(conn.as) && p.hashing !== conn.as && record.tokenHash !== this.hashOf(conn.as)) {
+    } else if (opaque(conn.as) && record.tokenHash !== this.hashOf(conn.as)) {
       // Another token of the source it was called under: the same user's.
       this.recordUnder(p, conn.as);
       this.store(record);

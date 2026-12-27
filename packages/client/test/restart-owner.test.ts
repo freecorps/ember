@@ -52,7 +52,7 @@ describe("a token that does not say whose it is", () => {
     t.network(false);
     await t.session(() => "session:ana", "one");
     const [stored] = await t.storage.load();
-    expect(stored).toMatchObject({ identity: null, tokenHash: await hashToken("session:ana") });
+    expect(stored).toMatchObject({ identity: null, tokenHash: hashToken("session:ana") });
     expect(JSON.stringify(stored)).not.toContain("session:ana");
     // Not the plain hash, which a server may keep of its sessions.
     expect(stored!.tokenHash).not.toBe(createHash("sha256").update("session:ana").digest("hex"));
@@ -62,6 +62,22 @@ describe("a token that does not say whose it is", () => {
     await until(() => t.told.length === 1);
     expect([t.told, t.notes()]).toEqual([["one ok"], ["one:ana"]]);
     c.close();
+  });
+
+  it.each([true, false])("the app ends right after the call (its token was known: %s): what is stored says whose it is", async (known) => {
+    const t = setup();
+    t.network(false);
+    const puts: (string | undefined)[] = [];
+    vi.spyOn(t.storage, "put").mockImplementation((r) => void puts.push(r.tokenHash));
+    const c = t.open(() => "session:ana");
+    c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    if (known) await tick(10);
+    c.mutation(add, { body: "one" }).catch(() => {});
+    // (Called before its source answered, it is nobody's until then.)
+    if (!known) await until(() => puts.some((h) => h !== undefined));
+    c.close();
+    await tick(10);
+    expect([...new Set(puts)]).toEqual([...(known ? [] : [undefined]), hashToken("session:ana")]);
   });
 
   it("is dropped when another one signs in, and the app is told", async () => {
@@ -111,76 +127,53 @@ describe("a token that does not say whose it is", () => {
     await c.mutation(add, { body: "one" });
     await tick(20);
     expect(t.notes()).toEqual(["one:ana"]);
-    expect([...new Set(hashes.filter(Boolean))]).toEqual([await hashToken("session:ana:1"), await hashToken("session:ana:2")]);
+    expect([...new Set(hashes.filter(Boolean))]).toEqual([hashToken("session:ana:1"), hashToken("session:ana:2")]);
     c.close();
   });
 });
 
-describe("a token whose hash takes a while", () => {
-  /** 40 ms each. */
-  function slowly() {
-    const { subtle } = crypto;
-    const digest = subtle.digest.bind(subtle);
-    return vi.spyOn(subtle, "digest").mockImplementation(async (a, b) => (await tick(40), digest(a, b)));
-  }
-
-  it.each(["at once", "after the token is known", "once the socket is open"])("what was called before goes first, also when the next call is made %s", async (when) => {
+describe("what an earlier session called goes first", () => {
+  it.each(["at once", "after the token is known", "once the socket is open"])("also when the next call is made %s", async (when) => {
     const t = setup();
     t.network(false);
     await t.session(() => "session:ana", "one");
     t.network(true);
-    const slow = slowly();
-    try {
-      const c = t.open(() => "session:ana");
-      if (when !== "at once") await c.ready();
-      if (when === "once the socket is open") {
-        c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
-        await until(() => t.server.open(SHARD).length);
-      }
-      const two = c.mutation(add, { body: "two" });
-      await two;
-      expect(t.notes()).toEqual(["one:ana", "two:ana"]);
-      c.close();
-    } finally {
-      slow.mockRestore();
+    const c = t.open(() => "session:ana");
+    if (when !== "at once") await c.ready();
+    if (when === "once the socket is open") {
+      c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+      await until(() => t.server.open(SHARD).length);
     }
+    await c.mutation(add, { body: "two" });
+    expect(t.notes()).toEqual(["one:ana", "two:ana"]);
+    c.close();
   });
 
-  it("nor does it go last when the token is known before the storage is read", async () => {
+  it("and when the token is known before the storage is read", async () => {
     const t = setup();
     t.network(false);
     await t.session(() => "session:ana", "one");
     t.network(true);
     const load = t.storage.load.bind(t.storage);
     t.storage.load = async () => (await tick(20), load());
-    const slow = slowly();
-    try {
-      const c = t.open(() => "session:ana");
-      await c.query(unsafeRef<"query">("messages:count"), {}).catch(() => {});
-      await c.mutation(add, { body: "two" });
-      expect(t.notes()).toEqual(["one:ana", "two:ana"]);
-      c.close();
-    } finally {
-      slow.mockRestore();
-    }
+    const c = t.open(() => "session:ana");
+    await c.query(unsafeRef<"query">("messages:count"), {}).catch(() => {});
+    await c.mutation(add, { body: "two" });
+    expect(t.notes()).toEqual(["one:ana", "two:ana"]);
+    c.close();
   });
 
-  it("a source that is set while the storage is read, too", async () => {
+  it("and with a source that takes the place of one that had not answered", async () => {
     const t = setup();
     t.network(false);
     await t.session(() => "session:ana", "one");
     t.network(true);
-    const slow = slowly();
-    try {
-      const c = t.open(() => "session:eve");
-      await tick(20);
-      c.setAuth(() => "session:ana");
-      await c.mutation(add, { body: "two" });
-      expect(t.notes()).toEqual(["one:ana", "two:ana"]);
-      c.close();
-    } finally {
-      slow.mockRestore();
-    }
+    const c = t.open(() => tick(40).then(() => "session:eve"));
+    await tick(20);
+    c.setAuth(() => "session:ana");
+    await c.mutation(add, { body: "two" });
+    expect(t.notes()).toEqual(["one:ana", "two:ana"]);
+    c.close();
   });
 });
 
@@ -317,16 +310,11 @@ it("a record of a client before 0.12, with no mark, goes as who signs in", async
   c.close();
 });
 
-it("the SHA-256 for platforms with no `crypto.subtle` gives the same", async () => {
+it("the hash of a token: SHA-256 as the platform's, and another one for each token", () => {
   for (const n of [0, 1, 3, 55, 56, 63, 64, 65, 119, 120, 1000]) {
     const data = Uint8Array.from({ length: n }, (_, i) => (i * 31 + n) & 255);
     expect(Buffer.from(sha256(data)).toString("hex")).toBe(createHash("sha256").update(data).digest("hex"));
   }
-  const hash = await hashToken("session:é");
-  vi.stubGlobal("crypto", {});
-  try {
-    expect(await hashToken("session:é")).toBe(hash);
-  } finally {
-    vi.unstubAllGlobals();
-  }
+  const tokens = ["session:e", "session:\u00e9", "session:\u0165", "session:e\0", "session:\ud800", ""];
+  expect(new Set(tokens.map(hashToken)).size).toBe(tokens.length);
 });
