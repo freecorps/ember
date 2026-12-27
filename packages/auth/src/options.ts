@@ -240,8 +240,8 @@ export function mintsRoute(url: URL, basePath: string): boolean {
  * Emptied, not removed: Better Auth reads an empty value as no cache, and still finds the names, so a chunk that a new
  * value does not need, or a sign-out ends, is expired in the browser.
  *
- * `token`: the session cookie's name, which an app may choose so that it looks like a chunk (`advanced.cookies`). It stays;
- * only the first of that name, which is the one that Better Auth takes for the token.
+ * `token`: the session cookie's name. The first cookie of that name stays, whatever it looks like: Better Auth takes that one
+ * for the token. (`defineAuth` refuses a name that looks like a chunk; options that did not go through it may have one.)
  */
 export function withoutCachedSession(headers: Headers, name: string, token: string): Headers {
   const cookie = headers.get("cookie");
@@ -264,6 +264,24 @@ export function withoutCachedSession(headers: Headers, name: string, token: stri
   if (emptied === cookie) return headers;
   const out = new Headers(headers);
   out.set("cookie", emptied);
+  return out;
+}
+
+/** The routes of Better Auth and its plugins that can answer with a new session, by how they begin. */
+const SIGNS_IN = /^\/(sign-in|sign-up|callback|oauth2\/callback|oauth-proxy-callback|magic-link\/verify|verify-email|email-otp\/verify-email|one-tap\/callback|one-time-token\/verify|passkey\/verify-authentication|phone-number\/verify|siwe\/verify|two-factor\/verify-|sso\/callback|sso\/saml2\/sp\/acs)/;
+export function signsIn(url: URL, basePath: string): boolean {
+  return url.pathname.startsWith(`${basePath}/`) && SIGNS_IN.test(url.pathname.slice(basePath.length));
+}
+
+/**
+ * `headers` without the session they name: its cookie (`token`) emptied, not removed, so that the request still counts as one
+ * with cookies (Better Auth checks its origin for that), and no bearer, which would take the cookie's place.
+ */
+export function withoutSession(headers: Headers, token: string): Headers {
+  const out = new Headers(headers);
+  const cookie = headers.get("cookie");
+  if (cookie !== null) out.set("cookie", cookie.split(";").map((pair) => (pair.slice(0, Math.max(pair.indexOf("="), 0)).trim() === token ? pair.slice(0, pair.indexOf("=") + 1) : pair)).join(";"));
+  out.delete("authorization");
   return out;
 }
 

@@ -28,7 +28,7 @@ import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type
 import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, mintsRoute, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, sessionFromRow, strictSessionRequest, userPasswordHooks, withoutCachedSession, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, mintsRoute, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, sessionFromRow, signsIn, strictSessionRequest, userPasswordHooks, withoutCachedSession, withoutSession, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
@@ -2001,12 +2001,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** The session a request's credential names, read as Better Auth will: the row on H, never the cookie cache. Null for none, undefined with no session token. */
-    async #ownSession(request: Request): Promise<{ activeOrganizationId?: unknown } | null | undefined> {
+    async #ownSession(request: Request): Promise<{ activeOrganizationId?: unknown; expiresAt?: unknown } | null | undefined> {
       const token = await this.#ownToken(request);
       if (token === null) return undefined;
       const ctx = (await this.auth.$context) as unknown as { internalAdapter: { findSession(t: string): Promise<unknown> } };
-      const s = await this.#adapterRouter!.remember(() => ctx.internalAdapter.findSession(token));
-      return (s as { session?: { activeOrganizationId?: unknown } } | null)?.session ?? null;
+      const find = () => ctx.internalAdapter.findSession(token);
+      const s = await (this.#adapterRouter ? this.#adapterRouter.remember(find) : find());
+      return (s as { session?: { activeOrganizationId?: unknown; expiresAt?: unknown } } | null)?.session ?? null;
     }
 
     /** The cookie cache, where Better Auth reads one (with the cache off it only expires what a browser still has, by its value). */
@@ -2019,7 +2020,26 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async #fromRow(request: Request): Promise<Request> {
       const cache = request.headers.has("cookie") ? await this.#cookieCache() : null;
-      return cache ? sessionFromRow(request, basePath, cache.name, cache.token) : strictSessionRequest(request, basePath);
+      const own = await this.#withoutEndedSession(request);
+      return cache ? sessionFromRow(own, basePath, cache.name, cache.token) : strictSessionRequest(own, basePath);
+    }
+
+    /**
+     * A request that may sign in (`signsIn`), without the session that it came with when that one has ended: as from a
+     * browser that has none. Better Auth expires "the" session's cookies when it reads one that ended, and a hook that reads
+     * it after the sign-in (`anonymous()`'s, to link the one before; an app's own) would take the new session's cookies out
+     * of the answer. The same object when there is nothing to take out, so a second time changes nothing.
+     */
+    async #withoutEndedSession(request: Request): Promise<Request> {
+      if (!signsIn(new URL(request.url), basePath)) return request;
+      try {
+        const s = await this.#ownSession(request);
+        if (s === undefined || (s && new Date(s.expiresAt as string).getTime() > Date.now())) return request;
+        const ctx = (await this.auth.$context) as unknown as { authCookies: { sessionToken: { name: string } } };
+        return new Request(request, { headers: withoutSession(request.headers, ctx.authCookies.sessionToken.name) });
+      } catch {
+        return request; // (not known: Better Auth reads it itself, and answers for it)
+      }
     }
 
     /**

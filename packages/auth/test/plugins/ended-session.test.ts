@@ -8,7 +8,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createEmailVerificationToken } from "better-auth/api";
 import { afterEach, describe, expect, it } from "vitest";
 import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
-import { DEVICE_CLIENT, ember } from "./auth.config.ts";
+import { DEVICE_CLIENT, ember, linkedAccounts, otps } from "./auth.config.ts";
 import { ORIGIN, password, rnd } from "./helpers.ts";
 import { MAIN, tenantWorld } from "./tenant-world.ts";
 import { auth as plug, cmdShardName, tenantFour, tenantHooks, tenantOne } from "./worker.ts";
@@ -27,6 +27,7 @@ const worlds: Record<string, World> = {
 afterEach(() => {
   ember.seen = undefined;
   ember.before = undefined;
+  ember.readAfter = false;
   tenantHooks.remote = undefined;
 });
 
@@ -123,6 +124,7 @@ const NOT_PROVEN = new Set<string>(Object.values({
     "signUpEmail", "signInEmail", "signInUsername", "isUsernameAvailable", "signInPhoneNumber", "sendPhoneNumberOTP", "signInMagicLink", "requestPasswordReset", "requestPasswordResetCallback", "resetPassword",
     "requestPasswordResetPhoneNumber", "resetPasswordPhoneNumber", "getSiweNonce", "getNonce", "verifySiweMessage", "oneTapCallback", "verifyPasskeyAuthentication", "deviceCode", "deviceToken", "stripeWebhook",
     "getJwks", "ok", "error", "generateOpenAPISchema", "openAPIReference", "getOAuthServerConfig", "getOpenIdConfig", "spMetadata", "expoAuthorizationProxy",
+    "sendVerificationOTP", "checkVerificationOTP", "signInEmailOTP", "requestPasswordResetEmailOTP", "forgetPasswordEmailOTP", "resetPasswordEmailOTP",
     "auth.api signJWT", "auth.api verifyJWT", "auth.api verifyApiKey", "auth.api deleteAllExpiredApiKeys", "auth.api consumePhoneNumberOTP",
   ],
   "the session's row by the signed token, or by another cookie or value, never the cache": ["signOut", "listDeviceSessions", "setActiveSession", "verifyOneTimeToken", "oauth2EndSession", "oauth2EndSessionConfirmation"],
@@ -134,9 +136,10 @@ const NOT_PROVEN = new Set<string>(Object.values({
   "a server's own call, which has no caller": [
     "auth.api createSCIMManagedConnection", "auth.api listSCIMManagedConnections", "auth.api getSCIMManagedConnection", "auth.api rotateSCIMManagedCredential", "auth.api revokeSCIMManagedCredential",
     "auth.api listSCIMManagedConnectionEvents", "auth.api decommissionSCIMManagedConnection", "auth.api decommissionSCIMConnection", "auth.api reconcileSCIMProjection",
+    "auth.api createVerificationOTP", "auth.api getVerificationOTP", "auth.api generateTOTP", "auth.api viewBackupCodes",
   ],
   "parameters in its path, which `auth.api` here has no way to give (the call throws)": ["auth.api adminGetOAuthResource", "auth.api adminUpdateOAuthResource", "auth.api adminDeleteOAuthResource", "auth.api adminLinkClientResource", "auth.api adminUnlinkClientResource"],
-  "may read one, after an answer of a third party, a code or another user, which the walk has not": ["callbackOAuth", "signInSocial", "signInSSO", "callbackSSO", "callbackSSOShared", "acsEndpoint", "sloEndpoint", "magicLinkVerify", "verifyPhoneNumber", "auth.api addMember"],
+  "may read one, after an answer of a third party, a code or another user, which the walk has not": ["callbackOAuth", "signInSocial", "signInSSO", "callbackSSO", "callbackSSOShared", "acsEndpoint", "sloEndpoint", "magicLinkVerify", "verifyPhoneNumber", "verifyEmailOTP", "auth.api addMember"],
   "off without `deferSessionRefresh`": ["HTTP POST getSession"],
 }).flat());
 
@@ -323,6 +326,91 @@ describe.each(Object.entries(worlds))("a hook of the app's own that calls an end
     const r = await b.req(new Map(old.jar), "GET", route);
     expect([r.status, r.json?.session ?? null, said, await name()]).toEqual([route === "/token" ? 401 : 200, null, ["401", "401"], "Before"]);
   });
+});
+
+describe("a sign-in in a browser whose session ended elsewhere, with `anonymous()`, whose hook asks for that session", () => {
+  const w = worlds["every plugin, N = 1"]!;
+  const b = browserOf(w);
+  const token = `${w.prefix}.session_token`;
+  /** Of a user or a guest: a browser with the cookies of a session that is gone. */
+  async function ended(guest: boolean) {
+    const u = await b.signUp();
+    const old = await b.another(u.id, null);
+    if (guest) await b.sql(u.id, `UPDATE "user" SET "isAnonymous" = 1 WHERE "id" = ?`, u.id);
+    await b.sql(u.id, `DELETE FROM "session" WHERE "id" = ?`, old.id);
+    return old.jar;
+  }
+  const sessionsOf = (id: string) => b.sql(id, `SELECT "id" FROM "session" WHERE "userId" = ?`, id);
+
+  it.each([
+    ["a user's", false, {}],
+    ["a guest's", true, {}],
+    ["a user's, not to be remembered", false, { rememberMe: false }],
+  ])("%s: the browser has the new session at once", async (_whose, guest, more) => {
+    const [jar, u] = [await ended(guest), await b.signUp()];
+    const r = await b.req(jar, "POST", "/sign-in/email", { email: u.email, password, ...more });
+    expect(r.status, r.text).toBe(200);
+    const set = r.headers.getSetCookie().filter((c) => /\.(session_token|session_data)=/.test(c));
+    expect(set.map((c) => [c.slice(0, c.indexOf("=")), /max-age=0/i.test(c)])).toEqual(expect.arrayContaining([[token, false], [`${w.prefix}.session_data`, false]]));
+    expect(set.filter((c) => c.startsWith(`${token}=`))).toHaveLength(1);
+    expect(r.headers.get("set-auth-token")).toBeTruthy();
+    expect(jar.has(`${w.prefix}.dont_remember`)).toBe("rememberMe" in more);
+    expect((await b.req(jar, "GET", "/list-sessions")).status).toBe(200);
+    expect((await b.req(jar, "GET", "/get-session")).json.user.id).toBe(u.id);
+  });
+
+  it("with the ended session as a bearer: the answer names the new one", async () => {
+    const [jar, u] = [await ended(false), await b.signUp()];
+    const old = decodeURIComponent(jar.get(token)!);
+    const r = await b.req(new Map(), "POST", "/sign-in/email", { email: u.email, password }, { authorization: `Bearer ${old}` });
+    const now = r.headers.get("set-auth-token");
+    expect([r.status, !!now, now === old]).toEqual([200, true, false]);
+    expect((await b.req(new Map(), "GET", "/list-sessions", undefined, { authorization: `Bearer ${now}` })).status).toBe(200);
+  });
+
+  it("from another site: still refused for its origin", async () => {
+    const [jar, u] = [await ended(false), await b.signUp()];
+    expect((await b.req(jar, "POST", "/sign-in/email", { email: u.email, password }, { origin: "https://elsewhere.example" })).status).toBe(403);
+  });
+
+  it("a guest whose session goes on is linked as ever", async () => {
+    const guest = new Map<string, string>();
+    const anon = (await b.req(guest, "POST", "/sign-in/anonymous", {})).json.user.id as string;
+    const u = await b.signUp();
+    expect((await b.req(guest, "POST", "/sign-in/email", { email: u.email, password })).status).toBe(200);
+    expect(linkedAccounts).toContainEqual({ anonymousUserId: anon, newUserId: u.id });
+    expect((await b.req(guest, "GET", "/list-sessions")).status).toBe(200);
+  });
+
+  it("by a code in an email", async () => {
+    const [jar, u] = [await ended(false), await b.signUp()];
+    expect((await b.req(jar, "POST", "/email-otp/send-verification-otp", { email: u.email, type: "sign-in" })).status).toBe(200);
+    const r = await b.req(jar, "POST", "/sign-in/email-otp", { email: u.email, otp: otps.get(u.email) });
+    expect(r.status, r.text).toBe(200);
+    expect((await b.req(jar, "GET", "/list-sessions")).status).toBe(200);
+  });
+
+  it("with a second factor to come, the answer takes the session back: no cookie of it stays", async () => {
+    const [jar, u] = [await ended(false), await b.signUp()];
+    await b.sql(u.id, `UPDATE "user" SET "twoFactorEnabled" = 1 WHERE "id" = ?`, u.id);
+    const before = await sessionsOf(u.id);
+    const r = await b.req(jar, "POST", "/sign-in/email", { email: u.email, password });
+    expect([r.status, r.json.twoFactorRedirect]).toEqual([200, true]);
+    expect(r.headers.getSetCookie().filter((c) => c.startsWith(`${token}=`)).map((c) => /max-age=0/i.test(c))).toEqual([true]);
+    expect([...jar.keys()].filter((k) => k === token || k.startsWith(`${w.prefix}.session_data`))).toEqual([]);
+    expect(await sessionsOf(u.id)).toEqual(before);
+    expect((await b.req(jar, "GET", "/list-sessions")).status).toBe(401);
+  });
+});
+
+it.each(Object.entries(worlds))("a sign-in in a browser whose session ended elsewhere, with a hook of the app's own that asks for the session after it (%s)", async (_name, w) => {
+  const b = browserOf(w);
+  const [a, u] = [await b.signUp(), await b.signUp()];
+  const old = await b.another(a.id, null);
+  await b.sql(a.id, `DELETE FROM "session" WHERE "id" = ?`, old.id);
+  ember.readAfter = true;
+  expect((await b.req(old.jar, "POST", "/sign-in/email", { email: u.email, password })).status).toBe(200);
+  expect((await b.req(old.jar, "GET", "/get-session")).json.user.id).toBe(u.id);
 });
 
 describe.each([1, 4])("what an answer writes into the browser's cookie cache (N = %i)", (N) => {

@@ -11,7 +11,7 @@ import { sameStaticSettings } from "../../src/settings.ts";
 import { authTokenNotes, codegenOptions } from "../../src/codegen.ts";
 import { schemaDDL } from "../../src/ddl.ts";
 import { resolveAuthConfig } from "../../src/define.ts";
-import { resolveAuthOptions, sessionFromRow, strictSessionRequest, withoutCachedSession } from "../../src/options.ts";
+import { resolveAuthOptions, sessionFromRow, strictSessionRequest, withoutCachedSession, signsIn, withoutSession } from "../../src/options.ts";
 
 const secretPlugin = { id: "vault", schema: { user: { fields: { vaultSecret: { type: "string", required: false } } } } } as unknown as BetterAuthPlugin;
 const bad = (ember: unknown) => () => defineAuth({ emailAndPassword: { enabled: true }, ember: ember as never });
@@ -180,6 +180,13 @@ describe("withoutCachedSession, sessionFromRow", () => {
     const others = "xp.session_data=v; p.session_data2=w; p.session_data-0=x; q=p.session_data; p.session_token=t";
     expect(emptied(others)).toBe(others);
     expect(emptied("mine=v; p.session_data=w", "mine")).toBe("mine=; p.session_data=w");
+  });
+  it("a route that may sign in, and a request without the session it names", () => {
+    const signs = (path: string) => signsIn(new URL(`https://a.test${path}`), "/api/auth");
+    for (const p of ["/sign-in/email", "/sign-up/email", "/callback/google", "/verify-email", "/two-factor/verify-totp", "/sso/callback/acme"]) expect([p, signs(`/api/auth${p}`)]).toEqual([p, true]);
+    for (const p of ["/api/auth/list-sessions", "/api/auth/token", "/api/auth/sign-out", "/api/auth/two-factor/enable", "/other/sign-in/email"]) expect([p, signs(p)]).toEqual([p, false]);
+    const out = withoutSession(new Headers({ cookie: `a=1; ${TOKEN}=t.s; ${TOKEN}_multi-x=t.s`, authorization: "Bearer t.s", origin: "https://a.test" }), TOKEN);
+    expect(Object.fromEntries(out)).toEqual({ cookie: `a=1; ${TOKEN}=; ${TOKEN}_multi-x=t.s`, origin: "https://a.test" });
   });
   it("names of the app's own that begin as the cache's do: only a chunk's is emptied, and never the session's token", () => {
     expect(emptied("app=v; app.0=w; app.sid=t.s; app.theme=dark", "app", "app.sid")).toBe("app=; app.0=; app.sid=t.s; app.theme=dark");
@@ -394,6 +401,18 @@ describe("genericOAuth: background discovery and a request's retry", () => {
       restore();
     }
   });
+});
+
+describe("the name of the session's cookie", () => {
+  const cookies = (session_token: string, session_data?: string, enabled?: boolean) => () =>
+    defineAuth({ advanced: { cookies: { session_token: { name: session_token }, ...(session_data ? { session_data: { name: session_data } } : {}) } }, ...(enabled === undefined ? {} : { session: { cookieCache: { enabled } } }) });
+  it.each([["app", "app"], ["app.0", "app"], ["app.1", "app"], ["app.x.2", "app"], ["shop.session_data", undefined], ["shop.session_data.1", undefined]])("defineAuth refuses %s beside %s: the cache's, or a part of it", (token, data) => {
+    expect(cookies(token, data)).toThrow(/advanced\.cookies\.session_token\.name ".+" is also the name of (a part of )?the session_data cookie/);
+  });
+  it.each([["app.sid", "app"], ["app1", "app"], ["app.1", "other"], ["sid", undefined], ["shop.1", undefined]])("%s beside %s is fine", (token, data) => {
+    expect(cookies(token, data)).not.toThrow();
+  });
+  it("without a cookie cache there is nothing to clash with", () => expect(cookies("app.1", "app", false)).not.toThrow());
 });
 
 describe("genericOAuth: one instance per config", () => {
