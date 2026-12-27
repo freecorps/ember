@@ -50,7 +50,7 @@ Tests: `auth-commands.test.ts` and `auth-admin.test.ts` in server and runtime (o
 
 ## In a browser and on a render server
 
-`react-start.ts` (`emberAuthReactStart`: `getToken`, once per request; `handler`, the proxy of `/api/auth/*`; `keepTokenPrivate`, which writes `no-store` last) and `react.ts` (`useBetterAuthToken`, `EmberAuthProvider`), with no Better Auth and no Worker code in either (`test/node/react-start-graph.test.ts`). `test/react-start*.test.ts`, `test/node/react*.test.ts`; the whole of it in `examples/tanstack-start`.
+`react-start.ts` (`emberAuthReactStart`: `getToken`, once per request; `handler`, the proxy of `/api/auth/*`; `keepTokenPrivate`, which writes `no-store` last) and `react.ts` (`useBetterAuthToken`, `EmberAuthProvider`), with no Better Auth and no Worker code in either (`test/node/react-start-graph.test.ts`). In `react.ts` only an answer (a session, none, a 401) says who is signed in; a question that failed is asked again, and until then nobody is signed out. `test/react-start*.test.ts`, `test/node/react*.test.ts`; the whole of it in `examples/tanstack-start`.
 
 ## `/test`: Better Auth in a `convexTest` (#242)
 

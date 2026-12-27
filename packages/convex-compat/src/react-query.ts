@@ -101,7 +101,13 @@ export class ConvexQueryClient {
     const settle = () => {
       const who = this.convexClient.who();
       if (who === "?") return;
-      if (owed && who !== of) empty.call(ember);
+      if (owed && who !== of) {
+        empty.call(ember);
+        // Ember's client does not know the actions' keys. One on the screen runs again, as who is signed in now.
+        const action = (q: { queryKey: QueryKey }) => kindOf(q.queryKey) === "action";
+        this.connected!.removeQueries({ predicate: (q) => action(q) && q.getObserversCount() === 0 });
+        void this.connected!.resetQueries({ predicate: action });
+      }
       owed = false;
       of = who;
     };

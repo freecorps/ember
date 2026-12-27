@@ -7,26 +7,31 @@ import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as theirs from "@convex-dev/better-auth/react";
 import { convexClient as theirPlugin } from "@convex-dev/better-auth/client/plugins";
+import { EmberAuthProvider } from "@freecorps/ember-auth/react";
+import { EmberClient, unsafeRef } from "@freecorps/ember-client";
 import { FakeFunctionError } from "@freecorps/ember-client/testing";
 import * as ours from "../src/better-auth/react.ts";
 import { convexClient } from "../src/better-auth/client/plugins.ts";
 import { Authenticated, useConvexAuth, useMutation, useQuery } from "../src/react.ts";
 import type { FunctionReference } from "../src/server.ts";
-import { api, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
+import { api, HOME, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
 
 vi.mock("convex/react", () => import("../src/react.ts"));
 
-type State = { data: { session: { id: string }; user: { id: string } } | null; isPending: boolean };
+type State = { data: { session: { id: string }; user: { id: string } } | null; isPending: boolean; error?: { status: number } };
 const session = (id: string): State => ({ data: { session: { id }, user: { id } }, isPending: false });
 const PENDING: State = { data: null, isPending: true };
 const NONE: State = { data: null, isPending: false };
+const FAILED: State = { data: null, isPending: false, error: { status: 503 } };
 let made = 0;
 /** As each server writes the session into its tokens: `sessionId` is Convex's, `sid` Ember's. */
 const jwt = (id: string) => `h.${Buffer.from(JSON.stringify({ sub: id, sid: id, sessionId: id, n: ++made, exp: 4e9 })).toString("base64url")}.s`;
 
 /** Better Auth's React client with `convexClient()`, and its server. */
 function fakeAuth(first: State) {
-  let now = first;
+  const refetch = () => {};
+  let now = { ...first, refetch };
+  const pending = { ...PENDING, refetch };
   const listeners = new Set<() => void>();
   const asked: string[] = [];
   const answers: (() => unknown)[] = [];
@@ -40,11 +45,11 @@ function fakeAuth(first: State) {
     useSyncExternalStore(
       (l) => (listeners.add(l), () => void listeners.delete(l)),
       () => now,
-      () => PENDING,
+      () => pending,
     );
   const signals = new Set<() => void>();
   const $store = { notify: () => signals.forEach((l) => l()), atoms: { $sessionSignal: { listen: (l: () => void) => (signals.add(l), () => void signals.delete(l)) } } };
-  return { client: { useSession, getSession, $fetch: token, convex: { token }, $store }, signOut: () => act($store.notify), getSession, asked, answers, set: (s: State) => act(() => ((now = s), listeners.forEach((l) => l()))) };
+  return { client: { useSession, getSession, $fetch: token, convex: { token }, $store }, signOut: () => act($store.notify), getSession, asked, answers, set: (s: State) => act(() => ((now = { ...s, refetch }), listeners.forEach((l) => l()))) };
 }
 type Auth = ReturnType<typeof fakeAuth>;
 
@@ -366,6 +371,29 @@ describe.each([
   }
 });
 
+test("a first question for the session that fails signs nobody out either: loading, until there is an answer", async () => {
+  const { client } = makeClient(server(), { expectAuth: true });
+  const auth = fakeAuth(PENDING);
+  const states = new Set<string>();
+  const Watch = () => (states.add(((a) => (a.isLoading ? "loading" : a.isAuthenticated ? "in" : "out"))(useConvexAuth())), null);
+  const onUnauth = vi.fn();
+  render(
+    <ours.ConvexBetterAuthProvider client={client} authClient={auth.client}>
+      <Watch />
+      <ours.AuthBoundary authClient={auth.client} onUnauth={onUnauth} getAuthUserFn={user} isAuthError={unauthenticated}>
+        <Me />
+      </ours.AuthBoundary>
+    </ours.ConvexBetterAuthProvider>,
+  );
+  auth.set(FAILED);
+  await act(() => tick(20));
+  expect([[...states], auth.asked, onUnauth.mock.calls.length]).toEqual([["loading"], [], 0]);
+  auth.set(session("ana"));
+  await until(() => shown() === "in ana");
+  expect([states.has("out"), onUnauth.mock.calls.length]).toEqual([false, 0]);
+  await leave(client);
+});
+
 test("a server that cannot be reached signs nobody out (Convex's does)", async () => {
   const { client } = makeClient(server());
   const auth = fakeAuth(session("ana"));
@@ -477,4 +505,56 @@ test("`convexClient()`: the token's call is Better Auth's own, to Ember's `/toke
   expect(redirects).toEqual(["manual", "manual", "manual"]);
   await mine.convex.token({ fetchOptions: { redirect: "error" } });
   expect(redirects.at(-1)).toBe("error");
+});
+
+test.each([["two of them", true], ["one in the place of another", false]])("`EmberAuthProvider`, %s for one client: what was called while Better Auth loads runs, once", async (_, both) => {
+  const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
+  const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false });
+  const auth = fakeAuth(PENDING);
+  // (`/token` answers after `/get-session`.)
+  auth.answers.push(() => tick(30).then(() => ({ data: { token: jwt("ana") } })));
+  const tree = (...keys: string[]) => keys.map((key) => <EmberAuthProvider key={key} client={client} authClient={auth.client} />);
+  const { rerender } = render(<>{both ? tree("a", "b") : tree("a")}</>);
+  const add = client.mutation(unsafeRef<"mutation">("notes:add"), {});
+  rerender(<>{tree("b")}</>);
+  await act(() => tick(10));
+  auth.set(session("ana"));
+  await add;
+  expect(s.rows(HOME, "notes").map((r) => r.by)).toEqual(["ana"]);
+  cleanup();
+  client.close();
+});
+
+/** Ember's own provider, over a real client: what the children call before it is known who is signed in. */
+test.each([
+  ["a session", session("ana"), "ana"],
+  ["nobody", NONE, null],
+])("`EmberAuthProvider` while Better Auth loads: a write and a query wait, then run as whoever it is (%s)", async (_, answer, who) => {
+  const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
+  const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false });
+  const auth = fakeAuth(PENDING);
+  const seen: unknown[] = [];
+  const Child = () => {
+    useEffect(() => {
+      void client.mutation(unsafeRef<"mutation">("notes:add"), {});
+      return client.subscribe(unsafeRef<"query">("items:me"), {}, {}, (x) => seen.push(x.status === "success" ? x.value : x.status));
+    }, []);
+    return null;
+  };
+  render(
+    <EmberAuthProvider client={client} authClient={auth.client}>
+      <Child />
+    </EmberAuthProvider>,
+  );
+  await act(() => tick(40));
+  // A question that failed says nothing of who is signed in.
+  auth.set(FAILED);
+  await act(() => tick(40));
+  expect([s.rows(HOME, "notes"), seen.filter((x) => x !== "loading")]).toEqual([[], []]);
+  auth.set(answer);
+  await until(() => s.rows(HOME, "notes").length === 1 && seen.at(-1) === who);
+  expect(s.rows(HOME, "notes").map((r) => r.by)).toEqual([who]);
+  expect(seen.filter((x) => x !== "loading").every((x) => x === who)).toBe(true);
+  cleanup();
+  client.close();
 });

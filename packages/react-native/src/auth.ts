@@ -190,6 +190,8 @@ export class EmberAuthClient {
   private sessionToken: string | null = null;
   /** Whose session it is was read from the store, or a sign-in or sign-out said it: a read still on its way is void. */
   private decided = false;
+  /** The store is taking a sign-in's session, which may be refused: until then nobody is told of it, or asks as it. */
+  private writing: Promise<void> | null = null;
   /** `end`: when it ends on this device's clock, which may be wrong (`tokenEnd`). */
   private jwt: { token: string; end: number | null } | null = null;
   /** Requests numbered as sent, and the number of the one whose JWT is cached: an older answer never replaces a newer one. */
@@ -261,10 +263,10 @@ export class EmberAuthClient {
     }, ms);
   }
 
-  /** Once it is known whether there is a session; rejects while the store fails. */
+  /** Once it is known whether there is a session, and which; rejects while the store fails. */
   private async known(): Promise<void> {
     await this.loaded;
-    if (!this.decided) await this.read();
+    while (this.writing || !this.decided) await (this.writing ? this.writing.catch(() => undefined) : this.read());
   }
 
   /** Resolves once the stored session token was read (a store that fails is read again: `loading` until then). */
@@ -299,7 +301,10 @@ export class EmberAuthClient {
 
   /** `jwt`: the new session's first JWT, installed before anyone is told (a listener's `fetchToken()` finds it). */
   private async setSession(token: string | null, user: AuthUser | null, jwt?: string): Promise<void> {
-    const changed = token !== this.sessionToken;
+    // (Two sign-ins at once: one after the other, so that what is put back below is what was there.)
+    while (this.writing) await this.writing.catch(() => undefined);
+    const before = this.sessionToken;
+    const changed = token !== before;
     const { decided } = this;
     this.decided = true;
     this.sessionToken = token;
@@ -313,15 +318,18 @@ export class EmberAuthClient {
     }
     if (token) {
       try {
-        await this.store.set(token);
+        await (this.writing = this.store.set(token));
       } catch (e) {
-        // Not signed in, and the session before is not known any better: it is read again.
-        if (!decided && this.sessionToken === token) {
-          this.sessionToken = null;
+        // Not signed in: it is who it was (whose JWT and grant are asked for again), and if that was not known, it is
+        // read again.
+        this.sessionToken = before;
+        if (!decided) {
           this.decided = false;
           this.readLater(250);
         }
         throw e;
+      } finally {
+        this.writing = null;
       }
     } else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
