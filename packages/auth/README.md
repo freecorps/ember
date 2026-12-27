@@ -148,7 +148,7 @@ const getAuth = createServerFn({ method: "GET" }).handler(async () => (await get
   app with no server render) what the children call waits until Better Auth has said who is signed in: queries are loading,
   and a mutation runs as that user. Only an answer (a session, none, or a 401) says who is signed in. When
   `/get-session` fails (no network, a 5xx), that is still not known: `isLoading` stays `true`, nobody is signed out, and it
-  is asked again, after 250 ms at first and at most 30 s later. A question for the token that waits 10 s for all this
+  is asked again, after 250 ms at first and at most 30 s later (also after a sign-in whose question fails). A question for the token that waits 10 s for all this
   fails (`auth_failed` in `onError`), and the client asks again.
 
 **Redirects.** `/token`, as `EmberAuthProvider` asks for it, follows none. The rest of Better Auth's client is yours, and it
