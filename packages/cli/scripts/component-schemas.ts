@@ -1,18 +1,23 @@
-// The tables of every official component, as one app that mounts them all has them: what
+// The tables of every official component (and of an entry with tables of its own), as one app that mounts them all has them: what
 // `test/component-rollback.test.ts` compares with those of the last release, and opens a shard with.
 //
 // Right after a release is published, record its tables (docs/RELEASING.md):
 //   bun --conditions=@freecorps/ember-source packages/cli/scripts/component-schemas.ts <checkout of the release's tag, installed>
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import type { ComponentDefinition, IndexKind, SchemaManifest } from "@freecorps/ember-server";
 
 export type Released = { version: string; manifest: SchemaManifest };
 export const RELEASED = new URL("../test/fixtures/released-component-schemas.json", import.meta.url);
 
-/** Package, export, and the options it cannot be mounted without (or that give it more tables). */
-export const COMPONENTS: ReadonlyArray<readonly [pkg: string, name: string, options?: Record<string, unknown>]> = [
+/**
+ * Package, export, and the options it cannot be mounted without (or that give it more tables). `file`: of an entry whose
+ * component has tables that the main one's has not; a release from before that entry is recorded without it. (The `/convex` of
+ * rate-limit and migrations have their main entry's schema, and workpool's its component.)
+ */
+export const COMPONENTS: ReadonlyArray<readonly [pkg: string, name: string, options?: Record<string, unknown>, file?: string]> = [
   ["agent", "agent", { config: { search: true } }],
+  ["agent", "agent", { name: "agentConvex", config: { search: true } }, "convex/component"],
   ["analytics", "analytics"],
   ["audit", "audit"],
   ["e2ee", "e2eeComponent"],
@@ -33,9 +38,11 @@ export async function componentSchema(checkout: URL): Promise<{ manifest: Schema
   const load = (path: string): Promise<unknown> => import(/* @vite-ignore */ new URL(`packages/${path}`, checkout).href);
   const { composeApp, defineApp, defineSchema } = (await load("server/src/index.ts")) as typeof import("@freecorps/ember-server");
   let app = defineApp();
-  for (const [pkg, name, options] of COMPONENTS) {
-    const component = ((await load(`${pkg}/src/component.ts`)) as Record<string, ComponentDefinition>)[name];
-    if (!component) throw new Error(`packages/${pkg} exports no ${name}`);
+  for (const [pkg, name, options, file = "component"] of COMPONENTS) {
+    const path = `${pkg}/src/${file}.ts`;
+    if (file !== "component" && !existsSync(new URL(`packages/${path}`, checkout))) continue;
+    const component = ((await load(path)) as Record<string, ComponentDefinition>)[name];
+    if (!component) throw new Error(`packages/${path} exports no ${name}`);
     app = app.use(component, options);
   }
   return composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app }).schema;
