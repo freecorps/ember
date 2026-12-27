@@ -256,20 +256,27 @@ describe("expo updates component", () => {
     expect(await (await t.fetch((await ask(t)).manifest.launchAsset.url)).text()).toBe(body);
   });
 
-  test("an upload confirmed after its reference was let go is found again by prepareAssets, with no new upload", async () => {
-    const t = harness();
+  test.each(["send", "skip"] as const)("an upload confirmed after its reference was let go: prepareAssets gives a new one, or none where the app says that known content is not sent again (%s)", async (knownUploads) => {
+    const t = harness(defineApp({ storage: { knownUploads } }).use(expoUpdates, { config: { signing: { keyId: "main" } } }));
     const body = "very-late";
     const prep = async () =>
       ((await t.mutation(m("prepareAssets"), { assets: [{ sha256: hex(body), size: body.length, contentType: "application/javascript" }] })) as Array<{ exists: boolean; upload?: { url: string; headers: Record<string, string>; storageId: string; shard: string; token: string } }>)[0]!;
+    const put = async (u: NonNullable<Awaited<ReturnType<typeof prep>>["upload"]>) => expect((await t.fetch(u.url, { method: "PUT", headers: u.headers, body })).status).toBe(200);
+    const confirm = async (u: NonNullable<Awaited<ReturnType<typeof prep>>["upload"]>) =>
+      expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: u.shard, storageId: u.storageId, token: u.token }) })).status).toBe(200);
     const first = (await prep()).upload!;
-    expect((await t.fetch(first.url, { method: "PUT", headers: first.headers, body })).status).toBe(200);
+    await put(first);
     await t.advance(26 * 3600_000); // past the ticket's expiry and its grace
     await prep(); // the row lets the first go
-    expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: first.shard, storageId: first.storageId, token: first.token }) })).status).toBe(200);
+    await confirm(first);
     const publishIt = () => t.mutation(m("publish"), { branch: "production", updates: [{ platform: "ios", runtimeVersion: "1.0.0", launchAsset: asset(body, "b", "application/javascript"), assets: [] }] });
     await expect(publishIt()).rejects.toMatchObject({ code: "AssetNotUploaded" });
-    // Storage dedups by content: the stored copy is the asset's again, nothing to upload.
-    expect((await prep()).exists).toBe(true);
+    const again = await prep();
+    expect(again.exists).toBe(knownUploads === "skip");
+    if (again.upload) {
+      await put(again.upload);
+      await confirm(again.upload);
+    }
     expect(((await publishIt()) as { updates: unknown[] }).updates).toHaveLength(1);
   });
 

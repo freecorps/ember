@@ -225,13 +225,23 @@ const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...CORS, ...STORED_FILE_POLICY, ...extra } });
 const fail = (status: number, code: string, message: string) => json({ ok: false, error: { code, message } }, status);
 
-async function hashObject(bucket: R2Bucket, key: string): Promise<string | null> {
+async function hashObject(bucket: R2Bucket, key: string): Promise<{ sha: string; size: number } | null> {
   const obj = await bucket.get(key);
   if (!obj) return null;
   const ds = new crypto.DigestStream("SHA-256");
   await obj.body.pipeTo(ds);
-  return toHex(new Uint8Array(await ds.digest));
+  return { sha: toHex(new Uint8Array(await ds.digest)), size: obj.size };
 }
+
+/**
+ * On every object that this runtime writes to an `f/` key. One without it was sent by the client that has the ticket for the key: a
+ * shard gives one at a time (`FileStore.generateUploadUrl`). No header of a presigned URL, which a bucket's CORS rules would have to name.
+ */
+export const WRITTEN_BY_EMBER = { "ember-written": "1" };
+/** How far R2's clock may be behind the shard's. */
+const CLOCK_SLACK_MS = 5 * 60_000;
+/** Whether the object at the key of `row`'s content is what the client with its ticket sent, and not what was there or somebody else stored. */
+const sentFor = (row: FileRow, head: R2Object): boolean => head.customMetadata?.["ember-written"] === undefined && head.uploaded.getTime() >= row.createdAt - CLOCK_SLACK_MS;
 
 const checksumHex = (head: R2Object): string | null => {
   const c = head.checksums?.sha256;
@@ -257,6 +267,9 @@ export async function confirmUpload(bucket: R2Bucket, rpc: FileRpc, shard: strin
   return again.ok && again.value.state === "ready" ? { ok: true, file: metaOf(again.value) } : r;
 }
 
+/** A ready file whose object is gone. (Not `not_uploaded`, which another confirmation may have made untrue meanwhile.) */
+const OBJECT_LOST = "object_lost";
+
 const notPending = (r: FileRow): ConfirmResult => ({ ok: false, status: 409, code: "upload_failed", message: `upload ${r.id} is ${r.state}` });
 
 /** Whether the object at a content-addressed key is that content, as far as R2 knows (one written without a checksum is taken at its key's word). */
@@ -281,16 +294,19 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
       await ensureObject(bucket, row.key, async () => {
         const src = await bucket.get(tmp);
         if (!src) throw new Error(`the upload ${tmp} disappeared before ${row.key} could be written again`);
-        await bucket.put(row.key, src.body, { httpMetadata: src.httpMetadata ?? {}, ...(row.sha256 ? { sha256: row.sha256 } : {}) });
+        await bucket.put(row.key, src.body, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: src.httpMetadata ?? {}, ...(row.sha256 ? { sha256: row.sha256 } : {}) });
       });
       await bucket.delete(tmp);
+    } else if (!(await bucket.head(row.key))) {
+      // (A restore to a time before the file was collected leaves such a row. An upload without the ticket's `sha256` brings the object back.)
+      return { ok: false, status: 409, code: OBJECT_LOST, message: `the bytes of file ${id} are not stored any more: upload them again` };
     }
     return { ok: true, file: metaOf(row) };
   }
   if (row.state !== "pending") return notPending(row);
   const head = await bucket.head(row.key);
-  if (!head) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
   const kind = parseFileKey(row.key)?.kind;
+  if (!head || (kind === "f" && !sentFor(row, head))) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
   const reject = async (code: string, message: string): Promise<ConfirmResult> => {
     // A `t/` object is this upload's alone. An `f/` one is of every file with that content: only the shard can tell that no
     // row names it, so its GC deletes it (`gcBegin`; `fileFail` makes this row due at once).
@@ -298,12 +314,15 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
     await rpc.fileFail(shard, id);
     return { ok: false, status: 400, code, message };
   };
-  if (row.size !== null && head.size !== row.size) return reject("size_mismatch", `uploaded ${head.size} bytes, expected ${row.size}`);
+  const badSize = (size: number) => (row.size !== null && size !== row.size ? reject("size_mismatch", `uploaded ${size} bytes, expected ${row.size}`) : null);
+  const bad = badSize(head.size);
+  if (bad) return bad;
   const contentType = head.httpMetadata?.contentType ? { contentType: head.httpMetadata.contentType } : {};
   if (kind === "f") {
-    const sha = checksumHex(head) ?? (await hashObject(bucket, row.key));
-    if (sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
-    const r = await rpc.fileReady(shard, id, { size: head.size, etag: head.etag, ...contentType });
+    const own = checksumHex(head);
+    const is = own ? { sha: own, size: head.size } : await hashObject(bucket, row.key);
+    if (is?.sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
+    const r = await rpc.fileReady(shard, id, { size: is.size, etag: head.etag, ...contentType });
     if (!r.ok) return { ok: false, status: 503, code: r.code, message: r.message };
     return r.value.state === "ready" ? { ok: true, file: metaOf(r.value) } : notPending(r.value);
   }
@@ -320,21 +339,28 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
       sha = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
     }
   }
-  sha ??= await hashObject(bucket, row.key);
+  sha ??= (await hashObject(bucket, row.key))?.sha ?? null;
   if (!sha) return { ok: false, status: 409, code: "not_uploaded", message: "the object has not been uploaded yet" };
   if (row.sha256 && sha !== row.sha256) return reject("checksum_mismatch", "the uploaded content does not match its sha256");
   const final = fileKey(shard, sha);
   let target = await bucket.head(final);
   const wrote = !holds(target, sha);
   if (wrote) {
-    if (bytes) target = await bucket.put(final, bytes, { httpMetadata: head.httpMetadata ?? {}, sha256: sha });
+    if (bytes) target = await bucket.put(final, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
     else {
       const src = await bucket.get(row.key);
       if (!src) return { ok: false, status: 409, code: "not_uploaded", message: "the object disappeared" };
-      target = await bucket.put(final, src.body, { httpMetadata: head.httpMetadata ?? {}, sha256: sha });
+      target = await bucket.put(final, src.body, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
     }
   }
-  const r = await rpc.fileReady(shard, id, { size: head.size, etag: target?.etag ?? head.etag, sha256: sha, key: final, ...contentType });
+  // The size of the bytes that have this hash. (Those that `head` saw may have been replaced before they were read: a URL can be used more than once.)
+  const size = target?.size ?? bytes?.byteLength ?? head.size;
+  const wrong = badSize(size);
+  if (wrong) {
+    if (wrote) await dropUnreferenced(rpc, bucket, shard, final);
+    return wrong;
+  }
+  const r = await rpc.fileReady(shard, id, { size, etag: target?.etag ?? head.etag, sha256: sha, key: final, ...contentType });
   if (!r.ok) return { ok: false, status: 503, code: r.code, message: r.message };
   if (r.value.state !== "ready") {
     // The upload ended meanwhile (an abort): its row does not name the copy made above.
@@ -346,12 +372,12 @@ async function confirmOnce(bucket: R2Bucket, rpc: FileRpc, shard: string, id: st
   // Also when this call wrote `final` itself: a deleter that decided before the put (see `store`) may have removed it.
   await ensureObject(bucket, final, async () => {
     if (bytes) {
-      await bucket.put(final, bytes, { httpMetadata: head.httpMetadata ?? {}, sha256: sha });
+      await bucket.put(final, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
       return;
     }
     const src = await bucket.get(row.key);
     if (!src) throw new Error(`the upload ${row.key} disappeared before ${final} could be written again`);
-    await bucket.put(final, src.body, { httpMetadata: head.httpMetadata ?? {}, sha256: sha });
+    await bucket.put(final, src.body, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: head.httpMetadata ?? {}, sha256: sha });
   });
   await bucket.delete(row.key);
   return { ok: true, file: metaOf(r.value) };
@@ -506,11 +532,10 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
       if (row.multipart) return fail(400, "bad_request", "this upload is multipart");
       const len = request.headers.get("content-length");
       if (row.size !== null && len !== null && Number(len) !== row.size) return fail(400, "size_mismatch", `content-length ${len}, expected ${row.size}`);
-      const direct = parseFileKey(row.key)?.kind === "f";
       try {
         const obj = await bucket.put(row.key, request.body, {
           httpMetadata: { contentType: row.contentType ?? request.headers.get("content-type") ?? "application/octet-stream" },
-          ...(direct && row.sha256 ? { sha256: row.sha256 } : {}),
+          ...(row.sha256 ? { sha256: row.sha256 } : {}),
         });
         return json({ ok: true, etag: obj?.etag ?? null }, 200, obj ? { etag: obj.httpEtag } : {});
       } catch (e) {
@@ -816,7 +841,7 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       const key = fileKey(shard, sha);
       const contentType = opts?.contentType ?? (data instanceof Blob && data.type ? data.type : null);
       const b = bucket();
-      const put = () => b.put(key, bytes, { httpMetadata: { contentType: contentType ?? "application/octet-stream" }, sha256: sha });
+      const put = () => b.put(key, bytes, { customMetadata: WRITTEN_BY_EMBER, httpMetadata: { contentType: contentType ?? "application/octet-stream" }, sha256: sha });
       let head = await b.head(key);
       const wrote = !holds(head, sha);
       const there = head?.httpMetadata?.contentType;

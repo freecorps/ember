@@ -37,7 +37,8 @@ export const convexSigner: FileSigner = {
 /** The URLs of `v.blob()` bodies. */
 export const testBlobUrls = blobUrls({ secret: SECRET, base: STORAGE_ORIGIN + BASE_PATH });
 
-type Blob_ = { bytes: Uint8Array; contentType: string };
+/** `sent`: by the client with the ticket for its key (as `WRITTEN_BY_EMBER` of the runtime, the other way round). */
+type Blob_ = { bytes: Uint8Array; contentType: string; sent?: true };
 
 /** The harness's bucket: object key → bytes (shared by every shard, as one R2 bucket; keys carry the shard). */
 export class MemoryBucket {
@@ -89,7 +90,7 @@ export function memoryStorage(opts: {
   /** Told of each object `store` puts in the bucket. */
   added?: (key: string) => void;
 }): ActionStorage {
-  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: opts.rules.signer, fileIds: opts.rules.fileIds, deleteInUse: opts.rules.deleteInUse, onDelete: (_id, found) => found !== "unnamed" && opts.rules.told("deleteInUse") });
+  const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: opts.rules.signer, fileIds: opts.rules.fileIds, deleteInUse: opts.rules.deleteInUse, ...(opts.rules.knownUploads ? { knownUploads: opts.rules.knownUploads } : {}), onDelete: (_id, found) => found !== "unnamed" && opts.rules.told("deleteInUse") });
   const tx = <T>(fn: (f: FileStore) => T): T => {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
@@ -272,7 +273,7 @@ export async function serveStorage(
     // As R2's put with `sha256`: a body that does not match is refused before the write, so it never replaces the
     // object the declared hash names (shared by content with files already ready).
     if (t.row.sha256 && (await sha256Hex(bytes)) !== t.row.sha256) return fail(400, "checksum_mismatch", "the uploaded content does not match its sha256");
-    o.bucket.objects.set(t.row.key, { bytes, contentType: t.row.contentType ?? request.headers.get("content-type") ?? "application/octet-stream" });
+    o.bucket.objects.set(t.row.key, { bytes, contentType: t.row.contentType ?? request.headers.get("content-type") ?? "application/octet-stream", sent: true });
     return json({ ok: true, etag: null });
   }
 
@@ -293,7 +294,7 @@ export async function serveStorage(
     if (t.row.state === "ready") return json({ ok: true, file: fileMetadata(t.row) });
     if (t.row.state !== "pending") return fail(409, "upload_failed", `upload ${id} is ${t.row.state}`);
     const obj = o.bucket.objects.get(t.row.key);
-    if (!obj) return fail(409, "not_uploaded", "the object has not been uploaded yet");
+    if (!obj?.sent) return fail(409, "not_uploaded", "the object has not been uploaded yet");
     const sha = await sha256Hex(obj.bytes);
     const key = fileKey(shard, sha);
     const refused = (code: string, message: string) => {
@@ -306,7 +307,7 @@ export async function serveStorage(
     if (t.row.size !== null && obj.bytes.byteLength !== t.row.size) return refused("size_mismatch", `uploaded ${obj.bytes.byteLength} bytes, expected ${t.row.size}`);
     if (t.row.sha256 && sha !== t.row.sha256) return refused("checksum_mismatch", "the uploaded content does not match its sha256");
     if (key !== t.row.key) {
-      if (!o.bucket.objects.has(key)) o.bucket.objects.set(key, obj);
+      if (!o.bucket.objects.has(key)) o.bucket.objects.set(key, { bytes: obj.bytes, contentType: obj.contentType });
       o.bucket.objects.delete(t.row.key);
     }
     const ready = t.driver.transaction(() => t.files.markReady(id, { size: obj.bytes.byteLength, etag: null, sha256: sha, key, contentType: obj.contentType }, o.now()));

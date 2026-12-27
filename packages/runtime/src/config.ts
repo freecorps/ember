@@ -538,9 +538,9 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
 }
 
 /** What `defineApp({ storage })` says of files. (An app defined by an older @freecorps/ember-server has no `storage`.) */
-export function fileRulesOf(cfg: Pick<EmberConfig, "app">): Pick<FileStoreOptions, "fileIds" | "unreferenced" | "deleteInUse"> {
-  const { fileIds, unreferenced, deleteInUse } = (cfg.app as { storage?: Pick<FileStoreOptions, "fileIds" | "unreferenced" | "deleteInUse"> } | undefined)?.storage ?? {};
-  return { ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}), ...(deleteInUse ? { deleteInUse } : {}) };
+export function fileRulesOf(cfg: Pick<EmberConfig, "app">): Pick<FileStoreOptions, "fileIds" | "unreferenced" | "deleteInUse" | "knownUploads"> {
+  const { fileIds, unreferenced, deleteInUse, knownUploads } = (cfg.app as { storage?: Pick<FileStoreOptions, "fileIds" | "unreferenced" | "deleteInUse" | "knownUploads"> } | undefined)?.storage ?? {};
+  return { ...(fileIds ? { fileIds } : {}), ...(unreferenced ? { unreferenced } : {}), ...(deleteInUse ? { deleteInUse } : {}), ...(knownUploads ? { knownUploads } : {}) };
 }
 
 /** A Worker variable as a number. An empty one is none: `Number("")` is 0. */

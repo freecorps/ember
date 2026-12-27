@@ -1213,7 +1213,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           msg.ack();
         } catch (e) {
           console.error(`ember: R2 event for ${msg.body.object.key} failed: ${(e as Error).message}`);
-          msg.retry();
+          // (Five times, over some minutes: a shard that refuses now may be repaired by the next deploy.)
+          msg.retry({ delaySeconds: Math.min(300, 10 * 2 ** Math.min(6, msg.attempts - 1)) });
         }
         return;
       }

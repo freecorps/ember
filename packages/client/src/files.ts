@@ -206,6 +206,13 @@ export class ClientFiles implements FilesApi {
     const auth = { shard, storageId: ticket.storageId, token: ticket.token };
 
     if (ticket.exists) {
+      try {
+        await post("/api/storage/confirm", auth);
+      } catch (e) {
+        // The shard has the file and R2 has lost its bytes (after a restore, say). Without the hash the upload is one like any other, and brings them back.
+        if ((e as Partial<EmberError> | null)?.code !== "object_lost") throw e;
+        return this.upload(data, { ...opts, args, sha256: false });
+      }
       progress(size);
       return { storageId: ticket.storageId, sha256, size, contentType, state: "ready" };
     }

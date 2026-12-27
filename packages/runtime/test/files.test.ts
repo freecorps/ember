@@ -80,9 +80,12 @@ describe("files: single upload (proxy mode), confirm, download", () => {
     const secret = await mutate(shard, "files:add", { title: "secret cat", file: ticket.storageId });
     expect(await query(shard, "files:url", { id: secret })).toBeNull();
 
-    // Same content again: the ticket says it already exists.
-    const again = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length })) as UploadTicket;
-    expect(again).toMatchObject({ storageId: ticket.storageId, exists: true });
+    // Same content again: an upload like any other, and one object.
+    const again = await uploadSingle(shard, data);
+    expect(again.put.status).toBe(200);
+    expect(await (await confirm(shard, again.ticket)).json()).toMatchObject({ file: { storageId: again.ticket.storageId, state: "ready", size: data.length, sha256: await sha(data) } });
+    expect(await env.EMBER_FILES.head(tmpKey(shard, again.ticket.storageId))).toBeNull();
+    expect((await env.EMBER_FILES.list({ prefix: fileKey(shard, "") })).objects).toHaveLength(1);
   });
 
   it("rejects wrong tokens, wrong sizes, wrong content, and confirm before upload", async () => {
@@ -133,6 +136,8 @@ describe("files: several files of one object", () => {
     const data = enc.encode(`one content, ${how}`);
     const key = fileKey(shard, await sha(data));
     const other = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length + 1 })) as UploadTicket;
+    // What its PUT to R2 leaves (the proxy's refuses that size).
+    await env.EMBER_FILES.put(key, data, { sha256: await sha(data) });
     const id = await storage(shard).store(data, { contentType: PNG });
     await mutate(shard, "files:add", { title: "kept", file: id });
     if (how === "event") await event(key);
@@ -175,7 +180,7 @@ describe("files: several files of one object", () => {
     const shard = "org:owned";
     const stub = shardStub(shard);
     try {
-      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }) } as never);
+      setEmberConfig({ ...config, app: defineApp({ storage: { unreferenced: "keep", fileIds: "unique", knownUploads: "skip" } }) } as never);
       const kept = await storage(shard).store(enc.encode("the app's"));
       const own = await storage(shard).store(enc.encode("a component's"), { collect: "unused" });
       const ticket = await storage(shard).generateUploadUrl({ sha256: await sha(enc.encode("a component's")), collect: "abandoned" });
@@ -479,7 +484,7 @@ describe("files: several files of one object", () => {
       await expect.poll(() => query(shard, "files:meta", { id })).toBeNull();
     };
     try {
-      setEmberConfig({ ...config, app: defineApp({ storage: { fileIds: "unique" } }) } as never);
+      setEmberConfig({ ...config, app: defineApp({ storage: { fileIds: "unique", knownUploads: "skip" } }) } as never);
       const data = enc.encode("one logo of two companies");
       const key = fileKey(shard, await sha(data));
       const [a, b] = [await storage(shard).store(data, { contentType: PNG }), await storage(shard).store(data)];
@@ -853,7 +858,118 @@ describe("files: multipart create with the first part URLs", () => {
   });
 });
 
+describe("files: what a confirmation goes by", () => {
+  const storage = (shard: string) => actionStorage(env as never, shard, () => shardStub(shard) as unknown as FileRpc);
+  const rpc = (shard: string) => shardStub(shard) as unknown as FileRpc;
+  const file = async (r: Response) => (await r.json()) as { file?: Record<string, unknown>; error?: { code: string } };
+
+  it("a ticket is confirmed by what its client sent: not by what a file of the shard has, nor by what another stores afterwards", async () => {
+    const shard = "org:sent";
+    const data = enc.encode("the bytes that one member has");
+    const at = fileKey(shard, await sha(data));
+    // Before: the content is nowhere yet, and its ticket is for the content's own key.
+    const early = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length })) as UploadTicket;
+    const id = await storage(shard).store(data);
+    await mutate(shard, "files:add", { title: "theirs", file: id });
+    const late = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length })) as UploadTicket;
+    expect(late.exists).toBeUndefined();
+    for (const t of [early, late]) {
+      expect(await file(await confirm(shard, t))).toMatchObject({ error: { code: "not_uploaded" } });
+      expect(await query(shard, "files:meta", { id: t.storageId })).toMatchObject({ state: "pending" });
+    }
+    // Sent, both are files, of the one object.
+    for (const t of [early, late]) {
+      expect((await SELF.fetch(abs(t.url!), { method: "PUT", headers: t.headers ?? {}, body: data })).status).toBe(200);
+      expect(await file(await confirm(shard, t))).toMatchObject({ file: { state: "ready", storageId: t.storageId } });
+    }
+    expect((await env.EMBER_FILES.list({ prefix: at })).objects).toHaveLength(1);
+  });
+
+  it("nor by an object that lay there before the ticket", async () => {
+    const shard = "org:sent-before";
+    const data = enc.encode("left in the bucket");
+    const key = fileKey(shard, await sha(data));
+    await env.EMBER_FILES.put(key, data, { sha256: await sha(data) });
+    const t = (await mutate(shard, "files:generate", { sha256: await sha(data) })) as UploadTicket;
+    // (The ticket is of an hour after it, as far as the shard's clock goes.)
+    await runInDurableObject(shardStub(shard), (_i: Shard, state) => void state.storage.sql.exec(`UPDATE "_files" SET "created_at" = "created_at" + 3600000`));
+    expect(await file(await confirm(shard, t))).toMatchObject({ error: { code: "not_uploaded" } });
+  });
+
+  it("the same content uploaded again brings back an object that is gone (a restore to before its collection)", async () => {
+    const shard = "org:lost";
+    const data = enc.encode("a photo that a restore brings back without its bytes");
+    const key = fileKey(shard, await sha(data));
+    const id = await storage(shard).store(data, { contentType: "image/png" });
+    await mutate(shard, "files:add", { title: "photo", file: id });
+    await env.EMBER_FILES.delete(key);
+    const { ticket } = await uploadSingle(shard, data);
+    expect((await confirm(shard, ticket)).status).toBe(200);
+    expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
+    // The confirmation of a ticket that says `exists` says when the object is not there.
+    await env.EMBER_FILES.delete(key);
+    expect(await file(await confirm(shard, ticket))).toMatchObject({ error: { code: "object_lost" } });
+  });
+
+  it("the size is that of the bytes that were hashed, and the declared one is held against it", async () => {
+    const shard = "org:size";
+    const large = new Uint8Array(100_000);
+    /** An upload whose ten bytes are replaced once the confirmation has looked at them. */
+    const replaced = async (size?: number) => {
+      const t = (await mutate(shard, "files:generate", size === undefined ? {} : { size })) as UploadTicket;
+      const tmp = tmpKey(shard, t.storageId);
+      await env.EMBER_FILES.put(tmp, enc.encode("ten bytes!"));
+      let once = true;
+      const bucket = new Proxy(env.EMBER_FILES, {
+        get(b, p) {
+          const f = (b as unknown as Record<PropertyKey, unknown>)[p];
+          if (p !== "head") return typeof f === "function" ? (f as (...a: unknown[]) => unknown).bind(b) : f;
+          return async (k: string) => {
+            const h = await b.head(k);
+            if (k === tmp && once) (once = false), await b.put(tmp, large);
+            return h;
+          };
+        },
+      });
+      return confirmUpload(bucket, rpc(shard), shard, t.storageId, t.token);
+    };
+    expect(await replaced(10)).toMatchObject({ ok: false, code: "size_mismatch" });
+    expect(await env.EMBER_FILES.head(fileKey(shard, await sha(large)))).toBeNull();
+    expect(await replaced()).toMatchObject({ ok: true, file: { size: 100_000, sha256: await sha(large) } });
+  });
+});
+
 describe("files: R2 event notifications (queue)", () => {
+  it("an event for a shard that cannot answer comes back later, and then confirms the upload", async () => {
+    const shard = "org:files5-refused";
+    const stub = shardStub(shard);
+    const t = (await mutate(shard, "files:generate", {})) as UploadTicket;
+    const key = tmpKey(shard, t.storageId);
+    await env.EMBER_FILES.put(key, enc.encode("sent, and the client is gone"));
+    // (A message is what the next schema cannot take.)
+    await mutate(shard, "messages:send", { channel: "c", body: "b" });
+    const deliver = async () => {
+      const out: unknown[] = [];
+      const ctx = createExecutionContext();
+      const body: R2EventMessage = { account: "a", bucket: "b", action: "PutObject", object: { key } };
+      await worker.queue({ queue: "ember-test-files", messages: [{ id: "1", timestamp: new Date(), attempts: 2, body, ack: () => out.push("ack"), retry: (o?: { delaySeconds?: number }) => out.push(o?.delaySeconds) }], ackAll() {}, retryAll() {} } as never, env as never, ctx);
+      await waitOnExecutionContext(ctx);
+      return out;
+    };
+    try {
+      setEmberConfig({ ...config, schema: schemaRefused } as never);
+      await evictDurableObject(stub);
+      expect(await deliver()).toEqual([20]);
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+      expect(await deliver()).toEqual(["ack"]);
+      expect(await query(shard, "files:meta", { id: t.storageId })).toMatchObject({ state: "ready" });
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
+  });
+
   it("an object-create event confirms the pending upload (presigned uploads never touch the Worker)", async () => {
     const shard = "org:files5";
     const data = enc.encode("uploaded straight to R2");

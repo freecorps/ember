@@ -103,12 +103,32 @@ describe("client.files.upload", () => {
     client.close();
   });
 
-  it("existing content: nothing is uploaded", async () => {
+  it("existing content: nothing is uploaded, and the confirmation says whether it is there", async () => {
     const { client } = setup(() => ({ exists: true }));
     const s = storageFetch();
     const out = await client.files.upload(new Uint8Array([1]), { fetch: s.fetchImpl });
-    expect(s.calls).toEqual([]);
+    expect(s.calls.map((c) => c.url)).toEqual(["https://ember.test/api/storage/confirm"]);
     expect(out).toMatchObject({ storageId: "_storage_01J9Z3AAAAAAAAAAAAAAAAAAAA", state: "ready" });
+    client.close();
+  });
+
+  it("existing content whose bytes are gone is uploaded without its hash; any other refusal is the caller's", async () => {
+    const { client, seen } = setup((args: { sha256?: string }) => (args.sha256 ? { exists: true } : { url: "https://r2.test/put", method: "PUT", headers: {} }));
+    const s = storageFetch();
+    const refusing = (code: string) => {
+      let first = true;
+      return (async (url: string, init: RequestInit) => {
+        if (!first || !String(url).endsWith("/confirm")) return s.fetchImpl(url, init);
+        first = false;
+        return new Response(JSON.stringify({ ok: false, error: { code, message: "no" } }), { status: 409 });
+      }) as unknown as typeof fetch;
+    };
+    const args = { folder: "f" };
+    const out = await client.files.upload(new Uint8Array([1, 2]), { fetch: refusing("object_lost"), args });
+    expect(out.state).toBe("ready");
+    expect(seen.map((x) => [x.folder, x.size, typeof x.sha256])).toEqual([["f", 2, "string"], ["f", 2, "undefined"]]);
+    expect(s.calls.map((c) => c.url)).toEqual(["https://r2.test/put", "https://ember.test/api/storage/confirm"]);
+    await expect(client.files.upload(new Uint8Array([1, 2]), { fetch: refusing("StorageError"), args })).rejects.toMatchObject({ code: "StorageError" });
     client.close();
   });
 

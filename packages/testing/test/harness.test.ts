@@ -226,13 +226,27 @@ describe("ctx.storage in actions and HTTP actions", () => {
 
   it("the same bytes again: an id for each where the app says so, in mutations too, and never the type of another file", async () => {
     for (const fileIds of ["unique", "shared"] as const) {
-      using t = emberTest({ schema, modules: { files }, app: defineApp({ storage: { fileIds } }) });
+      using t = emberTest({ schema, modules: { files }, app: defineApp({ storage: { fileIds, knownUploads: "skip" } }) });
       const first = await t.action(api.files.store, { text: "same", contentType: "image/png" });
       const { sha256 } = (await t.action(api.files.meta, { id: first }))!;
       const ids = [await t.action(api.files.store, { text: "same" }), await t.mutation(api.files.ticket, { sha256: sha256! })];
       expect(new Set([first, ...ids]).size).toBe(fileIds === "unique" ? 3 : 1);
       for (const id of ids) expect(await t.action(api.files.meta, { id })).toMatchObject({ state: "ready", contentType: fileIds === "unique" ? "application/octet-stream" : "image/png" });
     }
+  });
+
+  it("a ticket for bytes that are there asks for them all the same, and the upload is a file of its own", async () => {
+    using t = emberTest({ schema, modules: { files } });
+    const first = await t.action(api.files.store, { text: "ok" });
+    const ticket = await t.action(api.files.uploadHashed, { size: 2, sha256: await sha256("ok") });
+    expect(ticket).not.toHaveProperty("exists");
+    const confirm = () => t.fetch("/api/storage/confirm", { method: "POST", body: JSON.stringify({ shard: ticket.shard, storageId: ticket.storageId, token: ticket.token }) });
+    // Nobody has sent them yet: that they are there is no answer.
+    expect([(await confirm()).status, (await t.action(api.files.meta, { id: ticket.storageId }))?.state]).toEqual([409, "pending"]);
+    expect((await t.fetch(ticket.url!, { method: "PUT", body: "ok", headers: ticket.headers! })).status).toBe(200);
+    expect((await confirm()).status).toBe(200);
+    expect(ticket.storageId).not.toBe(first);
+    for (const id of [first, ticket.storageId]) expect(await t.action(api.files.read, { id })).toMatchObject({ text: "ok" });
   });
 
   it("a test that starts at 0: a stored file is there until it is deleted", async () => {
@@ -307,17 +321,17 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect(await t.action(api.files.read, { id: first.storageId })).toMatchObject({ text: "ok" });
   });
 
-  it("an upload that is refused leaves the object that another file uses, and takes its own", async () => {
+  it("an upload that was not sent is not taken for the object that another file uses, whatever size it declares", async () => {
     using t = emberTest({ schema, modules: { files } });
-    const refused = async (size: number) => {
+    const declared = async (size: number) => {
       const tk = await t.action(api.files.uploadHashed, { size, sha256: await sha256("ok") });
       return { tk, confirm: () => t.fetch("/api/storage/confirm", { method: "POST", body: JSON.stringify({ shard: tk.shard, storageId: tk.storageId, token: tk.token }) }) };
     };
-    const other = await refused(3);
+    const other = await declared(3);
     const id = await t.action(api.files.store, { text: "ok" });
     const answer = await other.confirm();
-    expect([answer.status, await answer.json()]).toMatchObject([400, { error: { code: "size_mismatch" } }]);
-    expect(await t.action(api.files.meta, { id: other.tk.storageId })).toBeNull();
+    expect([answer.status, await answer.json()]).toMatchObject([409, { error: { code: "not_uploaded" } }]);
+    expect(await t.action(api.files.meta, { id: other.tk.storageId })).toMatchObject({ state: "pending" });
     expect(await t.action(api.files.read, { id })).toMatchObject({ text: "ok" });
     await t.action(api.files.remove, { id });
     expect(await t.action(api.files.read, { id })).toBeNull();
