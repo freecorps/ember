@@ -12,7 +12,7 @@
 //   ↔ { ember: "offline/1", k: "batch", m: [msg, ...] }              several of the above, in order (feature "batch")
 //
 // Operations: load (+ the server's `sync` specs and `features`), getClientId, setClientId, loadPending, putPending,
-// removePending, applyPatch, applyDiff, runQueryLocally, setIdentity, flush, clear, close, watch / unwatch.
+// removePending, hasPending, applyPatch, applyDiff, runQueryLocally, setIdentity, flush, clear, close, watch / unwatch.
 //
 // Diffs (feature "diff", in `load`'s answer and in `leader.f`): a value crosses the boundary once per query; after
 // that `applyDiff [update without value, diff, baseSeq, seq]` carries a `RowDiff`/`ValueDiff` against the last value
@@ -83,6 +83,7 @@ type Op =
   | "loadPending"
   | "putPending"
   | "removePending"
+  | "hasPending"
   | "applyPatch"
   | "applyDiff"
   | "runQueryLocally"
@@ -154,6 +155,8 @@ export async function invoke(s: ServableStorage, op: Op, a: unknown[]): Promise<
       return void (await s.persistPending.put(a[0] as PendingMutationRecord));
     case "removePending":
       return void (await s.persistPending.remove(a[0] as string));
+    case "hasPending":
+      return (await s.persistPending.has?.(a[0] as string[])) ?? a[0];
     case "applyPatch":
       return void (await s.applyPatch(a[0] as QueryUpdate));
     case "runQueryLocally":
@@ -452,6 +455,8 @@ export class RemoteStorage implements StorageAdapter {
       load: () => this.call("loadPending") as Promise<PendingMutationRecord[]>,
       put: (r) => this.call("putPending", r) as Promise<void>,
       remove: (mid) => this.call("removePending", mid) as Promise<void>,
+      // (A server from before 0.12 does not know it, and answers an error: the client sends them.)
+      has: (mids) => this.call("hasPending", mids) as Promise<string[]>,
     };
   }
 

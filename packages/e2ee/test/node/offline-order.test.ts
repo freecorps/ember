@@ -81,7 +81,7 @@ const edits = async (...epochs: (1 | 2)[]) => {
       }),
     },
   });
-  const boot = async (open: boolean, o: { put?: (r: Rec) => void; load?: () => unknown; send?: () => void; dead?: () => boolean; result?: (r: PendingMutationRecord, x: Result) => Result; plugin?: ClientPlugin } = {}) => {
+  const boot = async (open: boolean, o: { has?: true; put?: (r: Rec) => void; load?: () => unknown; send?: () => void; dead?: () => boolean; result?: (r: PendingMutationRecord, x: Result) => Result; plugin?: ClientPlugin } = {}) => {
     const e2ee = e2eeClient({ manifest });
     if (open) unlock(e2ee);
     const told: unknown[] = [];
@@ -103,6 +103,7 @@ const edits = async (...epochs: (1 | 2)[]) => {
         alive();
         await p.remove(mid);
       },
+      ...(o.has && { has: (mids: readonly string[]) => mids.filter((mid) => disk.has(mid)) }),
     };
     const onRefused = (r: PendingMutationRecord, e: unknown, opened?: { args: Record<string, unknown> }) => {
       const { code, data } = e as { code: string; data?: { reason?: string } };
@@ -588,5 +589,18 @@ it("the newer edit is sent again after a reconnect, and then refused: the older 
   await until(() => b.told.length === 1);
   await settle();
   expect([await mine, b.told, t.ran, t.left()]).toEqual([false, [["m1", true]], ["e1"], []]);
+  b.c.close();
+});
+
+it("another tab settles the newer edit before this one sends anything: the older one is stale, and is given to the app", async () => {
+  const t = await edits(1, 2);
+  t.s.refuseConnections = 1e6;
+  const b = await t.boot(false, { has: true });
+  b.open();
+  t.store(t.made[0]!);
+  t.s.refuseConnections = 0;
+  await until(() => b.told.length === 1);
+  await settle();
+  expect([t.ran, b.told, t.left()]).toEqual([[], [given("m1", 1)], []]);
   b.c.close();
 });

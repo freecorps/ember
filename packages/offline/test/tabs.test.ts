@@ -93,6 +93,28 @@ describe("tabs: one leader writes, followers go through it", () => {
     await expect(b.t.runQueryLocally(req("messages:list", { channel: 1 }))).rejects.toThrow(/channel/);
   });
 
+  it("asked which queued mutations are still there, a follower hears the leader's storage", async () => {
+    const w = world();
+    const store = (): ServableStorage => {
+      const s = w.store();
+      const { persistPending } = s;
+      return Object.assign(s, { persistPending: { ...persistPending, has: async (mids: readonly string[]) => { const all = await persistPending.load(); return mids.filter((m) => all.some((r) => r.mid === m)); } } });
+    };
+    const a = w.tab("A", store);
+    await until(() => a.t.role === "leader");
+    const b = w.tab("B", store);
+    await until(() => b.t.role === "follower");
+    for (const mid of ["m1", "m2"]) await b.t.persistPending.put({ mid, shard: SHARD, fn: "messages:send", args: {}, createdAt: 1 });
+    await a.t.persistPending.remove("m1");
+    for (const x of [a, b]) expect(await x.t.persistPending.has!(["m1", "m2"])).toEqual(["m2"]);
+  });
+
+  it("nothing is said to be gone by a storage that cannot say", async () => {
+    const w = world();
+    const a = w.tab("A");
+    expect(await a.t.persistPending.has!(["m1", "m2"])).toEqual(["m1", "m2"]);
+  });
+
   it("streams watched local results to followers when any tab writes", async () => {
     const w = world();
     const a = w.tab("A");

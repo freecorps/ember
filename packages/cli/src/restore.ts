@@ -148,7 +148,15 @@ export interface RestoreResult {
   version: number;
   epoch: string;
   schemaVersion: string | null;
+  /** The shard's copies of `auth:*` rows: `waiting` when the sources had not sent them again yet. Absent: none, or an older runtime. */
+  copies?: "fresh" | "waiting";
 }
+
+/** Said of the shards whose copies of Better Auth's rows are still the bookmark's. */
+const copiesNote = (shards: string[]) =>
+  `warning: ${shards.join(", ")}: the copies of Better Auth's rows (auth:*) are still as they were at the bookmark, so a member removed since then can still be read there. ` +
+  "They come once Better Auth's object answers: until it takes the shard's ask, the shard asks again at its next start and every hour; from then on that object sends them, and tries again by itself. To ask again now: POST /api/_ember/replicas/resync " +
+  `${JSON.stringify({ shard: shards[0], source: "auth" })}; GET /api/_ember/replicas?source=auth&shard=${encodeURIComponent(shards[0]!)} shows the state`;
 
 async function admin<T>(o: RestoreClientOptions, method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
   const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), path), {
@@ -377,6 +385,8 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
     const out = await restoreShard(o, o.shard, r.bookmark, undefined, !!o.discardNewer);
     log(`restored ${o.shard} (version ${out.version}, schema ${out.schemaVersion?.slice(0, 12) ?? "-"})`);
     log(`  undo: ember restore --shard ${o.shard} --to ${out.undo} --yes`);
+    if (out.copies === "fresh") log("  its copies of Better Auth's rows (auth:*) are up to date again");
+    if (out.copies === "waiting") log(copiesNote([out.shard]));
     return [out];
   }
 
@@ -434,6 +444,8 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
     if (r.ok) log(`  restored ${r.shard}; undo: ember restore --shard ${r.shard} --to ${r.undo} --yes`);
     else log(`  FAILED ${r.shard}: ${r.error}`);
   }
+  const waiting = done.filter((r) => r.copies === "waiting").map((r) => r.shard);
+  if (waiting.length) log(copiesNote(waiting));
   if (o.project) {
     const dir = join(o.project.stateDir, "restores");
     mkdirSync(dir, { recursive: true });

@@ -174,6 +174,9 @@ export const copied = (): [role: unknown, value: unknown] => (deployed === copie
 const applied = async (i: Inst, shard: string, n: number, args: Record<string, unknown>) => expect(await i.mutation(shard, REPLICA_APPLY_FN, args, null, true)).toMatchObject({ ok: true, value: { applied: n } });
 const SHARED = "shared_01J00000000000000000000000";
 const sharedRow = (v: number) => ({ table: "shared", id: SHARED, doc: { _creationTime: 1, v } });
+/** A restore's end waits for the platform's bookmark, which stores what came before: longer than the hook takes to notice (`cutCheck`). */
+const storesWhatCame = (i: Inst, s: DurableObjectState) =>
+  void ((i as unknown as { ctx: { storage: { getCurrentBookmark(): Promise<string> } } }).ctx.storage.getCurrentBookmark = async () => (await s.storage.sync(), "bookmark-7"));
 /** What a target pulls (docs/design/replicated-snapshots.md §6.3): a snapshot, and the deltas after it. */
 const pull = (g: string, seq: number) => ({ source: "global:main", pull: { tl: [1, "n"], g, prev: seq, snapshot: { seq, rows: [sharedRow(seq)] }, rows: [{ seq: seq + 1, op: "upsert", ...sharedRow(seq + 1) }] } });
 /** Two files whose bytes have arrived. */
@@ -726,10 +729,17 @@ export const turns: Record<string, Turn> = {
   "a restore's end": {
     setup: async (i, s, shard) => {
       await mutate(i, shard, "t:add", { room: "a", n: 1 });
-      // The turn waits for the platform here, which stores what came before: longer than the hook takes to notice (`cutCheck`).
-      (i as unknown as { ctx: { storage: { getCurrentBookmark(): Promise<string> } } }).ctx.storage.getCurrentBookmark = async () => (await s.storage.sync(), "bookmark-7");
+      storesWhatCame(i, s);
     },
     run: (i, _s, shard) => i.restoreFinish(shard, { nonce: "n", instance: "the one before", rows: [{ id: 91, at: 1, bookmark: "b1", reason: "hourly" }], undo: "b2", bookmark: "b0", label: "test" }),
+  },
+  "a restore's end, of a shard with copies": {
+    from: copies1,
+    setup: async (i, s, shard) => {
+      await fillCopies(i, shard, "owner", 1);
+      storesWhatCame(i, s);
+    },
+    run: (i, _s, shard) => i.restoreFinish(shard, { nonce: "n", instance: "the one before", rows: [], undo: "b2", bookmark: "b0", label: "test" }),
   },
   "a registration in global:main": {
     as: "global:main",

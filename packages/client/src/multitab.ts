@@ -757,6 +757,17 @@ interface Member {
   end: number | null;
   /** Told `authExpired` for this token (once, as the shard does). */
   expiredTold: boolean;
+  /** How many `auth` it sent, and that number for the last mutation refused as `auth_expired` (-1: none). */
+  auths: number;
+  barred: number;
+  /**
+   * The mids of its mutations that the shard may still refuse, which a later one would then overtake: sent before the last
+   * `auth` of the shared socket (another tab's, maybe), or a resend that waits for the attempt before it. Until the shard
+   * has answered them, or a marker sent after them (`Group.asks`).
+   */
+  before: Set<MidSlot>;
+  /** Its mutations that wait for those (and its own markers: what they ask is about what came before them), in order. */
+  later: Attempt[];
   group: Group | null;
   /** Frames that came before the group's `ready` (handled once it comes). */
   waiting: string[] | null;
@@ -841,6 +852,12 @@ interface Shared {
   error: Record<string, unknown> | null;
 }
 
+/** A tab's `mut` (or marker), and its `Member.auths` when it came. */
+interface Attempt {
+  msg: Record<string, unknown>;
+  own: number;
+}
+
 /**
  * The attempts of one mid. The shard answers each `mut` it gets with one `mres`, which names the mid, not the attempt,
  * so only one is out at a time: its `mres` is that attempt's answer. (Order is not the reason: the shard handles one
@@ -852,7 +869,10 @@ interface MidSlot {
   /** Who sent the attempt out (null: that member left; its answer goes to no socket that is gone). */
   sender: Member | null;
   /** Attempts not sent yet: the frame, as the member sent it. */
-  queue: { m: Member; msg: Record<string, unknown> }[];
+  queue: (Attempt & { m: Member })[];
+  /** `Group.sends` when it went out, and its `Attempt.own`. */
+  n: number;
+  own: number;
 }
 
 /** One shared real socket. */
@@ -875,6 +895,12 @@ interface Group {
   byVid: Map<string, Member>;
   /** Mids with an attempt out on the shared socket (one at a time per mid: see {@link MidSlot}). */
   mids: Map<string, MidSlot>;
+  /** How many mutations went out on the shared socket. */
+  sends: number;
+  /** Markers with no answer yet, and `sends` when each went: once it is answered, the shard has handled those. */
+  asks: Map<string, number>;
+  /** A marker is due (`Member.before` has one since the last). */
+  ask: boolean;
   /** Shared queries by `fn` + canonical args, and by their qid on the shard. */
   shared: Map<string, Shared>;
   sharedByQid: Map<string, Shared>;
@@ -1030,7 +1056,7 @@ class Leader {
     const member = this.members.get(id);
     if (m.k === "open" && typeof m.url === "string") {
       if (!member) {
-        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, end: null, expiredTold: false, group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
+        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, end: null, expiredTold: false, auths: 0, barred: -1, before: new Set(), later: [], group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
         this.watchTab(m.from);
       }
       this.toTab(m.from, { e: E, k: "opened", vid: m.vid, lid: this.lid });
@@ -1284,6 +1310,8 @@ class Leader {
     g.expired = false;
     g.doubt = {};
     this.real(g, JSON.stringify({ t: "auth", token }));
+    this.holdBack(g);
+    this.ask(g);
     return true;
   }
 
@@ -1303,6 +1331,9 @@ class Leader {
       members: new Set(),
       byVid: new Map(),
       mids: new Map(),
+      sends: 0,
+      asks: new Map(),
+      ask: false,
       shared: new Map(),
       sharedByQid: new Map(),
       sharedSeq: 0,
@@ -1452,7 +1483,8 @@ class Leader {
           const qid = prefix(m.vid, msg.qid);
           // A tab's own question: what it asks is what the shard says from here on, never the answer to another's.
           if (msg.fn === MARKER) {
-            out.push({ ...msg, qid });
+            if (m.before.size) m.later.push({ msg: { ...msg, qid }, own: m.auths });
+            else out.push({ ...msg, qid });
             continue;
           }
           // Again on a qid it holds (an errored subscription re-run): out of what it held first.
@@ -1495,14 +1527,9 @@ class Leader {
           continue;
         }
         case "mut": {
-          // One attempt of a mid out at a time: a later one waits for the answer to the one out (see MidSlot).
-          const key = String(msg.mid);
-          const slot = g.mids.get(key);
-          if (slot) slot.queue.push({ m, msg });
-          else {
-            g.mids.set(key, { sender: m, queue: [] });
-            out.push(msg);
-          }
+          const a = { msg, own: m.auths };
+          if (m.before.size) m.later.push(a);
+          else this.mut(m, g, a, (f) => out.push(f), (f) => back.push(f));
           continue;
         }
         case "auth": {
@@ -1525,6 +1552,7 @@ class Leader {
           m.token = token;
           m.end = end;
           m.expiredTold = false;
+          m.auths++;
           // Member lists it missed while expired: the current one of each (the shard sends none when the shared socket
           // stays valid, and its client sees the channel joined and sends no `join`).
           for (const ch of m.stale) {
@@ -1538,6 +1566,7 @@ class Leader {
               this.endsAt(g, end);
               g.expired = false;
               g.doubt = {};
+              this.holdBack(g);
               out.push({ t: "auth", token });
             }
           }
@@ -1548,7 +1577,60 @@ class Leader {
       }
     }
     this.flush(g, out, array);
+    this.ask(g);
     this.answer(m, back, array);
+  }
+
+  /** An `auth` goes out: what was sent before it goes before what its tabs call from now on (`Member.before`). */
+  private holdBack(g: Group): void {
+    for (const s of g.mids.values()) if (s.sender) s.sender.before.add(s), (g.ask = true);
+  }
+
+  /** Asks the shard, if a tab's mutations wait, for a frame that it answers after it handled the ones sent so far. */
+  private ask(g: Group): void {
+    if (!g.ask) return;
+    g.ask = false;
+    const qid = `*${this.lid}.${(++g.sharedSeq).toString(36)}`;
+    g.asks.set(qid, g.sends);
+    this.real(g, JSON.stringify({ t: "sub", qid, fn: MARKER, args: {} }));
+  }
+
+  /** Its token ended, or one before it was refused: that one goes first, so the tab sends both again after its `auth`. */
+  private expiredFor(m: Member, a: Attempt): boolean {
+    return a.own <= m.barred || this.lapsed(m);
+  }
+
+  /** A `mut` of `m`, to the shard (`out`) or refused as on an expired socket (`back`). */
+  private mut(m: Member, g: Group, a: Attempt, out: (f: unknown) => void, back: (f: unknown) => void): void {
+    const { msg } = a;
+    if (this.expiredFor(m, a)) {
+      back({ t: "authExpired" });
+      back({ t: "mres", mid: msg.mid, ok: false, error: { code: "auth_expired", message: 'the token expired; send {t:"auth"} with a fresh one' } });
+      return;
+    }
+    // One attempt of a mid out at a time: a later one waits for the answer to the one out (see MidSlot).
+    const key = String(msg.mid);
+    const slot = g.mids.get(key);
+    if (slot) {
+      slot.queue.push({ m, ...a });
+      m.before.add(slot);
+      g.ask = true;
+    } else {
+      g.mids.set(key, { sender: m, queue: [], n: ++g.sends, own: a.own });
+      out(msg);
+    }
+  }
+
+  /** The mutations of the group's tabs that waited for one before them, in order. */
+  private sendLater(g: Group, to: (m: Member, msg: unknown) => void): void {
+    for (const m of g.members) {
+      while (m.later.length && !g.closed && !m.before.size) {
+        const a = m.later.shift()!;
+        const out = (f: unknown) => this.real(g, JSON.stringify(f));
+        if (a.msg.t === "mut") this.mut(m, g, a, out, (f) => to(m, f));
+        else out(a.msg);
+      }
+    }
   }
 
   /**
@@ -1810,6 +1892,13 @@ class Leader {
               if (msg.code === "auth_expired") expired(doubt.said!);
               continue;
             }
+            const n = g.asks.get(String(msg.qid));
+            if (n !== undefined) {
+              g.asks.delete(String(msg.qid));
+              for (const m of g.members) for (const s of m.before) if (s.n <= n) m.before.delete(s);
+              this.sendLater(g, to);
+              continue;
+            }
             const s = typeof msg.qid === "string" ? g.sharedByQid.get(msg.qid) : undefined;
             if (s) {
               this.errShared(g, s, msg, to);
@@ -1869,6 +1958,7 @@ class Leader {
         }
         case "mres":
           this.answered(g, msg, to);
+          this.sendLater(g, to);
           continue;
         case "authExpired":
           if (!g.doubt) expired(msg);
@@ -1893,6 +1983,7 @@ class Leader {
       else for (const x of list) this.sendTo(m, JSON.stringify(x));
     }
     if (solos.length) this.flush(g, solos, g.batch);
+    this.ask(g);
     if (g.ready) for (const m of [...g.members]) if (m.waiting && m.group === g) this.greet(m, g);
   }
 
@@ -1910,7 +2001,12 @@ class Leader {
     if (!slot) return;
     const sender = slot.sender;
     slot.sender = null;
-    if (sender) to(sender, msg);
+    if (sender) {
+      sender.before.delete(slot);
+      to(sender, msg);
+      // (What it sends after its next `auth` it holds back by itself.)
+      if (isObj(msg.error) && msg.error.code === "auth_expired" && msg.error.kind !== "app") sender.barred = Math.max(sender.barred, slot.own);
+    }
     let settle = !sender && msg.ok === true;
     for (;;) {
       const next = slot.queue.shift();
@@ -1919,18 +2015,21 @@ class Leader {
         return;
       }
       if (next.m.group !== g) continue;
+      next.m.before.delete(slot);
       if (settle) {
         settle = false;
         to(next.m, msg);
         continue;
       }
-      if (this.lapsed(next.m)) {
+      if (this.expiredFor(next.m, next)) {
         // As `handle` for a member whose own token expired meanwhile: refused before it reaches the shard.
         to(next.m, { t: "authExpired" });
         to(next.m, { t: "mres", mid: next.msg.mid, ok: false, error: { code: "auth_expired", message: 'the token expired; send {t:"auth"} with a fresh one' } });
         continue;
       }
       slot.sender = next.m;
+      slot.n = ++g.sends;
+      slot.own = next.own;
       this.real(g, JSON.stringify(next.msg));
       return;
     }

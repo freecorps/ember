@@ -604,6 +604,8 @@ export async function deleteEnvQueue(client: CfClient, q: QueueRow, worker: stri
   try {
     const c = await client.request<Consumer[]>("GET", `/queues/${q.queue_id}/consumers`);
     if (!c.success) return { deleted: false, reason: `its consumers could not be read (${c.errors.map((e) => e.message).join("; ") || c.status})` };
+    // (`null` may be an empty list there.)
+    if (c.result === undefined) return { deleted: false, reason: "its consumers could not be read (the answer has none)" };
     const foreign = (c.result ?? []).find((k) => consumerScript(k) !== worker);
     if (foreign) return { deleted: false, reason: `consumed by ${describeConsumer(foreign)}, not ${worker}` };
     const d = await client.request("DELETE", `/queues/${q.queue_id}`);

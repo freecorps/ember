@@ -6,7 +6,7 @@
 // Miniflare's R2): replicated-pull-shard.test.ts.
 import { runInDurableObject } from "cloudflare:test";
 import { coalesceReplicaRows, createEngine, readReplicaPull, readReplicaStatus, replicaApplyFunction, replicatedGroupOf, replicatedSnapshot, type Engine, type ReplicaPull, type ReplicaRow, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DoSqlDriver } from "../src/index.ts";
 import { encodeLine, encodeObject, HEAD_KEY, type DeltaRef, type Head, type HeadGroup, type ObjectLine, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
 import { cacheApiLayer, replicasCacheKeys, decide, HEAD_TTL_MS, HeadSource, Puller, STALENESS_MS, type HeadCacheLayer, type HeadRead, type Held, type PullApplyOutcome, type PullPlan } from "../src/replicated-pull.ts";
@@ -328,6 +328,176 @@ describe("one isolate's reads (review A)", () => {
     const [x, y] = await Promise.all([src.object(ref), src.object(ref)]);
     expect(x).toBe(y);
     expect(gets("snap/g2")).toBe(2);
+  });
+});
+
+describe("what an object of the isolate began and never ended (it was reset, §6.5)", () => {
+  // Fake timers: nothing here waits for the clock, nor is bounded by it. `gone` is a target whose object is reset as soon
+  // as its GET is out: no answer reaches it, and none of its timers fires.
+  const realTimeout = setTimeout;
+  /** Lets the real asynchronous work (inflating, hashing) end. */
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await new Promise<void>((r) => realTimeout(r, 0));
+  };
+  const until = async (what: string, done: () => boolean) => {
+    for (let i = 0; i < 500 && !done(); i++) await new Promise<void>((r) => realTimeout(r, 1));
+    expect(done(), what).toBe(true);
+  };
+  const pass = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    await flush();
+  };
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }));
+  afterEach(() => void vi.useRealTimers());
+
+  const S = 1_000;
+  /** Two groups with a snapshot each, over a bucket where the next GETs of a key can be held. */
+  async function world2(cache: HeadCacheLayer | null = null) {
+    const { r, bucket, gets } = fakeR2();
+    const row = (id: string): ObjectLine => ({ t: "rates", id, op: "upsert", doc: { id } });
+    const { head: h, objects } = await snapshotHead([1, "x"], { g1: { seq: 4, key: "snap/g1", rows: [row("a")] }, g2: { seq: 7, key: "snap/g2", rows: [row("c")] } });
+    r.objects.set(HEAD_KEY, JSON.stringify(h));
+    for (const [k, v] of objects) r.objects.set(k, v);
+    const held: Array<{ key: string; p: Promise<void> }> = [];
+    /** Holds the next GET of `key` until the function it gives is called. */
+    const hold = (key: string) => {
+      let open!: () => void;
+      held.push({ key, p: new Promise<void>((res) => (open = res)) });
+      return open;
+    };
+    const src = new HeadSource(
+      {
+        ...bucket,
+        get: async (k) => {
+          const o = await bucket.get(k);
+          const i = held.findIndex((x) => x.key === k);
+          if (i >= 0) await held.splice(i, 1)[0]!.p;
+          return o;
+        },
+      },
+      cache,
+    );
+    const clock = () => Date.now();
+    /** Runs `begin`, whose timers never fire, until `out` says that its GET is out. */
+    const gone = async <T>(begin: () => Promise<T>, out: () => boolean): Promise<{ p: Promise<T> }> => {
+      const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation((() => 0) as unknown as typeof setTimeout);
+      const p = begin();
+      p.catch(() => undefined);
+      await until("the GET of the one that is gone", out);
+      spy.mockRestore();
+      return { p };
+    };
+    return { src, gets, hold, clock, gone, ref: h.groups.g1!.snap.chunks[0]! };
+  }
+  const never = () => new Promise<never>(() => undefined);
+
+  it("a switch that waited for its lost read keeps the window while it reads: another snapshot waits for it", async () => {
+    const w = await world2();
+    w.hold("snap/g1");
+    const [a, b, c] = [bareTarget(w.src, "g1", w.clock, never), bareTarget(w.src, "g1", w.clock, applied), bareTarget(w.src, "g2", w.clock, applied)];
+    await w.gone(() => a.puller.check(), () => w.gets("snap/g1") === 1);
+    // b joins a's read just after it began; c waits for the window.
+    const answer = w.hold("snap/g1");
+    const [rb, rc] = [b.puller.check(), c.puller.check()];
+    await flush();
+    await pass(41 * S);
+    expect(w.gets("snap/g1")).toBe(2); // a's read was lost: b's own
+    await pass(25 * S);
+    expect(w.gets("snap/g2")).toBe(0);
+    answer();
+    await rb;
+    // a never leaves the window: it lasts its bound from b's last step.
+    await pass(42 * S);
+    await rc;
+    expect([w.gets("snap/g2"), b.puller.stats.switches, c.puller.stats.switches]).toEqual([1, 1, 1]);
+  });
+
+  it("a slow switch that moves on keeps the window longer than any one step may take", async () => {
+    const w = await world2();
+    const answer = w.hold("snap/g1");
+    let done!: () => void;
+    const applying = new Promise<void>((r) => (done = r));
+    let entered = false;
+    const a = bareTarget(w.src, "g1", w.clock, async () => ((entered = true), await applying, applied()));
+    const c = bareTarget(w.src, "g2", w.clock, applied);
+    const ra = a.puller.check();
+    await until("a's GET", () => w.gets("snap/g1") === 1);
+    const rc = c.puller.check();
+    await pass(28 * S);
+    answer();
+    await until("a's apply", () => entered);
+    await pass(28 * S);
+    expect(w.gets("snap/g2")).toBe(0);
+    done();
+    await ra;
+    await rc;
+    expect(w.gets("snap/g2")).toBe(1);
+  });
+
+  it("a switch that lost its window by being slow does not end the window of the one after it", async () => {
+    const w = await world2();
+    const ends: Array<() => void> = [];
+    const slow = () => new Promise<PullApplyOutcome>((r) => ends.push(() => void applied().then(r)));
+    const [a, c, d] = [bareTarget(w.src, "g1", w.clock, slow), bareTarget(w.src, "g2", w.clock, slow), bareTarget(w.src, "g1", w.clock, applied)];
+    const ra = a.puller.check();
+    await until("a's apply", () => ends.length === 1);
+    const rc = c.puller.check();
+    await pass(43 * S);
+    await until("c's apply, in a window of its own", () => ends.length === 2);
+    ends[0]!();
+    await ra;
+    const rd = d.puller.check();
+    await flush();
+    expect(w.gets("snap/g1")).toBe(1); // d waits for c
+    ends[1]!();
+    await rc;
+    await rd;
+    expect([w.gets("snap/g1"), d.puller.stats.switches]).toEqual([2, 1]);
+  });
+
+  it("a window left behind goes at the next read of the head, with what it decoded", async () => {
+    const w = await world2();
+    let entered = false;
+    const a = bareTarget(w.src, "g1", w.clock, () => ((entered = true), never()));
+    await w.gone(() => a.puller.check(), () => entered);
+    const window = () => (w.src as unknown as { window: object | null }).window;
+    await w.src.read(w.clock, HEAD_TTL_MS, w.clock());
+    expect(window()).not.toBeNull();
+    await pass(43 * S);
+    await w.src.read(w.clock, HEAD_TTL_MS, w.clock());
+    expect(window()).toBeNull();
+  });
+
+  it.each(["the head", "an object"])("a read of %s that was taken for lost and ends after all leaves the read after it shared", async (what) => {
+    const w = await world2();
+    const key = what === "the head" ? HEAD_KEY : "snap/g1";
+    const ask = (): Promise<unknown> => (what === "the head" ? w.src.read(w.clock, HEAD_TTL_MS, w.clock()) : w.src.object(w.ref));
+    const [first, second] = [w.hold(key), w.hold(key)];
+    const slow = await w.gone(ask, () => w.gets(key) === 1);
+    await pass(42 * S);
+    const own = ask();
+    await pass(1);
+    await until("the next read", () => w.gets(key) === 2);
+    first();
+    await slow.p;
+    await flush();
+    const joins = ask();
+    await flush();
+    expect(w.gets(key)).toBe(2);
+    second();
+    await Promise.all([own, joins]);
+    expect(w.gets(key)).toBe(2);
+  });
+
+  it("a lookup of the head in the colo's cache that never answers is a miss after its timeout", async () => {
+    const layer: HeadCacheLayer = { getHead: never, putHead: async () => {}, getObject: async () => null, putObject: async () => {}, deleteObject: async () => {} };
+    const w = await world2(layer);
+    const read = w.src.read(w.clock, HEAD_TTL_MS, w.clock());
+    await flush();
+    expect(w.gets(HEAD_KEY)).toBe(0);
+    await pass(5 * S);
+    expect(await read).toMatchObject({ head: { seq: 7 }, uncached: true });
+    expect(w.gets(HEAD_KEY)).toBe(1);
   });
 });
 

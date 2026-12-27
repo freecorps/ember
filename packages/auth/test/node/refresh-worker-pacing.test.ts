@@ -327,6 +327,29 @@ describe("a request that ended in the middle holds nobody (its fetch never settl
     expect(fake.calls.handle).toBe(5);
     expect(path.admission()).toEqual({ inFlight: 0, held: 0 });
   });
+
+  it("admission: a held request taken for gone while the isolate was busy is in line again", async () => {
+    const path = makePath(fake, clock, { hold: { ms: FOREVER, jitterMs: 0 } });
+    const release = gate<void>();
+    fake.handleGate = release.p;
+    const all = [0, 1, 2, 3].map(() => refresh(path, tokenRequest({ grant: "junk" })));
+    await turnsUntil(() => fake.calls.handle === 4, "four requests at the DO");
+    all.push(refresh(path, tokenRequest({ grant: "junk" })));
+    await turnsUntil(() => path.admission().held === 1, "the first in line");
+    // Two seconds pass in which its timer could not run; the next request finds it silent, and takes its place.
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + 2_000);
+    try {
+      all.push(refresh(path, tokenRequest({ grant: "junk" })));
+      await turnsUntil(() => path.admission().held === 2, "both in line");
+      fake.handleGate = null;
+      release.resolve();
+      expect((await Promise.all(all)).map((r) => r.reason)).toEqual(all.map(() => "bad-grant"));
+      expect(path.admission()).toEqual({ inFlight: 0, held: 0 });
+    } finally {
+      vi.mocked(Date.now).mockRestore();
+    }
+  });
 });
 
 describe("a header that is not a grant names no kid (review thread 4839952877)", () => {

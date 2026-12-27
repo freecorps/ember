@@ -20,7 +20,7 @@ export const settled = <T>(run: () => Promise<T>): Promise<Settled<T>> => {
   }
 };
 
-/** `p`, or null once `ms` have gone by. */
+/** `p`, or null once `ms` have gone by. Its timer goes with it: one left behind would keep the object from hibernating. */
 export async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

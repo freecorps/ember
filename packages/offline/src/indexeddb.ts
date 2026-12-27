@@ -158,6 +158,12 @@ export class IndexedDbBackend implements OfflineBackend {
     await done(tx);
   }
 
+  async hasPending(mids: readonly string[]): Promise<string[]> {
+    const byMid = this.conn.transaction(PENDING).objectStore(PENDING).index("mid");
+    const keys = await Promise.all(mids.map((mid) => req(byMid.getKey(mid))));
+    return mids.filter((_, i) => keys[i] !== undefined);
+  }
+
   /** A batch of the queue in one readwrite transaction (each lookup issues its write from its callback). */
   async batchPending(ops: ReadonlyArray<PendingOp>) {
     if (!ops.length) return;

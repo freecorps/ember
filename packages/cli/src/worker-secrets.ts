@@ -5,10 +5,11 @@
 // the Worker's secrets are listed again after any failure, and `earlierUnknown` says that an earlier attempt may have
 // landed (the listing may not show it yet).
 
-import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
+import { CloudflareApiError, listed, type CfClient } from "./deploy/cf.ts";
 
 export async function secretNames(client: CfClient, worker: string): Promise<string[]> {
-  return ((await client.call<Array<{ name: string }>>("GET", `/workers/scripts/${worker}/secrets`)) ?? []).map((s) => s.name);
+  const path = `/workers/scripts/${worker}/secrets`;
+  return listed(await client.call<Array<{ name: string }>>("GET", path), `GET ${path}`).map((s) => s.name);
 }
 
 export async function putSecret(client: CfClient, worker: string, name: string, text: string): Promise<void> {

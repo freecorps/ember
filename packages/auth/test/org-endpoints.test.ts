@@ -432,13 +432,13 @@ describe("an organization's deletion (§6.8, D-92): nothing brings it back", () 
     // Its slug is free again (through its directory shard).
     const check = await A.c.req("/api/auth/organization/check-slug", { headers: bearer(A), body: { slug: X.slug } });
     expect([check.status, check.json]).toEqual([200, { status: true }]);
-    // M's session keeps the dangling id (§6.8: Better Auth clears only the caller's), its cookie names X's shard: the
-    // request lands there, which no longer has X, and answers as Better Auth does.
-    expect(await sql(2, `SELECT "activeOrganizationId" AS a FROM "session" WHERE "userId" = ?`, M.id)).toEqual([{ a: X.id }]);
+    // M's session has no active organization any more (`active-org.ts`), though its `auth_org` cookie still names X's
+    // shard. The request lands there, and answers as Better Auth does for somebody with no active organization.
+    expect(await sql(2, `SELECT "activeOrganizationId" AS a FROM "session" WHERE "userId" = ?`, M.id)).toEqual([{ a: null }]);
     expect(orgCookie(m)).toMatch(/^1\./);
     const gone = await handled(() => m.call("/organization/get-full-organization"));
     expect(gone.shards).toEqual([1]);
-    expect([gone.r.status, gone.r.json?.code]).toEqual([400, "ORGANIZATION_NOT_FOUND"]);
+    expect([gone.r.status, gone.r.json]).toEqual([200, null]);
   });
 });
 

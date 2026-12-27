@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { DASHBOARD_DDL } from "@freecorps/ember-dashboard/audit";
 import type { Project } from "./config.ts";
-import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
+import { CloudflareApiError, listed, type CfClient } from "./deploy/cf.ts";
 import type { DeployHistoryRow } from "./deploy/schema-history.ts";
 import { DIRECTORY_TABLES_DDL, migrateDirectoryRegistry } from "./directory-registry.ts";
 
@@ -132,13 +132,13 @@ export class D1Registry implements ProjectRegistry {
   /** Runs one or more statements; returns the rows of the last one. */
   async exec(sql: string, ...params: unknown[]): Promise<Row[]> {
     const r = await this.client.call<Array<{ results?: Row[]; success: boolean }>>("POST", `/d1/database/${this.databaseId}/query`, { sql, params });
-    return r?.[r.length - 1]?.results ?? [];
+    return rowsOf(r?.[r.length - 1], sql);
   }
 
   /** Runs statements in one D1 batch (`{ batch }`: one transaction, rolled back whole on a failure); each one's rows. */
   async batch(stmts: ReadonlyArray<{ sql: string; params: unknown[] }>): Promise<Row[][]> {
     const r = await this.client.call<Array<{ results?: Row[]; success: boolean }>>("POST", `/d1/database/${this.databaseId}/query`, { batch: stmts.map((s) => ({ sql: s.sql, params: s.params })) });
-    return stmts.map((_, i) => r?.[i]?.results ?? []);
+    return stmts.map((s, i) => rowsOf(r?.[i], s.sql));
   }
 
   async claim(info: { project: string; env: string; worker: string; fingerprint: string; repo?: string | null }): Promise<void> {
@@ -236,9 +236,12 @@ export class D1Registry implements ProjectRegistry {
   }
 }
 
+/** The rows of a statement that has any: a read without them did not say "none", which would make an old environment a new one. */
+const rowsOf = (r: { results?: Row[] } | undefined, sql: string): Row[] => (/^\s*(?:SELECT|WITH)\b|\bRETURNING\b/i.test(sql) ? listed(r?.results, "the registry (D1)") : (r?.results ?? []));
+
 export async function findDatabase(client: CfClient, name: string): Promise<string | null> {
   const list = await client.call<Array<{ uuid: string; name: string }>>("GET", `/d1/database?name=${encodeURIComponent(name)}&per_page=100`);
-  return (list ?? []).find((d) => d.name === name)?.uuid ?? null;
+  return listed(list, `GET /d1/database?name=${encodeURIComponent(name)}`).find((d) => d.name === name)?.uuid ?? null;
 }
 
 /** The project's fingerprint from ember.json, generating and saving one (first deploy) when missing. */

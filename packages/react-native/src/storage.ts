@@ -2,7 +2,7 @@ import { KeyValuePendingStorage, decodeJson, encodeJson } from "@freecorps/ember
 import { loadAsyncStorage, loadPlatform, loadSecureStore, type AsyncStorageLike, type SecureStoreLike } from "./modules.ts";
 
 /**
- * Unconfirmed mutations in AsyncStorage (one JSON blob per prefix), so they survive an app kill and are resent on
+ * Unconfirmed mutations in AsyncStorage (a key for each), so they survive an app kill and are resent on
  * the next launch (the server dedups by clientId + mid). Uses Ember's tagged JSON, so bytes/bigints round-trip.
  *
  *   new EmberClient({ url, storage: new AsyncStoragePendingStorage() })

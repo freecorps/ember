@@ -251,6 +251,78 @@ describe("offline StorageAdapter", () => {
     c.close();
   });
 
+  // Whose it is, the record says by the hash of the token, or by the user stored on the device when the source could not
+  // answer. Either way it is on the screen from the start, as the local values are, until the source says somebody else.
+  describe.each([
+    ["a token that does not say whose it is", (who: string) => `session:${who}`, true],
+    ["a JWT, and a source that cannot answer with no network", (who: string) => jwt({ sub: who }), false],
+  ])("opened offline again with what was called offline: %s", (_, token, answers) => {
+    async function reopened() {
+      const server = messagesServer({ verify: (t) => ({ subject: t.startsWith("session:") ? t.slice(8) : (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }) });
+      const store = new FakeStore();
+      const list = { channel: "a" };
+      let up = true;
+      const log: string[] = [];
+      let who = "ada";
+      const told: string[] = [];
+      const open = (online: boolean) => {
+        const net = connectivity(online);
+        const client = makeClient(server, {
+          storage: store.adapter(),
+          connectivity: net.source,
+          optimisticUpdates: appendBody,
+          onError: () => {},
+          onRestoredMutationResult: (r, x) => void told.push(`${String(r.args.body)} ${x.ok ? "ok" : x.error.code}`),
+          auth: async () => {
+            if (!up && !answers) throw new Error("no network");
+            log.push(`token of ${who}`);
+            return token(who);
+          },
+        });
+        client.subscribe(unsafeRef("messages:list"), list, {}, (s: QuerySnapshot<any>) => void log.push(s.value ? s.value.join() : s.status));
+        return { client, net };
+      };
+      server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "one" });
+      const first = open(true);
+      await until(() => log.at(-1) === "one" && store.results.size);
+      first.client.close();
+      up = false;
+      const second = open(false);
+      await until(() => log.at(-1) === "one");
+      second.client.mutation(unsafeRef("messages:send"), { channel: "a", body: "two" }).catch(() => {});
+      await tick(10);
+      expect(log.at(-1)).toBe("one,two");
+      second.client.close();
+      log.length = 0;
+      const third = open(false);
+      await until(() => log.at(-1) === "one,two");
+      expect(third.client.connectionState().pendingMutations).toBe(1);
+      told.length = 0;
+      return { server, store, log, told, client: third.client, online: (as: string) => ((who = as), (up = true), third.net.emit("online")), rows: () => server.rows(SHARD, "messages").map((r) => r.body) };
+    }
+
+    it("the same one signs in: it stays on the screen all the while, and is sent once", async () => {
+      const t = await reopened();
+      t.online("ada");
+      await until(() => t.told.length === 1);
+      await tick(10);
+      expect([t.told, t.rows(), t.log.at(-1)]).toEqual([["two ok"], ["one", "two"], "one,two"]);
+      expect(t.log.slice(t.log.indexOf("one,two")).filter((x) => !x.startsWith("token"))).not.toContain("one");
+      t.client.close();
+    });
+
+    it("another one does: it is no longer shown, and is not sent", async () => {
+      const t = await reopened();
+      t.online("bob");
+      await until(() => t.told.length === 1);
+      await tick(10);
+      expect([t.told, t.rows(), t.log.at(-1)]).toEqual([["two identity_changed"], ["one"], "one"]);
+      expect(t.log.slice(t.log.indexOf("token of bob"))).not.toContain("one,two");
+      expect(t.store.pending.load()).toEqual([]);
+      t.client.close();
+    });
+  });
+
   it("subscribes to sync queries for its whole life and passes the local identity", async () => {
     const server = messagesServer();
     server.mutateDirect(SHARD, "messages:send", { channel: "s", body: "synced" });

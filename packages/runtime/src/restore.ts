@@ -96,6 +96,8 @@ export type RestoreOutcome =
  */
 export const NOT_APPLIED = /^restore_not_applied\b/;
 export const NOT_SCHEDULED = /^restore_not_scheduled\b/;
+/** workerd's answer for a method that the object's version does not have. */
+const NO_COPIES_CALL = /does not implement the method "?restoreCopies\b/;
 /**
  * The shard restarted onto runtime tables newer than this runtime understands (RuntimeSchemaTooNew): nothing was
  * written, and the journal entry is kept (retried with backoff) until a runtime that understands them finishes it.
@@ -144,7 +146,12 @@ export interface RestoreResult {
   version: number;
   epoch: string;
   schemaVersion: string | null;
+  /** The shard's copies of other sources' rows (`auth:*`), asked for again; absent: it has none. */
+  copies?: RestoreCopies;
 }
+
+/** `fresh`: they hold the source's rows of after the restore. `waiting`: still the bookmark's; the shard goes on asking. */
+export type RestoreCopies = "fresh" | "waiting";
 
 /** `00000000-00000008-00005119-<hash>`: the format `getCurrentBookmark` returns (R6). */
 export const BOOKMARK_RE = /^[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{16,}$/i;
@@ -160,6 +167,7 @@ export interface RestoreRpc {
   restorePrepare(shard: string, bookmark: string, label: string, opts?: { discardNewer?: boolean }): Promise<RestorePrepared>;
   restoreAbort(): Promise<void>;
   restoreFinish(shard: string, info: RestoreFinishInfo): Promise<{ version: number; epoch: string; schemaVersion: string | null }>;
+  restoreCopies(shard: string): Promise<RestoreCopies | null>;
   acceptPartialWrite(shard: string, by: string): Promise<AcceptAnswer>;
   status(shard: string): Promise<{ ready: boolean; migrationError: { code: string; message: string } | null }>;
 }
@@ -286,7 +294,10 @@ export async function handleRestoreRequest(
     try {
       const after = await stub(shard).restoreFinish(shard, info);
       await settle();
-      const out: RestoreResult = { ok: true, shard, restoredTo: bookmark, undo: prepared.undo, ...after };
+      // The restore is done whatever this says: a call that fails knows only that the copies were not seen to come. A shard
+      // of an older version (a gradual deploy) has no such call: nothing is known of its copies, so nothing is said.
+      const copies = await stub(shard).restoreCopies(shard).catch((e: unknown) => (NO_COPIES_CALL.test((e as Error)?.message ?? String(e)) ? null : ("waiting" as const)));
+      const out: RestoreResult = { ok: true, shard, restoredTo: bookmark, undo: prepared.undo, ...after, ...(copies ? { copies } : {}) };
       return reply(out);
     } catch (e) {
       const msg = (e as Error)?.message ?? String(e);

@@ -276,6 +276,8 @@ Commands:
   restore --shard kind:key --mark <label>  Record a bookmark now (e.g. before a risky import)
   restore --shard kind:key --to <bookmark | deploy:<version> | ISO time | -2h> [--yes]
                                           Point-in-time restore (30-day window); prints the undo bookmark
+                                          (an organization's shard also asks the Auth object for its auth:* rows
+                                          again; the command waits for them, and warns when they did not come)
   restore --all --to <deploy:<version> | time> [--yes] [--concurrency 4]
                                           Every shard in the registry catalog back to a deploy point (or time)
   restore ... --discard-newer             Also restore shards refused by RuntimeSchemaTooNew (a newer runtime upgraded

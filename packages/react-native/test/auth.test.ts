@@ -161,6 +161,8 @@ describe("EmberAuthClient", () => {
     expect(server.sessions.size).toBe(0);
     expect(store.map.size).toBe(0);
     expect(client.setAuth).toHaveBeenCalledTimes(2);
+    // As the app would sign out by itself: no source, so the client empties its snapshot cache.
+    expect(client.setAuth).toHaveBeenLastCalledWith(undefined);
     unbind();
     await auth.signInEmail({ email: "di@x.dev", password: "pw-123456" });
     expect(client.setAuth).toHaveBeenCalledTimes(2);

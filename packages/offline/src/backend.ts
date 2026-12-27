@@ -109,6 +109,11 @@ export interface OfflineBackend {
   putPending(record: PendingMutationRecord): Promise<void> | void;
   removePending(mid: string): Promise<void> | void;
   /**
+   * Optional, for a store that several tabs may write to: which of these are still in the queue (it only reads). The
+   * client asks before it sends mutations of an earlier session (`PendingStorage.has`).
+   */
+  hasPending?(mids: readonly string[]): Promise<string[]> | string[];
+  /**
    * Optional: the writes of one batch of the pending queue (`record`: put; none: remove), one per mid, in order, in
    * one transaction — all of them or none. Without it the store calls `putPending`/`removePending` one by one.
    */

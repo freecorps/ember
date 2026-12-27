@@ -1073,7 +1073,7 @@ A user who never asks for the list still gets an invitation emailed as a link th
 
 Both are batched per home.
 
-Sessions on other homes whose `activeOrganizationId` names the org keep the dangling id, as today with one DO. Better Auth clears only the caller's session. The `auth_org` cookie of such a session sends its next active-org request to O, which no longer has the org and answers as Better Auth does today.
+Sessions on other homes whose `activeOrganizationId` names the org lose it when the home applies the `mDel` (`active-org.ts`: a trigger on the mirror's rows; Better Auth clears only the caller's session). The `auth_org` cookie of such a session sends its next active-org request to O, which answers as Better Auth does for a session without one.
 
 ### 6.9 Every organization endpoint of Better Auth 1.7.28 (RB8)
 
