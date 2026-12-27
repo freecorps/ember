@@ -277,6 +277,58 @@ describe("§9's b5 row: an emergency rotation's bad-grant herd, real grants", ()
   });
 });
 
+describe("a request that ended in the middle holds nobody (its fetch never settles, its timers never fire)", () => {
+  const NEVER = new Promise<never>(() => undefined);
+  const FOREVER = 2 ** 31 - 1;
+
+  it("a key fetch that was lost: the next request fetches the key itself", async () => {
+    const path = makePath(fake, clock, { waits: { tierMs: FOREVER, coldMs: FOREVER, stuckMs: 50 } });
+    fake.keyGate = NEVER;
+    void refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }));
+    await turnsUntil(() => fake.calls.signingKey === 1, "the key fetch");
+    fake.keyGate = null;
+    await new Promise((r) => setTimeout(r, 60));
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    expect(fake.calls).toMatchObject({ signingKey: 2, handle: 0 });
+  });
+
+  it("admission: slots that were never given back count for the longest hold, no more", async () => {
+    const path = makePath(fake, clock, { hold: { ms: 100, jitterMs: 0 } });
+    fake.handleGate = NEVER;
+    for (let i = 0; i < 4; i++) void refresh(path, tokenRequest({ grant: "junk" }));
+    await turnsUntil(() => fake.calls.handle === 4, "four requests at the DO");
+    fake.handleGate = null;
+    expect(path.admission()).toEqual({ inFlight: 4, held: 0 });
+    await new Promise((r) => setTimeout(r, 120));
+    // It takes a slot at once.
+    expect((await refresh(path, tokenRequest({ grant: "junk" }))).reason).toBe("bad-grant");
+    expect(path.stats.admissionHeld).toBe(0);
+    expect(path.admission()).toEqual({ inFlight: 0, held: 0 });
+  });
+
+  it("admission: a held request that is gone leaves the line, and the one behind it takes the next slot", async () => {
+    const path = makePath(fake, clock, { hold: { ms: FOREVER, jitterMs: 0 } });
+    const release = gate<void>();
+    fake.handleGate = release.p;
+    const blockers = [0, 1, 2, 3].map(() => refresh(path, tokenRequest({ grant: "junk" })));
+    await turnsUntil(() => fake.calls.handle === 4, "four requests at the DO");
+    // Its first look for a turn is its last: its timer never fires.
+    const real = globalThis.setTimeout;
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void, ms?: number) => (ms === 10 ? 0 : real(f, ms))) as unknown as typeof setTimeout);
+    void refresh(path, tokenRequest({ grant: "junk" }));
+    await turnsUntil(() => path.admission().held === 1, "the first in line");
+    timers.mockRestore();
+    const behind = refresh(path, tokenRequest({ grant: "junk" }));
+    await turnsUntil(() => path.admission().held === 2, "the one behind it");
+    fake.handleGate = null;
+    release.resolve();
+    expect((await behind).reason).toBe("bad-grant");
+    await Promise.all(blockers);
+    expect(fake.calls.handle).toBe(5);
+    expect(path.admission()).toEqual({ inFlight: 0, held: 0 });
+  });
+});
+
 describe("a header that is not a grant names no kid (review thread 4839952877)", () => {
   it("x-ember-grant: garbage is bad-grant with no key fetch, however often", async () => {
     const path = makePath(fake, clock);

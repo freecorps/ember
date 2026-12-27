@@ -268,6 +268,25 @@ describe("unsubscribeGraceMs", () => {
   });
 });
 
+describe("a query whose result is a bare number", () => {
+  it("a zero that changed its sign is shown; NaN again is no change", async () => {
+    let value = 0;
+    const server = messagesServer({ queries: { "messages:sum": (db) => (db.all("messages"), value) } });
+    const client = makeClient(server);
+    const seen: unknown[] = [];
+    client.subscribe(unsafeRef("messages:sum"), {}, {}, (s) => void seen.push(s.value));
+    await until(() => seen.length === 1);
+    for (const next of [-0, 0, NaN, NaN, 1]) {
+      value = next;
+      server.mutateDirect(SHARD, "messages:send", { channel: "n", body: "x" });
+      await tick(2);
+    }
+    await until(() => seen.at(-1) === 1);
+    expect(seen).toEqual([0, -0, 0, NaN, 1]);
+    client.close();
+  });
+});
+
 describe("heartbeat", () => {
   it("any frame from the server counts as liveness: a busy socket is not pinged", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });

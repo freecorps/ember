@@ -133,17 +133,42 @@ type Flight = { head: Head | null; readAt: number; r2: boolean };
 type Decoded = { lines: ObjectLine[]; bytes: number };
 
 /**
+ * A read that one Durable Object began and others of its isolate wait for. An object that is reset (`ctx.abort()`, as
+ * `ember restore` does) runs no continuation, no timer and no `finally` any more, so `p` may never settle and nobody
+ * clears its place: whoever joins waits by a timer of its own (`joined`), until `lostAt` (real time). A reader that is
+ * alive has always settled `p` by then, as each of its steps has its own timeout.
+ */
+type Shared<T> = { p: Promise<T>; lostAt: number };
+const LOST = Symbol("lost");
+/** What a shared read may take past the timeouts of its steps (parsing, inflating, hashing) before it counts as lost. */
+export const LOST_SLACK_MS = 1_000;
+
+/** Another object's read: its outcome, or `LOST` once it can only be of an object that is gone. */
+async function joined<T>(s: Shared<T>): Promise<T | typeof LOST> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([s.p, new Promise<typeof LOST>((r) => (timer = setTimeout(() => r(LOST), Math.max(0, s.lostAt - Date.now()))))]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** The switches to one snapshot that run now: `at`, the last step of any of them (real time). */
+type Window = { key: string; n: number; share: Map<string, Decoded>; at: number; done: Promise<void>; release: () => void };
+
+/**
  * The head and the objects as one isolate sees them: the memo, one shared read (the cache lookup and the R2 GET behind
- * it), the pacing of a failing R2 (gotcha 10), objects shared per key while in flight, and one switch at a time.
+ * it), the pacing of a failing R2 (gotcha 10), objects shared per key while in flight, and one switch at a time. No
+ * object waits for another without a bound of its own (`Shared`, `exclusive`).
  */
 export class HeadSource {
   private memo: Flight | null = null;
-  private inflight: Promise<Flight> | null = null;
+  private inflight: Shared<Flight> | null = null;
   private failures = 0;
   private retryAt = 0;
   private lastError: unknown = null;
-  private readonly objects = new Map<string, Promise<Decoded | null>>();
-  private window: { key: string; n: number; share: Map<string, Promise<Decoded | null>>; done: Promise<void>; release: () => void } | null = null;
+  private readonly objects = new Map<string, Shared<Decoded | null>>();
+  private window: Window | null = null;
   /** R2 GETs of the head this isolate made (C4's counter). */
   gets = 0;
   /** Heads the cache layer served this isolate. */
@@ -170,20 +195,25 @@ export class HeadSource {
   async read(now: () => number, ttl: number, t0: number, fresh = false): Promise<HeadRead> {
     const usable = (f: Flight) => (fresh ? f.r2 && f.readAt >= t0 : now() - f.readAt < ttl);
     const out = (f: Flight): HeadRead => ({ head: f.head, readAt: f.readAt, uncached: f.r2 && f.readAt >= t0 });
+    // A switch of an object that is gone keeps no decoded snapshot in the isolate.
+    this.dropLostWindow();
     for (;;) {
       if (this.memo && usable(this.memo)) return out(this.memo);
-      if (this.inflight) {
-        const f = await this.inflight;
-        if (!fresh || usable(f)) return out(f);
+      const running = this.inflight;
+      if (running) {
+        const f = await joined(running);
+        if (f !== LOST) {
+          if (!fresh || usable(f)) return out(f);
+        } else if (this.inflight === running) this.inflight = null; // the first to notice reads, the others join its read
         continue;
       }
       const viaCache = !fresh && !!this.cache;
       // A failing R2 is read again at most once per backoff, by one of this isolate's targets.
       if (!viaCache && now() < this.retryAt) throw this.lastError;
       const p: Promise<Flight> = (viaCache ? this.fromCacheOrR2(now, ttl) : this.fromR2(now, ttl)).finally(() => {
-        if (this.inflight === p) this.inflight = null;
+        if (this.inflight?.p === p) this.inflight = null;
       });
-      this.inflight = p;
+      this.inflight = { p, lostAt: Date.now() + 2 * this.timeouts.head + LOST_SLACK_MS };
       // This call's own read (begun at or after `t0`): taken as it is, never read again in this call.
       return out(await p);
     }
@@ -191,7 +221,7 @@ export class HeadSource {
 
   /** The colo's entry when fresh and not older than the memo (D-r8, R-r1), else R2: one shared read either way (N3). */
   private async fromCacheOrR2(now: () => number, ttl: number): Promise<Flight> {
-    const c = await this.cache!.getHead().catch(() => null);
+    const c = await withTimeout(this.cache!.getHead(), this.timeouts.head, "the head's cache lookup").catch(() => null);
     // The entry's own read time decides, never `Expires`; an entry older than what this isolate holds never replaces it.
     if (c && now() - c.readAt < ttl && (!this.memo || c.readAt >= this.memo.readAt)) {
       let head: Head | null = null;
@@ -244,23 +274,35 @@ export class HeadSource {
    * layer first; a cached copy that fails the check is deleted and read again from R2 in the same call, never served
    * again (A9); only a copy that passed it is put in the cache. `fresh`: R2 only (the check after a missing object).
    */
-  object(ref: ObjectRef, fresh = false): Promise<Decoded | null> {
-    const k = `${fresh ? "r2" : "any"}\0${ref.key}`;
-    let p = this.objects.get(k);
-    if (!p) {
-      p = this.loadObject(ref, fresh).finally(() => this.objects.delete(k));
-      this.objects.set(k, p);
+  async object(ref: ObjectRef, fresh = false): Promise<Decoded | null> {
+    const k = objectSlot(ref, fresh);
+    for (;;) {
+      const running = this.objects.get(k);
+      if (!running) {
+        const p: Promise<Decoded | null> = this.loadObject(ref, fresh).finally(() => {
+          if (this.objects.get(k)?.p === p) this.objects.delete(k);
+        });
+        this.objects.set(k, { p, lostAt: Date.now() + this.objectBound });
+        return await p;
+      }
+      const o = await joined(running);
+      if (o !== LOST) return o;
+      if (this.objects.get(k) === running) this.objects.delete(k);
     }
-    return p;
+  }
+
+  /** The longest a live object takes for one object of R2: the cache's lookup, its delete, the GET, the decoding. */
+  private get objectBound(): number {
+    return 2 * this.timeouts.head + this.timeouts.object + LOST_SLACK_MS;
   }
 
   private async loadObject(ref: ObjectRef, fresh: boolean): Promise<Decoded | null> {
-    const hit = this.cache && !fresh ? await this.cache.getObject(ref.key).catch(() => null) : null;
+    const hit = this.cache && !fresh ? await withTimeout(this.cache.getObject(ref.key), this.timeouts.head, `the cache lookup of ${ref.key}`).catch(() => null) : null;
     if (hit) {
       try {
         return await decodeObjectSized(hit, ref.sha256);
       } catch {
-        await this.cache!.deleteObject(ref.key).catch(() => undefined);
+        await withTimeout(this.cache!.deleteObject(ref.key), this.timeouts.head, `the cache delete of ${ref.key}`).catch(() => undefined);
       }
     }
     this.objectGets.set(ref.key, (this.objectGets.get(ref.key) ?? 0) + 1);
@@ -288,35 +330,56 @@ export class HeadSource {
    * (review A3). Switches to the same snapshot run together and share its decoded chunks (`share`, kept until the last
    * of them ends), so an isolate holds at most one decoded snapshot (≤ the cap, D-r11) whatever the number of its
    * targets switching, and fetches each chunk once per window.
+   *
+   * A switch whose object was reset never leaves the window. So `fn` says when it moves on (`step`), and a window in
+   * which nobody did for longer than one object's read can take is given to whoever waits. A switch that was only slow
+   * goes on and ends as it would: two decoded snapshots for that while, and the applier re-validates each plan.
    */
-  async exclusive<T>(key: string, fn: (share: Map<string, Promise<Decoded | null>>) => Promise<T>): Promise<T> {
-    while (this.window && this.window.key !== key) await this.window.done;
+  async exclusive<T>(key: string, fn: (share: Map<string, Decoded>, step: () => void) => Promise<T>): Promise<T> {
+    for (;;) {
+      this.dropLostWindow();
+      const other = this.window;
+      if (!other || other.key === key) break;
+      await joined({ p: other.done, lostAt: other.at + this.objectBound });
+    }
     if (!this.window) {
       let release!: () => void;
       const done = new Promise<void>((r) => (release = r));
-      this.window = { key, n: 0, share: new Map(), done, release };
+      this.window = { key, n: 0, share: new Map(), at: Date.now(), done, release };
     }
     const w = this.window;
+    const step = () => void (w.at = Date.now());
+    step();
     w.n++;
     this.maxSwitching = Math.max(this.maxSwitching, w.n);
     try {
-      return await fn(w.share);
+      return await fn(w.share, step);
     } finally {
       if (--w.n === 0) {
-        this.window = null;
+        if (this.window === w) this.window = null;
         w.release();
       }
     }
   }
+
+  private dropLostWindow(): void {
+    const w = this.window;
+    if (!w || Date.now() < w.at + this.objectBound) return;
+    this.window = null;
+    w.release();
+  }
 }
+
+/** Where a read of an object is shared: apart for `fresh`, which takes no cached copy. */
+const objectSlot = (ref: ObjectRef, fresh: boolean): string => `${fresh ? "r2" : "any"}\0${ref.key}`;
 
 class MissingObject extends Error {}
 
 let isolateHeads: { binding: object; source: HeadSource } | null = null;
 
 /** The isolate's head source for its `EMBER_REPLICAS` binding (one per Worker, so one per isolate). */
-export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: () => HeadCacheLayer | null = () => null): HeadSource {
-  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache()) };
+export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: () => HeadCacheLayer | null = () => null, timeouts?: { head: number; object: number }): HeadSource {
+  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache(), timeouts) };
   return isolateHeads.source;
 }
 
@@ -560,9 +623,9 @@ export class Puller {
         plan.kind !== "apply" ||
         (await (!sw
           ? this.catchUp(heads, plan, fresh)
-          : heads.exclusive(snapshotKey(plan), async (share) => {
+          : heads.exclusive(snapshotKey(plan), async (share, step) => {
               await kept?.begin(sw, this.now());
-              return this.catchUp(heads, plan, fresh, share);
+              return this.catchUp(heads, plan, fresh, { share, step });
             })));
       this.checkedAt = caught ? t0 : null;
       this.refusals = this.unread = 0;
@@ -592,18 +655,15 @@ export class Puller {
    * Fetches and applies a plan: one applier call per `ATOMIC_BYTES` of deltas, the snapshot in the first (§6.3, §6.4).
    * False: the applier found the plan stale (nothing more applied).
    */
-  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>, fresh: boolean, share?: Map<string, Promise<Decoded | null>>): Promise<boolean> {
-    const load = (ref: ObjectRef): Promise<Decoded | null> => {
-      if (!share) return heads.object(ref, fresh);
-      const k = `${fresh ? "r2" : "any"}\0${ref.key}`;
-      let p = share.get(k);
-      if (!p) {
-        p = heads.object(ref, fresh);
-        share.set(k, p);
-        // A failed read is not shared with the switches that come later in the window.
-        p.catch(() => share.get(k) === p && share.delete(k));
-      }
-      return p;
+  private async catchUp(heads: HeadSource, plan: Extract<PullPlan, { kind: "apply" }>, fresh: boolean, window?: { share: Map<string, Decoded>; step: () => void }): Promise<boolean> {
+    // In a switch, what one of the window's shards decoded is kept for the others; a read in flight is shared by
+    // `object`, and one that failed or found nothing by nobody.
+    const load = async (ref: ObjectRef): Promise<Decoded | null> => {
+      const k = objectSlot(ref, fresh);
+      const o = window?.share.get(k) ?? (await heads.object(ref, fresh));
+      if (o) window?.share.set(k, o);
+      window?.step();
+      return o;
     };
     const fetch = async (ref: ObjectRef): Promise<Decoded> => {
       const o = await load(ref);
@@ -627,6 +687,7 @@ export class Puller {
     const flush = async () => {
       if (!snapshot && !buf.length) return;
       await this.o.beforeApply?.();
+      window?.step();
       const pull: ReplicaPull = { tl: plan.tl, g: plan.g, ...(snapshot ? { snapshot } : {}), prev, rows: coalesceReplicaRows(buf, prev) };
       const out = await this.o.apply(pull);
       // The shard could not commit anything yet (the catalog's gate): no verdict on what was sent.
