@@ -1,6 +1,6 @@
 // A phone that starts with no network, a call made then, the app killed before anybody could say whose session it is: the
 // call goes out as the user of that session once they are back, and never as the next one to sign in on that phone.
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { keyValueSnapshotCache, unsafeRef } from "@freecorps/ember-client";
 import { FakeEmberServer } from "../../client/src/testing.ts";
 import { AsyncStoragePendingStorage, createEmberAuthClient, createEmberClient, memoryTokenStore } from "../src/index.ts";
@@ -35,8 +35,9 @@ function phone() {
       return token;
     },
     set: async (token: string) => {
-      if (slow.noWrites) throw new Error("keychain is locked");
+      const refused = slow.noWrites;
       await slow.set;
+      if (refused) throw new Error("keychain is locked");
       await memory.set(token);
     },
     clear: async () => {
@@ -52,8 +53,9 @@ function phone() {
     const session = (init?.headers as Record<string, string> | undefined)?.authorization?.slice(7) ?? "";
     const json = (status: number, body: unknown, headers = {}) => new Response(JSON.stringify(body), { status, headers });
     if (path === "/sign-in/email") {
-      live.add("sess-bob");
-      return json(200, { token: "sess-bob", user: { id: "bob" } }, { "set-auth-token": "sess-bob" });
+      const id = (JSON.parse(String(init!.body)) as { email: string }).email.split("@")[0]!;
+      live.add(`sess-${id}`);
+      return json(200, { token: `sess-${id}`, user: { id } }, { "set-auth-token": `sess-${id}` });
     }
     if (!live.has(session)) return path === "/get-session" ? json(200, null) : json(401, { code: "UNAUTHORIZED" });
     const user = session.slice(5);
@@ -242,4 +244,68 @@ it("the store that always fails: the app sees why, a sign-in that cannot be stor
   await next.auth.signOut();
   expect(next.auth.getState()).toEqual({ status: "signedOut", user: null });
   next.client.close();
+});
+
+describe("a sign-in that the store refuses, on a phone that knows who is signed in", () => {
+  it.each(["ana", null])("changes nothing (%s)", async (who) => {
+    const p = phone();
+    const { auth, client } = p.app();
+    if (who) await client.mutation(add, { body: "before" });
+    else await auth.signOut();
+    const token = who && jwt(who);
+    expect(await auth.fetchToken()).toBe(token);
+    const { status } = auth.getState();
+    const told = vi.fn();
+    auth.onIdentityChange(told);
+    let refuse!: () => void;
+    p.slow.set = new Promise((r) => (refuse = r));
+    p.slow.noWrites = true;
+    const signIn = auth.signInEmail({ email: "bob@x.dev", password: "pw" });
+    const refused = expect(signIn).rejects.toThrow("keychain");
+    await tick(5);
+    // Nor while the store has not said it yet: whoever asks waits.
+    const meanwhile = Promise.all([auth.fetchToken({ fresh: true }), auth.getSession(), auth.getSessionToken()]);
+    await tick(5);
+    refuse();
+    await refused;
+    const session = who && `sess-${who}`;
+    expect(await meanwhile).toEqual([token, who && { user: { id: who }, session: {} }, session]);
+    expect([await auth.fetchToken(), await auth.getSessionToken(), auth.getState().status, auth.getState().user?.id ?? null]).toEqual([token, session, status, who]);
+    expect(told).not.toHaveBeenCalled();
+    if (who) {
+      await client.mutation(add, { body: "after" });
+      expect(p.notes()).toEqual(["before:ana", "after:ana"]);
+    }
+    client.close();
+  });
+
+  it("two at once: neither is left behind", async () => {
+    const p = phone();
+    const { auth, client } = p.app();
+    expect(await auth.fetchToken()).toBe(jwt("ana"));
+    p.slow.noWrites = true;
+    const both = ["bob", "eve"].map((name) => auth.signInEmail({ email: `${name}@x.dev`, password: "pw" }));
+    expect((await Promise.allSettled(both)).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect([await auth.getSessionToken(), await auth.fetchToken()]).toEqual(["sess-ana", jwt("ana")]);
+    client.close();
+  });
+
+  it("a sign-out while the store takes a sign-in comes after it", async () => {
+    const p = phone();
+    const { auth, client } = p.app();
+    await auth.fetchToken();
+    let written!: () => void;
+    p.slow.set = new Promise((r) => (written = r));
+    const signIn = auth.signInEmail({ email: "bob@x.dev", password: "pw" });
+    await tick(5);
+    const out = auth.signOut();
+    await tick(5);
+    written();
+    await Promise.all([signIn, out]);
+    expect([auth.getState().status, await auth.fetchToken()]).toEqual(["signedOut", null]);
+    client.close();
+    const next = p.app();
+    expect([await next.auth.fetchToken(), next.auth.getState().status]).toEqual([null, "signedOut"]);
+    next.client.close();
+  });
 });
