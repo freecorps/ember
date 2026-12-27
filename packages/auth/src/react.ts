@@ -59,14 +59,20 @@ const madeOf = (data: object) => JSON.stringify(data, (key, value: unknown) => (
 
 /** Auth clients whose page's token was taken: a provider mounted later does not start from it again. */
 const started = new WeakSet<object>();
-/** Auth clients that have said who is signed in, or that nobody is. */
-const told = new WeakSet<object>();
+/** What auth clients last said of who is signed in, or that nobody is; `over`: a signal came after it. */
+const told = new WeakMap<object, { answer: object; over: boolean }>();
 /** Of those that could not say yet: how often they were asked again, the next time, and how many components wait for it. */
 const retries = new WeakMap<object, { n: number; users: number; timer?: ReturnType<typeof setTimeout> | undefined }>();
+/**
+ * How many session signals each auth client gave: a token from before one, or asked for before it, is of the session before
+ * it. Counted for as long as the auth client lives, since a source goes on in a client after its provider has left.
+ */
+const signals = new WeakMap<object, number>();
 
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
-  const { data, isPending, isRefetching, error, refetch } = authClient.useSession();
+  const answer = authClient.useSession();
+  const { data, isPending, isRefetching, error, refetch } = answer;
   const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { held: ofPage(initialToken), sid: claimsOf(initialToken).sid } : undefined));
   useEffect(() => void started.add(authClient), [authClient]);
 
@@ -75,9 +81,15 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   // Auth is as pending as at the start whenever it asks (the window has the focus again). A 5xx or no network says nothing.
   const known = !!session || (!isPending && (!error || statusOf(error) === 401));
   if (first && known) setFirst(undefined);
-  if (known) told.add(authClient);
+  // (Rendered again after a signal, before Better Auth asks: still the answer from before it.)
+  if (known && told.get(authClient)?.answer !== answer) {
+    told.set(authClient, { answer, over: false });
+    // The next one that fails is a first one again.
+    const tried = retries.get(authClient);
+    if (tried) tried.n = 0;
+  }
   // A question that failed says nothing: what was known before it still is, and with nothing known it is asked again.
-  const unknown = !known && !told.has(authClient) && initialToken !== null;
+  const unknown = !known && told.get(authClient)?.over !== false && initialToken !== null;
   useEffect(() => {
     if (!unknown || isPending) return;
     const tried = retries.get(authClient) ?? { n: 0, users: 0 };
@@ -106,15 +118,17 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const doubt = useRef(false);
   const held = useRef(first?.held);
   const calls = useRef(0);
-  /** How many there were: a token from before one, or asked for before it, is of the session before it. */
-  const signals = useRef(0);
   const asked = useRef<{ turn: string; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
   useEffect(() => {
     const signal = authClient.$store?.atoms.$sessionSignal as { listen(listener: () => void): () => void } | undefined;
+    if (!signals.has(authClient)) {
+      signals.set(authClient, 0);
+      signal?.listen(() => void signals.set(authClient, signals.get(authClient)! + 1));
+    }
     return signal?.listen(() => {
       doubt.current = true;
-      told.delete(authClient);
-      signals.current++;
+      const last = told.get(authClient);
+      if (last) last.over = true;
       setFirst(undefined);
     });
   }, [authClient]);
@@ -138,7 +152,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
 
   const fetchToken = useCallback(
     async ({ fresh = false }: { fresh?: boolean } = {}): Promise<string | null> => {
-      const mine = `${now.turn} ${signals.current}`;
+      const mine = `${now.turn} ${signals.get(authClient) ?? 0}`;
       const ours = (token: string) => {
         const { sid } = claimsOf(token);
         return sid === undefined || now.sid === undefined || sid === now.sid;
