@@ -396,7 +396,8 @@ async function outbound(ctx: ActCtx, e: EmailDoc): Promise<OutboundMessage> {
       const f = await ctx.storage.get(a.file);
       if (!f) throw new TransportError(`attachment ${a.filename} is not stored`, "E_ATTACHMENT", true);
       const bytes = new Uint8Array(await new Response(f.body).arrayBuffer());
-      return { filename: a.filename, contentType: a.contentType, content: base64(bytes), disposition: a.inline ? ("inline" as const) : ("attachment" as const), ...(a.contentId ? { contentId: a.contentId } : {}) };
+      // The base64 only for a transport that asks for it: a large file would be in memory twice.
+      return { filename: a.filename, contentType: a.contentType, bytes, get content() { return base64(bytes); }, disposition: a.inline ? ("inline" as const) : ("attachment" as const), ...(a.contentId ? { contentId: a.contentId } : {}) };
     }),
   );
   return {

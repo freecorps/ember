@@ -2,6 +2,10 @@
 // (`env.EMAIL.send({ from, to, subject, html, text, ... })` → `{ messageId }`, docs 2026-10). The REST API
 // (`POST /accounts/{id}/email/sending/send`) is the same message as JSON, for Workers without the binding. Errors
 // carry Cloudflare's code; `isPermanent` decides between failing the email and retrying it.
+//
+// An attachment's `content` is not the same in both: the REST API takes base64. The binding's docs say "Base64 string or
+// binary content", but it sends a string as the file's text, so that the receiver gets the base64 instead of the file
+// (measured on 2026-12-27 with text/plain, application/pdf and application/octet-stream). The binding gets the bytes.
 
 import { redirected } from "@freecorps/ember-values";
 import type { EmailAddress } from "./address.ts";
@@ -9,8 +13,10 @@ import type { EmailAddress } from "./address.ts";
 export interface OutboundAttachment {
   filename: string;
   contentType: string;
-  /** Base64. */
+  /** Base64. In the component's own messages it is made when it is read. */
   content: string;
+  /** The same content, for a transport that takes bytes. The component always gives it. */
+  bytes?: Uint8Array;
   disposition?: "attachment" | "inline";
   contentId?: string;
 }
@@ -98,7 +104,21 @@ export function isPermanentRest(status: number, code: string, message: string): 
 
 const addr = (a: EmailAddress) => (a.name ? { email: a.email, name: a.name } : a.email);
 
-/** The structured message the binding (and, with snake_case, the REST API) takes. */
+/** The bytes of an attachment, in a buffer of their own. */
+function bytesOf(a: OutboundAttachment): ArrayBuffer {
+  if (a.bytes) return new Uint8Array(a.bytes).buffer;
+  let s: string;
+  try {
+    s = atob(a.content);
+  } catch {
+    throw new TransportError(`the content of attachment ${a.filename} is not base64`, "E_ATTACHMENT", true);
+  }
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out.buffer;
+}
+
+/** The structured message the `send_email` binding takes: attachments as bytes. */
 export function bindingMessage(m: OutboundMessage): Record<string, unknown> {
   return {
     from: addr(m.from),
@@ -111,7 +131,7 @@ export function bindingMessage(m: OutboundMessage): Record<string, unknown> {
     ...(m.text !== undefined ? { text: m.text } : {}),
     ...(m.headers && Object.keys(m.headers).length ? { headers: m.headers } : {}),
     ...(m.attachments?.length
-      ? { attachments: m.attachments.map((a) => ({ content: a.content, filename: a.filename, type: a.contentType, disposition: a.disposition ?? "attachment", ...(a.contentId ? { contentId: a.contentId } : {}) })) }
+      ? { attachments: m.attachments.map((a) => ({ content: bytesOf(a), filename: a.filename, type: a.contentType, disposition: a.disposition ?? "attachment", ...(a.contentId ? { contentId: a.contentId } : {}) })) }
       : {}),
   };
 }
@@ -141,10 +161,14 @@ export function restTransport(o: { accountId: string; apiToken: string; fetch?: 
   const f = o.fetch ?? fetch;
   return {
     async send(m) {
-      const b = bindingMessage(m);
+      const { attachments, ...rest } = m;
+      const b = bindingMessage(rest);
       if (b.replyTo) {
         b.reply_to = b.replyTo;
         delete b.replyTo;
+      }
+      if (attachments?.length) {
+        b.attachments = attachments.map((a) => ({ content: a.content, filename: a.filename, type: a.contentType, disposition: a.disposition ?? "attachment", ...(a.contentId ? { content_id: a.contentId } : {}) }));
       }
       const url = `${o.baseUrl ?? "https://api.cloudflare.com/client/v4"}/accounts/${encodeURIComponent(o.accountId)}/email/sending/send`;
       const res = await f(url, {
