@@ -10,12 +10,14 @@ export interface SqlDriver {
   exec(sql: string, ...params: SqlValue[]): { rows: Record<string, SqlValue>[]; rowsRead: number; rowsWritten: number }
   execRaw?(sql: string, ...params: SqlValue[]): { rows: SqlValue[][]; rowsRead: number; rowsWritten: number }   // optional (0.10)
   transaction<T>(fn: () => T): T   // synchronous. Nested = savepoint. Throws if fn returns a Promise.
+  ifRolledBack?(undo: () => void): void   // optional (0.12)
 }
 export type SqlValue = null | number | string | Uint8Array   // no bigint/boolean: conversion is handled by the engine
 ```
 - One statement per `exec`. Positional parameters (`?` or `?NNN`). At most 100 parameters: the engine splits wide rows.
 - BLOBs come back as `Uint8Array` (the adapter converts `ArrayBuffer`).
 - `execRaw` (optional): the same as `exec` with each row as an array, in the statement's column order, without allocating an object per row; same values, same `rowsRead`/`rowsWritten`. The engine uses it for query scans and query `db.get` when the driver provides it (`DoSqlDriver`: arrays from `cursor.raw()`; the `node:sqlite` test driver: `setReturnArrays`, non-enumerable, falling back to `exec` when a test overrides it); without it, falls back to `exec`.
+- `ifRolledBack` (optional): runs `undo` if the transaction or savepoint that is open now rolls back, or one around it; never once the outermost commits, and outside a transaction it does nothing. It is for what an object keeps in memory about what it wrote inside a transaction of its caller. The engine's "this shard is migrated" follows it: a first call that is rolled back with its caller (a job, a due batch, an import's call, rows of another shard) took the migration's tables with it, and the next call migrates again. `DoSqlDriver` and the test driver have it (both over `Undos` of `driver.ts`). A driver without it keeps the flag, so its caller must not roll the engine's first call back.
 
 ## Values and JSON (`@freecorps/ember-values`)
 - `encodeJson(value): string` / `decodeJson(text): unknown` — canonical JSON with tags: `{"$int64":"…"}` (bigint), `{"$bytes":"<base64>"}`, `{"$float":"NaN"|"Infinity"|"-Infinity"|"-0"}`. Field names starting with `$` are rejected by validation, so tags never collide. `encodeJsonStable` sorts object keys (for cache keys).
@@ -89,6 +91,7 @@ interface Engine {
   manifest: SchemaManifest
   buildsIndexes(): boolean                   // whether migrate() would build indexes itself (#503); reads only
   migrate(o?: { build?: boolean }): MigrationReport   // build false: stages them all. Idempotent; uses _ember_meta; runs in driver.transaction (nestable); throws MigrationRefused
+  ensureTables(): boolean                    // makes what this shard lacks of Ember's own tables (files, outbox); whether anything was missing
   planMigration(): MigrationPlan             // dry run
   backfillStep(limit?: number): BackfillProgress   // staged indexes, in chunks (default 500); call until done
   runQuery(name, args, ctx: AuthCtx, opts?: { touched?: Set<string>; identity?: { read: boolean }; phase?: "authorize" | "handler"; readSet?: ReadSet }): { value: unknown; readSet: ReadSet }
@@ -1620,7 +1623,7 @@ Outside the table: `username` and `phoneNumber` (password sign-in) are omitted h
 - `ember keys status`: `GET /api/_ember/auth/status` (admin): the grant key's state and `wrappedUnder`, next to the newest `EMBER_AUTH_SECRET` generation bound to the Worker and the list of every bound generation when a Cloudflare account is configured (without one, the comparison is skipped); warns when the material is wrapped under an older one or the grant key is unreadable, and **exits 1** when it is unreadable or, at N Auth shards, when any shard did not answer (`missingShards`: named, the grant key then the answering shards'; as `ember auth shards status`). `keys rotate` flags are refused.
 
 ## Files (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime` ⇄ `@freecorps/ember-client`)
-- **Per-shard `_files` table** (DDL `FILES_DDL`, created by the engine in `migrate()` and by the runtime at boot):
+- **Per-shard `_files` table** (DDL `FILES_DDL`, with `_files_collect` and `_files_deleted`; created by the engine in `migrate()`, and by the runtime at boot, whether or not the schema changed: `ensureTables()`, one statement that reads no row when nothing is missing, in the first boot of a shard in an isolate):
   `id` (`_storage_<ULID>`), `sha256`, `size`, `content_type`, `refcount`, `state` (`pending|ready|deleting|failed`), `key`, `etag`, `token`, `multipart`, `created_at`, `updated_at`, `zero_since`.
 - **Keys:** `f/<b64url(shard)>/<sha256>` (final) and `t/<b64url(shard)>/<storageId>` (temporary). `parseFileKey` extracts the shard from the key.
 - **`ctx.storage.get(id)`** (actions): a `StoredFile` `{ storageId, size, sha256, contentType, body, text(), arrayBuffer(), blob() }`, or null. Its bytes are read once, by any of the last four. `blob()` holds them all in memory, and its `type` is the one that the file was stored with, else `""`.
@@ -1662,7 +1665,7 @@ Outside the table: `username` and `phoneNumber` (password sign-in) are omitted h
     - The ticket is for the content's own key (`f/`) only while no other file of the shard is `ready`, `pending` or `deleting` under it. Else it goes through `t/`, with the checksum signed (S3 mode) or checked by the Worker's put (proxy mode), so the confirmation does not read the bytes to hash them.
     - The confirmation of an `f/` ticket takes only an object that a client sent for it: what the runtime writes itself has the custom metadata `ember-written`, and one that is more than 5 minutes older than the ticket was there before. Any other is `not_uploaded`, and a PUT of the ticket replaces it. The runtime never replaces an object that has the content (its puts are conditional on what it saw at the key: `putContent`), so the object of a client that sent it stays the client's, whoever stores the same content at that moment.
     - **What a ticket still tells, in S3 mode:** its URL names the key, so whoever may ask the app for a ticket with a hash learns from it (`f/` or `t/`) whether a file or an upload of the shard has that content. Not the content, nor whose it is. An app that must hide this too gives a ticket without the client's `sha256`. In proxy mode the URL is the same for both. (Always going by `t/` would cost each upload a copy.)
-    - **Cost:** content that is new to the shard costs what it did. For content that is there: the transfer, one PUT, three `head`s and a delete, and no read, in both modes; and, where the bucket's events come to the app's queue, the event of the object in `t/`: a queue message, a call to the shard and, as the file is `ready` by then, two `head`s. (Any confirmation of a file that is `ready` takes one or two.)
+    - **Cost:** content that is new to the shard costs what it did. For content that is there: the transfer, one PUT, three `head`s and a delete, and no read, in both modes; and, where the bucket's events come to the app's queue, the event of the object in `t/`: a queue message and a call to the shard, which has no file waiting at that key any more, so nothing is asked of the bucket. (A client that confirms again a file that is `ready` costs one or two `head`s.)
     - **Clients** of any version do this as it is: the ticket is an ordinary one.
   - `"skip"`: `exists: true`, and nothing is sent. The ticket gives a ready file without a byte sent: **within the shard, knowing the SHA-256 is taken as having the bytes.** Only for an app in which nobody who may upload to a shard must be kept from what is in it. The client asks for the confirmation all the same. If R2 has lost the object (a restore to a time before the file was collected), that answers 409 `object_lost`, and the client uploads once more without `sha256`, which writes the object again. A client from before 0.12 does not ask.
   - It may be changed at any time: it is read when a ticket is made.

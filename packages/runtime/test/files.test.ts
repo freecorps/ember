@@ -5,7 +5,7 @@ import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm,
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_PART_SIZE, defineApp, type FileIds, fileKey, FileStore, proxySigner, s3Signer, type SqlRow, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
+import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleR2Event, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import { schemaRefused } from "./app.ts";
@@ -950,8 +950,12 @@ describe("files: what a confirmation goes by", () => {
     const again = () => confirmUpload(bucket, rpc(shard), shard, t.storageId, t.token);
     expect(await again()).toMatchObject({ ok: true });
     expect(calls).toEqual(["head", "head", "head", "delete"]);
-    // As its R2 event finds it, after the client.
+    // The event of the object in t/, after the client: no file waits at that key any more.
     calls.length = 0;
+    const event = { action: "PutObject", object: { key: tmp, size: data.length } };
+    expect(await handleR2Event(event as never, { env: { ...env, EMBER_FILES: bucket } as never, rpc, checkShard: String })).toEqual({ confirmed: [] });
+    expect(calls).toEqual([]);
+    // The client, once more.
     expect(await again()).toMatchObject({ ok: true });
     expect(calls).toEqual(["head", "head"]);
   });
