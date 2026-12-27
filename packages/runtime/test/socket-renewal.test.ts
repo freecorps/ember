@@ -126,14 +126,14 @@ async function sub(c: Client, qid: string, fn = "app:list") {
   return (await c.waitFor<Snap>(is("snap", (m) => m.qid === qid))).value;
 }
 const add = (c: Client, mid: string, body = mid) => c.send({ t: "mut", mid, fn: "app:add", args: { body } } as ClientMessage);
-const answer = (c: Client, mid: string) => c.waitFor<Extract<ServerMessage, { t: "mres" }>>(is("mres", (m) => m.mid === mid));
+const answer = (c: Client, mid: string, ms?: number) => c.waitFor<Extract<ServerMessage, { t: "mres" }>>(is("mres", (m) => m.mid === mid), ms);
 /** A commit by nobody's socket. */
 const commit = async (shard: string, body: string) => {
   const res = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:add", args: { body }, shard }) });
   expect(res.status).toBe(200);
 };
-const until = async (ok: () => boolean | Promise<boolean>, what: string) => {
-  for (const end = Date.now() + 5_000; !(await ok()); await sleep(5)) if (Date.now() > end) throw new Error(`not seen: ${what}`);
+const until = async (ok: () => boolean | Promise<boolean>, what: string, ms = 5_000) => {
+  for (const end = Date.now() + ms; !(await ok()); await sleep(5)) if (Date.now() > end) throw new Error(`not seen: ${what}`);
 };
 const wrote = (shard: string) => inside(shard, (_i, st) => st.storage.sql.exec("SELECT body FROM notes").toArray().map((x) => x.body));
 /** What `gate` holds, until it is called. */
@@ -1201,9 +1201,11 @@ for (const frame of ["hello", "auth"] as const) {
       return { shard, c, release, again };
     }
 
+    /** For thousands of frames or many MiB: 1 s on a laptop, more than 5 on a busy runner. They only have to be done. */
+    const MANY = 30_000;
     /** The shard has `n` frames of some socket waiting: sent is not arrived. */
     const arrived = (shard: string, n: number) =>
-      until(() => inside(shard, (i, st) => st.getWebSockets().some((ws) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number }> }).waiting.get(ws)?.frames === n)), `${n} waiting`);
+      until(() => inside(shard, (i, st) => st.getWebSockets().some((ws) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number }> }).waiting.get(ws)?.frames === n)), `${n} waiting`, MANY);
     /** `n` small frames that do nothing. */
     const idle = (c: Client, n: number) => {
       for (let i = 0; i < n; i++) c.send({ t: "unsub", qid: "none" } as ClientMessage);
@@ -1216,9 +1218,9 @@ for (const frame of ["hello", "auth"] as const) {
       add(c, "last");
       await arrived(shard, 4_096);
       release();
-      expect(await answer(c, "last")).toMatchObject({ ok: true, value: "a" });
+      expect(await answer(c, "last", MANY)).toMatchObject({ ok: true, value: "a" });
       expect(await wrote(shard)).toEqual(["first", "last"]);
-    });
+    }, 2 * MANY);
 
     it("15 MiB wait, and one frame over 1 MiB is refused as ever: the socket goes on", async () => {
       const { shard, c, release } = await checking();
@@ -1227,10 +1229,10 @@ for (const frame of ["hello", "auth"] as const) {
       for (const m of mids) add(c, m, m + "x".repeat(1_000_000));
       await arrived(shard, 16);
       release();
-      expect(await answer(c, "m14")).toMatchObject({ ok: true, value: "a" });
+      expect(await answer(c, "m14", MANY)).toMatchObject({ ok: true, value: "a" });
       expect(c.frames.filter((m) => m.t === "err")).toEqual([expect.objectContaining({ code: "frame_too_large" })]);
       expect((await wrote(shard)).map((b) => String(b).slice(0, 3))).toEqual(mids.map((m) => `${m}x`.slice(0, 3)));
-    });
+    }, 2 * MANY);
 
     for (const [what, fill] of [
       ["the 4,097th", (c: Client) => (add(c, "m0"), idle(c, 4_096))],
