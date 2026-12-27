@@ -218,7 +218,7 @@ flowchart LR
 
 ## Examples
 
-Each example contains a complete `ember/` backend, a Vite + React frontend in `web/` (`src/` in `tanstack-start`; none in `email-lite` and `webhooks`), and integration tests run by `bun run check`.
+Each example contains a complete `ember/` backend, a Vite + React frontend in `web/` (`src/` in `tanstack-start`; none in `email-lite`, `convex-parity` and `webhooks`), and integration tests run by `bun run check`.
 
 | Example | Highlights |
 |---|---|
@@ -228,6 +228,7 @@ Each example contains a complete `ember/` backend, a Vite + React frontend in `w
 | [`examples/e2ee`](examples/e2ee) | End-to-end encrypted org: sigchains, vault unlock/lock, `.e2ee()` docs, `EMBERF2` R2 files, O(1) sharing, zero-access email, hybrid encrypted search, device pairing |
 | [`examples/tanstack-start`](examples/tanstack-start) | TanStack Start with Better Auth: a page rendered on the server as its visitor, live in the browser without a second download |
 | [`examples/email-lite`](examples/email-lite) | Minimal app demonstrating `@freecorps/ember-email` |
+| [`examples/convex-parity`](examples/convex-parity) | What a Convex app ports to as is: the typed module-level `env`, a conditional cron, and code that walks the schema to erase a tenant |
 | [`examples/webhooks`](examples/webhooks) | A provider's webhook that names no tenant: a global index and `ctx.directory.lookup` lead it to the organization's shard, which checks it |
 | [`apps/example-expo`](apps/example-expo) | Expo / React Native chat app with sign-in, offline queue, and push notifications |
 
