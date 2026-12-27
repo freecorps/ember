@@ -14,15 +14,7 @@ const released = JSON.parse(readFileSync(RELEASED, "utf8")) as Released;
 const root = new URL("../../../", import.meta.url);
 
 /** The new fields of the tables that the release has, and why an app that only took the new version has none of them. */
-const ADDED: Record<string, string> = {
-  "audit$entries.operator": "only a write of an operator, by the option `operator` of `fromAuth` (packages/audit/README.md says so)",
-  "migrations$migrations.chain": "only a series of `/convex`",
-  "migrations$migrations.paused": "only a `oneBatchOnly` of `/convex`",
-  "webhooks$pool$work.convex": "only items of workpool's `/convex`, which this pool never has",
-  "webhooks$pool$work.delayed": "the same",
-  "workpool$work.convex": "only items of `/convex`",
-  "workpool$work.delayed": "the same",
-};
+const ADDED: Record<string, string> = {};
 type Fields = Record<string, unknown>;
 const fieldsOf = (m: SchemaManifest, table: string): Fields => {
   const d = m.tables[table]!.document as { kind: string; fields?: Fields };
