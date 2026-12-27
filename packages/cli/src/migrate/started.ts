@@ -37,6 +37,7 @@ import type { Other } from "./one-load.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { Races } from "./races.ts";
 import { type Claims, clash, Database, isCounting, type SharedRow, type Touches } from "./touches.ts";
+import { mayBePromise, ValueMaps } from "./value-maps.ts";
 
 /** Why a function stays async: `verb` and `klass.why` are the sentence ("uses `p` ..."). */
 export interface Started {
@@ -114,6 +115,7 @@ export class StartedCalls {
    */
   private readonly following: Database;
   private readonly left: LeftUnderWay;
+  private readonly valueMaps: ValueMaps;
   private readonly found = new Map<FnNode, Started[]>();
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
@@ -136,6 +138,7 @@ export class StartedCalls {
     this.db = new Database(a);
     this.following = new Database(a, true);
     this.left = new LeftUnderWay(a, this.db);
+    this.valueMaps = new ValueMaps(a);
     this.races = new Races(a, this.db);
     this.awaits = new Awaits(a, new Set());
   }
@@ -1132,7 +1135,7 @@ export class StartedCalls {
         return;
       }
       const key = this.keyOf(x);
-      if (key && !awaited.has(key) && (returned ? mayHoldPromise(a, x) : !this.isValue(x))) awaited.set(key, x);
+      if (key && !awaited.has(key) && (returned ? mayBePromise(a, a.checker.getTypeAtLocation(x)) : !this.isValue(x))) awaited.set(key, x);
     };
     const visit = (n: ts.Node, fn: FnNode): void => {
       if (ts.isTypeNode(n)) return;
@@ -1171,6 +1174,7 @@ export class StartedCalls {
     const d = ts.isIdentifier(e) ? this.a.declOf(e) : undefined;
     const values = d && ts.isVariableDeclaration(d) ? this.a.assignedValues(d) : null;
     if (values?.length && values.every((v) => isMade(skipOuter(v)))) return true;
+    if (this.valueMaps.isOf(e)) return true;
     const t = this.a.checker.getTypeAtLocation(e);
     return (t.isUnion() ? t.types : [t]).every((p) => !!(p.flags & PRIMITIVE) || (!!p.getProperty("_id") && !!p.getProperty("_creationTime") && !p.getProperty("then")));
   }
@@ -1208,12 +1212,6 @@ const PRIMITIVE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFla
 /** A value the language makes there, or one that was waited for. */
 const isMade = (x: ts.Expression): boolean =>
   ts.isAwaitExpression(x) || ts.isLiteralExpression(x) || ts.isTemplateExpression(x) || ts.isArrayLiteralExpression(x) || ts.isObjectLiteralExpression(x) || isFnNode(x) || ts.isPrefixUnaryExpression(x) || [K.NullKeyword, K.TrueKeyword, K.FalseKeyword].includes(x.kind);
-/** A type that holds a Promise, or that may without saying so: `any`, `T`, `{}`. */
-function mayHoldPromise(a: Analysis, e: ts.Expression): boolean {
-  const t = a.checker.getTypeAtLocation(e);
-  // (`T & {}`: a `T` that is not null.)
-  return (t.isUnion() ? t.types : [t]).some((p) => (p.isIntersection() ? p.types : [p]).some((q) => q.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) || !!a.checker.getPropertyOfType(a.checker.getApparentType(p), "then") || a.checker.typeToString(p) === "{}");
-}
 /** `Boolean(x)`, `isPromise(x)`: a function that says what its argument is. */
 function isTest(a: Analysis, call: ts.CallExpression): boolean {
   const callee = skipOuter(call.expression);

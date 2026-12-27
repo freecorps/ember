@@ -123,6 +123,12 @@ export async function oracle(dir: string): Promise<Oracle> {
           return rows[0] ?? null;
         },
         take: async (n: number) => (await all()).slice(0, n),
+        // (Its cursors are its own: how many rows are before the page.)
+        paginate: async ({ numItems, cursor }: { numItems: number; cursor: string | null }) => {
+          const rows = await all();
+          const end = Number(cursor ?? 0) + numItems;
+          return { page: rows.slice(end - numItems, end), isDone: end >= rows.length, continueCursor: String(end) };
+        },
         async *[Symbol.asyncIterator]() {
           yield* await all();
         },
