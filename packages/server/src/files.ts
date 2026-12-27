@@ -177,7 +177,7 @@ export interface UploadTicket {
   shard: string;
   /** Capability for the upload endpoints (`/api/storage/*`): multipart, proxy PUT and confirm. */
   token: string;
-  /** The content is already stored and ready: nothing to upload. */
+  /** The content is already stored and ready: nothing to upload. Only with `defineApp({ storage: { knownUploads: "skip" } })` (`KnownUploads`). */
   exists?: true;
   /** Single PUT: an absolute presigned URL (R2 S3 API) or a path on the Worker (proxy mode). */
   url?: string;
@@ -614,6 +614,8 @@ export type FileIds = "shared" | "unique";
  * leaves it until `ctx.storage.delete`, as Convex does. Uploads that failed, or that nobody finished, go either way.
  */
 export type UnreferencedFiles = "collect" | "keep";
+/** What a ticket of `generateUploadUrl({ sha256 })` says for bytes that the shard has (`defineApp({ storage: { knownUploads } })`). */
+export type KnownUploads = "send" | "skip";
 
 /**
  * What `ctx.storage.delete` does with a file that a `v.file()` field names: "refuse", it throws `FileInUse`; "allow", it deletes the
@@ -633,6 +635,8 @@ export interface FileStoreOptions {
   fileIds?: FileIds;
   /** `defineApp({ storage: { unreferenced } })` (default "collect"). */
   unreferenced?: UnreferencedFiles;
+  /** `defineApp({ storage: { knownUploads } })` (default "send"). */
+  knownUploads?: KnownUploads;
   /** `defineApp({ storage: { deleteInUse } })` (default "refuse"). */
   deleteInUse?: DeleteInUse;
   /**
@@ -782,7 +786,7 @@ export class FileStore {
     const signer = this.signer();
     const ttl = this.options.urlTtlSeconds ?? DEFAULT_URL_TTL_S;
     const multipart = !!o.multipart || (o.size !== undefined && o.size > MAX_SINGLE_PUT);
-    if (o.sha256) {
+    if (o.sha256 && this.options.knownUploads === "skip") {
       // Only a ready copy is reused (a pending one is not, and is not worth reading).
       const same = this.readyOf(o.sha256);
       if (same) {
@@ -793,8 +797,10 @@ export class FileStore {
     }
     const id = newStorageId(now);
     const token = randomToken();
-    // A sha-keyed object being garbage collected must not be overwritten by a new upload: go through t/ instead.
-    const direct = !!o.sha256 && !multipart && !this.isDeleting(fileKey(shard, o.sha256));
+    // Straight to the key of its content only where nothing else of this shard has that key or waits for it. Else through t/, where what lies
+    // there is what this client sent: the confirmation hashes that, and keeps the one object. (Nor is an object overwritten that is being deleted.)
+    const at = o.sha256 && !multipart ? fileKey(shard, o.sha256) : null;
+    const direct = at !== null && !(this.options.knownUploads === "skip" ? this.isDeleting(at) : this.isTaken(at));
     const key = direct ? fileKey(shard, o.sha256!) : tmpKey(shard, id);
     this.write(
       `INSERT INTO ${q(FILES_TABLE)} ("id", "sha256", "size", "content_type", "refcount", "state", "key", "token", "multipart", "created_at", "updated_at", "zero_since") VALUES (?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?)`,
@@ -812,7 +818,8 @@ export class FileStore {
         expiresIn: ttl,
         ...(o.contentType ? { contentType: o.contentType } : {}),
         ...(o.size !== undefined ? { size: o.size } : {}),
-        ...(direct ? { sha256: o.sha256! } : {}),
+        // (Also through t/: R2 then says what was sent, and the confirmation does not read it.)
+        ...(o.sha256 ? { sha256: o.sha256 } : {}),
       });
       ticket.url = put.url;
       ticket.method = "PUT";
@@ -980,6 +987,11 @@ export class FileStore {
   /** Whether a GC turn, or an orphan sweep, is deleting the object behind `key`. By the few rows that are being deleted (`+`: not by the key, which thousands may share). */
   private isDeleting(key: string): boolean {
     return this.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE +"key" = ? AND "state" = 'deleting' LIMIT 1`, key).length > 0;
+  }
+
+  /** Whether a file of this shard has the object at `key`, waits for it or lets it go. (`+`: by the key, whose first row says it as a rule.) */
+  private isTaken(key: string): boolean {
+    return this.exec(`SELECT 1 AS x FROM ${q(FILES_TABLE)} WHERE "key" = ? AND +"state" IN ('pending', 'ready', 'deleting') LIMIT 1`, key).length > 0;
   }
 
   /** The file for content that `same` has: `same` itself, or a new one (`fileIds: "unique"`, or `same` was deleted). */

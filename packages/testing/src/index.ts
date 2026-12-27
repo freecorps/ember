@@ -582,6 +582,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     // (Never with ids that several may hold, as `defineApp` says.)
     deleteInUse: ownRules?.deleteInUse ?? (fileIds === "unique" ? rulesDefault?.deleteInUse : undefined) ?? "refuse",
   };
+  const known = ownRules?.knownUploads ? { knownUploads: ownRules.knownUploads } : {};
   const signer = rulesDefault?.signer ?? testSigner;
   const told = (rule: keyof FileRules) => void (ownRules?.[rule] ?? rulesDefault?.told(rule));
   const onDelete = (_id: string, found: "named" | "unnamed" | "none") => void (found !== "unnamed" && told("deleteInUse"));
@@ -603,7 +604,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...(triggers ? { triggers } : {}),
         scheduledFunctions: readerOf(shard),
         // `ctx.storage` of queries and mutations over the shard's `_files`, with the test deployment's URLs.
-        storage: { shard: () => shard, signer, blobUrls: testBlobUrls, ...fileRules, onDelete },
+        storage: { shard: () => shard, signer, blobUrls: testBlobUrls, ...fileRules, ...known, onDelete },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
         ...(authHost ? { authShards: authHost.shards } : {}),
@@ -980,7 +981,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           bucket,
           now,
           wait: (what) => runs.wait(what),
-          rules: { ...fileRules, told, signer },
+          rules: { ...fileRules, ...known, told, signer },
         })),
         blobs: watched(memoryBlobs({
           driver: () => {
@@ -1152,7 +1153,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           },
           bucket,
           now,
-          rules: { ...fileRules, told, signer },
+          rules: { ...fileRules, ...known, told, signer },
           added: (key) => void added.push(key),
         });
         const inline = {

@@ -36,7 +36,7 @@ import { cronFunctionName, cronList, type CronDef, type CronsExport } from "./cr
 import { rewriteComponentDue } from "./due.ts";
 import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
-import type { DeleteInUse, FileIds, UnreferencedFiles } from "./files.ts";
+import type { DeleteInUse, FileIds, KnownUploads, UnreferencedFiles } from "./files.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
 import { appOrigins, type AppOrigins, type OriginsInput } from "./origins.ts";
 import { checkProjections, type ProjectionDefinition } from "./projection.ts";
@@ -465,19 +465,27 @@ export interface AppStorage {
    * got the id: an app that changes from "shared" has files whose id several owners may hold, and a delete takes such a file from each.
    */
   deleteInUse?: DeleteInUse;
+  /**
+   * What a client does whose upload says its SHA-256 (`generateUploadUrl({ sha256 })`) and whose bytes the shard has already. "send"
+   * (default): it sends them all the same; they are stored once. "skip": the ticket says `exists: true`, and nothing is sent. That saves the
+   * traffic, and it means that within a shard whoever knows the SHA-256 of a file gets the file: only for an app in which that is
+   * no secret from anyone who may upload there.
+   */
+  knownUploads?: KnownUploads;
 }
 
 function checkStorage(storage: unknown): Readonly<AppStorage> {
   if (storage === undefined) return Object.freeze({});
-  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3, fileIds?: \"shared\" | \"unique\", unreferenced?: \"collect\" | \"keep\", deleteInUse?: \"refuse\" | \"allow\" })");
-  for (const k of Object.keys(storage)) if (k !== "compactFormat" && k !== "fileIds" && k !== "unreferenced" && k !== "deleteInUse") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat, fileIds, unreferenced, deleteInUse)`);
-  const { compactFormat: f, fileIds, unreferenced, deleteInUse } = storage as AppStorage;
+  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3, fileIds?: \"shared\" | \"unique\", unreferenced?: \"collect\" | \"keep\", deleteInUse?: \"refuse\" | \"allow\", knownUploads?: \"send\" | \"skip\" })");
+  for (const k of Object.keys(storage)) if (k !== "compactFormat" && k !== "fileIds" && k !== "unreferenced" && k !== "deleteInUse" && k !== "knownUploads") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat, fileIds, unreferenced, deleteInUse, knownUploads)`);
+  const { compactFormat: f, fileIds, unreferenced, deleteInUse, knownUploads } = storage as AppStorage;
   if (f !== undefined && f !== 2 && f !== 3) throw new Error(`defineApp: storage.compactFormat must be 2 or 3 (got ${JSON.stringify(f) ?? String(f)})`);
   if (fileIds !== undefined && fileIds !== "shared" && fileIds !== "unique") throw new Error(`defineApp: storage.fileIds must be "shared" or "unique" (got ${JSON.stringify(fileIds) ?? String(fileIds)})`);
   if (unreferenced !== undefined && unreferenced !== "collect" && unreferenced !== "keep") throw new Error(`defineApp: storage.unreferenced must be "collect" or "keep" (got ${JSON.stringify(unreferenced) ?? String(unreferenced)})`);
   if (deleteInUse !== undefined && deleteInUse !== "refuse" && deleteInUse !== "allow") throw new Error(`defineApp: storage.deleteInUse must be "refuse" or "allow" (got ${JSON.stringify(deleteInUse) ?? String(deleteInUse)})`);
+  if (knownUploads !== undefined && knownUploads !== "send" && knownUploads !== "skip") throw new Error(`defineApp: storage.knownUploads must be "send" or "skip" (got ${JSON.stringify(knownUploads) ?? String(knownUploads)})`);
   if (deleteInUse === "allow" && fileIds !== "unique") throw new Error('defineApp: storage.deleteInUse "allow" needs storage.fileIds "unique": with "shared" (the default), whoever stores the same bytes gets the same id, and one delete would take the file from all of them');
-  return Object.freeze({ ...(f === undefined ? {} : { compactFormat: f }), ...(fileIds === undefined ? {} : { fileIds }), ...(unreferenced === undefined ? {} : { unreferenced }), ...(deleteInUse === undefined ? {} : { deleteInUse }) });
+  return Object.freeze({ ...(f === undefined ? {} : { compactFormat: f }), ...(fileIds === undefined ? {} : { fileIds }), ...(unreferenced === undefined ? {} : { unreferenced }), ...(deleteInUse === undefined ? {} : { deleteInUse }), ...(knownUploads === undefined ? {} : { knownUploads }) });
 }
 
 /**
@@ -489,7 +497,8 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
  * migrations create format 2 compact tables from now on (the rollback lever for format 3; default 3); `storage.fileIds`:
  * "unique" gives each stored file an id of its own, also for bytes that are there (default "shared"); `storage.unreferenced`:
  * "keep" leaves a file that no `v.file()` names until it is deleted (default "collect": it goes after 24 h); `storage.deleteInUse`: "allow" lets `ctx.storage.delete` take a file
- * that documents name (default "refuse": `FileInUse`). `channels`: the
+ * that documents name (default "refuse": `FileInUse`); `storage.knownUploads`: "skip" spares a client the upload of bytes that the
+ * shard has, by their SHA-256 alone (default "send"). `channels`: the
  * ephemeral channels sockets may join (`{ "room:*": { authorize: (identity, { param, shard }) => boolean, payload?, state? } }`).
  * `onError`: called with each unhandled function error (`FunctionErrorReport`; not application errors, not refusals),
  * after the caller got its failure: an error tracker's hook (`sentryErrorReporter` of `@freecorps/ember-sentry`).

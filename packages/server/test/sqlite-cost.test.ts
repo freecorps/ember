@@ -278,10 +278,23 @@ describe("files GC: index use", () => {
     for (const [i, ix] of ["_files_sha", "_files_gone", "_files_sha"].entries()) expect(details[i]).toMatch(new RegExp(`^SEARCH _files USING (COVERING )?INDEX ${ix} \\(sha256=\\?\\)$`));
   });
 
-  test("generateUploadUrl reads only a ready copy of the content", () => {
+  test("generateUploadUrl seeks the key of the content once, however many files have it", () => {
+    const sha = "c".repeat(64);
+    const key = fileKey("org:a", sha);
+    const driver = filesDb(Array.from({ length: 500 }, (_, i) => ({ id: `r${i}`, state: "ready", refcount: 1, zero_since: null, sha256: sha, key })));
+    const fs = FileStore.ofDriver(driver, { shard: () => "org:a", signer: { putUrl: () => ({ url: "u", headers: {} }), getUrl: () => "g" } as never });
+    const r = trace(driver, () => fs.generateUploadUrl({ sha256: sha }, 10));
+    expect(r.value).toMatchObject({ url: "u" });
+    const [first] = r.stmts;
+    expect(first!.params).toEqual([key]);
+    expect(first!.sql).toMatch(/LIMIT 1$/);
+    expect(plan(driver, first!.sql, first!.params).filter((d) => d.includes("_files"))).toEqual([expect.stringMatching(/^SEARCH _files USING INDEX _files_key \(key=\?\)$/)]);
+  });
+
+  test("generateUploadUrl reads only a ready copy of the content (knownUploads: skip)", () => {
     const sha = "c".repeat(64);
     const driver = filesDb([{ id: "p1", state: "pending", refcount: 0, zero_since: 5, sha256: sha }]);
-    const fs = FileStore.ofDriver(driver, { shard: () => "org:a", signer: { putUrl: () => ({ url: "u", headers: {} }), getUrl: () => "g" } as never });
+    const fs = FileStore.ofDriver(driver, { shard: () => "org:a", knownUploads: "skip", signer: { putUrl: () => ({ url: "u", headers: {} }), getUrl: () => "g" } as never });
     const pending = trace(driver, () => fs.generateUploadUrl({ sha256: sha }, 10));
     expect(pending.value.exists).toBeUndefined();
     expect(pending.stmts[0]!.sql).toContain(`"sha256" = ? AND "state" = 'ready'`);
