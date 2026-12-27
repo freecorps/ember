@@ -34,11 +34,23 @@ describe("a helper that takes one member of the ctx, beside a callback", () => {
     ["for the rest of what it gets", given("(run: (...all: any[]) => void) => void", "(run) => { run(1); }", "(run: (c: QueryCtx) => void) => void", `lift((c) => ${ASKS});`)],
     ["of the rest of what is given", given("(...run: Array<(c: any) => void>) => void", "(...run) => { run[0]!(1); }", "(run: (c: QueryCtx) => void) => void", `lift((c) => ${ASKS});`)],
     ["that gets an object with it", given("(run: (i: { c: any }) => void) => void", "(run) => { run({ c: 1 }); }", "(run: (i: { c: QueryCtx }) => void) => void", `lift(({ c }) => ${ASKS});`)],
+    ["that is a member of what is given", given("(by: { run: (c: any) => void }) => void", "(by) => { by.run(1); }", "(by: { run: (c: QueryCtx) => void }) => void", `lift({ run: (c) => ${ASKS} });`)],
+    ["that is a method of what is given", given("{ each(by: { run(c: any): void }): void }", "{ each(by) { by.run(1); } }", "{ each(by: { run(c: QueryCtx): void }): void }", `lift.each({ run: (c) => ${ASKS} });`)],
+    ["that is a member which may be missing", given("(by?: { run?: (c: any) => void }) => void", "(by) => { by?.run?.(1); }", "(by: { run?: (c: QueryCtx) => void }) => void", `lift({ run: (c) => ${ASKS} });`)],
     ["of an object that is given to a function", `type Crane = { each(run: (c: any) => void): void };\nasync function lifted(lift: { each(run: (c: QueryCtx) => void): void }, id: string) { const all: Array<Promise<string[]>> = []; lift.each((c) => ${ASKS}); return await Promise.all(all); }\nconst crane: Crane = { each(run) { run(1); } };\n${f("return [await lifted(crane, id), await tagsOf(ctx, [id])];")}`],
   ])("%s, that gets any where a ctx is said: stays", async (_, source) => {
     const { isSync, said } = await converted(source);
     expect(isSync).toBe(false);
     expect(said.join("\n")).toMatch(/tagsOf stays async|f stays async/);
+  });
+
+  // (Each with each would be 14,400 pairs.)
+  const events = (name: string, c: string) => `interface ${name} {\n${Array.from({ length: 120 }, (_, i) => `  on(name: "lift ${i}", run: (c: ${c}, at: ${i}) => void): void;`).join("\n")}\n}\n`;
+  it.each([["texts", "number | string", "string"], ["the ctx", "QueryCtx", "QueryCtx"]])("of a hundred overloads, that get %s: converts", async (_, near, far) => {
+    expect(await converted(`${events("Near", near)}${events("Far", far)}const near: Near = { on() {} };\n${f("const far: Far = near; void far; return await tagsOf(ctx, [id]);")}`)).toEqual({ isSync: true, said: [] });
+  });
+  it("of another member of what is given, that gets any: converts", async () => {
+    expect(await converted(`const crane: (by: { run: (c: QueryCtx) => void; say: (x: any) => void }) => void = () => {};\n${f("const lift: (by: { run: (c: QueryCtx) => void; say: (x: string) => void }) => void = crane; void lift; return await tagsOf(ctx, [id]);")}`)).toEqual({ isSync: true, said: [] });
   });
 
   it("that gets the ctx, and any in another place: converts, and answers as the original", async () => {

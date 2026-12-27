@@ -61,7 +61,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       ...heldBy(x),
       ...[x.getStringIndexType(), x.getNumberIndexType()].filter((y) => !!y),
       ...(x.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(x).filter((p) => isOurs(p, x)).map((p) => checker.getTypeOfSymbol(p)) : []),
-      ...checker.getSignaturesOfType(x, ts.SignatureKind.Call).flatMap((c) => [checker.getReturnTypeOfSignature(c), ...c.parameters.flatMap((p) => typesOf(checker.getTypeOfSymbol(p)).flatMap((y) => checker.getSignaturesOfType(y, ts.SignatureKind.Call))).flatMap((f) => f.parameters.map((p) => checker.getTypeOfSymbol(p)))]),
+      ...checker.getSignaturesOfType(x, ts.SignatureKind.Call).flatMap((c) => [checker.getReturnTypeOfSignature(c), ...c.parameters.flatMap((_, i) => callbacksAt(c, i)).flatMap(([f]) => f.parameters.map((p) => checker.getTypeOfSymbol(p)))]),
     ]);
   const isReference = (t: ts.Type): boolean => !!(((t as ts.ObjectType).objectFlags ?? 0) & ts.ObjectFlags.Reference);
   const argumentsOf = (t: ts.Type): readonly ts.Type[] => (isReference(t) ? checker.getTypeArguments(t as ts.TypeReference) : (t.aliasTypeArguments ?? []));
@@ -175,14 +175,18 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
         const [gives, wants] = [x, y].map((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => checker.getReturnTypeOfSignature(c)));
         gives!.forEach((h) => wants!.forEach((o) => meets(h, o)));
         // (`each: (run: (c: any) => void) => void` for one whose `run` is given a ctx: what the callback gets, each by its place.)
-        for (const has of checker.getSignaturesOfType(x, ts.SignatureKind.Call))
-          for (const of of checker.getSignaturesOfType(y, ts.SignatureKind.Call))
-            of.parameters.forEach((_, i) => {
-              for (const asks of callbacksAt(of, i)) for (const runs of callbacksAt(has, i)) asks.parameters.forEach((_, k) => {
-                const [h, o] = [givenAt(runs, k), givenAt(asks, k)];
-                if (h && o) meets(h, o);
+        const mine = checker.getSignaturesOfType(x, ts.SignatureKind.Call);
+        for (const of of mine.length ? checker.getSignaturesOfType(y, ts.SignatureKind.Call) : [])
+          of.parameters.forEach((_, i) => {
+            for (const [calls, name] of callbacksAt(of, i))
+              calls.parameters.forEach((_, k) => {
+                // (An interface may say `on(name, run)` a hundred times: only one that is given such a member is of interest.)
+                const o = givenAt(calls, k);
+                if (!o || !asks(o).length) return;
+                const all = new Set(mine.flatMap((f) => callbacksAt(f, i).flatMap(([runs, as]) => (as === name ? (givenAt(runs, k) ?? []) : []))));
+                all.forEach((h) => meets(h, o));
               });
-            });
+          });
       }
   };
   /** What a call of a function gives for its parameter `at`, or for one of its `...rest`. */
@@ -194,10 +198,19 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
     const t = checker.getTypeOfSymbol(p);
     return isRest ? (t.getNumberIndexType() ?? t) : t;
   };
-  const callbacksAt = (f: ts.Signature, at: number): readonly ts.Signature[] => {
+  /** The functions that a call of `f` has by its parameter `at`: that is one, or has it for a member (`{ run: (c: QueryCtx) => void }`), with its name. */
+  const callbacksAt = (f: ts.Signature, at: number): ReadonlyArray<readonly [ts.Signature, string]> => {
     const t = givenAt(f, at);
-    return t ? typesOf(t).flatMap((y) => checker.getSignaturesOfType(y, ts.SignatureKind.Call)) : [];
+    if (!t) return [];
+    let all = calledBack.get(t);
+    if (!all) {
+      const calls = (y: ts.Type, name: string): Array<readonly [ts.Signature, string]> => typesOf(y).flatMap((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => [c, name] as const));
+      const members = typesOf(t).flatMap((y) => (y.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(y).filter((p) => isOurs(p, y)) : []));
+      calledBack.set(t, (all = [...calls(t, ""), ...members.flatMap((p) => calls(checker.getTypeOfSymbol(p), `.${p.name}`))]));
+    }
+    return all;
   };
+  const calledBack = new Map<ts.Type, ReadonlyArray<readonly [ts.Signature, string]>>();
   /** A value where one with such a member is asked for. */
   const given = (e: ts.Expression, to: ts.Type | undefined): void => {
     if (!to) return;
