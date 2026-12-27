@@ -59,6 +59,14 @@ export interface UploadPlacement {
   target?: unknown[];
 }
 
+/** `observability` as Cloudflare keeps it: `enabled` and `head_sampling_rate` are short for `logs`'s; the rest is set outside ember.json. */
+export interface FullObservability {
+  enabled?: boolean;
+  head_sampling_rate?: number | null;
+  logs?: { enabled?: boolean; head_sampling_rate?: number | null } | null;
+  traces?: object | null;
+}
+
 export interface WorkerMetadata {
   main_module: string;
   compatibility_date: string;
@@ -69,7 +77,7 @@ export interface WorkerMetadata {
    * Workers Logs: on, or off; `head_sampling_rate` (0..1) keeps that fraction of invocations' logs. A setting of the
    * script, not of a version: only a Script PUT applies it, so beside a version upload it is patched (`script-settings`).
    */
-  observability: WorkerObservability;
+  observability: WorkerObservability | FullObservability;
   /** Binding types carried over from the previous version (secrets set with `ember env set` / `ember keys rotate`). */
   keep_bindings: string[];
   annotations?: Record<string, string>;
@@ -100,10 +108,10 @@ export interface CurrentState {
   subdomain?: { enabled: boolean; previews_enabled: boolean };
   /**
    * The Worker's settings (`GET .../settings`: the latest uploaded version's `limits` and `placement`, the script's
-   * `observability`); a field that is absent is not set. All absent: they could not be read (the deploy applies
+   * `observability`, `logpush` and `tail_consumers`); a field that is absent is not set. All absent: they could not be read (the deploy applies
    * ember.json's).
    */
-  settings?: { limits?: UploadLimits; placement?: UploadPlacement; observability?: { enabled?: boolean; head_sampling_rate?: number | null } };
+  settings?: { limits?: UploadLimits; placement?: UploadPlacement; observability?: FullObservability; logpush?: true; tail_consumers?: unknown[] };
 }
 
 export interface MetadataInput {
@@ -157,7 +165,7 @@ export interface MetadataInput {
   limits?: WorkerLimits;
   /** ember.json `placement`. */
   placement?: WorkerPlacement;
-  /** What the Worker has now: the `limits` and `placement` that ember.json does not set are sent back as they are. */
+  /** What the Worker has now: the `limits`, `placement` and traces that ember.json does not set are sent back as they are. */
   settings?: CurrentState["settings"];
 }
 
@@ -381,7 +389,7 @@ export function buildMetadata(i: MetadataInput): { metadata: WorkerMetadata; cre
     compatibility_flags: workerCompatibilityFlags(i),
     bindings,
     exports,
-    observability: i.observability ?? { enabled: true },
+    observability: withLogs(i.observability ?? { enabled: true }, i.settings?.observability),
     keep_bindings: ["secret_text", "secret_key"],
     ...(Object.keys(limits).length ? { limits } : {}),
     ...(placement ? { placement } : {}),
@@ -407,14 +415,23 @@ export function settingsChanges(metadata: Pick<WorkerMetadata, "limits" | "place
 export const placementName = (p: UploadPlacement): string => (p.mode && Object.keys(p).length === 1 ? p.mode : JSON.stringify(p));
 
 /**
- * What to patch for the Worker's logs to be as ember.json says; null when they are. The rate is always named, as a
- * patch without it may keep the old one.
+ * ember.json's `observability` over what the Worker has, for an API that may replace the whole object: the traces and
+ * the rest of `logs` stay. `logs` gets the two fields too, as they are what the short ones stand for.
  */
-export function observabilityChange(want: WorkerObservability, now: CurrentState["settings"]): WorkerObservability | null {
-  const rate = want.head_sampling_rate ?? 1;
-  const has = now?.observability;
-  if (now && (has?.enabled ?? false) === want.enabled && (!want.enabled || (has?.head_sampling_rate ?? 1) === rate)) return null;
-  return want.enabled ? { enabled: true, head_sampling_rate: rate } : { enabled: false };
+function withLogs(want: WorkerObservability, now: FullObservability | undefined): WorkerObservability | FullObservability {
+  if (!now) return want;
+  const { enabled: _e, head_sampling_rate: _r, logs, ...rest } = now;
+  const fields = want.enabled ? { enabled: true, head_sampling_rate: want.head_sampling_rate ?? 1 } : { enabled: false };
+  return { ...rest, ...fields, ...(logs ? { logs: { ...logs, ...fields } } : {}) };
+}
+
+/** Whether a Worker logs, and which fraction of its invocations: a Worker with everything off has no `observability`. */
+const logsOf = (o: FullObservability = {}) => ({ on: o.logs?.enabled ?? o.enabled ?? false, rate: o.logs?.head_sampling_rate ?? o.head_sampling_rate ?? 1 });
+
+/** Whether the Worker's logs are not as ember.json says, or not known (`metadata.observability` is what to patch then). */
+export function logsDiffer(want: WorkerMetadata["observability"], now: CurrentState["settings"]): boolean {
+  const w = logsOf(want), has = logsOf(now?.observability);
+  return !now || has.on !== w.on || (w.on && has.rate !== w.rate);
 }
 
 /** The metadata with secret values replaced (for printing). */
@@ -440,7 +457,7 @@ export type Step =
   | { kind: "upload-version"; method: "POST"; path: string }
   | { kind: "deploy"; method: "POST"; path: string; versions: Array<{ version_id: string; percentage: number }> }
   /** `observability` changed beside a version upload, which does not apply it. */
-  | { kind: "script-settings"; method: "PATCH"; path: string; body: { observability: WorkerObservability } }
+  | { kind: "script-settings"; method: "PATCH"; path: string; body: { observability: WorkerMetadata["observability"] } }
   | { kind: "schedules"; method: "PUT"; path: string; body: Array<{ cron: string }> }
   | { kind: "subdomain"; method: "POST"; path: string; body: { enabled: true; previews_enabled: false } }
   /** After the deploy: GET <url>/api/auth/jwks and store it as the EMBER_AUTH_JWKS secret (first verifies need no DO call). */
@@ -556,8 +573,11 @@ export function planDeploy(input: {
         else versions = [{ version_id: NEW_VERSION, percentage: input.gradual }, { version_id: old.version_id, percentage: 100 - input.gradual }];
       }
       steps.push({ kind: "deploy", method: "POST", path: `${base}/deployments`, versions });
-      const observability = input.managesLogs ? observabilityChange(metadata.observability, current.settings) : null;
-      if (observability) steps.push({ kind: "script-settings", method: "PATCH", path: `${base}/script-settings`, body: { observability } });
+      if (input.managesLogs && logsDiffer(metadata.observability, current.settings)) {
+        // The rate is always named: a patch without it may keep the old one.
+        const observability = { ...(metadata.observability.enabled ? { head_sampling_rate: 1 } : {}), ...metadata.observability };
+        steps.push({ kind: "script-settings", method: "PATCH", path: `${base}/script-settings`, body: { observability } });
+      }
     }
   }
   // One Cron Trigger drives the System DO, which evaluates crons.ts per time zone (PLAN D10): only on the minutes some

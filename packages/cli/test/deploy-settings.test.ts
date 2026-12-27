@@ -269,7 +269,58 @@ describe("ember.json observability on a Worker that exists", () => {
     expect(await to(true)).toEqual([{ enabled: true, head_sampling_rate: 1 }]);
     expect(await to(false)).toEqual([{ enabled: false }]);
     expect(await to(false)).toEqual([]);
+    expect(await to(true)).toEqual([{ enabled: true, head_sampling_rate: 1 }]);
+    cf.failSettings = true;
+    expect(await to(true)).toEqual([{ enabled: true, head_sampling_rate: 1 }]);
+    cf.failSettings = false;
+    expect(await to(false)).toEqual([{ enabled: false }]);
     expect(cf.settings.get(W).observability).toEqual({ enabled: false });
+  });
+
+  it("traces and the other log settings of the dashboard stay, by a patch and by a Script PUT; `logs` follows ember.json", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ observability: { head_sampling_rate: 0.5 } });
+    await run(cf, p);
+    const traces = { enabled: true, head_sampling_rate: 0.05 };
+    cf.settings.get(W).observability = { enabled: true, head_sampling_rate: 0.5, logs: { enabled: true, head_sampling_rate: 0.5, persist: false }, traces };
+    await run(cf, p);
+    expect(patches(cf)).toEqual([]);
+    const now = () => cf.settings.get(W).observability;
+    p.config.observability = { head_sampling_rate: 0.1 };
+    expect((await run(cf, p)).plan.strategy).toBe("code-only");
+    expect(now()).toEqual({ enabled: true, head_sampling_rate: 0.1, logs: { enabled: true, head_sampling_rate: 0.1, persist: false }, traces });
+    p.config.observability = false;
+    p.config.limits = { cpuMs: 50 };
+    expect((await run(cf, p)).plan.strategy).toBe("settings-change");
+    expect(now()).toEqual({ enabled: false, logs: { enabled: false, head_sampling_rate: 0.1, persist: false }, traces });
+    // Off, with the traces on: nothing left to change.
+    await run(cf, p);
+    expect(patches(cf)).toHaveLength(1);
+    // A rate that only `logs` has is the Worker's rate.
+    p.config.observability = true;
+    now().logs = { enabled: true, head_sampling_rate: 0.2 };
+    await run(cf, p);
+    expect(now().logs).toEqual({ enabled: true, head_sampling_rate: 1 });
+  });
+
+  it("Logpush and tail consumers of the dashboard are in a Script PUT, which resets what it does not name, and not in a version", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ limits: { cpuMs: 50 } });
+    await run(cf, p);
+    const set = { logpush: true, tail_consumers: [{ service: "tail" }] };
+    Object.assign(cf.settings.get(W), set);
+    p.config.limits = { cpuMs: 60 };
+    const r = await run(cf, p);
+    expect(r.plan.strategy).toBe("settings-change");
+    expect(cf.settings.get(W)).toMatchObject(set);
+    await run(cf, p);
+    expect(cf.settings.get(W)).toMatchObject(set);
+    const w = writes(cf, W);
+    for (const { metadata } of [w.scriptPuts[0]!, w.versions[0]!]) for (const k of Object.keys(set)) expect(metadata).not.toHaveProperty(k);
+    // Unreadable: this Script PUT resets them, and the deploy says what may be lost.
+    cf.failSettings = true;
+    expect((await run(cf, p)).lines.join("\n")).toMatch(/warning: the Worker's settings could not be read: .*Logpush, tail consumers, traces/);
+    expect(cf.settings.get(W).logpush).toBe(false);
   });
 
   it("a Script PUT carries it: no patch; without the key a code-only deploy leaves the Worker's", async () => {

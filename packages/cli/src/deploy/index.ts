@@ -16,7 +16,7 @@ import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LO
 import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
-import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, placementName, redactMetadata, type CurrentState, type DeployPlan, type UploadLimits, type WorkerMetadata } from "./plan.ts";
+import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, placementName, redactMetadata, type CurrentState, type DeployPlan, type FullObservability, type UploadLimits, type WorkerMetadata } from "./plan.ts";
 import { badTokenNames, isTokenSecretName, newTokenSecret, notTokenNames, TOKEN_SECRET, tokenGenerations } from "../token-keys.ts";
 import { MigrationRefusedError, waitForShards } from "./wait.ts";
 import { interactive } from "../prompt.ts";
@@ -262,7 +262,7 @@ export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes"
  * name the code's `sourceMappingURL` gives). `modules`: the other ES modules of a split build (`WorkerBuild.modules`),
  * each a part named as the main module imports it (`chunk-<hash>.js`, relative to it), with its own `<name>.map`.
  */
-export function workerForm(metadata: WorkerMetadata, code: string, map?: string, modules: readonly WorkerModule[] = []): FormData {
+export function workerForm(metadata: WorkerMetadata & { logpush?: boolean; tail_consumers?: unknown[] }, code: string, map?: string, modules: readonly WorkerModule[] = []): FormData {
   const fd = new FormData();
   fd.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
   const parts = new Set(["metadata"]);
@@ -342,7 +342,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   };
 }
 
-type WorkerSettings = { limits?: Record<string, unknown> | null; placement?: Record<string, unknown> | null; observability?: { enabled?: boolean; head_sampling_rate?: number | null } | null };
+type WorkerSettings = { limits?: Record<string, unknown> | null; placement?: Record<string, unknown> | null; observability?: FullObservability | null; logpush?: boolean; tail_consumers?: unknown[] | null };
 
 /** The fields of `GET .../settings` that an upload can send back (a placement's `status` and `last_analyzed_at` are read-only). */
 function settingsOf(st: WorkerSettings): NonNullable<CurrentState["settings"]> {
@@ -352,7 +352,7 @@ function settingsOf(st: WorkerSettings): NonNullable<CurrentState["settings"]> {
   };
   const limits = some(st.limits, ["cpu_ms", "subrequests"]);
   const placement = some(st.placement, ["mode", "region", "hostname", "host", "target"]);
-  return { ...(limits ? { limits } : {}), ...(placement ? { placement } : {}), ...(st.observability ? { observability: st.observability } : {}) };
+  return { ...(limits ? { limits } : {}), ...(placement ? { placement } : {}), ...(st.observability ? { observability: st.observability } : {}), ...(st.logpush ? { logpush: true } : {}), ...(st.tail_consumers?.length ? { tail_consumers: st.tail_consumers } : {}) };
 }
 
 /** The id of `worker`'s `Shard` Durable Object namespace in a namespaces listing (catalog §7.3, m4), or null. */
@@ -677,7 +677,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     if (e instanceof UnlistedError) e.message = `${worker} was not deployed, and no secret of it was made or changed. ${e.message}`;
     throw e;
   });
-  if (current.exists && !current.settings) log("  warning: the Worker's settings could not be read: a CPU or subrequest limit or a placement that was set outside ember.json is not in the version this deploy makes");
+  if (current.exists && !current.settings) log("  warning: the Worker's settings could not be read: what was set outside ember.json (a CPU or subrequest limit, a placement, Logpush, tail consumers, traces) may be reset by this deploy");
   const readVersion = versionReader(client, worker);
   // One that Ember was never deployed to (bare-worker.ts) is no Worker for every step below: its secrets are all that stays.
   if (current.exists && !opts.directory && !opts.replicas && "exec" in registry) {
@@ -1066,7 +1066,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     for (const step of plan.steps) {
       switch (step.kind) {
         case "upload-script": {
-          await goLive(step.method, step.path, workerForm(metadata, build.code, build.map, build.modules));
+          // A Script PUT resets the script's settings that it does not name (measured: `logpush`). Ember manages neither of these.
+          const { logpush, tail_consumers } = current.settings ?? {};
+          await goLive(step.method, step.path, workerForm({ ...metadata, ...(logpush ? { logpush } : {}), ...(tail_consumers ? { tail_consumers } : {}) }, build.code, build.map, build.modules));
           log(`  uploaded ${worker} (${plan.strategy === "settings-change" ? plan.settings.join(", ") : `created ${createdClasses.join(", ") || "no classes"}`})`);
           if (plan.strategy === "exports-change" || plan.strategy === "settings-change" || dueKeys.length || idx) {
             // The Script PUT already deployed it at 100%. Its version is the active one, recorded like a version
@@ -1124,7 +1126,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         case "script-settings": {
           // The version is live by now: a refusal is reported, and the next deploy compares again.
           const r = await client.request(step.method, step.path, step.body).catch((e: unknown) => ({ success: false, errors: [{ message: (e as Error).message }] }));
-          const { enabled, head_sampling_rate: rate } = step.body.observability;
+          const { enabled, head_sampling_rate: rate = 1 } = step.body.observability;
           log(r.success ? `  Workers Logs: ${enabled ? `on, sampling rate ${rate}` : "off"}` : `  warning: ember.json's "observability" was not applied (${r.errors.map((e) => e.message).join("; ")}): the next deploy tries again`);
           break;
         }

@@ -166,7 +166,10 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         // Like the API: plain bindings with their text, secrets by name only.
         const plain = (settings.get(name!)?.bindings ?? []).filter((b: any) => b.type !== "secret_text");
         // The latest uploaded version's fields, and the script's.
-        return ok({ ...pick(settings.get(name!), [...VERSION_FIELDS, ...SCRIPT_FIELDS]), bindings: [...plain, ...[...secretsOf(name!).keys()].map((n) => ({ type: "secret_text", name: n }))] });
+        const { observability: ob, ...now } = pick(settings.get(name!), [...VERSION_FIELDS, ...SCRIPT_FIELDS]);
+        // Measured: no placement is `{}`, and a Worker with everything off shows no `observability`.
+        const on = [ob, ob?.logs, ob?.traces].some((x) => x?.enabled);
+        return ok({ placement: {}, ...now, ...(on ? { observability: ob } : {}), bindings: [...plain, ...[...secretsOf(name!).keys()].map((n) => ({ type: "secret_text", name: n }))] });
       }
       if (method === "PATCH" && rest === "/script-settings") {
         if (!workers.has(name!)) return fail(404, 10007, "no worker");
@@ -178,8 +181,8 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         workers.add(name!);
         provisioned.set(name!, Object.keys(call.metadata?.exports ?? {}));
         for (const c of provisioned.get(name!)!) if (!nsIds.has(`${name}/${c}`)) nsIds.set(`${name}/${c}`, `ns-${++nsN}-${name}-${c}`);
-        // What a Script PUT without a script-level field does to it is not documented: here it stays.
-        settings.set(name!, { ...pick(settings.get(name!), SCRIPT_FIELDS), ...pick(call.metadata, [...VERSION_FIELDS, ...SCRIPT_FIELDS]) });
+        // Measured: one without `logpush` resets it. Tail consumers are taken to be the same, and an `observability` that is sent to replace the whole object.
+        settings.set(name!, { ...pick(settings.get(name!), ["tags"]), logpush: false, tail_consumers: [], ...pick(call.metadata, [...VERSION_FIELDS, ...SCRIPT_FIELDS]) });
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
         if (o.versions) deployNow(name!, [{ version_id: addVersion(name!, call.metadata?.bindings ?? [], call.metadata), percentage: 100 }]);
         return ok({ id: name });
