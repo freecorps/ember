@@ -363,11 +363,11 @@ triggers that now also run for functions built without `wrapDB` names the same o
 ```ts
 const RUNS = { search: accumulator({ create, flush, pending }), totals: accumulator({ create, flush, pending }) };
 const createRuns = () => Object.fromEntries(Object.keys(RUNS).map((k) => [k, RUNS[k].create()]));
-// input: const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); onSuccess: async () => { await flushInOrder(RUNS, wrapped, runs); }
+// input: const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); onSuccess: async () => { await writeAll(RUNS, wrapped, runs); }
 
 export const runsState = defineTxnState("runs", {
   create: () => createRuns(),
-  flush: (wrapped, runs) => { flushInOrder(RUNS, wrapped, runs); },
+  flush: (wrapped, runs) => { writeAll(RUNS, wrapped, runs); },
   keep: true,
 });
 // ctx.search → ctx.txn.get(runsState).search; the builder: mutation.use((ctx) => { ctx.txn.get(runsState); })
