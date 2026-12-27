@@ -4,6 +4,7 @@
 // run (`by a function`), beside a call that asks the package, and beside one that does not.
 import { describe, expect, it } from "vitest";
 import { answered, app, REFUSED } from "./migrate-app.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
 
 const GRANARY = {
   "../node_modules/granary/package.json": '{ "name": "granary", "version": "0.0.0", "type": "module", "main": "index.js", "types": "index.d.ts" }',
@@ -105,6 +106,16 @@ describe("what a run gathers in, given to a package before it is full", () => {
     const out = await answered(a, names.map((fn) => ({ fn, kind: "query" as const })));
     for (const [fn, x] of Object.entries(out)) expect(x, fn).toEqual({ original: x.original, converted: x.original });
     expect(out.full!.original[0]).toEqual({ value: ["secret", 2] });
+  });
+
+  it.each([
+    ["the database", 'const first = await ctx.db.query("docs").withIndex("by_creation_time").order("desc").first(); return (await ctx.db.get(first!._id))!.body;', "sync"],
+    ["the package", 'return shown();', "stays"],
+  ])("in an app with no `_generated`, where a ctx has no type, beside one that asks %s", (_, body, is) => {
+    const code = `import { lend, shown } from "granary";\nimport { query, type QueryCtx } from "./_generated/server";\nvoid shown;\nasync function milled(ctx: QueryCtx) { ${SACKS}lend(sacks); ${LOOP} return sacks.size; }\nasync function other(ctx: QueryCtx) { ${body} }\nexport const f = query({ args: {}, handler: async (ctx) => await Promise.all([milled(ctx), other(ctx)]) });\n`;
+    const files = Object.fromEntries(Object.entries(GRANARY).map(([path, text]) => [path.replace("../", ""), text]));
+    const { findings } = migrateFiles({ "a.ts": code, ...files });
+    expect(findings.filter((x) => x.code === "async-handler")).toHaveLength(is === "sync" ? 0 : 1);
   });
 
   it("tells, under Convex, how far the other one was: that is what the conversion would lose", async () => {

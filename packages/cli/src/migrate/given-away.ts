@@ -71,7 +71,7 @@ export class GivenAway {
     const d = this.a.checker.getResolvedSignature(x)?.declaration;
     const callee = skipOuter(ts.isTaggedTemplateExpression(x) ? x.tag : x.expression);
     if (d) return !this.db.isSeen(d) && !this.db.isLibrary(d) && !KEEPS_NONE.test(d.getSourceFile().fileName);
-    return !this.isKnownModule(callee);
+    return !this.isKnownModule(callee) && !this.isMadeByConvex(callee);
   }
   /** `yard.sign`: a member of what a package has. */
   readsKept(x: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean {
@@ -83,6 +83,13 @@ export class GivenAway {
   /** `ctx.db.insert`: what Convex has on a ctx, which has a copy of what it is given. */
   private isOfConvex(callee: ts.Expression): boolean {
     return ON_CTX.has(this.a.ctxPath(callee)?.[1] ?? "");
+  }
+  /** The same, or a member of what one of these gives: `ctx.db.query("docs").collect`. (Asked where nothing has a type: an app with no `_generated`.) */
+  private isMadeByConvex(callee: ts.Expression): boolean {
+    for (let x = skipOuter(callee); ; x = skipOuter(x.expression)) {
+      if (this.isOfConvex(x)) return true;
+      if (!(ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isCallExpression(x) || ts.isAwaitExpression(x))) return false;
+    }
   }
   private baseOf(e: ts.Expression): ts.Expression {
     let x = skipOuter(e);
