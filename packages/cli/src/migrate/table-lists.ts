@@ -27,11 +27,23 @@ export class Unread extends Error {
     this.why = why;
   }
 }
+/** An item names this many. */
+export const MOST_NAMED = 3;
 /** A member that is not one of these values: no matter until something looks at it. */
 class Opaque {
   readonly by: Unread;
   constructor(by: Unread) {
     this.by = by;
+  }
+}
+/** One that is read, of a constant that `uses` may change: no matter either, until something looks at it. */
+class Loose extends Opaque {
+  readonly v: Exclude<Value, Opaque>;
+  readonly uses: readonly Unread[];
+  constructor(v: Exclude<Value, Opaque>, uses: readonly Unread[]) {
+    super(uses[0]!);
+    this.v = v;
+    this.uses = uses;
   }
 }
 /** A list, or a `Set`. */
@@ -44,8 +56,11 @@ class List {
 class Rec {
   /** (An object without a prototype: its keys are in the order JavaScript has them, numbers first.) */
   readonly of: Readonly<Record<string, Value>>;
-  constructor(of: Record<string, Value>) {
+  /** It may have members that are not here. */
+  readonly isPart: boolean;
+  constructor(of: Record<string, Value>, isPart = false) {
     this.of = of;
+    this.isPart = isPart;
   }
 }
 type Plain = string | number | boolean | null | undefined;
@@ -81,8 +96,10 @@ const MOST_DEEP = 100;
 
 export class TableLists {
   private readonly a: Analysis;
-  /** What each constant is, or why it is not read. */
-  private readonly known = new Map<ts.VariableDeclaration, Value | Unread>();
+  /** What each constant is, or why it is not read; and the uses that may change it, or what it is made of. */
+  private readonly known = new Map<ts.VariableDeclaration, { v: Exclude<Value, Opaque> | Unread; uses: readonly Unread[] }>();
+  /** Those uses, of all that is being read. */
+  private uses: Unread[] = [];
   private readonly open = new Set<ts.VariableDeclaration>();
   private steps = 0;
   private depth = 0;
@@ -91,8 +108,14 @@ export class TableLists {
     this.a = a;
   }
 
-  /** The names in the list `e`, or what of it is not read. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.) */
-  of(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): readonly string[] | Unread {
+  /** The names in the list `e`; or what of it is not read, up to `MOST_NAMED`. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.) */
+  of(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): { names: readonly string[] } | { unread: readonly Unread[] } {
+    this.uses = [];
+    const names = this.names(e, each, where);
+    if (names instanceof Unread) this.note(names);
+    return names instanceof Unread || this.uses.length ? { unread: this.uses.slice(0, MOST_NAMED) } : { names };
+  }
+  private names(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): readonly string[] | Unread {
     try {
       if (isWritten(e) && !isConst(e)) throw new Unread(e, "it is not written `as const`");
       const list = this.value(e, new Map());
@@ -125,7 +148,15 @@ export class TableLists {
 
   // --------------------------------------------------------------------------------------------- what it is
 
+  /** Keeps uses to name, each once. */
+  private note(...all: readonly Unread[]): void {
+    for (const x of all) if (!this.uses.some((y) => y.at === x.at)) this.uses.push(x);
+  }
   private seen(v: Value): Exclude<Value, Opaque> {
+    if (v instanceof Loose) {
+      this.note(...v.uses);
+      return v.v;
+    }
     if (v instanceof Opaque) throw v.by;
     return v;
   }
@@ -140,11 +171,16 @@ export class TableLists {
   }
   /** A member, or an element: what is not read there is no matter yet. */
   private member(e: ts.Expression, env: Env): Value {
+    const before = this.uses;
+    this.uses = [];
     try {
-      return this.value(e, env);
+      const v = this.value(e, env);
+      return this.uses.length ? new Loose(v, this.uses) : v;
     } catch (x) {
       if (x instanceof Unread) return new Opaque(x);
       throw x;
+    } finally {
+      this.uses = before;
     }
   }
   private value(e: ts.Expression, env: Env): Exclude<Value, Opaque> {
@@ -257,29 +293,37 @@ export class TableLists {
   }
   private constant(d: ts.VariableDeclaration, x: ts.Expression): Exclude<Value, Opaque> {
     if (this.open.has(d)) throw new Unread(x, "it is made of itself");
-    let v = this.known.get(d);
-    if (v === undefined && !this.known.has(d)) {
+    let hit = this.known.get(d);
+    if (!hit) {
+      const before = this.uses;
+      this.uses = [];
       this.open.add(d);
-      try {
-        if (isWritten(d.initializer!) && !isConst(d.initializer!)) throw new Unread(d, "it is not written `as const`");
-        v = this.value(d.initializer!, new Map());
-        this.steps = this.depth = 0;
-        this.follow(d, [v]);
-      } catch (e) {
-        if (!(e instanceof Unread)) throw e;
-        v = e;
-      }
+      hit = { v: this.made(d), uses: this.uses };
       this.open.delete(d);
-      this.known.set(d, v);
+      this.uses = before;
+      this.known.set(d, hit);
     }
-    if (v instanceof Unread) throw v;
-    return v as Exclude<Value, Opaque>;
+    this.note(...hit.uses);
+    if (hit.v instanceof Unread) throw hit.v;
+    return hit.v;
+  }
+  private made(d: ts.VariableDeclaration): Exclude<Value, Opaque> | Unread {
+    try {
+      if (isWritten(d.initializer!) && !isConst(d.initializer!)) throw new Unread(d, "it is not written `as const`");
+      const v = this.value(d.initializer!, new Map());
+      this.steps = this.depth = 0;
+      this.follow(d, [v]);
+      return v;
+    } catch (e) {
+      if (e instanceof Unread) return e;
+      throw e;
+    }
   }
 
   // ------------------------------------------------------------------------------------- that nothing changes it
 
   private readonly followed = new Map<ts.Node, Set<Value>>();
-  /** Each use of a name of `vs`, in all files. */
+  /** Each use of a name of `vs`, in all files: those that may change it are kept in `uses`. */
   private follow(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, vs: readonly Value[]): void {
     let done = this.followed.get(d);
     if (!done) this.followed.set(d, (done = new Set()));
@@ -288,8 +332,16 @@ export class TableLists {
     for (const v of all) done.add(v);
     const { references } = this.a;
     const whole = references.exposed(d);
-    if (whole) throw new Unread(whole, `it has the whole module of \`${norm(d.name, 40)}\`, which it may change`);
-    for (const r of references.of(d)) this.use(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r, all);
+    if (whole) this.note(new Unread(whole, `it has the whole module of \`${norm(d.name, 40)}\`, which it may change`));
+    for (const r of references.of(d)) {
+      if (this.uses.length >= MOST_NAMED) return;
+      try {
+        this.use(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r, all);
+      } catch (x) {
+        if (!(x instanceof Unread)) throw x;
+        this.note(x);
+      }
+    }
   }
   /** The names that a value is taken out by. */
   private bind(name: ts.BindingName, d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, vs: readonly Value[]): void {
@@ -306,6 +358,10 @@ export class TableLists {
   private under(v: Value, key: string | number | undefined): readonly Value[] {
     if (key === undefined) return inside(v);
     return v instanceof Rec ? (Object.hasOwn(v.of, key) ? [v.of[key]] : []) : v instanceof List ? (typeof key === "number" ? [v.items[key]] : v.items) : [];
+  }
+  /** A list of its own, that the language makes of what is in another: what is done to it is no matter, but what is in it may be the same object. */
+  private listed(call: ts.Expression, items: readonly Value[]): void {
+    if (!items.every(isPlain)) this.use(call, [new List(items)]);
   }
   /** A copy has what is in it: texts and numbers are no matter, and an object in it is the same one. */
   private copied(at: ts.Node, vs: readonly Value[]): void {
@@ -329,8 +385,11 @@ export class TableLists {
     if (++this.steps > MOST || this.depth > MOST_DEEP || writeOf(e) !== undefined || ts.isDeleteExpression(p)) throw this.lost(p);
     if (!vs.some(isHolder)) return;
     this.depth++;
-    this.goes(e, vs);
-    this.depth--;
+    try {
+      this.goes(e, vs);
+    } finally {
+      this.depth--;
+    }
   }
   private goes(e: ts.Expression, vs: readonly Value[]): void {
     const x = outerOf(e) as ts.Expression;
@@ -344,7 +403,7 @@ export class TableLists {
     if ((ts.isPropertyAssignment(p) && p.initializer === x) || ts.isShorthandPropertyAssignment(p)) {
       // (What else it has is not looked at, but for a function that may be called on it.)
       const rest = p.parent.properties.flatMap((m) => (ts.isPropertyAssignment(m) && m !== p ? [[keyOf(m.name) ?? "", new Opaque(this.lost(skipOuter(m.initializer)))] as const] : []));
-      return this.held(p, vs.map((v) => new Rec(Object.assign(Object.create(null) as Record<string, Value>, Object.fromEntries(rest), { [keyOf(p.name) ?? ""]: v }))));
+      return this.held(p, vs.map((v) => new Rec(Object.assign(Object.create(null) as Record<string, Value>, Object.fromEntries(rest), { [keyOf(p.name) ?? ""]: v }), true)));
     }
     if (ts.isExpressionStatement(p) || ts.isTemplateSpan(p) || ts.isTypeOfExpression(p) || ts.isExportAssignment(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken)) return;
     if (ts.isConditionalExpression(p)) return p.condition === x ? undefined : this.use(p, vs);
@@ -354,7 +413,9 @@ export class TableLists {
       if (COMPARES.has(op) || (op === ts.SyntaxKind.InKeyword && p.right === x)) return;
       if ([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(op)) return this.use(p, vs);
     }
-    if (ts.isVariableDeclaration(p) && p.initializer === x) return this.bind(p.name, p, vs);
+    // (`asked = KINDS`, of a function or in a pattern: a name like any other. `constructor(readonly asked = KINDS)` makes a member of it.)
+    if (ts.isParameter(p) && ts.isParameterPropertyDeclaration(p, p.parent)) throw this.lost(p);
+    if ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p)) && p.initializer === x) return this.bind(p.name, p, vs);
     if (ts.isForInStatement(p)) return;
     if (ts.isForOfStatement(p) && !p.awaitModifier && ts.isVariableDeclarationList(p.initializer)) return this.bind(p.initializer.declarations[0]!.name, p.initializer.declarations[0]!, vs.flatMap(inside));
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) return this.returned(p, vs);
@@ -374,6 +435,8 @@ export class TableLists {
       if (v instanceof Rec) {
         // (Its `this` is the object, but for an arrow.)
         const all = this.under(v, key);
+        // (`SHELVES[kind].link?.(id)`, of one that has none.)
+        if (!all.length && !v.isPart && typeof key === "string" && !(key in Object.prototype)) continue;
         if (!all.length || !all.every((f) => f instanceof Opaque && ts.isArrowFunction(f.by.at))) throw this.lost(call);
       } else if (v instanceof List) this.method(call, ts.isPropertyAccessExpression(p) ? p.name.text : "", v);
     }
@@ -392,7 +455,7 @@ export class TableLists {
       }
     } else if (!(COPIES.has(name) || ONE_OF.has(name))) throw this.lost(call);
     if (ONE_OF.has(name)) this.use(call, v.items);
-    else if (COPIES.has(name)) this.use(call, [new List(v.items)]);
+    else if (COPIES.has(name)) this.listed(call, v.items);
   }
   /** What a function gives back goes to each of its calls. */
   private returned(p: ts.Node, vs: readonly Value[]): void {
@@ -438,12 +501,13 @@ export class TableLists {
     if (i === 0 && callee.getText() === "Object.prototype.hasOwnProperty.call" && this.isOfLanguage(((on as ts.PropertyAccessExpression).expression as ts.PropertyAccessExpression).expression, "Object")) return;
     if (on && this.isOfLanguage(on, "Object") && i === 0) {
       if (name === "keys" || name === "hasOwn") return;
-      if (name === "values") return this.use(p, vs.filter(isHolder).map((v) => new List(inside(v))));
-      if (name === "entries") return this.use(p, vs.filter(isHolder).map((v) => new List(inside(v).map((x) => new List(["", x])))));
+      if (name === "values") return this.listed(p, vs.flatMap(inside));
+      // (The pairs are new ones too.)
+      if (name === "entries") return vs.flatMap(inside).every(isPlain) ? undefined : this.listed(p, vs.flatMap(inside).map((x) => new List(["", x])));
     }
     if (on && this.isOfLanguage(on, "Array") && i === 0) {
       if (name === "isArray") return;
-      if (name === "from" && p.arguments.length === 1) return this.use(p, vs.filter(isHolder).map((v) => new List(inside(v))));
+      if (name === "from" && p.arguments.length === 1) return this.listed(p, vs.flatMap(inside));
     }
     if (on && this.isOfLanguage(on, "JSON") && name === "stringify" && p.arguments.length === 1) return;
     const f = this.fnNamed(callee);

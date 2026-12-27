@@ -41,7 +41,7 @@ import { StartedCalls, STAYS } from "./started.ts";
 import { WrittenTypes } from "./written-types.ts";
 import { MemberWrites } from "./member-writes.ts";
 import { isOwn, References } from "./references.ts";
-import { TableLists, Unread } from "./table-lists.ts";
+import { MOST_NAMED, TableLists } from "./table-lists.ts";
 import { Wrapped } from "./wrapped.ts";
 
 export type FnNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
@@ -423,9 +423,10 @@ interface LoopAt {
   does: ts.Statement;
   where?: ts.Expression;
 }
-/** What keeps a `Triggers` as it is: a use of it that is not converted, and what of it is not read. */
-export interface Unmoved {
+/** What keeps a `Triggers` as it is: a use of it that is not converted, or what is not read of the list that a loop goes over. */
+interface Unmoved {
   at: ts.Node;
+  loop?: ts.ForOfStatement;
   why?: string;
 }
 
@@ -1563,37 +1564,41 @@ export class Analysis {
   wrappedBy(n: ts.CallExpression): ts.VariableDeclaration {
     return this.registryOf((skipOuter(n.expression) as ts.PropertyAccessExpression).expression)!;
   }
-  private readonly moving = new Map<ts.VariableDeclaration, Unmoved | undefined>();
+  private readonly moving = new Map<ts.VariableDeclaration, readonly Unmoved[]>();
   /** Whether a `Triggers` is only wrapped with, and registered on at the top level of a module, with functions written there. */
   registrationsMove(d: ts.VariableDeclaration): boolean {
-    return !this.unmoved(d);
+    return !this.unmoved(d).length;
   }
-  /** The first use of a `Triggers` that is anything else. */
-  private unmoved(d: ts.VariableDeclaration): Unmoved | undefined {
-    if (this.moving.has(d)) return this.moving.get(d);
+  /** The first uses of a `Triggers` that are anything else. */
+  private unmoved(d: ts.VariableDeclaration): readonly Unmoved[] {
+    const hit = this.moving.get(d);
+    if (hit) return hit;
     const whole = this.references.exposed(d);
-    let out: Unmoved | undefined = whole && { at: whole };
-    for (const r of out ? [] : this.references.of(d)) {
-      const p = outerOf(r).parent;
-      if (!ts.isPropertyAccessExpression(p) || p.questionDotToken || writeOf(p) !== undefined) out = { at: p };
-      else if (p.name.text !== "wrapDB") {
-        const call = outerOf(p).parent;
-        if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== outerOf(p)) out = { at: call };
-        else {
-          const loop = this.loopOf(call);
-          const [table, fn] = call.arguments;
-          if ("why" in loop && !(ts.isExpressionStatement(call.parent) && ts.isSourceFile(call.parent.parent) && call.arguments.length === 2 && ts.isStringLiteralLike(table!) && isFnNode(skipOuter(fn!)))) out = loop.why ? loop : { at: call };
-        }
-      }
-      if (out) break;
-    }
+    const all: Unmoved[] = [...(whole ? [{ at: whole }] : []), ...this.references.of(d).flatMap((r) => this.unmovedAt(r))];
+    // (Two loops may go over one list.)
+    const out = all.filter((x, i) => all.findIndex((y) => y.at === x.at) === i).slice(0, MOST_NAMED);
     this.moving.set(d, out);
     return out;
   }
+  private unmovedAt(r: ts.Identifier): readonly Unmoved[] {
+    const p = outerOf(r).parent;
+    if (!ts.isPropertyAccessExpression(p) || p.questionDotToken || writeOf(p) !== undefined) return [{ at: p }];
+    if (p.name.text === "wrapDB") return [];
+    const call = outerOf(p).parent;
+    if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== outerOf(p)) return [{ at: call }];
+    const [table, fn] = call.arguments;
+    if (ts.isExpressionStatement(call.parent) && ts.isSourceFile(call.parent.parent) && call.arguments.length === 2 && ts.isStringLiteralLike(table!) && isFnNode(skipOuter(fn!))) return [];
+    const loop = this.loopOf(call);
+    return "loop" in loop ? [] : loop;
+  }
   /** The same, for the items: `tables()` (lists.ts:3), and what is not known of it. */
   unmovedText(d: ts.VariableDeclaration): string {
-    const x = this.unmoved(d);
-    return x ? `\`${norm(x.at, 60)}\` (${this.where(x.at)})${x.why ? `, ${x.why}` : ""}` : "";
+    const all = this.unmoved(d);
+    const each = all.map((x, i) => {
+      const of = x.loop && x.loop !== all[i - 1]?.loop ? `, so the tables of \`for (${norm(x.loop.initializer)} of ${norm(x.loop.expression, 60)})\` are not known for sure` : "";
+      return `\`${norm(x.at, 60)}\` (${this.where(x.at)})${of}${x.why ? `: ${x.why}` : ""}`;
+    });
+    return `Not converted${all.length === MOST_NAMED ? ", the first three" : ""}: ${each.join("; ")}`;
   }
   /**
    * The loop that registers one function on a list of tables, in one of these forms:
@@ -1607,17 +1612,17 @@ export class Analysis {
    */
   registerLoop(call: ts.CallExpression): RegisterLoop | undefined {
     const loop = this.loopOf(call);
-    return "why" in loop ? undefined : loop;
+    return "loop" in loop ? loop : undefined;
   }
-  private readonly loops = new Map<ts.CallExpression, RegisterLoop | { at: ts.Node; why: string }>();
-  /** `why`: "" when it is no such loop, or what is not known of its list. */
-  private loopOf(call: ts.CallExpression): RegisterLoop | { at: ts.Node; why: string } {
+  private readonly loops = new Map<ts.CallExpression, RegisterLoop | readonly Unmoved[]>();
+  /** (Not converted: the call when it is no such loop, or what is not known of its list.) */
+  private loopOf(call: ts.CallExpression): RegisterLoop | readonly Unmoved[] {
     let hit = this.loops.get(call);
     if (!hit) this.loops.set(call, (hit = this.readLoop(call)));
     return hit;
   }
-  private readLoop(call: ts.CallExpression): RegisterLoop | { at: ts.Node; why: string } {
-    const none = { at: call, why: "" };
+  private readLoop(call: ts.CallExpression): RegisterLoop | readonly Unmoved[] {
+    const none = [{ at: call }];
     const [table, fn] = call.arguments;
     if (call.arguments.length !== 2 || !ts.isIdentifier(table!) || !isFnNode(fn!)) return none;
     const named = this.symbolOf(table)?.valueDeclaration;
@@ -1652,10 +1657,10 @@ export class Analysis {
     return each && ts.isIdentifier(each.name) ? { loop, each, does: s, ...(when ? { where: when.expression } : {}) } : undefined;
   }
   private readonly lists = new TableLists(this);
-  private tablesOf(at: LoopAt, make?: RegisterLoop["make"]): RegisterLoop | { at: ts.Node; why: string } {
-    const tables = this.lists.of(at.loop.expression, at.each, at.where);
-    if (!(tables instanceof Unread)) return { loop: at.loop, does: at.does, tables, lists: this.lists.constantsIn(at.loop.expression), ...(make ? { make } : {}) };
-    return { at: tables.at, why: `so the tables of \`for (${norm(at.loop.initializer)} of ${norm(at.loop.expression, 60)})\` are not known for sure: ${tables.why}` };
+  private tablesOf({ loop, each, does, where }: LoopAt, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
+    const of = this.lists.of(loop.expression, each, where);
+    if ("unread" in of) return of.unread.map(({ at, why }) => ({ at, loop, why }));
+    return { loop, does, tables: of.names, lists: this.lists.constantsIn(loop.expression), ...(make ? { make } : {}) };
   }
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {

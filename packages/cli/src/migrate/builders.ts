@@ -664,10 +664,10 @@ function triggersConverted(a: Analysis, e: ts.Expression): boolean {
   if (!d || !ts.isIdentifier(id) || constantOf(a, id) !== d.initializer || !a.registrationsMove(d)) return false;
   return triggerFns(a, d).every((f) => (!isAsync(f) || a.becomesSync(f)) && !a.innerDb.lost(f) && !nesting(a).mixed.has(f) && !readsClaims(a, f));
 }
-/** The use of a `Triggers` that is not converted, when it is that. */
+/** The uses of a `Triggers` that are not converted, when it is that. */
 function notMoved(a: Analysis, e: ts.Expression): string {
   const d = a.registryOf(skipOuter(e));
-  return d && !a.registrationsMove(d) ? `. The first that is not: ${a.unmovedText(d)}` : "";
+  return d && !a.registrationsMove(d) ? `. ${a.unmovedText(d)}` : "";
 }
 /** The functions registered on a `Triggers`. */
 export const triggerFns = (a: Analysis, d: ts.VariableDeclaration): FnNode[] => a.triggerRegistrations.filter((r) => r.registry.declarations?.includes(d)).flatMap((r) => (r.fn ? [r.fn] : []));

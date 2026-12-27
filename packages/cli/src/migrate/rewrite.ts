@@ -1247,7 +1247,7 @@ export class FileRewriter {
       const stmt = d?.parent?.parent;
       if (!d || !stmt || !ts.isVariableStatement(stmt) || stmt.declarationList.declarations.length !== 1) continue;
       if (!this.goes(d) || this.refsOutside(s, stmt)) {
-        this.find(d, "manual", "trigger", `the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand${ts.isVariableDeclaration(d) && !this.goes(d) ? `. The first is ${this.a.unmovedText(d)}` : ""}`);
+        this.find(d, "manual", "trigger", `the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand${ts.isVariableDeclaration(d) && !this.goes(d) ? `. ${this.a.unmovedText(d)}` : ""}`);
         continue;
       }
       this.deleteLine(stmt);

@@ -413,8 +413,8 @@ export const STOCK = Array.from(new Set(KINDS.map((kind) => DEFS[kind].table))) 
 
 - **What is read** is a closed list: texts, numbers, objects and lists under `as const`, spreads of these, `Object.keys`, `values` and `entries`, `map` and `filter` with an arrow that reads members and compares (`===`, `!==`, `!`, `&&`, `||`), `Set` and `Array.from`. A call of anything else, `process.env`, a name that
   stands for a text, a key that is worked out: the item names it. A type is no proof, for a cast may say anything.
-- **Nothing may change it, or what it is made of**, in any file. Each use of these constants is one that is known to change nothing (a read, `includes`, a copy, a callback, a helper of the app that does no more, an object that has it and is only read). Any other, such as `sort`, a package that is given it, or its module taken whole
-  (`import()`), keeps the triggers manual, and the item names it. `[...LIST]` gives such code a copy.
+- **Nothing may change it, or what it is made of**, in any file. Each use of these constants is one that is known to change nothing: a read, `includes`, a callback, a helper of the app that does no more, the default of a parameter (`asked = KINDS`), an object that has it and is only read. A list that `filter`, `slice`, a spread or
+  `Object.values` makes is a new one: with only texts and numbers in it, anything may be done to it. Any other use, such as `sort`, a package that is given it, or its module taken whole (`import()`), keeps the triggers manual. The item names up to three. `[...LIST]` gives such code a copy.
 - The names are written out, so **a table that is added to the list later has no trigger in Ember**. An item to review names the list and its file.
 
 Any other loop, `forEach`, or a loop or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.

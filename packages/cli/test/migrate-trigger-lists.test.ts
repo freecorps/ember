@@ -5,7 +5,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { app, HEAD } from "./migrate-app.ts";
 import { converts, DEFS, NEW } from "./migrate-registry-app.ts";
-import { reading, READS, REFUSED, says, SHELVES } from "./migrate-trigger-lists-forms.ts";
+import { named, reading, READS, REFUSED, says, SHELVES } from "./migrate-trigger-lists-forms.ts";
 
 const DB = `MutationCtx["db"]`;
 /** The same, of `docs` alone. */
@@ -58,6 +58,7 @@ describe("the tables of a loop that registers triggers", () => {
     ["the values of an object", each(`const BY = { a: { to: "docs" }, b: { to: "audit" } } as const;\nconst LIST = Object.values(BY).map(({ to }) => to);`)],
     ["those with a member", each(`const BY = { a: { to: "docs" }, b: { to: "audit" }, c: { to: "gone", old: true } } as const;\nconst LIST = (Object.keys(BY) as (keyof typeof BY)[]).filter((k) => (BY[k] as { old?: boolean }).old !== true && (k as string) !== "d").map((k) => BY[k].to) as ("docs" | "audit")[];`)],
     ["a member of an object that has it", each(`const FIRST = ["docs"] as const;\nconst ALL = { first: FIRST, all: [...FIRST, "audit"], tell: (x: string) => x } as const;\nexport const n = [ALL.all.length, ALL.tell("x")];`, "ALL.all")],
+    ["an object with a list that is changed, which no name comes from", each(`const LOOKS = ["a"] as const;\n(LOOKS as unknown as string[]).push("b");\nconst BY = { a: { to: "docs", looks: LOOKS }, b: { to: "audit", looks: LOOKS } } as const;\nconst LIST = Object.values(BY).map((x) => x.to);`)],
     ["a list written there, with a spread", each(`const FIRST = ["docs"] as const;`, `[...FIRST, "audit"] as const`)],
   ])("from %s", async (_, source) => {
     const { a } = await converts(`${NEW}${source}`);
@@ -69,16 +70,26 @@ describe("a list that is not known for sure refuses, and the item says what is n
   let r: Awaited<ReturnType<typeof app>>["r"];
   beforeAll(async () => {
     const files = [...Object.values(REFUSED).map(([source]) => source), ...Object.values(READS).map(reading)].flatMap((source, i) => [[`f${i}.ts`, `${HEAD}${source.replaceAll('"./k"', `"./k${i}"`).replaceAll('"./self"', `"./f${i}"`)}${DEFS}`], [`k${i}.ts`, SHELVES]]);
-    ({ r } = await app("trigger-lists", `${HEAD}export const one = query({ args: {}, handler: async () => 1 });\n`, { ...Object.fromEntries(files), "../node_modules/guards/lists.d.ts": `export declare const LIST: readonly ["docs", "audit"];\n` }, true));
+    ({ r } = await app("trigger-lists", `${HEAD}export const one = query({ args: {}, handler: async () => 1 });\n`, { ...Object.fromEntries(files), "three.ts": `${HEAD}${reading(`export const all = () => [KINDS.sort(), STOCK.pop(), delete (SHELVES as any).late, STOCK.shift()];\n`)}${DEFS}`, "k.ts": SHELVES, "two.ts": `${HEAD}${NEW}const FIRST = ["docs"] as const;\n(FIRST as unknown as string[]).pop();\nconst stock = () => "audit" as const;\nconst LIST = [...FIRST, stock()] as const;\nfor (const table of LIST) triggers.register(table, ${says("x")});\n${DEFS}`, "../node_modules/guards/lists.d.ts": `export declare const LIST: readonly ["docs", "audit"];\n` }, true));
   }, 120_000);
   it.each(Object.entries(REFUSED).map(([form, [, at, why]], i) => [form, `f${i}.ts`, at, why] as const))("%s", (_, file, at, why) => {
     const found = r.findings.filter((f) => f.severity === "manual" && f.file === file && /not every trigger of its `Triggers` was converted/.test(f.message));
-    const first = /The first that is not: `(.*?)` \([^ ]+:\d+\)(?:, so the tables of `for \(.*?\)` are not known for sure: (.*?))?(?:\. |$)/s.exec(found[0]?.message ?? "");
-    expect(first?.[1], found[0]?.message).toContain(at.length > 58 ? at.slice(0, 58) : at);
-    expect(first?.[2] ?? "").toMatch(why);
+    const all = named(found[0]?.message ?? "");
+    const cut = at.length > 58 ? at.slice(0, 58) : at;
+    expect(all.filter(([text, by]) => text.includes(cut) && why.test(by)), found[0]?.message).toHaveLength(1);
     // Nothing of it is converted: the builder over it refuses every call.
     expect(r.outputs[file]).toMatch(/triggers\.register\(/);
     expect(r.outputs[file]).not.toMatch(/Trigger = /);
+  });
+  it("up to three uses are named, of all that the list is made of", () => {
+    const message = r.findings.find((f) => f.file === "three.ts" && /not every trigger/.test(f.message))!.message;
+    expect(message).toContain("Not converted, the first three: `delete (SHELVES as any).late` (three.ts:");
+    expect(message).toContain(", so the tables of `for (const table of STOCK)` are not known for sure: it may be changed there; `");
+    expect(named(message).map(([text]) => text)).toEqual(["delete (SHELVES as any).late", "KINDS.sort()", "STOCK.pop()"]);
+  });
+  it("a use that changes the list is named beside what is not read of it", () => {
+    const message = r.findings.find((f) => f.file === "two.ts" && /not every trigger/.test(f.message))!.message;
+    expect(named(message)).toEqual([["(FIRST as unknown as string[]).pop()", "it may be changed there"], ["stock()", "what a call gives is not worked out"]]);
   });
   it.each(Object.keys(READS).map((use, i) => [use, `f${Object.keys(REFUSED).length + i}.ts`] as const))("but not for a use that changes nothing: %s", (_, file) => {
     expect(r.outputs[file]).toMatch(/export const docsTrigger = index\("docs"\);\nexport const auditTrigger = trigger\(index\("audit"\), \{ nested: false \}\);/);

@@ -3,8 +3,8 @@ const NEW = "const triggers = new Triggers<any>();\n";
 
 /** Notes each insert, once: what a trigger writes starts with "s". */
 export const says = (what: string, db = "innerDb") => `async (ctx: any, change: any) => { const by = change.newDoc?.by ?? change.newDoc?.body; if (change.operation === "insert" && !by.startsWith("s")) await ctx.${db}.insert("audit", { by: "s ${what} " + table + " " + by }); }`;
-/** The tables of the kinds of a package of the same repository: two kinds have one. */
-export const SHELVES = `export const SHELVES = { novel: { table: "docs", rank: 1 }, note: { table: "audit", rank: 2 }, late: { table: "docs", rank: 3 } } as const satisfies Record<string, { table: string; rank: number }>;
+/** The tables of the kinds of a package of the same repository: two kinds have one. What else it says of a kind is a list, and a function. */
+export const SHELVES = `export const SHELVES = { novel: { table: "docs", rank: 1, aka: ["tale", "book"], url: (id: string) => "/novel/" + id }, note: { table: "audit", rank: 2, aka: [], url: (id: string) => "/note/" + id }, late: { table: "docs", rank: 3, aka: ["overdue"], url: (id: string) => "/late/" + id } } as const satisfies Record<string, { table: string; rank: number; aka: readonly string[]; url: (id: string) => string }>;
 export type Kind = keyof typeof SHELVES;
 export type Shelf = (typeof SHELVES)[Kind]["table"];
 export const KINDS = Object.keys(SHELVES) as Kind[];
@@ -23,9 +23,31 @@ export const READS: Record<string, string> = {
   "in an object that is read": `export const both = (kind: Kind) => { const at = { kind, shelf: SHELVES[kind], KINDS, all: [STOCK], say: () => 1 }; at.say(); return at.shelf.table + at.KINDS.length + at.all[0]!.join(); };\n`,
   "a copy": `export const copies = [[...KINDS].sort(), { ...SHELVES.note }, { ...SHELVES }.note.rank, STOCK.slice(1), new Set(KINDS), JSON.stringify(SHELVES), Array.from(KINDS).length];\n`,
   "in a loop, and in callbacks": `const isHigh = (shelf: { rank: number }) => shelf.rank > 1;\nexport const go = () => { for (const shelf of Object.values(SHELVES)) if (shelf.rank) return KINDS.map((kind) => SHELVES[kind]).filter(isHigh).find((x) => x.rank)?.table; for (const [kind, { rank }] of Object.entries(SHELVES)) if (kind) return rank; for (const kind in SHELVES) return kind; };\n`,
+  "the default of a parameter, which its callers change a copy of": `function open(may: ReadonlySet<string>, asked: readonly Kind[] = KINDS) { const wanted = new Set(asked); return KINDS.filter((kind) => wanted.has(kind) && may.has(SHELVES[kind].table)); }
+const sizeOf = ({ from = KINDS }: { from?: readonly Kind[] }) => from.length;
+export const without = (given: Kind[] | undefined, parsed: Kind[]) => { const asked = given?.length ? given : parsed.length ? parsed : KINDS; const left = new Set(open(new Set(["docs"]), asked)); left.delete("novel"); return [left.size, open(new Set()).length, sizeOf({})]; };\n`,
+  "a list of its own, of texts": `function pick(asked: string[] | undefined): Shelf[] { if (asked === undefined) return [...STOCK]; const chosen = new Set(asked); const out = STOCK.filter((table) => chosen.has(table)); if (!out.length) throw new Error("none"); return out; }
+export const keep = mutation({ args: {}, handler: async (ctx) => { const tables = pick(["docs"]); tables.push("audit"); await ctx.db.insert("audit", { by: "s" + tables.join() }); return tables; } });
+export const own = [STOCK.slice(1), KINDS.map((kind) => SHELVES[kind].table), Array.from(STOCK), Object.values(SHELVES.note.aka), Object.entries(SHELVES.novel.aka), Array.from(KINDS)].map((list) => list.sort());
+export const sorted = () => { const all = KINDS.filter((kind) => kind !== "late"); all.sort(); all.length = 1; return { all }; };\n`,
+  "what an app does with such a table": `const byName = new Map<string, Kind>();
+for (const kind of KINDS) for (const name of SHELVES[kind].aka) byName.set(name, kind);
+export const ranks = Object.fromEntries(KINDS.map((kind) => [kind, SHELVES[kind].rank]));
+export const isShelf = (x: string) => (STOCK as string[]).includes(x) || x in SHELVES;
+export const kindOf = (table: string) => { const found = Object.entries(SHELVES).find(([, shelf]) => shelf.table === table); return found?.[0]; };
+export const url = (kind: Kind, id: string) => SHELVES[kind].url(id);
+export const one = query({ args: { kind: v.string(), id: v.string() }, handler: async (ctx, { kind, id }) => { const shelf = SHELVES[kind as Kind]; const table = SHELVES[kind as Kind].table; const at = ctx.db.normalizeId(table, id); const row = at && (await ctx.db.get(at)); return row ? shelf.url(id) + shelf.rank : null; } });
+export { KINDS, type Kind };\n`,
+  "a function that it may not have": `export const say = (kind: Kind) => (SHELVES[kind] as { say?: (x: string) => string }).say?.("x");\n`,
   "as validators": "export const kinds = v.union(...KINDS.map((kind) => v.literal(kind)));\n",
 };
 export const reading = (use: string): string => KEPT + use;
+
+/** What an item names, up to three: each text, and why it is not read. */
+export const named = (message: string): [text: string, why: string][] => {
+  const all = / Not converted(?:, the first three)?: (.*)$/s.exec(message)?.[1] ?? "";
+  return [...all.matchAll(/(?:^|; )`(.*?)` \([^ ]+:\d+\)(?:, so the tables of `for \(.*?\)` are not known for sure)?(?:: ([^;]*?))?(?=; `|\. |\.?$)/gs)].map((m) => [m[1]!, m[2] ?? ""]);
+};
 
 /** Lists and loops that stay: the source, what its item names, and why. (`./k`: the file with `SHELVES`.) */
 export const REFUSED: Record<string, readonly [source: string, at: string, why: RegExp]> = {
@@ -104,4 +126,13 @@ export const REFUSED: Record<string, readonly [source: string, at: string, why: 
   "one in a list that has all of it": [`${KEPT}export const turn = () => { const all: any[] = [...Object.values(SHELVES), 1]; all[0].table = "docs"; };\n`, "all[0].table = ", /may be changed there/],
   "one that is emptied by its length": [`${KEPT}export const turn = () => { STOCK.length = 0; };\n`, "STOCK.length = 0", /may be changed there/],
   "one that a method of a list is called on": [`${KEPT}export const turn = () => { const add: any = STOCK.push; add.call(STOCK, "docs"); };\n`, 'add.call(STOCK, "docs")', /may be changed there/],
+  "a default that is then changed": [`${KEPT}export const turn = (from: any = KINDS) => { from.pop(); };\n`, "from.pop()", /may be changed there/],
+  "a default whose parameter is set again": [`${KEPT}export const turn = (from: readonly Kind[] | null = KINDS) => { from = null; return from; };\n`, "from = null", /may be changed there/],
+  "a default in a pattern that is then changed": [`${KEPT}export const turn = ({ from = SHELVES }: any) => { from.note.table = "docs"; };\n`, "from.note.table = ", /may be changed there/],
+  "one that a copy of a list has": [`${KEPT}export const turn = () => { const all: any[] = Object.values(SHELVES).slice(1); all[0].table = "docs"; };\n`, "all[0].table = ", /may be changed there/],
+  "one that a pair has": [`${KEPT}export const turn = () => { const all: any[] = Object.entries(SHELVES); all[0][1].table = "docs"; };\n`, "all[0][1].table = ", /may be changed there/],
+  "one that a list from another has": [`${KEPT}export const turn = () => { const all: any[] = Array.from(Object.values(SHELVES)); all.reverse()[0].table = "docs"; };\n`, "all.reverse()", /may be changed there/],
+  "a list in a member that is added to": [`${KEPT}export const turn = () => { (SHELVES.note.aka as unknown as string[]).push("x"); };\n`, "(SHELVES.note.aka as unknown as string[]).push(", /may be changed there/],
+  "one asked by a method of every object": [`${KEPT}export const turn = () => (SHELVES as any).valueOf().note;\n`, "(SHELVES as any).valueOf()", /may be changed there/],
+  "a default that becomes a member of a class": [`${KEPT}class Desk { constructor(readonly from: any = KINDS) {} }\nexport const turn = () => new Desk().from.pop();\n`, "readonly from: any = KINDS", /may be changed there/],
 };
