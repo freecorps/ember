@@ -1,0 +1,237 @@
+// `ember migrate convex` (#598, #238): what a call leaves for the next one in a place that has no name of its own: a field of a
+// function or of an enum by another name, an object or a function that a package made as the module loaded, a value of the module
+// that a builder's function in `ctx` changes. In Convex each call starts with the module as it was written. One isolate of Ember
+// serves several shards, so each row here is run as two calls of one isolate, of two tenants that have a row by the same id: the
+// second gets what the first left, or its call throws where the value is frozen. The rows of one table are the files of one app.
+import { beforeAll, describe, expect, it } from "vitest";
+import type { MigrateResult } from "../src/migrate/index.ts";
+import { load, type Outcome, runConvex, runEmber } from "./convex-sim.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
+
+const HEAD = `import { action, query, type QueryCtx } from "./_generated/server";
+type Book = { _id: string; _creationTime: number; title: string; pages: number };
+async function book(ctx: QueryCtx, id: string): Promise<Book> { return (await ctx.db.get(id as never)) as unknown as Book; }
+`;
+const q = (body: string) => `export const f = query({ args: {}, handler: async (ctx: QueryCtx, { id }: { id: string }) => { const b = await book(ctx, id); ${body} } });\n`;
+const PKG = 'import { memoize, once, Shelf } from "some-shelf";\n';
+/** A query by a builder that puts `ctx` there; `rest`: what is beside it. */
+const by = (rest: string, ctx: string, body: string, name = "ctx") => `import { customCtx, customQuery } from "convex-helpers/server/customFunctions";\n${rest}\nconst mine = customQuery(query, customCtx(async (_: QueryCtx) => (${ctx})));\nexport const f = mine({ args: {}, handler: async (${name}, { id }: { id: string }) => { const b = await book(ctx as never, id); ${body} } });\n`;
+
+/** Each gives the second tenant what the first one left. */
+const REFUSED: Record<string, string> = {
+  // 1. A field of a function, by any name of it.
+  "a field of a function, by a cast": `function label() { return "x"; }\n${q("const own = label as any; own.last ??= b.title; return own.last;")}`,
+  "a field of a function, by a name of the module": `const label = () => "x";\nconst own: any = label;\n${q("own.last ??= b.title; return own.last;")}`,
+  "a field of a function, by a parameter": `const label = () => "x";\nfunction kept(of: any, to: string) { return (of.last ??= to); }\n${q("return kept(label, b.title);")}`,
+  "a field of a function, by a parameter with its type": `const label = () => "x";\nfunction kept(of: () => string, to: string) { return ((of as any).last ??= to); }\n${q("return kept(label, b.title);")}`,
+  "a field of a function, by one that gives it": `const label = () => "x";\nconst get = () => label;\n${q("const own = get() as any; own.last ??= b.title; return own.last;")}`,
+  "a field of one of two functions": `const label = () => "x";\nconst other = () => "y";\n${q("const own = (id ? label : other) as any; own.last ??= b.title; return own.last;")}`,
+  "a field of a function of a table": `const ALL: Record<string, () => string> = { "books:0": () => "x" };\n${q("const own = ALL[id]!; (own as any).last ??= b.title; return (own as any).last;")}`,
+  "a field of a function, by Object.assign": `const label = () => "x";\n${q('const was = (label as any).last; Object.assign(label, { last: b.title }); return was ?? "none";')}`,
+  "a field of a function, by Object.defineProperty": `const label = () => "x";\n${q('const was = (label as any).last; if (!was) Object.defineProperty(label, "last", { value: b.title }); return was ?? "none";')}`,
+  "a list in a field of a function": `const label = () => "x";\n(label as any).all = [];\n${q("const own = label as any; own.all.push(b.title); return own.all.length;")}`,
+  "a field of a function, by a member of what a function is given": `const label = () => "x";\nconst kept = ({ of, to }: any) => (of.last ??= to);\n${q("return kept({ of: label, to: b.title });")}`,
+  "a field of a function, in an object of the call with no type": `const label = () => "x";\n${q("const all: any = { label }; return (all.label.last ??= b.title);")}`,
+  "a field of a function, of a list that is gone over": `const label = () => "x";\n${q('let out = ""; for (const own of [label] as any[]) out += own.last ??= b.title; return out;')}`,
+  "a field of a function, by the callback of `map`": `const label = () => "x";\n${q("return [label].map((own: any) => (own.last ??= b.title));")}`,
+  "a field of a class": `class Label {}\n${q("const own = Label as any; own.last ??= b.title; return own.last;")}`,
+  "a field of a package's function": PKG + q("(once as any).last ??= b.title; return (once as any).last;"),
+  // 2. A field of an enum, or of a namespace.
+  "a field of an enum": `enum Kind { A = "a" }\n${q("(Kind as any).last ??= b.title; return [Kind.A, (Kind as any).last];")}`,
+  "a field of an enum, by another name": `enum Kind { A = "a" }\n${q("const own = Kind as any; own.last ??= b.title; return [Kind.A, own.last];")}`,
+  "a field of an enum, by a parameter": `enum Kind { A = "a" }\nconst kept = (of: any, to: string) => (of.last ??= to);\n${q("return [Kind.A, kept(Kind, b.title)];")}`,
+  "a field of a namespace": `namespace Kinds { export const a = "a"; }\n${q("const own = Kinds as any; own.last ??= b.title; return [Kinds.a, own.last];")}`,
+  // 3. An object that a package made.
+  "an object of a package, by a method whose result is used": `${PKG}const shelf = new Shelf();\n${q("const n = shelf.addAll([b]); return n;")}`,
+  "an object of a package, by one that loads": `${PKG}const shelf = new Shelf();\n${q("return await shelf.load(id, b.title);")}`,
+  "a part of an object of a package": `${PKG}const shelf = new Shelf();\n${q("return shelf.top.swap(b.title);")}`,
+  "an object of a package, in a function that is given it": `${PKG}const shelf = new Shelf();\nconst fill = (to: Shelf, x: unknown) => to.addAll([x]);\n${q("return fill(shelf, b);")}`,
+  "a method of an object of a package, by a name of its own": `${PKG}const { swap } = new Shelf().top;\n${q("return swap(b.title);")}`,
+  "what a package's object answers for all": `${PKG}const shelf = new Shelf();\n${q("const all = shelf.list(); all.push(b); return all.length;")}`,
+  "a registry of schemas, which is no schema": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\nconst about = z.registry();\n${q("if (!about.has(Title)) about.add(Title, { title: b.title }); return about.get(Title)!.title;")}`,
+  // 4. A function that a package made.
+  "a function made by `once`": `${PKG}const title = once((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `memoize`": `${PKG}const title = memoize((_id: string, x: Book) => x.title);\n${q("return title(id, b);")}`,
+  "a function made by `once`, that is given only a text of the call": `${PKG}const upper = once((s: string) => s.toUpperCase());\n${q("return upper(b.title);")}`,
+  "a function made by `once`, given to `map`": `${PKG}const title = once((x: Book) => x.title);\n${q("return [b].map(title);")}`,
+  "a function made by `once`, given to a function of the app": `${PKG}const title = once((x: Book) => x.title);\nconst use = (g: (x: Book) => string, x: Book) => g(x);\n${q("return use(title, b);")}`,
+  "a function made by `once`, by another name": `${PKG}const title = once((x: Book) => x.title);\n${q("const g = title; return g(b);")}`,
+  "a function made by `once`, in an object of the call": `${PKG}const title = once((x: Book) => x.title);\n${q("const all = { title }; return all.title(b);")}`,
+  "a function made by `once`, in an object of the module": `${PKG}const ALL = { title: once((x: Book) => x.title) };\n${q("return ALL.title(b);")}`,
+  "a function made by `once`, by `call`": `${PKG}const title = once((x: Book) => x.title);\n${q("return title.call(null, b);")}`,
+  "a function made by `once`, in a function of the app": `${PKG}const memo = (g: (x: Book) => string) => once(g);\nconst title = memo((x) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, on one of two ways": `${PKG}const plain = (x: Book) => x.title;\nconst title = "a" + 1 ? once(plain) : plain;\n${q("return title(b);")}`,
+  "a function made by `once`, put in a variable as the module loads": `${PKG}let title: (x: Book) => string;\ntitle = once((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, in a static field": `${PKG}class Of { static title = once((x: Book) => x.title); }\n${q("return Of.title(b);")}`,
+  "a function made by `once`, behind one of the app": `${PKG}function make() { const g = once((x: Book) => x.title); return (x: Book) => g(x); }\nconst title = make();\n${q("return title(b);")}`,
+  "a function made by the default of a package": `import lib from "some-shelf";\nconst title = lib.once((x: Book) => x.title);\n${q("return title(b);")}`,
+  "a function made by `once`, that is given a function of the call": `${PKG}const run = once((g: () => string) => g());\n${q("return run(() => b.title);")}`,
+  "a function made by `once`, that is given `ctx`": `${PKG}const load = once((ctx: QueryCtx, id: string) => book(ctx, id));\n${q("return [b.title, (await load(ctx, id)).title];").replace("[b.title, ", "[").replace("const b = await book(ctx, id); ", "")}`,
+  "the cache of a function that a package made": `${PKG}const size = memoize((s: string) => s.length);\n${q("size.cache.set(b.title, 1); return size.cache.size;")}`,
+  "what a function made by `once` answers for all": `${PKG}const all = once(() => [] as string[]);\n${q("all().push(b.title); return all().length;")}`,
+  "a function made by `once`, of a list that is gone over": `${PKG}const ALL = [once((x: Book) => x.title)];\n${q("let out = \"\"; for (const g of ALL) out += g(b); return out;")}`,
+  "a function made by `once`, taken out of an object of the module": `${PKG}const ALL = { title: once((x: Book) => x.title) };\n${q("const { title } = ALL; return title(b);")}`,
+  "a function made by `once`, of a map": `${PKG}const ALL = new Map([["books:0", once((x: Book) => x.title)]]);\n${q("const g = ALL.get(id)!; return g(b);")}`,
+  "a function made by `once`, put in a list as the module loads": `${PKG}const ALL: Array<(x: Book) => string> = [];\nALL.push(once((x: Book) => x.title));\n${q("const g = ALL[0]!; return g(b);")}`,
+  "a function made by `once`, of an instance of a class of the app": `${PKG}class Of { title = once((x: Book) => x.title); }\nconst of = new Of();\n${q("const g = of.title; return g(b);")}`,
+  "a function made by `once`, of an object that a function of the app makes": `${PKG}const make = () => ({ title: once((x: Book) => x.title) });\nconst ALL = make();\n${q("const g = ALL.title; return g(b);")}`,
+  "a function made by `once`, behind one that is given it": `${PKG}const wrap = (g: (x: Book) => string) => (x: Book) => g(x);\nconst title = wrap(once((x: Book) => x.title));\n${q("return title(b);")}`,
+  "a function made by `once`, of the global object": `${PKG}(globalThis as any).titleOf = once((x: Book) => x.title);\n${q("const { titleOf } = globalThis as any; return titleOf(b);")}`,
+  "a method of an object of a package, bound to it": `${PKG}const shelf = new Shelf();\nconst add = shelf.addAll.bind(shelf);\n${q("return add([b]);")}`,
+  "what a package answers by a method that asks": `${PKG}const shelf = new Shelf();\nshelf.set("books:0", { all: [] });\n${q("const at = shelf.get(id)!; at.all.push(b.title); return at.all.length;")}`,
+  // 5. A function that a builder puts in `ctx`: what cannot be frozen.
+  "a set of the module, given to a function of `ctx`": by("const seen = new Set<string>();", "{ mark: (to: Set<string>, x: string) => { to.add(x); } }", "ctx.mark(seen, b.title); return seen.size;"),
+  "a set of the module, given to one that is taken out of `ctx`": by("const seen = new Set<string>();", "{ mark: (to: Set<string>, x: string) => { to.add(x); } }", "const { mark } = ctx; mark(seen, b.title); return seen.size;"),
+  "a set of the module, given to a function of a part of `ctx`": by("const seen = new Set<string>();", "{ tools: { mark: (to: Set<string>, x: string) => { to.add(x); } } }", "ctx.tools.mark(seen, b.title); return seen.size;"),
+  "a set of the module, given to a function of a `ctx` without a type": by("const seen = new Set<string>();", "{ mark: (to: Set<string>, x: string) => { to.add(x); } }", "ctx.mark(seen, b.title); return seen.size;", "ctx: any"),
+  "an object of the module, in what a function of `ctx` is given": by("const last = { of: new Set<string>() };", "{ mark: (x: { to: { of: Set<string> }; is: string }) => { x.to.of.add(x.is); } }", "ctx.mark({ to: last, is: b.title }); return last.of.size;"),
+};
+/** Plain data that a function of `ctx` changes: frozen, so the call that writes throws, and says so. */
+const THROWS: Record<string, string> = {
+  "an object of the module, given to a function of `ctx` that is not followed": by("const last = { title: \"\" };", "{ mark: (to: { title: string }, x: string) => { to.title ||= x; } }", "ctx.mark(last, b.title); return last.title;", "ctx: any"),
+};
+/** Each of these answers from what its own call gave, in one isolate too. */
+const LEFT: Record<string, string> = {
+  "a field that a function has since the module loaded": `const label = () => "x";\n(label as any).title = "X";\nObject.assign(label, { more: 1 });\n${q("return [b.title, (label as any).title, label.name];")}`,
+  "a field of a function that the call makes": q("const own = () => b.title; (own as any).last ??= b.title; return (own as any).last;"),
+  "a field of a function that the call makes, by a parameter": `const kept = (of: () => string, to: string) => ((of as any).last ??= to);\n${q("return kept(() => b.title, b.title);")}`,
+  "a field of an object of the call, by a name with no type": q('const own: any = {}; own.last ??= b.title; const read: any = JSON.parse("{}"); read.last ??= b.title; return [own.last, read.last];'),
+  "an enum that is read": `enum Kind { A = "a", B = "b" }\n${q('return [b.title, Kind.A, Object.values(Kind), Kind["B"]];')}`,
+  "a function of a package that is given what the module has": `${PKG}const KEY = "k";\nconst size = memoize((s: string) => s.length);\nconst now = once(() => 3);\n${q("const own = \"long\"; return [b.title, size(KEY), size(`${KEY}-1`), size(own), now()];")}`,
+  "a function of the app that gives what a package answers": `import { upper } from "some-shelf";\nconst label = (s: string) => upper(s);\nconst loud = (s: string) => { const up = label(s); if (!up) throw new Error("none"); return up; };\nconst said = (s: string) => [s].map((x) => upper(x));\n${q("return [label(b.title), loud(b.title), said(b.title)];")}`,
+  "a function of the app that makes one of a package's for each call": `${PKG}const title = (x: Book) => { const g = once((y: Book) => y.title); return g(x); };\n${q("return title(b);")}`,
+  "an object of a package that is given what the module has": `${PKG}const shelf = new Shelf();\nenum Kind { A = "a" }\n${q('return [b.title, shelf.count("a"), shelf.count(Kind.A)];')}`,
+  "an object of a package that is asked for what is there": `${PKG}const shelf = new Shelf();\n${q("return [b.title, shelf.has(id)];")}`,
+  "a schema": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\n${q("return Title.parse({ title: b.title });")}`,
+  "a schema, in a function that is given it": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\nconst check = (of: typeof Title, x: unknown) => of.parse(x);\n${q("return check(Title, { title: b.title });")}`,
+  "a schema that the call makes of one of the module": `import { z } from "zod";\nconst Title = z.object({ title: z.string() });\n${q("return Title.extend({ [b.title]: z.string() }).parse({ title: b.title });")}`,
+  "an id drawn by a function of a package": `import { customAlphabet } from "nanoid";\nconst code = customAlphabet("a", 4);\n${q("return code(b.title.length);")}`,
+  "a logger": `import { createLogger } from "some-log";\nconst log = createLogger();\n${q("log.info(b.title); return b.title;")}`,
+  "a value of the module, given to a function of `ctx` that reads it": by('const last = { title: "x" };', "{ is: (of: { title: string }, x: string) => of.title === x }", "return [ctx.is(last, b.title), b.title];"),
+};
+/** The types of the packages, where an app has them. */
+const TYPES: Record<string, string> = {
+  "some-shelf/index": `export declare class Shelf { addAll(all: unknown[]): number; load(k: string, x: string): Promise<string>; count(k: string): number; has(k: string): boolean; get(k: string): { all: string[] } | undefined; set(k: string, x: { all: string[] }): void; list(): unknown[]; top: { swap(x: string): string } }
+type Fn = <A extends unknown[], R>(f: (...a: A) => R) => (...a: A) => R;
+export declare const once: Fn;
+export declare const memoize: <A extends unknown[], R>(f: (...a: A) => R) => ((...a: A) => R) & { cache: Map<unknown, R> };
+export declare function upper(s: string): string;
+declare const lib: { once: Fn }; export default lib;`,
+  "some-log/index": "export declare function createLogger(): { info(x: string): void };",
+  "zod/index": `export interface Schema { parse(x: unknown): { title: string }; extend(s: unknown): Schema }
+export interface Registry { has(of: Schema): boolean; get(of: Schema): { title: string } | undefined; add(of: Schema, about: { title: string }): Registry }
+export declare const z: { object(s: unknown): Schema; string(): unknown; registry(): Registry };`,
+  "nanoid/index": "export declare function customAlphabet(from: string, size: number): (size?: number) => string;",
+  "convex-helpers/server/customFunctions": "export declare function customCtx<O>(f: (ctx: any) => Promise<O>): { of: O };\nexport declare function customQuery<O>(base: unknown, by: { of: O }): (def: { args: unknown; handler: (ctx: { db: unknown; auth: unknown } & O, args: any) => unknown }) => unknown;",
+};
+type Fn = (...a: any[]) => any;
+/** What the packages do: they keep what they are given, as the ones that these stand for do. */
+const PACKAGES = () => {
+  const once = (f: Fn): Fn => {
+    let kept: { is: unknown } | undefined;
+    return (...a) => (kept ??= { is: f(...a) }).is;
+  };
+  const memoize = (f: Fn) => {
+    const cache = new Map<unknown, unknown>();
+    return Object.assign((...a: unknown[]) => (cache.has(a[0]) ? cache.get(a[0]) : (cache.set(a[0], f(...a)), cache.get(a[0]))), { cache });
+  };
+  class Shelf {
+    all: unknown[] = [];
+    by = new Map<string, string>();
+    top = ((last = "") => ({ swap: (x: string) => ([x, last] = [last, x])[0] || "none" }))();
+    addAll(all: unknown[]) { return this.all.push(...all); }
+    async load(k: string, x: string) { return this.by.get(k) ?? (this.by.set(k, x), x); }
+    count(k: string) { return k.length; }
+    at = new Map<string, unknown>();
+    get(k: string) { return this.at.get(k); }
+    set(k: string, x: unknown) { this.at.set(k, x); }
+    has(k: string) { return this.by.has(k); }
+    list() { return this.all; }
+  }
+  const schema = (): object => ({ parse: (x: unknown) => x, extend: schema });
+  const base = Object.assign((def: unknown) => def, {
+    use: (mw: Fn) => (def: { handler: Fn }) => ({ handler: (ctx: object, args: unknown) => def.handler({ ...ctx, ...mw(ctx).ctx }, args) }),
+  });
+  return {
+    "./_generated/server": { query: base, action: base },
+    "some-shelf": { once, memoize, Shelf, upper: (s: string) => s.toUpperCase(), default: { once } },
+    "some-log": { createLogger: () => ({ info: () => undefined }) },
+    zod: { z: { object: schema, string: () => 0, registry: () => { const all = new Map(); return { has: (of: unknown) => all.has(of), get: (of: unknown) => all.get(of), add: (of: unknown, about: unknown) => all.set(of, about) }; } } },
+    nanoid: { customAlphabet: (from: string) => (n: number) => from.repeat(n) },
+    "convex-helpers/server/customFunctions": { customCtx: (f: Fn) => f, customQuery: (_: unknown, f: Fn) => (def: { handler: Fn }) => ({ handler: async (ctx: object, args: unknown) => def.handler({ ...ctx, ...(await f(ctx)) }, args) }) },
+  };
+};
+const rows = (title: string) => ({ books: [{ _id: "books:0", _creationTime: 1, title, pages: 1 }] });
+const [FIRST, SECOND] = [rows("of the first"), rows("the second's")];
+const args = { id: "books:0" };
+/** The module, loaded once: every call of it is in one isolate. */
+const isolate = (source: string) => load(source, "f", PACKAGES());
+const files = (kind: string, all: Record<string, string>) => Object.values(all).map((src, i) => [`${kind}${i}.ts`, HEAD + src] as const);
+const APP = Object.fromEntries([...files("refused", REFUSED), ...files("throws", THROWS), ...files("left", LEFT)]);
+const typed = Object.fromEntries(Object.entries(TYPES).map(([k, text]) => [`../node_modules/${k}.d.ts`, text]));
+
+describe.each([["with the types of the packages", typed], ["with none of them installed", {}]] as const)("kept between two calls, %s", (_, types) => {
+  let r: MigrateResult;
+  beforeAll(() => void (r = migrateFiles({ ...types, ...APP })), 120_000);
+  const items = (file: string) => r.findings.filter((x) => x.severity === "manual" && x.file === file);
+
+  it.each(Object.keys(REFUSED).map((k, i) => [k, `refused${i}.ts`] as const))("refused: %s", async (_, file) => {
+    // The second call of an isolate does not get what Convex gives it.
+    const run = isolate(APP[file]!);
+    await runConvex(run, args, FIRST);
+    const [there, convex] = [await runConvex(run, args, SECOND), await runConvex(isolate(APP[file]!), args, SECOND)];
+    expect(convex).not.toHaveProperty("error");
+    expect(there.value).not.toEqual(convex.value);
+    // It is said, where the value is declared, and what names it stays as it was.
+    expect(items(file).map((x) => x.code)).toContain("module-state");
+    expect(r.outputs[file] ?? APP[file]).toContain("handler: async (ctx");
+  });
+
+  it.each(Object.keys(THROWS).map((k, i) => [k, `throws${i}.ts`] as const))("frozen: %s", async (_, file) => {
+    expect(items(file)).toEqual([]);
+    const run = isolate(r.outputs[file]!);
+    const all: Outcome[] = [runEmber(run, args, FIRST), runEmber(run, args, SECOND)];
+    for (const x of all) expect(x.error).toMatch(/Cannot assign to read only property/);
+    expect((await runConvex(isolate(APP[file]!), args, SECOND)).value).toBe("the second's");
+  });
+
+  it.each(Object.keys(LEFT).map((k, i) => [k, `left${i}.ts`] as const))("left alone: %s", async (_, file) => {
+    expect(items(file)).toEqual([]);
+    const run = isolate(r.outputs[file]!);
+    const first = runEmber(run, args, FIRST);
+    const [ember, convex] = [runEmber(run, args, SECOND), await runConvex(isolate(APP[file]!), args, SECOND)];
+    for (const x of [first, ember, convex]) expect(x).not.toHaveProperty("error");
+    expect(ember).toEqual(convex);
+  });
+});
+
+describe("what a package made, by its name", () => {
+  const states = (file: string) => migrateFiles({ "a.ts": HEAD + file }).findings.filter((x) => x.code === "module-state").map((x) => x.message);
+  it("the item says that the package may keep what it is given, and names the call", () => {
+    expect(states(`${PKG}const title = once((x: Book) => x.title);\n${q("return title(b);")}`)).toEqual([expect.stringMatching(/^`title` outlives a call: .* `title\(b\)` \(a\.ts:6\) gives it something of a call, which the package may keep, and answer to a later one\. Make it inside the function/)]);
+  });
+  it("one that a module exports as its default, without a name", () => {
+    const of = (made: string, use: string) => migrateFiles({ "kept.ts": `${PKG}export default ${made};\n`, "a.ts": `import kept from "./kept";\n${HEAD}${q(use)}` }).findings.filter((x) => x.code === "module-state").map((x) => x.file);
+    expect(of("new Shelf()", "return kept.addAll([b]);")).toEqual(["kept.ts"]);
+    expect(of("once((x: any) => x.title)", "return kept(b);")).toEqual(["kept.ts"]);
+    expect(of("new Shelf()", 'return [b.title, kept.count("a")];')).toEqual([]);
+  });
+  it("a client that is waited for is left alone in a part of it, and by a method that says that it sends", () => {
+    const act = (body: string) => `import { Api } from "some-api";\nconst api = new Api("key");\nexport const g = action({ args: {}, handler: async (_ctx: any, { id }: any) => { ${body} } });\n`;
+    for (const body of ["await api.users.create({ id });", "await api.send({ id });", "return await api.request(id);", "await api.users.of(id).update({ id });"]) expect(states(act(body)), body).toEqual([]);
+    for (const body of ["await api.load(id);", "return await api.wrap(id, () => id);", "return api.users.sign(id);"]) expect(states(act(body)), body).toHaveLength(1);
+  });
+  it("one that sends is waited for by whoever it is given back to, unless its type says that it gives its answer at once", () => {
+    const types = { "../node_modules/some-post/index.d.ts": "export declare class Post { send(x: unknown): string; mail: { send(x: unknown): Promise<string> } }" };
+    const of = (body: string, more: Record<string, string>) => migrateFiles({ ...more, "a.ts": `import { Post } from "some-post";\nconst post = new Post();\nexport const hooks = { go: ${body} };\n` }).findings.filter((x) => x.code === "module-state");
+    for (const body of ["(x: string) => post.mail.send(x)", "(x: string) => { return post.mail.send(x); }", "() => post.mail.send(0)"]) for (const more of [types, {}]) expect(of(body, more), body).toEqual([]);
+    expect(of("(x: string) => post.send(x)", {})).toEqual([]);
+    expect(of("(x: string) => post.send(x)", types)).toHaveLength(1);
+    for (const more of [types, {}]) for (const body of ["(x: string) => post.query(x)", "(x: string) => { const all = post.send(x) as any; all.push(x); }"]) expect(of(body, more), body).toHaveLength(1);
+  });
+  it("only the methods that are known of a package: a request's signature is checked, and nothing else is asked at once", () => {
+    const act = (body: string) => `import { Stripe } from "stripe";\nconst stripe = new Stripe("key");\nexport const g = action({ args: {}, handler: async (_ctx: any, { id }: any) => { ${body} } });\n`;
+    expect(states(act('return stripe.webhooks.constructEvent(id, "a", "b").id;'))).toEqual([]);
+    expect(states(act("return stripe.webhooks.remember(id);"))).toHaveLength(1);
+  });
+});

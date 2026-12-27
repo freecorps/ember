@@ -424,7 +424,9 @@ const FROZEN: Record<string, string> = {
 };
 
 /** A cache and a list that a package has: `REFUSED`, for what a type says of it, and for `any`. */
-const LIBRARY = 'declare module "some-cache" { export class Cache<K, V> { has(k: K): boolean; get(k: K): V | undefined; set(k: K, v: V): this } export class Store { get(k: string): boolean | undefined; set(k: string, v: boolean): Promise<void> } export class List { allow(k: string): void; is(k: string): boolean; info(k: string): void } export function send(what: unknown): Promise<number> }\n';
+/** (Where an app has them: what is in its own folder is no file of the program unless one of them names it.) */
+const LIBRARY_AT = "../node_modules/some-cache/index.d.ts";
+const LIBRARY = 'export class Cache<K, V> { has(k: K): boolean; get(k: K): V | undefined; set(k: K, v: V): this }\nexport class Store { get(k: string): boolean | undefined; set(k: string, v: boolean): Promise<void> }\nexport class List { allow(k: string): void; is(k: string): boolean; info(k: string): void }\nexport function send(what: unknown): Promise<number>\n';
 const BY_PACKAGE: Record<string, string> = {
   "given to a helper with its load": `const cache = new Cache<string, boolean>();\nasync function cached(c: Cache<string, boolean>, k: string, load: () => Promise<boolean>) { if (c.has(k)) return c.get(k)!; const d = await load(); c.set(k, d); return d; }\n${q('return (await cached(cache, id, async () => (await item(ctx, id))?.n === 0)) ? "yes" : "no";')}`,
   "by another name": `const cache = new Cache<string, boolean>();\n${q('const c = cache; if (c.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) c.set(id, true); return "no";')}`,
@@ -560,20 +562,20 @@ describe("a value that outlives the call", () => {
   });
 
   it.each(Object.entries(BY_PACKAGE).flatMap(([k, src]) => [true, false].map((typed) => [k, typed, src] as const)))("refused: in a cache of a package, %s (with its types: %s)", (_, typed, src) => {
-    const all = migrateFiles({ ...(typed && { "library.d.ts": LIBRARY }), "a.ts": `import { Cache, List, Store, send } from "some-cache";\n${HEAD}${typed ? src : src.replace(/<string, boolean>/g, "").replace(/c: Cache/, "c: any")}` });
+    const all = migrateFiles({ ...(typed && { [LIBRARY_AT]: LIBRARY }), "a.ts": `import { Cache, List, Store, send } from "some-cache";\n${HEAD}${typed ? src : src.replace(/<string, boolean>/g, "").replace(/c: Cache/, "c: any")}` });
     expect(ofState(all).map((x) => x.message).join("\n")).toMatch(ITEM);
     expect(all.outputs["a.ts"] ?? src).toContain("export const f = query({ args: {}, handler: async (ctx");
   });
   it("what a package made is left alone where it is only asked, says something, or is waited for", () => {
-    const all = migrateFiles({ "library.d.ts": LIBRARY, "a.ts": `import { Cache, List, Store, send } from "some-cache";\n${HEAD}const list = new List();\nconst is = (l: List, k: string) => { l.info(k); return l.is(k); };\nexport const g = action({ args: {}, handler: async () => { await send({ list, a: 1 }); } });\n${q("const d = await item(ctx, id); return [is(list, id), d!.n];")}` });
+    const all = migrateFiles({ [LIBRARY_AT]: LIBRARY, "a.ts": `import { Cache, List, Store, send } from "some-cache";\n${HEAD}const list = new List();\nconst is = (l: List, k: string) => { l.info(k); return l.is(k); };\nexport const g = action({ args: {}, handler: async () => { await send({ list, a: 1 }); } });\n${q("const d = await item(ctx, id); return [is(list, id), d!.n];")}` });
     expect(ofState(all)).toEqual([]);
     expect(all.outputs["a.ts"]).toContain("export const f = query({ args: {}, handler: (ctx");
   });
 
   it("a part of a package's client that is waited for is left alone, by any name of the client", () => {
-    const types = 'declare module "some-api" { export class Api { users: { update(id: string): Promise<{ id: string }> } } }\n';
+    const types = 'export class Api { users: { update(id: string): Promise<{ id: string }> } }\n';
     for (const typed of [true, false]) {
-      const all = migrateFiles({ ...(typed && { "api.d.ts": types }), "a.ts": `import { Api } from "some-api";\n${HEAD}const api = new Api();\nfunction same() { return api; }\nconst up = async (x: Api) => { await x.users.update("a"); };\nexport const g = action({ args: {}, handler: async () => { await api.users.update("a"); await same().users.update("a"); await up(api); } });\n${q("return await item(ctx, id);")}` });
+      const all = migrateFiles({ ...(typed && { "../node_modules/some-api/index.d.ts": types }), "a.ts": `import { Api } from "some-api";\n${HEAD}const api = new Api();\nfunction same() { return api; }\nconst up = async (x: Api) => { await x.users.update("a"); };\nexport const g = action({ args: {}, handler: async () => { await api.users.update("a"); await same().users.update("a"); await up(api); } });\n${q("return await item(ctx, id);")}` });
       expect(ofState(all), String(typed)).toEqual([]);
     }
   });
