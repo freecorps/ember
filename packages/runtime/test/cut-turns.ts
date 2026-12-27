@@ -9,6 +9,7 @@ import { cutTest } from "../src/cut-test.ts";
 import { createEmberWorker, REPLICA_APPLY_FN, type EmberConfig, type Shard } from "../src/index.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { shardStub, sleep } from "./helpers.ts";
+import { withoutNewer } from "./older-app.ts";
 import { config } from "./worker.ts";
 
 // ------------------------------------------------------------------ the app under test
@@ -650,6 +651,17 @@ export const turns: Record<string, Turn> = {
     setup: async (_i, s) => void (await s.storage.deleteAll()),
     run: bootAs(v1),
     boot: true,
+  },
+  // The real tables of 0.11.2 are in older-shard.ts; these are the same ones, of an app that has everything the sweeps ask for.
+  "the first boot on a shard without what is newer of Ember's own tables, with the same schema": {
+    setup: async (i, s, shard) => {
+      await attachedTo(i, shard, await twoFiles(i, s, shard));
+      withoutNewer(s);
+    },
+    run: bootAs(v1),
+    boot: true,
+    keeps: true,
+    pair: (d) => /^_files_collect: /m.test(d) === /^_files_deleted: /m.test(d),
   },
   "a deploy that takes a table away and adds one": {
     setup: async (i, s, shard) => attachedTo(i, shard, await twoFiles(i, s, shard)),
