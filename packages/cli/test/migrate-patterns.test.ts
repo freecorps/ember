@@ -1005,4 +1005,17 @@ describe("Edits.rearrange (the reordering rewrites above)", () => {
     expect(gap.apply()).toBe("try { x } catch { h(); };");
     expect(() => new Edits("abc").rearrange(0, 2, [[1, 3]])).toThrow(/outside/);
   });
+  it("a wrap goes with the piece that another edit writes over, made before it or after it, and with no other", () => {
+    const text = "let a: T = b;";
+    const wrapped = (...over: Array<(e: Edits) => void>) => over.map((edit) => [true, false].map((isFirst) => {
+      const e = new Edits(text);
+      if (isFirst) edit(e);
+      e.wrap(7, 8, "Omit<", ">");
+      if (!isFirst) edit(e);
+      return e.apply();
+    }));
+    expect(wrapped((e) => e.replace(4, 11, "c = d"), (e) => e.replace(7, 8, "U"), (e) => e.delete(0, 13), (e) => e.rearrange(4, 12, [[11, 12]]))).toEqual([["let c = db;", "let c = db;"], ["let a: U = b;", "let a: U = b;"], ["", ""], ["let b;", "let b;"]]);
+    // (Kept by a rearrange, or beside what is written.)
+    expect(wrapped((e) => e.rearrange(4, 12, ["x: ", [7, 8]]), (e) => e.replace(8, 12, ""), (e) => e.replace(0, 7, "var a: "))).toEqual([["let x: Omit<T>;", "let x: Omit<T>;"], ["let a: Omit<T>;", "let a: Omit<T>;"], ["var a: Omit<T> = b;", "var a: Omit<T> = b;"]]);
+  });
 });

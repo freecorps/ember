@@ -324,6 +324,12 @@ const TYPED: Record<string, string | Pick<Case, "source" | "files" | "has">> = {
   mapped: IN("", "const all: { [K in \"a\"]: LibraryCtx } = { a: ctx }; if (!all.a.db) throw new Error(\"denied\");"),
   extended: HELP(`type Handler<C> = (ctx: C, body: string) => void;\ninterface Adds extends Handler<LibraryCtx> { by?: string }\nconst add: Adds = ${ADDS};`),
   given: IN("", "const all = new Array<LibraryCtx>(); if (all.length || !ctx.db) throw new Error(\"denied\");"),
+  // In code that is written anew, or taken out: no edit of its own.
+  castRead: IN("", "(ctx as { db: MutationCtx[\"db\"]; loanRun: LoanRun }).loanRun.bodies.add('own'); (ctx as LibraryCtx).loanRun.count++;"),
+  ofTriggers: {
+    source: `import { isNew, triggers } from "./watch";\n${LIBRARY().replace("type LibraryCtx =", "export type LibraryCtx =")}`,
+    files: { "watch.ts": `import { Triggers } from "convex-helpers/server/triggers";\nimport type { LibraryCtx } from "./b";\nexport ${NEW}export const triggers = new Triggers<any, LibraryCtx>();\n` },
+  },
   // A type of the app's own, whose `db` is not Convex's: as it was.
   notOfACtx: {
     source: LIBRARY({ more: "interface Services { db: { url: string }; auth: { key: string }; storage: { bucket: string }; loanRun: string[] }\nexport function start(s: Services): number { return s.loanRun.length; }\nexport const same = (s: Services): Services => s;" }),

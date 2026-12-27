@@ -863,8 +863,8 @@ export class FileRewriter {
     const ofTriggers = new Set<ts.Node>([...this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])), ...this.a.innerDb.all().keys()]);
     for (const [t, keys] of typed) {
       if (ts.findAncestor(t.parent, (p) => typed.has(p as ts.TypeNode) || (ts.isParameter(p) && ofTriggers.has(p.parent)))) continue;
-      this.e.insert(t.getStart(sf), "Omit<");
-      this.e.insert(t.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
+      // (In code that is taken out, or written anew, it is gone: `new Triggers<DataModel, LoanCtx>()`.)
+      this.e.wrap(t.getStart(sf), t.end, "Omit<", `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
     }
     // (What is written right after a statement that is taken out goes with that edit, whose place it would share.)
     const cuts = new Map<number, ts.Node>();

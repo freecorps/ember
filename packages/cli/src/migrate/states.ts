@@ -1270,10 +1270,10 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
       while (ts.isUnionTypeNode(whole.parent) || ts.isParenthesizedTypeNode(whole.parent)) whole = whole.parent;
       const p = whole.parent;
       const isObjects = ts.isParameter(p) && givenObjects(a, p, key);
-      const cast = ts.isAsExpression(p) || ts.isTypeAssertionExpression(p) ? outer(p).parent : undefined;
+      const cast = ts.isAsExpression(p) || ts.isTypeAssertionExpression(p);
       // `{ db: Db; touched: Set<string> }` may be that of an object of the app: a parameter, a variable and a cast say it by what they are
-      // given (`visit`). (`(ctx as { db: Db; touched: Set<string> }).touched` is written anew as a whole.)
-      const isSeen = is === "some" && (ts.isParameter(p) || ts.isVariableDeclaration(p) || (!!cast && ts.isPropertyAccessExpression(cast) && cast.name.text === key));
+      // given (`visit`).
+      const isSeen = is === "some" && (ts.isParameter(p) || ts.isVariableDeclaration(p));
       if (!isObjects && !isSeen) {
         if (at && (is === "all" || cast)) return void out.types.add(n as ts.TypeNode);
         why ??= WHY.place(key, norm(n, 60), norm(p, 80), a.where(n));
