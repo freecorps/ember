@@ -349,3 +349,49 @@ describe("wake (migrate with the schema unchanged)", () => {
     expect(seen).toEqual([`SELECT "_id", "_creationTime", "_json", "n" FROM "t1" WHERE "_rowid" = ? AND "_id" = ?`]);
   });
 });
+
+describe("Ember's own tables on a shard whose schema did not change", () => {
+  const schema = defineSchema({ tables: { t: defineTable({ n: v.number() }) }, privateSql: { tables: ["log"], ddl: ["CREATE TABLE IF NOT EXISTS log (v INTEGER NOT NULL)"] } });
+  const add = mutationGeneric((ctx) => (ctx.sql.exec("INSERT INTO log (v) VALUES (1)"), ctx.db.insert("t" as never, { n: 1 } as never))) as any;
+  const NEWER = ["_files_collect", "_files_deleted", "_files_gone"];
+  /** As a runtime without NEWER left it, and an app without the private table. */
+  const older = () => {
+    const s = shard();
+    s.open(schema).migrate();
+    for (const x of ["TABLE _files_collect", "TABLE _files_deleted", "INDEX _files_gone", "TABLE log"]) s.driver.exec(`DROP ${x}`);
+    const seen: string[] = [];
+    const counting = { ...s.driver, exec: (sql: string, ...p: any[]) => (seen.push(sql), s.driver.exec(sql, ...p)) } as typeof s.driver;
+    const there = (...names: string[]) => s.sql(`SELECT name FROM sqlite_master WHERE name IN (${names.map(() => "?").join(", ")}) ORDER BY name`, ...names).map((r) => r.name);
+    return { ...s, seen, there, engine: createEngine({ schema, driver: counting }) };
+  };
+
+  test("ensureTables makes what is missing, each alone too, and looks with one statement when nothing is", () => {
+    const { driver, engine, seen, there } = older();
+    expect([engine.ensureTables(), there(...NEWER)]).toEqual([true, NEWER]);
+    for (const x of ["INDEX _files_gone", "TABLE _files_deleted", "INDEX _ember_ext_outbox_due"]) {
+      driver.exec(`DROP ${x}`);
+      expect([engine.ensureTables(), there(x.split(" ")[1]!)], x).toEqual([true, [x.split(" ")[1]]]);
+    }
+    seen.length = 0;
+    expect(engine.ensureTables()).toBe(false);
+    expect(seen).toHaveLength(1);
+  });
+
+  test.each([1, 2])("a first call inside %i transaction(s) that roll back: the next one makes the tables again, and one that commits is the last", (depth) => {
+    const { driver, engine, seen, there } = older();
+    const inside = (n: number, fn: () => void): void => driver.transaction(() => (n > 1 ? inside(n - 1, fn) : fn()));
+    expect(() => driver.transaction(() => (inside(depth, () => void engine.runMutation(add)), expect(there("log")).toEqual(["log"]), refuse()))).toThrow("refused");
+    expect(there("log", ...NEWER)).toEqual([]);
+    inside(depth, () => void engine.runMutation(add));
+    expect(there("log", ...NEWER)).toEqual([...NEWER, "log"]);
+    // Committed: whatever rolls back from now on, nobody asks for the schema again.
+    expect(() => driver.transaction(refuse)).toThrow("refused");
+    seen.length = 0;
+    engine.runMutation(add);
+    expect(seen.filter((x) => x.includes("sqlite_master"))).toEqual([]);
+  });
+});
+
+const refuse = (): never => {
+  throw new Error("refused");
+};

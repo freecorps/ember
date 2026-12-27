@@ -12,6 +12,34 @@ class Undo extends Error {
 }
 
 describe("DoSqlDriver", () => {
+  it("ifRolledBack: with the transaction it was said in or one around it, once, and never after the outermost committed", async () => {
+    const seen = await runInDurableObject(shardStub("drv:undo"), (_i, state) => {
+      const d = new DoSqlDriver(state.storage);
+      const out: string[] = [];
+      const undo = (what: string) => d.ifRolledBack(() => out.push(what));
+      const tx = (fn: () => void, fail = false) => {
+        try {
+          d.transaction(() => {
+            fn();
+            if (fail) throw new Undo(false);
+          });
+        } catch (e) {
+          if (!(e instanceof Undo)) throw e;
+        }
+        out.push("|");
+      };
+      undo("none is open");
+      tx(() => undo("committed"));
+      tx(() => undo("rolled back"), true);
+      tx(() => tx(() => undo("savepoint"), true));
+      tx(() => (undo("around"), tx(() => undefined, true)));
+      tx(() => tx(() => undo("kept by its savepoint")), true);
+      tx(() => undefined, true);
+      return out;
+    });
+    expect(seen).toEqual(["|", "rolled back", "|", "savepoint", "|", "|", "|", "|", "|", "kept by its savepoint", "|", "|"]);
+  });
+
   it("statements without result columns run whole and count their rows without iterating the cursor", async () => {
     const out = await runInDurableObject(shardStub("drv:nocols"), (_i, state) => {
       const d = new DoSqlDriver(state.storage);

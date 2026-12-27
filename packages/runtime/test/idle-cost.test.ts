@@ -1,11 +1,12 @@
 // What an idle or nearly idle shard costs (DO duration, requests, rows): the hourly tick after an idle hour records no
 // bookmark and reports nothing, its cleanups skip tables with nothing to clean, `armAlarm` takes `next_maint` and
 // `backfill` from memory, and a commit whose metrics points are all sampled out does not wait for durability.
-import { runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { alarmTime } from "../src/alarm-time.ts";
 import { setMetricsSink, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
-import type { Shard } from "../src/shard.ts";
+import { forgetVerifiedInIsolate, type Shard } from "../src/shard.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
 import { api, shardStub } from "./helpers.ts";
 
 type Exec = (sql: string, ...params: unknown[]) => unknown;
@@ -240,5 +241,34 @@ describe("idle shard cost", () => {
     // Only the error point, written once (not drawn again).
     expect(points).toHaveLength(1);
     expect(JSON.stringify(points[0])).toContain("Boom");
+  });
+});
+
+describe("what a wake asks for Ember's own tables", () => {
+  it("one statement that reads no row, once for each isolate that sees the shard", async () => {
+    const shard = "idle:own-tables";
+    const stub = shardStub(shard);
+    await api("mutation", { fn: "runs:add", args: { label: "one" }, shard });
+    const exec = DoSqlDriver.prototype.exec;
+    const wake = async (isolate: "new" | "same") => {
+      const asked: number[] = [];
+      if (isolate === "new") forgetVerifiedInIsolate(stub.id.toString());
+      await evictDurableObject(stub);
+      const spy = vi.spyOn(DoSqlDriver.prototype, "exec").mockImplementation(function (this: DoSqlDriver, sql, ...p) {
+        const r = exec.call(this, sql, ...p);
+        if (sql.includes("pragma_index_info")) asked.push(r.rowsRead + r.rowsWritten);
+        return r;
+      });
+      try {
+        await runInDurableObject(stub, (inst: Shard) => inst.alarm());
+      } finally {
+        spy.mockRestore();
+      }
+      return asked;
+    };
+    // (The first restart in this isolate: the shard's mark may not be there yet.)
+    await wake("new");
+    const [cold, warm] = [await wake("new"), await wake("same")];
+    expect([cold, warm]).toEqual([[0], []]);
   });
 });

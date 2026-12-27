@@ -1,4 +1,4 @@
-import { EmberError } from "@freecorps/ember-server";
+import { EmberError, Undos } from "@freecorps/ember-server";
 import type { SqlRawResult } from "@freecorps/ember-server";
 import type { SqlDriver, SqlExecResult, SqlValue } from "./engine-types.ts";
 import { CUT_TEST_FLAG, cutBegin, cutCheck, CutSignal, isCut } from "./cut-test.ts";
@@ -88,7 +88,13 @@ export class DoSqlDriver implements SqlDriver {
   /** The rows the guard read and wrote. Apart from `rowsRead` / `rowsWritten`, which functions are measured by; billed all the same. */
   readonly guardRows = { rowsRead: 0, rowsWritten: 0 };
 
+  private readonly undos = new Undos();
+
   constructor(private readonly storage: DurableObjectStorage) {}
+
+  ifRolledBack(undo: () => void): void {
+    this.undos.add(this.depth, undo);
+  }
 
   exec(sql: string, ...params: SqlValue[]): SqlExecResult {
     const cursor = this.cursor(sql, params);
@@ -189,9 +195,11 @@ export class DoSqlDriver implements SqlDriver {
       if (CUT_TEST_FLAG && cut) throw cut;
       if (this.depth === 0) this.guard.committed();
       else this.guard.released(this.depth + 1);
+      this.undos.ended(this.depth, false);
       return out;
     } catch (e) {
       this.guard.rolledBack(this.depth + 1);
+      this.undos.ended(this.depth, true);
       this.onRollback?.();
       throw e;
     }

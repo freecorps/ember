@@ -1654,7 +1654,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const schemaVersion = this.cfg.schema.manifest.version;
     const idKey = this.ctx.id.toString();
     const verify = stored?.has(VERIFY_SCHEMA) === true;
-    const cached = !verify && verifiedInIsolate.get(idKey) === schemaVersion;
+    // Only while the storage says the same version: another isolate may have restored it to a time before this deploy.
+    const deployId = deployVersionId(this.env);
+    const cached = !verify && verifiedInIsolate.get(idKey) === schemaVersion && (deployId === null || stored?.get("deploy_version") === deployId);
+    // This boot stores the running version: a mark that it did not take would count again at the next one, whatever this one found.
+    if (!cached) verifiedInIsolate.delete(idKey);
     // Before any write (docs/design/partial-writes.md §5), on every boot: a stored open guard.
     const guard = guardAtBoot(this.ctx.storage.sql, idKey);
     this.driver.counters.select[0] += guard.statements - 1;
@@ -1801,8 +1805,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.setMeta(ACCEPT_TRIAL, TRIAL_RUNNING);
       await this.ctx.storage.sync();
     }
-    // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; its newer indexes come with the engine's
-    // migrate, which checks FILES_DDL against sqlite_master): no DDL on such a wake.
+    // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; what is newer of it comes from `ensureTables`,
+    // below): no DDL on such a wake.
     const upgrade = !cached && storedRt !== String(RUNTIME_SCHEMA);
     const deploy = deployId !== null && deployMark !== undefined ? { id: deployId, mark: deployMark, inbox: deployInbox } : null;
     // One transaction (docs/design/partial-writes.md §2): an upgrade cut between its `DROP TABLE _jobs` and the rename
@@ -1916,9 +1920,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           console.error(`ember: migration to ${schemaVersion.slice(0, 12)} refused`, err.message);
         }
       }
+      // The same schema, and an older runtime: what is Ember's own is made here, before the alarm or a file operation needs it.
+      // Without them the shard still answers what it can, a restore above all; the engine's first call and the next boot try again.
+      let whole = true;
+      if (!migrated && !this.refused) {
+        try {
+          this.engine.ensureTables();
+        } catch (e) {
+          whole = false;
+          console.error("ember: tables of this version could not be made", e);
+        }
+      }
       // Only once it is durable: were the commit refused (turn-guard.ts) in an isolate that lives on, the next boot would
       // skip the migration.
-      if (!this.refused) void this.ctx.storage.sync().then(() => verifiedInIsolate.set(idKey, schemaVersion), () => undefined);
+      if (whole && !this.refused) void this.ctx.storage.sync().then(() => verifiedInIsolate.set(idKey, schemaVersion), () => undefined);
     }
 
     // The newest change-log entry carries the version (meta `version` is only what runtimes before v3 wrote).

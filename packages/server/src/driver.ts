@@ -21,10 +21,39 @@ export interface SqlDriver {
   /** Synchronous. Nested = savepoint. Throws if `fn` returns a Promise (and rolls back). */
   transaction<T>(fn: () => T): T;
   /**
+   * Runs `undo` if the transaction (or savepoint) that is open now rolls back, or one around it; never once the outermost
+   * commits, and nothing to do when none is open. For what an object keeps in memory of what it wrote in a transaction of its caller.
+   */
+  ifRolledBack?(undo: () => void): void;
+  /**
    * True when a TEXT value is read back cut at its first NUL though stored whole (node:sqlite on Node 22). The engine
    * then decides whether a write changes an index key from the stored key, not from the document read. DO SQLite: no.
    */
   readonly truncatesTextAtNul?: boolean;
+}
+
+/**
+ * What a driver keeps for `ifRolledBack`: each `undo` with the depth of the transaction it was given in.
+ * @internal
+ */
+export class Undos {
+  private list: Array<{ depth: number; undo: () => void }> = [];
+
+  /** `depth`: of the transactions that are open (0: none, and nothing can be rolled back). */
+  add(depth: number, undo: () => void): void {
+    if (depth > 0) this.list.push({ depth, undo });
+  }
+
+  /** The transaction in `depth` others ended. What a savepoint kept is now for the one around it to take back. */
+  ended(depth: number, rolledBack: boolean): void {
+    if (!this.list.length) return;
+    const inside = this.list.filter((u) => u.depth > depth);
+    this.list = this.list.filter((u) => u.depth <= depth);
+    for (const u of inside) {
+      if (rolledBack) u.undo();
+      else this.add(depth, u.undo);
+    }
+  }
 }
 
 /** Quotes an SQL identifier. */
