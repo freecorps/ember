@@ -7,6 +7,7 @@ import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, set
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
+import { openImport } from "./import-window.ts";
 import { hex, hmacSha256 } from "./sigv4.ts";
 import { OLD_BODY } from "./storage-ids.ts";
 
@@ -260,20 +261,30 @@ export class BlobBodies {
     return this.options.blobGraceMs ?? BLOB_GRACE_MS;
   }
 
-  /** When the first body without a document may go; null: there is none. */
+  /** When the first body without a document may go; null: there is none, or none may (`held`; the count that ends that asks again). */
   nextDueAt(): number | null {
     // A seek for each state (`_files_gc_due`), and none for the files': their grace is another one.
     const [r] = this.exec(`SELECT ${STATES.map((s, i) => `(SELECT "zero_since" FROM ${UNREFERENCED(s)} ORDER BY "zero_since" LIMIT 1) AS z${i}`).join(", ")}`);
     const at = STATES.map((_, i) => r?.[`z${i}`]).filter((x) => x !== null && x !== undefined).map(Number);
     if (!at.length) return null;
     const first = Math.min(...at);
-    return first <= deletedUpTo(this.exec) ? first : first + this.graceMs;
+    if (first <= deletedUpTo(this.exec)) return first;
+    return this.held() ? null : first + this.graceMs;
+  }
+
+  /**
+   * Whether no more bodies may go for now: an older runtime counted the documents and does not know bodies (import-window.ts), so it said of
+   * each that nobody names it. An import of this one needs no such stop: a batch that names a body takes its time back (`Importer.keepBodies`),
+   * and one that is let go of meanwhile has none yet (`BlobStore.count`).
+   */
+  private held(): boolean {
+    return openImport(this.exec)?.older === true;
   }
 
   /** Up to `limit` bodies that no document has held for the grace, or that no document can hold again after a longer one was configured. */
   due(now: number, limit: number): DueBody[] {
     const out: DueBody[] = [];
-    const upTo = Math.max(now - this.graceMs, deletedUpTo(this.exec));
+    const upTo = this.held() ? deletedUpTo(this.exec) : Math.max(now - this.graceMs, deletedUpTo(this.exec));
     for (const s of STATES) {
       if (out.length >= limit) break;
       const rows = this.exec(`SELECT "id", "key", "size", "zero_since" FROM ${UNREFERENCED(s)} AND "zero_since" <= ? ORDER BY "zero_since" LIMIT ?`, upTo, limit - out.length);

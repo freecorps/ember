@@ -18,18 +18,17 @@ import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWri
 import { namedBodies } from "./e2ee-bodies.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
+import { finished, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
 import { classicTables, toClassic } from "./migrate.ts";
-import { jsonChunks, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
+import { countable, jsonChunks, RECOUNT_MAX_ROWS, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import { OLD_BODY, STORAGE_ID_RE } from "./storage-ids.ts";
 import type { Doc, RowChange } from "./types.ts";
 
-/** `_ember_meta` key: tables written by import batches since the last `finish()` (JSON array). */
-const TOUCHED_META = "import_touched";
 /** Bodies in one page of an export: each may bring `BLOB_KEEP_BYTES`, 4 MB together. */
 const BLOB_PAGE_ROWS = 256;
 
@@ -304,7 +303,8 @@ export class Importer {
         const before = o.onChanges ? this.docsById(table, layout, ids) : null;
         this.upsert(table, layout, keys, good);
         if (shapeHasFiles(t.document)) this.keepFiles(new Set(good.flatMap((d) => collectFiles(layout.document, d))));
-        this.touch(table);
+        this.keepBodies(layout.document, good);
+        this.touch(table, shapeHasRefs(t.document));
         if (o.onChanges && before) {
           const after = this.docsById(table, layout, ids);
           const changes: RowChange[] = [];
@@ -342,6 +342,18 @@ export class Importer {
     }
   }
 
+  /** The same for bodies: one that waits, and is not gone (`goneUpTo`), waits no more. `finish()` counts it, and starts its time if nobody names it then. */
+  private keepBodies(shape: ObjectShape, docs: Doc[]): void {
+    const plan = blobPlanOf(shape);
+    const ids = plan && new Set(docs.flatMap((d) => blobIds(plan, d)));
+    if (!ids?.size) return;
+    const now = Date.now();
+    const gone = goneUpTo((sql, ...p) => this.rows(sql, ...p), now, this.d.blobGraceMs);
+    for (const chunk of jsonChunks([...ids].map((x) => JSON.stringify(x)))) {
+      this.d.driver.exec(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = NULL, "updated_at" = ? WHERE "id" IN (SELECT value FROM json_each(?)) AND ${IS_BLOB} AND "zero_since" > ?`, now, chunk, gone);
+    }
+  }
+
   /** Deletes documents by id (delta mode). Derived state follows at `finish()`. */
   delete(table: string, ids: string[], o: { onChanges?: ImportChanges } = {}): { deleted: number } {
     this.d.ensureMigrated();
@@ -360,7 +372,7 @@ export class Importer {
         // External indexes (Vectorize, AI Search) drop a document their delivery no longer finds.
         for (const spec of t.indexes) if (isExternalKind(this.d.kinds.get(spec.kind))) for (const x of r) outboxEnqueue((s, ...p) => this.d.driver.exec(s, ...p), table, spec.name, String(x._id));
       }
-      this.touch(table);
+      this.touch(table, shapeHasRefs(t.document));
       if (o.onChanges && changes.length) o.onChanges(changes);
       return { deleted };
     });
@@ -413,7 +425,7 @@ export class Importer {
         this.d.driver.exec(`INSERT INTO "_files_deleted" ("id", "at") SELECT value, ? FROM json_each(?) WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = value) ON CONFLICT ("id") DO NOTHING`, Date.now(), chunk);
         for (const r of this.rows(`SELECT value AS "id" FROM json_each(?) WHERE NOT ${wasDeleted("value")}`, chunk)) here.push(String(r.id));
       }
-      this.touch(FILES_TABLE);
+      this.touch(FILES_TABLE, true);
       return { written, ...(deleted.length ? { here } : {}) };
     });
   }
@@ -482,7 +494,7 @@ export class Importer {
         if (bytes) exec(`INSERT INTO ${q(BLOBS_KEPT)} ("id", "bytes") VALUES (?, ?)`, r.id, bytes);
         out.written++;
       }
-      if (out.written) this.touch(FILES_TABLE);
+      if (out.written) this.touch(FILES_TABLE, true);
       return out;
     });
   }
@@ -515,7 +527,9 @@ export class Importer {
     const touched = this.touched();
     const out = this.d.driver.transaction(() => {
       const staged: ImportFinishResult["staged"] = [];
-      let files = touched.has(FILES_TABLE);
+      const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
+      const open = openImport(exec);
+      let files = touched.has(FILES_TABLE) || open !== null || wasMissing(exec);
       for (const table of touched) {
         const t = this.d.manifest.tables[table];
         if (!t) continue;
@@ -530,14 +544,55 @@ export class Importer {
         }
       }
       let missingFiles: MissingFiles | undefined;
-      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { gone: goneUpTo((s, ...p) => this.rows(s, ...p), Date.now(), this.d.blobGraceMs), missing: (f) => (missingFiles = f) }) : null;
-      this.d.driver.exec(`DELETE FROM "_ember_meta" WHERE key = ?`, TOUCHED_META);
+      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missingFiles = f) }) : null;
       // The next call counts again, and says it again if nothing came.
-      if (missingFiles) this.touch(FILES_TABLE);
+      finished(exec, missingFiles !== undefined);
       return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}) };
     });
     this.d.refresh();
     return out;
+  }
+
+  /** For `recountFiles`: which bodies are gone. An older runtime that counted here deleted none, however long ago it was. */
+  private gone(open: OpenImport | null): { gone?: number } {
+    return open?.older ? {} : { gone: goneUpTo((s, ...p) => this.rows(s, ...p), Date.now(), this.d.blobGraceMs) };
+  }
+
+  /**
+   * The import that is open and whose last call was `IMPORT_IDLE_MS` ago, for `settle`; null: none. Its hour starts again, and the caller
+   * saves that before it goes on: a count that fails, or that the platform kills, comes back in an hour and not at once.
+   */
+  stopped(now: number): OpenImport | null {
+    const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
+    const open = openImport(exec);
+    const at = open && settlesAt(open);
+    if (!open || at === null || at > now) return null;
+    this.d.driver.transaction(() => importWrote(exec, now));
+    return open;
+  }
+
+  /**
+   * Ends an import that nobody finished: the files are counted, so what no document names may go again. The rest of `finish()` stays to be
+   * done, and a later call opens the import again. `tooLarge`: more than `maxRows` documents and files, which one turn may not get through;
+   * it is not tried again before the next call. null: it has ended meanwhile.
+   */
+  settle(maxRows = RECOUNT_MAX_ROWS): { tooLarge: boolean; missing: MissingFiles | null } | null {
+    const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
+    return this.d.driver.transaction(() => {
+      const open = openImport(exec);
+      if (!open) return null;
+      const tooLarge = !countable(this.d.driver, this.d.manifest, maxRows);
+      let missing: MissingFiles | null = null;
+      if (tooLarge) importTooLarge(exec, open);
+      else recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missing = f) });
+      return { tooLarge, missing };
+    });
+  }
+
+  /** Whether the call that runs opened the import: the shard's alarm has a time to know (`settlesAt`). */
+  get opens(): boolean {
+    const open = openImport((sql, ...p) => this.rows(sql, ...p));
+    return open !== null && open.since === open.last;
   }
 
   /** One page (by `_rowid`) of the order-independent hash of `table`'s documents; `_storage`: the `_files` rows. */
@@ -645,19 +700,14 @@ export class Importer {
 
   /** The tables written since the last `finish`. */
   touched(): Set<string> {
-    try {
-      const x = JSON.parse(this.meta(TOUCHED_META) ?? "[]") as unknown;
-      return new Set(Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : []);
-    } catch {
-      return new Set();
-    }
+    return touchedTables((sql, ...p) => this.rows(sql, ...p));
   }
 
-  private touch(table: string): void {
-    const all = this.touched();
-    if (all.has(table)) return;
-    all.add(table);
-    this.setMeta(TOUCHED_META, JSON.stringify([...all].sort()));
+  /** `refs`: what was written may name files or bodies, or is one: from here on the counts are not what the documents say. */
+  private touch(table: string, refs: boolean): void {
+    const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
+    touchTable(exec, table);
+    if (refs) importWrote(exec, Date.now());
   }
 
   /** Bulk upsert through `json_each(?)` (one bound JSON array per statement), exact for floats (checked back). */

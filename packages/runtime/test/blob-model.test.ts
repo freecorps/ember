@@ -146,7 +146,16 @@ class World {
       else this.waits.set(id, Date.now());
     }
     const docs = [...ids].map((id) => ({ _id: makeId("notes", Date.now(), this.random), _creationTime: Date.now(), body: { id, size: new TextEncoder().encode(this.written.get(id)!).byteLength } }));
+    const before = new Map(this.rows().map((r) => [r.id, r]));
     expect(this.engine.importer.documents("notes", docs)).toEqual({ written: docs.length, invalid: [] });
+    // A body that waited and is not gone waits no more: nobody collects it before the end of the import counts it.
+    const after = new Map(this.rows().map((r) => [r.id, r]));
+    for (const { body } of docs) {
+      const was = before.get(body.id);
+      if (!was) continue;
+      expect(after.get(body.id), "what a batch does to a body it names").toMatchObject(this.gone(was) ? was : { ...was, zero_since: null });
+      if (was.zero_since !== null && !this.gone(was)) this.stats.revived++;
+    }
     this.docs.push(...docs.map((d) => d._id));
     if (without) this.stats.bare += docs.length;
     this.keep();
@@ -175,12 +184,13 @@ class World {
     expect(refused, "whether a copy is refused").toBe(gone);
     if (!refused && row && row.zero_since !== null) this.stats.revived++;
   }
-  /** The end of an import: every body that a document names has its references, or is gone, and then it is said. */
-  endImport(): void {
+  /** The end of an import, or the count of one that nobody ended: every body that a document names has its references, or is gone, and then it is said. */
+  endImport(by: "finish" | "settle" = "finish"): void {
     const before = new Map(this.rows().map((r) => [r.id, r]));
     const named = new Map<string, number>();
     for (const id of this.all()) named.set(id, (named.get(id) ?? 0) + 1);
-    const { missingFiles } = this.engine.importer.finish();
+    const settled = by === "settle" ? this.engine.importer.settle() : null;
+    const missingFiles = settled ? settled.missing : this.engine.importer.finish().missingFiles;
     const missing = [...named.keys()].filter((id) => this.gone(before.get(id)));
     if (missingFiles || this.waits.size || missing.length) {
       expect(missingFiles?.count ?? 0, "what finish says is missing").toBe(missing.length);
@@ -527,7 +537,7 @@ async function play(state: DurableObjectState, seed: number, steps: number, grac
         if (random() < 0.3) await w.end(pick(w.ops.length + 1), "done");
         w.batch(bodies.keys());
         did = "import";
-        if (random() < 0.5) w.endImport();
+        if (random() < 0.5) w.endImport(random() < 0.3 ? "settle" : "finish");
       }
     } else if (y < 0.26 && !w.refused && w.written.size) {
       // Most of them of a body that is leaving.
@@ -545,7 +555,7 @@ async function play(state: DurableObjectState, seed: number, steps: number, grac
         w.copy(w.docs.at(-1)!);
         did += ", copied";
       }
-      if (random() < 0.4) w.endImport();
+      if (random() < 0.4) w.endImport(random() < 0.3 ? "settle" : "finish");
     } else if (y < 0.3 && !w.refused) {
       w.endImport();
       did = "the end of an import";

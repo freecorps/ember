@@ -10,7 +10,7 @@ import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIn
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
-import { blobPlan, BlobStore, newBlobTx, noteBodies, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
+import { blobPlan, BLOBS_KEPT, BlobStore, newBlobTx, noteBodies, shapeHasRefs, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FILES_TABLE, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -41,6 +41,8 @@ import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { bodyAt, checkBodies, keptBodies } from "./e2ee-bodies.ts";
 import { Importer } from "./importer.ts";
+import { importOfOlder, leftByOlder, WINDOW_METAS } from "./import-window.ts";
+import { countRefs } from "./rebuild.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
 import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, keyColumn, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import { sameKeyFields } from "./matchIndex.ts";
@@ -621,7 +623,7 @@ function readBootSnapshot(driver: SqlDriver): BootSnapshot {
   let meta: Map<string, string> | null = null;
   if (objects.has("_ember_meta")) {
     meta = new Map();
-    for (const r of driver.exec(`SELECT key, value FROM "_ember_meta" WHERE key IN ('version', 'storage', ?)`, FOREIGN_IDS_META).rows) {
+    for (const r of driver.exec(`SELECT key, value FROM "_ember_meta" WHERE key IN ('version', 'storage', ?${", ?".repeat(WINDOW_METAS.length)})`, FOREIGN_IDS_META, ...WINDOW_METAS).rows) {
       if (r.value !== null && r.value !== undefined) meta.set(String(r.key), String(r.value));
     }
   }
@@ -863,7 +865,7 @@ class EngineImpl implements Engine {
     this.now = o.now ?? Date.now;
     this.random = o.random ?? Math.random;
     this.limits = Object.freeze({ ...DEFAULT_LIMITS, ...checkLimits(o.limits, "createEngine") });
-    this.storageOpts = { shard: () => null, ...o.storage };
+    this.storageOpts = { shard: () => null, countRefs: (id) => countRefs(this.driver, this.manifest, id), ...o.storage };
     this.blobBacklog = this.storageOpts.blobBacklog ?? { bytes: undefined };
     this.shardName = o.shardName ?? (() => this.storageOpts.shard());
     const authShards = o.authShards ?? 1;
@@ -961,6 +963,16 @@ class EngineImpl implements Engine {
     }
   }
 
+  /** What an older runtime left of an import: its counts are not to be relied on (import-window.ts). */
+  private noticeOlder(meta: ReadonlyMap<string, string>, hadBodies: boolean): void {
+    // (A table that this schema does not have may name files, too.)
+    const hasRefs = (t: string) => t === FILES_TABLE || !this.manifest.tables[t] || shapeHasRefs(this.manifest.tables[t].document);
+    const left = leftByOlder(meta, { hadBodies, hasRefs });
+    if (!left) return;
+    this.driver.transaction(() => importOfOlder((sql, ...p) => this.driver.exec(sql, ...p).rows, Date.now(), left));
+    this.storageOpts.onWrite?.();
+  }
+
   migrate(o?: { build?: boolean }): MigrationReport {
     const planned = this.planned;
     this.planned = undefined;
@@ -972,6 +984,7 @@ class EngineImpl implements Engine {
     // The outbox's own indexes follow the runtime, not the schema version: a shard whose schema did not change still
     // gets them on its next wake (they are also in SYSTEM_DDL, which only a migration runs).
     ensureDdl(this.driver, snap, OUTBOX_DDL);
+    if (snap.meta) this.noticeOlder(snap.meta, snap.objects.has(BLOBS_KEPT));
     ensureDdl(this.driver, snap, this.privateSql?.ddl ?? []);
     const from = snap.meta?.get("version") ?? null;
     if (from === this.manifest.version && !(this.compact && !storageConverted(stored))) {

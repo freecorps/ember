@@ -4,6 +4,7 @@
 
 import { shapeAtPath, type BlobRef, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { wellFormed } from "./directory.ts";
+import { IMPORT_IS_OPEN, TOUCHED_META } from "./import-window.ts";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexReadPaths } from "./e2ee.ts";
 import { EmberError } from "./errors.ts";
@@ -306,6 +307,8 @@ export function makeBlobTables(exec: Exec): boolean {
   if (column && tables) return false;
   if (!column) exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
   for (const s of BLOBS_DDL) exec(s);
+  // From now on the end of an import by an older runtime shows (`leftByOlder`).
+  exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES ('${TOUCHED_META}', '[]') ON CONFLICT ("key") DO NOTHING`);
   return true;
 }
 
@@ -382,9 +385,10 @@ export class BlobStore {
         // Asked again: `prepare` and the validator each read the value, and a getter may give them different ones. One answer for all, whether the id exists or not.
         if (!this.tx.read.has(id) || !this.refer(id, n, now)) throw new EmberError("BlobRefUnknown", `The body ${id} is not one that this mutation has read from a document of this shard, or it is gone`);
       } else {
+        // While an import is open its documents are not counted: another one may name it, and the count at the end starts its time.
         // One that has none already keeps its time: an import brought the document without its body, and a delete may be under way.
         const [r] = this.exec(
-          `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB} AND "zero_since" IS NULL RETURNING "refcount"`,
+          `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 AND NOT ${IMPORT_IS_OPEN} THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB} AND "zero_since" IS NULL RETURNING "refcount"`,
           n, n, now, now, id,
         );
         if (r && !Number(r.refcount)) this.tx.let.add(id);

@@ -223,6 +223,8 @@ export interface ShardReport {
     outbox: Record<string, number>;
     /** Bodies of `v.blob()` fields that wait for their copy to R2; null: it never had one, or an older runtime. */
     blobs: ShardBodies | null;
+    /** An import whose end nobody has called; null also from an older runtime. */
+    openImport: ShardOpenImport | null;
     /** Its global indexes (docs/design/routing.md §3.9): the build it is done with, the version's, and what waits. */
     globalIndexes: ShardIndex[];
     projections: ShardProjection[];
@@ -240,6 +242,9 @@ type ShardIndex = { index: string; rows?: boolean; build: number; target: number
 /** Past `limit` bytes that wait, writes of bodies are refused. */
 type ShardBodies = { bodies: number; bytes: number; oldestAt: number | null; limit: number; lastError: string | null };
 
+/** Until it ends, no file and no body is collected for want of a reference. `settlesAt` null: only `ember import` run to its end does that. */
+type ShardOpenImport = { since: number; last: number; settlesAt: number | null; older?: true };
+
 type RawInspection = {
   epoch: string;
   subs: number;
@@ -253,6 +258,7 @@ type RawInspection = {
   files: Record<string, number>;
   outbox: Record<string, number>;
   blobs?: ShardBodies | null;
+  openImport?: ShardOpenImport | null;
   globalIndexes?: ShardIndex[];
   projections?: ShardProjection[];
 };
@@ -293,6 +299,7 @@ export async function inspectShard(t: AdminTarget, shard: string): Promise<Shard
           files: i.files,
           outbox: i.outbox,
           blobs: i.blobs ?? null,
+          openImport: i.openImport ?? null,
           globalIndexes: i.globalIndexes ?? [],
           projections: i.projections ?? [],
         }
@@ -320,6 +327,8 @@ export function formatShardReport(r: ShardReport): string {
     out.push(`  jobs        ${open || "none open"}; ${l.finishedJobs} finished${l.alarm ? `; next alarm ${new Date(l.alarm).toISOString()}` : ""}`);
     const f = l.files;
     if (f.total) out.push(`  files       ${f.total} (${f.ready ?? 0} ready, ${f.pending ?? 0} pending, ${f.unreferenced ?? 0} unreferenced)`);
+    const im = l.openImport;
+    if (im) out.push(`  import      ${im.older ? "begun or ended by an older version of Ember" : `not finished: since ${when(im.since)}, last call ${when(im.last)}`}; no file is collected until ${im.settlesAt === null ? "it is run to its end (this shard is too large to count by itself)" : `it ends, or ${when(Math.max(im.settlesAt, im.since))}`}`);
     const b = l.blobs;
     if (b) out.push(`  bodies      ${b.bodies ? `${b.bodies} v.blob() ${b.bodies === 1 ? "body waits" : "bodies wait"} for the copy to R2 (${bytes(b.bytes)} of ${bytes(b.limit)}, past which they are refused), the oldest since ${when(b.oldestAt)}` : "no v.blob() body waits for its copy to R2"}${b.lastError ? `; ${b.lastError}` : ""}`);
     const o = l.outbox;

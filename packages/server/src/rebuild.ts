@@ -3,10 +3,11 @@
 
 import { AGGREGATE_KIND } from "./aggregate.ts";
 import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
-import { q, type SqlDriver, type SqlRow } from "./driver.ts";
+import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { deletedUpTo, refsOf, shapeHasRefs } from "./blobs.ts";
 import { FILES_TABLE, IS_BLOB, wasDeleted } from "./files.ts";
+import { counted as countedNow, openImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
@@ -138,13 +139,14 @@ function finishConversions(driver: SqlDriver, m: SchemaManifest, cur: Introspect
 const keptTables = (m: SchemaManifest, cur: Introspection): string[] => [...cur.tables].filter(([t, have]) => !Object.hasOwn(m.tables, t) && have.hasData).map(([t]) => t);
 
 function assertCountable(driver: SqlDriver, m: SchemaManifest, cur: Introspection, max: number): void {
+  if (countable(driver, m, max, cur)) return;
+  throw new EmberError("PartialWrite", `Accepting the data counts the file references again in one transaction, and this shard has more than ${max} documents and files to read for it, which may not end within the object's CPU limit. Nothing was changed. Only a restore brings the shard back.`);
+}
+
+/** Whether `recountFiles` reads at most `max` rows. */
+export function countable(driver: SqlDriver, m: SchemaManifest, max: number, cur: Introspection = introspect(driver)): boolean {
   let left = max;
-  for (const t of [...Object.keys(m.tables).filter((t) => cur.tables.has(t) && shapeHasRefs(m.tables[t]!.document)), ...keptTables(m, cur), FILES_TABLE]) {
-    left -= rowsUpTo(driver, t, left + 1);
-    if (left < 0) {
-      throw new EmberError("PartialWrite", `Accepting the data counts the file references again in one transaction, and this shard has more than ${max} documents and files to read for it, which may not end within the object's CPU limit. Nothing was changed. Only a restore brings the shard back.`);
-    }
-  }
+  return [...Object.keys(m.tables).filter((t) => cur.tables.has(t) && shapeHasRefs(m.tables[t]!.document)), ...keptTables(m, cur), FILES_TABLE].every((t) => (left -= rowsUpTo(driver, t, left + 1)) >= 0);
 }
 
 /** The references counted so far, by file id: a table, so that no count of a big shard sits in memory whole. */
@@ -167,8 +169,11 @@ const COUNTED = 10_000;
  * unlike a file, nobody could delete it.
  *
  * A body that is gone (`gone`: `goneUpTo`) keeps its count of 0 and its time, whoever names it: a delete of its object may be under way.
- * Without `gone`, it is what this database wrote down before each delete, and not the clock: after a transaction that was saved halfway a
- * document may name a body whose row says that nobody does, and a shard that has slept since then has deleted nothing.
+ * Without `gone`, it is what this database wrote down before each delete, and not the clock: after a transaction that was saved halfway, or
+ * a count by an older runtime, a document may name a body whose row says that nobody does, and a shard that has slept since then has deleted nothing.
+ *
+ * It ends what an open import holds (import-window.ts). What lost its last counted reference meanwhile starts its grace now: until the import's
+ * documents are counted nobody could tell that it was the last.
  * `missing` (the end of an import) hears of the files that the schema's tables name and the shard does not have, if there are any: one that is gone is among them,
  * and one that the app deleted is not.
  */
@@ -204,6 +209,10 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
   flush();
   for (const table of keptTables(m, cur)) countKept(driver, table, cur.tables.get(table)!.columns);
   const now = Date.now();
+  const exec = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
+  const opened = openImport(exec);
+  /** Files that nobody names since a time in which that was not known. (Never one that was deleted: `zero_since` is 0.) */
+  const late = opened ? `"zero_since" >= ${Math.max(1, Math.floor(opened.since))} AND NOT (${IS_BLOB})` : "0";
   const has = (table: string) => rows(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`, table).length > 0;
   /** (`FileStore.delete` with `deleteInUse: "allow"`: whoever names it, its count stays 0.) */
   const deleted = has("_files_deleted") ? wasDeleted : () => "0";
@@ -213,8 +222,8 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
     if (typeof upTo !== "string") break;
     // Rows that lose every reference here start the GC grace period; files never referenced stay kept.
     driver.exec(
-      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 OR ${IS_BLOB} AND "zero_since" IS NULL THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
-        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL) OR (${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NULL)) AND NOT (${GONE}) AND NOT ${deleted(`${q(FILES_TABLE)}."id"`)}`,
+      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 OR ${IS_BLOB} AND "zero_since" IS NULL OR ${late} THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
+        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL) OR (${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NULL) OR ("refcount" = 0 AND ${late})) AND NOT (${GONE}) AND NOT ${deleted(`${q(FILES_TABLE)}."id"`)}`,
       now, after, upTo,
     );
     after = upTo;
@@ -231,6 +240,34 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
     if (count) missing({ count, ids: rows(`SELECT c."id" AS "id" ${gone} ORDER BY c."id" LIMIT ${MISSING_IDS}`).map((r) => String(r.id)) });
   }
   driver.exec(`DROP TABLE ${COUNTS}`);
+  countedNow(exec);
+  return n;
+}
+
+/** The rows `countRefs` reads at most, of all tables together: a mutation waits for it, and each row read is billed. */
+export const COUNT_ONE_MAX_ROWS = 10_000;
+
+/**
+ * How often documents name the file `id`, as `recountFiles` counts it, for one file; null: more than `max` rows to read. (Without the
+ * tables that the schema has no longer where they are too many: then nobody can tell either.)
+ */
+export function countRefs(driver: SqlDriver, m: SchemaManifest, id: string, max = COUNT_ONE_MAX_ROWS): number | null {
+  const cur = introspect(driver);
+  const tables = Object.entries(m.tables).filter(([table, t]) => cur.tables.has(table) && shapeHasRefs(t.document));
+  const kept = keptTables(m, cur);
+  let left = max;
+  for (const t of [...tables.map(([table]) => table), ...kept]) if ((left -= rowsUpTo(driver, t, left + 1)) < 0) return null;
+  let n = 0;
+  // An id as the CLI and the shard make them stands as it is in a column and in its JSON; any other is looked for in every document.
+  const plain = /^[\w-]+$/.test(id);
+  for (const [table, t] of tables) {
+    const layout = tableLayout(table, t);
+    const columns = layout.dataColumns.filter((c) => cur.tables.get(table)!.columns.has(c));
+    const refs = refsOf(layout.document);
+    const where = plain ? `WHERE ${columns.map((c) => `instr(${q(c)}, ?)`).join(" OR ")}` : "";
+    for (const r of driver.exec(`SELECT * FROM ${q(table)} ${where}`, ...(plain ? columns.map(() => id) : [])).rows) for (const x of refs(decodeRow(layout, r))) if (x === id) n++;
+  }
+  for (const table of kept) n += countIn(driver, table, cur.tables.get(table)!.columns, id);
   return n;
 }
 
@@ -262,6 +299,18 @@ function countKept(driver: SqlDriver, table: string, columns: ReadonlyMap<string
     add(`${q(table)} AS t WHERE ${c} IS NOT NULL`, c);
     add(`${q(table)} AS t, json_tree(CASE WHEN substr(${c}, 1, 1) IN ('{', '[') AND json_valid(${c}) THEN ${c} ELSE '[]' END) AS j WHERE j."type" = 'text'`, `j."atom"`);
   }
+}
+
+/** `countKept` for one id. */
+function countIn(driver: SqlDriver, table: string, columns: ReadonlyMap<string, string>, id: string): number {
+  let n = 0;
+  for (const [name, type] of columns) {
+    if (type !== "TEXT" || name === "_id") continue;
+    const c = `t.${q(name)}`;
+    n += Number(driver.exec(`SELECT count(*) AS n FROM ${q(table)} AS t WHERE ${c} = ?`, id).rows[0]!.n);
+    n += Number(driver.exec(`SELECT count(*) AS n FROM ${q(table)} AS t, json_tree(CASE WHEN substr(${c}, 1, 1) IN ('{', '[') AND json_valid(${c}) THEN ${c} ELSE '[]' END) AS j WHERE j."type" = 'text' AND j."atom" = ?`, id).rows[0]!.n);
+  }
+  return n;
 }
 
 /** JSON array texts of at most ~BULK_JSON_MAX characters from already-encoded items. */

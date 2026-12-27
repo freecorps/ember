@@ -539,6 +539,19 @@ export const turns: Record<string, Turn> = {
     // Staged indexes and the flag that has them filled.
     pair: (d) => rowsOf(d, "_ember_indexes").length === 0 || metaOf(d, "backfill") === "1",
   },
+  "the alarm that counts the files of an import nobody finished": {
+    setup: async (i, s, shard) => {
+      await attachedTo(i, shard, await twoFiles(i, s, shard));
+      s.storage.sql.exec("UPDATE _files SET refcount = 5");
+      s.storage.sql.exec("INSERT INTO _ember_meta (key, value) VALUES ('import_open', ?)", JSON.stringify({ since: 1, last: 1 }));
+    },
+    run: (i) => i.alarm(),
+    // Its hour starts again before the count, and the import is over with the count or not at all.
+    pair: (d) => {
+      const counted = rowsOf(d, "_files").every((r) => r[4] === 1);
+      return counted ? !rowsOf(d, "_ember_meta").some((r) => r[0] === "import_open") : rowsOf(d, "_files").every((r) => r[4] === 5) && rowsOf(d, "_ember_meta").some((r) => r[0] === "import_open");
+    },
+  },
   "a deploy's migration and what it does to the due rows": {
     setup: async (i, s, shard) => {
       await mutate(i, shard, "t:add", { room: "a", n: 1 });

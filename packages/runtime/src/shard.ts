@@ -25,6 +25,7 @@ import {
   ownIdentity,
   type IdentityTrack,
   type QueryProfile,
+  countRefs,
   externalIndexes,
   FILES_DDL,
   FILES_TABLE,
@@ -44,6 +45,8 @@ import {
   type FileRow,
   type StuckPage,
   type ForeignIds,
+  type OpenImport,
+  settlesAt,
   type ImportBatchResult,
   type ImportBodiesTurn,
   type ImportBody,
@@ -849,6 +852,11 @@ export interface ShardInspection {
   /** External-index outbox (Vectorize / AI Search). */
   outbox: OutboxStats;
   files: { total: number; ready: number; pending: number; deleting: number; unreferenced: number };
+  /**
+   * An import whose end nobody has called yet: until then no file and no body goes for want of a reference (contracts.md "Files", "While an
+   * import is open"). `settlesAt`: when the shard ends that by itself; null: never, it has too many rows, and only `import/finish` does.
+   */
+  openImport: (OpenImport & { settlesAt: number | null }) | null;
   /** Bodies of `v.blob()` fields that wait for their copy to R2, and why the last copy or collection failed. Null: this shard never had one. */
   blobs: (BlobWaiting & { lastError: string | null }) | null;
   /** Staged indexes are still being backfilled by the alarm. */
@@ -1449,6 +1457,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.blobs.changed();
       },
       onDelete: (id, found) => found !== "none" && this.rowMoved(FILES_TABLE, id),
+      countRefs: (id) => countRefs(this.driver, this.cfg.schema.manifest, id),
       blobBacklog,
       blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
       ...(blobGrace !== undefined ? { blobGraceMs: blobGrace } : {}),
@@ -7967,6 +7976,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * them), their objects deleted from R2 unless another live row shares the key, then the rows go. A failed delete is retried a minute later.
    */
   private async filesGc(): Promise<number> {
+    await this.settleImport();
     const due = this.files.nextGcAt();
     if (due === null || due > Date.now()) return 0;
     const batch = this.driver.transaction(() => this.files.gcBegin(Date.now(), 100));
@@ -7982,6 +7992,37 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.driver.transaction(() => this.files.gcFinish(batch.map((b) => b.id)));
     this.stats.filesCollected += batch.length;
     return batch.length;
+  }
+
+  private openImport(): ShardInspection["openImport"] {
+    const open = this.files.openImport();
+    return open && { ...open, settlesAt: settlesAt(open) };
+  }
+
+  /** An import that stopped an hour ago holds the files no longer (`Importer.settle`), and says what it left. */
+  private async settleImport(): Promise<void> {
+    if (this.refused || this.readOnlyStop) return;
+    const open = this.engine.importer.stopped(Date.now());
+    if (!open) return;
+    // Kept before the count: if that is killed, the next alarm must not begin with it again.
+    await this.ctx.storage.sync();
+    let r: ReturnType<typeof this.engine.importer.settle>;
+    try {
+      r = this.engine.importer.settle();
+    } catch (e) {
+      console.error(`ember: ${this.shardName}: the references to files could not be counted after an import that was not finished (again in an hour)`, e);
+      return;
+    }
+    if (!r) return;
+    this.resetAlarmCache();
+    this.blobs.changed();
+    const what = open.older ? "an import was run here by an older version of Ember, which does not count every reference to a file or a v.blob() body" : `an import that began ${new Date(open.since).toISOString()} was not finished (its last call: ${new Date(open.last).toISOString()})`;
+    if (r.tooLarge) {
+      console.error(`ember: ${this.shardName}: ${what}, and this shard has too many documents and files to count them by itself: until the import is run to its end (or POST /api/_ember/import/finish for this shard), no file and no body is collected, and ctx.storage.delete of a file is refused`);
+      return;
+    }
+    const lacks = r.missing ? `; its documents name ${r.missing.count} file(s) or bodies that it does not have (${r.missing.ids.join(", ")}${r.missing.count > r.missing.ids.length ? ", ..." : ""})` : "";
+    console.warn(`ember: ${this.shardName}: ${what}: the references to files were counted, and the collector goes on${open.older ? "" : ". Aggregates and external indexes wait for the import's end: run it again"}${lacks}`);
   }
 
   /** One chunk of staged-index backfill per alarm turn; the alarm re-arms immediately until done. */
@@ -9552,6 +9593,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       alarm: await this.ctx.storage.getAlarm(),
       backfilling: !ahead && this.getMeta("backfill") !== null,
       files: ahead ? { total: 0, ready: 0, pending: 0, deleting: 0, unreferenced: 0 } : this.files.stats(),
+      openImport: ahead ? null : this.openImport(),
       blobs: ahead ? null : this.blobWaiting(),
       outbox: ahead ? { pending: 0, inFlight: 0, parked: 0 } : outboxStats(this.driver),
       rows: { read: this.driver.rowsRead + this.driver.guardRows.rowsRead, written: this.driver.rowsWritten + this.driver.guardRows.rowsWritten },
@@ -10210,7 +10252,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
     } : undefined;
     // The push drain or the publisher's turn, as after a commit that logged; or what waits for the import's end.
-    const arm = () => logged || this.due.needsArm || (projected && this.proj.nextAt(Date.now()) !== null);
+    const arm = () => logged || this.importOpens() || this.due.needsArm || (projected && this.proj.nextAt(Date.now()) !== null);
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
@@ -10227,11 +10269,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return out;
   }
 
+  /** The call that runs opened the import: the alarm has to know when it settles. */
+  private importOpens(): boolean {
+    if (!this.engine.importer.opens) return false;
+    this.nextFilesAt = undefined;
+    this.blobs.changed();
+    return true;
+  }
+
   async importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<FileResult<ImportFilesResult>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
     this.holdForImport();
-    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted));
+    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted), () => this.importOpens());
     if (this.due.needsArm) this.armAlarm();
     return r;
   }

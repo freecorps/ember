@@ -3,7 +3,7 @@
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { defineSchema, defineTable, DocSetHash, fileKey, makeConvexId, makeId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
+import { defineSchema, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { api, connect, hello, shardStub, sleep } from "./helpers.ts";
@@ -200,5 +200,72 @@ describe("import endpoints", () => {
     const conflict = await post("begin", { shard, foreignIds: { convex: { [MESSAGES]: "photos" } }, tables: [] });
     expect(conflict.status).toBe(409);
     expect(conflict.body.error.code).toBe("ImportConflict");
+  });
+});
+
+describe("while an import is open (contracts.md \"Files\", \"While an import is open\")", () => {
+  /** A file in R2 and two imported documents that name it; the import is not finished. */
+  const opened = async (shard: string) => {
+    const data = new TextEncoder().encode(`bytes of ${shard}`);
+    const sha256 = hex(await crypto.subtle.digest("SHA-256", data));
+    const key = fileKey(shard, sha256);
+    await env.EMBER_FILES.put(key, data, { sha256 });
+    const file = newStorageId(Date.now());
+    const docs = [makeConvexId(PHOTOS, rnd), makeConvexId(PHOTOS, rnd)].map((_id) => ({ _id, _creationTime: 5, title: "t", file }));
+    expect((await post("begin", { shard, foreignIds, tables: ["photos"] })).status).toBe(200);
+    expect((await post("files", { shard, rows: [{ id: file, sha256, size: data.length, contentType: "text/plain", createdAt: 5 }] })).status).toBe(200);
+    expect((await post("batch", { shard, table: "photos", docs })).body.value.written).toBe(2);
+    return { file, docs, there: async () => (await env.EMBER_FILES.head(key)) !== null };
+  };
+  /** The alarm after every grace. */
+  const muchLater = async (shard: string) => {
+    await runInDurableObject(shardStub(shard), (_i, s) => void s.storage.sql.exec("UPDATE _files SET zero_since = 1 WHERE zero_since > 1"));
+    await runDurableObjectAlarm(shardStub(shard));
+  };
+  const openImport = (shard: string) => runInDurableObject(shardStub(shard), async (i) => (await (i as unknown as { inspect(): Promise<{ openImport: { since: number; last: number; settlesAt: number | null } | null }> }).inspect()).openImport);
+  const counts = (shard: string) => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT refcount FROM _files").toArray().map((r) => Number(r.refcount)));
+
+  it("the app deletes one of the documents that name a file: the file stays, before and after the end", async () => {
+    const shard = "global:import-open-remove";
+    const { docs, there } = await opened(shard);
+    expect((await api("mutation", { fn: "files:remove", args: { id: docs[0]!._id }, shard })).body.ok).toBe(true);
+    await muchLater(shard);
+    expect(await there()).toBe(true);
+    expect((await post("finish", { shard })).body.value.missingFiles).toBeUndefined();
+    await muchLater(shard);
+    expect([await there(), await counts(shard), await openImport(shard)]).toEqual([true, [1], null]);
+  });
+
+  it("a delete of a file that they name is refused, and one that nobody names goes", async () => {
+    const shard = "global:import-open-delete";
+    const { file, docs, there } = await opened(shard);
+    const del = async () => (await api("mutation", { fn: "files:deleteFile", args: { id: file }, shard })).body;
+    expect((await del()).error).toMatchObject({ code: "FileInUse" });
+    await muchLater(shard);
+    expect(await there()).toBe(true);
+    for (const d of docs) await api("mutation", { fn: "files:remove", args: { id: d._id }, shard });
+    expect((await del()).ok).toBe(true);
+    await muchLater(shard);
+    expect(await there()).toBe(false);
+  });
+
+  it("nobody finishes it: `inspect` says so, and an hour after its last call the alarm counts and says it", async () => {
+    const shard = "global:import-open-stopped";
+    const { there } = await opened(shard);
+    const open = (await openImport(shard))!;
+    expect(open.settlesAt).toBe(open.last + IMPORT_IDLE_MS);
+    // The alarm knows the time without another write.
+    expect(await runInDurableObject(shardStub(shard), (_i, s) => s.storage.getAlarm())).toBeLessThanOrEqual(open.settlesAt!);
+    await runInDurableObject(shardStub(shard), (_i, s) => void s.storage.sql.exec("UPDATE _ember_meta SET value = ? WHERE key = 'import_open'", JSON.stringify({ since: 1, last: 1 })));
+    const warned: string[] = [];
+    const warn = console.warn;
+    console.warn = (...a: unknown[]) => void warned.push(a.join(" "));
+    try {
+      await runDurableObjectAlarm(shardStub(shard));
+    } finally {
+      console.warn = warn;
+    }
+    expect(warned.filter((w) => w.includes("was not finished"))).toEqual([expect.stringContaining(`${shard}: an import that began 1970-01-01`)]);
+    expect([await openImport(shard), await counts(shard), await there()]).toEqual([null, [2], true]);
   });
 });
