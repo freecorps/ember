@@ -119,7 +119,8 @@ interface Calls<DM extends GenericDataModel> {
   finishInProgressScheduledFunctions(): Promise<void>;
   /**
    * Runs scheduled functions until none is left: `advanceTimers` (e.g. `vi.runAllTimers`) fires the due timers, then
-   * the started ones are awaited, `maxIterations` times at most (throws past it: a job that always reschedules). It is
+   * the started ones are awaited, in fewer than `maxIterations` rounds (else it throws: a job that always reschedules). A round
+   * is a set of functions that ran; a turn that only waits for a timer is none. It is
    * called again and again while one runs, which may wait for a timer itself. As in convex-test, a function whose timer
    * `advanceTimers` cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left out, without an error. The commands
    * of `ctx.authCommands` are applied too, and the `onComplete` of each runs. The other shards then have what was written in
@@ -328,6 +329,13 @@ const weakly = (run: () => void) => {
 };
 /** convex-test's: turns of the event loop without a function running, before a timer that has not fired is given up. */
 const MAX_IDLE_TURNS = 20;
+/**
+ * Turns without a function running while a command of `ctx.authCommands` waits and the clock moves towards it. Under real timers one
+ * takes a millisecond or more, so that the first wait of a command that is tried again, a second, fits.
+ */
+const MAX_COMMAND_TURNS = 2_000;
+/** `items`, the first ten of them. */
+const some = (items: string[]) => items.slice(0, 10).join(", ") + (items.length > 10 ? ` and ${items.length - 10} more` : "");
 
 /**
  * convex-test's `convexTest(schema, modules)` and `convexTest({ schema, modules })` over `emberTest`: the real engine over
@@ -356,6 +364,10 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   // (Before the modules load: what they read then is this env too.)
   const closeEnv = openHarnessEnv(opts.env, true);
   const calls = new CtxCalls();
+  /** How often each scheduled function ran, and the commands of each shard were sent. */
+  const ran = new Map<string, number>();
+  const runs = (what: string) => void ran.set(what, (ran.get(what) ?? 0) + 1);
+  const total = () => [...ran.values()].reduce((a, b) => a + b, 0);
   /** Whether something ran since `finishAllScheduledFunctions` last gave the shards the rows of `.replicated()` tables. */
   let unsynced = true;
   let base: EmberTest | undefined;
@@ -390,6 +402,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
     // that exist now, and the timers the job arms wait for the next round (as in convex-test).
     unsynced = true;
+    runs(fn);
     calls.heard();
     track(
       Promise.resolve()
@@ -433,6 +446,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const send = () => {
       sends.set(shard, null);
       unsynced = true;
+      runs(`the commands of ctx.authCommands in ${shard}`);
       track(
         auth!
           .send(shard)
@@ -637,16 +651,21 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
           if (set() !== faked) throw new Error("finishAllScheduledFunctions: timers were restored or replaced while waiting for scheduled functions.");
           advanceTimers();
         };
+        const before = new Map(ran);
+        // Turns in a row in which nothing ran, since the clock moved last, and since a command waits.
         let idle = 0;
+        let waited = 0;
         let clock = Date.now();
-        for (let i = 0; i < maxIterations; i++) {
+        // What had run at the last round.
+        let had = total();
+        for (let rounds = 0; rounds < maxIterations; ) {
           checkCommands();
           advance();
-          if (!inProgress.size && unsynced) {
+          const round = inProgress.size > 0;
+          if (!round && unsynced) {
             // What was written in `.replicated()` tables reaches the other shards, whose triggers may schedule more. No round.
             unsynced = false;
             track(t.syncReplicas());
-            i--;
           }
           if (!inProgress.size) {
             // A timer from before the timers were faked fires by itself, within a few turns when it is due.
@@ -654,15 +673,22 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
             // A command that is tried again is not given up while the clock moves towards it, nor without a word.
             const waits = [...sends].find(([, send]) => send);
             if (!waits || Date.now() === clock) idle++;
+            if (waits) waited++;
             clock = Date.now();
-            if (idle > MAX_IDLE_TURNS) {
+            if (idle > MAX_IDLE_TURNS || waited > MAX_COMMAND_TURNS) {
               if (!waits) return;
-              throw new Error(`finishAllScheduledFunctions: a command of ctx.authCommands in ${waits[0]} waits until ${new Date(waits[1]!.at).toISOString()}, and advanceTimers does not move the test's clock there (it is ${new Date(clock).toISOString()}): vi.runAllTimers does`);
+              throw new Error(`finishAllScheduledFunctions: a command of ctx.authCommands in ${waits[0]} waits until ${new Date(waits[1]!.at).toISOString()}, and in ${waited - 1} turns advanceTimers did not move the test's clock there (it is ${new Date(clock).toISOString()}): vi.runAllTimers does`);
             }
             await new Promise((r) => realSetTimeout(r, 0));
+            // Under real timers a function may start in that turn, and be over: a round too.
+            if (total() > had && !inProgress.size) {
+              rounds++;
+              had = total();
+              idle = waited = 0;
+            }
             continue;
           }
-          idle = 0;
+          idle = waited = 0;
           // The one that runs may wait for a timer of its own.
           let pump: ReturnType<typeof setTimeout> | undefined;
           try {
@@ -681,8 +707,18 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
           } finally {
             realClearTimeout(pump);
           }
+          // (Also one that started while the shards were given their rows.)
+          if (round || total() > had) rounds++;
+          had = total();
         }
-        throw new Error(`finishAllScheduledFunctions: scheduled functions still pending after ${maxIterations} rounds (a job that always reschedules itself? A command of ctx.authCommands that is tried again and again? The console says why)`);
+        const due = (at: number) => `(due ${new Date(at).toISOString()})`;
+        const pending = [...t.scheduled().map((j) => `${j.fn} ${due(j.runAt)}`), ...[...sends].flatMap(([shard, send]) => (send ? [`the commands of ctx.authCommands in ${shard} ${due(send.at)}`] : []))];
+        const counts = [...ran].map(([what, n]) => [what, n - (before.get(what) ?? 0)] as const).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+        throw new Error(
+          `finishAllScheduledFunctions: ${pending.length ? "scheduled functions still pending" : "nothing is pending any more"} after ${maxIterations} rounds, and there have to be fewer than maxIterations (${maxIterations}).` +
+            (pending.length ? ` Pending: ${some(pending)}. A job that always reschedules itself has no end.` : "") +
+            ` Ran meanwhile: ${some(counts.map(([what, n]) => `${what} ${n} time${n > 1 ? "s" : ""}`)) || "no scheduled function"}. It is now ${new Date(Date.now()).toISOString()}`,
+        );
       },
       ember: load,
       close,

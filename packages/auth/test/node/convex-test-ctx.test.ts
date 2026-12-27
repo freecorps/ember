@@ -352,6 +352,25 @@ describe("ctx.authCommands", () => {
     expect(await w.members(id)).toEqual(["owner", "member"]);
   });
 
+  it("one that is tried again, with a clock that moves by itself, as the real one: waited for, and no round of the jobs", async () => {
+    mute("warn");
+    const w = start();
+    const { id, bia } = await world(w);
+    let failures = 1;
+    onMember = () => {
+      if (failures-- > 0) throw new Error("the door is shut");
+    };
+    await w.send([["member", "create", member(id, bia), told]], id);
+    // A second, in turns of about a millisecond each.
+    await w.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1), 5);
+    expect(await w.log(id)).toEqual(["insert owner", "insert member", "done"]);
+    await leave(w, bia);
+    failures = Infinity;
+    await w.send([["member", "create", member(id, bia)]], id);
+    // The waits double. One that takes thousands of turns is said, and the turns are counted, not the time.
+    await expect(w.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1), 50)).rejects.toThrow(/a command of ctx\.authCommands in gym:.* waits until .* in 2000 turns .*vi\.runAllTimers does/);
+  });
+
   it("the hooks that a plugin adds as it starts run", async () => {
     const w = start({ "../ember/auth.config.ts": { default: config({}, { plugins: [organization(), lowerCase] }) } });
     await w.send([["organization", "create", org("STEEL")]]);
