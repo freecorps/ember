@@ -1638,6 +1638,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Only while the storage says the same version: another isolate may have restored it to a time before this deploy.
     const deployId = deployVersionId(this.env);
     const cached = !verify && verifiedInIsolate.get(idKey) === schemaVersion && (deployId === null || stored?.get("deploy_version") === deployId);
+    // This boot stores the running version: a mark that it did not take would count again at the next one, whatever this one found.
+    if (!cached) verifiedInIsolate.delete(idKey);
     // Before any write (docs/design/partial-writes.md §5), on every boot: a stored open guard.
     const guard = guardAtBoot(this.ctx.storage.sql, idKey);
     this.driver.counters.select[0] += guard.statements - 1;

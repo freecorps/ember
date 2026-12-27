@@ -2,7 +2,7 @@
 // miss a table (docs/maps/runtime.md). And `migrate()` inside a transaction of its caller that rolls back.
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, expect, describe, it, vi } from "vitest";
-import { defineSchema, defineTable, dueArgs, internalMutation, makeConvexId, mutation, seededRandom, unsafeRef, v } from "@freecorps/ember-server";
+import { createEngine, defineSchema, defineTable, dueArgs, internalMutation, makeConvexId, mutation, seededRandom, unsafeRef, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, type FileRpc } from "../src/files.ts";
 import type { EmberConfig } from "../src/index.ts";
@@ -39,16 +39,31 @@ describe("a shard of 0.11.2, the same schema", () => {
     expect(await inside("older:boot", (_i, s) => rows(s, "SELECT id FROM _ember_migrations"))).toHaveLength(1);
   });
 
-  it("where they cannot be made, it says what it is and may be restored, and the next boot tries again", async () => {
-    const shard = "older:full";
-    await left(shard);
+  /** A shard that this version has run here: the isolate has its mark once a boot is stored. */
+  const seen = async (shard: string) => {
+    deploy(olderApp);
+    await inside(shard, async (i, s) => {
+      expect(await mutate(i, shard, "o:add", { text: "first" })).toMatchObject({ ok: true });
+      await s.storage.sync();
+    });
+    expect(await tables(shard)).toEqual(NEWER);
+  };
+
+  it.each(["a new isolate", "an isolate that has seen the shard"])("where they cannot be made, it says what it is and may be restored, and the next boot tries again: %s", async (isolate) => {
+    const shard = `older:full-${isolate.length}`;
+    if (isolate === "a new isolate") await left(shard);
+    else {
+      await seen(shard);
+      await runInDurableObject(shardStub(shard), (_i, s) => asOlder(s, shard));
+      await evictDurableObject(shardStub(shard));
+    }
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const exec = DoSqlDriver.prototype.exec;
     const full = vi.spyOn(DoSqlDriver.prototype, "exec").mockImplementation(function (this: DoSqlDriver, sql, ...p) {
       if (/^\s*CREATE .*"_files_(?:gone|collect|deleted)"/.test(sql)) throw new Error("database or disk is full: SQLITE_FULL");
       return exec.call(this, sql, ...p);
     });
-    // The second boot in the same isolate is no other: the first left no mark there.
+    // The second boot in the same isolate is no other: there is no mark after the first.
     for (const boot of ["first", "second"]) {
       expect(await shardStub(shard).status(shard), boot).toMatchObject({ shard, ready: true });
       expect((await shardStub(shard).bookmarks(shard)).map((b) => b.reason), boot).toContain("deploy:test-version-1");
@@ -64,13 +79,34 @@ describe("a shard of 0.11.2, the same schema", () => {
 
   it("an isolate that has seen the shard under this version does not take it for whole after another one restored it to a time before", async () => {
     const shard = "older:restored";
-    deploy(olderApp);
-    // The mark is there once a boot of this version is stored.
-    await inside(shard, (i) => mutate(i, shard, "o:add", { text: "first" }));
-    expect(await tables(shard)).toEqual(NEWER);
+    await seen(shard);
     await runInDurableObject(shardStub(shard), (_i, s) => asOlder(s, shard));
     await evictDurableObject(shardStub(shard));
     expect(await tables(shard)).toEqual(NEWER);
+  });
+
+  it("nor after another version migrated it there: every boot refuses the schema, and no job runs", async () => {
+    const shard = "older:two-versions";
+    await seen(shard);
+    await inside(shard, async (i, s) => {
+      expect(await mutate(i, shard, "o:plan", {})).toMatchObject({ ok: true });
+      // What the other version's boot does, in an isolate of its own: this one's mark stays.
+      const { notes: _n, ...others } = olderApp.schema.tables as Record<string, never>;
+      const schema = defineSchema({ tables: { ...others, notes: defineTable({ text: v.optional(v.string()), file: v.optional(v.file()) }).index("by_text", ["text"]) } as never });
+      const other = createEngine({ schema, functions: { o: { add: mutation({ args: {}, handler: (ctx) => (ctx as unknown as { db: { insert(t: string, d: object): string } }).db.insert("notes", {}) }) } } as never, driver: new DoSqlDriver(s.storage) });
+      other.migrate();
+      other.runMutation("o:add", {}, { identity: null } as never);
+      for (const [k, value] of [["schema_version", schema.manifest.version], ["deploy_version", "other-version"]]) s.storage.sql.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = ?", value!, k!);
+      s.storage.sql.exec("UPDATE _jobs SET run_at = 1");
+      await s.storage.sync();
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const boot of [1, 2, 3]) {
+      await evictDurableObject(shardStub(shard));
+      await inside(shard, (i) => i.alarm());
+      expect(await inside(shard, (_i, s) => rows(s, "SELECT state, attempts FROM _jobs")), `boot ${boot}`).toEqual([{ state: "pending", attempts: 0 }]);
+      expect(await inside(shard, (i) => mutate(i, shard, "o:add", { text: "second" })), `boot ${boot}`).toMatchObject({ ok: false, error: { code: "MigrationRefused" } });
+    }
   });
 
   // A due job is a call of the engine, before the collector: so also without one.
