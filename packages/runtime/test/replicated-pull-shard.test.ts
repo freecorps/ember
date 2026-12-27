@@ -583,6 +583,26 @@ describe("targets pull under the test flag", () => {
     }
   });
 
+  it("a restored shard that asks for its copies of Better Auth's rows keeps what it pulled: no snapshot again", async () => {
+    const t = target();
+    await q(t, "t:rates");
+    const marks = () => runInDurableObject(stub(t), (_i: Shard, s) => s.storage.sql.exec(`SELECT "source" FROM "_ember_replicas" ORDER BY "source"`).toArray().map((r) => r.source));
+    expect(await marks()).toEqual(["global:main", "global:main#pull"]);
+    const before = (await puller(t))!.stats.switches;
+    await runInDurableObject(stub(t), async (i: Shard, s) => {
+      s.storage.sql.exec(`INSERT INTO "_ember_replicas" ("source", "seq", "at", "snapshot") VALUES ('auth', 5, 1, NULL)`);
+      // (This app has no Better Auth copies of its own.)
+      vi.spyOn(i as unknown as { sourcesFor(name: string): string[] }, "sourcesFor").mockReturnValue(["auth"]);
+      await i.restoreFinish(t, { nonce: "n1", instance: "gone", rows: [], undo: null, bookmark: "b", label: "test" } as never);
+    });
+    expect(await marks()).toEqual(["global:main", "global:main#pull"]);
+    await write("t:setRate", { base: "KEPT", rate: 1 });
+    await published();
+    advance(STALENESS_MS);
+    expect(await q<string[]>(t, "t:rates")).toContain("KEPT=1");
+    expect((await puller(t))!.stats.switches).toBe(before);
+  });
+
   it("`global:main` deletes the object of a shard that did not write it again for a day (#812)", async () => {
     await published();
     const key = `${FAILED_PREFIX}team/erased.json`;

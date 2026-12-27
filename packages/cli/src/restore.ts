@@ -155,7 +155,7 @@ export interface RestoreResult {
 /** Said of the shards whose copies of Better Auth's rows are still the bookmark's. */
 const copiesNote = (shards: string[]) =>
   `warning: ${shards.join(", ")}: the copies of Better Auth's rows (auth:*) are still as they were at the bookmark, so a member removed since then can still be read there. ` +
-  "The shard goes on asking for them by itself, at its next start and every hour. To ask now: POST /api/_ember/replicas/resync " +
+  "They come once Better Auth's object answers: until it takes the shard's ask, the shard asks again at its next start and every hour; from then on that object sends them, and tries again by itself. To ask again now: POST /api/_ember/replicas/resync " +
   `${JSON.stringify({ shard: shards[0], source: "auth" })}; GET /api/_ember/replicas?source=auth&shard=${encodeURIComponent(shards[0]!)} shows the state`;
 
 async function admin<T>(o: RestoreClientOptions, method: "GET" | "POST", path: string, body?: unknown): Promise<T> {

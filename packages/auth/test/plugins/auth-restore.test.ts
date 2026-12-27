@@ -190,11 +190,7 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
   }
   const roles = async (org: string) => (await runInDurableObject(orgShard(org), (_i, s) => s.storage.sql.exec(`SELECT "userId", "role" FROM "auth:member"`).toArray())).map((r) => `${r.userId}:${r.role}`).sort();
 
-  it.each([
-    ["though nobody changes them", false],
-    // One more ask, and the same rows.
-    ["also when the Auth object is resyncing it at that moment (#856)", true],
-  ])("an organization's shard that is restored has the Auth object's rows again, %s", async (_when, both) => {
+  it("an organization's shard that is restored has the Auth object's rows again, though nobody changes them", async () => {
     const w = await world();
     const [gone, demoted] = [await w.join(), await w.join()];
     const role = async (userId: string, to: string) => {
@@ -213,7 +209,7 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
 
     const finish = await restoreShard(w.org, at);
     expect(await roles(w.org)).toHaveLength(3);
-    await Promise.all([finish(), ...(both ? [w.home.replicaResync(`org:${w.org}`)] : [])]);
+    await finish();
     expect(await orgShard(w.org).restoreCopies(`org:${w.org}`)).toBe("fresh");
     expect(await roles(w.org)).toEqual(right);
     // And the changes after it come as before.

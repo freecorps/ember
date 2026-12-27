@@ -141,6 +141,7 @@ it.each([
   ["fresh", async () => "fresh", { copies: "fresh" }],
   ["not come yet", async () => "waiting", { copies: "waiting" }],
   ["not known", async () => Promise.reject(new Error("injected: the object restarted")), { copies: "waiting" }],
+  ["of a shard of an older version", async () => Promise.reject(new TypeError('The RPC receiver does not implement the method "restoreCopies".')), {}],
   ["of a shard that has none", async () => null, {}],
 ])("the endpoint's answer: copies %s", async (_what, restoreCopies, more) => {
   const [bookmark, undo] = ["00000001-00000001-00005119-0123456789abcdef", "00000001-00000002-00005119-0123456789abcdef"];
