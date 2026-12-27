@@ -42,8 +42,11 @@ const PLACES: Record<string, (put: string, way: readonly [string, string]) => re
   "file outside the folder": (put, [before, given]) => [used(`${before} put(${given});`), { "../shared/notes.ts": `type MutationCtx = { db: any };\nexport const put = ${put};\n` }, `import { put } from "../shared/notes";\n`],
   "package that calls it": (put, [before, given]) => [used(`${before} run({ ctx: ${given}, fn: put });`, `const put = ${put};`), BOXES, boxes("run")],
 };
-/** Those that convert: the read is one of a `ctx`, in a file that is converted, and becomes one of the state. */
-const SAME: readonly string[] = ["same file", "converted file"].flatMap((where) => Object.keys(WAYS).map((by) => `read of a \`ctx\`, ${by}, ${where}`));
+/** Those that convert: the read is one of a `ctx`, by its type or as each call gives one, in a file that is converted, and becomes one of the state. */
+const SAME: readonly string[] = ["same file", "converted file"].flatMap((where) => [
+  ...Object.keys(WAYS).map((by) => `read of a \`ctx\`, ${by}, ${where}`),
+  ...["any member, itself", "typed member, itself", "member of another type, itself", "typed member, typed name"].map((x) => `${x}, ${where}`),
+]);
 
 describe("a way in", () => {
   // Every read in every place, and every way in every place, with a read that no type and one that a type names.

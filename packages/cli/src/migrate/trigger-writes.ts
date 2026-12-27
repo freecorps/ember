@@ -22,7 +22,7 @@ import { Catches, endedBy, guardedBy, type Catch } from "./caught.ts";
 import { classesOf } from "./classes.ts";
 import { Loads } from "./loads.ts";
 import { ctxPathOf, Packaged } from "./packaged.ts";
-import { readsOfState, type BuilderStates } from "./states.ts";
+import { isFlushed, namesOf, readsOfState, readText, type BuilderStates } from "./states.ts";
 
 /**
  * What a name holds: a `ctx` (`has`: what a copy of it declares; `keeps`: what the builders kept in it) or a `db`, wrapped or not, an object or a list with
@@ -1061,7 +1061,7 @@ export function stateReadsItems(a: Analysis): void {
   const { states } = appStates(a);
   if (!states.length) return;
   const caught = caughtWrites(a);
-  if (caught.at) a.find(caught.at, "manual", "txn-state", `a write that may fill ${states.map((s) => `\`${s.name}\``).join(" or ")} is inside a \`try\` with a \`catch\`: ${list(caught.by)}. When its trigger throws there, Convex undoes nothing of the value and goes on, and in Ember the write is undone, so the value may say what did not happen: the mutation fails with \`TxnStateRolledBack\`. Let the error through, or do that part in a \`ctx.runMutation\`, which has its own`);
+  if (caught.at) a.find(caught.at, "manual", "txn-state", `a write that may fill ${namesOf(states).map((x) => `\`${x}\``).join(" or ")} is inside a \`try\` with a \`catch\`: ${list(caught.by)}. When its trigger throws there, Convex undoes nothing of the value and goes on, and in Ember the write is undone, so the value may say what did not happen: the mutation fails with \`TxnStateRolledBack\`. Let the error through, or do that part in a \`ctx.runMutation\`, which has its own`);
   const by = new Map(states.map((s) => [s.key, new Set<string>()]));
   const told = new Set<ts.Node>();
   const starts = new Set<ts.Node>();
@@ -1100,7 +1100,7 @@ export function stateReadsItems(a: Analysis): void {
     // (One whose `ctx` goes out of sight may come to a read in a function that others call.)
     if (isShared) without.push(...[...away.get(s.key)!].filter((n) => !without.some((w) => n.startsWith(w))));
     if (!without.length) continue;
-    a.find(reads.find((r) => !told.has(r)) ?? s.at, "manual", "txn-state", `\`ctx.${s.key}\` was there only in what is built with the builder that made it, and \`ctx.txn.get(${s.name})\` is there in every mutation. So where the code does without it (\`?.\`, \`if (ctx.${s.key})\`, a parameter that may be missing), it now has it, and ${s.flush ? "what it puts there is flushed" : "keeps what it puts there"}: ${list(without)}. ${without.some((w) => [...outside].some((n) => w.startsWith(n))) ? "A query or an action among them has no `ctx.txn`, and fails if it comes to one. " : ""}Decide what these do`);
+    a.find(reads.find((r) => !told.has(r)) ?? s.at, "manual", "txn-state", `\`ctx.${s.key}\` was there only in what is built with the builder that made it, and \`ctx.${readText(s)}\` is there in every mutation. So where the code does without it (\`?.\`, \`if (ctx.${s.key})\`, a parameter that may be missing), it now has it, and ${isFlushed(s) ? "what it puts there is flushed" : "keeps what it puts there"}: ${list(without)}. ${without.some((w) => [...outside].some((n) => w.startsWith(n))) ? "A query or an action among them has no `ctx.txn`, and fails if it comes to one. " : ""}Decide what these do`);
   }
 }
 const list = (xs: readonly string[]) => `${xs.slice(0, 40).join(", ")}${xs.length > 40 ? `, and ${xs.length - 40} more` : ""}`;

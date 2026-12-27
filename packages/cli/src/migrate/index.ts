@@ -326,7 +326,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), late: new Set(), auth, routes, entries: new Map() };
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), auth, routes, entries: new Map() };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
   for (const [f, error] of failed) {

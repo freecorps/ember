@@ -11,7 +11,6 @@
 
 import ts from "typescript";
 import { type Analysis, type FnNode, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments } from "./analyze.ts";
-import { appStates } from "./builders.ts";
 import { argumentAt, isWritten } from "./real-ctx.ts";
 import { isOwn, isTest } from "./references.ts";
 
@@ -188,10 +187,8 @@ function isOfDb(a: Analysis, d: ts.VariableDeclaration | ts.ParameterDeclaration
 function membersOf(a: Analysis): Array<{ n: Member; name?: string }> {
   const out: Array<{ n: Member; name?: string }> = [];
   const add = (name: string | undefined, n: Member) => void ((name === undefined || ROOTS.includes(name)) && out.push({ n, ...(name === undefined ? {} : { name }) }));
-  // (`runs[key].flush(wrapped, wrapped[key])`, that `defineTxnState` does now.)
-  const { gone } = appStates(a);
   const visit = (n: ts.Node): void => {
-    if (gone.has(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+    if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) add(memberOf(a, n), n);
     else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && !n.dotDotDotToken) add(memberOf(a, n), n);
     else if (ts.isSetAccessor(n)) add(keyOf(n.name) ?? "", n);
