@@ -23,11 +23,25 @@ function phone() {
   const memory = memoryTokenStore("sess-ana");
   /** How many reads of the secure store fail from now on. */
   let failing = 0;
+  /** What the next read, or write, of the secure store waits for, once it knows what it answers. */
+  const slow: { get?: Promise<void> | undefined; set?: Promise<void> | undefined; noWrites?: boolean } = {};
   const tokenStore = {
-    ...memory,
     get: async () => {
       if (failing > 0 && failing--) throw new Error("keychain is locked");
-      return memory.get();
+      const token = await memory.get();
+      const until = slow.get;
+      slow.get = undefined;
+      await until;
+      return token;
+    },
+    set: async (token: string) => {
+      if (slow.noWrites) throw new Error("keychain is locked");
+      await slow.set;
+      await memory.set(token);
+    },
+    clear: async () => {
+      await slow.set;
+      await memory.clear();
     },
   };
   const live = new Set(["sess-ana"]);
@@ -47,6 +61,7 @@ function phone() {
   }) as typeof globalThis.fetch;
   return {
     storage,
+    slow,
     notes: () => server.rows("org:a", "notes").map((r) => `${String(r.body)}:${String(r.by)}`),
     network(up: boolean) {
       online = up;
@@ -144,5 +159,87 @@ it("while it cannot be read, somebody may sign in, or out", async () => {
   const next = p.app();
   await next.auth.signOut();
   expect([next.auth.getState().status, await next.auth.fetchToken()]).toEqual(["signedOut", null]);
+  next.client.close();
+});
+
+/** A read of the store that has ana's session in hand, and answers when it is told to. */
+async function lateRead() {
+  const p = phone();
+  p.failReads(1);
+  let answer!: () => void;
+  p.slow.get = new Promise((r) => (answer = r));
+  const { auth, client } = p.app();
+  await auth.ready();
+  const read = auth.fetchToken().catch(() => null);
+  await tick(5);
+  return { p, auth, client, answer, read };
+}
+
+it.each(["before", "after"])("a read that was on its way when somebody else signs in is void (it answers %s the store has the new session)", async (when) => {
+  const { p, auth, client, answer, read } = await lateRead();
+  let written!: () => void;
+  p.slow.set = new Promise((r) => (written = r));
+  const statuses: string[] = [];
+  auth.subscribe(() => statuses.push(`${auth.getState().status} ${auth.getState().user?.id ?? "?"}`));
+  // (Its own read fails: it does not know of ana.)
+  p.failReads(1);
+  const signIn = auth.signInEmail({ email: "bob@x.dev", password: "pw" });
+  await tick(5);
+  if (when === "before") (answer(), await tick(5));
+  written();
+  await signIn;
+  answer();
+  await read;
+  await tick(5);
+  expect([auth.getState(), await auth.getSessionToken(), await auth.fetchToken()]).toEqual([{ status: "signedIn", user: { id: "bob" } }, "sess-bob", jwt("bob")]);
+  expect(statuses.filter((x) => x.includes("ana"))).toEqual([]);
+  client.close();
+});
+
+it.each(["before", "after"])("nor does it undo a sign-out (it answers %s the store is empty)", async (when) => {
+  const { p, auth, client, answer, read } = await lateRead();
+  let written!: () => void;
+  p.slow.set = new Promise((r) => (written = r));
+  p.failReads(1);
+  const out = auth.signOut();
+  await tick(5);
+  if (when === "before") (answer(), await tick(5));
+  written();
+  await out;
+  answer();
+  await read;
+  await tick(5);
+  expect([auth.getState().status, await auth.getSessionToken(), await auth.fetchToken()]).toEqual(["signedOut", null, null]);
+  client.close();
+});
+
+it("the store that always fails: the app sees why, a sign-in that cannot be stored changes nothing, and signing out ends it", async () => {
+  const p = phone();
+  p.failReads(1e6);
+  p.slow.noWrites = true;
+  const { auth, client } = p.app();
+  const heard = vi.fn();
+  auth.subscribe(heard);
+  await auth.ready();
+  expect(auth.getState()).toMatchObject({ status: "loading", error: { message: "keychain is locked" } });
+  await expect(auth.signInEmail({ email: "bob@x.dev", password: "pw" })).rejects.toThrow("keychain");
+  await expect(auth.fetchToken()).rejects.toThrow("keychain");
+  expect(auth.getState()).toMatchObject({ status: "loading", error: { message: "keychain is locked" } });
+  // Nothing goes with the session that was refused a place.
+  expect((await auth.request("/get-session")).data).toBeNull();
+  // (Told once of the same failure.)
+  expect(heard.mock.calls.length).toBeLessThanOrEqual(1);
+  // It works again: ana, who never signed out.
+  p.failReads(0);
+  p.slow.noWrites = false;
+  expect(await auth.fetchToken()).toBe(jwt("ana"));
+  expect(auth.getState()).toMatchObject({ status: "signedIn" });
+  client.close();
+
+  p.failReads(1e6);
+  const next = p.app();
+  await next.auth.ready();
+  await next.auth.signOut();
+  expect(next.auth.getState()).toEqual({ status: "signedOut", user: null });
   next.client.close();
 });

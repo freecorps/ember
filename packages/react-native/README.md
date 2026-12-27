@@ -59,7 +59,9 @@ if (r.status === "granted") {
   `backgroundGraceMs`, 15 s by default, after the app goes to the background and resume on foreground). With an
   `EmberAuthClient` as `auth` the client follows its sign-in/sign-out by itself (`bindEmberAuth`, undone by `close()`).
   Signed out is `setAuth(undefined)`, which also empties the snapshot cache. A SecureStore that cannot be read is not
-  signed out: the state stays `loading` while it is read again, `fetchToken()` rejects, and a sign-in works meanwhile.
+  signed out: the state stays `loading`, with the store's `error` in it (`getState()`, `useEmberAuthToken()`), while it is
+  read again, every 30 s at last. `fetchToken()` rejects until then. An app that gets `isLoading` with an `error` can show
+  its sign-in screen: a sign-in and `signOut()` both end it. A sign-in that cannot be stored rejects and leaves it as it was.
   Until NetInfo's first answer the network is taken as online (the cold start connects at once); after it,
   `isOnline()` is what NetInfo last said.
 - Redirects are not answers, in both clients: `url` has to be the final address (`AuthError` with `code: "REDIRECTED"`

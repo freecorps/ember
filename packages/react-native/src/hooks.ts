@@ -6,6 +6,8 @@ export interface UseEmberAuthTokenResult {
   status: AuthState["status"];
   isLoading: boolean;
   isAuthenticated: boolean;
+  /** While `isLoading`: the stored session could not be read (it is read again). Offer a sign-in, or `signOut()`. */
+  error: Error | undefined;
   /** Null until the session is validated after a restart. */
   user: AuthUser | null;
   signIn: EmberAuthClient["signInEmail"];
@@ -39,6 +41,7 @@ export function useEmberAuthToken(auth: EmberAuthClient, opts: { bindInitially?:
     status: state.status,
     isLoading: state.status === "loading",
     isAuthenticated: state.status === "signedIn",
+    error: state.status === "loading" ? state.error : undefined,
     user: state.user,
     ...actions,
   };

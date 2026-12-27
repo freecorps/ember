@@ -49,7 +49,8 @@ export interface AuthUser {
 }
 
 export type AuthState =
-  | { status: "loading"; user: null }
+  /** `error`: the store with the session could not be read. It is read again; signing in or out ends it too. */
+  | { status: "loading"; user: null; error?: Error }
   | { status: "signedOut"; user: null }
   /** `user` is null until the first `getSession()` after a restart answers. */
   | { status: "signedIn"; user: AuthUser | null };
@@ -187,6 +188,8 @@ export class EmberAuthClient {
   private readonly now: () => number;
   private readonly margin: number;
   private sessionToken: string | null = null;
+  /** Whose session it is was read from the store, or a sign-in or sign-out said it: a read still on its way is void. */
+  private decided = false;
   /** `end`: when it ends on this device's clock, which may be wrong (`tokenEnd`). */
   private jwt: { token: string; end: number | null } | null = null;
   /** Requests numbered as sent, and the number of the one whose JWT is cached: an older answer never replaces a newer one. */
@@ -233,10 +236,17 @@ export class EmberAuthClient {
 
   /** The stored session. A store that fails says nothing of it: rejects, and the state stays `loading`. */
   private async read(): Promise<void> {
-    const t = await this.store.get();
+    let t: string | null;
+    try {
+      t = await this.store.get();
+    } catch (e) {
+      const error = e instanceof Error ? e : new Error(String(e));
+      if (!this.decided) this.setState({ status: "loading", user: null, error });
+      throw error;
+    }
     const grant = t && this.grants ? await this.grants.get().catch(() => null) : null;
-    // (Signed in or out while a store that had failed was read again.)
-    if (this.state.status !== "loading") return;
+    if (this.decided) return;
+    this.decided = true;
     this.sessionToken = t;
     this.grant = grant;
     if (grant) this.grantSeen = true;
@@ -247,14 +257,14 @@ export class EmberAuthClient {
 
   private readLater(ms: number): void {
     setTimeout(() => {
-      if (this.state.status === "loading") void this.read().catch(() => this.readLater(Math.min(ms * 2, 30_000)));
+      if (!this.decided) void this.read().catch(() => this.readLater(Math.min(ms * 2, 30_000)));
     }, ms);
   }
 
   /** Once it is known whether there is a session; rejects while the store fails. */
   private async known(): Promise<void> {
     await this.loaded;
-    if (this.state.status === "loading") await this.read();
+    if (!this.decided) await this.read();
   }
 
   /** Resolves once the stored session token was read (a store that fails is read again: `loading` until then). */
@@ -281,7 +291,8 @@ export class EmberAuthClient {
   }
 
   private setState(s: AuthState): void {
-    if (s.status === this.state.status && s.user === this.state.user) return;
+    const error = (x: AuthState) => (x.status === "loading" ? x.error?.message : undefined);
+    if (s.status === this.state.status && s.user === this.state.user && error(s) === error(this.state)) return;
     this.state = s;
     for (const l of [...this.listeners]) l();
   }
@@ -289,6 +300,8 @@ export class EmberAuthClient {
   /** `jwt`: the new session's first JWT, installed before anyone is told (a listener's `fetchToken()` finds it). */
   private async setSession(token: string | null, user: AuthUser | null, jwt?: string): Promise<void> {
     const changed = token !== this.sessionToken;
+    const { decided } = this;
+    this.decided = true;
     this.sessionToken = token;
     this.jwt = null;
     this.jwtInFlight = null;
@@ -298,8 +311,19 @@ export class EmberAuthClient {
       this.grant = null;
       void this.grants?.clear().catch(() => undefined);
     }
-    if (token) await this.store.set(token);
-    else await this.store.clear().catch(() => undefined);
+    if (token) {
+      try {
+        await this.store.set(token);
+      } catch (e) {
+        // Not signed in, and the session before is not known any better: it is read again.
+        if (!decided && this.sessionToken === token) {
+          this.sessionToken = null;
+          this.decided = false;
+          this.readLater(250);
+        }
+        throw e;
+      }
+    } else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
     if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = this.arrived(jwt);
     this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null });
