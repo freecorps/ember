@@ -1385,7 +1385,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const replica = replicate?.organization ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null, !!replicate.subscription) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
-        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...(this.#directory.sso?.ddl() ?? [])];
+        const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...activeOrgDDL(this.options, true), ...(this.#directory.sso?.ddl() ?? [])];
         if (!triggersCurrent(sql, dir)) transaction(() => { for (const stmt of dir) sql.exec(stmt); });
         // D-94's backfill, when the replica spec changed: recorded here, run by the alarm (armed below).
         transaction(() => this.#ref().repVersion(rep.version));
@@ -1396,8 +1396,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // One `member` row per person and organization (#611), and no `team` moved to another one (#605), on every Auth shard:
       // each holds its organizations' rows.
       // `migrate()` made them with the tables; here for a database whose tables are older than they are.
-      // And whoever stops being a member no longer has the organization active (`active-org.ts`), at N > 1 through the mirror above.
-      const guards = [...organizationGuardDDL(this.options), ...activeOrgDDL(this.options, !!this.#directory)];
+      // And whoever stops being a member no longer has the organization active (`active-org.ts`); at N > 1 with the mirror, above.
+      const guards = [...organizationGuardDDL(this.options), ...(this.#directory ? [] : activeOrgDDL(this.options, false))];
       // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
       // table of a subscription that ended).
       const session = this.#sessionSource && sessionSub ? sessionJournalDDL(this.options, sessionSub.kinds) : sessionJournalDropDDL();
@@ -1819,7 +1819,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.#db.transaction(() => {
         this.applied = migrate(sql, this.options, opts);
         // In the unit that makes (or rebuilds) `member` and `team`: no boot leaves those tables without them (#611).
-        for (const stmt of organizationGuardDDL(this.options)) sql.exec(stmt);
+        // At N = 1 the one that clears the active organization too; at N > 1 it comes with the mirror's tables.
+        for (const stmt of [...organizationGuardDDL(this.options), ...(opts.shards ? [] : activeOrgDDL(this.options, false))]) sql.exec(stmt);
         sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('schema', ?)`, fp);
       });
     }

@@ -18,7 +18,10 @@ import { MEMBERSHIPS } from "./shards/mirror.ts";
 const NAME = "_ember_active_org";
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
-/** For the boot, after the tables (and at N > 1 the mirror's) are there; only the drop for an app without organizations. */
+/**
+ * In the unit that makes the table it is on: `migrate()` at N = 1, the directory's DDL with the mirror's tables at N > 1.
+ * Only the drop for an app without organizations.
+ */
 export function activeOrgDDL(options: BetterAuthOptions, sharded: boolean): string[] {
   const specs = tableSpecs(options);
   const [session, member] = ["session", "member"].map((key) => specs.find((t) => t.key === key));
