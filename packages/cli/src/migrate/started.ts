@@ -1137,8 +1137,22 @@ export class StartedCalls {
     const isHere = isIn(at, root.node);
     return [isHere ? at : n, at === n || (isHere && this.a.line(at) === this.a.line(n)) ? "" : ` (${isHere ? `line ${this.a.line(at)}` : this.a.where(at)})`];
   }
+  /** `tools.note(ctx);`, in what is synchronous now: nothing says that it does not go on (left.ts). */
+  private unwatched(): void {
+    const { a } = this;
+    if (a.typeless) return;
+    const left = new LeftUnderWay(a, this.db, undefined, 0, true);
+    for (const c of a.candidates.values()) {
+      if (!a.sync.has(c.node)) continue;
+      forEachDirect(c.node, (n) => {
+        const what = ts.isCallExpression(n) || ts.isNewExpression(n) ? left.unwatched(n) : undefined;
+        if (what) a.find(n, "review", "left-under-way", `${rootOf(c).name}: ${what}`);
+      });
+    }
+  }
   /** Once all is settled: the lists that converted, of which the items read what the others write. */
   report(): void {
+    this.unwatched();
     for (const [set, { root, n, x }] of this.adds)
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
     const say = (root: Candidate, at: ts.Node, code: string, what: string): void => void (this.a.sync.has(root.node) && this.a.find(at, "review", code, `${root.name}: ${what}`));

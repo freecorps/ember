@@ -11,7 +11,7 @@
 
 import ts from "typescript";
 import { type Analysis, type FnNode, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments } from "./analyze.ts";
-import { appStates, innerUses } from "./builders.ts";
+import { appStates } from "./builders.ts";
 import { argumentAt, isWritten } from "./real-ctx.ts";
 import { isOwn, isTest } from "./references.ts";
 
@@ -35,7 +35,7 @@ export function strayDbUses(a: Analysis): ts.Node[] {
   const stray = new Set<ts.Node>();
   const seen = new Set<ts.Node>();
   const queue: ts.Expression[] = [];
-  const handed = new Set(a.triggerRegistrations.flatMap((r) => (r.fn && innerUses(a, r.fn)?.handed) || []));
+  const handed = new Set(a.triggerRegistrations.flatMap((r) => (r.fn && a.innerDb.uses(r.fn)?.handed) || []));
 
   const use = (e: ts.Expression): void => {
     const x = outerOf(e) as ts.Expression;
@@ -106,8 +106,8 @@ export function strayDbUses(a: Analysis): ts.Node[] {
       if (op === ts.SyntaxKind.AmpersandAmpersandToken) return;
     }
     if (ts.isExpressionStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p) || ts.isIfStatement(p)) return;
-    // (`note({ db: ctx.innerDb, scheduler: ctx.scheduler })` in a trigger, to a function that was read whole: builders.ts)
-    if (ts.isPropertyAssignment(p) && handed.has(p)) return;
+    // (`note({ db: ctx.innerDb, scheduler: ctx.scheduler })` in a trigger, to a function that was read whole: inner-db.ts)
+    if ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && handed.has(p)) return;
     stray.add(p);
   };
 

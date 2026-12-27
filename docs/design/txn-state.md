@@ -141,7 +141,7 @@ Inline object or named `const`, in the same file or imported from another conver
 | `customCtxAndArgs({ args, input })` | As the object form |
 | `customMutation(customA, B)`: a wrapper on a wrapper | `a.use(B)`. Order is the same: A's `input`, then B's |
 | `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Where something may keep it (a name, an argument, a list), `{ ...ctx }`: convex-helpers gives an object of its own too, so a member that is set on one of the two is not on the other. Its `db` is another object there as well, with an `insert`, a `patch`, a `replace` and a `delete` of its own; Ember has the one `ctx.db`, and a copy of it would share those four. So an app that wraps gets one manual item (`trigger-builder`) that names each use of a `db` that is not plain. Plain are: a method called on it, also through a constant; a name, or a parameter of a function of the app, whose every use is plain; and what convex-helpers only reads through (`relationships`, `rowLevelSecurity`, `pagination`, `stream`, `validators`; of `rowLevelSecurity` the second argument alone, since its rules get the first). A write to it, a comparison, and any other place it is put (a member, a setter, a list, what a function answers, a class, a package) is named there and not followed further, so this names more than it must. Not seen: a package that is given the whole `ctx`, and a `db` found by enumerating a `ctx` (`Object.values(ctx)`) or by a key that is not known, where nothing says that it is a `ctx`. Other fields added in the same place stay. Every `return` must wrap: a mix refuses, and so does `{ ...triggers.wrapDB(ctx), ...ctx }`, whose `db` is the plain one |
-| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that hands it on refuses every write to its table |
+| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that hands it on where it is not followed refuses every write to its table |
 | `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below |
 | `{ ...ctx, touched }` in `wrapDB`, for the triggers to fill | A `defineTxnState` (§3 "Codemod mapping"). When nothing else is left of the builder, it is its base |
 | `returns` | Unchanged |
@@ -211,10 +211,27 @@ The codemod decides per table, over the writes the app's triggers make, those in
 | All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
 | Some of each | Manual: the trigger that writes through `innerDb` refuses every write to its table, and its item names `t` |
 | Table not known (no name, and an id whose type is not `Id<"t">`), or what a builder added to `ctx` that is more than data (`ctx.put(...)`) | Counts as a write to every table with triggers |
-| In a function that is handed `{ db: ctx.innerDb, scheduler: ctx.scheduler }` | `{ db: ctx.db, … }`, and its writes count as the trigger's own through `innerDb`: the rows above decide. In this form only: the object is written in the call, with nothing but members of the trigger's `ctx`, and the function, and each that it gives the object to, only uses its members, and no `db.system`: that becomes a call of `storage` or `scheduler`, which the object may not have |
-| `ctx.innerDb` handed on in any other way (by itself, in a constant, with `...ctx`), or to a function that keeps the object | Manual: the trigger refuses every write to its table |
+| In a function that is given `ctx.innerDb` | `ctx.db`, and its writes count as the trigger's own through `innerDb`: the rows above decide. In the forms below only |
+| `ctx.innerDb` in any other use, there or in such a function | Manual: the trigger refuses every write to its table, and its item names the use |
 | `innerDb` in a flush | The builder is a stub |
 | `innerDb` in a handler | The function stays async and has a manual item naming the call |
+
+**Where it is given to** (`migrate/inner-db.ts`). Each use of it is one of these, in the trigger and in each function that has it, at any depth:
+
+- a read or a write called on it (`get`, `query`, `normalizeId`, `insert`, `patch`, `replace`, `delete`), or a `const` that names it. `db.system` only in the trigger: it becomes a
+  call of `storage` or `scheduler`, which a function that is given the database may not have;
+- an argument by itself, `restock(ctx.innerDb, id)`, of one function of the app that is read whole: a function or a `const`, also as `Lines.put` of
+  `import * as Lines`, no method, and a parameter with no default;
+- a member of an object, `label({ db: ctx.innerDb, scheduler: ctx.scheduler, tray })`, written in the call or in a `const` that is only given on, and whose other members are read.
+  What is beside it is a member of the trigger's `ctx`, the change, or a value whose type is no function (nor `Function`, `{}`, or not known) and has no `innerDb`. No spread, and
+  nothing is called on the object, `c.tell()`: it would have the object, and the database in it, as its `this`;
+- in the `ctx` itself, `queue(ctx, row)`, of a helper that reads `ctx.innerDb`. Every call of the helper is seen and gives the `ctx` of a trigger: that of a handler has no
+  `innerDb`. The parameter is typed `TriggerCtx`, whatever it was (`emberTriggerCtx`, where the app has a type of that name). What says the old type there goes with it, also in
+  the trigger: `(ctx as Own).innerDb` and `const { innerDb }: Own = ctx` lose the type, and `typeof ctx.innerDb` is `typeof ctx.db`. `typeof ctx` in another type refuses. Where a test calls the helper, with an object of its own, or its type is said elsewhere, it stays as it is and
+  the triggers refuse.
+
+So it may not be compared, assigned, kept (in the module, as a key, in a class), given to a package, given back, or be one of two (`a ? ctx.innerDb : ctx.db`). A helper that a
+mutation calls with its own `ctx.db` too is as it was: the flag is on the trigger, and the mutation's writes run it.
 
 ## 3. B: `defineTxnState`
 
@@ -402,7 +419,7 @@ export const holdsTrigger = trigger(watch("holds"), { nested: false });   // whe
 A `change` that is `any` there, or has documents that are, stays `any`: a field of one table is an error in `Change<"loans" | "holds">`. An export is
 named `loansTrigger2`, `loansTrigger3`, … when the file has that word already.
 
-The list is texts under `as const`, and only loops go through it. The function only registers, and only the loop calls it. Any other loop, `forEach`, a list made of
+The function may have the table as a type of its own (`<T extends (typeof TABLES)[number]>(table: T)`). The list is texts under `as const`, and only loops go through it. The function only registers, and only the loop calls it. Any other loop, `forEach`, a list made of
 others or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
 
 ### What still refuses, and why
@@ -411,7 +428,6 @@ A builder with several accumulators needs all of the parts above. These still st
 
 | What stops it | Why |
 | --- | --- |
-| `ctx.innerDb` handed on by itself: `note(ctx.innerDb, change)` | "`innerDb` writes" (§2) |
 | The keys of the record in an order that is worked out | `order` would be a guess |
 | A check after the flushes that does more than `throw` or `console` | It is work that `onSuccess` does, and Ember has nothing to run it in |
 | The app calls the helper that gives back the builder's `ctx` | In Convex nothing it adds is flushed unless the caller does it |

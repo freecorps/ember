@@ -10,7 +10,8 @@ import type { BetterAuth } from "./better-auth.ts";
 import { errorClassOf, isConvexError, isLostUse } from "./error-classes.ts";
 import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
+import type { Said } from "./inner-db.ts";
+import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
 import { readsOfState, type BuilderStates, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -169,6 +170,21 @@ export class FileRewriter {
     }
     return undefined;
   }
+  /** The same for a type of `_generated/server` that an app may have one of its own by the name of: `TriggerCtx`, `Change`. */
+  private ownType(name: "TriggerCtx" | "Change"): string {
+    const module = `${this.prefix}_generated/server`;
+    let isTaken = false;
+    const visit = (n: ts.Node): void => {
+      // (That of convex-helpers, `type Change`, goes with its import.)
+      if (isTaken || (ts.isImportDeclaration(n) && /^convex-helpers\//.test((n.moduleSpecifier as ts.StringLiteral).text))) return;
+      if (ts.isIdentifier(n) && n.text === name && (n.parent as ts.NamedDeclaration).name === n && !ts.isPropertyAccessExpression(n.parent) && !ts.isObjectLiteralElement(n.parent) && !ts.isTypeElement(n.parent)) isTaken = true;
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    const local = isTaken ? this.freeName(module, name) : name;
+    this.addImport(module, name, true, local);
+    return local;
+  }
   /** The local name for an added import: `imported`, or `ember<Imported>` when the file already uses the word. */
   private freeName(module: string, imported: string): string {
     if (this.adds.get(module)?.some((s) => s.imported === imported)) return this.adds.get(module)!.find((s) => s.imported === imported)!.local;
@@ -302,6 +318,7 @@ export class FileRewriter {
     const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
     if (routes) this.count("routes on Ember's own paths left out", routes);
     this.triggerRegistrations();
+    this.triggerHelpers();
     this.separate(this.sf);
     this.twins();
     this.freeze();
@@ -820,7 +837,7 @@ export class FileRewriter {
     // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
     const typed = new Map<ts.ParameterDeclaration, string[]>();
     for (const s of states) for (const p of readsOfState(this.a, s.key).params.filter(here)) typed.set(p, [...(typed.get(p) ?? []), s.key]);
-    const ofTriggers = new Set<ts.Node>(this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])));
+    const ofTriggers = new Set<ts.Node>([...this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])), ...this.a.innerDb.all().keys()]);
     for (const [p, keys] of typed) {
       if (ofTriggers.has(p.parent)) continue;
       this.e.insert(p.type!.getStart(sf), "Omit<");
@@ -1192,15 +1209,13 @@ export class FileRewriter {
       // In Convex a builder may add to the `ctx` of its triggers. Here they run for every write: what is not there must not pass for `undefined`.
       const reads = triggerReads(this.a, fn).filter((x) => x !== "ctx");
       const missing = reads.filter((x) => x !== "innerDb" && !appStates(this.a).states.some((s) => s.key === x));
-      const inner = innerUses(this.a, fn);
+      const inner = this.a.innerDb.uses(fn);
       const both = nesting(this.a).mixed.get(fn);
+      const also = nesting(this.a).also.get(fn);
+      const lost = this.a.innerDb.lost(fn);
       const writes = !inner || both !== undefined || reads.includes("innerDb");
       const who = asksWho(this.a, fn) && wrapsOther(this.a, r.registry);
-      for (const n of inner?.at ?? []) {
-        if (this.e.consumed(n.getStart(sf), n.end)) continue;
-        if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(sf), "db: ");
-        else this.e.replace(n.getStart(sf), n.end, "db");
-      }
+      this.nameDb(inner?.at ?? [], inner?.said ?? []);
       if (inner?.at.length) this.count("ctx.innerDb (in a trigger) → ctx.db");
       if ((missing.length || writes || who) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
@@ -1212,13 +1227,13 @@ export class FileRewriter {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
           this.e.insert(fn.body.end, "; }");
         }
-        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
+        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on where it is not followed${lost ? ` (\`${norm(lost, 60)}\`, ${this.a.where(lost)})` : ""}, and it fires no triggers in Convex.${also ? ` It writes to ${also} through it too, where a trigger writes through \`ctx.db\`.` : ""} In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
       // (Of several tables, a field that only one has is an error in Ember's type: what had none by `any` keeps it.)
       const isLoose = tables.length > 1 && this.isAnyChange(paramsOf(fn)[1]);
-      const types = ["TriggerCtx", isLoose ? "any" : `Change<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
+      const types = [this.ownType("TriggerCtx"), isLoose ? "any" : paramsOf(fn).length < 2 ? "" : `${this.ownType("Change")}<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
       paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
         if (p.type) this.e.replace(p.type.getStart(sf), p.type.end, t);
@@ -1228,8 +1243,6 @@ export class FileRewriter {
           this.e.insert(p.name.end, `: ${t})`);
         }
       });
-      this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
-      if (paramsOf(fn).length > 1 && !isLoose) this.addImport(`${this.prefix}_generated/server`, "Change", true);
     }
     // The registry itself goes once nothing else uses it, in any file.
     for (const r of this.a.triggerRegistrations) {
@@ -1245,6 +1258,31 @@ export class FileRewriter {
         continue;
       }
       this.deleteLine(stmt);
+    }
+  }
+
+  /** The helpers that are given the `ctx` of a trigger, by triggers alone, and read `innerDb` on it. */
+  private triggerHelpers(): void {
+    for (const { param, index, at, said } of this.a.innerDb.readersIn(this.sf)) {
+      this.nameDb(at, said);
+      if (!param.type) continue;
+      // (What a builder added, and Ember has nothing for, stays in the type: its triggers refuse, and say so.)
+      const has = this.a.checker.getTypeFromTypeNode(param.type);
+      const local = this.ownType("TriggerCtx");
+      const left = triggerReads(this.a, param.parent as FnNode, index).filter((x) => x !== "ctx" && !appStates(this.a).states.some((s) => s.key === x) && this.a.checker.getPropertyOfType(has, x));
+      this.e.replace(param.type.getStart(this.sf), param.type.end, left.length ? `${local} & Pick<${param.type.getText(this.sf)}, ${left.map((x) => JSON.stringify(x)).join(" | ")}>` : local);
+    }
+  }
+  /** `ctx.innerDb` → `ctx.db`, `{ innerDb }` → `{ db: innerDb }`, `(ctx as Own)` → `ctx`. */
+  private nameDb(at: readonly (ts.Identifier | ts.StringLiteral)[], said: readonly Said[]): void {
+    for (const { from, to } of said) {
+      if (to) this.e.rearrange(from.getStart(this.sf), from.end, [[to.getStart(this.sf), to.end]]);
+      else this.e.rearrange((from.parent as ts.VariableDeclaration).name.end, from.end, [""]);
+    }
+    for (const n of at) {
+      if (this.e.consumed(n.getStart(this.sf), n.end)) continue;
+      if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(this.sf), "db: ");
+      else this.e.replace(n.getStart(this.sf), n.end, "db");
     }
   }
 

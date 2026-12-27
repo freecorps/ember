@@ -73,6 +73,23 @@ const HANDS = (call: string, helpers: string) => ({ more: helpers, trigger: `tri
 const NOTE = `const note = async (c: { db: MutationCtx["db"]; loanRun: LoanRun }, body: string) => { const book = await c.db.query("docs").first(); c.loanRun.bodies.add((book ? "a " : "no ") + body); c.loanRun.count++; };`;
 const SEEN = `const seen = new WeakMap<object, Set<string>>();
 const times = (run: ShelfRun, body: string): number => { let own = seen.get(run); if (!own) seen.set(run, (own = new Set())); own.add(body); return own.size; };`;
+/** Its trigger gives helpers `ctx.innerDb`, by itself and in the `ctx`, and what they write there fills nothing; what the first flush writes, by a namespace, fills the second, which asks how many. */
+const INNER = (most: number) => ({
+  ...FILLS(most),
+  more: `type InnerCtx = LibraryCtx & { innerDb: MutationCtx["db"] };
+async function stamp(db: MutationCtx["db"], body: string) { await db.insert("audit", { by: "stamp " + body }); }
+async function enter(ctx: InnerCtx, body: string) { await ctx.innerDb.insert("audit", { by: "enter " + body }); ctx.loanRun.bodies.add(body); ctx.loanRun.count++; }`,
+  trigger: `triggers.register("docs", async (ctx: InnerCtx, change: any) => { if (isNew(change)) { await stamp(ctx.innerDb, change.newDoc!.body); await enter(ctx, change.newDoc!.body); } });
+triggers.register("audit", async (ctx: LibraryCtx, change: any) => { if (change.operation === "insert") ctx.shelfRun.set(change.newDoc!.by, 1); });`,
+  settle: `async function settle(ctx: MutationCtx, run: LoanRun) { for (const by of run.bodies) { await Desk.put(ctx.db, "db " + by); await Desk.write(ctx, "ctx " + by); } run.bodies.clear(); run.count = 0; }`,
+});
+const DESK = {
+  "desk.ts": `import type { MutationCtx } from "./_generated/server";
+export async function put(db: MutationCtx["db"], by: string) { await db.insert("audit", { by }); }
+export async function write(ctx: MutationCtx, by: string) { await ctx.db.insert("audit", { by }); }
+`,
+};
+const AT_DESK = `import * as Desk from "./desk";\n`;
 
 const CONVERTS: Record<string, Case> = {
   whole: { source: LIBRARY(), has: [...SLOTS, ...BASES, "export function withTriggersForTest(ctx: MutationCtx) { return ctx; }", "export function flushInOrder<"] },
@@ -111,6 +128,13 @@ const CONVERTS: Record<string, Case> = {
   ofWrappedThere: { source: LIBRARY({ ...NO_TESTS, flushed: "", hook: "for (const key of KEYS) await ACCUMULATORS[key].flush(wrapped, wrapped[key] as never);" }), has: [...SLOTS, ...BASES] },
   // Its flush writes to a table with a trigger, by the `ctx` that fires it, some calls away.
   writesOn: { source: LIBRARY({ ...FILLS(2), settle: `async function put(db: MutationCtx["db"], by: string) { await db.insert("audit", { by }); }\nasync function settle(ctx: MutationCtx, run: LoanRun) { for (const by of run.bodies) await put(ctx.db, by); run.bodies.clear(); run.count = 0; }` }), has: [...SLOTS, ...BASES] },
+  // The same by the functions of a namespace, and a trigger that gives its `innerDb` to helpers.
+  inner: {
+    source: `${AT_DESK}${LIBRARY(INNER(4))}`,
+    files: DESK,
+    has: [...SLOTS, ...BASES, "stamp(ctx.db, change.newDoc!.body); enter(ctx, change.newDoc!.body);", /function enter\(ctx: TriggerCtx, body: string\) \{ syncValue\(ctx\.db\.insert\(.*ctx\.txn\.get\(loanRunState\)\.bodies\.add/, /auditTrigger = [\s\S]*nested: false/, "Desk.put(ctx.db, "],
+  },
+  innerMost: { source: `${AT_DESK}${LIBRARY(INNER(3))}`, files: DESK, calls: ["lendFn"], fails: true, has: SLOTS },
   // What a trigger does with one: gives it to a helper, by itself or in an object, and keeps something by it.
   handed: { source: LIBRARY(HANDS("{ add(ctx.loanRun, change.newDoc!.body); ctx.shelfRun.set('x', 1); }", "const add = (run: LoanRun, body: string) => { run.bodies.add(body); run.count++; };")), has: ["add(ctx.txn.get(loanRunState), change.newDoc!.body)"] },
   inObject: { source: LIBRARY(HANDS("{ await note({ db: ctx.innerDb, loanRun: ctx.loanRun }, change.newDoc!.body); ctx.shelfRun.set('x', 1); }", NOTE)), has: ["loanRun: ctx.txn.get(loanRunState) }", /const note = \(c: \{ db: MutationCtx\["db"\]; loanRun: LoanRun \}, body: string\) => \{.*c\.loanRun\.bodies\.add/] },
@@ -160,6 +184,7 @@ const STOPS: Record<string, Case> = {
   // By a `ctx` that fires none: in Ember it would.
   writesPlain: { source: LIBRARY({ ...NO_TESTS, ...FILLS(2), hook: "await flushInOrder(ACCUMULATORS, ctx, runs);" }), stops: /`ctx\.db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
   writesPlainOn: { source: LIBRARY({ ...NO_TESTS, ...FILLS(2), wrap: `async function wrap(ctx: MutationCtx) { await put(ctx.db, "plain"); const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await flushInOrder(ACCUMULATORS, wrapped, runs); } }; }`, settle: `async function put(db: MutationCtx["db"], by: string) { await db.insert("audit", { by }); }\nasync function settle(ctx: MutationCtx, run: LoanRun) { for (const by of run.bodies) await put(ctx.db, by); run.bodies.clear(); run.count = 0; }` }), stops: /`db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
+  writesPlainSpace: { source: `${AT_DESK}${LIBRARY({ ...NO_TESTS, ...INNER(4), hook: "await flushInOrder(ACCUMULATORS, ctx, runs);" })}`, files: DESK, stops: /`db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
   lateWrites: { source: LIBRARY({ ...NO_TESTS, after: LATE(`await ctx.db.insert("audit", { by: "late" });`) }), stops: /asks whether something was added after a flush, and does more then than `throw` or `console`/ },
   lateTells: { source: LIBRARY({ ...NO_TESTS, more: "const tell = (what: string) => { console.error(what); };", after: LATE("tell(late.join());") }), stops: /does more then than `throw` or `console`/ },
   lateFlushes: { source: LIBRARY({ ...NO_TESTS, after: LATE("for (const key of late) await accumulators[key].flush(ctx, runs[key]);") }), stops: /does more then than `throw` or `console`/ },

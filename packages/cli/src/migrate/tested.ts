@@ -41,21 +41,23 @@ function exportsOf(a: Analysis, f: FnNode): Map<string, Set<string>> {
 }
 
 /** Whether each test that has `f` only calls it, and gives it a query as its argument `i`. */
-export function testsGiveQuery(a: Analysis, f: FnNode, i: number): boolean {
+export const testsGiveQuery = (a: Analysis, f: FnNode, i: number): boolean => !useInTests(a, f, i, isQueryThere);
+/** The first place where a test uses `f`, and does not call it with an argument `i` that is `isOk`. */
+export function useInTests(a: Analysis, f: FnNode, i = 0, isOk: (e: ts.Expression | undefined) => boolean = () => false): ts.Node | undefined {
   const { tests } = a;
   const names = tests?.files.length ? exportsOf(a, f) : new Map<string, Set<string>>();
-  if (!tests || !names.size) return true;
-  return tests.files.every(({ file, text }) => {
+  if (!tests || !names.size) return undefined;
+  for (const { file, text } of tests.files) {
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
     const of = (spec: ts.Node | undefined) => (spec && ts.isStringLiteralLike(spec) && !/\s/.test(spec.text) ? names.get(tests.resolve(file, spec.text) ?? "") : undefined);
     const locals = new Set<string>();
     const modules = new Map<string, Set<string>>();
-    let ok = true;
+    let at: ts.Node | undefined;
     for (const st of sf.statements) {
       if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
       const by = of(st.moduleSpecifier);
       const b = st.importClause.namedBindings;
-      if (by?.has("")) return false;
+      if (by?.has("")) return st;
       if (by?.has("default") && st.importClause.name) locals.add(st.importClause.name.text);
       if (by && b && ts.isNamespaceImport(b)) modules.set(b.name.text, by);
       if (by && b && ts.isNamedImports(b)) for (const x of b.elements) if (by.has((x.propertyName ?? x.name).text)) locals.add(x.name.text);
@@ -63,21 +65,22 @@ export function testsGiveQuery(a: Analysis, f: FnNode, i: number): boolean {
     const isCalled = (e: ts.Node): boolean => {
       const callee = outerOf(e);
       const call = callee.parent;
-      return ts.isCallExpression(call) && call.expression === callee && !call.arguments.slice(0, i + 1).some(ts.isSpreadElement) && isQueryThere(call.arguments[i]);
+      return ts.isCallExpression(call) && call.expression === callee && !call.arguments.slice(0, i + 1).some(ts.isSpreadElement) && isOk(call.arguments[i]);
     };
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
       // (`export … from`, `import("./lib")`, `vi.mock("./lib")`: not followed.)
-      if ((ts.isExportDeclaration(n) && of(n.moduleSpecifier)) || (ts.isCallExpression(n) && n.arguments.some(of))) ok = false;
+      if ((ts.isExportDeclaration(n) && of(n.moduleSpecifier)) || (ts.isCallExpression(n) && n.arguments.some(of))) at = n;
       if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) {
         const by = modules.get(n.text);
         const member = by && ts.isPropertyAccessExpression(n.parent) ? n.parent : undefined;
-        if (by && (!member || (by.has(member.name.text) && !isCalled(member)))) ok = false;
-        if (locals.has(n.text) && !isCalled(n)) ok = false;
+        if (by && (!member || (by.has(member.name.text) && !isCalled(member)))) at ??= n;
+        if (locals.has(n.text) && !isCalled(n)) at ??= n;
       }
-      if (ok) ts.forEachChild(n, visit);
+      if (!at) ts.forEachChild(n, visit);
     };
     visit(sf);
-    return ok;
-  });
+    if (at) return at;
+  }
+  return undefined;
 }

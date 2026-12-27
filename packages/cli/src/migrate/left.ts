@@ -6,9 +6,11 @@
 // Nothing is asked of what waits for that Promise: a function that awaits it, returns it, or has it in a `Promise.all` or in a
 // name that it awaits on some way out, stays async for that already. In one that becomes synchronous nothing can wait.
 //
+// Where it is not known whether it is such a call, it converts, with an item for review (`unwatched`, #898).
+//
 // What holds the `ctx` is read from where the value comes (`holds`); a type only says what cannot: a text, a document.
 import ts from "typescript";
-import { type Analysis, type FnNode, forEachDirect, isFnNode, norm, outerOf, paramsOf, skipOuter } from "./analyze.ts";
+import { type Analysis, type FnNode, forEachDirect, isFnNode, norm, outerOf, paramsOf, skipOuter, writeOf } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { fnOf } from "./held.ts";
 import type { Database } from "./touches.ts";
@@ -16,6 +18,14 @@ import type { Database } from "./touches.ts";
 /** What Ember has on a ctx, and refuses when its function has ended. */
 const PARTS = new Set(["db", "innerDb", "auth", "storage", "scheduler", "runQuery", "runMutation", "runAction", "vectorSearch", "meta"]);
 const ANY = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+/** `isOpen && note(ctx);`: what comes last is what is run. */
+const LAST = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.CommaToken]);
+
+/** `x.catch(…)` of `x`. */
+const settled = (x: ts.Node): ts.CallExpression | undefined => {
+  const p = x.parent;
+  return ts.isPropertyAccessExpression(p) && p.expression === x && /^(then|catch|finally)$/.test(p.name.text) && ts.isCallExpression(p.parent) && p.parent.expression === p ? p.parent : undefined;
+};
 
 export class LeftUnderWay {
   private readonly known = new Map<ts.Node, boolean>();
@@ -25,7 +35,10 @@ export class LeftUnderWay {
   /** Parameters that have the ctx, whatever their type says: those of a function that is asked for a call of it (`within`). */
   private readonly given: ReadonlySet<ts.Node>;
   private readonly depth: number;
-  constructor(a: Analysis, db: Database, given: ReadonlySet<ts.Node> = new Set(), depth = 0) {
+  /** Whether what is put in an object once it was made counts too: `box.ctx = ctx` (for `unwatched`). */
+  private readonly followsPuts: boolean;
+  constructor(a: Analysis, db: Database, given: ReadonlySet<ts.Node> = new Set(), depth = 0, followsPuts = false) {
+    this.followsPuts = followsPuts;
     this.a = a;
     this.db = db;
     this.given = given;
@@ -45,6 +58,23 @@ export class LeftUnderWay {
     const by = has && !each && !this.isPromise(n) ? this.within(n) : undefined;
     if (!has || (!each && !by && !this.isPromise(n))) return undefined;
     return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : by === n ? "may run a function that is not seen, and has" : by ? `starts \`${norm(by, 60)}\` (${a.where(by)}) with` : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
+  }
+  /**
+   * Of a call that `why` says nothing of: whether it may be such a one all the same, and nothing looks at what it gives. Its type is `any`, or the
+   * object that it is given had the ctx put in it later. What is wrong with it is not known, so this is for review: the sentence after the function's name.
+   */
+  unwatched(n: ts.CallExpression | ts.NewExpression): string | undefined {
+    let x = outerOf(n);
+    // (`note(box).catch(() => {})`: the item is about `note(box)`.)
+    for (let y = settled(x); y; y = settled(x)) x = outerOf(y);
+    const of = ts.isPropertyAccessExpression(n.expression) ? skipOuter(n.expression.expression) : undefined;
+    if (of && ts.isCallExpression(of) && settled(outerOf(of)) === n && this.unwatched(of)) return undefined;
+    for (let p = x.parent; ts.isVoidExpression(p) || (ts.isBinaryExpression(p) && LAST.has(p.operatorToken.kind) && p.right === x) || (ts.isConditionalExpression(p) && p.condition !== x); p = x.parent) x = outerOf(p);
+    if (!ts.isExpressionStatement(x.parent)) return undefined;
+    const isUnknown = this.a.classify(n).k === "unknown";
+    if ((!isUnknown && !this.isPromise(n)) || ![...(n.arguments ?? []), ...this.on(n)].some((y) => this.isGiven(y))) return undefined;
+    const what = isUnknown ? "nothing says what it gives, and nothing looks at it" : "nothing waits for the Promise that it gives";
+    return `\`${norm(n, 60)}\` may have the \`ctx\`, and ${what}. If it goes on by itself, Convex may still store what it writes. In Ember the \`ctx\` works only until this function ends: what comes after the first wait of that call is refused, and what it would write is lost, with an unhandled \`AsyncHandler\` error in the log and nothing else. Await it${isUnknown ? " (and give it a type, so that the codemod can follow it)" : ""}, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
   }
   /** (What stays as it was, and gives by its type no Promise, has none to leave: `wrap(ctx.db)`.) */
   private isPromise(n: ts.CallExpression | ts.NewExpression): boolean {
@@ -165,7 +195,18 @@ export class LeftUnderWay {
     if (ts.isParameter(v)) return this.db.mayHold(a.checker.getTypeAtLocation(x), x, 2, this.given.has(v));
     if (!ts.isVariableDeclaration(v)) return false;
     const of = ts.isVariableDeclarationList(v.parent) && ts.isForOfStatement(v.parent.parent) ? [v.parent.parent.expression] : (a.held.assigned(v) ?? (v.initializer ? [v.initializer] : []));
-    return of.some((y) => this.holds(y));
+    return of.some((y) => this.holds(y)) || (this.followsPuts && ts.isIdentifier(v.name) && a.refsOf(v).some((r) => this.puts(r)));
+  }
+  /** `box.ctx = ctx`, `box.all.push(ctx)`, `Object.assign(box, { ctx })`: `r` is `box`. */
+  private puts(r: ts.Node): boolean {
+    const own = outerOf(r);
+    let x = own;
+    while ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) && x.parent.expression === x) x = outerOf(x.parent);
+    const p = x.parent;
+    if (ts.isBinaryExpression(p)) return x !== own && p.left === x && writeOf(x as ts.Expression) !== undefined && this.holds(p.right);
+    if (!ts.isCallExpression(p)) return false;
+    if (p.expression !== x) return x === own && p.arguments[0] === own && p.expression.getText() === "Object.assign" && p.arguments.slice(1).some((y) => this.isGiven(y));
+    return ts.isPropertyAccessExpression(x) && /^(push|unshift|add|set)$/.test(x.name.text) && p.arguments.some((y) => this.isGiven(y));
   }
   /** Whether a function uses, from outside of it, what holds the ctx. */
   private captures(f: FnNode): boolean {
