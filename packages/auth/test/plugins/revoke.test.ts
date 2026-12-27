@@ -61,8 +61,30 @@ it("a session revoked while its token is checked opens no socket; one that signe
   }
 });
 
+/** The app has `hourAuth` until the end of the test. */
+const useHourAuth = (tokenTtl = hourAuth.tokenTtl) => Object.assign(appAuth, { fetch: hourAuth.fetch, verify: hourAuth.verify, renews: hourAuth.renews, tokenTtl, admin: hourAuth.admin });
+/** `app:whoami` over HTTP, as the bearer of `token`. */
+async function whoami(shard: string, token: string) {
+  const r = await SELF.fetch(`${ORIGIN}/api/query`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ fn: "app:whoami", args: {}, shard }) });
+  return { status: r.status, who: ((await r.json()) as { value?: { subject: string } | null }).value?.subject ?? null };
+}
+
+it("a value of the cookie cache, shown as a token, ends with its session: over HTTP, on a socket, and long after the revocation is forgotten", async () => {
+  // Its JWTs are of 5 minutes as far as the shard knows: the revocation is remembered for 10, and the value is good for an hour.
+  useHourAuth(() => 300);
+  const shard = `org:r${rnd()}`;
+  const { c, user } = await signedUp("cached");
+  const cached = c.jar.get("plug-hour.session_data")!;
+  const everyWay = async (token: string) => [await whoami(shard, token), await runsAs(shard, token, "hello"), await runsAs(shard, token, "upgrade")];
+  expect(await everyWay(cached)).toEqual([{ status: 200, who: user.id }, user.id, user.id]);
+  expect(await signOutEverywhere(user.id, shard)).toMatchObject({ ok: true, value: { revoked: 1 } });
+  expect(await everyWay(cached)).toEqual([{ status: 401, who: null }, null, 401]);
+  vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 11 * 60_000 });
+  expect(await everyWay(cached)).toEqual([{ status: 401, who: null }, null, 401]);
+});
+
 it("a JWT of an hour stays refused after `auth/revoke` until it ends", async () => {
-  Object.assign(appAuth, { fetch: hourAuth.fetch, verify: hourAuth.verify, renews: hourAuth.renews, tokenTtl: hourAuth.tokenTtl, admin: hourAuth.admin });
+  useHourAuth();
   const shard = `org:r${rnd()}`;
   const { c, user } = await signedUp("hour");
   const jwt = await jwtOf(c);

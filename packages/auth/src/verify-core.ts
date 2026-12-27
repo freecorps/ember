@@ -2,8 +2,9 @@
  * `verify(token)` for the Ember Worker (PLAN §9):
  *   (a) short-lived JWT (jwt plugin, EdDSA) verified locally against a cached JWKS
  *       (embedded at deploy + refreshed on unknown `kid` / TTL);
- *   (b) signed cookie-cache value (`<project>.session_data`) verified locally with the secret (never with `ember.claims`:
- *       the cache has none of them, so (c));
+ *   (b) signed cookie-cache value (`<project>.session_data`) in a request's cookies, verified locally with the secret (never
+ *       with `ember.claims`: the cache has none of them, so (c)). Shown as a token it only says which session it is, and (c)
+ *       answers: it does not say when the session was last seen, which a shard's revocation would have to know;
  *   (c) opaque session token → authoritative lookup in the Auth DO (or the identity project).
  * `sensitive` forces (c) for every token kind, so a revoked session is rejected immediately.
  *
@@ -447,10 +448,10 @@ export function createVerifier(cfg: VerifierConfig) {
     return null;
   }
 
-  async function fromCookieCache(headers: Headers, secure: boolean | "both", sensitive: boolean): Promise<VerifyResult | null | undefined> {
+  async function fromCookieCache(headers: Headers, secure: boolean | "both", ask: boolean, sensitive: boolean): Promise<VerifyResult | null | undefined> {
     const p = await cookieCachePayload(headers, secure);
     if (!p) return undefined;
-    if (sensitive || cfg.appClaims) return fromSession({ sessionId: p.session.id }, sensitive, p.user.id);
+    if (ask || sensitive || cfg.appClaims) return fromSession({ sessionId: p.session.id }, sensitive, p.user.id);
     const org = p.session.activeOrganizationId;
     return {
       identity: sessionIdentity(
@@ -505,7 +506,7 @@ export function createVerifier(cfg: VerifierConfig) {
     if (kind === "cookie-cache") {
       if (!cfg.cookie) return null;
       const headers = new Headers({ cookie: `${cfg.cookie.prefix}.session_data=${token}` });
-      return (await fromCookieCache(headers, false, sensitive)) ?? null;
+      return (await fromCookieCache(headers, false, true, sensitive)) ?? null;
     }
     const { renewal } = o;
     if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
@@ -530,7 +531,7 @@ export function createVerifier(cfg: VerifierConfig) {
     if (cookie.includes(name) && !(cfg.appClaims && hasToken)) {
       const secure = cookie.includes(`__Secure-${name}`);
       const plain = cookie.split(";").some((c) => c.trimStart().startsWith(name));
-      const cached = await fromCookieCache(request.headers, secure && plain ? "both" : secure, sensitive);
+      const cached = await fromCookieCache(request.headers, secure && plain ? "both" : secure, false, sensitive);
       if (cached !== undefined) return cached;
     }
     if (!hasToken) return null;

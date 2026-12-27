@@ -60,8 +60,8 @@ const part = (x: object) => btoa(JSON.stringify(x)).replaceAll("=", "");
 const JWT = `${part({ alg: "none" })}.${part({ sub: "eve" })}.c2ln`;
 type Match = { subject: string } | { claim: string; value: string };
 const revoke = (shard: string, match: Match = { subject: "eve" }, opts?: { forMs?: number }) => (shardStub(shard) as unknown as Shard).revokeSockets(shard, match, opts);
-/** Questions after the first: of the live session, by whose token it was, and no use of an API key. */
-const AGAIN = expect.objectContaining({ sensitive: true, renewal: { subject: "eve", sid: "s1", used: false } });
+/** Questions after the first: of the live session, by whose token it was, no use of an API key, and for the same client. */
+const AGAIN = expect.objectContaining({ client: "203.0.113.7", sensitive: true, renewal: { subject: "eve", sid: "s1", used: false } });
 
 async function writes(c: Client): Promise<unknown> {
   const mid = `m${++n}`;
@@ -73,18 +73,20 @@ const wrote = (shard: string) => runInDurableObject(shardStub(shard), (_i: Shard
 const sockets = (shard: string) => runInDurableObject(shardStub(shard), (_i: Shard, st) => st.getWebSockets().length);
 
 type Outcome = { refused: ServerMessage | number } | { client: Client } | { closed: number };
+/** The client's address, as Cloudflare gives it. */
+const from = { "cf-connecting-ip": "203.0.113.7" };
 /** Shows `token` each of the three ways, as `hello`, `auth` or the upgrade itself. */
 const ways: Record<string, (shard: string, token: string) => Promise<Outcome>> = {
   async hello(shard, token) {
-    return shown(await connect(shard), { t: "hello", clientId: "c1", protocol: 1, token });
+    return shown(await connect(shard, { headers: from }), { t: "hello", clientId: "c1", protocol: 1, token });
   },
   async auth(shard, token) {
-    const c = await connect(shard);
+    const c = await connect(shard, { headers: from });
     await hello(c, "c1");
     return shown(c, { t: "auth", token });
   },
   async upgrade(shard, token) {
-    const r = await SELF.fetch(`http://ember/ws?shard=${shard}&token=${token}`, { headers: { Upgrade: "websocket" } });
+    const r = await SELF.fetch(`http://ember/ws?shard=${shard}&token=${token}`, { headers: { ...from, Upgrade: "websocket" } });
     if (!r.webSocket) return { refused: r.status };
     const c = await adopt(r.webSocket);
     await hello(c, "c1");
@@ -189,11 +191,30 @@ describe.each(["hello", "auth", "upgrade"])("a revocation while the token of %s 
     }
   });
 
-  it("a JWT that says when it was issued is asked about once, and refused", async () => {
+  for (const [what, token, iat] of [["a JWT that says when it was issued", JWT, true], ["a JWT that does not", JWT, false], ["another token that does", SESSION, true]] as const) {
+    for (const opts of [undefined, { forMs: 0 }]) {
+      // An upgrade's token was checked by the Worker, which nobody told: with nothing remembered, what says when it was issued comes in by it.
+      const comesIn = way === "upgrade" && iat && opts !== undefined;
+      it(`${what} is asked about once, and ${comesIn ? "let in" : "refused"} (${opts ? "forMs: 0" : "remembered"})`, async () => {
+        const shard = newShard();
+        answers = [{ says: { ...eve(), ...(iat ? { iat: nowS() - 60 } : {}) }, then: () => revoke(shard, undefined, opts) }];
+        const out = await show(shard, token);
+        if (comesIn) await letIn(out);
+        else expect(out).toEqual(refusal(way));
+        expect(asked.length).toBe(1);
+      });
+    }
+  }
+
+  it("a JWT that does not say when it was issued is refused while a revocation of its user is remembered, and no longer", async () => {
     const shard = newShard();
-    answers = [{ says: { ...eve(), iat: nowS() - 60 }, then: () => revoke(shard) }];
+    answers = [{ says: eve() }];
+    await revoke(shard);
     expect(await show(shard, JWT)).toEqual(refusal(way));
     expect(asked.length).toBe(1);
+    await revoke(shard, undefined, { forMs: 1 });
+    await new Promise((r) => setTimeout(r, 5));
+    await letIn(await show(shard, JWT));
   });
 
   it("nothing is asked twice without a revocation, nor for another user's", async () => {
@@ -230,6 +251,23 @@ it("a socket refused so stays without the user after an eviction", async () => {
   c.close();
 });
 
+it("a revocation that is not remembered counts for an upgrade for a minute", async () => {
+  const shard = newShard();
+  await revoke(shard, undefined, { forMs: 0 });
+  const start = Date.now();
+  try {
+    for (const [s, questions] of [[55, 2], [65, 1]] as const) {
+      vi.useFakeTimers({ toFake: ["Date"], now: start + s * 1000 });
+      asked = [];
+      answers = [{ says: eve() }];
+      await letIn(await ways.upgrade!(shard, SESSION));
+      expect([s, asked.length]).toEqual([s, questions]);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("claims outside ASCII reach the shard whole with an upgrade", async () => {
   for (const name of ["João", "Łukasz", "漢字"]) {
     const shard = newShard();
@@ -254,6 +292,7 @@ describe("how long a revocation is remembered", () => {
       ["a week", () => WEEK, DAY],
       ["no limit known", () => null, DAY],
       ["a hook that fails to say", () => { throw new Error("injected"); }, DAY],
+      ["one that never says", () => new Promise<number>(() => {}), DAY],
     ] as const) {
       const shard = newShard();
       if (ttl) hook.tokenTtl = ttl;

@@ -1112,17 +1112,19 @@ const REVOKE_MAX_MS = 24 * HOUR;
 const REVOKE_MARGIN_MS = 60_000;
 /** How long an upgrade may take from the Worker's check of its token to the shard: a revocation that is not remembered counts for it that long. */
 const UPGRADE_MS = 60_000;
+/** How long the hook has to say how long a token lives (`tokenTtl`): the sockets are cut after it. */
+const TOKEN_TTL_WAIT_MS = 2_000;
 /** How often a token is asked about before its socket is refused, because each answer was overtaken by a revocation. */
 const TOKEN_ASKS = 3;
 
 /**
  * How long a revocation is remembered when the call does not say: as long as a token issued before it can live
  * (`EmberAuthHook.tokenTtl`), so none is good again before it ends, and 10 minutes at least. A hook that knows no limit, or
- * fails to say, gets the longest there is; one without `tokenTtl` (`remoteAuth`, an app's own) the 10 minutes.
+ * fails to say in time, gets the longest there is; one without `tokenTtl` (`remoteAuth`, an app's own) the 10 minutes.
  */
 export async function revokeMsOf(hook: { tokenTtl?(): number | null | Promise<number | null> } | null | undefined): Promise<number> {
   if (!hook?.tokenTtl) return REVOKE_MS;
-  const ttl = await (async () => hook.tokenTtl!())().catch(() => null);
+  const ttl = await within((async () => hook.tokenTtl!())().catch(() => null), TOKEN_TTL_WAIT_MS);
   return typeof ttl === "number" && Number.isFinite(ttl) ? Math.min(REVOKE_MAX_MS, Math.max(REVOKE_MS, ttl * 1000 + REVOKE_MARGIN_MS)) : REVOKE_MAX_MS;
 }
 
@@ -8252,7 +8254,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const from = ip && ip.length <= 64 ? ip : undefined;
     // The Worker verified the token, but this shard was told its session ended (`revokeSockets`).
     let revoked = this.isRevoked(identity);
-    if (identity && !revoked && this.mayPredate(identity, token, this.unremembered)) {
+    if (identity && !revoked && this.mayPredate(identity, this.unremembered)) {
       // It may have verified it before that, and the identity does not say: asked again here.
       const now = token === undefined ? null : await this.verifyToken(token, from, identity);
       if (now?.unavailable) return new Response("the token could not be checked: retry", { status: 503, headers: { "retry-after": "1" } });
@@ -8847,11 +8849,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    *
    * An answer may be from before a revocation that came while it was on its way, and one without `iat` (a session token)
    * does not say. The hook is then asked again, of the live session: that answer is from after it, so a session that
-   * ended is refused and a new sign-in is not. `said`: the Worker's answer, asked about again at once.
+   * ended is refused and a new sign-in is not. A JWT is refused instead: it says the same however often it is asked about.
+   * `said`: the Worker's answer, asked about again at once.
    */
   private async verifyToken(token: string, client: string | undefined, said?: Identity): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
+    const jwt = unverifiedJwtPayload(token) !== null;
+    if (said && jwt) return { identity: null, revoked: true };
     const ask = (opts: Partial<EmberAuthVerifyOptions>) => (async () => hook.verify(token, { waitUntil: this.waitUntil, ...(client ? { client } : {}), ...opts }))();
     try {
       for (let asks = said ? 1 : 0, last = said; asks < TOKEN_ASKS; asks++) {
@@ -8872,9 +8877,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (!identity || isExpired(identity)) return { identity: null, revoked: last !== undefined };
         if (this.isRevoked(identity)) return { identity: null, revoked: true };
         const came = meanwhile.some((m) => revokeMatches(m, identity));
-        if (!came && (last || !this.mayPredate(identity, token))) return { identity, revoked: false };
-        // A token that says when it was issued, and a JWT, answer the same however often they are asked about.
-        if (issuedAt(identity) !== null || unverifiedJwtPayload(token)) return { identity: null, revoked: true };
+        if (!came && (last || !this.mayPredate(identity))) return { identity, revoked: false };
+        if (jwt || issuedAt(identity) !== null) return { identity: null, revoked: true };
         last = identity;
       }
       return { identity: null, revoked: true };
@@ -9400,7 +9404,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * The revocations of the last minute that are not remembered (`forMs: 0`), for an upgrade whose token the Worker checked before one
-   * of them. In memory: they are of now, and an object that was just called is not evicted.
+   * of them. In memory only: an object that starts again in between has forgotten them, and goes by the Worker's answer.
    */
   private unremembered: Array<{ match: RevokeMatch; until: number }> = [];
 
@@ -9430,11 +9434,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * Whether what was said of `token` may be from before a revocation of its whole user, or before one of `others`, which
-   * the identity cannot tell: it has no `iat`. Never of a JWT, about which nothing new would be said.
+   * Whether what was said of a token may be from before a revocation of its whole user, or before one of `others`, which
+   * the identity cannot tell: it has no `iat`.
    */
-  private mayPredate(identity: Identity, token: string | undefined, others: ReadonlyArray<{ match: RevokeMatch; until: number }> = []): boolean {
-    if (issuedAt(identity) !== null || (token !== undefined && unverifiedJwtPayload(token))) return false;
+  private mayPredate(identity: Identity, others: ReadonlyArray<{ match: RevokeMatch; until: number }> = []): boolean {
+    if (issuedAt(identity) !== null) return false;
     const now = Date.now();
     const reaches = (r: { match: RevokeMatch; until: number }) => r.until > now && revokeMatches(r.match, identity);
     return this.remembered().some(reaches) || others.some(reaches);

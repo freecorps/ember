@@ -313,8 +313,8 @@ export const hanging = new Set<string>();
 /** #235: the commands' sender, with short waits (`commands.test.ts`). */
 export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };
 
-/** An app whose JWTs live for an hour (`revoke.test.ts`). */
-export const hourAuth = emberAuth({ baseURL: ORIGIN, emailAndPassword: { enabled: true }, ember: { jwtTtl: "1h" } }, { project: "plug-hour", binding: "AUTH_HOUR" });
+/** An app whose JWTs and cookie cache live for an hour (`revoke.test.ts`). */
+export const hourAuth = emberAuth({ baseURL: ORIGIN, emailAndPassword: { enabled: true }, ember: { jwtTtl: "1h", cookieCacheMaxAge: 3_600 } }, { project: "plug-hour", binding: "AUTH_HOUR" });
 export const HourAuth = hourAuth.Auth;
 
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
