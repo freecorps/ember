@@ -42,6 +42,7 @@ export function fakeAsyncStorage() {
     getItem: async (k) => map.get(k) ?? null,
     setItem: async (k, v) => void map.set(k, v),
     removeItem: async (k) => void map.delete(k),
+    getAllKeys: async () => [...map.keys()],
   };
   return api;
 }

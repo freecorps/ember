@@ -23,7 +23,7 @@ describe("AsyncStoragePendingStorage", () => {
       s1.put({ mid: "m2", shard: "global:main", fn: "messages:send", args: { body: "hi" }, createdAt: 2 }),
     ]);
     await s1.remove("m2");
-    expect([...as.map.keys()].sort()).toEqual(["app:clientId", "app:pending"]);
+    expect([...as.map.keys()].sort()).toEqual(["app:clientId", "app:pending:m1"]);
 
     const s2 = new AsyncStoragePendingStorage(as, "app");
     expect(await s2.getClientId()).toBe("c1");

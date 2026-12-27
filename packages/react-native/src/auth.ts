@@ -49,7 +49,8 @@ export interface AuthUser {
 }
 
 export type AuthState =
-  | { status: "loading"; user: null }
+  /** `error`: the store with the session could not be read. It is read again; signing in or out ends it too. */
+  | { status: "loading"; user: null; error?: Error }
   | { status: "signedOut"; user: null }
   /** `user` is null until the first `getSession()` after a restart answers. */
   | { status: "signedIn"; user: AuthUser | null };
@@ -187,6 +188,8 @@ export class EmberAuthClient {
   private readonly now: () => number;
   private readonly margin: number;
   private sessionToken: string | null = null;
+  /** Whose session it is was read from the store, or a sign-in or sign-out said it: a read still on its way is void. */
+  private decided = false;
   /** `end`: when it ends on this device's clock, which may be wrong (`tokenEnd`). */
   private jwt: { token: string; end: number | null } | null = null;
   /** Requests numbered as sent, and the number of the one whose JWT is cached: an older answer never replaces a newer one. */
@@ -228,27 +231,43 @@ export class EmberAuthClient {
     const mode = opts.grantHeader ?? "same-origin";
     this.grantHeaderOff = !this.grants || mode === "never" || (mode === "same-origin" && web && page !== new URL(url).origin);
     this.grantHeaderFallback = web;
-    this.loaded = this.load();
+    this.loaded = this.read().catch(() => this.readLater(250));
   }
 
-  private async load(): Promise<void> {
-    let t: string | null = null;
+  /** The stored session. A store that fails says nothing of it: rejects, and the state stays `loading`. */
+  private async read(): Promise<void> {
+    let t: string | null;
     try {
       t = await this.store.get();
-    } catch {
-      t = null;
+    } catch (e) {
+      const error = e instanceof Error ? e : new Error(String(e));
+      if (!this.decided) this.setState({ status: "loading", user: null, error });
+      throw error;
     }
+    const grant = t && this.grants ? await this.grants.get().catch(() => null) : null;
+    if (this.decided) return;
+    this.decided = true;
     this.sessionToken = t;
-    if (t && this.grants) {
-      this.grant = await this.grants.get().catch(() => null);
-      if (this.grant) this.grantSeen = true;
-    }
+    this.grant = grant;
+    if (grant) this.grantSeen = true;
     this.setState(t ? { status: "signedIn", user: null } : { status: "signedOut", user: null });
     // In flight before `ready()` resolves: a `fetchToken()` made meanwhile waits for it (and its `set-auth-jwt`).
     if (t && this.opts.validateOnLoad !== false) void this.sharedSession(t).catch(() => undefined);
   }
 
-  /** Resolves once the stored session token was read. */
+  private readLater(ms: number): void {
+    setTimeout(() => {
+      if (!this.decided) void this.read().catch(() => this.readLater(Math.min(ms * 2, 30_000)));
+    }, ms);
+  }
+
+  /** Once it is known whether there is a session; rejects while the store fails. */
+  private async known(): Promise<void> {
+    await this.loaded;
+    if (!this.decided) await this.read();
+  }
+
+  /** Resolves once the stored session token was read (a store that fails is read again: `loading` until then). */
   ready(): Promise<void> {
     return this.loaded;
   }
@@ -272,7 +291,8 @@ export class EmberAuthClient {
   }
 
   private setState(s: AuthState): void {
-    if (s.status === this.state.status && s.user === this.state.user) return;
+    const error = (x: AuthState) => (x.status === "loading" ? x.error?.message : undefined);
+    if (s.status === this.state.status && s.user === this.state.user && error(s) === error(this.state)) return;
     this.state = s;
     for (const l of [...this.listeners]) l();
   }
@@ -280,6 +300,8 @@ export class EmberAuthClient {
   /** `jwt`: the new session's first JWT, installed before anyone is told (a listener's `fetchToken()` finds it). */
   private async setSession(token: string | null, user: AuthUser | null, jwt?: string): Promise<void> {
     const changed = token !== this.sessionToken;
+    const { decided } = this;
+    this.decided = true;
     this.sessionToken = token;
     this.jwt = null;
     this.jwtInFlight = null;
@@ -289,8 +311,19 @@ export class EmberAuthClient {
       this.grant = null;
       void this.grants?.clear().catch(() => undefined);
     }
-    if (token) await this.store.set(token);
-    else await this.store.clear().catch(() => undefined);
+    if (token) {
+      try {
+        await this.store.set(token);
+      } catch (e) {
+        // Not signed in, and the session before is not known any better: it is read again.
+        if (!decided && this.sessionToken === token) {
+          this.sessionToken = null;
+          this.decided = false;
+          this.readLater(250);
+        }
+        throw e;
+      }
+    } else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
     if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = this.arrived(jwt);
     this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null });
@@ -310,7 +343,8 @@ export class EmberAuthClient {
 
   /** `request`, plus `resetHere`: this answer carried the reset (an empty `set-auth-grant`) it applied. */
   private async exchange<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean }): Promise<{ status: number; data: T; headers: Headers; resetHere: boolean; seq: number }> {
-    await this.loaded;
+    // (A sign-in needs no stored session.)
+    await this.known().catch(() => undefined);
     const seq = ++this.jwtSeq;
     const method = init.method ?? (init.body === undefined ? "GET" : "POST");
     const headers: Record<string, string> = { accept: "application/json" };
@@ -473,7 +507,7 @@ export class EmberAuthClient {
 
   /** Revokes the session on the server (best effort) and forgets it locally. */
   async signOut(): Promise<void> {
-    await this.loaded;
+    await this.known().catch(() => undefined);
     if (this.sessionToken) await this.request("/sign-out", { body: {} }).catch(() => undefined);
     await this.setSession(null, null);
   }
@@ -483,7 +517,7 @@ export class EmberAuthClient {
    * one is in flight for the same session share it.
    */
   async getSession(): Promise<{ user: AuthUser; session: Record<string, unknown> } | null> {
-    await this.loaded;
+    await this.known();
     if (!this.sessionToken) return null;
     return this.sharedSession(this.sessionToken);
   }
@@ -517,17 +551,18 @@ export class EmberAuthClient {
 
   /** The stored session token (opaque). Prefer `fetchToken()` for Ember calls. */
   async getSessionToken(): Promise<string | null> {
-    await this.loaded;
+    await this.known();
     return this.sessionToken;
   }
 
   /**
-   * A short-lived JWT for Ember (`new EmberClient({ auth: authClient.fetchToken })`), or null when signed out.
+   * A short-lived JWT for Ember (`new EmberClient({ auth: authClient.fetchToken })`), or null when signed out. It rejects
+   * when that is not known (the store cannot be read).
    * Concurrent calls share one request. `{ fresh: true }` (what `EmberClient` asks after a `revoked` refusal) skips the
    * cache and a plain mint in flight, and makes the Auth DO mint it (`x-ember-grant: none`, once a grant was received).
    */
   fetchToken = async (opts?: { fresh?: boolean }): Promise<string | null> => {
-    await this.loaded;
+    await this.known();
     if (!this.sessionToken) return null;
     const wantFresh = opts?.fresh === true;
     const cached = () => (!wantFresh && this.jwt && this.jwt.end !== null && this.jwt.end - this.margin > this.now() ? this.jwt.token : null);
@@ -590,6 +625,7 @@ const bindings = new WeakMap<object, Map<EmberAuthClient, { count: number; off: 
  * Keeps `client`'s token source in step with `auth`: on sign-in/sign-out the client re-authenticates its open
  * sockets in place (`{t:"auth"}`) and its queries re-run under the new identity. `initial: true` also installs the
  * fetcher now (for a client created without `auth: authClient.fetchToken`). Returns an unsubscribe function.
+ * Signed out, it is `setAuth(undefined)`: the snapshot cache is emptied too.
  * The same pair bound more than once (`createEmberClient({ auth })` and `useEmberAuthToken`) calls `setAuth` once
  * per change; the listener goes with the last unsubscribe.
  */
@@ -600,7 +636,7 @@ export function bindEmberAuth(client: Pick<EmberClient, "setAuth">, auth: EmberA
   const map = byAuth;
   let b = map.get(auth);
   if (b) b.count++;
-  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => client.setAuth(auth.fetchToken)) }));
+  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken)) }));
   const mine = b;
   let done = false;
   return () => {
