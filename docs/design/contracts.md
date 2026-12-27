@@ -2788,7 +2788,7 @@ export default defineApp().use(e2eeComponent, { config: { directoryMode, allowUs
 // relay secret: `wrangler secret put EMBER_KT_WITNESS_SECRET` (name in kt.witnessSecretEnv), same on the witness
 // ember/kt.ts (app code): proofs via query, on each log's shard
 export const orgProof = query({ shard: { org: fromAuth("org") }, args: { fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktOrgProof(ctx, a) });
-export const userProof = query({ shard: "global:main", args: { userId: v.string(), fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktUserProof(ctx, a.userId, a) }); // `replicated` only
+export const userProof = query({ shard: "global", args: { userId: v.string(), fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktUserProof(ctx, a.userId, a) }); // `replicated` only
 export const userProofSharded = query({ shard: { e2ee_dir: "userId" }, args: { userId: v.string(), fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktUserProof(ctx, a.userId, a) }); // `sharded`
 // client
 const r = await verifyOrgWithKt(links, { orgId, pin }, { bundle, logId: orgLogId(orgId), ktPin, witness: httpWitness(url), verificationMode });
