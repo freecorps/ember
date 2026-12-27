@@ -579,10 +579,8 @@ export function sameDueFields(b: Pick<DueBinding, "dueFields">, before: Doc, aft
 
 /** Key equality of two field values (the index's own encoding decides, so `-0`/`+0` and every `NaN` compare as it does). */
 function sameValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (typeof a !== typeof b) return false;
-  if (typeof a === "number") return Number.isNaN(a) && Number.isNaN(b as number);
-  if (typeof a !== "object" || a === null || b === null) return false;
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   const x = rangeFor([a]).lo;
   const y = rangeFor([b]).lo;
   return compareBytes(x, y) === 0;
