@@ -72,6 +72,8 @@ export const ember = {
    * `getSessionFromCtx(ctx)` and Better Auth's defaults, cookie cache included). Counts the reads that found one.
    */
   readSession: false,
+  /** Told of every endpoint that ran, over HTTP or by a server-side call, and of the session it had (`ended-session.test.ts`). */
+  seen: undefined as ((path: string, session: unknown) => void) | undefined,
   sessionReads: 0,
   /** `ember.claims`' `tier` of a user, and the error it throws while set (#651, `claims.test.ts`). */
   tiers: new Map<string, string>(),
@@ -135,6 +137,7 @@ export default defineAuth((env) => ({
       if (ember.readSession && (await getSessionFromCtx(ctx))) ember.sessionReads++;
     }),
     after: createAuthMiddleware(async (ctx) => {
+      ember.seen?.(ctx.path, ctx.context.session);
       if (!ctx.path?.startsWith("/scim/v2/Users") || ember.deprovisioned.length === 0) return;
       for (const subject of ember.deprovisioned.splice(0)) await ember.revoke?.({ subject });
     }),

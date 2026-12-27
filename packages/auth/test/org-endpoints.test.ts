@@ -88,14 +88,14 @@ async function handled<R>(fn: () => Promise<R>): Promise<{ r: R; shards: number[
 const orgCookie = (u: User | Client) => ("c" in u ? u.c : u).jar.get("acme.auth_org");
 /**
  * A bearer client that keeps its route cookies (`auth_org`) but has no cookie cache: Better Auth reads its session's
- * row on its home, as the active-org check does (a browser's cookie cache answers both without a call).
+ * row on its home, as the active-org check does, and as both do for a browser (its cookie cache is not read here).
  */
 function cli(u: User, org?: string) {
   const c = new Client();
   if (org) c.jar.set("acme.auth_org", org);
   const req = async (path: string, body?: unknown) => {
     const r = await c.req(`/api/auth${path}`, { headers: bearer(u), ...(body !== undefined ? { body } : {}) });
-    // Only the route cookie is kept: a cookie cache the answer set would be read before the session's row.
+    // Only the route cookie is kept.
     for (const k of [...c.jar.keys()]) if (k !== "acme.auth_org") c.jar.delete(k);
     return r;
   };
@@ -103,7 +103,7 @@ function cli(u: User, org?: string) {
 }
 
 describe("the auth_org cookie and the active-org check (§3.1 step 4.3, §6.9 'active org')", () => {
-  it("set by the accept and set-active; the cookie's shard serves with no redirect, the session's home redirects once without it, and the check costs no call", async () => {
+  it("set by the accept and set-active; the cookie's shard serves with no redirect, the session's home redirects once without it, and the check costs no call of its own", async () => {
     // A owns X (on 1); B (homed on 2) accepts its invitation: X becomes B's active organization.
     const A = await user(1);
     const X = await orgOf(A);
@@ -118,22 +118,20 @@ describe("the auth_org cookie and the active-org check (§3.1 step 4.3, §6.9 'a
     const set = await handled(() => browser(B, "/organization/set-active", { organizationId: X.id }));
     expect([set.r.status, set.shards]).toEqual([200, [2]]);
     expect(orgCookie(B)).toMatch(/^1\./);
-    // With the cookie: shard 1 checks the cookie cache, as Better Auth reads it, and serves: no call to B's home.
+    // With the cookie: shard 1 checks B's session row on 2, and Better Auth's own read of it is answered by the check's
+    // (`remember`): the same 2 calls as without any check (the session and its user), whatever its cookie cache says.
+    // Seeded (the check's reads not kept): 4, caught here.
+    const once = [[2, "remote"], [2, "remote"]];
     const full = await handled(() => browser(B, "/organization/get-full-organization"));
     expect(full.r.status, full.r.text).toBe(200);
     expect(full.r.json.id).toBe(X.id);
     expect(full.shards).toEqual([1]);
-    expect(full.remotes).toEqual([]);
-    // A client without a cookie cache: the check reads B's session row on 2, and Better Auth's own read of it is
-    // answered by the check's (`remember`): the same 2 calls as without any check (the session and its user).
+    expect(full.remotes).toEqual(once);
+    // A client without a cookie cache: the same.
     const rows = await handled(() => cli(B, orgCookie(B)).call("/organization/get-full-organization"));
     expect(rows.r.json).toEqual(full.r.json);
     expect(rows.shards).toEqual([1]);
-    // Seeded (the check's reads not kept): 4, caught here.
-    expect(rows.remotes).toEqual([
-      [2, "remote"],
-      [2, "remote"],
-    ]);
+    expect(rows.remotes).toEqual(once);
     // A bearer client (no cookie jar): its home checks, one redirect to 1, the same body (§3.2: +1 call).
     const viaHome = await handled(() => asBearer(B, "/organization/get-full-organization"));
     expect(viaHome.r.status).toBe(200);

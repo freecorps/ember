@@ -5,6 +5,7 @@ import { stripe } from "@better-auth/stripe";
 import { authOutbox, createEmberWorker, Shard as EmberShard } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
 import { admin, organization, phoneNumber, username } from "better-auth/plugins";
+import { createAuthMiddleware } from "better-auth/api";
 import { createAccessControl } from "better-auth/plugins/access";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
@@ -199,6 +200,7 @@ const tenantOptions = {
   trustedOrigins: [ORIGIN],
   databaseHooks: Object.fromEntries(["user", "session", "member", "team", "teamMember", "organization", "invitation"].map((m) => [m, tenantHooksOf(m)])),
   session: { cookieCache: { enabled: true } },
+  hooks: { after: createAuthMiddleware(async (ctx) => ember.seen?.(ctx.path, ctx.context.session)) },
   user: { additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
   plugins: [
     organization({
