@@ -35,6 +35,7 @@ const SECRETS = ["quarterly merger plan", "the vault code is 7319", "salary revi
 /** A server whose `messages:send` refuses an envelope older than the scope's current epoch, as `epochTriggers` does. */
 function guardedServer(current: () => number, calls: number[] = []) {
   return new FakeEmberServer({
+    verify: (t) => ({ subject: t.startsWith("user:") ? t.slice(5) : (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub }),
     queries: { "messages:list": (db, { mailboxId }) => db.where("messages", "mailboxId", mailboxId) },
     mutations: {
       "messages:send": (db, { id, ...doc }) => {
@@ -172,11 +173,11 @@ describe("e2eeOfflineStorage: zero plaintext at rest, search feed", () => {
 
 describe("mutations sealed before an epoch rotation, restored after a restart", () => {
   /** A sealed `messages:send` stored as the queue of a client that closed before sending it (epoch 1). */
-  async function queued(e2ee: E2eeClient, backend: MemoryBackend, body: string) {
+  async function queued(e2ee: E2eeClient, backend: MemoryBackend, body: string, identity?: PendingMutationRecord["identity"]) {
     const call = { kind: "mutation", fn: "messages:send", shard: SHARD } as const;
     const m = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body }, call);
     const args = await m.wireArgs;
-    const record: PendingMutationRecord = { mid: `mid-${body.length}`, shard: SHARD, fn: "messages:send", args, createdAt: Date.now() };
+    const record: PendingMutationRecord = { mid: `mid-${body.length}`, shard: SHARD, fn: "messages:send", args, createdAt: Date.now(), ...(identity && { identity }) };
     const storage = memoryStorage({ schema, backend, queries: {} });
     await storage.load();
     await storage.persistPending.put(record);
@@ -290,7 +291,7 @@ describe("mutations sealed before an epoch rotation, restored after a restart", 
     w.fill(first.keyring);
     first.unlock({ userId: "ana", org: w.verify() });
     const backend = new MemoryBackend(schema);
-    await queued(first, backend, SECRETS[2]!);
+    await queued(first, backend, SECRETS[2]!, { subject: "ana" });
     const sec = rotate(w);
     const e2ee = e2eeClient({ manifest });
     const s = guardedServer(() => 2);
@@ -303,7 +304,9 @@ describe("mutations sealed before an epoch rotation, restored after a restart", 
     const storage = e2eeOfflineStorage(inner, { e2ee });
     // eslint-disable-next-line prefer-const
     let c: ReturnType<typeof client>;
-    c = client(s, [e2ee.plugin], { storage, onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult: (_r, x) => results.push(x) }) });
+    // (Signed in as who called it: a record with no identity goes another way.)
+    const auth = () => `h.${btoa(JSON.stringify({ sub: "ana", exp: 4e9 })).replace(/=+$/, "")}.s`;
+    c = client(s, [e2ee.plugin], { auth, storage, onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult: (_r, x) => results.push(x) }) });
     await c.ready();
     w.fill(e2ee.keyring);
     e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");

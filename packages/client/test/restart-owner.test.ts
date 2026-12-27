@@ -68,6 +68,9 @@ describe("a token that does not say whose it is", () => {
     const t = setup();
     t.network(false);
     const puts: (string | undefined)[] = [];
+    // (A hash from the platform would come after the app has ended.)
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    const slow = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (a, b) => (await tick(15), digest(a, b)));
     vi.spyOn(t.storage, "put").mockImplementation((r) => void puts.push(r.tokenHash));
     const c = t.open(() => "session:ana");
     c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
@@ -76,7 +79,8 @@ describe("a token that does not say whose it is", () => {
     // (Called before its source answered, it is nobody's until then.)
     if (!known) await until(() => puts.some((h) => h !== undefined));
     c.close();
-    await tick(10);
+    await tick(30);
+    slow.mockRestore();
     expect([...new Set(puts)]).toEqual([...(known ? [] : [undefined]), hashToken("session:ana")]);
   });
 
