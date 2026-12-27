@@ -7,6 +7,27 @@ import { convexTest } from "../src/convex-test.ts";
 const MINUTE = 60_000;
 const schema = defineSchema({ log: defineTable({ what: v.string(), at: v.number() }) });
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Work that the harness hears nothing of, for `n` turns of the event loop. */
+const realTimeout = setTimeout;
+const turns = async (n: number) => {
+  for (let i = 0; i < n; i++) await new Promise((resolve) => realTimeout(resolve, 0));
+};
+/** A body that takes its time to be read. */
+class SlowBlob extends Blob {
+  override async arrayBuffer() {
+    await turns(40);
+    return super.arrayBuffer();
+  }
+}
+/** `work` within five minutes, by the clock that the test moves. */
+async function inTime(ctx: ActionCtx, name: string, work: () => Promise<unknown>): Promise<void> {
+  const from = Date.now();
+  let late = false;
+  const deadline = setTimeout(() => void (late = true), 5 * MINUTE);
+  await work();
+  clearTimeout(deadline);
+  await note(ctx, `${name} ${late || Date.now() !== from ? "late" : "in time"}`);
+}
 const note = (ctx: ActionCtx, what: string) => ctx.runMutation(unsafeRef<"mutation">("jobs:note"), { what });
 
 /** A model's answer: a stream of a `fetch` that the test stubs. */
@@ -54,6 +75,17 @@ const jobs = {
   nap: internalAction({ args: { ms: v.number(), what: v.string() }, handler: async (ctx, { ms, what }) => {
     if (ms) await sleep(ms);
     await note(ctx, what);
+  } }),
+  /** A call that is long under way, and then a moment without one. */
+  slowCall: internalAction({ handler: (ctx) => inTime(ctx, "a slow call", async () => {
+    await ctx.storage.store(new SlowBlob(["x"]));
+    await turns(3);
+  }) }),
+  slowStart: internalAction({ handler: (ctx) => inTime(ctx, "a slow start", () => turns(3)) }),
+  launch: internalAction({ handler: async (ctx) => {
+    await ctx.scheduler.runAfter(10_000, unsafeRef<"action">("jobs:slowStart"), {});
+    await sleep(60 * MINUTE);
+    await turns(20);
   } }),
   nested: internalAction({ handler: (ctx) => ctx.runAction(unsafeRef<"action">("jobs:nap"), { ms: 60 * MINUTE, what: "slept inside" }) }),
   poll: internalAction({ handler: async (ctx) => {
@@ -103,6 +135,12 @@ it("an action that sleeps wakes up, also inside another", async () => {
   const { log, ms } = await run({ fn: "nap", args: { ms: 60 * MINUTE, what: "slept" } }, { fn: "nested" });
   expect(log.sort()).toEqual(["slept", "slept inside"]);
   expect(ms).toBeGreaterThanOrEqual(60 * MINUTE);
+});
+
+it("the clock stands while a call is under way, for a moment after it, and as a job starts", async () => {
+  expect((await run({ fn: "slowCall" })).log).toEqual(["a slow call in time"]);
+  // (The clock has just moved to it, as the one that scheduled it sleeps, and that one says nothing as it wakes up.)
+  expect((await run({ fn: "launch" })).log).toEqual(["a slow start in time"]);
 });
 
 it("one job sleeps while another works", async () => {

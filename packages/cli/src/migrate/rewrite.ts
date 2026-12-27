@@ -17,6 +17,7 @@ import { Edits, skipSpace } from "./edits.ts";
 import { type Packaged, packageFunctions } from "./package-functions.ts";
 import { isWritten } from "./real-ctx.ts";
 import type { Routes } from "./routes.ts";
+import { isStorageGet, isStoredFileEnough } from "./stored-blobs.ts";
 
 export interface ErrorSite {
   code: string;
@@ -370,6 +371,10 @@ export class FileRewriter {
     if (segs && segs[0] === "ctx" && segs[1] === "db" && ts.isPropertyAccessExpression(callee)) this.dbCall(n, callee, segs);
     if (segs && segs.join(".") === "ctx.storage.generateUploadUrl" && this.inSyncCode(n)) {
       this.find(n, "review", "upload-url", "ctx.storage.generateUploadUrl() returns an upload ticket `{ url, headers, storageId, ... }` in Ember, not a URL string: the client uploads with the ticket (contracts.md \"Files\")");
+    }
+    if (isStorageGet(this.a, n) && !isStoredFileEnough(this.a, n)) {
+      this.e.insert(n.end, ".then((file) => file?.blob() ?? null)");
+      this.count("ctx.storage.get → its blob()");
     }
     if (segs && segs[0] === "ctx" && segs[1] === "vectorSearch") {
       this.find(n, "review", "vector-search", "ctx.vectorSearch(table, index, query) takes `{ vector | text, limit, filter }` in Ember (PLAN §6) and returns `{ _id, _score }` like Convex: check the filter form");

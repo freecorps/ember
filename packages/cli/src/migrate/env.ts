@@ -6,6 +6,7 @@
 
 import ts from "typescript";
 import { type Analysis, type Finding, type FnNode, isFnNode, keyOf, outerOf, skipOuter } from "./analyze.ts";
+import { usesOf } from "./builders.ts";
 import type { BuilderKind } from "./apis.ts";
 import { reindent } from "./edits.ts";
 
@@ -27,6 +28,8 @@ export interface ConvexAppConfig {
   names: string[];
   /** Line of the `env` property (1-based). */
   line: number;
+  /** Those of `names` whose validator is no `v.optional(…)`. */
+  required: string[];
   /** Identifiers `env`'s validators use besides `v` (a helper of the file: not carried over). */
   foreign: string[];
   /** `app.use(...)` calls, and what else is done with the app: Convex components, which still need a person. */
@@ -44,7 +47,7 @@ export interface ConvexAppConfig {
 /** `convex.config.ts`'s `defineApp({ env })` and components, from its text (no type information needed). */
 export function readConvexAppConfig(fileName: string, text: string): ConvexAppConfig {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
-  const out: ConvexAppConfig = { env: null, names: [], line: 1, foreign: [], uses: 0, installed: [], unreadEnv: false };
+  const out: ConvexAppConfig = { env: null, names: [], required: [], line: 1, foreign: [], uses: 0, installed: [], unreadEnv: false };
   const imports = new Map<string, string>();
   for (const st of sf.statements) {
     if (!ts.isImportDeclaration(st) || !st.importClause) continue;
@@ -81,6 +84,8 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
           for (const p of obj.properties) {
             const name = p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
             if (name) out.names.push(name);
+            const is = name && ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : undefined;
+            if (name && !(is && ts.isCallExpression(is) && ts.isPropertyAccessExpression(is.expression) && is.expression.name.text === "optional")) out.required.push(name);
           }
           const foreign = new Set<string>();
           const refs = (x: ts.Node): void => {
@@ -207,15 +212,16 @@ export interface EmberInstall {
   name: string;
 }
 
-/** Whether an `ember.config.ts` has `storage: { [rule]: … }` in its `defineApp({ … })`, written there. */
-export function hasStorageRule(text: string, rule: string): boolean {
+/** Whether an `ember.config.ts` has `storage: { [rule]: … }`, or `limits`, in its `defineApp({ … })`, written there. */
+export const hasStorageRule = (text: string, rule: string): boolean => hasSetting(text, "storage", rule);
+export function hasSetting(text: string, name: string, rule?: string): boolean {
   const property = (o: ts.Expression | undefined, name: string) =>
     o && ts.isObjectLiteralExpression(o) ? o.properties.find((p) => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) && p.name.text === name) : undefined;
   let found = false;
   const visit = (n: ts.Node): void => {
     if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "defineApp") {
-      const storage = property(n.arguments[0], "storage");
-      if (storage && ts.isPropertyAssignment(storage) && property(storage.initializer, rule)) found = true;
+      const at = property(n.arguments[0], name);
+      if (at && (rule === undefined || (ts.isPropertyAssignment(at) && property(at.initializer, rule)))) found = true;
     }
     ts.forEachChild(n, visit);
   };
@@ -239,6 +245,16 @@ const FILE_RULES = `  // Files as in Convex. "unique": each file that is stored 
   storage: { fileIds: "unique", unreferenced: "keep", deleteInUse: "allow" },
 `;
 
+/**
+ * What a transaction of Convex may read and write (docs.convex.dev, Limits, 2026-12: 32,000 documents scanned, 16,000 written, 16 MiB of each,
+ * which is Ember's default). `rowsRead`, `rowsWritten` and `triggerRuns` are Ember's own: as high as the documents need, up to `MAX_LIMITS`.
+ */
+const LIMITS = `  // What one query or mutation may read and write, as in Convex: 32,000 documents read, and 16,000 written. A document that is read
+  // takes one or two rows and more, one that is written takes one for itself and one for each index, so 65,536 rows are 16,000 documents of
+  // a table with three indexes. \`triggerRuns\` is five for each of those. (The last two are as high as Ember allows.)
+  limits: { documentsRead: 32_000, rowsRead: 128_000, rowsWritten: 65_536, triggerRuns: 80_000 },
+`;
+
 /** `ember.config.ts` for a Convex app. */
 export function emberConfigFile({ own, publicEnv = [], files = false }: EmberConfigParts): string {
   const { file: from, installs = [] } = own ?? {};
@@ -252,7 +268,8 @@ export function emberConfigFile({ own, publicEnv = [], files = false }: EmberCon
     return `// ${installs.length ? `From ${from} (\`ember migrate convex\`): the app's components.` : "The app's settings (`ember migrate convex`)."}
 import { defineApp } from "@freecorps/ember-server";
 ${imports}
-export default defineApp(${files ? `{\n${FILE_RULES}}` : ""})${chain};
+export default defineApp({
+${LIMITS}${files ? FILE_RULES : ""}})${chain};
 `;
   }
   const list = publicEnv.length
@@ -268,7 +285,7 @@ import { defineApp, v } from "@freecorps/ember-server";
 ${imports}
 export default defineApp({
   env: ${reindent(env, 2)},
-${list}${files ? FILE_RULES : ""}})${chain};
+${list}${LIMITS}${files ? FILE_RULES : ""}})${chain};
 `;
 }
 
@@ -279,10 +296,12 @@ export interface EnvRead {
   line: number;
   kind: "query" | "mutation" | null;
   by?: string;
+  /** The code there goes on without the var: `env.NAME ?? ""`, `env.NAME?.trim()`, `if (!env.NAME)`. */
+  optional?: boolean;
 }
 
 /**
- * Reads of the module-level `env` (`import { env } from "<...>/_generated/server"`, `env.NAME` or `env["NAME"]`), with
+ * Reads of the module-level `env` (`import { env } from "<...>/_generated/server"`, `env.NAME`, `env["NAME"]` or `const { NAME } = env`), with
  * the query or mutation they are made in: its definition (`query({ handler })`, `internalMutation(...)`, custom builders
  * over them, and what makes these), or a function that such a definition names, through any number of others.
  */
@@ -306,11 +325,11 @@ export function envReads(a: Analysis, files: Iterable<ts.SourceFile>): EnvRead[]
   };
   for (const sf of files) {
     const visit = (n: ts.Node): void => {
-      const access = ts.isPropertyAccessExpression(n) ? { target: n.expression, name: n.name.text } : ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) ? { target: n.expression, name: n.argumentExpression.text } : null;
+      const access = accessOf(n);
       if (access && ts.isIdentifier(access.target)) {
         const imp = a.importOf(access.target);
         if (imp?.name === "env" && /(^|\/)_generated\/server(\.js)?$/.test(imp.module)) {
-          out.push({ name: access.name, file: a.name(sf.fileName), line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, ...kindOf(n) });
+          out.push({ name: access.name, file: a.name(sf.fileName), line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, ...kindOf(n), ...(isOptional(a, n) && { optional: true }) });
         }
       }
       ts.forEachChild(n, visit);
@@ -318,6 +337,35 @@ export function envReads(a: Analysis, files: Iterable<ts.SourceFile>): EnvRead[]
     visit(sf);
   }
   return out;
+}
+
+/** `env.NAME`, `env["NAME"]`, and the `NAME` of `const { NAME } = env`: the name, and what it is read of. */
+function accessOf(n: ts.Node): { target: ts.Expression; name: string } | undefined {
+  if (ts.isPropertyAccessExpression(n)) return { target: skipOuter(n.expression), name: n.name.text };
+  if (ts.isElementAccessExpression(n)) return ts.isStringLiteralLike(n.argumentExpression) ? { target: skipOuter(n.expression), name: n.argumentExpression.text } : undefined;
+  if (!ts.isBindingElement(n) || n.dotDotDotToken || !ts.isVariableDeclaration(n.parent.parent) || !n.parent.parent.initializer) return undefined;
+  const name = keyOf(n.propertyName ?? n.name);
+  return name === undefined ? undefined : { target: skipOuter(n.parent.parent.initializer), name };
+}
+const EQUALS = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
+const EITHER = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+/** Whether the code at `n` has something for the case that it is not there. A name that is given it is followed. */
+function isOptional(a: Analysis, n: ts.Node, depth = 0): boolean {
+  const named = (name: ts.BindingName) => depth < 5 && ts.isIdentifier(name) && !!usesOf(a, name)?.some((u) => isOptional(a, u, depth + 1));
+  if (ts.isBindingElement(n)) return !!n.initializer || named(n.name);
+  const x = outerOf(n) as ts.Expression;
+  const p = x.parent;
+  if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || ts.isCallExpression(p)) && p.expression === x) return !!p.questionDotToken;
+  if (ts.isCallExpression(p)) return ts.isIdentifier(p.expression) && p.expression.text === "Boolean";
+  if (ts.isPrefixUnaryExpression(p)) return p.operator === ts.SyntaxKind.ExclamationToken;
+  if (ts.isTypeOfExpression(p) || ts.isIfStatement(p) || ts.isWhileStatement(p)) return true;
+  if (ts.isConditionalExpression(p)) return p.condition === x || isOptional(a, p, depth + 1);
+  if (ts.isBinaryExpression(p)) {
+    if (EITHER.has(p.operatorToken.kind)) return p.left === x || isOptional(a, p, depth + 1);
+    const other = skipOuter(p.left === x ? p.right : p.left);
+    return EQUALS.has(p.operatorToken.kind) && ((ts.isIdentifier(other) && other.text === "undefined") || other.kind === ts.SyntaxKind.NullKeyword || (ts.isStringLiteralLike(other) && !other.text) || ts.isVoidExpression(other));
+  }
+  return ts.isVariableDeclaration(p) && p.initializer === x && named(p.name);
 }
 
 /** Vars Convex provides to every deployment (its generated `Env`): Ember has none of them. */
@@ -345,6 +393,10 @@ export function envFindings(config: ConvexAppConfig, from: string, reads: readon
     out.push({ file: from, line: config.line, severity: "review", code: "app-env-helper", message: `env's validators use ${config.foreign.map((x) => `\`${x}\``).join(", ")}, defined in ${from}: copy ${config.foreign.length === 1 ? "it" : "them"} into ember.config.ts` });
   }
   const declared = new Set(config.names);
+  for (const name of config.required) {
+    const [r, ...others] = reads.filter((x) => x.optional && x.name === name);
+    if (r) out.push({ file: r.file, line: r.line, severity: "review", code: "env-optional", message: `env.${name} is declared as one that is always set, and the code here goes on without it${others.length ? ` (also ${others.slice(0, 5).map((o) => `${o.file}:${o.line}`).join(", ")}${others.length > 5 ? ", …" : ""})` : ""}. On Convex a deploy without it is refused. On Ember the read throws \`EnvMissing\` where it is not set: make it \`v.optional(…)\` in ember.config.ts, or set it in every environment` });
+  }
   for (const r of reads) {
     if (!r.kind || CONVEX_PLATFORM_ENV.test(r.name)) continue;
     const what = `a ${r.kind} reads env.${r.name}${r.by ? ` through \`${r.by}\`` : ""}`;

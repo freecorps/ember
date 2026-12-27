@@ -41,8 +41,9 @@ export type Limits = {
 const MiB = 1024 * 1024;
 
 /**
- * Defaults. Documents and bytes follow Convex (16 384 per transaction), so budgets calibrated there carry over; SQLite rows get
- * 4× that, because one document read through an index costs at least two rows (the index entry and the row).
+ * Defaults. Bytes are Convex's (16 MiB read and written). Convex allows more documents (32 000 read and 16 000 written,
+ * where it once had 16 384 and 8 192): `ember migrate convex` writes those into the app's `limits`. SQLite rows get 4× the
+ * documents, because one document read through an index costs at least two rows (the index entry and the row).
  */
 export const DEFAULT_LIMITS: Limits = {
   rowsRead: 65_536,

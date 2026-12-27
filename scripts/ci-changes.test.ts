@@ -7,6 +7,40 @@ import { sharedReferences, shardWorkspaces } from "./run-rest-tests.mjs";
 const workspaces = readWorkspaces();
 
 describe("ci-changes", () => {
+  test("runtime and CLI test edits run their own suites without rebuilding consumers", () => {
+    const runtime = "packages/runtime/test/index-sender.test.ts";
+    const cli = "packages/cli/test/migrate-roots.test.ts";
+    const r = detectChanges([runtime, "docs/PLAN.md"], workspaces);
+    expect(r.types).toBe(true);
+    expect(r.test_runtime).toBe(true);
+    expect(r.test_cli).toBe(false);
+    expect(r.pack).toBe(false);
+    expect(r.tested).toEqual(["@freecorps/ember-runtime"]);
+    expect(r.affected).toEqual([]);
+
+    const both = detectChanges([runtime, cli], workspaces);
+    expect(both.tested).toEqual(["@freecorps/ember-cli", "@freecorps/ember-runtime"]);
+    expect(both.test_cli).toBe(true);
+    expect(both.pack).toBe(false);
+    expect(detectChanges([cli, "LICENSE"], workspaces).pack).toBe(true);
+  });
+
+  test("a test edit never narrows the checks for source, helpers, models or fixtures", () => {
+    for (const file of [
+      "packages/runtime/src/index-sender.ts",
+      "packages/runtime/test/helpers.ts",
+      "packages/runtime/test/directory-model/checker.ts",
+      "packages/cli/test/fixtures/convex-app/example.test.ts",
+    ]) {
+      const original = detectChanges([file], workspaces);
+      const mixed = detectChanges([file, "packages/runtime/test/index-sender.test.ts"], workspaces);
+      for (const [gate, enabled] of Object.entries(original)) {
+        if (enabled === true) expect(mixed, file).toHaveProperty(gate, true);
+      }
+      expect(mixed.tested, file).toEqual(expect.arrayContaining(original.tested));
+    }
+  });
+
   test("docs and markdown-only PRs skip all heavy jobs", () => {
     const r = detectChanges(["docs/PLAN.md", "README.md", "examples/e2ee/README.md", "AGENTS.md", ".gitar/review/core-invariants.md", ".gitar/rules/pr-hygiene.md"], workspaces);
     expect(r.all).toBe(false);
@@ -384,7 +418,9 @@ describe("cross-workspace path imports", () => {
           const rel = path.relative(ROOT, path.resolve(path.dirname(file), m[1]!)).replaceAll("\\", "/");
           const target = rel.startsWith("..") ? undefined : ownerOf(rel);
           if (!target || target.name === w.name) continue;
-          if (!detectChanges([`${target.dir}/src/index.ts`], workspaces).tested.includes(w.name)) {
+          // Check the imported path itself: a test entry point can have narrower coverage than src.
+          const input = rel.replace(/\.test(?:\.js)?$/, ".test.ts");
+          if (!detectChanges([input], workspaces).tested.includes(w.name)) {
             missing.push(`${path.relative(ROOT, file)} imports ${m[1]} (${target.name}) but is not tested when it changes`);
           }
         }

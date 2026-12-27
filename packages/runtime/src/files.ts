@@ -789,7 +789,7 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       if (!r || r.state !== "ready") return null;
       const obj = await bucket().get(r.key);
       if (!obj) return null;
-      return { storageId: id, size: obj.size, sha256: r.sha256, contentType: r.contentType ?? obj.httpMetadata?.contentType ?? null, body: obj.body, arrayBuffer: () => obj.arrayBuffer() };
+      return { storageId: id, size: obj.size, sha256: r.sha256, contentType: r.contentType ?? obj.httpMetadata?.contentType ?? null, body: obj.body, arrayBuffer: () => obj.arrayBuffer(), text: () => obj.text(), blob: async () => new Blob([await obj.arrayBuffer()], { type: r.contentType ?? "" }) };
     },
     async open(id) {
       const r = await rpc().fileMeta(shard, id);
