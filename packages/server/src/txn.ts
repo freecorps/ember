@@ -21,7 +21,7 @@ const TXN_STATE = Symbol.for("ember.txnState");
 const DEFINED = Symbol.for("ember.txnState.defined");
 
 export interface TxnStateOptions<S, DM extends GenericDataModel = AnyDataModel, Claims = AnyClaims> {
-  /** Makes the value, on the first `ctx.txn.get(slot)` of a transaction (and again after each of its flushes). */
+  /** Makes the value, on the first `ctx.txn.get(slot)` of a transaction (and, without `keep`, again after each of its flushes). */
   create: () => S;
   /**
    * Writes the value out, once the handler, its `onSuccess` hooks and the `returns` check are done, inside the mutation's
@@ -31,13 +31,19 @@ export interface TxnStateOptions<S, DM extends GenericDataModel = AnyDataModel, 
   flush?: (ctx: TriggerCtx<DM, Claims>, state: S) => void;
   /** Slots flush from the lowest `order` to the highest (default 0), and by name within one. */
   order?: number;
+  /**
+   * One value until the mutation ends: a `get` during its flush, or after it, answers the same one, and it is flushed once. What is
+   * added from then on is not written out: its own flush may look for that at its end. Without it (the default) a `get` in its own flush
+   * starts a new round, and one in the flush of a later `order` throws `TxnStateFlushed`.
+   */
+  keep?: boolean;
 }
 
 /** What `defineTxnState` returns: the slot, known by its identity. */
 export interface TxnStateSlot<S = unknown> {
   readonly name: string;
   readonly order: number;
-  readonly [TXN_STATE]: { create: () => S; flush: ((ctx: unknown, state: never) => unknown) | undefined };
+  readonly [TXN_STATE]: { create: () => S; flush: ((ctx: unknown, state: never) => unknown) | undefined; keep: boolean };
 }
 
 export type DefineTxnState<DM extends GenericDataModel, Claims = AnyClaims> = <S>(name: string, options: TxnStateOptions<S, DM, Claims>) => TxnStateSlot<S>;
@@ -57,12 +63,13 @@ export interface TxnState {
 export const defineTxnState: DefineTxnState<AnyDataModel> = (name, options) => {
   const invalid = (why: string) => new EmberError("InvalidTxnState", `defineTxnState(${JSON.stringify(name)}): ${why}`);
   if (typeof name !== "string" || !name) throw invalid("the name must be a non-empty string");
-  const { create, flush, order = 0 } = options ?? {};
+  const { create, flush, order = 0, keep = false } = options ?? {};
   if (typeof create !== "function") throw invalid("create must be a function that returns the state");
   if (flush !== undefined && typeof flush !== "function") throw invalid("flush must be a function (ctx, state) => void");
   if (typeof order !== "number" || !Number.isFinite(order)) throw invalid("order must be a finite number");
+  if (typeof keep !== "boolean") throw invalid("keep must be true or false");
   (globalThis as unknown as Record<symbol, string[] | undefined>)[DEFINED]?.push(name);
-  return Object.freeze({ name, order, [TXN_STATE]: Object.freeze({ create, flush: flush as ((ctx: unknown, state: unknown) => unknown) | undefined }) }) as never;
+  return Object.freeze({ name, order, [TXN_STATE]: Object.freeze({ create, flush: flush as ((ctx: unknown, state: unknown) => unknown) | undefined, keep }) }) as never;
 };
 
 type AnySlot = TxnStateSlot;
@@ -72,6 +79,8 @@ type Entry = {
   touched: number;
   /** A savepoint in which it was used rolled back: the value may describe writes that did not happen. */
   stale: boolean;
+  /** Its flush has run, or is running: it is there still because its slot has `keep`. */
+  flushed: boolean;
 };
 
 /** What the calls of one mutation share: a savepoint of any of them may undo what triggers filled for another. */
@@ -133,7 +142,7 @@ export class TxnFrame {
       }
       const known = this.names.get(slot.name);
       if (known && known !== slot) throw new EmberError("InvalidTxnState", `Two transaction states are named ${JSON.stringify(slot.name)}: give each its own name`);
-      e = { value: created(slot), touched: 0, stale: false };
+      e = { value: created(slot), touched: 0, stale: false, flushed: false };
       this.names.set(slot.name, slot);
       (this.slots ??= new Map()).set(slot, e);
       (this.clock.used ??= new Set()).add(this);
@@ -159,9 +168,17 @@ export class TxnFrame {
         if (e.stale) throw rolledBack(slot);
         run(slot.name);
         this.flushing = slot;
-        // Out first: a `get` during its own flush starts a new round, with a new value.
-        slots.delete(slot);
+        // Out first: a `get` during its own flush starts a new round, with a new value. (With `keep`: the same value, and no new round.)
+        if (slot[TXN_STATE].keep) e.flushed = true;
+        else slots.delete(slot);
         refuseAsync(slot[TXN_STATE].flush!(ctx(), e.value as never), `flush of the transaction state ${slot.name}`);
+      }
+      // One that was kept has no turn left in which a part that rolled back since would be noticed. And it ends here: a replica's delivery
+      // goes on after a flush, and what its next rows fill has a flush of its own.
+      for (const [slot, e] of slots) {
+        if (!e.flushed) continue;
+        if (e.stale) throw rolledBack(slot);
+        slots.delete(slot);
       }
     } finally {
       this.flushing = null;
@@ -192,11 +209,11 @@ export class TxnFrame {
   }
 }
 
-/** The slot to flush next: the lowest order, then the first name. A slot without a `flush` never has a turn. */
+/** The slot to flush next: the lowest order, then the first name. One without a `flush` never has a turn, nor a second one with `keep`. */
 function next(slots: Map<AnySlot, Entry>): AnySlot | undefined {
   let best: AnySlot | undefined;
-  for (const s of slots.keys()) {
-    if (s[TXN_STATE].flush && (!best || s.order < best.order || (s.order === best.order && s.name < best.name))) best = s;
+  for (const [s, e] of slots) {
+    if (s[TXN_STATE].flush && !e.flushed && (!best || s.order < best.order || (s.order === best.order && s.name < best.name))) best = s;
   }
   return best;
 }
