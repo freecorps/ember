@@ -317,9 +317,10 @@ export function readReplicaStatus(exec: (sql: string, ...params: Array<string | 
 /**
  * @internal This shard no longer knows what its copies hold (it accepted a half-saved transaction, #493): every source's
  * mark goes, so a copy reads as `pending` and the next delivery finds a gap and asks for a full one. The rows stay.
+ * `but`: a source whose mark stays (a restored shard's `global:main`, which has its own way to catch up).
  */
-export function forgetReplicas(driver: Pick<SqlDriver, "exec">): void {
-  for (const t of [REPLICA_STATE_TABLE, REPLICA_SEEN_TABLE]) missingTableIsEmpty(() => driver.exec(`DELETE FROM "${t}"`).rows);
+export function forgetReplicas(driver: Pick<SqlDriver, "exec">, but = ""): void {
+  for (const t of [REPLICA_STATE_TABLE, REPLICA_SEEN_TABLE]) missingTableIsEmpty(() => driver.exec(`DELETE FROM "${t}" WHERE "source" <> ?`, but).rows);
 }
 
 /**

@@ -138,6 +138,26 @@ describe("restoreCommand", () => {
     await expect(restoreCommand({ ...base, shard: "chat:a", to: "deploy:cccc", deployTime: async () => Promise.reject(new Error("no registry")) })).rejects.toThrow(/no bookmark for deploy:cccc/);
   });
 
+  it("says whether the shard's copies of Better Auth's rows came again", async () => {
+    const answered = async (copies: string | undefined, o: { all?: boolean } = {}) => {
+      const { fetchImpl } = fakeAdmin({ "chat:a": rows, "chat:b": rows });
+      const lines: string[] = [];
+      const withCopies = (async (input: string | URL, init?: RequestInit) => {
+        const res = await fetchImpl(input, init);
+        return new URL(String(input)).pathname === "/api/_ember/restore" ? Response.json({ ...((await res.json()) as object), ...(copies ? { copies } : {}) }) : res;
+      }) as typeof fetch;
+      const base = { url: "https://x.example", adminToken: "adm", fetch: withCopies, log: (l: string) => void lines.push(l), now: () => NOW, yes: true };
+      if (o.all) await restoreCommand({ ...base, all: true, to: "deploy:bbbb", catalog: async () => ["chat:a", "chat:b"], deployTime: async () => NOW - 3 * H });
+      else await restoreCommand({ ...base, shard: "chat:a", to: "deploy:bbbb" });
+      return lines.join("\n");
+    };
+    expect(await answered("fresh")).toContain("its copies of Better Auth's rows (auth:*) are up to date again");
+    expect(await answered("waiting")).toMatch(/warning: chat:a: the copies .* still as they were at the bookmark.*replicas\/resync \{"shard":"chat:a","source":"auth"\}/);
+    expect(await answered("waiting", { all: true })).toContain("warning: chat:a, chat:b: the copies");
+    // No such copy, or a runtime from before this.
+    expect(await answered(undefined)).not.toContain("auth:*");
+  });
+
   it("--all restores every catalog shard to a deploy point and refuses when one cannot", async () => {
     const other: BookmarkRow[] = [{ id: 1, at: NOW - H, bookmark: bm(7), reason: "deploy:dddd" }];
     const quiet: BookmarkRow[] = [{ id: 1, at: NOW - 20 * H, bookmark: bm(8), reason: "deploy:0000" }];

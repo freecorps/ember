@@ -1,12 +1,14 @@
 /**
  * #602: an Auth object that is back at an earlier point (Cloudflare's point-in-time restore), and the organization shards that
- * hold what it sent before. On the real Auth and Shard objects, at one Auth object and at four.
+ * hold what it sent before; and an organization's shard that is back itself (`ember restore`). On the real Auth and Shard objects, at one Auth object and at four.
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, shardOf } from "../../src/routing.ts";
+import type { Shard as EmberShard } from "@freecorps/ember-runtime";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN, password, rnd, until } from "./helpers.ts";
+import { copiesFrom } from "./worker.ts";
 import { bookmark, SUBS_PLACE_KEY, SUBS_SHARDS, subsFour, subsOne, subsSerial } from "./subscriptions-world.ts";
 
 type Row = Record<string, unknown>;
@@ -161,6 +163,63 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
       await s.storage.setAlarm(Date.now());
     });
     expect(await until(() => members(w.org), (m) => !m.includes(w.bea) && !m.includes(w.dan), 15_000)).toEqual([w.owner, w.cid].sort());
+  }, 60_000);
+
+  /** `ember restore` of the organization's shard: its copies as they were at `at`, between the real prepare and finish (no PITR here). */
+  const COPIES = ["auth:member", "auth:user", "_ember_replicas"];
+  type ShardRpc = DurableObjectStub & Pick<EmberShard, "restorePrepare" | "restoreFinish" | "restoreCopies">;
+  const orgShard = (org: string) => env.SHARD.get(env.SHARD.idFromName(`org:${org}`)) as unknown as ShardRpc;
+  const copiesNow = (org: string) => runInDurableObject(orgShard(org), (_i, s) => COPIES.map((t) => s.storage.sql.exec(`SELECT * FROM "${t}"`).toArray() as Row[]));
+  async function restoreShard(org: string, at: Row[][]) {
+    const [name, bookmark, undo] = [`org:${org}`, "00000001-00000001-00005119-0123456789abcdef0123456789abcdef", "00000001-ffffffff-00005119-0123456789abcdef0123456789abcdef"];
+    await runInDurableObject(orgShard(org), (_i, s) => void ((s.storage as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => undo));
+    const p = await orgShard(org).restorePrepare(name, bookmark, "copies");
+    await runInDurableObject(orgShard(org), (_i, s) =>
+      s.storage.transactionSync(() => {
+        const { sql } = s.storage;
+        sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'");
+        COPIES.forEach((t, i) => {
+          sql.exec(`DELETE FROM "${t}"`);
+          for (const r of at[i]!) sql.exec(`INSERT INTO "${t}" (${Object.keys(r).map((c) => `"${c}"`).join()}) VALUES (${Object.keys(r).map(() => "?").join()})`, ...(Object.values(r) as SqlStorageValue[]));
+        });
+      }),
+    );
+    copiesFrom.set(env.SHARD.idFromName(name).toString(), N === 1 ? { one: () => authAt(0) } : { family: subsFour.appSync!.replicas, one: () => { throw new Error("not this one"); } });
+    await evictDurableObject(orgShard(org));
+    return () => orgShard(org).restoreFinish(name, { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark, label: "copies" });
+  }
+  const roles = async (org: string) => (await runInDurableObject(orgShard(org), (_i, s) => s.storage.sql.exec(`SELECT "userId", "role" FROM "auth:member"`).toArray())).map((r) => `${r.userId}:${r.role}`).sort();
+
+  it.each([
+    ["though nobody changes them", false],
+    // One more ask, and the same rows.
+    ["also when the Auth object is resyncing it at that moment (#856)", true],
+  ])("an organization's shard that is restored has the Auth object's rows again, %s", async (_when, both) => {
+    const w = await world();
+    const [gone, demoted] = [await w.join(), await w.join()];
+    const role = async (userId: string, to: string) => {
+      const memberId = await runInDurableObject(w.home, (_i, s) => String(s.storage.sql.exec(`SELECT "id" FROM "member" WHERE "userId" = ?`, userId).one().id));
+      await call("/organization/update-member-role", w.token, { memberId, role: to, organizationId: w.org });
+    };
+    await role(demoted, "admin");
+    await until(() => roles(w.org), (m) => m.length === 3 && m.includes(`${demoted}:admin`), 15_000);
+    await sent(w.home, w.org);
+    const at = await copiesNow(w.org);
+    await w.leave(gone);
+    await role(demoted, "member");
+    const right = [`${w.owner}:owner`, `${demoted}:member`].sort();
+    expect(await until(() => roles(w.org), (m) => m.length === 2 && m.includes(`${demoted}:member`), 15_000)).toEqual(right);
+    await sent(w.home, w.org);
+
+    const finish = await restoreShard(w.org, at);
+    expect(await roles(w.org)).toHaveLength(3);
+    await Promise.all([finish(), ...(both ? [w.home.replicaResync(`org:${w.org}`)] : [])]);
+    expect(await orgShard(w.org).restoreCopies(`org:${w.org}`)).toBe("fresh");
+    expect(await roles(w.org)).toEqual(right);
+    // And the changes after it come as before.
+    await sent(w.home, w.org);
+    await w.leave(demoted);
+    expect(await until(() => roles(w.org), (m) => m.length === 1, 15_000)).toEqual([`${w.owner}:owner`]);
   }, 60_000);
 
   it("a bookmark that never comes does not hold the object's start", async () => {

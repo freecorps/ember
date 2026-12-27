@@ -275,6 +275,8 @@ export type SessionsHost = Pick<typeof auth, "sessionEvents">;
 export const commandsTo = new Map<string, CommandsHost>();
 /** #235 slice 5b: whose session events an app shard gets, by its id, the same way (`session-events.test.ts`). */
 export const sessionsFrom = new Map<string, SessionsHost>();
+/** Whom an app shard asks for its copies again, by its id, the same way (`auth-restore.test.ts`): N Auth shards, or the one Auth DO. */
+export const copiesFrom = new Map<string, { family?: NonNullable<typeof shardsOutboxAuth.appSync>["replicas"]; one: () => unknown }>();
 /** The rows of session events each app shard named here is sent, as they arrive. */
 export const sessionWire = new Map<string, unknown[]>();
 /** How many of them each delivery to it carried. */
@@ -288,6 +290,8 @@ export class Shard extends EmberShard {
     if (to) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, commands: to.commands } };
     const events = sessionsFrom.get(ctx.id.toString())?.sessionEvents;
     if (events) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, sessionEvents: events } };
+    const copies = copiesFrom.get(ctx.id.toString());
+    if (copies) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, appSync: { ...shardsOutboxAuth.appSync!, replicas: copies.family } }, replicas: { ...subsReplicas, sources: { auth: copies.one } } } as never;
   }
   override authInbox(...a: Parameters<EmberShard["authInbox"]>): ReturnType<EmberShard["authInbox"]> {
     return hanging.has(a[0]) ? new Promise(() => {}) : super.authInbox(...a);
