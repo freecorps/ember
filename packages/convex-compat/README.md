@@ -136,7 +136,8 @@ What is not the same as in Convex:
 
 - **When the token cannot be had** (Ember is out of reach, a 5xx), `getToken()` and the `fetchAuth` functions throw, and
   the provider asks again. Convex takes the visitor for signed out in both places. The same when the first
-  `/get-session` of a page fails: the page's token goes on until it is known who is signed in. One case is as on Convex:
+  `/get-session` of a page fails: the page's token goes on until it is known who is signed in, and without one
+  `isLoading` stays `true` while it is asked again. One case is as on Convex:
   when the server has refused a token, and the next one cannot be had at that moment, the visitor is signed out, and it is
   not asked for again until something of the session changes.
 - **When the user or the session changes** (another name, another active organization) a new token is asked for at once,
@@ -193,7 +194,9 @@ What is not the same as in Convex, and is not refused either:
 - **React Query.** A server render reads each query's latest state, so two queries of one page may be of two moments:
   `dangerouslyUseInconsistentQueriesDuringSSR` has no effect. When another user signs in, or the user signs out, the
   queries of the one before leave the cache, and so do the results of `convexAction`: one on the screen runs again as who
-  is signed in now.
+  is signed in now. A result that came with a server render does that too when the client had asked anything before
+  `setAuth`: what it was asked then was asked as nobody, and the sign-in is a change of user. Give the page's token first
+  (`initialToken`, or `setAuth` before the first call), and the rendered result stays.
 
 These throw, and are type errors: `consistentQuery` of `ConvexHttpClient`, and the options `reportDebugInfoToConvex` and
 `onServerDisconnectError` of `ConvexReactClient` (`ember: { onError }` hears of every error that is no call's). The

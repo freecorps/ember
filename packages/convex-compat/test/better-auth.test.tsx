@@ -18,10 +18,11 @@ import { api, HOME, makeClient, makeServer, ref, subjectOf, tick, until } from "
 
 vi.mock("convex/react", () => import("../src/react.ts"));
 
-type State = { data: { session: { id: string }; user: { id: string } } | null; isPending: boolean };
+type State = { data: { session: { id: string }; user: { id: string } } | null; isPending: boolean; error?: { status: number } };
 const session = (id: string): State => ({ data: { session: { id }, user: { id } }, isPending: false });
 const PENDING: State = { data: null, isPending: true };
 const NONE: State = { data: null, isPending: false };
+const FAILED: State = { data: null, isPending: false, error: { status: 503 } };
 let made = 0;
 /** As each server writes the session into its tokens: `sessionId` is Convex's, `sid` Ember's. */
 const jwt = (id: string) => `h.${Buffer.from(JSON.stringify({ sub: id, sid: id, sessionId: id, n: ++made, exp: 4e9 })).toString("base64url")}.s`;
@@ -368,6 +369,29 @@ describe.each([
   }
 });
 
+test("a first question for the session that fails signs nobody out either: loading, until there is an answer", async () => {
+  const { client } = makeClient(server(), { expectAuth: true });
+  const auth = fakeAuth(PENDING);
+  const states = new Set<string>();
+  const Watch = () => (states.add(((a) => (a.isLoading ? "loading" : a.isAuthenticated ? "in" : "out"))(useConvexAuth())), null);
+  const onUnauth = vi.fn();
+  render(
+    <ours.ConvexBetterAuthProvider client={client} authClient={auth.client}>
+      <Watch />
+      <ours.AuthBoundary authClient={auth.client} onUnauth={onUnauth} getAuthUserFn={user} isAuthError={unauthenticated}>
+        <Me />
+      </ours.AuthBoundary>
+    </ours.ConvexBetterAuthProvider>,
+  );
+  auth.set(FAILED);
+  await act(() => tick(20));
+  expect([[...states], auth.asked, onUnauth.mock.calls.length]).toEqual([["loading"], [], 0]);
+  auth.set(session("ana"));
+  await until(() => shown() === "in ana");
+  expect([states.has("out"), onUnauth.mock.calls.length]).toEqual([false, 0]);
+  await leave(client);
+});
+
 test("a server that cannot be reached signs nobody out (Convex's does)", async () => {
   const { client } = makeClient(server());
   const auth = fakeAuth(session("ana"));
@@ -502,6 +526,9 @@ test.each([
       <Child />
     </EmberAuthProvider>,
   );
+  await act(() => tick(40));
+  // A question that failed says nothing of who is signed in.
+  auth.set(FAILED);
   await act(() => tick(40));
   expect([s.rows(HOME, "notes"), seen.filter((x) => x !== "loading")]).toEqual([[], []]);
   auth.set(answer);

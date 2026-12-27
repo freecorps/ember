@@ -139,7 +139,8 @@ describe("ConvexQueryClient", () => {
     seen.length = 0;
     await act(async () => client.setAuth(async () => jwt("bob")));
     await until(() => result.current === "of bob");
-    expect(queryClient.getQueryData(gone.queryKey)).toBeUndefined();
+    // (The entry itself, not only its value: a reset one would go back to its `initialData`.)
+    expect(queryClient.getQueryState(gone.queryKey)).toBeUndefined();
     expect(seen.slice(seen.findIndex((x) => x !== "of ana"))).not.toContain("of ana");
     await act(async () => client.clearAuth());
     await until(() => result.current === "of nobody");
