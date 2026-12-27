@@ -82,6 +82,8 @@ Two more sections convert what these three do not: a **`Promise.all` whose failu
 
 **A Promise that a variable holds and that is asked for before it is awaited stays manual, in any form**: `const p = id ? load(ctx, id) : null; return p ? await p : 0`, a `let` that gets one in each branch, one that goes on to the next turn of a loop. In Convex the test says whether the call was made; once synchronous it asks what the call answered, and that is often an access check. Whether the two are the same depends on every `return` of what is called, on what runs between the call and the `await`, and on every `try` around either, so there is no short proof. Test what decided whether to call instead: `return id ? await load(ctx, id) : 0`.
 
+A generic helper that keeps values in a `Map` it is given (`async function memoize<K, V>(cache: Map<K, V>, key: K, read: () => Promise<V>)`, with `const hit = cache.get(key); if (hit !== undefined || cache.has(key)) return hit as V;`) holds no Promise there, and converts, when every call of it is seen and gives a `Map` whose values are none by their type, and nothing in the app fills such a `Map` with a Promise, an `any` or, in a generic function, with what it does not wait for (code: `migrate/value-maps.ts`; tests: `test/migrate-value-maps.test.ts`). Two such calls of one `Promise.all` stay: in Convex both load, and once synchronous the second has what the first loaded.
+
 Everything else stays:
 
 | In the Convex app | Why it stays | Write |
