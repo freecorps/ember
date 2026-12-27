@@ -69,8 +69,14 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
    * The types of the values that one of a type may have in it, for those that are not read out of it: `R` of an `R[]`, a `Set<R>`, a
    * `Box<R>`. Two are not taken for that: a ctx has the app's tables only, and `Pick<QueryCtx, "db">` has no ctx, but members of one.
    */
-  const heldBy = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : isPick(t) ? argumentsOf(t).flatMap(pickedOf) : argumentsOf(t));
+  const heldBy = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : isPick(t) ? argumentsOf(t).flatMap(pickedOf) : [...argumentsOf(t), ...basesOf(t)]);
   const pickedOf = (t: ts.Type): readonly ts.Type[] => (isCtx(t) ? [] : t.isUnionOrIntersection() ? t.types.flatMap(pickedOf) : isPick(t) ? heldBy(t) : [t]);
+  /** What a type of the app's has by the one that it extends: `interface Kept extends Set<QueryCtx>`. (`Set<T>`, of its own `T`: it has that by itself.) */
+  const basesOf = (t: ts.Type): readonly ts.Type[] => {
+    const of = (t as ts.TypeReference).target ?? t;
+    if (!of.isClassOrInterface?.() || !of.symbol.declarations?.some((d) => a.inProject(d))) return [];
+    return checker.getBaseTypes(of).flatMap(heldBy).filter((x) => !(x.flags & ts.TypeFlags.TypeParameter));
+  };
   // (A tuple has no name.)
   const isCtx = (t: ts.Type): boolean => isReference(t) && CTX.test(t.symbol?.name ?? "") && !!t.symbol.declarations?.every((d) => SERVER.test(d.getSourceFile().fileName));
   const isPick = (t: ts.Type): boolean => !isReference(t) && !!t.aliasSymbol && PICKS.has(t.aliasSymbol.name) && !!t.aliasSymbol.declarations?.every((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
@@ -152,8 +158,8 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
         const [listed, index] = [y.getNumberIndexType() ?? y.getStringIndexType(), x.getNumberIndexType() ?? x.getStringIndexType()];
         if (listed) for (const h of index ? [index] : checker.getPropertiesOfType(x).filter((p) => !p.declarations?.length || isOurs(p, x)).map((p) => checker.getTypeOfSymbol(p))) meets(h, listed);
         for (const p of y.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) ? checker.getPropertiesOfType(y) : []) {
-          // (One of a `Record<"a", R>` is declared nowhere.)
-          if (p.declarations?.length && !isOurs(p, y)) continue;
+          // (Those of the language's own and of Convex's have no other's in them, and one of a `Record<"a", R>` is declared nowhere.)
+          if (p.declarations?.length && p.declarations.every((d) => isConvex(d) || a.program.isSourceFileDefaultLibrary(d.getSourceFile()))) continue;
           const h = checker.getPropertyOfType(x, p.name);
           const by = h ? checker.getTypeOfSymbol(h) : index;
           if (by) meets(by, checker.getTypeOfSymbol(p));
@@ -261,6 +267,14 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       const has = isAny(from) ? [] : holds(from);
       lose(holds(to).filter((m) => !has.includes(m)));
       if (!isAny(from)) meets(from, to);
+    }
+    // `function up(c: QueryCtx): QueryCtx; function up(c: any): any { … }`: what the body gives, for what each of the others says.
+    if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body) {
+      const by = checker.getSignatureFromDeclaration(n);
+      for (const d of (n.name && checker.getSymbolAtLocation(n.name)?.declarations) ?? []) {
+        const says = d !== n && isFnNode(d) && !d.body ? checker.getSignatureFromDeclaration(d) : undefined;
+        if (by && says) meets(checker.getReturnTypeOfSignature(by), checker.getReturnTypeOfSignature(says));
+      }
     }
     if (ts.isTypePredicateNode(n)) lose(n.type ? holds(checker.getTypeFromTypeNode(n.type)) : []);
     // What a package gives.

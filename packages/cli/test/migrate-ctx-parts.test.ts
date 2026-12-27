@@ -53,9 +53,12 @@ describe("a helper that takes one member of the ctx, with the types that Convex 
     ["beside triggers that have a ctx of their own", "export const triggers = new Triggers<DataModel, MutationCtx & { seen: string[] }>();\n"],
     ["beside a ctx that a package of Convex's is given", near("MutationCtx", "return await abortSowing(ctx, id);")],
     ["beside a cast to less", near("QueryCtx", 'return !!(ctx as Partial<Pick<AnyOf<DataModel>, "runQuery">>).runQuery;')],
+    ["beside a part of a ctx with more in it", `type With<T> = QueryCtx & { of: T };\nasync function soil(ctx: Pick<With<Doc<"docs">>, "db">) { return await ctx.db.query("docs").first(); }\n${near('With<Doc<"docs">>', "void id; return await soil(ctx);")}`],
     ["beside a builder that adds nothing to the ctx", `const own = customQuery(query, customCtx(async (ctx) => { await ctx.auth.getUserIdentity(); return {}; }));\n${SOIL}export const g = own({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => await soilOf(ctx, id) });\n`],
     ["beside a ctx with more in it, by a type of the app's", `type With<T> = QueryCtx & { of: T };\n${SOIL}${near('With<Doc<"docs">>', "return await soilOf(ctx, id);")}`],
     ["beside any that is given for a database", `${SOIL}export const g = async (id: Id<"docs">) => await soilOf(loose, id);\n`],
+    ["beside a type that extends one of the language's", 'interface Named<T> extends Set<T> { at?: number }\nconst sizeOf = (g: Named<string> | Map<string, QueryCtx>) => g.size;\nexport const add = (g: Named<string>, c: QueryCtx, by: Named<QueryCtx>) => { g.add("a"); by.add(c); return sizeOf(g); };\n'],
+    ["beside a function that says more of what it gives in another place", 'function same(c: QueryCtx): QueryCtx;\nfunction same(c: Any): Any { return c; }\n' + near("QueryCtx", "return await same(ctx).db.get(id);")],
   ])("%s: converts", async (_, source) => {
     expect(await converted(source + PLAIN)).toEqual({ isSync: true, said: [] });
   });
@@ -83,6 +86,7 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
   const EACH = "const all: Array<Promise<string[]>> = []; g.each((c) => { all.push(seedsOf(c, [id])); }); return await Promise.all(all);";
   const RACKS = 'import { counted, type Crate, type Shelf } from "racks";\n';
   const CTXS = 'type Ctxs = Record<"near" | "far", QueryCtx>;\n';
+  const KEPT = "interface Kept extends Set<QueryCtx> { at?: number }\nasync function mid(g: Kept) { for (const c of g) return await seedsOf(c, []); return []; }\n";
   const HOLDER = "type Holder<T> = { each(f: (c: T) => void): void; n: number };\n";
   it.each<[string, string]>([
     ["what a function of a picked object is called with", `${HOLDER}const h: Pick<Holder<any>, "each"> = loose;\n${f(`const g: Pick<Holder<QueryCtx>, "each"> = h; ${EACH}`)}`],
@@ -138,6 +142,11 @@ export const caught = mutation({ args: { id: v.id("docs") }, handler: async (ctx
     ["a member of a record with a name, that nobody writes to", `${RACKS}${CTXS}async function mid(g: Readonly<Ctxs>) { return await seedsOf(g.near, []); }\n${f("return [id, await mid(counted({ near: ctx, far: ctx }))];")}`],
     ["a member of a record with a name, in an object", `${RACKS}${CTXS}async function mid(i: { all: Ctxs }) { return await seedsOf(i.all.near, []); }\n${f("return [id, await mid(counted({ all: { near: ctx, far: ctx } }))];")}`],
     ["an object of any, for a record with a name", `${RACKS}${CTXS}async function mid(h: { near: any; far: any }) { const g: Ctxs = h; return await seedsOf(g.near, []); }\n${f("return [id, await mid({ near: counted(ctx), far: 1 })];")}`],
+    // (These were taken for a ctx before too.)
+    ["a member of an object of any, for one of a package's type", `${RACKS}async function mid(g: Shelf<QueryCtx>) { return await seedsOf(g.ctx, []); }\n${f("const h: { ctx: any; n: number } = { ctx: counted(ctx), n: 1 }; return [id, await mid(h)];")}`],
+    ["any, for a set of ctxs with a name", `${RACKS}${KEPT}${f("return [id, await mid(counted(ctx))];")}`],
+    ["a set of any, for a set of ctxs with a name", `${RACKS}${KEPT}${f("const h: Set<any> = new Set([counted(ctx)]); return [id, await mid(h)];")}`],
+    ["what a function gives that says more of it in another place", `${RACKS}function up(c: QueryCtx): QueryCtx;\nfunction up(c: any): any { return counted(c); }\n${f("return [id, await seedsOf(up(ctx), [])];")}`],
     ["triggers of a class that is anything", `${RACKS}const T: typeof Triggers = counted(1);\nconst made: Triggers<DataModel, MutationCtx> = new T<DataModel, MutationCtx>();\nmade.register("docs", async (c, change) => { await seedsOf(c, [change.id]); });\n${PLAIN}`],
   ])("%s: stays", async (_, source) => {
     const { isSync, said } = await converted(source);
