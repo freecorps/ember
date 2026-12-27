@@ -28,7 +28,7 @@ host.getSourceFile = (f, ...x) => {
 };
 /** The errors of Ember's types in the converted files that have triggers. */
 const typeErrors = (dir: string, files: readonly string[]): string[] => {
-  const program = ts.createProgram(files.map((f) => join(dir, "ember", f)), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] }, host);
+  const program = ts.createProgram(files.map((f) => join(dir, "ember", f)), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, allowJs: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] }, host);
   return files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, "ember", f))).map((d) => `${f}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
 };
 /** `gone`: what the converted file has nothing of. It converts, has Ember's types, and does in Ember what it does in Convex (`holes`: the rows too). */
@@ -40,7 +40,7 @@ export const converts = async (source: string, files?: Record<string, string>, f
     expect(x.original[1]).toHaveProperty("value");
   }
   expect(r.text).not.toMatch(gone);
-  expect(typeErrors(r.a.dir, ["b.ts", "triggers.ts"])).toEqual([]);
+  expect(typeErrors(r.a.dir, ["b.ts", "triggers.ts", ...Object.keys(files ?? {}).filter((f) => /^\w+\.(m?js|mts)$/.test(f))])).toEqual([]);
   return r;
 };
 

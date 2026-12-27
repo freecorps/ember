@@ -388,8 +388,43 @@ export const holdsTrigger = trigger(watch("holds"), { nested: false });   // whe
 A `change` that is `any` there, or has documents that are, stays `any`: a field of one table is an error in `Change<"loans" | "holds">`. An export is
 named `loansTrigger2`, `loansTrigger3`, … when the file has that word already.
 
-The function may have the table as a type of its own (`<T extends (typeof TABLES)[number]>(table: T)`). The list is texts under `as const`, and only loops go through it. The function only registers, and only the loop calls it. Any other loop, `forEach`, a list made of
-others or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
+The function may have the table as a type of its own (`<T extends (typeof TABLES)[number]>(table: T)`). It only registers, and only the loop calls it.
+
+The loop may have a condition on the name, and may register by itself, which becomes a function of the table:
+
+```ts
+for (const table of STOCK) { if (table !== "bills") index(table); }          // no trigger for "bills"
+for (const table of ["stamps", "parts"] as const) triggers.register(table, async (_ctx, change) => { if (change.oldDoc) throw new Error(`${table} never changes`); });
+
+const triggerOn = (table: "stamps" | "parts") => (_ctx: TriggerCtx, change: Change<"stamps" | "parts">) => { ... };
+export const stampsTrigger = triggerOn("stamps");
+export const partsTrigger = triggerOn("parts");
+```
+
+A table may be in several loops and have a `register` of its own: its triggers run in the order of the loops and calls in the file, as in Convex.
+
+**The list** may be a constant of any file of the app, or of a package of the same repository, and may be worked out there (`packages/cli/src/migrate/table-lists.ts`):
+
+```ts
+export const DEFS = { member: { table: "members" }, loan: { table: "loans" }, late: { table: "loans" } } as const;
+export const KINDS = Object.keys(DEFS) as Kind[];
+export const STOCK = Array.from(new Set(KINDS.map((kind) => DEFS[kind].table))) as StockTable[];
+```
+
+- **What is read** is a closed list: texts, numbers, objects and lists under `as const`, spreads of these, `Object.keys`, `values` and `entries`, `map` and `filter` with an arrow that reads members and compares (`===`, `!==`, `==` and `!=` of one type, `!`, `&&`, `||`), `includes` and `has` (`if (!SKIP.includes(table))`), `Set` and `Array.from`. A call of anything else, `process.env`, a name that
+  stands for a text, a key that is worked out: the item names it. A type is no proof, for a cast may say anything.
+- **Nothing may change it, or what it is made of**, in any file. Each use of these constants is one that is known to change nothing: a read, `includes`, a callback, a helper of the app that does no more, the default of a parameter (`asked = KINDS`), an object that has it and is only read. A list that `filter`, `slice`, a spread or
+  `Object.values` makes is a new one: with only texts and numbers in it, anything may be done to it. Any other use, such as `sort`, a package that is given it, or its module taken whole (`import()`), keeps the triggers manual. The item names up to three. `[...LIST]` gives such code a copy.
+- **How it is followed** is coarse on purpose. What is taken out of a list by its place may be any of it. An object or a list that is put together of a constant and other things has members that are not known, and nothing may be called on it but an arrow that is written there. A function is followed when it is a
+  plain one: not a generator, not async, not a function expression with a name of its own, not in a `namespace`, and not written twice. What is called a list only by its type is not taken for one. `export default` is read only of the bare name.
+- **It must be there when the loop runs, and be the code that runs.** Refused: a constant of a `namespace`, one that is made further down, one whose file loads the file that reads it (in Convex's bundle it may still be `undefined` then), and one for which another file runs than TypeScript reads, as with `{ "types": "./index.ts", "default": "./dist/index.js" }`.
+  The last two are asked of esbuild (`packages/cli/src/migrate/runs.ts`): it bundles the app with the settings of Convex's CLI, once, and only when another file has a part of the list. It writes nothing and runs no code of the app. Where an import takes another file than TypeScript has, neither of the two may come to load a file that has a part of the list, or that is given it, or the one with the `Triggers`: one that has nothing of them
+  (a part of a package with a file of its own under `convex`) is no matter. The same goes for a file whose code is not read. An import of the app, on the way from the loop's file, that it does not find, or that is a `require`, refuses, and so does an app with a file that is a link to another. The item names both files.
+- **Its type must have all the names**: `Object.keys(BY) as "docs"[]`, of an object with `audit` too, refuses, for `watch("audit")` would not type-check.
+- The names are written out, so **a table that is added to the list later has no trigger in Ember**. An item to review names the list and its file, and the constants that the condition asks.
+- Comments of the loop, and of what is around the function in `register(...)`, go before what becomes of it. `@ts-expect-error` there becomes `@ts-ignore`, since the error may be gone. In a file of JavaScript the output has no types, a `/** … */` on what is written anew becomes `/* … */`, and `// @ts-check` becomes `// @ts-nocheck`, with an item to review.
+
+Any other loop, `forEach`, or a loop or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
 
 ### What still refuses, and why
 
@@ -398,7 +433,7 @@ the parts that stop it. 1 and 2 convert, and are of use by themselves. Its build
 
 | # | What stops it | What a safe conversion would be |
 | --- | --- | --- |
-| 1 | Triggers registered in a loop | Converts, in the form above |
+| 1 | Triggers registered in a loop | Converts, in the forms above |
 | 2 | `ctx.innerDb` handed on | Converts, as in "`innerDb` writes" (§2) |
 | 3 | The value in that object: `note({ db: ctx.innerDb, touched: ctx.touched }, id)`. The helper's `c.touched` counts as a read of a `ctx` | `ctx.txn.get(touchedState)` in the object, and the helper as it is, if every caller of it passes such an object |
 | 4 | The values given to the flush as an argument: `flushRuns(ctx, runs)` | One more kind of value, read only as `runs[k]` |

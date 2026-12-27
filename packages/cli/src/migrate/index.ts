@@ -289,6 +289,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const httpModule = code.filter((f) => /^http\.(ts|tsx|js|mjs)$/.test(f));
   const name = (file: string) => outside.copies.get(rel(file)) ?? rel(file);
   const a = new Analysis(program, new Set(abs.keys()), rel, name);
+  a.folder = src;
   a.tests = {
     files: [...tests].map((f) => ({ file: f, text: start(f) })),
     resolve: (from, spec) => {
@@ -645,7 +646,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     notConverted: [...failed].map(([file, error]) => ({ file: outside.copies.get(file) ?? file, error })).sort((x, y) => x.file.localeCompare(y.file)),
     findings,
     errors,
-    triggers: st.triggers,
+    triggers: st.triggers.map(({ module, name, table }) => ({ module, name, table })),
     refused: st.refused,
     sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
     written,
@@ -744,9 +745,11 @@ function triggerNames(triggers: MigrationState["triggers"], skipModule: string |
 
 function triggersImports(triggers: MigrationState["triggers"], skipModule: string | null, text = ""): string {
   const names = triggerNames(triggers, skipModule, text);
-  const byModule = new Map<string, string[]>();
-  for (const t of triggers) if (t.module !== skipModule) byModule.set(t.module, [...(byModule.get(t.module) ?? []), names.get(t) === t.name ? t.name : `${t.name} as ${names.get(t)}`]);
-  const imports = [...byModule].map(([m, all]) => `import { ${all.join(", ")} } from "./${m}";`);
+  // (`lists.mts` is imported as `./lists.mjs`: without an ending it is not found, or is `lists.ts`.)
+  const specOf = (file: string): string => `./${file.replace(/\.[jt]sx?$/, "").replace(/\.([cm])ts$/, ".$1js")}`;
+  const bySpec = new Map<string, string[]>();
+  for (const t of triggers) if (t.module !== skipModule) bySpec.set(specOf(t.file), [...(bySpec.get(specOf(t.file)) ?? []), names.get(t) === t.name ? t.name : `${t.name} as ${names.get(t)}`]);
+  const imports = [...bySpec].map(([spec, all]) => `import { ${all.join(", ")} } from ${JSON.stringify(spec)};`);
   return `import { defineTriggers } from "./_generated/server";\n${imports.join("\n")}${imports.length ? "\n" : ""}`;
 }
 
