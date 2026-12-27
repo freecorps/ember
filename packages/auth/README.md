@@ -146,8 +146,10 @@ const getAuth = createServerFn({ method: "GET" }).handler(async () => (await get
   `auth`, and `EmberQueryClient` without `subscribeTo: "cached"`, which would subscribe before the token is there.
   `initialToken={null}` says that the server found nobody signed in: the page goes on as nobody. With no `initialToken` (an
   app with no server render) what the children call waits until Better Auth has said who is signed in: queries are loading,
-  and a mutation runs as that user. When Better Auth cannot say, that is as nobody. When it gives no answer at all, a
-  question for the token fails after 10 s (`auth_failed` in `onError`) and the client asks again.
+  and a mutation runs as that user. Only an answer (a session, none, or a 401) says who is signed in. When
+  `/get-session` fails (no network, a 5xx), that is still not known: `isLoading` stays `true`, nobody is signed out, and it
+  is asked again, after 250 ms at first and at most 30 s later. A question for the token that waits 10 s for all this
+  fails (`auth_failed` in `onError`), and the client asks again.
 
 **Redirects.** `/token`, as `EmberAuthProvider` asks for it, follows none. The rest of Better Auth's client is yours, and it
 does: a 307 or a 308 in front of your auth address would take a sign-in's password to where it points. Turn that off for
