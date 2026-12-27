@@ -104,6 +104,72 @@ describe("a load by an id that may be of one of several tables", () => {
   });
 });
 
+// The write after the `catch`, by such an id: it is of each of these tables, and of no other.
+describe("a write by an id that may be of one of several tables", () => {
+  const MARK = 'type SackId = string & { __tableName: "sacks" };\ntype Mark = { type: "cart"; id: CartId } | { type: "sack"; id: SackId };\nconst mark = { type: "cart", id: "carts:a" as string } as Mark;\n';
+  const POINT = 'async function pointAt(ctx: MutationCtx, mark: Mark, by: MillId) {\n  const to = (await ctx.db.get(mark.id)) as { by?: MillId } | null;\n  if (to?.by === undefined) await ctx.db.patch(mark.id, { by });\n}\n';
+  const AFTER = "await pointAt(ctx, mark, id);";
+  const ANY = "(id: string) => id as any";
+  const OF_T = (of: string) => `async function rename<T extends ${of}>(ctx: MutationCtx, id: string & { __tableName: T }) { await ctx.db.patch(id, { name: "x" }); }\n`;
+  const TRIGGERS = (writes: string) => `import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+const triggers = new Triggers<any, MutationCtx>();
+triggers.register("sacks", async (ctx, change) => { ${writes} });
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+`;
+  const owned = (source: string) => source.replace("f = mutation({", "f = own({ args: {},");
+  it.each<[what: string, parts: Parts]>([
+    ["of a union of objects", { more: MARK + POINT, after: AFTER }],
+    ["by the function's own parameter", { more: MARK + OF_T('"carts" | "sacks"'), after: "await rename(ctx, mark.id);" }],
+    ["that it deletes", { more: MARK, after: "await ctx.db.delete(mark.id);" }],
+    ["by the name of the table", { more: MARK, after: 'const table = (id === "mills:b" ? "logs" : "carts") as "logs" | "carts"; await ctx.db.insert(table, { id });' }],
+  ])("is none of what the loads read: %s", async (_, parts) => {
+    const { source, out, said } = migrate(APP(parts));
+    expect(said).toEqual([]);
+    expect(out).toContain("runAll(");
+    await same(source, out);
+  });
+  it("runs the triggers of each", () => {
+    const parts = { after: AFTER, more: MARK + POINT };
+    const quiet = migrate(owned(APP({ ...parts, more: TRIGGERS('await ctx.db.insert("logs", { id: change.id });') + parts.more })));
+    expect(quiet.said.join("\n")).not.toMatch(/written after that/);
+    expect(quiet.out).toContain("runAll(");
+    const { out, said } = migrate(owned(APP({ ...parts, more: TRIGGERS('await ctx.db.patch("mills:a" as string as MillId, { sacks: 9 });') + parts.more })));
+    expect(said.join("\n")).toMatch(/may read `mills`, which is written after that/);
+    expect(out).not.toContain("runAll(");
+  });
+  // (Two of a list that fails as one: what one writes and the other reads later is a race in Convex.)
+  const BOTH = (first: string, second: string, more = "") => APP({ more: `${MARK}${POINT}const cart = "carts:a" as string as CartId;\nasync function cartOf(ctx: MutationCtx, a: MillId, b: CartId) { await ctx.db.get(a); await ctx.db.get(a); return ((await ctx.db.get(b)) as Mill | null)?.name; }\n${more}`, after: `await Promise.all([${first}, ${second}]);` }).replace(/  let seen[^]*?seen = null; \}\n/, "").replace("return [seen,", "return [");
+  it("is no race with a read of another table, and is one with a read of its own", async () => {
+    const { source, out, said } = migrate(BOTH("pointAt(ctx, mark, id)", "nameOf(ctx, id)"));
+    expect(said).toEqual([]);
+    expect(out).not.toMatch(IS_ASYNC);
+    await same(source, out);
+    const race = migrate(BOTH("pointAt(ctx, mark, id)", "cartOf(ctx, id, cart)"));
+    expect(race.said.join("\n")).toMatch(/one reads or changes what the other writes/);
+    expect(race.out).toMatch(IS_ASYNC);
+  });
+  it("waits its turn only where each table has a trigger", () => {
+    const writes = ['ctx.db.patch(mark.id, { name: "x" })', 'ctx.db.patch(mark.id, { name: "y" })'] as const;
+    const one = TRIGGERS('await ctx.db.insert("logs", { id: change.id });');
+    const all = one.replace("const own", 'triggers.register("carts", async (ctx, change) => { await ctx.db.insert("logs", { id: change.id }); });\nconst own');
+    expect(migrate(owned(BOTH(...writes, all))).said).toEqual([]);
+    expect(migrate(owned(BOTH(...writes, one))).said.join("\n")).toMatch(/one reads or changes what the other writes/);
+  });
+  it.each<[what: string, parts: Parts]>([
+    ["one is what the loads read", { more: (MARK + POINT).replace('{ type: "sack"; id: SackId }', '{ type: "mill"; id: MillId }'), after: AFTER }],
+    ["one is any text", { more: (MARK + POINT).replace('{ type: "sack"; id: SackId }', '{ type: "none"; id: string }'), after: AFTER }],
+    ["it is `any`", { more: `const anyId = ${ANY};\n`, after: 'await ctx.db.patch(anyId(id), { name: "x" });' }],
+    ["a cast says so of a text", { more: MARK, after: 'await ctx.db.patch(String(id) as CartId | SackId, { name: "x" });' }],
+    ["it is a type parameter that may be any", { more: MARK + OF_T("string"), after: "await rename(ctx, mark.id);" }],
+    ["the table's name is one that they read", { after: 'const table = "logs" as "logs" | "mills"; await ctx.db.insert(table, { id });' }],
+  ])("may be of what the loads read where %s", (_, parts) => {
+    const { out, said } = migrate(APP(parts));
+    expect(out).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(/may read `mills`, which is written after that/);
+  });
+});
+
 // By the stone alone, so that a failed load is asked for again for another mill: that one is kept.
 describe("a load that goes on with what another gave", () => {
   const THEN = (then: string, more = ""): string => APP({ key: "stone", starts: `millOf(ctx, id, stone, bin)${then}`, gives: "return stone === \"new\" ? id : stone;", more }).replace("return [seen,", 'const last = await grind(ctx, grain, "mills:b" as MillId, "worn", bin).catch((e: Error) => e.message); return [last, seen,');

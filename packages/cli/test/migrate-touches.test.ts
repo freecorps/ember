@@ -263,6 +263,7 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy`, spread": log("void { ...client };", CLIENT),
   "a `Proxy`, written to": log('client.name = "b";', CLIENT),
   "a `Proxy`, asked for a name": log('void ("name" in client);', CLIENT),
+  "a `Proxy` in an error that is caught and printed": log("try { throw new Oops(client); } catch (e) { JSON.stringify(e); }", `${CLIENT}class Oops extends Error { constructor(readonly client: Client) { super("a"); } }\n`),
   "a `Proxy`, asked what class it is of": log("void (client instanceof Map);", CLIENT),
   "a `Proxy`, gone over by its names": log("for (const k in client) void k;", CLIENT),
   "a `Proxy`, by `Object.entries`": log("Object.entries(client);", CLIENT),
@@ -693,6 +694,14 @@ function textOf(doc: object | null) {
 function put(all: Map<string, Due>, d: Due) { all.set(d.shelf, d); }
 async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.insert("logs", { name: d.shelf + now }); }
 `;
+  // The two rows are compared as texts, without the members that a table leaves out; the table may leave none out.
+  const PRINTS = {
+    "a function that calls itself for each member": 'function print(x: unknown): string { if (x === null || typeof x !== "object") return JSON.stringify(x) ?? ""; if (Array.isArray(x)) return `[${x.map(print).join()}]`; return Object.keys(x).sort().map((k) => `${k}:${print((x as Record<string, unknown>)[k])}`).join(); }',
+    "one that goes over the entries": 'function print(x: unknown): string { if (x === null || typeof x !== "object") return JSON.stringify(x) ?? ""; if (Array.isArray(x)) return `[${x.map(print).join()}]`; return Object.entries(x).map(([k, y]) => `${k}:${print(y)}`).join(); }',
+    "one that puts the members in order first": "function sorted(x: unknown): unknown { if (Array.isArray(x)) return x.map(sorted); if (x && typeof x === \"object\") return Object.fromEntries(Object.keys(x).sort().map((k) => [k, sorted((x as Record<string, unknown>)[k])])); return x; }\nconst print = (x: unknown) => JSON.stringify(sorted(x));",
+  };
+  const shown = (print: string, part = "const copy: Record<string, unknown> = { ...doc }; for (const k of out) delete copy[k]; return copy;", more = "") =>
+    made('if (change.oldDoc && change.newDoc && print(shown(table, change.oldDoc)) === print(shown(table, change.newDoc))) return; await note(ctx, { shelf: d.shelf, of: change.id });', `${NOTE}const LEFT_OUT: Partial<Record<string, readonly string[]>> = { books: ["seen"] };\nfunction shown(table: string, doc: object) { const out = LEFT_OUT[table]; if (!out) return doc; ${part} }\n${print}\n${more}`);
   const EACH = 'for (const x of all.values()) if (x.shelf) await apply(ctx.innerDb, x, Date.now());';
   const SAME = 'if (textOf(change.oldDoc) === textOf(change.newDoc)) return; await ctx.db.insert("logs", { name: d.shelf });';
   const MAP = "const all = new Map<string, Due>();";
@@ -708,6 +717,7 @@ async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.inse
     ["is put in a `Map` as an object of its members", made(`${MAP} put(all, { shelf: d.shelf }); ${EACH}`, DUE)],
     ["is put in a list", made("const all: Due[] = []; all.push(d); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
     ["is scheduled", made('await ctx.scheduler.runAfter(0, "a:m" as any, { id: change.id, shelf: d.shelf }); await ctx.db.insert("logs", { name: d.shelf });')],
+    ...Object.entries(PRINTS).map(([by, print]): [string, Record<string, string>] => [`is compared as a text, by ${by}`, shown(print)]),
   ])("of such a table, which %s: it is a row, too", (_, files) => {
     const { why, out } = mark(files);
     expect(why).not.toMatch(/not known/);
@@ -735,6 +745,14 @@ async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.inse
     ["is taken out of a `Map` by its key, and given a `Proxy`", made(`${MAP} put(all, d); (all.get(d.shelf) as any).meta = card; await ctx.db.patch(d.shelf, { name: "t" });`, DUE)],
     ["is taken out of a `Map` by a helper, and given a `Proxy`", made(`${MAP} put(all, d); spoil(all); ${EACH}`, `${DUE}function spoil(all: Map<string, Due>) { all.forEach((x) => { (x as any).meta = card; }); }\n`)],
     ["is put in a list that another one is spread in", made("const all: Due[] = []; all.push(d); all.push(...[card]); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
+    ...Object.entries(PRINTS).flatMap(([by, print]): Array<[string, Record<string, string>]> => [
+      [`is compared as a text, where the copy has a \`Proxy\`, by ${by}`, shown(print, "const copy: Record<string, unknown> = { ...doc }; copy.more = card; return copy;")],
+      [`is compared as a text, where a list with a \`Proxy\` is printed too, by ${by}`, shown(print, undefined, "export const all = [card].map(print);")],
+      [`is compared as a text, where the function goes where its calls are not seen, by ${by}`, shown(print, undefined, 'import { install } from "watch-rows";\ninstall(print);')],
+    ]),
+    ["is compared as a text, by one that puts a `Proxy` in the lists that it goes over", shown(PRINTS["one that goes over the entries"].replace("return `[", "(x as any).at = card; return `["))],
+    ["is compared as a text, by one that puts a `Proxy` in what it makes of it", shown(PRINTS["one that puts the members in order first"].replace("[k, sorted(", '[k, k === "a" ? card : sorted('))],
+    ["is compared as a text, by one that puts it in what is made of its members", shown(PRINTS["one that puts the members in order first"].replace("JSON.stringify(sorted(x))", "{ const y: any = sorted(x); y.more = card; return JSON.stringify(y); }"))],
   ])("of such a table, which %s: stays not known", (_, files) => {
     const { why, out } = mark(files);
     expect(why).toMatch(/what an element changes is not known, by `|but an element changes `put\(all, d\)`/);
@@ -758,6 +776,119 @@ async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.inse
   ])("%s: stays not known", (_, files) => {
     const { why, out } = mark(files);
     expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+  // Functions that are given a test or a visitor, and call it from a function of their own, or hand it on to themselves.
+  /** (The app has a `Proxy` that is no rule and no run.) */
+  const seen = (body: string, more: string) => ({ ...generic(body, more), "a.ts": APP.replace("{ _id: string; shelf", "{ _id: string; _creationTime: number; shelf") });
+  const RULES = `type Rule = { field: string; value: string; not?: boolean };
+type Part = Rule | { how: "all" | "one"; parts: Part[] };
+const isRule = (p: Part): p is Rule => "field" in p;
+const LOG = { n: 0 };
+export function fits(part: Part, test: (rule: Rule) => boolean): boolean {
+  const judge = (how: "all" | "one", parts: Part[]): boolean => {
+    for (const p of parts) {
+      const ok = isRule(p) ? test(p) !== Boolean(p.not) : judge(p.how, p.parts);
+      if (how === "one" && ok) return true;
+      if (how === "all" && !ok) return false;
+    }
+    return how === "all";
+  };
+  return judge("all", [part]);
+}
+function walk(parts: readonly Part[], visit: (rule: Rule) => void) { for (const p of parts) if (isRule(p)) visit(p); else walk(p.parts, visit); }
+const partOf = (value: string): Part => ({ how: "all", parts: [{ field: "shelf", value }] });
+function uses(part: Part, field: string) { let is = false; walk([part], (rule) => { if (rule.field === field) is = true; }); return is; }
+`;
+  const TELL = 'await ctx.db.insert("logs", { name: d.shelf });';
+  const FITS = `if (fits(partOf("a"), (rule) => rule.value === d.shelf)) ${TELL}`;
+  const USES = `if (uses(partOf("a"), "shelf")) ${TELL}`;
+  it.each<[string, Record<string, string>]>([
+    ["a function of its own calls", seen(FITS, RULES)],
+    ["it hands on to itself", seen(USES, RULES)],
+    ["it hands on to another", seen(`if (some(partOf("a"), (rule) => rule.value === d.shelf)) ${TELL}`, `${RULES}const some = (part: Part, test: (rule: Rule) => boolean) => fits(part, test);\n`)],
+    ["is one that has a name", seen(`if (fits(partOf("a"), isShelf)) ${TELL}`, `${RULES}const isShelf = (rule: Rule) => rule.field === "shelf";\n`)],
+    ["some calls do not give", seen(`if (count(partOf("a")) + count(partOf("b"), (rule) => rule.field === d.shelf)) ${TELL}`, `${RULES}const count = (part: Part, test?: (rule: Rule) => boolean) => { const each = (p: Part): number => (isRule(p) ? (!test || test(p) ? 1 : 0) : p.parts.length); return each(part); };\n`)],
+  ])("a function that a helper is given, which %s: it is seen", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).not.toMatch(/not known|an element changes/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["another call gives one of a package", seen(`${FITS} fits(partOf("b"), install);`, `import { install } from "watch-rows";\n${RULES}`)],
+    ["another call gives one out of a table", seen(`${FITS} fits(partOf("b"), TESTS.get(d.shelf)!);`, `${RULES}const TESTS = new Map<string, (rule: Rule) => boolean>();\nexport const put = (k: string, f: (rule: Rule) => boolean) => TESTS.set(k, f);\n`)],
+    ["a package gives, that has the helper", seen(`${FITS} install(fits);`, `import { install } from "watch-rows";\n${RULES}`)],
+    ["another call gives in a spread", seen(`${FITS} fits(...(ASKED as [Part, () => boolean]));`, `${RULES}export const ASKED: unknown[] = [];\n`)],
+    ["the helper may be given a value for", seen(FITS, RULES.replace("const judge =", "test = (LOG as any).test ?? test; const judge ="))],
+    ["puts a `Proxy` in the row that it has", seen(FITS.replace("=> rule.value === d.shelf", "=> { (d as any).meta = mailer(); return !!rule; }"), RULES)],
+    ["changes what is at module level", seen(FITS.replace("=> rule.value === d.shelf", "=> { LOG.n += 1; return !!rule; }"), RULES)],
+    ["changes that by a second call of the helper", seen(`${USES} walk([partOf("b")], () => { LOG.n += 1; });`, RULES)],
+  ])("a function that a helper is given, which %s: stays async", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `|an element changes `LOG/);
+    expect(out).not.toContain("runAll(");
+  });
+
+  // What is done once in a transaction, by a mark on an object that the builder puts on the ctx.
+  const QUEUE = `type Run = { queued: Set<string>; sorted: boolean; at?: { n: number } };
+type Own = MutationCtx & { innerDb: MutationCtx["db"]; run: Run };
+async function enqueue(db: MutationCtx["db"], job: { shelf: string; id: string }, run: Run) {
+  const key = job.shelf + ":" + job.id;
+  if (run.queued.has(key)) return;
+  run.queued.add(key);
+  await db.insert("jobs", { name: key });
+  if (run.sorted) return;
+  run.sorted = true;
+  await db.insert("sorts", { name: "all" });
+}
+async function queue(ctx: Own, job: { shelf: string; id: string }) { await enqueue(ctx.innerDb, job, ctx.run); }
+`;
+  /** `after`: what the mutation does once the failure is caught. `own`: what is beside it. */
+  const queued = ({ more = QUEUE, job = "await queue(ctx, { shelf: d.shelf, id: change.id });", after = "", own = "" } = {}) => {
+    const files = seen(job, more);
+    return { ...files, "a.ts": files["a.ts"].replace("type MutationCtx }", "type MutationCtx }").replace('catch { return "no"; }', `catch (e) { console.error(e); } ${after}`).replace("export const m", `${own}export const m`) };
+  };
+  const BY_BLOCK = QUEUE.replace("if (run.queued.has(key)) return;\n  run.queued.add(key);\n  await db.insert(\"jobs\", { name: key });", "if (!run.queued.has(key)) { run.queued.add(key); await db.insert(\"jobs\", { name: key }); }").replace("if (run.sorted) return;\n  run.sorted = true;\n  await db.insert(\"sorts\", { name: \"all\" });", "if (!run.sorted) { run.sorted = true; await db.insert(\"sorts\", { name: \"all\" }); }");
+  const OWN = 'type Own = MutationCtx & { run: { queued: Set<string>; sorted: boolean } };\n';
+  const said = (files: Record<string, string>) => {
+    const r = migrateFiles(files);
+    return { review: r.findings.filter((x) => x.code === "run-all").map((x) => x.message).join("\n"), ...mark(files) };
+  };
+  it.each<[string, Record<string, string>]>([
+    ["asks, and marks it next", queued()],
+    ["marks it in the block of the `if`", queued({ more: BY_BLOCK })],
+    ["asks for a run that may not be there", queued({ more: QUEUE.replace("run: Run)", "run?: Run)").replace(/run\.(queued|sorted\))/g, "run?.$1").replace("run.sorted = true;", "run!.sorted = true;") })],
+    ["and the code after the `catch` writes a row, which marks too", queued({ after: 'await ctx.db.patch(id, { n: 2 });' })],
+  ])("a mark on the ctx, where a helper %s: converts, for a person to read", (_, files) => {
+    const { why, out, review } = said(files);
+    expect(why).not.toMatch(/not known|on the ctx/);
+    expect(out).toContain("runAll(rows.filter(");
+    expect(review).toMatch(/and with what is done once done by them \(`if \(/);
+  });
+  it.each<[string, Record<string, string>, RegExp?]>([
+    ["something is between the two", queued({ more: QUEUE.replace("run.queued.add(key);\n  await db.insert(\"jobs\", { name: key });", "await db.insert(\"jobs\", { name: key });\n  run.queued.add(key);") })],
+    ["another key is marked", queued({ more: QUEUE.replace("run.queued.add(key)", "run.queued.add(job.id)") })],
+    ["it is marked with no word of whether it was", queued({ more: QUEUE.replace("if (run.sorted) return;\n", "") })],
+    ["one that finds it marked does something else", queued({ more: QUEUE.replace("if (run.sorted) return;", 'if (run.sorted) return void (await db.insert("sorts", { name: job.shelf }));') })],
+    ["one that finds it marked gives something else back", queued({ more: QUEUE.replace("if (run.sorted) return;", "if (run.sorted) return null;") })],
+    ["the mark goes by something else", queued({ more: QUEUE.replace("run.sorted = true;", "if (job.id) run.sorted = true;") })],
+    ["there is an `else`", queued({ more: BY_BLOCK.replace(/\{ name: "all" \}\); \}/, '{ name: "all" }); } else await db.insert("sorts", { name: job.shelf });') })],
+    ["the flag is taken back", queued({ more: QUEUE.replace("run.sorted = true;", "run.sorted = true; run.sorted = false;") })],
+    ["the `Set` is emptied", queued({ more: QUEUE.replace("if (run.sorted)", "run.queued.clear(); if (run.sorted)") })],
+    ["another member is changed too", queued({ more: QUEUE.replace("if (run.sorted)", "if (run.at) run.at.n += 1; if (run.sorted)") })],
+    ["the code after the `catch` asks for the flag", queued({ own: OWN, after: "if ((ctx as Own).run.sorted) return \"late\";" }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` asks how many there are", queued({ own: OWN, after: "if ((ctx as Own).run.queued.size) return \"late\";" }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` asks how many there are, of an `any`", queued({ after: "if ((ctx as any).run.queued.size) return \"late\";" }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` asks for one in the `Set`", queued({ own: OWN, after: "if ((ctx as Own).run.queued.has(id)) return \"late\";" }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` does something else by the same flag", queued({ own: OWN, after: 'const { run } = ctx as Own; if (!run.sorted) { run.sorted = true; await ctx.db.insert("notes", { name: "first" }); }' }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` adds to the same `Set`", queued({ own: OWN, after: "(ctx as Own).run.queued.add(id);" }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` gives the run to a helper that reads it", queued({ own: `${OWN}const many = (run: Own["run"]) => run.queued.size > 1;\n`, after: 'if (many((ctx as Own).run)) return "late";' }), /may read what is on the ctx in another way/],
+    ["the code after the `catch` gives the ctx to a package", queued({ own: 'import { install } from "watch-rows";\n', after: "install(ctx);" }), /may read what is on the ctx in another way|may catch the failure/],
+    ["the code before kept the run under another name", queued({ own: `${OWN}const KEPT: { run?: Own["run"] } = {};\n`, after: 'if (KEPT.run?.sorted) return "late";' }).valueOf() as Record<string, string>],
+  ])("a mark on the ctx, where %s: stays async", (what, files, says = /what an element changes is not known|on the ctx/) => {
+    if (what.startsWith("the code before kept")) files["a.ts"] = files["a.ts"]!.replace("{ try {", "{ KEPT.run = (ctx as Own).run; try {");
+    const { why, out } = mark(files);
+    expect(why).toMatch(says);
     expect(out).not.toContain("runAll(");
   });
 });

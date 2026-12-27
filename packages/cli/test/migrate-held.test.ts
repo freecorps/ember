@@ -4,7 +4,7 @@
 // its case where it stays as it was with a manual item: (a) a test for "was it started", (b) a `try` around only one of
 // the two, (c) a write in between that a later step of the load reads, (d) a caught `Promise.all` of writes.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
 import { load, runConvex, runEmber, unchecked } from "./convex-sim.ts";
@@ -30,7 +30,7 @@ async function owner(ctx: QueryCtx, id: Id<"items">): Promise<string> {
 const HEAD_LINES = HEAD.split("\n").length - 1;
 let seq = 0;
 /** Converts a handler with this body (its first line is line `HEAD_LINES + 3`, L1 below). */
-function run(kind: "query" | "mutation", body: string, before = "") {
+function run(kind: "query" | "mutation", body: string, before = "", files: Record<string, string> = {}) {
   const text = `${HEAD}${before}export const f = ${kind}({
   handler: async (ctx, { ids, id }: { ids: Id<"items">[]; id: Id<"items"> }) => {
 ${body}
@@ -40,6 +40,10 @@ ${body}
   const dir = join(TMP, `migrate-held-${process.pid}-${seq++}`, "convex");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "a.ts"), text);
+  for (const [path, code] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), code);
+  }
   let r: MigrateResult;
   try {
     r = migrateConvex({ src: dir, dryRun: true });
@@ -225,6 +229,128 @@ const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  awa
     expect(unchecked(out)).toContain('import { runAll } from "@freecorps/ember-server";');
     if (before) expect(unchecked(out)).toContain("  runAll(ids.map((x) => () => ctx.db.delete(x)));");
     await same(body, before, out);
+  });
+
+  // What an element gives is made before there is a Promise.
+  const KEYED = '    try {\n      await Promise.all(ids.map((x) => ctx.db.insert("logs", { x: keyOf(x) })));\n    } catch {}';
+  const keyOf = (form: string, more = "") => `${more}function keyOf(value: string) {\n  return value.trim().toLowerCase().normalize(${form}).replace(/[\\u0300-\\u036f]/g, "").replace(/\\s+/g, " ");\n}\n`;
+  it.each(["", '"NFC"', '"NFD"', '"NFKC"', '"NFKD"'])("a text by `normalize(%s)`, which cannot fail: runAll", (form) => {
+    const { manual, handler } = run("mutation", KEYED, keyOf(form));
+    expect(manual).toEqual([]);
+    expect(handler).toContain('runAll(ids.map((x) => () => ctx.db.insert("logs", { x: keyOf(x) })));');
+  });
+  it.each([
+    ["another text", keyOf('"NFX" as "NFC"')],
+    ["a variable", keyOf("FORM", 'const FORM: string = "NFC";\n')],
+    ["what is given", keyOf("value")],
+    ["two", keyOf('"NFC", value')],
+    ["a list", keyOf('...(["NFC"] as const)')],
+    ["a text, in a function that casts", keyOf('"NFC"').replace("value.trim()", "(value as string).trim()")],
+    ["a text, in one that says `!`", keyOf('"NFC"').replace("value.trim()", "value!.trim()")],
+    ["a text that may be anything", keyOf('"NFC"').replace("value: string", "value: any").replace("  return value", "  const text: string = value;\n  return text")],
+    ["a text and one from outside that is not written there", keyOf('"NFC"', "const MARK = process.env.MARK!;\n").replace("value.trim()", "value.concat(MARK.trim())")],
+    ["a text and one of a `let`", keyOf('"NFC"', 'let mark = "a";\n').replace("value.trim()", "value.concat(mark)")],
+    ["a text, in one that throws", keyOf('"NFC"').replace("  return", '  if (!value) throw new Error("none");\n  return')],
+  ])("a text by `normalize` of %s, which may fail: manual", (_, before) => {
+    expect(run("mutation", KEYED, before).manual.map((x) => x.message).join()).toMatch(/an element may throw before it is a Promise \(`keyOf\(x\)`/);
+  });
+
+  it.each(["(x as string)", "x!", "...([x] as const)", "JSON.parse(x)", "ctx.auth"])("a function that cannot fail, given `%s`: manual", (given) => {
+    expect(run("mutation", KEYED.replace("keyOf(x)", `keyOf(${given})`), keyOf("")).manual.map((x) => x.message).join()).toMatch(/an element may throw before it is a Promise/);
+  });
+  // (`TITLES[1].title` is not there, and only a cast says that it is.)
+  const LOANS = `const TITLES = '[{"title":"a"},{},{"title":"c"}]';\n`;
+  const over = (list: string, given = "loan.title", first = "") => `    ${first}\n${KEYED.replace("ids.map((x)", `${list}.map((loan)`).replace("keyOf(x)", `keyOf(${given})`)}`;
+  const listed = (before: string, ...of: Parameters<typeof over>) => run("mutation", over(...of), `${LOANS}interface Loan { title: string; of?: { title: string } }\n${before}${keyOf("")}`);
+  it.each<[string, string, ...Parameters<typeof over>]>([
+    ["a list that a cast makes", "", "loans", "loan.title", "const loans = JSON.parse(TITLES) as { title: string }[];"],
+    ["one written there", "", "(JSON.parse(TITLES) as Loan[])"],
+    ["one with a type, of what may be anything", "", "loans", "loan.title", "const loans: Loan[] = JSON.parse(TITLES);"],
+    ["one of a module", "const ALL = JSON.parse(TITLES) as Loan[];\n", "ALL"],
+    ["one that a function gives", "const load = (): Loan[] => JSON.parse(TITLES);\n", "load()"],
+    ["one that a function gives, by a name of its own", "function load() {\n  const all = JSON.parse(TITLES) as Loan[];\n  return all.filter((x) => x.of === undefined);\n}\n", "load()"],
+    ["what is made of one", "", "loans", "loan.title", "const loans = (JSON.parse(TITLES) as Loan[]).map((x) => ({ title: x.title }));"],
+    ["what is pushed", "", "loans", "loan.title", "const loans: Loan[] = [];\n    loans.push(JSON.parse(TITLES) as Loan);"],
+    ["what is put in one later", "", "loans", "loan.title", 'const loans: Loan[] = [{ title: "a" }];\n    loans[0]!.title = JSON.parse(TITLES);'],
+    ["what is spread", "", "[...(JSON.parse(TITLES) as Loan[])]"],
+    ["a member by a pattern", "", "ids", "title", "const { title } = JSON.parse(TITLES) as Loan;"],
+    ["one of a list by its place", "", "ids", "loans[1]!.title", 'const loans: Loan[] = [{ title: "a" }];'],
+    ["one of a record by its name", "", "ids", "titles.none", 'const titles: Record<string, string> = { a: "a" };'],
+    ["a `let`", "", "ids", "title", 'let title = "a";\n    if (ids.length) title = JSON.parse(TITLES);'],
+  ])("a function that cannot fail, given a text of %s: manual", (_, before, ...of) => {
+    const { why, handler } = listed(before, ...of);
+    expect(why).toMatch(/an element may throw before it is a Promise \(`keyOf\(/);
+    expect(handler).not.toContain("runAll(");
+  });
+  it("the same, of what a helper is given by a cast: manual", () => {
+    const save = `async function save(ctx: MutationCtx, loans: Loan[]) {\n${over("loans").replaceAll("    ", "  ")}\n}\n`;
+    const at = (given: string) => run("mutation", `    await save(ctx, ${given});`, `${LOANS}interface Loan { title: string }\n${keyOf("")}${save}`).manual.map((x) => x.message).join();
+    expect(at("JSON.parse(TITLES) as Loan[]")).toMatch(/an element may throw before it is a Promise \(`keyOf\(loan\.title\)`/);
+    expect(at("ids.map((x) => ({ title: x }))")).toBe("");
+  });
+  it.each<[string, string, ...Parameters<typeof over>]>([
+    ["a list that is written there", "", '[{ title: "a" }]'],
+    ["a list of a module", 'const ALL: Loan[] = [{ title: "a" }, { title: "b" }];\n', "ALL"],
+    ["what is made of what the handler is given", "", "loans", "loan.title", "const loans = ids.map((x) => ({ title: x.trim() }));"],
+    ["what is pushed", "", "loans", "loan.title", "const loans: Loan[] = [];\n    for (const x of ids) loans.push({ title: x });"],
+    ["what a function gives", 'const load = (ids: string[]): Loan[] => ids.map((title) => ({ title }));\n', "load(ids)"],
+  ])("a function that cannot fail, given a text of %s: runAll", (_, before, ...of) => {
+    const { manual, handler } = listed(before, ...of);
+    expect(manual).toEqual([]);
+    expect(handler).toContain("runAll(");
+  });
+  it("a text by `padStart` of a width that is written there: runAll, but not of one that makes it too long", () => {
+    const pad = (by: string) => run("mutation", KEYED, `const keyOf = (value: string) => value.${by};\n`).manual.map((x) => x.message).join();
+    for (const by of ['padStart(8, "0")', "padEnd(10_000)"]) expect(pad(by)).toBe("");
+    for (const by of ['padStart(1e10, "x")', "padEnd(536870889)", "padStart(value.length)"]) expect(pad(by)).toMatch(/an element may throw before it is a Promise \(`keyOf\(x\)`/);
+  });
+  it("what a text of the app is made of, by functions that cannot fail: runAll", () => {
+    const more = 'const GAP = /\\s+/g;\nconst LONG = 40;\nconst clean = (text: string) => text.trim().replace(GAP, " ");\n';
+    const before = `${more}function keyOf(value: string, end = "") {\n  const text = clean(value).normalize("NFC");\n  return text.slice(0, LONG) + end;\n}\n`;
+    expect(run("mutation", KEYED.replace("keyOf(x)", 'keyOf(x, "a")'), before).manual).toEqual([]);
+  });
+
+  // `in` fails when what is on its right is no object.
+  const LIST = 'const KINDS = [\n  { label: "Novel", days: 14 },\n  { label: "Atlas" },\n] as const;\n';
+  const DAYS = '    try {\n      await Promise.all(KINDS.map((kind, at) => ctx.db.insert("kinds", { x: keyOf(kind.label), days: "days" in kind ? kind.days : undefined, at })));\n    } catch {}';
+  const inKinds = (list: string, body = DAYS) => run("mutation", body, `${list}${keyOf('"NFKD"')}`);
+  it("`in` of an object of a list that is written there: runAll", () => {
+    for (const { manual, handler } of [inKinds(LIST), inKinds(LIST.replace("as const", "as const satisfies readonly { label: string }[]")), run("mutation", DAYS, `import { KINDS } from "./kinds";\n${keyOf("")}`, { "kinds.ts": `export ${LIST}` })]) {
+      expect(manual).toEqual([]);
+      expect(handler).toContain('runAll(KINDS.map((kind, at) => () => ctx.db.insert("kinds", {');
+    }
+  });
+  it.each<[string, string, string?]>([
+    ["a list that may be given another", LIST.replace(" as const", "")],
+    ["a list that a cast makes", LIST.replace("as const", "as unknown as readonly { label: string; days?: number }[]")],
+    ["a list with something else in it", LIST.replace("] as const", "  ...MORE,\n] as const").replace("const KINDS", "const MORE = JSON.parse('[1]') as readonly { label: string }[];\nconst KINDS")],
+    ["a list with a text in it", LIST.replace("] as const", '  "Map" as unknown as { label: string },\n] as const')],
+    ["a list that is a `let`", LIST.replace("const KINDS", "let KINDS")],
+    ["what is given another", LIST, DAYS.replace('"days" in kind', '"days" in (kind = JSON.parse("1"))')],
+    ["another object", LIST, DAYS.replace("in kind", 'in (JSON.parse("1") as object)')],
+  ])("`in` of %s: manual", (_, list, body) => {
+    const { why, handler } = inKinds(list, (body ?? DAYS).replace("keyOf(kind.label)", '"a"'));
+    expect(why).toMatch(/an element may throw before it is a Promise \(`"days" in /);
+    expect(handler).not.toContain("runAll(");
+  });
+
+  // `exec` and `test` keep a place in a regular expression with `g` or `y`, and in no other.
+  const dates = (pattern: string) => `export const DAY = ${pattern};\nexport function parse(text: string) {\n  const m = DAY.exec(text);\n  return m ? m[0] : "none";\n}\n`;
+  const PARSED = '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.insert("logs", { x: parse(x) });\n      }));\n    } catch {}';
+  const PLACES: [string, string][] = [["the app", "./dates"], ["another package of the repository", "../shared/dates"]];
+  it.each(PLACES)("a regular expression of %s with no `g` and no `y`, by `exec`: runAll", (_, from) => {
+    for (const pattern of ["/^(\\d{4})-(\\d{2})$/", "/a/iu"]) {
+      const { manual, handler } = run("mutation", PARSED, `import { parse } from "${from}";\n`, { [`${from}.ts`]: dates(pattern) });
+      expect(manual).toEqual([]);
+      expect(handler).toContain("runAll(");
+    }
+  });
+  it.each(PLACES)("one of %s with `g` or `y`, or of which that is not known: manual", (_, from) => {
+    for (const pattern of ["/a/g", "/a/y", "/a/giu", 'new RegExp("a", "g")', 'new RegExp("a")']) {
+      const { why, handler } = run("mutation", PARSED, `import { parse } from "${from}";\n`, { [`${from}.ts`]: dates(pattern) });
+      expect(why, pattern).toMatch(/an element changes|outlives a call|`DAY`/);
+      expect(handler).not.toContain("runAll(");
+    }
   });
 
   it("an element that waits for something first: manual", () => {

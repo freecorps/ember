@@ -13,9 +13,11 @@
 // is judged by started.ts alone.
 import ts from "typescript";
 import { forEachDirect, inType, isAsync, isFnNode, isForOver, isNone, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
-import { dbTable, dbTables } from "./db-call.ts";
+import { dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
+import { claimOf, isMerge, markedBy } from "./claims.ts";
 import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
+import type { Claims } from "./touches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
 export interface Effects {
@@ -79,6 +81,8 @@ export interface RunAll {
   filled: Set<ts.VariableDeclaration>;
   /** The `catch` that may tell the order apart (what still ran in Convex, and which error came first): for a person to read. */
   review?: ts.Node;
+  /** Where an element asks whether something is done in this transaction, and marks it as done, or merges what is there: for the same item. */
+  once?: readonly ts.Node[];
 }
 /** `const reads: Promise<Row>[] = []; if (a) reads.push(one(ctx)); reads.push(two(ctx)); await Promise.all(reads);` */
 export interface Filled {
@@ -1424,15 +1428,22 @@ export class Held {
       if (counts) return `an element changes \`${norm(counts, 40)}\` (line ${this.a.line(counts)}), which the ones still running in Convex had not changed yet when the failure was caught`;
     }
     let adds = false;
+    const claims = new Set<ts.Node>();
     for (const x of parts) {
-      const by = this.a.started.unknownIn(x);
+      const by = this.a.started.unknownInCaught(x);
       const does = isFnNode(x) ? x.body! : x;
-      const known = [...this.a.started.changesOf(does)].filter((d) => typeof d === "string");
-      if (known.length && this.a.started.addsOnly(does)) adds = true;
+      const changed = [...this.a.started.changesOf(does)];
+      const known = changed.filter((d) => typeof d === "string");
+      const once = known.length ? this.a.started.claimsOf(does) : undefined;
+      if (once) for (const y of once) claims.add(y);
+      else if (known.length && this.a.started.addsOnly(does)) adds = true;
       else if (known.length) return `what an element changes is not known${by ? `, by ${by}` : ""}, and the ones still running in Convex had not changed it yet when the failure was caught`;
+      const other = changed.find((d): d is ts.Node => typeof d !== "string" && this.isChangedLate(d, x));
+      if (other) return `an element changes what \`${norm(ts.isVariableDeclaration(other) || ts.isParameter(other) || ts.isBindingElement(other) ? other.name : other, 40)}\` (${this.a.where(other)}) has, which the ones still running in Convex had not changed yet when the failure was caught`;
       const at = this.early(x);
       if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)}), which in Convex keeps the ones after it from starting. Make the function \`async\``;
     }
+    if (adds && claims.size) return `one element adds to a \`Set\` on the ctx, and another asks one there for what it is to do (${this.a.where([...claims][0]!)})`;
     const steps = rest.reads.size > 0 || rest.writes.size > 0;
     for (const c of [...this.catchers(n)]) {
       if (c.handed) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) is handed it, and may catch the failure where the analysis does not look`;
@@ -1441,7 +1452,16 @@ export class Held {
         const by = this.asksCtx(c);
         if (by) return `an element adds to a \`Set\` on the ctx, and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx: in Convex the ones still running had not added theirs yet`;
       }
-      if (adds) plan.review ??= c.node;
+      // (`if (run.queued.has(id)) return; run.queued.add(id);`: who comes to it next, in Convex, may have done it for one still running.)
+      if (claims.size) {
+        const by = this.asksCtx(c, claims);
+        const at = [...claims][0]!;
+        if (by) return `an element ${isMerge(at) ? "merges on the ctx what it puts there" : "marks on the ctx what it does once"} (\`${norm(at, 40)}\`, ${this.a.where(at)}), and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx in another way: in Convex the ones still running had not marked theirs yet`;
+        const read = this.markedAfter(claims);
+        if (read) return `an element marks on the ctx what it does once (\`${norm(read.by, 40)}\`, ${this.a.where(read.by)}), and \`${norm(read.at, 40)}\` (${this.a.where(read.at)}), in what the \`onSuccess\` of a builder runs, may read the mark: in Convex the ones still running had not marked theirs yet when the handler ended`;
+        plan.once ??= [...claims];
+      }
+      if (adds || claims.size) plan.review ??= c.node;
       const next = steps && !plan.review ? c.after().reduce((e, x) => merge(e, x ? this.total(x) : { reads: new Set(["*"]), writes: new Set(["*"]) }), noEffects()) : undefined;
       if (next && (shared(rest.writes, new Set([...next.reads, ...next.writes])) ?? shared(rest.reads, next.writes)) !== undefined) plan.review ??= c.node;
       if (c.looks && (steps || parts.some((x) => this.throws(x)))) plan.review ??= c.node;
@@ -1451,16 +1471,16 @@ export class Held {
   /**
    * What may ask for what is on the ctx once the failure is caught: the code after it, up to the handler, or what gives it
    * another name there before (`const kept = [ctx.run.ids]`), anywhere in the functions it is written in. Nor may any of them
-   * run something of a package whose code is not known, before it or after.
+   * run something of a package whose code is not known, before it or after. `claims`: what the elements do once, which it may do too.
    */
-  private asksCtx(c: Catcher): ts.Node | undefined {
+  private asksCtx(c: Catcher, claims?: Claims): ts.Node | undefined {
     const { started } = this.a;
     const homes = new Set<ts.Node>();
     for (const x of [c.node, ...c.after()]) {
       if (!x) return c.node;
       const code = isFnNode(x) ? x.body! : x;
       if (x !== c.node) {
-        const at = started.leavesCtx(code) ? started.keepsCtx(code) : code;
+        const at = started.leavesCtx(code, claims) ? started.keepsCtx(code, claims) : code;
         if (at) return at;
       }
       let home: FnNode | undefined;
@@ -1469,8 +1489,53 @@ export class Held {
       homes.add(home);
     }
     for (const f of homes) {
-      const at = started.keepsCtx(f) ?? started.ofPackage(f);
+      const at = started.keepsCtx(f, claims) ?? started.ofPackage(f);
       if (at) return at;
+    }
+    return undefined;
+  }
+  /**
+   * What an `onSuccess` runs, once the handler ends, that may read a mark of `claims`, `run.started`, but to take it in the same way:
+   * by the name of the mark, or by something that is given the whole object it is in and is not followed. (Not a `Map` of what is
+   * merged by a key: that is there to be read at the end, and the item says so.)
+   */
+  private markedAfter(claims: Claims): { by: ts.Node; at: ts.Node } | undefined {
+    const { a } = this;
+    const { checker } = a;
+    const marks = new Map([...claims].flatMap((by) => ((k) => (k ? [[k, by] as const] : []))(markedBy(by))));
+    const [first] = marks.values();
+    if (!first) return undefined;
+    if (a.unseenHook) return { by: first, at: a.unseenHook };
+    /** The mark that is in what `e` has, by its type. */
+    const inside = (e: ts.Node): ts.Node | undefined => {
+      const t = checker.getNonNullableType(checker.getTypeAtLocation(e));
+      return [...marks].find(([k]) => (t.isUnion() ? t.types : [t]).some((x) => !!x.getProperty(k)))?.[1];
+    };
+    /** Whether the object `e` is only looked in by a name, asked for, given a name, or given to functions that are followed. */
+    const isFollowed = (e: ts.Expression): boolean => {
+      const x = ts.isParenthesizedExpression(e.parent) ? e.parent : e;
+      const p = x.parent;
+      if (ts.isPropertyAccessExpression(p)) return p.expression === x;
+      if (ts.isPrefixUnaryExpression(p) || ts.isIfStatement(p) || ts.isExpressionStatement(p) || (ts.isVariableDeclaration(p) && p.initializer === x)) return true;
+      return ts.isCallExpression(p) && p.expression !== x && !!this.callees(skipOuter(p.expression))?.length;
+    };
+    const isName = (n: ts.Identifier): boolean => !ts.isShorthandPropertyAssignment(n.parent) && (("name" in n.parent && n.parent.name === n) || (ts.isBindingElement(n.parent) && n.parent.propertyName === n));
+    const seen = new Set<ts.Node>([...a.hookKinds].flatMap(([f, kind]) => (kind === "action" ? [] : [f])));
+    let out: { by: ts.Node; at: ts.Node } | undefined;
+    const look = (n: ts.Node): boolean => {
+      if (ts.isTypeNode(n)) return false;
+      const key = ts.isPropertyAccessExpression(n) ? n.name.text : ts.isBindingElement(n) ? (keyOf(n.propertyName ?? n.name) ?? "") : undefined;
+      const by = key === undefined ? undefined : marks.get(key);
+      const isPut = by && ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+      const claim = by && !isPut && ts.isPropertyAccessExpression(n) ? claimOf(n) : undefined;
+      if (by && !isPut && !(claim && claims.has(claim))) out = { by, at: n };
+      else if (ts.isBindingElement(n) && n.dotDotDotToken && inside(n.name)) out = { by: inside(n.name)!, at: n };
+      else if ((ts.isPropertyAccessExpression(n) || (ts.isIdentifier(n) && !isName(n))) && !isFollowed(n) && inside(n)) out = { by: inside(n)!, at: n };
+      return !!out || !!ts.forEachChild(n, (y) => look(y) || undefined);
+    };
+    for (const f of seen) {
+      if (isFnNode(f) ? [...f.parameters, f.body!].some(look) : look(f)) return out;
+      for (const g of this.own(f).runs) seen.add(g);
     }
     return undefined;
   }
@@ -1626,10 +1691,91 @@ export class Held {
     plan.callbacks.push({ fn: x, params: paramsOf(f).length });
     return undefined;
   }
+  /**
+   * Whether what `d` has may be changed by the element `x` after its first step: `d` is a variable outside it, or its own parameter,
+   * which is an element of the list. `countsOutside` has what is written there by its own name. (One of a function that the element
+   * runs is made by it each time.)
+   */
+  private isChangedLate(d: ts.Node, x: ts.Node): boolean {
+    let of: ts.Node = d;
+    while (ts.isBindingElement(of)) of = of.parent.parent;
+    const isParam = ts.isParameter(of);
+    if (isIn(d, x) && !(isParam && of.parent === x)) return false;
+    const home = isIn(d, x) ? undefined : fnOf(d);
+    if (home && !isIn(x, home)) return false;
+    if (isIn(d, x)) return !this.isValueOf(d) && this.isLate(d, x, new Set());
+    const refs = this.a.references.of(d);
+    const reached = new Set<ts.Node>([x]);
+    for (const f of reached) for (const g of this.own(f).runs) reached.add(g);
+    // (Another name of it, or a function that has it by its own: that is changed at some time.)
+    return !refs.some((r) => isIn(r, x) && !this.isValueOf(outer(r))) || refs.some((r) => !isIn(r, x) && [...reached].some((f) => isIn(r, f))) || this.isLate(d, x, new Set());
+  }
+  private isValueOf(n: ts.Node): boolean {
+    return this.isPrimitive(n as ts.Expression);
+  }
+  /** Whether a use of `d` in `x` (an element, or a function that has it as a parameter) is not known to be done with before the first step of it. */
+  private isLate(d: ts.Node, x: ts.Node, asked: Set<ts.Node>): boolean {
+    if (asked.has(d)) return true; // (one that calls itself)
+    asked.add(d);
+    const out = this.a.references.of(d).some((r) => isIn(r, x) && !this.isDoneFirst(r, x, asked));
+    asked.delete(d);
+    return out;
+  }
+  /**
+   * Whether what `r` is used for is done when `x` comes to its first step, and leaves no other name of it: `sum.n += 1`,
+   * `sum.seen.add(id)`, a read of a text, or a call of functions that do no more with their parameter.
+   */
+  private isDoneFirst(r: ts.Identifier, x: ts.Node, asked: Set<ts.Node>): boolean {
+    const first = this.firstStep(x);
+    if (fnOf(r) !== (isFnNode(x) ? x : fnOf(x)) || r.end > first) return false;
+    let e = outer(r);
+    while ((ts.isPropertyAccessExpression(e.parent) || ts.isElementAccessExpression(e.parent)) && e.parent.expression === e) e = outer(e.parent);
+    if (writeOf(e) !== undefined || ts.isDeleteExpression(e.parent)) return this.madeBy(r) <= first;
+    if (this.isPrimitive(e)) return true;
+    const call = e.parent;
+    if (!ts.isCallExpression(call) || call.end > first) return false;
+    // (What it gives may be the same object: `const mine = same(sum)`.)
+    const at = outer(call);
+    const isLeft = at === x || ts.isExpressionStatement(at.parent) || ts.isReturnStatement(at.parent) || (isFnNode(x) && x.body === at) || this.isPrimitive(call);
+    if (!isLeft) return false;
+    if (call.expression === e) {
+      const by = this.a.checker.getResolvedSignature(call)?.declaration;
+      return ts.isPropertyAccessExpression(e) && !!by && this.a.program.isSourceFileDefaultLibrary(by.getSourceFile()) && call.arguments.every((y) => !ts.isSpreadElement(y) && !this.a.checker.getTypeAtLocation(y).getCallSignatures().length);
+    }
+    const i = call.arguments.indexOf(e as ts.Expression);
+    const fns = i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.callees(skipOuter(call.expression));
+    return !!fns?.length && fns.every((f) => {
+      const p = paramsOf(f)[i];
+      return !!f.body && !(f as ts.FunctionDeclaration).asteriskToken && !usesArguments(f) && !!p && ts.isIdentifier(p.name) && !p.dotDotDotToken && !this.a.reassigned(p) && !this.isLate(p, f, asked);
+    });
+  }
+  /**
+   * Where the change that `r` is part of is made: at the end of the assignment or of the call, which may wait for what it is given
+   * (`sum.n += await size(ctx)`, `ids.push(await ctx.db.insert("audit", row))`).
+   */
+  private madeBy(r: ts.Expression): number {
+    for (let n: ts.Node = r.parent; !isFnNode(n) && !ts.isBlock(n) && !ts.isSourceFile(n); n = n.parent) {
+      if (ts.isCallExpression(n) || ts.isDeleteExpression(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) return n.end;
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return n.end;
+      if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) return n.end;
+    }
+    return Infinity;
+  }
+  /** Where `x` first waits; for one that waits in a loop, where that begins: what is before the `await` there comes after it the next time. */
+  private firstStep(x: ts.Node): number {
+    let first = Infinity;
+    if (!isFnNode(x)) return first;
+    forEachDirect(x, (n) => {
+      if (!ts.isAwaitExpression(n) && !(ts.isForOfStatement(n) && n.awaitModifier)) return;
+      let at: ts.Node = n;
+      for (let y = n as ts.Node; y !== x; y = y.parent) if (ts.isIterationStatement(y, false)) at = y;
+      first = Math.min(first, at.getStart());
+    });
+    return first;
+  }
   /** What an element changes in a variable outside it, past its first step (or may change, handed to a function). */
   private countsOutside(x: ts.Node): ts.Node | undefined {
-    let first = Infinity;
-    if (isFnNode(x)) forEachDirect(x, (n) => void (ts.isAwaitExpression(n) && (first = Math.min(first, n.getStart()))));
+    const first = this.firstStep(x);
     let hit: ts.Node | undefined;
     const inside = (d: ts.Node, f: ts.Node): boolean => d.getSourceFile() === f.getSourceFile() && d.pos >= f.pos && d.end <= f.end;
     const fns = new Set<ts.Node>([x]);
@@ -1640,7 +1786,7 @@ export class Held {
         if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) {
           const d = this.a.declOf(n);
           const local = d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) && !inside(d, f) && !inside(d, x) && !this.a.ctxPath(n);
-          if (local && this.changes(n, d) && !(f === x && isFnNode(x) && outer(n).parent.end <= first)) hit = outer(n).parent;
+          if (local && this.changes(n, d) && !(f === x && isFnNode(x) && this.madeBy(n) <= first)) hit = outer(n).parent;
         }
         ts.forEachChild(n, visit);
       };
@@ -1815,11 +1961,104 @@ export class Held {
     if (ts.isTypeOfExpression(x)) return to(x.expression);
     if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) return to(x.operand);
     if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || SAME.has(x.operatorToken.kind) || (CALCULATES.has(x.operatorToken.kind) && this.isPrimitive(x.left) && this.isPrimitive(x.right)))) return parts([x.left, x.right]);
+    if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.InKeyword && ts.isStringLiteralLike(x.left)) return this.isOfLiterals(x.right) ? undefined : x;
     if (ts.isCallExpression(x) && !x.arguments.length && x.expression.getText() === "Date.now") return undefined;
     // (`kinds.has("loan")` of a `Set` or a `Map`, in an app where nothing else has a `has`.)
     const callee = ts.isCallExpression(x) ? x.expression : undefined;
     if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "has" && this.isThere(callee.expression) && this.a.total.isOfSets(x as ts.CallExpression)) return parts([callee.expression, ...(x as ts.CallExpression).arguments]);
+    if (ts.isCallExpression(x) && this.calculates(x)) return parts(x.arguments);
     return x;
+  }
+  /** `kind` of `KINDS.map((kind) => ...)`, of a `const KINDS = [{ label: "Novel" }, ...] as const`: an object, and one that is written there. */
+  private isOfLiterals(e: ts.Expression): boolean {
+    const { a } = this;
+    const p = ts.isIdentifier(e) ? a.declOf(e) : undefined;
+    if (!p || !ts.isParameter(p) || !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || a.reassigned(p) || !isFnNode(p.parent) || p.parent.parameters[0] !== p) return false;
+    const f = outer(p.parent as ts.Expression);
+    const callee = ts.isCallExpression(f.parent) && f.parent.arguments[0] === f ? f.parent.expression : undefined;
+    if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== "map" || !ts.isIdentifier(callee.expression)) return false;
+    const t = a.checker.getTypeAtLocation(callee.expression);
+    // (Nothing is put in it later: a list that is not `readonly` may be given another.)
+    if (a.checker.isTupleType(t) ? !((t as ts.TypeReference).target as ts.TupleType).readonly : t.getSymbol()?.name !== "ReadonlyArray") return false;
+    const said = (y: ts.Expression | undefined): ts.Expression | undefined => (y && (ts.isParenthesizedExpression(y) || ts.isSatisfiesExpression(y) || (ts.isAsExpression(y) && ts.isConstTypeReference(y.type))) ? said(y.expression) : y);
+    const list = said(a.constInit(callee.expression));
+    return !!list && ts.isArrayLiteralExpression(list) && list.elements.every((y) => ts.isObjectLiteralExpression(said(y)!));
+  }
+  /** `keyOf(loan.title)`: a call of functions of the app that only calculate and cannot fail, given texts and numbers. */
+  private calculates(x: ts.CallExpression): boolean {
+    const { checker, total } = this.a;
+    const fns = x.questionDotToken ? undefined : this.callees(skipOuter(x.expression));
+    const isGiven = (y: ts.Expression, i: number, f: FnNode): boolean => {
+      const p = f.parameters[i];
+      const e = ts.isParenthesizedExpression(y) ? y.expression : y;
+      return !ts.isSpreadElement(e) && this.isPrimitive(e) && this.isAsSaid(e) && (!p || checker.isTypeAssignableTo(checker.getTypeAtLocation(e), checker.getTypeAtLocation(p)));
+    };
+    return !!fns?.length && fns.every((f) => !isAsync(f) && f.parameters.every((p, i) => i < x.arguments.length || !!p.questionToken || !!p.initializer) && total.isPlainly(f) && x.arguments.every((y, i) => isGiven(y, i, f)));
+  }
+  /**
+   * Whether `e` is what its type says, as far as can be seen: from where it comes, nothing on the way is `any` or is only claimed
+   * (`JSON.parse(text) as Loan[]`, `x!`, `xs[0]`, `counts[key]`). What a handler, a query or a package gives is as its type says.
+   */
+  private isAsSaid(e: ts.Expression, seen = new Set<ts.Node>()): boolean {
+    const { a } = this;
+    const { checker } = a;
+    const to = (y: ts.Expression): boolean => this.isAsSaid(y, seen);
+    if (ts.isParenthesizedExpression(e) || ts.isSatisfiesExpression(e) || (ts.isAsExpression(e) && ts.isConstTypeReference(e.type))) return to(e.expression);
+    if (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e) || ts.isTemplateExpression(e) || ts.isTypeOfExpression(e) || ts.isPrefixUnaryExpression(e) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(e.kind)) return true;
+    if (checker.getTypeAtLocation(e).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
+    if (a.ctxPath(e)) return true;
+    if (ts.isAwaitExpression(e) || ts.isSpreadElement(e)) return to(e.expression);
+    if (ts.isConditionalExpression(e)) return to(e.whenTrue) && to(e.whenFalse);
+    if (ts.isBinaryExpression(e)) return to(e.left) && to(e.right);
+    if (ts.isArrayLiteralExpression(e)) return e.elements.every(to);
+    if (ts.isObjectLiteralExpression(e)) return e.properties.every((p) => (ts.isPropertyAssignment(p) ? isFnNode(skipOuter(p.initializer)) || to(p.initializer) : ts.isShorthandPropertyAssignment(p) ? this.isNameAsSaid(checker.getShorthandAssignmentValueSymbol(p)?.valueDeclaration, seen) : ts.isSpreadAssignment(p) ? to(p.expression) : ts.isMethodDeclaration(p)));
+    // (`counts.loan` of a `Record<string, string>` may not be there.)
+    if (ts.isPropertyAccessExpression(e)) return ((t) => (t.isUnion() ? t.types : [t]))(checker.getNonNullableType(checker.getTypeAtLocation(e.expression))).every((t) => !!checker.getPropertyOfType(checker.getApparentType(t), e.name.text)) && to(e.expression);
+    if (ts.isIdentifier(e)) return this.isNameAsSaid(a.declOf(e), seen);
+    if (!ts.isCallExpression(e)) return false;
+    const fns = this.callees(skipOuter(e.expression));
+    if (fns?.length) return fns.every((f) => seen.has(f) || (seen.add(f), a.returnsOf(f).every((r) => !r || to(r))));
+    const callee = skipOuter(e.expression);
+    const d = a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
+    const isRead = a.isQueryTerminal(e) || a.isSyncCtxCall(e);
+    if (!d || a.inProject(d)) return isRead;
+    // (`xs.map((x) => ({ title: x.title }))`: what the callback gives, and what it is made of.)
+    return (!ts.isPropertyAccessExpression(callee) || isRead || to(callee.expression)) && e.arguments.every((y) => { const f = a.callbackOf(y) ?? (isFnNode(skipOuter(y)) ? (skipOuter(y) as FnNode) : undefined); return f ? a.returnsOf(f).every((r) => !r || to(r)) : to(y); });
+  }
+  /** The same of what has a name: a `const` and what is put in it, the elements of a list, what a function is given at each call. */
+  private isNameAsSaid(d: ts.Node | undefined, seen: Set<ts.Node>): boolean {
+    const { a } = this;
+    if (!d || seen.has(d)) return !!d;
+    seen.add(d);
+    const to = (y: ts.Expression | undefined): boolean => !!y && this.isAsSaid(y, seen);
+    if (!a.inProject(d)) return true;
+    if (ts.isBindingElement(d)) {
+      if (ts.isArrayBindingPattern(d.parent) || (d.initializer && !to(d.initializer)) || a.reassigned(d)) return false;
+      return this.isNameAsSaid(d.parent.parent, seen);
+    }
+    if (ts.isVariableDeclaration(d)) {
+      if (ts.isForOfStatement(d.parent.parent)) return to(d.parent.parent.expression);
+      if (d.exclamationToken || !d.initializer || (ts.isIdentifier(d.name) && a.reassigned(d))) return false;
+      // (`list.push(x as Loan)`, `loan.title = x`.)
+      const isPut = (x: ts.Node): boolean => {
+        const p = x.parent;
+        if (ts.isNonNullExpression(p) || ts.isParenthesizedExpression(p)) return isPut(p);
+        if (ts.isPropertyAccessExpression(p) && p.expression === x) return isPut(p) && (!ts.isCallExpression(p.parent) || p.parent.expression !== p || !/^(push|unshift|splice|fill)$/.test(p.name.text) || p.parent.arguments.every(to));
+        if (ts.isElementAccessExpression(p) && p.expression === x) return isPut(p);
+        return !ts.isBinaryExpression(p) || p.left !== x || p.operatorToken.kind !== ts.SyntaxKind.EqualsToken || to(p.right);
+      };
+      return to(d.initializer) && (!ts.isIdentifier(d.name) || a.references.of(d).every(isPut));
+    }
+    if (!ts.isParameter(d) || !isFnNode(d.parent) || d.dotDotDotToken || (d.initializer && !to(d.initializer)) || (ts.isIdentifier(d.name) && a.reassigned(d))) return false;
+    const f = d.parent;
+    const i = f.parameters.indexOf(d);
+    if (a.candidates.get(f)?.role === "handler") return true;
+    // (`xs.map((x) => ...)`: an element, and its place.)
+    const at = ts.isExpression(f) ? outer(f).parent : undefined;
+    if (at && ts.isCallExpression(at) && ts.isPropertyAccessExpression(at.expression) && at.arguments[0] && skipOuter(at.arguments[0]) === f && !this.callees(at.expression)) return /^(map|flatMap|forEach|filter|some|every|find)$/.test(at.expression.name.text) && (i === 1 || to(at.expression.expression));
+    const name = a.declName(f);
+    const uses = name && ts.isIdentifier(name) ? a.references.of(name.parent as ts.Declaration) : undefined;
+    return !!uses?.length && uses.every((u) => ts.isImportSpecifier(u.parent) || ts.isExportSpecifier(u.parent) || (ts.isCallExpression(u.parent) && u.parent.expression === u && !u.parent.arguments.slice(0, i + 1).some(ts.isSpreadElement) && (i < u.parent.arguments.length ? to(u.parent.arguments[i]) : !!d.questionToken || !!d.initializer)));
   }
   /** Whether `e` is there to have a member read, by its type, and none that it only claims (`x!`, `x as T`, `xs[i]`). */
   private isThere(e: ts.Expression): boolean {
@@ -2662,8 +2901,8 @@ export class Held {
       if (segs?.[0] === "ctx") {
         const [, x, y] = segs;
         if (x === "db" && y !== undefined && segs.length === 3) {
-          if (DB_READS.has(y)) for (const t of dbTables(this.a.checker, y, args) ?? ["*"]) out.reads.add(t);
-          else if (DB_WRITES.has(y)) write(this.tableOf(y, args));
+          if (DB_READS.has(y)) for (const t of this.tablesOf(y, args)) out.reads.add(t);
+          else if (DB_WRITES.has(y)) this.tablesOf(y, args).forEach(write);
         } else if (x === "db") out.reads.add("_system");
         else if (x === "storage") (y === "getUrl" || y === "getMetadata" ? out.reads : out.writes).add("_storage");
         else if (x === "scheduler") (y === "get" || y === "list" ? out.reads : out.writes).add("_scheduled_functions");
@@ -2751,9 +2990,9 @@ export class Held {
     if (ts.isObjectLiteralExpression(x)) return x.properties.some((p) => (ts.isPropertyAssignment(p) ? this.holdsCtx(p.initializer) : ts.isShorthandPropertyAssignment(p) ? !!this.a.ctxPath(p.name) : ts.isSpreadAssignment(p) ? this.holdsCtx(p.expression) : false));
     return false;
   }
-  /** The table of `ctx.db.<op>(...)`: named by its first argument, or by the type of the id. */
-  private tableOf(op: string, args: readonly ts.Expression[]): string {
-    return dbTable(this.a.checker, op, args) ?? "*";
+  /** Each table that `ctx.db.<op>(...)` may be of: named by its first argument, or by the type of the id. `*`: any. */
+  private tablesOf(op: string, args: readonly ts.Expression[]): readonly string[] {
+    return dbTables(this.a.checker, op, args) ?? ["*"];
   }
 
   /** What each function does up to its first step, with what that starts, and past it (`laterFn`). */
@@ -2805,7 +3044,7 @@ export class Held {
           else {
             // A write that fires a trigger: it reads the row first, then writes it, then runs the trigger.
             const segs = this.a.ctxPath(n.expression)!;
-            if (segs[1] === "db" && segs.length === 3 && DB_WRITES.has(segs[2]!) && this.a.triggersOf(this.tableOf(segs[2]!, n.arguments)).length) merge(out, this.ofCall(n));
+            if (segs[1] === "db" && segs.length === 3 && DB_WRITES.has(segs[2]!) && this.tablesOf(segs[2]!, n.arguments).some((t) => this.a.triggersOf(t).length)) merge(out, this.ofCall(n));
           }
           for (const a of n.arguments) {
             if (!isFnNode(skipOuter(a))) for (const g of this.a.eachFns(a) ?? []) merge(out, this.laterFn(g));
