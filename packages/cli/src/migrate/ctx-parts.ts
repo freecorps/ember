@@ -174,7 +174,29 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
         }
         const [gives, wants] = [x, y].map((z) => checker.getSignaturesOfType(z, ts.SignatureKind.Call).map((c) => checker.getReturnTypeOfSignature(c)));
         gives!.forEach((h) => wants!.forEach((o) => meets(h, o)));
+        // (`each: (run: (c: any) => void) => void` for one whose `run` is given a ctx: what the callback gets, each by its place.)
+        for (const has of checker.getSignaturesOfType(x, ts.SignatureKind.Call))
+          for (const of of checker.getSignaturesOfType(y, ts.SignatureKind.Call))
+            of.parameters.forEach((_, i) => {
+              for (const asks of callbacksAt(of, i)) for (const runs of callbacksAt(has, i)) asks.parameters.forEach((_, k) => {
+                const [h, o] = [givenAt(runs, k), givenAt(asks, k)];
+                if (h && o) meets(h, o);
+              });
+            });
       }
+  };
+  /** What a call of a function gives for its parameter `at`, or for one of its `...rest`. */
+  const givenAt = (f: ts.Signature, at: number): ts.Type | undefined => {
+    const p = f.parameters[Math.min(at, f.parameters.length - 1)];
+    const d = p?.valueDeclaration;
+    const isRest = !!d && ts.isParameter(d) && !!d.dotDotDotToken;
+    if (!p || (at >= f.parameters.length && !isRest)) return undefined;
+    const t = checker.getTypeOfSymbol(p);
+    return isRest ? (t.getNumberIndexType() ?? t) : t;
+  };
+  const callbacksAt = (f: ts.Signature, at: number): readonly ts.Signature[] => {
+    const t = givenAt(f, at);
+    return t ? typesOf(t).flatMap((y) => checker.getSignaturesOfType(y, ts.SignatureKind.Call)) : [];
   };
   /** A value where one with such a member is asked for. */
   const given = (e: ts.Expression, to: ts.Type | undefined): void => {
