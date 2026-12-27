@@ -114,11 +114,66 @@ const BEATS = `async (ctx: MutationCtx, run: LoanRun) => { await ctx.db.insert("
 const RAW = /`onSuccess` uses `ctx`, the `ctx` that `input` was given: it has none of the values/;
 const UNKNOWN = /`onSuccess` reads what is not known of its `ctx`/;
 
+/** A record of which nothing is called: what is said of its uses is all that is asked. */
+const DESKS = (more: string): string => `
+const DESKS = { loanRun: { at: 1, late(this: any) { return this.at; } }, shelfRun: { at: 2, late(this: any) { return this.at; } } };
+const KEYS = Object.keys(DESKS) as Array<keyof typeof DESKS>;
+type Sets = Record<keyof typeof DESKS, Set<string>>;
+const createRuns = () => Object.fromEntries(KEYS.map((key) => [key, new Set<string>()])) as Sets;
+async function put(ctx: MutationCtx, runs: Sets) { for (const key of KEYS) { const { at } = DESKS[key]; for (const by of runs[key]) await ctx.db.insert("audit", { by: at + by }); } }
+triggers.register("docs", async (ctx: MutationCtx & Sets, change: any) => { if (isNew(change)) { ctx.loanRun.add(change.newDoc!.body); ctx.shelfRun.add("x"); } });
+${more}
+export const lend = customMutation(mutation, { args: {}, input: async (ctx) => { const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await put(wrapped, runs); } }; } });
+export const lendFn = ${ADD("lend")};
+`;
+/** What may change it, its entries or the list of its keys, under any name. */
+const CHANGES: Record<string, string> = {
+  byOtherName: "let other: any;\nother = DESKS;\nother.shelfRun = other.loanRun;",
+  byOtherLet: "let other: any = DESKS;\nother.shelfRun = other.loanRun;",
+  byOtherConst: "const other: any = DESKS;\nother.shelfRun = other.loanRun;",
+  byMember: "const { shelfRun }: any = DESKS;\nshelfRun.at = 3;",
+  byRest: "const { loanRun, ...others }: any = DESKS;\nothers.shelfRun.at = 3;",
+  byMemberName: "const own: any = DESKS.shelfRun;\nown.at = 3;",
+  byDelete: "delete (DESKS.shelfRun as any).at;",
+  inLoop: "for (const own of Object.values(DESKS) as any[]) own.at = 3;",
+  inPairs: "for (const [, own] of Object.entries(DESKS) as any[]) own.at = 3;",
+  inPair: "for (const pair of Object.entries(DESKS) as any[]) pair[1].at = 3;",
+  inEach: "Object.values(DESKS).forEach((own: any) => { own.at = 3; });",
+  inEachPair: "Object.entries(DESKS).forEach(([, own]: any) => { own.at = 3; });",
+  inEachList: "Object.values(DESKS).forEach((own, i, all: any[]) => { all[i].at = 3; });",
+  inEachArguments: "Object.values(DESKS).forEach(function () { arguments[0].at = 3; });",
+  inList: "const every: any[] = Object.values(DESKS);\nevery[0].at = 3;",
+  inFilter: "const some: any[] = Object.values(DESKS).filter(() => true);\nsome[1].at = 3;",
+  inMap: "const last = (Object.values(DESKS) as any[]).map((own) => own)[1];\nlast.at = 3;",
+  inSort: "Object.values(DESKS).sort((own: any) => (own.at = 3));",
+  inAnswer: "const given = () => DESKS.shelfRun as any;\ngiven().at = 3;",
+  inObject: "const held = { all: DESKS as any };\nheld.all.shelfRun = held.all.loanRun;",
+  inBoth: "const either: any = DESKS || {};\neither.shelfRun = either.loanRun;",
+  inHelper: "const age = (own: any) => { own.at = 3; };\nage(DESKS.shelfRun);",
+  inDefault: "const age = (own: any = {}) => { own.at = 3; };\nage(DESKS.shelfRun);",
+  inPackage: "Object.assign(DESKS.shelfRun, { at: 3 });",
+  // (`this` is the entry there: what a function does with it is not read.)
+  byItself: "DESKS.shelfRun.late();",
+  byItsTag: "(DESKS.shelfRun as any).late``;",
+  ofRecord: "(DESKS as any).loanRun();",
+  keysInEach: "KEYS.forEach((key, at, all) => { all[at] = KEYS[0]!; });",
+  keysPushed: "KEYS.push(\"loanRun\");",
+  keysSet: "KEYS[0] = \"shelfRun\";",
+  keysShorter: "KEYS.length = 1;",
+};
+
 const CONVERTS: Record<string, Case> = {
   whole: { source: LIBRARY(), has: [...KEPT, "export function withTriggersForTest(ctx: MutationCtx) { return ctx; }", "export function flushInOrder<"] },
   ownHelper: { source: LIBRARY({ flushed: `async function flushInOrder(all: typeof ACCUMULATORS, ctx: MutationCtx, runs: Runs) { for (const key of KEYS) await all[key].flush(ctx, runs[key] as never); }` }), has: [...KEPT, "function flushInOrder("] },
   inTheHook: { source: LIBRARY({ flushed: "", hook: `const at = new Map<string, number>(); for (const key of KEYS) { const kept = ACCUMULATORS[key]; await kept.flush(wrapped, runs[key] as never); at.set(key, kept.pending(runs[key] as never)); } for (const key of KEYS) if (ACCUMULATORS[key].pending(runs[key] as never) !== at.get(key)) throw new Error("late " + key);` }), has: KEPT },
   entries: { source: LIBRARY({ loop: "for (const [key, own] of Object.entries(accumulators) as Array<[string, Accumulator<any>]>) { await own.flush(ctx, runs[key]); flushedAt.set(key, own.pending(runs[key])); }" }), has: KEPT },
+  // Every other use of the record, of its entries and of the lists of them, reads.
+  onlyRead: { source: DESKS(`const every = DESKS;
+const { shelfRun: { at }, loanRun } = every;
+const ages = (all: typeof DESKS, own: { at: number }) => all.loanRun.at + own.at;
+export const told = (key: string) => [at, ages(DESKS, loanRun), key in every, KEYS.length, KEYS[0], KEYS.join(), [...KEYS].reverse(), !loanRun, loanRun === every.loanRun, Object.values(DESKS).filter((own) => own !== loanRun).length];
+Object.entries(DESKS).forEach(([key, own]) => { if (!own.at) throw new Error(key); });
+for (const own of Object.values(every)) if (own.at > 2) throw new Error(\`\${KEYS}\`);`), calls: ["lendFn"], has: ["keep: true"] },
   frozen: { source: LIBRARY().replace("const ACCUMULATORS = {", "const ACCUMULATORS = Object.freeze({").replace("};\nconst KEYS", "});\nconst KEYS"), has: KEPT },
   // A check of each, after all of them.
   checkedAfter: { source: LIBRARY({ ...EACH_CHECKED, book: HELD.book.replace(/for .*\+\+; /, "") }), has: KEPT },
@@ -267,7 +322,7 @@ const STOPS: Record<string, Case> = {
   ownList: { source: LIBRARY({ ...NO_TESTS, keys: `["shelfRun", "loanRun"] as const` }), stops: /may add, or replace, what the triggers read/ },
   // What an entry has is not written there, or another is.
   entryComputed: { source: LIBRARY(ENTRY(`loanRun: { ${WRITES_EACH}, [String("flush")]: ${BEATS} },`, "")), stops: /what makes `loanRun` is more than literals/ },
-  entryChanged: { source: LIBRARY({ ...ENTRY("loanRun: LOAN,", `const LOAN = { ${WRITES_EACH} };`), more: `LOAN.flush = ${BEATS};` }), stops: UNKNOWN },
+  entryChanged: { source: LIBRARY({ ...ENTRY("loanRun: LOAN,", `const LOAN = { ${WRITES_EACH} };`), more: `LOAN.flush = ${BEATS};` }), stops: /may add, or replace, what the triggers read/ },
   // It stays async.
   together: { source: LIBRARY({ ...NO_TESTS, loop: "await Promise.all(keys.map((key) => accumulators[key].flush(ctx, runs[key])));" }), stops: /is a Promise that is not awaited there/ },
   countsLater: { source: LIBRARY({ ...NO_TESTS, more: "const isLate = async () => false;", after: `if (isLate()) throw new Error("denied");` }), stops: /it stays async, and the middleware of a query or a mutation is synchronous/ },
@@ -323,6 +378,20 @@ const said = (a: App, what: RegExp) => a.r.findings.filter((f) => what.test(f.me
 describe("ember migrate convex: what a builder keeps, by a loop over the keys of a record", () => {
   it.each(Object.entries(CONVERTS))("%s", async (name, c) => void (await check(`registry-${name}`, { calls: FNS, ...c })), 60_000);
   it.each(Object.entries(STOPS))("refuses: %s", async (name, c) => void (await check(`registry-stops-${name}`, { calls: ["lendFn"], ...c })), 60_000);
+
+  it("refused: the item of the trigger names the builders that add what it reads, and no other", async () => {
+    const other = `export const plain = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: { desk: 1 }, args: {} }) });\n`;
+    const a = await app("registry-named", `${HEAD}const triggers = new Triggers<any, any>();\n${NEW}${LIBRARY({ ...NO_TESTS, more: "KEYS.reverse();" })}${other}`, {}, true);
+    const [item, ...more] = said(a, /^the trigger on docs reads ctx\.loanRun, ctx\.shelfRun, /);
+    expect(more).toEqual([]);
+    expect(item!.message).toMatch(/which the builders `lend` \(b\.ts:\d+\), `lendAgain` \(b\.ts:\d+\) added to the `ctx` given to `wrapDB`.* and the one of each builder are one change: /);
+  }, 60_000);
+
+  // (By a function that is given it, or by a member that is called on it: `records.ts` says so too, of what it follows.)
+  it.each(Object.entries(CHANGES))("refuses what may change the record: %s", async (name, more) => {
+    const { r } = await app(`registry-changes-${name}`, `${HEAD}const triggers = new Triggers<any, any>();\n${NEW}${DESKS(more)}`, {}, true);
+    expect(r.findings.filter((f) => f.code === "custom-builder").map((f) => f.message)).toEqual([expect.stringMatching(/`\.\.\.runs` in the literal given to `wrapDB` may add, or replace, what the triggers read/)]);
+  }, 60_000);
 
   // The value is the mutation's until it ends: what the failed write added to it is not undone in Convex, and in Ember it cannot be told apart.
   it("a write that fails and is caught, whose trigger had used it: an item, and Ember throws", async () => {

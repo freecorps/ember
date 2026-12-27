@@ -376,6 +376,81 @@ What stays asynchronous, with an item that names the call or the use that keeps 
 
 An app's own function that takes a builder and gives one back (`const query = timed(baseQuery)`, where `timed` calls the builder it is given with the same definition and a handler of its own around the definition's) is a builder of the same kind, not converted: what is built with it refuses every call too, and there is one manual item, at the function. That holds when the codemod can prove that the builder only gets definitions and nothing else gets their handlers. One it cannot prove stays as it is, and its handlers count as functions anything may call. One made from an action's builder is left as it is in both cases: it goes on working, since its handlers stay async.
 
+**A builder that keeps what its triggers add (#240).** Some builders put an object of accumulators on the `ctx` they give `wrapDB`. The triggers add to it on every write, and `onSuccess` writes it out once:
+
+```ts
+// convex/library.ts
+type Runs = { readers: Map<string, number>; shelves: Set<string> };
+const createRuns = (): Runs => ({ readers: new Map(), shelves: new Set() });
+
+const triggers = new Triggers<DataModel, MutationCtx & Runs>();
+triggers.register("loans", async (ctx, change) => {
+  if (change.operation === "insert") ctx.readers.set(change.newDoc.reader, (ctx.readers.get(change.newDoc.reader) ?? 0) + 1);
+});
+triggers.register("books", async (ctx, change) => {
+  ctx.shelves.add((change.newDoc ?? change.oldDoc).shelf);
+});
+
+export const libraryMutation = customMutation(mutation, {
+  args: {},
+  input: async (ctx) => {
+    const runs = createRuns();
+    const wrapped = triggers.wrapDB({ ...ctx, ...runs });
+    return {
+      ctx: wrapped,
+      args: {},
+      onSuccess: async () => {
+        for (const [reader, loans] of runs.readers) await wrapped.db.insert("notices", { reader, loans });
+        for (const shelf of runs.shelves) await wrapped.db.insert("stocktakes", { shelf });
+      },
+    };
+  },
+});
+```
+
+The codemod converts such a builder when each function that writes them out is one it can read. It refuses this one, whose `onSuccess` writes to tables itself. The report then has a `custom-builder` item for the builder and a `trigger` item for each trigger that reads such a value. All of them are one change, by hand:
+
+```ts
+// ember/library.ts
+import { defineTxnState, mutation } from "./_generated/server";
+
+type Runs = { readers: Map<string, number>; shelves: Set<string> };
+const createRuns = (): Runs => ({ readers: new Map(), shelves: new Set() });
+
+export const runsState = defineTxnState("runs", {
+  create: createRuns,
+  flush: (ctx, runs) => {                                   // the body of `onSuccess`, without `await`
+    for (const [reader, loans] of runs.readers) ctx.db.insert("notices", { reader, loans });
+    for (const shelf of runs.shelves) ctx.db.insert("stocktakes", { shelf });
+  },
+  keep: true,                                               // one object until the mutation ends
+});
+
+export const libraryMutation = mutation.use((ctx) => { ctx.txn.get(runsState); });
+
+// ember/triggers.ts
+import { defineTriggers } from "./_generated/server";
+import { runsState } from "./library";
+
+export default defineTriggers({
+  loans: (ctx, change) => {
+    const { readers } = ctx.txn.get(runsState);             // `ctx.readers`
+    if (change.operation === "insert") readers.set(change.newDoc.reader, (readers.get(change.newDoc.reader) ?? 0) + 1);
+  },
+  books: (ctx, change) => {
+    ctx.txn.get(runsState).shelves.add((change.newDoc ?? change.oldDoc).shelf);
+  },
+});
+```
+
+- **`flush`** has the `ctx` of the mutation and the object, and neither its `args` nor its `result`. What needs those goes in the handler.
+- **`keep: true`** is what an object that lives until `onSuccess` ends was. A trigger that a write of the flush runs gets the same object, and the flush runs once: what is added behind a loop that is done is not written out, as in Convex, so keep the check the app has for that at the end of the flush. Without `keep`, that trigger gets a new object, which has a flush of its own.
+- **The builder asks for the object** so that the flush runs in each of its mutations, as `onSuccess` did. When a flush of an empty object does nothing, `mutation` itself is enough.
+- **Triggers run for every write in Ember**: those of a job, a cron, the dashboard, and a mutation that did not use the builder. Each has an object of its own and a flush, where Convex wrote nothing out. Look for a place that wrote with plain `mutation` on purpose.
+- **Any other `ctx.readers`** in a mutation is `ctx.txn.get(runsState).readers`. A query and an action have no `ctx.txn`.
+
+`packages/cli/test/migrate-states-by-hand.test.ts` runs both blocks and holds that they leave the same rows.
+
 **Official components (#239).** `@convex-dev/agent`, `@convex-dev/migrations`, `@convex-dev/rate-limiter` and `@convex-dev/workpool` go to the `/convex` entry of `@freecorps/ember-agent`, `ember-migrations`, `ember-rate-limit` and `ember-workpool`, which has their API:
 
 - **Imports**, with types, namespaces, re-exports and subpaths (`@convex-dev/agent/validators`). A name that the entry does not have is a manual item (`convex-component`) that names it, as is a method of one of its classes; one that nothing uses is dropped from its import. So is `export *` of a package, since another file may read of it what the entry lacks, and `import("@convex-dev/...")` or `require` of one. The rest of the file converts.

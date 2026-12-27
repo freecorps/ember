@@ -423,14 +423,17 @@ others or a function that does more keeps the whole `Triggers` manual: which tab
 
 ### What still refuses, and why
 
-A builder with several accumulators needs all of the parts above. These still stop it:
+A builder with several accumulators needs all of the parts above. 1 and 2 convert. These still stop it, and `docs/migrate-from-convex.md` ("A builder that keeps what its triggers add") has the port by hand:
 
-| What stops it | Why |
-| --- | --- |
-| Values written one by one in the literal given to `wrapDB`, and flushed by a loop over a record | They are slots of their own then, and which is flushed when must be written out: put them in one object |
-| The flushes take the values from the `ctx` by a key (`accumulators[key].flush(ctx, ctx[key])`) | Which value that is would be a guess: give them the object |
-| `onSuccess` uses the `ctx` that `input` was given | Its writes would fire triggers that they do not in Convex |
-| The app calls the helper that gives back the builder's `ctx` | In Convex nothing it adds is flushed unless the caller does it |
+| # | What stops it | What a safe conversion would be |
+| --- | --- | --- |
+| 1 | Triggers registered in a loop | Converts, in the form above |
+| 2 | `ctx.innerDb` handed on | Converts, as in "`innerDb` writes" (§2) |
+| 3 | Values written one by one in the literal given to `wrapDB`, and flushed by a loop over a record | None: they are slots of their own then, and which is flushed when must be written out. Put them in one object |
+| 4 | The flushes take the values from the `ctx` by a key (`accumulators[key].flush(ctx, ctx[key])`) | None: which value that is would be a guess. Give them the object |
+| 5 | `onSuccess` uses the `ctx` that `input` was given | None: its writes would fire triggers that they do not in Convex |
+| 6 | The app calls the helper that gives back the builder's `ctx` | None: in Convex nothing it adds is flushed unless the caller does it |
+| 7 | The record, one of its entries or the list of its keys is used in a way that is not known to only read (`other = RUNS`, `const all = [RUNS]`, `KEYS.sort()`), under any name | None: it may have other keys, or make other values. What reads is a closed list: a member, `Object.keys/values/entries`, a loop or a callback over these, a comparison, an argument of a function of the app that does no more |
 
 A helper whose `db` is of type `any` keeps its trigger asynchronous, and so manual: `MutationCtx["db"]`, or a `Pick` of `MutationCtx`, does not.
 

@@ -211,39 +211,82 @@ function objectCall(a: Analysis, e: ts.Expression, name: string): ts.Expression 
   const callee = skipOuter(x.expression);
   return ts.isPropertyAccessExpression(callee) && callee.name.text === name && isGlobal(a, callee.expression, "Object") ? x.arguments[0] : undefined;
 }
-/** What changes a list. */
-const CHANGES_LIST = new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
+/** What `Uses` follows: a record of the module, one of its entries, lists of its entries, of `[key, entry]` and of its keys. */
+type Followed = "record" | "entry" | "entries" | "pairs" | "keys";
+/** What `Object.keys(RECORD)` and the like give. */
+const LISTS = { keys: "keys", values: "entries", entries: "pairs" } as const;
+/** Methods of a list that call a function for each of its elements, which they give first, and last the list. */
+const EACH = new Set(["map", "forEach", "filter", "some", "every"]);
+/** Methods of a list of texts that leave it as it is. */
+const READS_LIST = new Set(["includes", "indexOf", "join", "slice", "concat", "at"]);
+/** What a list of each has. */
+const ONE_OF = { keys: "key", entries: "entry", pairs: "pair" } as const;
+const usesThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || !!ts.forEachChild(n, (x) => usesThis(x) || undefined);
 /** The uses of an object of the app that leave it as it is. */
 class Uses {
-  private readonly read = new Map<ts.Node, boolean>();
+  private readonly read = new Map<string, Map<ts.Node, boolean>>();
   private readonly a: Analysis;
-  constructor(a: Analysis) {
+  /** The functions that the entries of the record have by a name; undefined where one of them has none that is known. */
+  private readonly membersOf: (name: string) => readonly FnNode[] | undefined;
+  constructor(a: Analysis, membersOf: Uses["membersOf"] = () => undefined) {
     this.a = a;
+    this.membersOf = membersOf;
   }
-  /** Whether nothing changes a record of the module, or a list of its keys: each use is one of these. */
-  isOnlyRead(d: ts.VariableDeclaration, depth = 0): boolean {
-    const isRead = (u: ts.Node): boolean => {
-      const x = outer(u);
-      const p = x.parent;
-      if (inType(u) || ts.isExportAssignment(p)) return true;
-      if (isAssigned(x) || ts.isDeleteExpression(p)) return false;
-      if (ts.isForOfStatement(p) || ts.isSpreadElement(p)) return p.expression === x;
-      // `RUNS[key].flush(…)`, `KEYS.map(…)`: a function of it is called, a member of an entry is read.
-      if (ts.isPropertyAccessExpression(p) || (ts.isElementAccessExpression(p) && p.expression === x)) {
-        const m = outer(p);
-        if (ts.isCallExpression(m.parent) && m.parent.expression === m) return !ts.isPropertyAccessExpression(p) || !CHANGES_LIST.has(p.name.text);
-        return isRead(p);
-      }
-      if (ts.isVariableDeclaration(p)) return p.initializer === x && isConstant(p) && (ts.isObjectBindingPattern(p.name) || (ts.isIdentifier(p.name) && depth < 4 && this.isOnlyRead(p, depth + 1)));
-      if (!ts.isCallExpression(p)) return ts.isBinaryExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isIfStatement(p) || ts.isTemplateSpan(p);
-      // `Object.keys(RUNS)`, whose list is another, and an argument of a function that only does such with it.
-      if (["keys", "entries", "values"].some((name) => objectCall(this.a, p, name) === x)) {
-        const list = outer(p).parent;
-        return !ts.isVariableDeclaration(list) || (ts.isIdentifier(list.name) && isConstant(list) && depth < 4 && this.isOnlyRead(list, depth + 1));
-      }
-      return this.isTaken(p, x, (at) => ts.isIdentifier(at.name) && this.every(at, isRead));
-    };
-    return this.every(d, isRead);
+  /**
+   * Whether nothing changes a record of the module: every use of it, and of what is taken from it (the list of its keys too), is one that
+   * is written here as one that reads.
+   */
+  isOnlyRead(d: ts.VariableDeclaration): boolean {
+    return this.isNameRead(d.name, "record");
+  }
+  /** `own`, `{ loans, shelves }` of a record, `{ flush }` of an entry, `[key, own]` of a pair (`is`: of what the name is given). */
+  private isNameRead(name: ts.BindingName, is: Followed | "pair" | "key"): boolean {
+    if (is === "key") return true;
+    if (ts.isIdentifier(name)) return is !== "pair" && this.every(name, is, (u) => this.isRead(u, is));
+    const all = [...name.elements].filter((e): e is ts.BindingElement => ts.isBindingElement(e));
+    if (all.some((e) => e.dotDotDotToken || e.initializer)) return false;
+    if (ts.isArrayBindingPattern(name)) return is === "pair" && name.elements.every((e, i) => ts.isOmittedExpression(e) || (i < 2 && this.isNameRead(e.name, i ? "entry" : "key")));
+    return is === "entry" || (is === "record" && all.every((e) => this.isNameRead(e.name, "entry")));
+  }
+  private isRead(u: ts.Node, is: Followed): boolean {
+    // (`Lists.RUNS`, of a namespace.)
+    return inType(u) || this.isValueRead(outer(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u), is);
+  }
+  /** The same of an expression, as it stands with its casts. */
+  private isValueRead(x: ts.Node, is: Followed): boolean {
+    const p = x.parent;
+    const isList = is !== "record" && is !== "entry";
+    if (ts.isVariableDeclaration(p)) return p.initializer === x && isConstant(p) && this.isNameRead(p.name, is);
+    if (ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p)) return ts.isIfStatement(p) || p.operator === ts.SyntaxKind.ExclamationToken;
+    if (ts.isBinaryExpression(p)) return [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(p.operatorToken.kind) || (is === "record" && p.operatorToken.kind === ts.SyntaxKind.InKeyword && p.right === x);
+    if (is === "keys" && (ts.isSpreadElement(p) || ts.isTemplateSpan(p))) return true;
+    if (isList && ts.isForOfStatement(p)) return p.expression === x && ts.isVariableDeclarationList(p.initializer) && this.isNameRead(p.initializer.declarations[0]!.name, ONE_OF[is]);
+    if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) return isList ? this.isListRead(p, is) : this.isMemberRead(outer(p), is);
+    if (!ts.isCallExpression(p)) return false;
+    if (is === "record") for (const [name, list] of Object.entries(LISTS)) if (objectCall(this.a, p, name) === x) return this.isValueRead(outer(p), list);
+    return this.isTaken(p, x, (at) => !at.initializer && this.isNameRead(at.name, is));
+  }
+  /** `RUNS.loans`, `RUNS[key]`: an entry. `own.flush`: not written, and where it is called it does not have the entry as its `this`. */
+  private isMemberRead(m: ts.Node, is: "record" | "entry"): boolean {
+    if (is === "record") return this.isValueRead(m, "entry");
+    const isCalled = (ts.isCallExpression(m.parent) && m.parent.expression === m) || (ts.isTaggedTemplateExpression(m.parent) && m.parent.tag === m);
+    if (isAssigned(m) || ts.isDeleteExpression(m.parent)) return false;
+    const of = skipOuter(m as ts.Expression);
+    return !isCalled || (ts.isPropertyAccessExpression(of) && this.membersOf(of.name.text)?.some(usesThis) === false);
+  }
+  /** `list.length`, `list[0]` of keys, and the methods that only read one. */
+  private isListRead(p: ts.PropertyAccessExpression | ts.ElementAccessExpression, is: "entries" | "pairs" | "keys"): boolean {
+    const m = outer(p);
+    const call = ts.isCallExpression(m.parent) && m.parent.expression === m ? m.parent : undefined;
+    if (!call) return !isAssigned(m) && !ts.isDeleteExpression(m.parent) && (is === "keys" || (ts.isPropertyAccessExpression(p) && p.name.text === "length"));
+    if (!ts.isPropertyAccessExpression(p) || p.questionDotToken) return false;
+    const name = p.name.text;
+    if (!EACH.has(name)) return is === "keys" && READS_LIST.has(name);
+    const f = call.arguments.length === 1 ? readFn(this.a, call.arguments[0]!) : undefined;
+    // (The third is the list.)
+    const [one, , ...more] = f ? paramsOf(f) : [];
+    if (!f || more.length || usesArguments(f) || paramsOf(f).some((x) => x.dotDotDotToken || x.initializer)) return false;
+    return (!one || this.isNameRead(one.name, ONE_OF[is])) && (name !== "filter" || is === "keys" || this.isValueRead(outer(call), is));
   }
   /**
    * The first use of an object that may put another value in one of its members, where `ctx` has a copy of them: each of the others reads a
@@ -257,12 +300,12 @@ class Uses {
       const isMember = (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x;
       const ok = inType(u) || ts.isSpreadAssignment(p)
         || (isMember && !isAssigned(p) && !ts.isDeleteExpression(outer(p).parent))
-        || (ts.isVariableDeclaration(p) && p.initializer === x && (ts.isObjectBindingPattern(p.name) || (isConstant(p) && ts.isIdentifier(p.name) && this.every(p, isFine))))
-        || (ts.isCallExpression(p) && (["keys", "entries", "values"].some((name) => objectCall(this.a, p, name) === x) || this.isTaken(p, x, (to) => ts.isObjectBindingPattern(to.name) || this.every(to, isFine))));
+        || (ts.isVariableDeclaration(p) && p.initializer === x && (ts.isObjectBindingPattern(p.name) || (isConstant(p) && ts.isIdentifier(p.name) && this.every(p.name, "copied", isFine))))
+        || (ts.isCallExpression(p) && (["keys", "entries", "values"].some((name) => objectCall(this.a, p, name) === x) || this.isTaken(p, x, (to) => ts.isObjectBindingPattern(to.name) || this.every(to.name, "copied", isFine))));
       if (!ok) at ??= p;
       return ok;
     };
-    return this.every(d, isFine) ? undefined : (at ?? d);
+    return this.every(d.name, "copied", isFine) ? undefined : (at ?? d);
   }
   /** Whether an argument is given to a function of the app, in a parameter for which `ok` holds. */
   private isTaken(call: ts.CallExpression, x: ts.Node, ok: (at: ts.ParameterDeclaration) => boolean): boolean {
@@ -270,13 +313,15 @@ class Uses {
     const at = f && paramsOf(f)[call.arguments.indexOf(x as ts.Expression)];
     return !!at && !call.arguments.some(ts.isSpreadElement) && !at.dotDotDotToken && !usesArguments(f) && ok(at);
   }
-  private every(d: ts.VariableDeclaration | ts.ParameterDeclaration, isFine: (u: ts.Node) => boolean): boolean {
-    const known = this.read.get(d);
+  private every(name: ts.BindingName, is: Followed | "copied", isFine: (u: ts.Node) => boolean): boolean {
+    let of = this.read.get(is);
+    if (!of) this.read.set(is, (of = new Map()));
+    const known = of.get(name);
     if (known !== undefined) return known;
     // (One that is given to the function it is a parameter of.)
-    this.read.set(d, true);
-    const ok = !!usesOf(this.a, d.name)?.every(isFine);
-    this.read.set(d, ok);
+    of.set(name, true);
+    const ok = !!usesOf(this.a, name)?.every(isFine);
+    of.set(name, ok);
     return ok;
   }
 }
@@ -312,12 +357,11 @@ function keysMade(a: Analysis, e: ts.Expression): { keys: string[]; why?: string
   const answer = f && paramsOf(f).length === 1 ? wholeOf(f) : undefined;
   const pair = answer && skipOuter(answer);
   if (!f || !pair || !ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2) return undefined;
-  const uses = new Uses(a);
   let list = skipOuter((callee as ts.PropertyAccessExpression).expression);
   if (ts.isIdentifier(list)) {
     const d = onlyDecl(a, list);
     const init = constantOf(a, list);
-    if (!init || !d || !isTopLevel(d) || !uses.isOnlyRead(d as ts.VariableDeclaration)) return undefined;
+    if (!init || !d || !isTopLevel(d)) return undefined;
     list = skipOuter(init);
   }
   const ofEntries = objectCall(a, list, "entries");
@@ -326,7 +370,13 @@ function keysMade(a: Analysis, e: ts.Expression): { keys: string[]; why?: string
   const d = record && ts.isIdentifier(record) ? onlyDecl(a, record) : undefined;
   const init = record && ts.isIdentifier(record) ? constantOf(a, record) : undefined;
   const o = init && skipOuter(objectCall(a, init, "freeze") ?? init);
-  if (!d || !o || !ts.isObjectLiteralExpression(o) || !isTopLevel(d) || !uses.isOnlyRead(d as ts.VariableDeclaration)) return undefined;
+  if (!d || !o || !ts.isObjectLiteralExpression(o) || !isTopLevel(d)) return undefined;
+  const keys = o.properties.map((p) => (ts.isSpreadAssignment(p) || (p.name && ts.isComputedPropertyName(p.name)) ? undefined : keyOf(p.name)));
+  const membersOf = (name: string): readonly FnNode[] | undefined => {
+    const all = keys.map((k) => (k === undefined ? undefined : a.callers.records.valuesSoFar(record!, [k, name])));
+    return all.every((fns) => fns?.length) ? all.flatMap((fns) => fns!) : undefined;
+  };
+  if (!new Uses(a, membersOf).isOnlyRead(d as ts.VariableDeclaration)) return undefined;
   // (The key of each pair is that of the record.)
   const param = paramsOf(f)[0]!;
   const name = ofEntries && ts.isArrayBindingPattern(param.name) ? param.name.elements[0] : ofEntries ? undefined : param;
@@ -340,7 +390,7 @@ function keysMade(a: Analysis, e: ts.Expression): { keys: string[]; why?: string
   const on = member && ts.isPropertyAccessExpression(member) && !member.questionDotToken ? skipOuter(member.expression) : undefined;
   const isOwn = on && ts.isIdentifier(on) && own && !ts.isOmittedExpression(own) && !own.dotDotDotToken && !own.initializer && a.symbolOf(on) === a.checker.getSymbolAtLocation(own.name);
   const isMade = !isOwn && isFresh(a, call);
-  return checked(o.properties.map((p) => (ts.isSpreadAssignment(p) || (p.name && ts.isComputedPropertyName(p.name)) ? undefined : keyOf(p.name))), (k) => (isOwn ? makesFresh(a, a.callers.records.valuesSoFar(record!, [k, (member as ts.PropertyAccessExpression).name.text]) ?? []) : isMade));
+  return checked(keys, (k) => (isOwn ? makesFresh(a, a.callers.records.valuesSoFar(record!, [k, (member as ts.PropertyAccessExpression).name.text]) ?? []) : isMade));
 }
 
 /** What a name or an expression is, while `onSuccess` is read. */
@@ -986,6 +1036,43 @@ function nameFor(a: Analysis, of: string): string {
   let name = base;
   for (let i = 2; taken(name); i++) name = `${base}${i}`;
   return name;
+}
+
+/**
+ * The builders that give the triggers of `registry` one of `keys`, as an item names them: those that write it in what they give `wrapDB`,
+ * or, where none does, those that give it an object whose keys are not read.
+ */
+export function buildersThatAdd(a: Analysis, registry: ts.Symbol, keys: readonly string[]): string[] {
+  const [sure, maybe] = [new Set<string>(), new Set<string>()];
+  /** What the functions of a customization give to `wrapDB`. */
+  const given = (fn: FnNode, seen: Set<FnNode>): ts.Expression[] => {
+    const out: ts.Expression[] = [];
+    if (seen.has(fn) || seen.size > 20) return out;
+    seen.add(fn);
+    const visit = (n: ts.Node): void => {
+      ts.forEachChild(n, visit);
+      if (!ts.isCallExpression(n)) return;
+      const callee = skipOuter(n.expression);
+      const f = ts.isIdentifier(callee) ? readFn(a, callee) : undefined;
+      if (f) out.push(...given(f, seen));
+      else if (n.arguments[0] && ts.isPropertyAccessExpression(callee) && callee.name.text === "wrapDB" && a.registryOf(callee.expression) === registry.valueDeclaration) out.push(n.arguments[0]);
+    };
+    visit(fn);
+    return out;
+  };
+  const visit = (n: ts.Node): void => {
+    ts.forEachChild(n, visit);
+    const fn = ts.isCallExpression(n) && n.arguments[1] && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") ? a.middlewareOf(n.arguments[1]) : undefined;
+    for (const e of fn ? given(fn, new Set()) : []) {
+      const has = (o: ts.ObjectLiteralExpression | undefined): boolean => !!o?.properties.some((p) => keys.includes(keyOf(p.name) ?? ""));
+      const spread = [...(literalOf(a, e)?.properties ?? [])].filter((p): p is ts.SpreadAssignment => ts.isSpreadAssignment(p) && !a.isOwnCtx(p.expression));
+      const name = `\`${a.nameOf(n as ts.CallExpression)}\` (${a.where(n)})`;
+      if (has(literalOf(a, e)) || spread.some((p) => has(literalOf(a, p.expression)))) sure.add(name);
+      else if (spread.length) maybe.add(name);
+    }
+  };
+  a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
+  return [...(sure.size ? sure : maybe)];
 }
 
 /** What the other builders add to `ctx`: each function of a customization, with the keys of what it answers. */

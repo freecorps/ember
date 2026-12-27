@@ -128,7 +128,7 @@ const HOW = {
   triggersSome: "in Convex only some of what it returns has the `ctx.db` that fires triggers (another `return`, or a `...ctx` after it), and in Ember every write does: return `triggers.wrapDB(ctx)` each time, last",
   cycle: "it is made from itself",
   overCycle: "it is made from a builder that is made from itself",
-  triggerReads: (names: string) => `a trigger reads ${names} of the \`ctx\` a builder made: in Ember triggers run for every write, with a \`ctx\` of their own (docs/design/txn-state.md)`,
+  triggerReads: (names: string) => `a trigger reads ${names} of the \`ctx\` a builder made: in Ember triggers run for every write, with a \`ctx\` of their own. What the builder keeps for them goes in a \`defineTxnState\` (docs/migrate-from-convex.md "A builder that keeps what its triggers add")`,
   states: (why: string) => `what it keeps for them does not become a \`defineTxnState\`: ${why}`,
   writes: (what: string) => `\`${what}\` writes through a \`ctx.db\` that fires no triggers in Convex, and in Ember every write does: the app has triggers, and the table it writes to is one of theirs, or is not written there as a string`,
   writesOther: (what: string, table: string) => `\`${what}\` writes, or may write, to \`${table}\`, which has a trigger of another \`Triggers\` than the one that wraps its \`ctx.db\`. In Convex that trigger does not run for it, and in Ember every write runs those of all`,

@@ -12,7 +12,7 @@ import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } fr
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import type { Said } from "./inner-db.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
-import { isFlushed, namesOf, readsOfState, readText, type Kept, type State } from "./states.ts";
+import { buildersThatAdd, isFlushed, namesOf, readsOfState, readText, type Kept, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { type Packaged, packageFunctions } from "./package-functions.ts";
@@ -808,6 +808,12 @@ export class FileRewriter {
     const what = kept ? `${names} (defineTxnState, \`keep: true\`): one object with ${states.map((s) => `\`${s.key}\``).join(", ")}, made on the first \`ctx.txn.get\` of a mutation${flushed.length ? ", written out before it commits by what `onSuccess` did," : ""} and the same one until then` : `${names} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}`;
     this.find(n, "review", "txn-state", `what it kept for its triggers became ${what}. ${flushed.length ? "This builder asks for it in each of its mutations (`.use()`), as `onSuccess` ran in each. " : ""}In Ember it is there in every mutation, also in one built without this builder${flushed.length ? ", where it is flushed only when something asked for it" : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled it and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
   }
+  /** A trigger reads what builders keep for it (`by`): one item for each trigger, and one change for all of them. */
+  private addedItem(fn: FnNode, on: string, names: string, by: readonly string[]): void {
+    const many = by.length > 1;
+    const who = by.length ? `the builder${many ? "s" : ""} ${some(by)}` : "a function builder";
+    this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which ${who} added to the \`ctx\` given to \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it. This item, those of the other triggers that read what ${many ? "they" : "it"} added, and the one of ${many ? "each builder" : "the builder"} are one change: keep that in a \`defineTxnState("runs", { create, flush, keep: true })\` whose \`flush\` does what \`onSuccess\` did, read it in the triggers with \`ctx.txn.get(runsState)\`, and make ${many ? "each" : "the"} builder \`mutation.use((ctx) => { ctx.txn.get(runsState); })\` (docs/migrate-from-convex.md "A builder that keeps what its triggers add"). For who is calling, a trigger has \`ctx.auth\``);
+  }
   /** `// @ts-expect-error` before one of them → `@ts-ignore`: the error may be gone with what made it. */
   private ignores(...before: ReadonlyArray<ts.Node | undefined>): void {
     const WORD = "@ts-expect-error";
@@ -828,7 +834,7 @@ export class FileRewriter {
     const made = new Map<ts.Statement, string[]>();
     for (const s of states) {
       if (here(s.at) && !s.of) {
-        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.importHere("_generated/server", "defineTxnState", false)}(${JSON.stringify(s.key)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
+        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.key)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
         made.set(s.at, [...(made.get(s.at) ?? []), text]);
         this.count("a value kept for triggers → defineTxnState");
       }
@@ -889,7 +895,7 @@ export class FileRewriter {
     const isLiteral = ts.isObjectLiteralExpression(skipOuter(made));
     const start = isGone ? at.getStart(this.sf) : this.above(at);
     this.e.rearrange(start, at.end, [
-      `/** What the triggers of a mutation fill, and what writes it out: one object per transaction, until it ends (contracts.md "Transaction state"). */\nexport const ${name} = ${this.importHere("_generated/server", "defineTxnState", false)}(${JSON.stringify(label)}, {\n  create: ()`,
+      `/** What the triggers of a mutation fill, and what writes it out: one object per transaction, until it ends (contracts.md "Transaction state"). */\nexport const ${name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(label)}, {\n  create: ()`,
       ...(type ? [": ", range(type)] : []),
       ` => ${isLiteral ? "(" : ""}`,
       range(made),
@@ -899,6 +905,10 @@ export class FileRewriter {
       ...(isGone ? [] : ["\n\n", [start, at.end] as const]),
     ]);
     this.count("a value kept for triggers → defineTxnState");
+  }
+  /** A name of `_generated/server`, imported here: typed with the app's tables. */
+  private generatedName(name: string): string {
+    return this.importHere("_generated/server", name, false);
   }
   /** Whether what a `ctx` is by its type may have `txn`, once that type is Ember's. */
   private isMutationCtx(e: ts.Expression): boolean {
@@ -1210,7 +1220,7 @@ export class FileRewriter {
       const name = this.unusedName(`${r.table.replace(/[^A-Za-z0-9_$]/g, "_")}Trigger`, used);
       used.add(name);
       const nested = !nesting(this.a).not.has(r.table);
-      const wrap = nested ? "" : `${this.importHere("_generated/server", "trigger", false)}(`;
+      const wrap = nested ? "" : `${this.generatedName("trigger")}(`;
       this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
       this.count("triggers.register → export (ember/triggers.ts)");
       if (r.loop) {
@@ -1258,7 +1268,7 @@ export class FileRewriter {
         }
         if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on where it is not followed${lost ? ` (\`${norm(lost, 60)}\`, ${this.a.where(lost)})` : ""}, and it fires no triggers in Convex.${also ? ` It writes to ${also} through it too, where a trigger writes through \`ctx.db\`.` : ""} In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
-        if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
+        if (missing.length) this.addedItem(fn, on, names, buildersThatAdd(this.a, r.registry, missing));
       }
       // (Of several tables, a field that only one has is an error in Ember's type: what had none by `any` keeps it.)
       const isLoose = tables.length > 1 && this.isAnyChange(paramsOf(fn)[1]);
