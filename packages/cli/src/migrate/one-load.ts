@@ -23,10 +23,11 @@
 // Two caches that one function asks (`once(sights.docs, id, load)`, `once(sights.nexts, id, load)`) are two where it is seen that
 // they are made at two places, and that all that hold them only ask them or hand them on (`newsOf`).
 import ts from "typescript";
-import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { inType, isAsync, isFnNode, isGiven, keyOf, LOGICAL, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { fnOf, isIn, type Part } from "./held.ts";
 import { MOST_HANDED, WORK } from "./records.ts";
 import { fnAt, has } from "./run-by.ts";
+import { SetAgain } from "./set-again.ts";
 import { isValue } from "./uses.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
@@ -61,6 +62,8 @@ interface Way {
   key: readonly Part[] | undefined;
   needs: readonly Need[];
   depth: number;
+  /** The variable that has the one entry: `let pending`. */
+  slot?: ts.Declaration | undefined;
   /** Where the cache is made, when a call is given a new one: `level(ctx, { said: new Map() }, id)`. */
   made?: ts.Node | undefined;
   /** The names of a function that the calls are written in are those of the run that makes them, where they run it again too. */
@@ -118,6 +121,7 @@ export interface Asked {
 export function isOwn(a: Analysis, keys: Keys, asked: readonly Asked[], x: Actor): boolean {
   return new OneLoad(a, keys, x, true).isOwn(asked);
 }
+const one = <T,>(x: T | undefined): T[] | undefined => x && [x];
 /** What the call `c` leaves out of what `f` takes, as text: two calls that leave out the same are one for `isOwn`. Undefined: nothing that is seen. */
 export function leftOut(f: FnNode, c: ts.CallExpression): string | undefined {
   const all = paramsOf(f).map((_, i) => {
@@ -146,7 +150,16 @@ export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], lo
 const hasThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || !!ts.forEachChild(n, hasThis);
 /** `.ripe` of `.palate.ripe`, after `palate`; undefined: it is not there. */
 const after = (path: string, name: string): string | undefined => (path === `.${name}` || path.startsWith(`.${name}.`) ? path.slice(name.length + 1) : undefined);
+/** On a path: each element of a list. (No name of a member that is an identifier.) */
+const ITEM = ".[*]";
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
+const STRICT = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
+/** `by.put("pt")`, `by["put"]("pt")`, `new by.Put()`, a template: the method has the object as its `this`. */
+const isRun = (e: ts.Expression): boolean => {
+  const x = outerOf(e);
+  const p = x.parent;
+  return ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === x) || (ts.isTaggedTemplateExpression(p) && p.tag === x);
+};
 /** A question that is still open; `isAsked`: something has gone by its answer. */
 interface Open {
   isAsked: boolean;
@@ -170,6 +183,8 @@ class OneLoad {
     this.by = by;
     this.isOneRun = isOneRun;
     this.isOfApp = isOfApp;
+    this.steady = OneLoad.steady.get(a) ?? new Map();
+    OneLoad.steady.set(a, this.steady);
   }
 
   private readonly yes: Array<() => void> = [];
@@ -206,11 +221,11 @@ class OneLoad {
         return { name: norm(top, 40), said: this.says(top), at: top };
       });
       const on = s.on && (ts.isExpression(s.on) ? this.says(s.on) : [{ d: s.on, path: "" }]);
-      todo.push({ start: s.e, on, key: s.key ? this.keys.partsOf(s.key) : [], needs, depth: 0 });
+      todo.push({ start: s.e, on, slot: s.on && !ts.isExpression(s.on) ? s.on : undefined, key: s.key ? this.keys.partsOf(s.key) : [], needs, depth: 0 });
     }
     const seen = new Set<string>();
     while (todo.length) {
-      const way = this.inKey(todo.pop()!);
+      const way = this.inKey(this.settled(todo.pop()!));
       // (A function that calls itself, and hands on what it was given.)
       const said = [way.on ?? [], way.key?.map((p) => (typeof p === "string" ? p : { d: p.d, path: p.path })) ?? ["?"], ...way.needs.map((n) => n.said), way.was ? [way.was] : []].map((x) => this.text(x)).join(" | ") + `${way.start.pos} ${!!way.isHere}`;
       if (seen.has(said)) continue;
@@ -290,10 +305,7 @@ class OneLoad {
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
     if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && this.isMade(x.expression, `.${x.name.text}${path}`, slot);
-    if (ts.isObjectLiteralExpression(x) && path) {
-      const at = this.memberAt(x, path);
-      return at === null || (!!at && this.isMade(at.e, at.path, slot));
-    }
+    if (ts.isObjectLiteralExpression(x) && path) return !!this.sourcesAt(x, path)?.every((y) => this.isMade(y.e, y.path, slot));
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     const top = d && this.topOf({ d, path });
     if (!top) return false;
@@ -378,6 +390,27 @@ class OneLoad {
     if (!p) return null;
     if (!(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) || ts.isComputedPropertyName(p.name) || keyOf(p.name) !== name) return undefined;
     return { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") };
+  }
+
+  /**
+   * All that a literal may have at `path`: under the name, or by a spread that comes after it, `{ ...given, label }`. None: it has nothing
+   * there. Undefined: not told.
+   */
+  private sourcesAt(x: ts.ObjectLiteralExpression, path: string): Array<{ e: ts.Expression; path: string }> | undefined {
+    const [name, ...rest] = path.split(".").slice(1);
+    const out: Array<{ e: ts.Expression; path: string }> = [];
+    for (const p of x.properties.toReversed()) {
+      if (ts.isSpreadAssignment(p)) {
+        out.push({ e: p.expression, path });
+        continue;
+      }
+      const key = p.name && !ts.isComputedPropertyName(p.name) ? keyOf(p.name) : undefined;
+      if (key === undefined || key === "__proto__") return undefined;
+      if (key !== name) continue;
+      if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return undefined;
+      return [...out, { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") }];
+    }
+    return out;
   }
 
   /** The literals that a call of a function of the app gives, or that are written there (`barrel ? { barrel } : {}`); null: nothing, `undefined`: something else. */
@@ -504,6 +537,7 @@ class OneLoad {
     if (ts.isExpressionStatement(p) || ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
     if (ts.isAwaitExpression(p)) return this.isLet(p, path);
     if (this.isBeside(x, path)) return true;
+    if (path.startsWith(ITEM) && !ts.isVariableDeclaration(p)) return this.isLetEach(x, path);
     if (ts.isPropertyAccessExpression(p) && p.expression === x) {
       const rest = this.isMember(p) ? after(path, p.name.text) : undefined;
       return rest !== undefined && this.isLet(p, rest);
@@ -513,6 +547,8 @@ class OneLoad {
     // (`{ ...given, mark }`: under the same name, or that one has another now.)
     if (ts.isSpreadAssignment(p)) return !!path && this.isPlainObject(x) && this.isWithoutThis(p.parent) && this.isLet(p.parent, path);
     if (ts.isConditionalExpression(p)) return p.condition === x || this.isLet(p, path);
+    // (`isOpen && rows.length > 1`: a function, or an object that has one, is not what that gives.)
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && p.left === x) return true;
     if (ts.isBinaryExpression(p)) return SAME.has(p.operatorToken.kind) || ([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(p.operatorToken.kind) && this.isLet(p, path));
     if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isLetName(p, p.name, path);
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
@@ -521,7 +557,8 @@ class OneLoad {
       return this.a.oneRun.endsOf(f).every(({ at, call }) => {
         if (call && !this.isOfApp && !this.isRun(at)) return true;
         const c = outerOf(at).parent;
-        return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c, path);
+        if (!call || !ts.isCallExpression(c)) return false;
+        return c.expression === outerOf(at) ? this.isLet(c, path) : !!path && c.arguments[0] === outerOf(at) && this.isMapped(c) && this.isLet(c, `${ITEM}${path}`);
       });
     }
     if (!ts.isCallExpression(p)) return false;
@@ -531,12 +568,27 @@ class OneLoad {
     // (`await stream(…).filterWith(isFree).take(3)`)
     if (!path && this.a.checker.getTypeAtLocation(x).getCallSignatures().length && this.a.handedOut.to(x)?.isDone) return true;
     const i = p.arguments.indexOf(x as ts.Expression);
-    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
+    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : (this.a.callers.records.calledAt(p.expression) ?? one(this.a.ofPackage(p.expression)));
     return !!fns?.length && fns.every((f) => {
       const d = paramsOf(f)[i];
       if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
       return !d || this.isLetName(d, d.name, path);
     });
+  }
+  /**
+   * Of a list whose elements have it: `const ready = await Promise.all(rows.map(async (row) => ({ row, how: { palate } })))`, of which
+   * only the length is asked, or each is given to a function that is written there, `ready.map((x) => tasteOf(ctx, x.how))`.
+   */
+  private isLetEach(x: ts.Node, path: string): boolean {
+    const p = x.parent;
+    if (ts.isCallExpression(p)) return p.arguments[0] === x && this.a.callers.records.isAll(p) && this.isLet(p, path);
+    if (!ts.isPropertyAccessExpression(p) || p.expression !== x) return false;
+    if (p.name.text === "length") return !this.a.inProjectDecl(p.name as ts.Identifier);
+    const c = outerOf(p).parent;
+    const f = ts.isCallExpression(c) && c.expression === outerOf(p) && this.isMapped(c) ? skipOuter(c.arguments[0]!) : undefined;
+    if (!f || !isFnNode(f) || f.asteriskToken || usesArguments(f) || paramsOf(f).length > 2 || paramsOf(f).some((q) => q.dotDotDotToken)) return false;
+    const d = paramsOf(f)[0];
+    return !d || this.isLetName(d, d.name, path.slice(ITEM.length));
   }
   /** Whether no method of a literal speaks of the literal as `this`: `{ ripe, self() { return this; } }` lets it out by another member. */
   private isWithoutThis(x: ts.ObjectLiteralExpression): boolean {
@@ -577,9 +629,12 @@ class OneLoad {
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
     if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && to(x.expression, `.${x.name.text}${path}`);
-    if (ts.isObjectLiteralExpression(x)) {
-      const at = path ? this.memberAt(x, path) : undefined;
-      return at === null || (!!at && to(at.e, at.path));
+    if (ts.isObjectLiteralExpression(x)) return !!path && !!this.sourcesAt(x, path)?.every((y) => to(y.e, y.path));
+    if (ts.isCallExpression(x) && path.startsWith(ITEM)) {
+      if (this.a.callers.records.isAll(x)) return to(x.arguments[0]!);
+      const f = this.isMapped(x) ? skipOuter(x.arguments[0]!) : undefined;
+      const all = f && isFnNode(f) && !f.asteriskToken ? this.a.returnsOf(f) : [];
+      return all.length > 0 && all.every((y) => !!y && to(y, path.slice(ITEM.length)));
     }
     if (ts.isCallExpression(x)) {
       const f = this.a.functionOf(x.expression);
@@ -599,11 +654,13 @@ class OneLoad {
     if (f.body === this.by.at ? !this.by.by || !this.isLeftOut(of, f, this.by.by, at) : !this.isActive(f)) return false;
     const i = paramsOf(f).indexOf(of);
     const ends = this.a.oneRun.endsOf(f);
-    // (Who calls it but itself?)
-    if (f.body !== this.by.at && ends.every((y) => isIn(y.at, f) || !this.isRun(y.at))) return false;
+    // (Who calls it but itself? A callback is where it is written.)
+    if (f.body !== this.by.at && ends.every((y) => (y.at !== f && isIn(y.at, f)) || !this.isRun(y.at))) return false;
     return ends.every((y) => {
       if (!this.isRun(y.at)) return true;
       const c = outerOf(y.at).parent;
+      // (`ready.map((x) => …)`: each of the list.)
+      if (y.call && !i && ts.isCallExpression(c) && c.arguments[0] === outerOf(y.at) && this.isMapped(c)) return to((skipOuter(c.expression) as ts.PropertyAccessExpression).expression, `${ITEM}${at}`);
       if (!y.call || !ts.isCallExpression(c) || c.expression !== outerOf(y.at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
       return !c.arguments[i] || to(c.arguments[i]!, at);
     });
@@ -675,6 +732,69 @@ class OneLoad {
       if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
       return !d || (ts.isIdentifier(d.name) ? this.keeps(d, path) : this.keepsIn(d.name, path));
     });
+  }
+
+  /** (Whoever asks: it goes by the app alone.) */
+  private static readonly steady = new WeakMap<Analysis, Asks<string>>();
+  private readonly steady: Asks<string>;
+  /**
+   * Whether what `d` has at `path` is what it was made with: whoever has it reads it, or hands it to a function that does, and nothing
+   * else in the app sets a member of that name on what may be the same object: a setter of its own, by `this`.
+   */
+  private isSteady(d: ts.Declaration, path: string): boolean {
+    if (!path) return true;
+    if (this.isOver(d)) return false;
+    const { name } = d as ts.NamedDeclaration;
+    if (name && ts.isObjectBindingPattern(name))
+      return name.elements.every((el) => {
+        const key = el.dotDotDotToken ? undefined : keyOf(el.propertyName ?? el.name);
+        const rest = key === undefined ? undefined : after(path, key);
+        // (`...rest` is another object, of the same members.)
+        return el.dotDotDotToken ? !path.slice(1).includes(".") || this.isSteady(el, path) : key !== undefined && (rest === undefined || this.isSteady(el, rest));
+      });
+    const key = `${d.getSourceFile().fileName}:${d.pos}${path}`;
+    return this.once(this.steady, key, () => !!name && ts.isIdentifier(name) && !SetAgain.of(this.a).may(d, path, this.isOwnMade(d)) && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || this.isRead(r, path)));
+  }
+  /** Whether no name that is not followed has what `d` has: a parameter, whose calls are followed, or a constant that it was made for, or read. */
+  private isOwnMade(d: ts.Declaration): boolean {
+    if (ts.isParameter(d)) return true;
+    if (!ts.isVariableDeclaration(d) || !d.initializer || this.isSetAgain(d)) return false;
+    const made = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
+      if (ts.isAwaitExpression(x)) return made(x.expression);
+      if (ts.isConditionalExpression(x)) return made(x.whenTrue) && made(x.whenFalse);
+      if (ts.isBinaryExpression(x)) return LOGICAL.has(x.operatorToken.kind) && made(x.left) && made(x.right);
+      return SetAgain.of(this.a).isNew(x);
+    };
+    return made(d.initializer);
+  }
+  /** Of one use of it. What is not listed may set it. */
+  private isRead(e: ts.Node, path: string): boolean {
+    const x = outerOf(e);
+    const p = x.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === x) {
+      const rest = after(path, p.name.text);
+      if (isRun(p) && !this.a.ctxPath(x as ts.Expression)) return false;
+      return rest === undefined || (writeOf(p) === undefined && !ts.isDeleteExpression(outerOf(p).parent) && (!rest || this.isRead(p, rest)));
+    }
+    if (ts.isElementAccessExpression(p) && p.expression === x) return writeOf(p) === undefined && !isRun(p) && !ts.isDeleteExpression(outerOf(p).parent) && !path.slice(1).includes(".");
+    if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isSteady(p, path);
+    if (ts.isParameter(p) && p.initializer === x) return this.isSteady(p, path);
+    if (ts.isIfStatement(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) || ts.isTypeOfExpression(p)) return true;
+    if (ts.isConditionalExpression(p)) return p.condition === x || this.isRead(p, path);
+    // (`by == "l"` may make a text of it.)
+    if (ts.isBinaryExpression(p)) return (SAME.has(p.operatorToken.kind) && (STRICT.has(p.operatorToken.kind) || [p.left, p.right].some((y) => y.kind === ts.SyntaxKind.NullKeyword || !isGiven(y)))) || (LOGICAL.has(p.operatorToken.kind) && this.isRead(p, path));
+    if (ts.isShorthandPropertyAssignment(p)) return this.isRead(p.parent, `.${p.name.text}${path}`);
+    if (ts.isPropertyAssignment(p) && p.initializer === x) {
+      const name = keyOf(p.name);
+      return name !== undefined && this.isRead(p.parent, `.${name}${path}`);
+    }
+    if (ts.isSpreadAssignment(p)) return !path.slice(1).includes(".") || this.isRead(p.parent, path);
+    if (!ts.isCallExpression(p) || p.expression === x) return false;
+    const i = p.arguments.indexOf(x as ts.Expression);
+    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
+    return !!fns?.every((f) => !usesArguments(f) && !paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken) && (!paramsOf(f)[i] || this.isSteady(paramsOf(f)[i]!, path)));
   }
 
   /** Whether two ways may come to one entry. */
@@ -753,10 +873,7 @@ class OneLoad {
       const given = f && !f.asteriskToken && !isAsync(f) ? this.a.returnsOf(f) : [];
       return given.length > 0 && given.every((r) => !!r && to(r));
     }
-    if (ts.isObjectLiteralExpression(x) && path) {
-      const at = this.memberAt(x, path);
-      return at === null || (!!at && to(at.e, at.path));
-    }
+    if (ts.isObjectLiteralExpression(x) && path) return !!this.sourcesAt(x, path)?.every((y) => to(y.e, y.path));
     if (ts.isObjectLiteralExpression(x) || (ts.isNewExpression(x) && !path && this.isEmpty(x, "", undefined))) return !!out.add(x);
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     return !!d && names.push({ d, path }) > 0;
@@ -795,26 +912,43 @@ class OneLoad {
     return !!this.mapsOf(way) && (this.isInRun ??= this.a.started.isInRun(this.by.at));
   }
 
+  /** `(sights ?? newSights()).docs`, where the first is by now a constant that is made there: that one, since it is not nothing. */
+  private settled(way: Way): Way {
+    const [open, x, or, ...rest] = way.on ?? [];
+    if (open !== "(" || !x || !isDep(x) || or !== "??") return way;
+    let depth = 1;
+    const end = rest.findIndex((y) => (depth += y === "(" ? 1 : y === ")" ? -1 : 0) === 0);
+    const [path = "", ...more] = rest.slice(end + 1);
+    if (end < 0 || more.length || typeof path !== "string" || (path && !path.startsWith("."))) return way;
+    const [to, ...others] = this.dep(x.d, `${x.path}${path}`);
+    // (Not a `let`, which may be nothing by then.)
+    const isMadeThere = !!to && !others.length && isDep(to) && ts.isVariableDeclaration(to.d) && !this.isSetAgain(to.d) && !!this.maker({ ...way, on: [to] });
+    return isMadeThere ? { ...way, on: [to] } : way;
+  }
   /** The way with what is in its key by now said as that. */
   private inKey(way: Way): Way {
     const { key } = way;
     if (!key?.length || !this.keys.isClear(key)) return way;
     const shape = this.keys.shapeOf(key);
+    // (`const key = by.big; by.big = false;`: the load goes by another than the key has.)
     const inKey = (x: string | Dep | Odd): string | Dep | Odd => {
-      const i = isDep(x) ? key.findIndex((p) => typeof p !== "string" && p.d === x.d && `${x.path}.`.startsWith(`${p.path}.`)) : -1;
+      const i = isDep(x) && this.isSteady(x.d, x.path) ? key.findIndex((p) => typeof p !== "string" && p.d === x.d && `${x.path}.`.startsWith(`${p.path}.`)) : -1;
       return i < 0 ? x : `<${i} of ${shape}>${(x as Dep).path.slice((key[i] as Exclude<Part, string>).path.length)}`;
     };
     return { ...way, needs: way.needs.map((n) => ({ ...n, said: n.said.map(inKey) })) };
   }
 
-  /** Where the cache is made, when it is told: each run of the function around it has one of its own. */
+  /**
+   * Where the cache is made, when it is told: each run of the function around it has one of its own. Nobody puts
+   * another in its place: after `b.said = a.said` two have one, whatever each was made with.
+   */
   private maker(way: Way): ts.Node | undefined {
     if (way.made) return way.made;
     const [x, ...more] = way.on ?? [];
     if (!x || more.length || !isDep(x) || !ts.isVariableDeclaration(x.d) || !fnOf(x.d)) return undefined;
-    // (`let pending`: the variable is the cache.)
-    if (!x.path && !(x.d.parent.flags & ts.NodeFlags.Const)) return x.d;
-    return x.d.initializer && !this.isSetAgain(x.d) && this.isFresh(x.d.initializer, x.path) ? x.d : undefined;
+    // (`let pending`: the variable is the cache. Not `let said = new Map()`, which may be another by then.)
+    if (!x.path && x.d === way.slot) return x.d;
+    return x.d.initializer && !this.isSetAgain(x.d) && this.isFresh(x.d.initializer, x.path) && this.isSteady(x.d, x.path) ? x.d : undefined;
   }
   /** Whether what is at `path` of `e` is made there: `{ names: new Map() }`, or what a function gives that makes it. */
   private isFresh(e: ts.Expression, path: string, depth = 0): boolean {
@@ -902,7 +1036,9 @@ class OneLoad {
   /** What a variable is given where it is declared. */
   private local(x: Dep): Said {
     const top = this.topOf(x);
-    return top && !this.isSetAgain(top.d) && ts.isVariableDeclaration(top.d) && top.d.initializer ? this.member(top.d.initializer, top.path) : [{ odd: x.d }];
+    const said = top && !this.isSetAgain(top.d) && this.isSteady(top.d, top.path) && ts.isVariableDeclaration(top.d) && top.d.initializer ? this.member(top.d.initializer, top.path) : undefined;
+    // (`const { long } = o; o.long = true;`: it has what was there then.)
+    return said?.every((y) => !isDep(y) || this.isSteady(y.d, y.path)) ? said : [{ odd: x.d }];
   }
   /** `way` with what `to` gives for each name of `f`. */
   private replaced(way: Way, f: FnNode, to: (x: Dep) => Said, at: ts.Node | undefined): Way {
@@ -915,13 +1051,13 @@ class OneLoad {
         key.push(p);
         continue;
       }
-      const e = ts.isParameter(p.d) && ts.isIdentifier(p.d.name) && ts.isCallExpression(at) ? at.arguments[paramsOf(f).indexOf(p.d)] : undefined;
+      const e = ts.isParameter(p.d) && ts.isIdentifier(p.d.name) && ts.isCallExpression(at) && this.isSteady(p.d, p.path) ? at.arguments[paramsOf(f).indexOf(p.d)] : undefined;
       const x = e && (p.path ? this.select(e, p.path) : e);
       const more = x && this.keys.partsOf(x);
       if (more) key.push(...more);
       else isKnown = false;
     }
-    return { start: way.start, on: way.on && (this.maker(way) ? way.on : go(way.on)), was: this.nameOf(way), key: isKnown ? key : undefined, needs: way.needs.map((n) => ({ name: n.name, said: go(n.said), at: n.said.some((x) => isDep(x) && isOf(x)) ? (at ?? n.at) : n.at })), depth: way.depth + 1, made: way.made };
+    return { start: way.start, slot: way.slot, on: way.on && (this.maker(way) ? way.on : go(way.on)), was: this.nameOf(way), key: isKnown ? key : undefined, needs: way.needs.map((n) => ({ name: n.name, said: go(n.said), at: n.said.some((x) => isDep(x) && isOf(x)) ? (at ?? n.at) : n.at })), depth: way.depth + 1, made: way.made };
   }
   /** What the call `c` of `f` gives as the cache, or the default of that, where it is a new one. */
   private newAt(way: Way, f: FnNode, c: ts.CallExpression): ts.Node | undefined {
@@ -930,13 +1066,14 @@ class OneLoad {
     const i = top && ts.isParameter(top.d) && !top.d.dotDotDotToken ? paramsOf(f).indexOf(top.d) : -1;
     if (!top || i < 0 || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return undefined;
     const e = isGiven(c.arguments[i]) ? c.arguments[i] : (top.d as ts.ParameterDeclaration).initializer;
-    return e && this.isFresh(e, top.path) ? e : undefined;
+    return e && this.isFresh(e, top.path) && this.isSteady(top.d, top.path) ? e : undefined;
   }
   /** What the call `c` of `f` gives as `x`. */
   private given(x: Dep, f: FnNode, c: ts.CallExpression): Said {
     const top = this.topOf(x);
     const d = top?.d;
-    if (!d || !ts.isParameter(d) || d.dotDotDotToken) return [{ odd: x.d }];
+    // (`unit ??= "l"`, `o.long = true`: it is not what the call gives.)
+    if (!d || !ts.isParameter(d) || d.dotDotDotToken || this.isSetAgain(d) || !this.isSteady(d, top.path)) return [{ odd: x.d }];
     const { path } = top;
     const i = paramsOf(f).indexOf(d);
     if (c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return [{ odd: c }];
@@ -987,8 +1124,10 @@ class OneLoad {
     const init = ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !this.isSetAgain(d) && fnOf(d) ? d.initializer : undefined;
     if (!init) return [{ d, path }];
     const x = skipOuter(init);
-    if (ts.isIdentifier(x) || ts.isPropertyAccessExpression(x)) return this.member(x, path);
-    const at = ts.isObjectLiteralExpression(x) && path && !this.isFresh(x, path) ? this.member(x, path) : undefined;
+    if (ts.isIdentifier(x)) return this.member(x, path);
+    // (`const unit = o.unit; o.unit = "pt";`: two things, and so is what `o` was made with.)
+    if (ts.isPropertyAccessExpression(x)) return this.says(x).every((y) => !isDep(y) || this.isSteady(y.d, y.path)) ? this.member(x, path) : [{ d, path }];
+    const at = ts.isObjectLiteralExpression(x) && path && !this.isFresh(x, path) && this.isSteady(d, path) ? this.member(x, path) : undefined;
     return at && !at.some(isOdd) ? at : [{ d, path }];
   }
 

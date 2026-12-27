@@ -36,7 +36,7 @@ import { MEMBERS, ownCtx } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { WrittenTypes } from "./written-types.ts";
 import { MemberWrites } from "./member-writes.ts";
-import { References } from "./references.ts";
+import { isOwn, References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
 
 export type FnNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
@@ -1136,6 +1136,17 @@ export class Analysis {
       if (isFnNode(i)) return i;
     }
     return undefined;
+  }
+  /**
+   * The function that `evaluate(rule, ask)` calls, of a package of the same repository: its source is in the program. It is not
+   * converted, and only read for what it does with what it is given.
+   */
+  ofPackage(callee: ts.Expression): FnNode | undefined {
+    const x = skipOuter(callee);
+    const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
+    if (!d || this.inProject(d) || !isOwn(d.getSourceFile()) || !(ts.isFunctionDeclaration(d) || (ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const))) || this.references.isWritten(d)) return undefined;
+    const f = this.bodyOf(d);
+    return f && !f.asteriskToken ? f : undefined;
   }
   /** The initializer of the `const` a name refers to (in the project). */
   constInit(id: ts.Identifier): ts.Expression | undefined {

@@ -2088,7 +2088,7 @@ export class Held {
   }
   /** Where a project function runs the callback it is given (`quiet(() => wipe(ctx))`); undefined when it does more with it. */
   private runsOf(call: ts.CallExpression, given: ts.Expression): ts.CallExpression[] | undefined {
-    const g = this.a.functionOf(call.expression);
+    const g = this.a.functionOf(call.expression) ?? this.a.ofPackage(call.expression);
     const p = !g || call.arguments.some(ts.isSpreadElement) ? undefined : paramsOf(g)[call.arguments.indexOf(given)];
     if (!p || !ts.isIdentifier(p.name) || p.dotDotDotToken) return undefined;
     // (`fn ? ids.map(fn) : []`: to ask whether it is there runs nothing.)
