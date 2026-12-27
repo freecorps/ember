@@ -28,6 +28,8 @@ export interface AsyncStorageLike {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
   removeItem(key: string): Promise<void>;
+  /** With it (AsyncStorage has it) each unconfirmed mutation is stored under a key of its own. */
+  getAllKeys?(): Promise<readonly string[]>;
 }
 
 export interface SecureStoreLike {

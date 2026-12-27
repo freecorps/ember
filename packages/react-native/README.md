@@ -58,6 +58,7 @@ if (r.status === "granted") {
   `@freecorps/ember-offline/expo-sqlite`) and `connectivity` (`createExpoConnectivity()` by default; sockets close
   `backgroundGraceMs`, 15 s by default, after the app goes to the background and resume on foreground). With an
   `EmberAuthClient` as `auth` the client follows its sign-in/sign-out by itself (`bindEmberAuth`, undone by `close()`).
+  Signed out is `setAuth(undefined)`, which also empties the snapshot cache.
   Until NetInfo's first answer the network is taken as online (the cold start connects at once); after it,
   `isOnline()` is what NetInfo last said.
 - Redirects are not answers, in both clients: `url` has to be the final address (`AuthError` with `code: "REDIRECTED"`
@@ -80,7 +81,8 @@ if (r.status === "granted") {
 - `registerForPush(options?)`: asks for permission, registers Android channels and notification categories, and returns
   `{ status: "granted", token, provider: "expo" | "apns" | "fcm", platform, environment?, publicKey? }`, `denied`
   or `unsupported`. `pushEnvironment()` is the build's APNs environment (recorded by the `@freecorps/ember-expo-push` config plugin).
-- Storage helpers: `AsyncStoragePendingStorage`, `secureTokenStore`, `memoryTokenStore`, `keyValueTokenStore`,
+- Storage helpers: `AsyncStoragePendingStorage` (a key per mutation; a write made on a start with no network is of who was
+  signed in last on that phone), `secureTokenStore`, `memoryTokenStore`, `keyValueTokenStore`,
   `defaultTokenStore`.
 
 Sending pushes is `@freecorps/ember-push` (server side); decrypting end-to-end encrypted pushes on the device is

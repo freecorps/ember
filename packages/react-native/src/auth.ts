@@ -590,6 +590,7 @@ const bindings = new WeakMap<object, Map<EmberAuthClient, { count: number; off: 
  * Keeps `client`'s token source in step with `auth`: on sign-in/sign-out the client re-authenticates its open
  * sockets in place (`{t:"auth"}`) and its queries re-run under the new identity. `initial: true` also installs the
  * fetcher now (for a client created without `auth: authClient.fetchToken`). Returns an unsubscribe function.
+ * Signed out, it is `setAuth(undefined)`: the snapshot cache is emptied too.
  * The same pair bound more than once (`createEmberClient({ auth })` and `useEmberAuthToken`) calls `setAuth` once
  * per change; the listener goes with the last unsubscribe.
  */
@@ -600,7 +601,7 @@ export function bindEmberAuth(client: Pick<EmberClient, "setAuth">, auth: EmberA
   const map = byAuth;
   let b = map.get(auth);
   if (b) b.count++;
-  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => client.setAuth(auth.fetchToken)) }));
+  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken)) }));
   const mine = b;
   let done = false;
   return () => {
