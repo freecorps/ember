@@ -1,5 +1,8 @@
 // The apps of the tests of what a builder keeps for its triggers (migrate-states.test.ts, migrate-states-forms.test.ts).
-import { expect } from "vitest";
+import { readdirSync } from "node:fs";
+import { basename, join } from "node:path";
+import ts from "typescript";
+import { afterAll, expect } from "vitest";
 import { app, compare, HEAD, holes, type App } from "./migrate-app.ts";
 
 export const reasons = (a: App, builder = "lend") => a.r.findings.find((f) => f.code === "custom-builder" && f.message.startsWith(`${builder} (`))?.message;
@@ -28,6 +31,16 @@ export interface Case {
 }
 export const lend = (custom: string, pre = `${TRIGGER}\n${INDEX}`, more = "") => `${pre}\nexport const lend = customMutation(mutation, ${custom});\nexport const lendFn = ${ADD("lend", more)};\n`;
 
+const converted: Array<[name: string, dir: string]> = [];
+/** The errors of Ember's types in all that the codemod wrote for these apps: one program for all of them, for most of its time is in the types they share. */
+const typeErrorsOf = (apps: typeof converted): string[] => {
+  const files = apps.flatMap(([name, dir]) => (readdirSync(join(dir, "ember"), { recursive: true }) as string[]).filter((f) => /\.[cm]?[jt]sx?$/.test(f) && !/^_generated\b/.test(f)).map((f) => ({ name, f, path: join(dir, "ember", f) })));
+  const program = ts.createProgram(files.map((x) => x.path), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, allowJs: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] });
+  return files.flatMap(({ name, f, path }) => ts.getPreEmitDiagnostics(program, program.getSourceFile(path)).map((d) => `${name}: ${f}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
+};
+// (Before the apps are removed: the hooks run from the last to the first.)
+afterAll(() => void expect(typeErrorsOf(converted).join("\n")).toBe(""), 120_000);
+
 /** Converts it, runs it in both, and asks what the case says. */
 export async function check(name: string, c: Case) {
   const a = await app(`states-${name}`, `${HEAD}${/export const triggers/.test(Object.values(c.files ?? {}).join()) ? "" : PRE}${c.source}`, c.files);
@@ -50,6 +63,7 @@ export async function check(name: string, c: Case) {
   // (A function built without the builder also has the item about the triggers its writes fire now.)
   expect(a.r.findings.filter((f) => f.severity === "manual" && !(c.manual && f.code === "trigger-builder")).map((f) => f.message)).toEqual(c.manual ? [expect.stringMatching(c.manual)] : []);
   expect(a.r.findings.some((f) => f.code === "txn-state")).toBe(true);
+  converted.push([name, a.dir]);
   for (const h of c.has ?? []) expect(a.text).toMatch(typeof h === "string" ? new RegExp(h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) : h);
   return a;
 }
@@ -64,6 +78,7 @@ export async function convertsHere(source: string, files: Files = {}, imports = 
   if (reasons(await app(`way-${++ways}`, text, files, true))) return false;
   const a = await app(`way-${ways}-run`, text, files);
   expect(holes(await compare(a, [{ fn: "lendFn", kind: "mutation" }])), a.text).toEqual({});
+  converted.push([`${expect.getState().currentTestName} (${basename(a.dir)})`, a.dir]);
   return true;
 }
 export const MAYBE = "type Maybe = { touched?: Set<string> };";

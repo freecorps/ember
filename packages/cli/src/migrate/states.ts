@@ -92,10 +92,10 @@ export const namesOf = (states: readonly State[]): string[] => [...new Set(state
 /** What `ctx.<key>` is now, after the `ctx.`. */
 export const readText = (s: State): string => `txn.get(${s.name})${s.of ? `.${s.key}` : ""}`;
 
-/** `ctx.<key>`, and the parameters whose written type has it. */
+/** `ctx.<key>`, and the types of a `ctx` that has it, wherever they are written: no `ctx` has it any more. */
 export interface StateReads {
   reads: ts.PropertyAccessExpression[];
-  params: ts.ParameterDeclaration[];
+  types: Set<ts.TypeNode>;
 }
 
 const WHY = {
@@ -1027,7 +1027,7 @@ function argumentsOf(a: Analysis, param: ts.ParameterDeclaration): ts.Expression
 }
 
 /** Where the app reads `ctx.<key>`. */
-export const readsOfState = (a: Analysis, key: string): StateReads => known.get(a)?.reads.get(key) ?? { reads: [], params: [] };
+export const readsOfState = (a: Analysis, key: string): StateReads => known.get(a)?.reads.get(key) ?? { reads: [], types: new Set() };
 
 /** `touchedState`: a name of nothing else in the app's files that use it. */
 function nameFor(a: Analysis, of: string): string {
@@ -1130,13 +1130,29 @@ function givenTo(input: FnNode): ts.ObjectLiteralExpression | undefined {
   visit(input);
   return out;
 }
+/** `C` of `<C extends LoanCtx>(ctx: C)`: the constraint, which says what `C` has. */
+function boundOf(a: Analysis, type: ts.TypeNode): ts.TypeNode {
+  const d = ts.isTypeReferenceNode(type) ? a.checker.getTypeFromTypeNode(type).symbol?.declarations?.[0] : undefined;
+  return d && ts.isTypeParameterDeclaration(d) && d.constraint ? d.constraint : type;
+}
+/** Whether a type says what a value is: a parameter's, also in the type of a function, a variable's, a member's, what a function gives back, what a type parameter is at least, and as a part of one of those. */
+function isPlace(a: Analysis, n: ts.TypeNode): boolean {
+  const p = n.parent;
+  if (ts.isParameter(p) || ts.isVariableDeclaration(p) || ts.isPropertySignature(p) || ts.isPropertyDeclaration(p) || ts.isFunctionLike(p)) return p.type === n;
+  if (ts.isTypeParameterDeclaration(p)) return p.constraint === n;
+  // (`ctx as LoanCtx`)
+  if (ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isTypeAssertionExpression(p)) return isCtx(a, p.expression);
+  // (`Omit<LoanCtx, …>` asks which members it has.)
+  if (ts.isTypeReferenceNode(p)) return ts.isIdentifier(p.typeName) && !["Omit", "Pick", "Partial", "Required", "Readonly", "Extract", "Exclude"].includes(p.typeName.text);
+  return ts.isUnionTypeNode(p) || ts.isArrayTypeNode(p) || ts.isTupleTypeNode(p) || ts.isParenthesizedTypeNode(p) || ts.isTypeOperatorNode(p) && p.operator === ts.SyntaxKind.ReadonlyKeyword;
+}
 /** The files the app wrote, also those outside its folder that are not converted. */
 const isWritten = (sf: ts.SourceFile): boolean => !sf.isDeclarationFile && !/\/(node_modules|_generated)\//.test(sf.fileName);
 
 /** Every `ctx.<key>` of the app; why not, when one is something else, or may be. */
 function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: FnNode, given: ts.ObjectLiteralExpression | undefined, object?: BuilderStates["object"]): StateReads | { why: string } {
   const { checker } = a;
-  const out: StateReads = { reads: [], params: [] };
+  const out: StateReads = { reads: [], types: new Set() };
   let why = [...addedKeys(a)].some(([f, keys]) => f !== input && keys.has(key)) ? WHY.several(key) : undefined;
   const bad = (n: ts.Node) => void (why ??= WHY.read(key, a.where(n)));
   const ctx = given && checker.getTypeAtLocation(given);
@@ -1200,6 +1216,26 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
     return !!param && givenObjects(a, param, key);
   };
   const isRead = (e: ts.Expression) => !isOther(e) && mayBe(checker.getTypeAtLocation(e));
+  /** `LoanCtx`, where a type of what an expression may be is written: one that has it and what every `ctx` has. */
+  const typesOf = (n: ts.Node): void => {
+    if (ts.isTypeNode(n) && isPlace(a, n) && !(ts.isParameter(n.parent) && givenObjects(a, n.parent, key))) {
+      const t = checker.getTypeFromTypeNode(n);
+      // (`C`, whose constraint has it.)
+      if (!(t.flags & ts.TypeFlags.TypeParameter) && !t.isUnion() && [key, "db", "auth", "storage"].every((x) => checker.getPropertyOfType(t, x))) return void out.types.add(n);
+    }
+    ts.forEachChild(n, typesOf);
+  };
+  /** Whether a parameter in the type of a function, which has it, is given a `ctx`, and whether something else. */
+  const told = new Map<ts.ParameterDeclaration, Set<boolean>>();
+  /** `run(ctx, body)`, of a `run` whose type says so: `(ctx: { db: Db; touched: Set<string> }, body: string) => void` is less than a `ctx`. */
+  const ofValue = (call: ts.CallExpression): void => {
+    const all = call.arguments.map((e) => isCtx(a, e));
+    for (const [i, p] of (checker.getResolvedSignature(call)?.parameters ?? []).entries()) {
+      const d = p.valueDeclaration;
+      if (all[i] === undefined || !d || !ts.isParameter(d) || !d.type || !a.inProject(d) || (d.parent as ts.FunctionLikeDeclaration).body || !checker.getPropertyOfType(checker.getTypeFromTypeNode(d.type), key)) continue;
+      told.set(d, (told.get(d) ?? new Set()).add(all[i]));
+    }
+  };
   const visit = (n: ts.Node): void => {
     if (gone.has(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
     if (ts.isPropertyAccessExpression(n) && n.name.text === key && isPart(n.expression)) {
@@ -1223,10 +1259,17 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
       if (from ? isCtx(a, from) || isRead(from) : mayBe(checker.getTypeAtLocation(n.parent))) bad(n);
     } else if (ts.isObjectLiteralExpression(n) && n !== object?.literal && !isAssigned(n) && !isGiven(n) && (isMadeUp(n) || (n.properties.some((p) => keyOf(p.name) === key && !gone.has(p)) && n.properties.some((p) => ts.isSpreadAssignment(p) && isCtx(a, p.expression))))) bad(n);
     else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InKeyword && ts.isStringLiteralLike(skipOuter(n.left)) && (skipOuter(n.left) as ts.StringLiteralLike).text === key) bad(n);
-    else if (ts.isParameter(n) && n.type && a.inProject(n) && n !== paramsOf(input)[0] && ts.isIdentifier(n.name) && a.ctxPath(n.name) && !givenObjects(a, n, key) && checker.getTypeAtLocation(n).getProperty(key)) out.params.push(n);
+    else if (ts.isParameter(n) && n.type && a.inProject(n) && n !== paramsOf(input)[0] && ts.isIdentifier(n.name) && (a.ctxPath(n.name) || isCtx(a, n.name)) && !givenObjects(a, n, key) && checker.getTypeAtLocation(n).getProperty(key)) out.types.add(boundOf(a, n.type));
+    else if (ts.isVariableDeclaration(n) && n.type && n.initializer && a.inProject(n) && isCtx(a, n.initializer) && checker.getTypeAtLocation(n).getProperty(key)) out.types.add(n.type);
+    else if (ts.isCallExpression(n) && a.inProject(n)) ofValue(n);
     ts.forEachChild(n, visit);
   };
   a.eachFile(visit, isWritten);
+  for (const [d, is] of told) {
+    if (is.size > 1) bad(d);
+    if (is.has(true)) out.types.add(d.type!);
+  }
+  a.eachFile((sf) => typesOf(sf), (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   return why ? { why } : out;
 }
 

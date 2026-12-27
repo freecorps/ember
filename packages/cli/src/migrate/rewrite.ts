@@ -856,14 +856,14 @@ export class FileRewriter {
       const keys = states.map((s) => `\`ctx.${s.key}\` is \`ctx.${readText(s)}\``).join(", ");
       this.find(at, "review", "txn-state", `${this.a.nameOf(fn)} gives back the \`ctx\` it is given: no code of the app calls it, and its tests may. In Ember the triggers run for every write, also for those of \`t.run\`, and what they fill is flushed at the end, which this function did not do: a test that counts rows may see those of the flush. There ${keys}`);
     }
-    // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
-    const typed = new Map<ts.ParameterDeclaration, string[]>();
-    for (const s of states) for (const p of readsOfState(this.a, s.key).params.filter(here)) typed.set(p, [...(typed.get(p) ?? []), s.key]);
+    // A type that has them (`MutationCtx & { touched: Set<string> }`) is that of a `ctx` that has none. (A trigger's is `TriggerCtx`.)
+    const typed = new Map<ts.TypeNode, string[]>();
+    for (const s of states) for (const t of readsOfState(this.a, s.key).types) if (here(t)) typed.set(t, [...(typed.get(t) ?? []), s.key]);
     const ofTriggers = new Set<ts.Node>([...this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])), ...this.a.innerDb.all().keys()]);
-    for (const [p, keys] of typed) {
-      if (ofTriggers.has(p.parent)) continue;
-      this.e.insert(p.type!.getStart(sf), "Omit<");
-      this.e.insert(p.type!.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
+    for (const [t, keys] of typed) {
+      if (ts.findAncestor(t.parent, (p) => typed.has(p as ts.TypeNode) || (ts.isParameter(p) && ofTriggers.has(p.parent)))) continue;
+      this.e.insert(t.getStart(sf), "Omit<");
+      this.e.insert(t.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
     }
     // (What is written right after a statement that is taken out goes with that edit, whose place it would share.)
     const cuts = new Map<number, ts.Node>();

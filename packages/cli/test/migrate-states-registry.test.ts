@@ -308,6 +308,32 @@ const first = async (ctx: MutationCtx, run: ShelfRun, k: string) => { let own = 
   some: { source: LIBRARY({ ...NO_TESTS, loop: "for (const key of keys) { if (accumulators[key].pending(runs[key])) await accumulators[key].flush(ctx, runs[key]); }" }), fails: true },
 };
 
+/** The type of the `ctx` that has the values, wherever it is written: it has none of them any more. */
+const HELP = (helper: string, call = "add(ctx, change.newDoc!.body)") => LIBRARY(HANDS(`{ ${call}; ctx.shelfRun.set("x", 1); }`, helper));
+const IN = (helper: string, does: string) => `${LIBRARY({ more: helper })}export const addFn = lend({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { await ctx.db.get(id); ${does} return 1; } });\n`;
+const TYPED: Record<string, string> = {
+  member: LIBRARY().replace("flush: (ctx: MutationCtx, run: Run)", "flush: (ctx: LibraryCtx, run: Run)"),
+  method: LIBRARY().replace("flush: (ctx: MutationCtx, run: Run) => Promise<void>", "flush(ctx: LibraryCtx, run: Run): Promise<void>"),
+  alias: LIBRARY({ more: "type Flush = (ctx: LibraryCtx, runs: Runs) => Promise<void>;\nconst flushAll: Flush = async (ctx, runs) => { await writeAll(ACCUMULATORS, ctx, runs); };", hook: "await flushAll(wrapped, runs);" }),
+  bound: HELP("function add<C extends LibraryCtx>(ctx: C, body: string) { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; }"),
+  handler: HELP("type Handler = (ctx: LibraryCtx, body: string) => void;\nconst add: Handler = (ctx, body) => { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; };"),
+  handlerOf: HELP("type Handler<C> = (ctx: C, body: string) => void;\nconst add: Handler<LibraryCtx> = (ctx, body) => { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; };"),
+  handlerPart: HELP("type Handler = (ctx: { db: MutationCtx[\"db\"]; loanRun: LoanRun }, body: string) => void;\nconst add: Handler = (ctx, body) => { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; };"),
+  boundThere: IN("function add<C extends MutationCtx & Kept>(ctx: C, body: string): C { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; return ctx; }", "add(ctx, 'own');"),
+  variable: IN("", "const own: LibraryCtx = ctx; own.loanRun.bodies.add('own'); own.loanRun.count++;"),
+  variablePart: IN("", "const own: { loanRun: LoanRun } = ctx; own.loanRun.bodies.add('own'); own.loanRun.count++;"),
+  // (Read by another member there: `own.loanRun` of what is not known to be a `ctx` refuses.)
+  named: IN("function add({ ctx }: { ctx: LibraryCtx }) { if (!ctx.db) throw new Error(\"denied\"); }", "add({ ctx });"),
+  namedType: IN("interface Added { ctx: LibraryCtx; body: string }\nfunction add(o: Added) { if (!o.ctx.db) throw new Error(\"denied\"); }", "add({ ctx, body: 'own' });"),
+  answer: IN("const same = (ctx: LibraryCtx): LibraryCtx => ctx;", "const own = same(ctx); if (!own.db) throw new Error(\"denied\");"),
+  answerLater: IN("const same = async (ctx: LibraryCtx): Promise<LibraryCtx> => ctx;", "const own = await same(ctx); if (!own.db) throw new Error(\"denied\");"),
+  either: IN("", "const own: LibraryCtx | null = ctx; await own.db.insert(\"audit\", { by: \"own\" });"),
+  list: IN("", "const all: LibraryCtx[] = [ctx]; if (!all[0]!.db) throw new Error(\"denied\");"),
+  tuple: IN("", "const all: readonly [LibraryCtx, string] = [ctx, 'own']; if (!all[0].db) throw new Error(\"denied\");"),
+  satisfied: IN("async function add(own: LibraryCtx) { await own.db.insert(\"audit\", { by: \"own\" }); }", "await add(ctx satisfies LibraryCtx);"),
+  cast: IN("function add(ctx: LibraryCtx, body: string) { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; }", "add(ctx as LibraryCtx, 'own');"),
+  read: HELP("type Own = LibraryCtx[\"loanRun\"];\nfunction add(ctx: LibraryCtx, body: string) { const own: Own = ctx.loanRun; own.bodies.add(body); own.count++; }"),
+};
 const STOPS: Record<string, Case> = {
   // Which values there are is not known, or not that the loop has those.
   spread: { source: LIBRARY({ ...NO_TESTS, more: "", extra: "...({} as {})," }), stops: /may add, or replace, what the triggers read/ },
@@ -386,6 +412,8 @@ describe("ember migrate convex: what a builder keeps, by a loop over the keys of
     expect(more).toEqual([]);
     expect(item!.message).toMatch(/which the builders `lend` \(b\.ts:\d+\), `lendAgain` \(b\.ts:\d+\) added to the `ctx` given to `wrapDB`.* and the one of each builder are one change: /);
   }, 60_000);
+
+  it.each(Object.entries(TYPED))("the type of a ctx that has them, written in %s", async (name, source) => void (await check(`registry-typed-${name}`, { source, calls: [...FNS, ...(source.includes("addFn") ? ["addFn"] : [])] })), 60_000);
 
   // (By a function that is given it, or by a member that is called on it: `records.ts` says so too, of what it follows.)
   it.each(Object.entries(CHANGES))("refuses what may change the record: %s", async (name, more) => {
