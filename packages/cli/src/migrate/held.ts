@@ -1726,12 +1726,14 @@ export class Held {
    * `sum.seen.add(id)`, a read of a text, or a call of functions that do no more with their parameter.
    */
   private isDoneFirst(r: ts.Identifier, x: ts.Node, asked: Set<ts.Node>): boolean {
-    if (fnOf(r) !== (isFnNode(x) ? x : fnOf(x)) || r.end > this.firstStep(x)) return false;
+    const first = this.firstStep(x);
+    if (fnOf(r) !== (isFnNode(x) ? x : fnOf(x)) || r.end > first) return false;
     let e = outer(r);
     while ((ts.isPropertyAccessExpression(e.parent) || ts.isElementAccessExpression(e.parent)) && e.parent.expression === e) e = outer(e.parent);
-    if (writeOf(e) !== undefined || ts.isDeleteExpression(e.parent) || this.isPrimitive(e)) return true;
+    if (writeOf(e) !== undefined || ts.isDeleteExpression(e.parent)) return this.madeBy(r) <= first;
+    if (this.isPrimitive(e)) return true;
     const call = e.parent;
-    if (!ts.isCallExpression(call)) return false;
+    if (!ts.isCallExpression(call) || call.end > first) return false;
     // (What it gives may be the same object: `const mine = same(sum)`.)
     const at = outer(call);
     const isLeft = at === x || ts.isExpressionStatement(at.parent) || ts.isReturnStatement(at.parent) || (isFnNode(x) && x.body === at) || this.isPrimitive(call);
@@ -1746,6 +1748,18 @@ export class Held {
       const p = paramsOf(f)[i];
       return !!f.body && !(f as ts.FunctionDeclaration).asteriskToken && !usesArguments(f) && !!p && ts.isIdentifier(p.name) && !p.dotDotDotToken && !this.a.reassigned(p) && !this.isLate(p, f, asked);
     });
+  }
+  /**
+   * Where the change that `r` is part of is made: at the end of the assignment or of the call, which may wait for what it is given
+   * (`sum.n += await size(ctx)`, `ids.push(await ctx.db.insert("audit", row))`).
+   */
+  private madeBy(r: ts.Expression): number {
+    for (let n: ts.Node = r.parent; !isFnNode(n) && !ts.isBlock(n) && !ts.isSourceFile(n); n = n.parent) {
+      if (ts.isCallExpression(n) || ts.isDeleteExpression(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) return n.end;
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return n.end;
+      if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) return n.end;
+    }
+    return Infinity;
   }
   /** Where `x` first waits; for one that waits in a loop, where that begins: what is before the `await` there comes after it the next time. */
   private firstStep(x: ts.Node): number {
@@ -1772,7 +1786,7 @@ export class Held {
         if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) {
           const d = this.a.declOf(n);
           const local = d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) && !inside(d, f) && !inside(d, x) && !this.a.ctxPath(n);
-          if (local && this.changes(n, d) && !(f === x && isFnNode(x) && outer(n).parent.end <= first)) hit = outer(n).parent;
+          if (local && this.changes(n, d) && !(f === x && isFnNode(x) && this.madeBy(n) <= first)) hit = outer(n).parent;
         }
         ts.forEachChild(n, visit);
       };

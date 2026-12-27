@@ -8,8 +8,11 @@ const isAsync = (a: App, name: string) => a.r.outputs["b.ts"]!.split(`export con
 const said = (a: App, name: string) => a.r.findings.filter((f) => f.message.includes(` ${name} `) || f.message.startsWith(`${name}:`)).map((f) => f.message).join("\n");
 
 const HELPERS = `${HEAD}import type { Id } from "./_generated/dataModel";
-interface Sum { n: number; seen: Set<string> }
-const none = (): Sum => ({ n: 0, seen: new Set() });
+interface Sum { n: number; seen: Set<string>; list: number[] }
+const none = (): Sum => ({ n: 0, seen: new Set(), list: [] });
+const twice = (n: number) => n * 2;
+function putIn(s: Sum, n: number) { s.n = n; }
+function putLast(all: number[], n: number) { all.push(n); }
 const same = (s: Sum) => s;
 function bump(s: Sum) { s.n += 1; }
 async function guard(ctx: MutationCtx, id: Id<"docs">) { const doc = await ctx.db.get(id); if (doc) throw new Error("no"); }
@@ -41,11 +44,44 @@ const SOON: Record<string, string> = {
   firstInHelper: "const sum = none(); try { await Promise.all([guard(ctx, id), soonDeep(ctx, sum)]); } catch {} return sum.n;",
   firstOfAnElement: "const sums = [none(), none()]; try { await Promise.all(sums.map(async (s, i) => { s.n += 1; await ctx.db.insert('audit', { by: 'a' }); if (!i) throw new Error('no'); })); } catch {} return sums.map((s) => s.n);",
 };
+// The change is made once what is waited for in it is there, wherever its name stands.
+const WAIT = '(await ctx.db.insert("audit", { by: "x" })).length';
+const WAITS: Record<string, string> = {
+  added: `sum.n += ${WAIT};`,
+  put: `sum.n = ${WAIT};`,
+  pushed: `sum.list.push(${WAIT});`,
+  pushedByFunction: `sum.list.push(twice(${WAIT}));`,
+  putByFunction: `putIn(sum, ${WAIT});`,
+  inBranch: `sum.n > 5 ? 0 : (sum.n = ${WAIT});`,
+  byKey: `sum.list[${WAIT}] = 1;`,
+};
+const ONCE: Record<string, string> = {
+  addedFirst: 'sum.n += 1; await ctx.db.insert("audit", { by: "x" });',
+  putFirst: 'putIn(sum, 1); await ctx.db.insert("audit", { by: "x" });',
+  pushedFirst: 'sum.list.push(twice(2)); await ctx.db.insert("audit", { by: "x" });',
+  addedBeside: 'void [sum.n += 1, await ctx.db.insert("audit", { by: "x" })];',
+};
+const byHelper = (all: Record<string, string>) => Object.entries(all).map(([k, body]) => `async function ${k}By(ctx: MutationCtx, sum: Sum) { ${body} }
+export const ${k} = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const sum = none(); try { await Promise.all([guard(ctx, id), ${k}By(ctx, sum)]); } catch {} return sum.n + sum.list.length; } });\n`).join("");
+/** The same of what the function has by its own name, and of an element of the list. */
+const OWN_NAME: Record<string, string> = {
+  counted: `let n = 0; try { await Promise.all([1, 0].map(async (i) => { if (i) throw new Error("no"); n += ${WAIT}; })); } catch {} return n;`,
+  countedByPattern: `let n = 0; try { await Promise.all([1, 0].map(async (i) => { if (i) throw new Error("no"); [n] = [${WAIT}]; })); } catch {} return n;`,
+  listed: `const ids: number[] = []; try { await Promise.all([1, 0].map(async (i) => { if (i) throw new Error("no"); ids.push(${WAIT}); })); } catch {} return ids.length;`,
+  listedByFunction: `const ids: number[] = []; try { await Promise.all([1, 0].map(async (i) => { if (i) throw new Error("no"); putLast(ids, ${WAIT}); })); } catch {} return ids.length;`,
+  ofItsElement: `const sums = [none(), none()]; try { await Promise.all(sums.map(async (s, i) => { if (!i) throw new Error("no"); s.n = ${WAIT}; })); } catch {} return sums.map((s) => s.n);`,
+};
+/** Read before the wait and written after it: the second one has what the first had not written yet, caught or not. */
+const READ_BEFORE: Record<string, string> = {
+  readBefore: `const sum = none(); await Promise.all([1, 0].map(async () => { sum.n += ${WAIT}; })); return sum.n > 40;`,
+  readBeforeByName: `let n = 0; await Promise.all([1, 0].map(async () => { n += ${WAIT}; })); return n > 40;`,
+  readBeforeInHelper: "const sum = none(); await Promise.all([addedBy(ctx, sum), addedBy(ctx, sum)]); return sum.n > 40;",
+};
 const GIVEN = `async function go(ctx: MutationCtx, id: Id<"docs">, sum: Sum) { try { await Promise.all([guard(ctx, id), count(ctx, sum)]); } catch {} }
 export const given = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const sum = none(); await go(ctx, id, sum); return sum.n; } });
 async function all(ctx: MutationCtx, id: Id<"docs">, sum: Sum) { await Promise.all([guard(ctx, id), count(ctx, sum)]); }
 export const givenBelow = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const sum = none(); try { await all(ctx, id, sum); } catch {} return sum.n; } });
-interface Run { started: boolean }
+${byHelper(WAITS)}${byHelper(ONCE)}interface Run { started: boolean }
 const newRun = (): Run => ({ started: false });
 async function start(db: MutationCtx["db"], run: Run, by: string) { await db.query("docs").collect(); await db.insert("audit", { by }); if (run.started) return; run.started = true; await db.insert("audit", { by: "started" }); }
 export const runObject = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const run = newRun(); try { await Promise.all([guard(ctx, id), start(ctx.db, run, "one")]); } catch {} return run.started; } });
@@ -58,15 +94,18 @@ describe("what an element changes once it has waited, where its failure is caugh
   let a: App;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    a = await app("late", HELPERS + mutations({ ...LATE, ...SOON }) + GIVEN, {});
-    out = await compare(a, Object.keys(SOON).map((fn) => ({ fn, kind: "mutation" as const })), ["ana"]);
+    a = await app("late", HELPERS + mutations({ ...LATE, ...SOON, ...OWN_NAME, ...READ_BEFORE }) + GIVEN, {});
+    out = await compare(a, Object.keys({ ...SOON, ...ONCE }).map((fn) => ({ fn, kind: "mutation" as const })), ["ana"]);
   }, 120_000);
 
-  it.each([...Object.keys(LATE), ...FROM_GIVEN])("stays async: %s", (name) => {
+  it.each([...Object.keys({ ...LATE, ...WAITS, ...OWN_NAME }), ...FROM_GIVEN])("stays async: %s", (name) => {
     expect(said(a, name)).toMatch(/an element changes (what )?`.*which the ones still running in Convex had not changed yet when the failure was caught/);
     expect(isAsync(a, name)).toBe(true);
   });
-  it.each(Object.keys(SOON))("converts where it is changed before the first step: %s", (name) => {
+  it.each(Object.keys(READ_BEFORE))("stays async where it is read before the wait and written after it: %s", (name) => {
+    expect(isAsync(a, name)).toBe(true);
+  });
+  it.each(Object.keys({ ...SOON, ...ONCE }))("converts where it is changed before the first step: %s", (name) => {
     expect(said(a, name)).not.toMatch(/an element changes/);
     expect(isAsync(a, name)).toBe(false);
   });
