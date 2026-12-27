@@ -613,7 +613,7 @@ export class StartedCalls {
     }
     const shared = this.db.sharedRead(each, on);
     if (shared.length) this.shared.set(n, { root, shared });
-    const [rows] = this.db.rowsApart(each).filter((x) => !shared.some((y) => y.table === x.table || y.table === "*"));
+    const [rows] = this.db.rowsApart(each).filter((x) => !shared.some((y) => !y.own && (y.table === x.table || y.table === "*")));
     if (rows) this.rows.set(skipOuter(n), { root, table: rows.table, at: rows.at });
     return false;
   }
@@ -1156,7 +1156,11 @@ export class StartedCalls {
     for (const [set, { root, n, x }] of this.adds)
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
     const say = (root: Candidate, at: ts.Node, code: string, what: string): void => void (this.a.sync.has(root.node) && this.a.find(at, "review", code, `${root.name}: ${what}`));
-    for (const [list, { root, shared }] of this.shared) for (const { read, table, isWrite } of shared) {
+    for (const [list, { root, shared }] of this.shared) for (const { read, table, isWrite, own } of shared) {
+      if (own) {
+        say(root, read, "parallel-writes", `each item of \`${norm(list, 40)}\` reads its own row (\`${norm(read, 60)}\`), and writes it by what it read (\`${norm(own.write, 60)}\`), or answers by it: if \`${norm(own.given, 40)}\` has one id twice, in Convex both read the row before either wrote, and now the second sees what the first wrote. Go over \`[...new Set(${norm(own.given, 40)})]\`, or refuse a list that has one twice`);
+        continue;
+      }
       const component = table.startsWith("_component:") ? table.slice("_component:".length) : undefined;
       if (component) {
         say(root, read, "parallel-writes", `each item of \`${norm(list, 40)}\` calls ${component} more than once, or after a wait that not all of them have${read === list ? "" : ` (\`${norm(read, 60)}\`)`}: in Convex they go on by turns, one step at each \`await\`, and now each ends before the next begins, so another item may be the one that gets what is left of a limit, or comes first. Check that this is what is meant`);
