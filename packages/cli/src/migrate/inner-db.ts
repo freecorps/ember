@@ -23,9 +23,16 @@ const DB_READS: ReadonlySet<string> = new Set([...HANDED_READS, "system"]);
 
 type Name = ts.Identifier | ts.StringLiteral;
 type Member = ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+/** `from`, which becomes `to`, a part of it; without one it goes: `(ctx as Own)` → `ctx`, `{ innerDb }: Own = ctx` → `{ innerDb } = ctx`. */
+export interface Said {
+  from: ts.Node;
+  to?: ts.Expression;
+}
 export interface InnerUses {
   /** Where the function names it on its `ctx`. */
   at: readonly Name[];
+  /** What is said there of the type of that `ctx`, which is `TriggerCtx`. */
+  said: readonly Said[];
   /** The tables written to through it; `undefined`: one that is not known. */
   tables: ReadonlySet<string | undefined>;
   /** The members of the objects it is handed on in. */
@@ -34,14 +41,23 @@ export interface InnerUses {
 /** The same, of one function that has a trigger's `ctx`, and what it does not say. */
 interface Scan {
   at: Name[];
+  said: Said[];
   tables: Set<string | undefined>;
   handed: Member[];
   /** The functions that it gives its `ctx` whole. */
-  gives: Array<{ fn: FnNode; at: number }>;
+  gives: Given[];
+  /** `line<typeof ctx>(…)`: a type made of that of the `ctx`, which has no `innerDb` in Ember. */
+  typed?: ts.Node;
   /** The first use of the database that is not followed. */
   lost?: ts.Node;
   /** A use of the `ctx` whole that is not followed: who reads `innerDb` there is not known. */
   open?: ts.Node;
+}
+interface Given {
+  fn: FnNode;
+  at: number;
+  /** What is written as the argument. */
+  arg: ts.Expression;
 }
 const isConst = (d: ts.Node): d is ts.VariableDeclaration => ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);
 /** Whether a value of the type may be a function. */
@@ -51,8 +67,16 @@ function isCallable(a: Analysis, t: ts.Type): boolean {
     const of = a.checker.getBaseConstraintOfType(t);
     return !of || of === t || isCallable(a, of);
   }
-  return t.isUnionOrIntersection() ? t.types.some((x) => isCallable(a, x)) : t.getCallSignatures().length > 0;
+  if (t.isUnionOrIntersection()) return t.types.some((x) => isCallable(a, x));
+  // (`Function` and `{}` have no signature, and a function is one of either. The object that is written there, `{}`, is none.)
+  const isOpen = !!(t.flags & ts.TypeFlags.Object) && !((t as ts.ObjectType).objectFlags & ts.ObjectFlags.ObjectLiteral) && !t.getProperties().length && !a.checker.getIndexInfosOfType(t).length;
+  return isOpen || t.getCallSignatures().length > 0 || /^(Function|Object)$/.test(t.getSymbol()?.name ?? "");
 }
+/** Whether it is called there, with what it is a member of as its `this`. */
+const isCalled = (m: ts.Node): boolean => {
+  const p = outer(m).parent;
+  return (ts.isCallExpression(p) && p.expression === outer(m)) || (ts.isTaggedTemplateExpression(p) && p.tag === outer(m));
+};
 
 export class InnerDb {
   private readonly a: Analysis;
@@ -74,7 +98,20 @@ export class InnerDb {
       for (const t of s.tables) tables.add(t);
       handed.push(...s.handed);
     }
-    return { at: own.at, tables, handed };
+    return { at: own.at, said: this.saidBy(own), tables, handed };
+  }
+  /** The tables that a trigger is seen to write to through it, also where it may do more. */
+  seen(fn: FnNode): ReadonlySet<string | undefined> {
+    return new Set([this.scan(fn, 0), ...this.reached(fn, 0).map((g) => this.scan(g.fn, g.at))].flatMap((s) => [...s.tables]));
+  }
+  /** Beside what is said where it reads it: what is said of a `ctx` that it gives to a helper that is typed `TriggerCtx`. */
+  private saidBy(s: Scan): Said[] {
+    return [...s.said, ...s.gives.flatMap((g) => (this.reads(g.fn) ? this.cast(g.arg) : []))];
+  }
+  /** The casts around a `ctx`. (One to `any` goes on as it is: it says nothing.) */
+  private cast(x: ts.Expression): Said[] {
+    const to = skipOuter(x);
+    return x === to || this.a.checker.getTypeAtLocation(x).flags & ts.TypeFlags.Any ? [] : [{ from: x, to }];
   }
   /** The first use that is not followed, in the trigger or in a function that it gives its `ctx`. */
   lost(fn: FnNode): ts.Node | undefined {
@@ -83,7 +120,8 @@ export class InnerDb {
     const open = [{ fn, at: 0 }, ...this.reached(fn, 0)].map((g) => this.scan(g.fn, g.at).open).find((x) => !!x);
     if (open && this.isReadElsewhere()) return open;
     for (const g of this.reached(fn, 0)) if (this.namesIt(g.fn, g.at) && !this.reads(g.fn)) return this.scan(g.fn, g.at).lost ?? this.why.get(g.fn) ?? g.fn;
-    return undefined;
+    const { at, typed } = this.scan(fn, 0);
+    return typed && (at.length || this.reached(fn, 0).some((g) => this.reads(g.fn))) ? typed : undefined;
   }
   /** Whether it is such a helper: `ctx.innerDb` is `ctx.db` there. */
   reads(fn: FnNode): boolean {
@@ -105,8 +143,8 @@ export class InnerDb {
     return this.readers;
   }
   /** Such helpers of a file, whose `ctx` is typed `TriggerCtx`, and where each names it. */
-  readersIn(sf: ts.SourceFile): Array<{ param: ts.ParameterDeclaration; index: number; at: readonly Name[] }> {
-    return [...this.all()].flatMap(([fn, at]) => (fn.getSourceFile() === sf ? [{ param: paramsOf(fn)[at]!, index: at, at: this.scan(fn, at).at }] : []));
+  readersIn(sf: ts.SourceFile): Array<{ param: ts.ParameterDeclaration; index: number; at: readonly Name[]; said: readonly Said[] }> {
+    return [...this.all()].flatMap(([fn, at]) => (fn.getSourceFile() === sf ? [{ param: paramsOf(fn)[at]!, index: at, at: this.scan(fn, at).at, said: this.saidBy(this.scan(fn, at)) }] : []));
   }
   // ------------------------------------------------------------------------------------ the helpers with the `ctx`
 
@@ -139,9 +177,7 @@ export class InnerDb {
   }
   /** Whether the type of its parameter can be `TriggerCtx`: it is said there, and by nothing else. */
   private isTyped(fn: FnNode, at: number): boolean {
-    const { type } = paramsOf(fn)[at]!;
-    if (this.a.isOverloaded(fn) || fn.typeParameters?.some((t) => type && this.a.references.of(t).some((r) => ts.findAncestor(r, (n) => n === type)))) return false;
-    return type ? !isTypedBy(this.a, fn) : !this.asksIt(fn, at);
+    return paramsOf(fn)[at]!.type ? !isTypedBy(this.a, fn) : !this.asksIt(fn, at);
   }
   private find(): Map<FnNode, number> {
     const { a } = this;
@@ -151,19 +187,20 @@ export class InnerDb {
     if (!good.size) return good;
     const drop = (fn: FnNode, why: ts.Node): void => {
       good.delete(fn);
-      this.why.set(fn, why);
+      // (Where it is itself all that is known, the place is what names it besides its calls.)
+      this.why.set(fn, why === fn ? (a.references.of(fn).find((r) => !ts.isImportSpecifier(r.parent) && !isCalled(r))?.parent ?? fn) : why);
     };
     for (const [fn, at] of [...good]) {
       const s = this.scan(fn, at);
       const p = paramsOf(fn)[at]!;
-      const bad = s.lost ?? s.open ?? (p.dotDotDotToken || p.initializer || usesArguments(fn) || triggers.has(fn) ? p : undefined) ?? a.callers.unseen(fn) ?? useInTests(a, fn) ?? (this.isTyped(fn, at) ? undefined : p);
+      const bad = s.lost ?? s.open ?? s.typed ?? useInTests(a, fn) ?? (this.isTyped(fn, at) ? undefined : p);
       if (bad) drop(fn, bad);
     }
     // Every call gives it a trigger's `ctx`: a handler's has no `innerDb`. And what it gives its own to is followed too.
     const isCtx = (e: ts.Expression | undefined): boolean => {
       const x = e && skipOuter(e);
       const d = x && ts.isIdentifier(x) ? a.declOf(x) : undefined;
-      if (!d || !ts.isParameter(d) || !isFnNode(d.parent) || a.reassigned(d)) return false;
+      if (!d || !ts.isParameter(d) || !isFnNode(d.parent)) return false;
       const i = paramsOf(d.parent).indexOf(d);
       return triggers.has(d.parent) ? i === 0 : good.get(d.parent) === i;
     };
@@ -171,9 +208,9 @@ export class InnerDb {
       was = good.size;
       for (const [fn, at] of [...good]) {
         const calls = a.callsOf(fn);
-        const other = calls?.find((c) => c.arguments.slice(0, at + 1).some(ts.isSpreadElement) || !isCtx(c.arguments[at]));
+        const other = calls?.find((c) => !isCtx(c.arguments[at]));
         const lost = this.scan(fn, at).gives.find((g) => this.namesIt(g.fn, g.at) && good.get(g.fn) !== g.at);
-        const bad = calls ? (other ?? lost?.fn) : fn;
+        const bad = calls ? (other ?? (lost && (this.why.get(lost.fn) ?? lost.fn))) : fn;
         if (bad) drop(fn, bad);
       }
     }
@@ -192,7 +229,7 @@ export class InnerDb {
   }
   private read(fn: FnNode, at: number): Scan {
     const { a } = this;
-    const out: Scan = { at: [], tables: new Set(), handed: [], gives: [] };
+    const out: Scan = { at: [], said: [], tables: new Set(), handed: [], gives: [] };
     const p = paramsOf(fn)[at];
     if (!p) return out;
     const isTrigger = a.triggerRegistrations.some((r) => r.fn === fn);
@@ -211,26 +248,42 @@ export class InnerDb {
     if (ts.isObjectBindingPattern(p.name)) pattern(p.name);
     else if (a.reassigned(p)) out.lost = p;
     for (const r of uses) {
-      if (r === p.name || inType(r)) continue;
-      const x = outer(r);
+      if (r === p.name) continue;
+      const x = outer(r) as ts.Expression;
       const up = x.parent;
       if (ts.isPropertyAccessExpression(up) && up.expression === x) {
         if (up.name.text !== INNER) continue;
         if (up.questionDotToken || !ts.isIdentifier(up.name)) out.lost ??= up;
-        else out.at.push(up.name), follow.db(up);
+        else out.at.push(up.name), out.said.push(...this.cast(x)), follow.db(up);
       } else if (ts.isElementAccessExpression(up) && up.expression === x && ts.isStringLiteralLike(up.argumentExpression)) {
         if (up.argumentExpression.text === INNER) out.lost ??= up;
-      } else if (isConst(up) && up.initializer === x && ts.isObjectBindingPattern(up.name)) pattern(up.name);
-      else {
+      } else if (isConst(up) && up.initializer === x && ts.isObjectBindingPattern(up.name)) {
+        const was = out.at.length;
+        pattern(up.name);
+        if (out.at.length > was) out.said.push(...this.cast(x), ...(up.type ? [{ from: up.type }] : []));
+      } else {
         const to = givenTo(a, x);
-        if (to) out.gives.push(to);
+        // (`both(ctx, ctx)`: which of the two is which is not followed.)
+        if (to && out.gives.some((g) => g.fn === to.fn && g.at !== to.at)) out.open ??= up;
+        if (to) out.gives.push({ ...to, arg: x });
         else out.open ??= ts.isObjectLiteralElement(up) ? up.parent : up;
       }
     }
     // (`const c = ctx; c.innerDb`: any other place that says its name.)
     const known = new Set<ts.Node>(out.at);
+    // `typeof ctx.innerDb`, in a type.
+    const types = (n: ts.Node): void => {
+      const x = ts.isTypeQueryNode(n) ? n.exprName : ts.isQualifiedName(n) ? n.left : undefined;
+      if (x && ts.isIdentifier(x) && a.declOf(x) === p) {
+        if (ts.isQualifiedName(n) && n.right.text === INNER) out.at.push(n.right);
+        // (`c: typeof ctx`, of a function that is given it: it has the type that `ctx` has.)
+        else if (ts.isTypeQueryNode(n) && !ts.isParameter(n.parent)) out.typed ??= n;
+      }
+      ts.forEachChild(n, types);
+    };
     const visit = (n: ts.Node): void => {
-      if (out.lost || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+      if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return types(n);
+      if (out.lost) return;
       if ((ts.isIdentifier(n) || ts.isStringLiteralLike(n)) && n.text === INNER && !known.has(n)) {
         const s = ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) ? (ts.isShorthandPropertyAssignment(n.parent) ? a.checker.getShorthandAssignmentValueSymbol(n.parent) : a.symbolOf(n)) : undefined;
         // (A name of the function's own: what it holds is asked where it is declared. The name of a member: what is put there is.)
@@ -296,8 +349,8 @@ class Follow {
   }
   /** A name that holds it: a constant, or a parameter. */
   name(name: ts.BindingName, d: ts.Node, reads = this.reads): void {
-    if (!ts.isIdentifier(name) || this.a.references.exposed(d)) return this.lose(name);
-    for (const r of this.a.references.of(d)) if (r !== name && !inType(r)) this.db(r, reads);
+    if (!ts.isIdentifier(name)) return this.lose(name);
+    for (const r of this.a.references.of(d)) if (r !== name) this.db(r, reads);
   }
   private isNew(p: ts.ParameterDeclaration, key: string): boolean {
     const keys = this.taken.get(p) ?? new Set();
@@ -309,12 +362,12 @@ class Follow {
   private member(m: Member): void {
     const o = m.parent;
     const key = keyOf(m.name);
-    if (key === undefined || isAssigned(o) || !o.properties.every((x) => x === m || (keyOf(x.name) !== undefined && keyOf(x.name) !== key && this.isOther(x)))) return this.lose(m);
+    if (key === undefined || !o.properties.every((x) => x === m || (keyOf(x.name) !== undefined && keyOf(x.name) !== key && this.isOther(x)))) return this.lose(m);
     const x = outer(o);
     const d = x.parent;
-    if (isConst(d) && d.initializer === x && ts.isIdentifier(d.name) && !this.a.references.exposed(d)) {
+    if (isConst(d) && d.initializer === x && ts.isIdentifier(d.name)) {
       this.out.handed.push(m);
-      for (const r of this.a.references.of(d)) if (r !== d.name && !inType(r)) this.object(outer(r), key);
+      for (const r of this.a.references.of(d)) if (r !== d.name) this.held(r, key, false);
       return;
     }
     if (this.object(x, key)) this.out.handed.push(m);
@@ -346,18 +399,20 @@ class Follow {
     if (!this.isNew(p, key)) return true;
     if (ts.isObjectBindingPattern(p.name)) this.pattern(p.name, key);
     else if (ts.isIdentifier(p.name)) {
-      for (const r of this.a.references.of(p)) {
-        if (r === p.name || inType(r)) continue;
-        const y = outer(r);
-        const up = y.parent;
-        if (ts.isPropertyAccessExpression(up) && up.expression === y) {
-          if (up.name.text === key) up.questionDotToken ? this.lose(up) : this.db(up, HANDED_READS);
-          else if (isAssigned(up) || ts.isDeleteExpression(outer(up).parent)) this.lose(up);
-        } else if (isConst(up) && up.initializer === y && ts.isObjectBindingPattern(up.name)) this.pattern(up.name, key);
-        else this.object(y, key);
-      }
+      for (const r of this.a.references.of(p)) if (r !== p.name) this.held(r, key, true);
     } else this.lose(p);
     return true;
+  }
+  /** One use of a name of such an object: a parameter, or the constant that it is written in, which is no `ctx` to what converts it. */
+  private held(r: ts.Expression, key: string, isGiven: boolean): void {
+    const x = outer(r);
+    const up = x.parent;
+    if (ts.isPropertyAccessExpression(up) && up.expression === x) {
+      if (up.name.text !== key) return isAssigned(up) || ts.isDeleteExpression(outer(up).parent) || isCalled(up) ? this.lose(outer(up).parent) : undefined;
+      return up.questionDotToken || !isGiven ? this.lose(up) : this.db(up, HANDED_READS);
+    }
+    if (isGiven && isConst(up) && up.initializer === x && ts.isObjectBindingPattern(up.name)) return this.pattern(up.name, key);
+    this.object(x, key);
   }
   private pattern(name: ts.ObjectBindingPattern, key: string): void {
     for (const x of name.elements) {

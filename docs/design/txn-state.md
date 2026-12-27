@@ -220,11 +220,14 @@ The codemod decides per table, over the writes the app's triggers make, those in
 
 - a read or a write called on it (`get`, `query`, `normalizeId`, `insert`, `patch`, `replace`, `delete`), or a `const` that names it. `db.system` only in the trigger: it becomes a
   call of `storage` or `scheduler`, which a function that is given the database may not have;
-- an argument by itself, `restock(ctx.innerDb, id)`, of one function of the app that is read whole: a function or a `const`, no method, and a parameter with no default;
-- a member of an object, `label({ db: ctx.innerDb, scheduler: ctx.scheduler, tray })`, written in the call or in a `const` that is only given on. What is beside it is a member of
-  the trigger's `ctx`, the change, or a value whose type is no function (`c.put()` would have the object as its `this`) and has no `innerDb`. No spread;
+- an argument by itself, `restock(ctx.innerDb, id)`, of one function of the app that is read whole: a function or a `const`, also as `Lines.put` of
+  `import * as Lines`, no method, and a parameter with no default;
+- a member of an object, `label({ db: ctx.innerDb, scheduler: ctx.scheduler, tray })`, written in the call or in a `const` that is only given on, and whose other members are read.
+  What is beside it is a member of the trigger's `ctx`, the change, or a value whose type is no function (nor `Function`, `{}`, or not known) and has no `innerDb`. No spread, and
+  nothing is called on the object, `c.tell()`: it would have the object, and the database in it, as its `this`;
 - in the `ctx` itself, `queue(ctx, row)`, of a helper that reads `ctx.innerDb`. Every call of the helper is seen and gives the `ctx` of a trigger: that of a handler has no
-  `innerDb`. The parameter is typed `TriggerCtx`, whatever it was. Where a test calls the helper, with an object of its own, or its type is said elsewhere, it stays as it is and
+  `innerDb`. The parameter is typed `TriggerCtx`, whatever it was (`emberTriggerCtx`, where the app has a type of that name). What says the old type there goes with it, also in
+  the trigger: `(ctx as Own).innerDb` and `const { innerDb }: Own = ctx` lose the type, and `typeof ctx.innerDb` is `typeof ctx.db`. `typeof ctx` in another type refuses. Where a test calls the helper, with an object of its own, or its type is said elsewhere, it stays as it is and
   the triggers refuse.
 
 So it may not be compared, assigned, kept (in the module, as a key, in a class), given to a package, given back, or be one of two (`a ? ctx.innerDb : ctx.db`). A helper that a

@@ -625,8 +625,10 @@ export function isAssigned(id: ts.Node): boolean {
 
 /** The function an expression is, when it is written there or is one declaration of the app that nothing changes. */
 export function readFn(a: Analysis, e: ts.Expression, depth = 0): FnNode | undefined {
-  const x = skipOuter(e);
+  let x = skipOuter(e);
   if (isFnNode(x)) return "asteriskToken" in x && x.asteriskToken ? undefined : x;
+  // (`Lines.put` of `import * as Lines from "./lines"`: the name that module gives it.)
+  if (ts.isPropertyAccessExpression(x) && !x.questionDotToken && ts.isIdentifier(x.name) && isNamespaceMember(a, x.name)) x = x.name;
   if (!ts.isIdentifier(x) || depth > 8) return undefined;
   const d = onlyDecl(a, x);
   if (d && ts.isFunctionDeclaration(d) && a.inProject(d)) return d.body && !d.asteriskToken && usesOf(a, x)?.every((u) => !isAssigned(u)) ? d : undefined;
@@ -736,6 +738,8 @@ export interface Nesting {
   not: ReadonlySet<string>;
   /** Triggers that write through `innerDb` to a table that others write to through `db`, which runs its triggers. */
   mixed: ReadonlyMap<FnNode, string>;
+  /** The same of those that hand it on where it is not followed, as far as is seen. */
+  also: ReadonlyMap<FnNode, string>;
 }
 const nestings = new WeakMap<Analysis, Nesting>();
 /**
@@ -751,13 +755,22 @@ export function nesting(a: Analysis): Nesting {
   const inner = new Map<FnNode, string[]>();
   // (A trigger of a file that is left out may write to any of them.)
   const wrapped = new Set<string>(a.unreadTriggers ? all : []);
+  /** Those that a write names. */
+  const named = new Set<string>();
   for (const { fn } of a.triggerRegistrations) {
     if (!fn) continue;
     inner.set(fn, fired(a.innerDb.uses(fn)?.tables ?? new Set()));
-    for (const t of fired(writtenBy(a, fn, 0))) wrapped.add(t);
+    const by = writtenBy(a, fn, 0);
+    for (const t of fired(by)) wrapped.add(t);
+    for (const t of by) if (t !== undefined) named.add(t);
   }
   const mixed = new Map([...inner].flatMap(([fn, ts]) => ts.filter((t) => wrapped.has(t)).slice(0, 1).map((t) => [fn, t] as const)));
-  const out: Nesting = { not: new Set([...inner.values()].flat().filter((t) => !wrapped.has(t))), mixed };
+  const also = new Map<FnNode, string>();
+  for (const { fn } of a.triggerRegistrations) {
+    const t = fn && a.innerDb.lost(fn) && [...a.innerDb.seen(fn)].find((x) => x !== undefined && all.has(x) && named.has(x));
+    if (t) also.set(fn, t);
+  }
+  const out: Nesting = { not: new Set([...inner.values()].flat().filter((t) => !wrapped.has(t))), mixed, also };
   nestings.set(a, out);
   return out;
 }
@@ -1105,18 +1118,21 @@ class Reader {
       p = at.parent;
     }
     if (ts.isSpreadAssignment(p)) return path.length === 1 && this.added.has(p.parent) ? undefined : bad();
-    if (ts.isCallExpression(p) && p.expression !== at) {
-      const i = p.arguments.indexOf(at as ts.Expression);
-      const f = readFn(this.a, p.expression);
-      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || path.length > 2) return bad();
-      return this.read(f, i, path);
-    }
+    const given = (e: ts.Node, call: ts.CallExpression, of: readonly string[]): void => {
+      const i = call.arguments.indexOf(e as ts.Expression);
+      const f = readFn(this.a, call.expression);
+      if (i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || of.length > 2) return bad();
+      this.read(f, i, of);
+    };
+    if (ts.isCallExpression(p) && p.expression !== at) return given(at, p, path);
     let members = path.slice(1);
     while (ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && !at.parent.questionDotToken) {
       members = [...members, at.parent.name.text];
       if (this.values.has(at.parent)) return;
       at = outer(at.parent);
     }
+    // `has(ctx.db, id)`: as where it is a name of its own.
+    if (members.length === 1 && members[0] === "db" && path.length === 1 && ts.isCallExpression(at.parent) && at.parent.expression !== at) return given(at, at.parent, [...path, "db"]);
     // A field the builder it is made from added (`ctx.user.role`): read, or a method of the language's own on it.
     const [first] = members;
     if (first !== undefined && !OWN_CTX.includes(first) && !EMBER_CTX.includes(first)) return this.isPlainRead(at) ? undefined : bad();
