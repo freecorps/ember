@@ -27,6 +27,7 @@ import { Total } from "./total.ts";
 import { inOrder } from "./type-order.ts";
 import type { State } from "./module-state.ts";
 import { Generators } from "./generators.ts";
+import { GivenQueries } from "./given-queries.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -734,6 +735,8 @@ export class Analysis {
   readonly started = new StartedCalls(this);
   /** Where the value of an `async function*` is read (generators.ts). */
   readonly generators = new Generators(this);
+  /** The parameters that are given a query (given-queries.ts). */
+  readonly givenQueries = new GivenQueries(this);
   readonly written = new WrittenTypes(this);
   /** The members that are given another function after their declaration (member-writes.ts). */
   private readonly memberWrites = new MemberWrites(this);
@@ -771,6 +774,9 @@ export class Analysis {
     let all = this.others.get(x);
     if (!all) this.others.set(x, (all = this.callers.records.calledAt(x)?.filter((g) => g !== f) ?? []));
     return all;
+  }
+  isOverloaded(fn: FnNode): boolean {
+    return this.overloads(fn).length > 0;
   }
   /** The other declarations of a function or a method in the same place: its overloads. */
   private overloads(fn: FnNode): FnNode[] {
@@ -1770,36 +1776,43 @@ export class Analysis {
       this.at = c.node;
       this.addNested(c);
     }
-    for (let grew = true; grew; ) {
-      grew = false;
-      const anyPure = [...this.candidates.values()].some((c) => c.pure);
-      for (const sf of sources) {
-        const visit = (n: ts.Node) => {
-          if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n)) {
-            // (One that something else may call stays as it is.)
-            const callee = this.callers.unseen(n) ? undefined : this.usesCandidate(n, (c) => (!c.mixed || !!c.mixed.caller) && !c.pure);
-            if (callee) {
-              if (!this.takesAction(n)) {
-                this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
+    const spread = (): void => {
+      for (let grew = true; grew; ) {
+        grew = false;
+        const anyPure = [...this.candidates.values()].some((c) => c.pure);
+        for (const sf of sources) {
+          const visit = (n: ts.Node) => {
+            if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n)) {
+              // (One that something else may call stays as it is.)
+              const callee = this.callers.unseen(n) ? undefined : this.usesCandidate(n, (c) => (!c.mixed || !!c.mixed.caller) && !c.pure);
+              if (callee) {
+                if (!this.takesAction(n)) {
+                  this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
+                  grew = true;
+                }
+              } else if (anyPure && (this.mayBePure(n) || this.mayPassOn(n)) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
+                const c = this.add(n, "query", "transitive", this.nameOf(n));
+                c.pure = true;
+                this.addNested(c);
                 grew = true;
               }
-            } else if (anyPure && (this.mayBePure(n) || this.mayPassOn(n)) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
-              const c = this.add(n, "query", "transitive", this.nameOf(n));
-              c.pure = true;
-              this.addNested(c);
-              grew = true;
             }
-          }
-          ts.forEachChild(n, visit);
-        };
-        this.at = sf;
-        visit(sf);
+            ts.forEachChild(n, visit);
+          };
+          this.at = sf;
+          visit(sf);
+        }
       }
-    }
-    for (const c of this.candidates.values()) {
-      this.at = c.node;
-      if (!c.parent) this.bindLocals(c.node);
-    }
+      for (const c of this.candidates.values()) {
+        this.at = c.node;
+        if (!c.parent) this.bindLocals(c.node);
+      }
+    };
+    spread();
+    // 5. Helpers that are given a query, and nothing of a ctx (`bounded(ctx.db.query("books"), 10)`).
+    const given = this.givenQueries.find(sources, (fn) => !this.insideAction(fn));
+    for (const fn of given) this.addNested(this.add(fn, "query", "helper", this.nameOf(fn)));
+    if (given.length) spread();
     this.caches.find(sources);
     this.at = undefined;
     this.settle();
@@ -3174,6 +3187,7 @@ export class Analysis {
     if (ts.isIdentifier(b)) {
       if (this.ctxPath(b)) return false; // a ctx path is a chain (isOpenQuery)
       const d = this.declOf(b);
+      if (d && ts.isParameter(d)) return !!this.givenQueries.argsOf(b)?.every((e) => this.isQueryValue(e, seen));
       if (!d || !ts.isVariableDeclaration(d)) return false;
       if (seen.has(d)) return true; // `q = q.filter(...)`: a query if every other assignment is one
       seen.add(d);
@@ -3706,6 +3720,7 @@ export class Analysis {
         if (this.givesBack.has(fn)) this.unpromise(fn.type, e);
         else if (rs.length === 1) this.madeType(fn.type, rs[0], e);
       }
+      for (const p of paramsOf(fn)) for (const t of this.givenQueries.promisesOf(p)) this.unpromise(t, e);
       for (const p of c.callbacks ?? []) if (promiseFn(p.type)) this.unpromise(promiseFn(p.type)!.type, e);
       const checked: ts.Node[] = [];
       /** `syncValue(<the expression>)` in place of `[from, x.end)`, which holds it. */

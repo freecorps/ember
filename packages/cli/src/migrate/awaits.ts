@@ -143,7 +143,7 @@ export class Awaits {
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isIdentifier(x)) {
       const d = a.declOf(x);
-      const values = d && ts.isVariableDeclaration(d) ? a.assignedValues(d) : null;
+      const values = d && ts.isVariableDeclaration(d) ? a.assignedValues(d) : a.givenQueries.argsOf(x);
       return !!values?.length && values.every(to);
     }
     const f = ts.isCallExpression(x) && this.isDirect(skipOuter(x.expression)) ? a.functionOf(x.expression) : undefined;

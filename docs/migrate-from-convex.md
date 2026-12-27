@@ -84,6 +84,8 @@ Two more sections convert what these three do not: a **`Promise.all` whose failu
 
 A generic helper that keeps values in a `Map` it is given (`async function memoize<K, V>(cache: Map<K, V>, key: K, read: () => Promise<V>)`, with `const hit = cache.get(key); if (hit !== undefined || cache.has(key)) return hit as V;`) holds no Promise there, and converts, when every call of it is seen and gives a `Map` whose values are none by their type, and nothing in the app fills such a `Map` with a Promise, an `any` or, in a generic function, with what it does not wait for (code: `migrate/value-maps.ts`; tests: `test/migrate-value-maps.test.ts`). Two such calls of one `Promise.all` stay: in Convex both load, and once synchronous the second has what the first loaded.
 
+A helper that is given a query by a type of the app's own (`async function bounded<T>(q: { take: (n: number) => Promise<T[]> }, limit: number)`, called with `ctx.db.query("books")`) is a database helper like one that is given the `ctx`, and its type loses the `Promise` too: `take: (n: number) => T[]`. The type has nothing but `take`, `first`, `collect`, `unique` and `paginate`, the function does nothing with the query but call these itself, and every call of it is seen and gives a query of Convex's. One that is given anything else in some call, or that goes somewhere as a value, stays async (code: `migrate/given-queries.ts`; tests: `test/migrate-given-queries.test.ts`). What it reads is what all of its calls give it.
+
 Everything else stays:
 
 | In the Convex app | Why it stays | Write |
