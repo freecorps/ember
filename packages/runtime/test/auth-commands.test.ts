@@ -28,16 +28,8 @@ const byKey = mutation({
   args: { users: v.array(v.string()) },
   handler: (ctx: MutationCtx, { users }) => users.map((u: string) => ctx.authCommands.user.update([{ field: u.includes("@") ? "email" : "id", value: u }], { name: "x" }).id),
 });
-/** One command per id, and a job due soon, in one mutation. */
 const ticks: number[] = [];
 const tick = internalMutation({ args: {}, handler: () => void ticks.push(Date.now()) });
-const withJob = mutation({
-  args: { users: v.array(v.string()), jobInMs: v.number() },
-  handler: (ctx: MutationCtx, { users, jobInMs }) => {
-    for (const u of users) ctx.authCommands.user.update([{ field: "id", value: u }], { name: "x" });
-    ctx.scheduler.runAfter(jobInMs, "cmds:tick");
-  },
-});
 /** A user, and a member naming it in an organization of the next Auth shard (of 4), in one mutation. */
 const join = mutation({
   args: {},
@@ -52,7 +44,7 @@ type Apply = (target: number, batch: AuthCommandSend[]) => Promise<AuthCommandAn
 const ok: Apply = async (_t, batch) => batch.map((c) => ({ id: c.id, ok: true as const }));
 /** The test app with `cmds:issue`, its commands answered by `apply`. */
 function withAuth(apply: Apply, authCommands: EmberConfig["authCommands"] = {}, more: Partial<NonNullable<NonNullable<EmberConfig["auth"]>["commands"]>> = {}): void {
-  setEmberConfig({ ...config, functions: { ...(config.functions as Record<string, unknown>), cmds: { issue, byKey, tick, withJob, join } }, auth: { ...config.auth!, commands: { ...more, apply: (_env, target, _source, batch) => apply(target, batch) } }, authCommands: { backoffBaseMs: 20, backoffMaxMs: 100, ...authCommands } });
+  setEmberConfig({ ...config, functions: { ...(config.functions as Record<string, unknown>), cmds: { issue, byKey, tick, join } }, auth: { ...config.auth!, commands: { ...more, apply: (_env, target, _source, batch) => apply(target, batch) } }, authCommands: { backoffBaseMs: 20, backoffMaxMs: 100, ...authCommands } });
 }
 const run = async (shard: string, args: { n: number; pad?: number }) => expect((await api("mutation", { fn: "cmds:issue", args, shard })).body).toMatchObject({ ok: true });
 const pending = (shard: string) => inShard(shard, (d) => Number(d.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_commands"`).rows[0]!.n));
@@ -245,10 +237,17 @@ describe("commands by a directory key at N > 1", () => {
     const calls: [number, number][] = [];
     ticks.length = 0;
     const clock = turns();
-    sharded(async (t, batch) => (calls.push([t, clock.n]), t === 3 ? ok(t, batch) : new Promise(() => {})), { sender: { timeoutMs: TIMEOUT, backoffBaseMs: 60_000, backoffMaxMs: 60_000 } });
     const shard = newShard();
-    const { body } = await api("mutation", { fn: "cmds:withJob", args: { users: [tagged(1), tagged(2), tagged(3)], jobInMs: 300 }, shard });
-    expect(body).toMatchObject({ ok: true });
+    let instance!: Shard;
+    sharded(async (t, batch) => {
+      // The job is due once the calls are out. One that is due as a turn begins runs before that turn sends anything, so a
+      // time counted from the mutation would be a race with a late alarm.
+      if (!calls.length) void instance.enqueueJob(shard, { fn: "cmds:tick", runAt: Date.now() });
+      calls.push([t, clock.n]);
+      return t === 3 ? ok(t, batch) : new Promise(() => {});
+    }, { sender: { timeoutMs: TIMEOUT, backoffBaseMs: 60_000, backoffMaxMs: 60_000 } });
+    instance = await inShard(shard, (_d, i) => i);
+    await issueByKey(shard, [tagged(1), tagged(2), tagged(3)]);
     await expect.poll(() => ticks.length, { timeout: 10_000 }).toBe(1);
     clock.stop();
     expect(calls.map(([t]) => t).sort()).toEqual([1, 2, 3]);
