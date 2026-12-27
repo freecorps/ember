@@ -98,6 +98,29 @@ ${f("fails", "mutation", `${FILL}await ctx.db.delete(id); await ctx.db.insert("a
     expect((await converted(source)).isSync).toBe(false);
   });
 
+  // In Convex the first to fail in time is heard of, and once synchronous the first of the list.
+  const FAILS = ONCE + sluices().replaceAll("true; return;", "true; throw new Error(d._id);") + wet();
+  const errors = async (source: string) => {
+    const { r } = await app(`memo-locals-${++n}`, HEAD + source, {}, true);
+    return { isSync: /^export const f = \w+\(\{.*handler: \(ctx/m.test(r.outputs["b.ts"]!), told: r.findings.filter((x) => x.code === "parallel-errors").map((x) => x.message) };
+  };
+  it.each<[string, string]>([
+    ["the handler", f("f", "query", "try { return await wetOf(ctx, id, asked); } catch (e) { return (e as Error).message; }")],
+    ["a `.catch` of the handler", f("f", "query", "return await wetOf(ctx, id, asked).catch((e) => (e as Error).message);")],
+    ["a function that the handler calls", `async function said(ctx: Any, id: Id<"docs">, asked: Asked) { try { return await wetOf(ctx, id, asked); } catch (e) { return String(e); } }\n${f("f", "query", "return await said(ctx, id, asked);")}`],
+  ])("two that may fail in a load, whose error %s looks at: an item says where", async (_, source) => {
+    const { isSync, told } = await errors(FAILS + source);
+    expect(isSync).toBe(true);
+    expect(told).toHaveLength(1);
+    expect(told[0]).toMatch(/`docs\(\)` and `audits\(\)` may both fail, and the error is looked at \(b\.ts:\d+\)/);
+  });
+  it.each<[string, string]>([
+    ["nobody catches", f("f", "query", "return await wetOf(ctx, id, asked);")],
+    ["is caught and not looked at", f("f", "query", 'try { return await wetOf(ctx, id, asked); } catch { return "none"; }')],
+  ])("two that may fail in a load, whose error %s: no item", async (_, source) => {
+    expect(await errors(FAILS + source)).toEqual({ isSync: true, told: [] });
+  });
+
   it.each<[string, string]>([
     ["by a name that has another value later", PUT("let k = key; const started = load(); held.set(k, started); k = \"\"; return started;")],
     ["by a member of an object", PUT("const by = { key }; const started = load(); held.set(by.key, started); return started;")],
