@@ -1479,6 +1479,11 @@ export class Caches {
   });
   private moduleStates(sources: readonly ts.SourceFile[]): void {
     for (const s of new ModuleState(this.a).find(sources)) {
+      // (Nothing says that anything is left there: who names it converts.)
+      if (s.may) {
+        this.states.push(s);
+        continue;
+      }
       const c = this.all.find((x) => (x.at === s.at || x.top === s.at) && x.problem);
       if (c) {
         if (!(s.refs.length && this.isWeak(s.refs[0]!) && s.refs.every((r) => this.keyedByCtx(r, true)))) this.ofCaches.push({ s, c });
