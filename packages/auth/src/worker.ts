@@ -125,7 +125,7 @@ import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant
 import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, shardedRefresh, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { mintsJwt, tellMinted, type Minted } from "./minted.ts";
-import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
+import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestCredential, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { chunkedCookie, decodeSessionData, parseCookies, sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
 import {
@@ -190,6 +190,8 @@ export type { AuthEnv };
 
 /** How long the status endpoint keeps its bounded live count (m3). */
 const LIVE_COUNT_TTL_MS = 5 * 60_000;
+/** How long a sign-in waits for the session that its browser had, on another Auth shard (`#withoutEndedSession`). */
+const OPTIONAL_READ_MS = 500;
 
 /**
  * Context handed to the profile-sync hook, inside the Auth DO. `shard`: on an Auth shard at N > 1, the consistent read
@@ -2001,12 +2003,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** The session a request's credential names, read as Better Auth will: the row on H, never the cookie cache. Null for none, undefined with no session token. */
-    async #ownSession(request: Request): Promise<{ activeOrganizationId?: unknown; expiresAt?: unknown } | null | undefined> {
+    async #ownSession(request: Request): Promise<{ activeOrganizationId?: unknown } | null | undefined> {
       const token = await this.#ownToken(request);
       if (token === null) return undefined;
+      const find = () => this.#sessionOf(token);
+      return this.#adapterRouter ? this.#adapterRouter.remember(find) : find();
+    }
+
+    async #sessionOf(token: string): Promise<{ activeOrganizationId?: unknown; expiresAt?: unknown } | null> {
       const ctx = (await this.auth.$context) as unknown as { internalAdapter: { findSession(t: string): Promise<unknown> } };
-      const find = () => ctx.internalAdapter.findSession(token);
-      const s = await (this.#adapterRouter ? this.#adapterRouter.remember(find) : find());
+      const s = await ctx.internalAdapter.findSession(token);
       return (s as { session?: { activeOrganizationId?: unknown; expiresAt?: unknown } } | null)?.session ?? null;
     }
 
@@ -2029,17 +2035,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * browser that has none. Better Auth expires "the" session's cookies when it reads one that ended, and a hook that reads
      * it after the sign-in (`anonymous()`'s, to link the one before; an app's own) would take the new session's cookies out
      * of the answer. The same object when there is nothing to take out, so a second time changes nothing.
+     *
+     * The sign-in does not depend on this read: with no answer from the session's home (`aside`), Better Auth gets the request
+     * as it is, and reads that session only if a hook asks for it.
      */
     async #withoutEndedSession(request: Request): Promise<Request> {
       if (!signsIn(new URL(request.url), basePath)) return request;
-      try {
-        const s = await this.#ownSession(request);
-        if (s === undefined || (s && new Date(s.expiresAt as string).getTime() > Date.now())) return request;
-        const ctx = (await this.auth.$context) as unknown as { authCookies: { sessionToken: { name: string } } };
-        return new Request(request, { headers: withoutSession(request.headers, ctx.authCookies.sessionToken.name) });
-      } catch {
-        return request; // (not known: Better Auth reads it itself, and answers for it)
-      }
+      const own = await this.#ownCredential(request);
+      if (!own) return request;
+      const find = () => this.#sessionOf(own.token);
+      const s = await (this.#adapterRouter ? this.#adapterRouter.aside(find, OPTIONAL_READ_MS) : find()).catch(() => undefined);
+      if (s === undefined || (s && new Date(s.expiresAt as string).getTime() > Date.now())) return request;
+      if (s === null && own.by === "unsigned") return request; // (no session's, as far as anyone knows: a key of the app's own)
+      const ctx = (await this.auth.$context) as unknown as { authCookies: { sessionToken: { name: string } } };
+      return new Request(request, { headers: withoutSession(request.headers, ctx.authCookies.sessionToken.name, own.by !== "cookie") });
     }
 
     /**
@@ -2273,10 +2282,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** The session token Better Auth would use for this request (bearer first, then the session cookie). */
     async #ownToken(request: Request): Promise<string | null> {
+      return (await this.#ownCredential(request))?.token ?? null;
+    }
+
+    async #ownCredential(request: Request): ReturnType<typeof requestCredential> {
       try {
         const ctx = (await this.auth.$context) as { secret: string; authCookies: { sessionToken: { name: string } } };
         const bearer = (this.options.plugins ?? []).find((p) => p.id === "bearer") as { options?: { requireSignature?: boolean } } | undefined;
-        return await requestSessionToken(request, { secret: ctx.secret, cookieName: ctx.authCookies.sessionToken.name, requireSignature: !!bearer?.options?.requireSignature });
+        return await requestCredential(request, { secret: ctx.secret, cookieName: ctx.authCookies.sessionToken.name, requireSignature: !!bearer?.options?.requireSignature });
       } catch {
         return null;
       }

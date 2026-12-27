@@ -4,7 +4,7 @@ import { DurableObject, env } from "cloudflare:workers";
 import { stripe } from "@better-auth/stripe";
 import { authOutbox, createEmberWorker, Shard as EmberShard } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
-import { admin, organization, phoneNumber, username } from "better-auth/plugins";
+import { admin, magicLink, organization, phoneNumber, username } from "better-auth/plugins";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { createAccessControl } from "better-auth/plugins/access";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
@@ -12,7 +12,7 @@ import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
 import { emberAuthLazy } from "../../src/lazy.ts";
 import { emberAuth, type ProfileSyncHook } from "../../src/worker.ts";
-import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN, PRICE_PRO, stripeClient } from "./auth.config.ts";
+import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, magicLinks, ORIGIN, PRICE_PRO, stripeClient } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
 import * as claims from "./claims-app.ts";
@@ -218,6 +218,7 @@ const tenantOptions = {
     admin(),
     phoneNumber({ sendOTP: () => {} }),
     username({ immutableUsername: true }),
+    magicLink({ sendMagicLink: ({ email, url, token }) => void magicLinks.push({ email, url, token }) }),
     stripe({ stripeClient, stripeWebhookSecret: "whsec_test_ember_tenant", subscription: { enabled: true, plans: [{ name: "pro", priceId: PRICE_PRO }] } }),
   ],
   ember: { commands: tenantCommands },

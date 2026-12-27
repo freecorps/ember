@@ -139,12 +139,14 @@ export function driftedClaims(a: Record<string, unknown>, b: Record<string, unkn
 /**
  * The session token Better Auth would use for this request (§5.1, the precedence of §2.3 check 1): a bearer that
  * verifies (`<token>.<sig>` signed under the secret, URL-decoded; a raw token only when the app's bearer plugin lacks
- * `requireSignature`), whatever cookies the request also carries; else the signed session cookie. Null when neither.
+ * `requireSignature`), whatever cookies the request also carries; else the signed session cookie. Null when neither. `by`:
+ * what brought it; an `unsigned` bearer may as well be a key of the app's own, and only a row says that it is a session's.
  */
-export async function requestSessionToken(request: Request, o: { secret: string; cookieName: string; requireSignature: boolean }): Promise<string | null> {
+export async function requestCredential(request: Request, o: { secret: string; cookieName: string; requireSignature: boolean }): Promise<{ token: string; by: "cookie" | "bearer" | "unsigned" } | null> {
   const bearer = await bearerToken(request, o);
   // A bearer the plugin took replaced the session cookie, whether or not the session read then accepts it (b5-2).
-  if (bearer !== "none") return bearer.token;
+  if (bearer !== "none") return bearer.token === null ? null : { token: bearer.token, by: request.headers.get("authorization")!.includes(".") ? "bearer" : "unsigned" };
   // As better-call's `getSignedCookie` reads it (b7): the first cookie of the exact name, a padded signature.
-  return signedCookie(parseCookies(request.headers.get("cookie") ?? ""), o.cookieName, o.secret);
+  const token = await signedCookie(parseCookies(request.headers.get("cookie") ?? ""), o.cookieName, o.secret);
+  return token === null ? null : { token, by: "cookie" };
 }

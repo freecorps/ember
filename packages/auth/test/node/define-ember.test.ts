@@ -183,10 +183,12 @@ describe("withoutCachedSession, sessionFromRow", () => {
   });
   it("a route that may sign in, and a request without the session it names", () => {
     const signs = (path: string) => signsIn(new URL(`https://a.test${path}`), "/api/auth");
-    for (const p of ["/sign-in/email", "/sign-up/email", "/callback/google", "/verify-email", "/two-factor/verify-totp", "/sso/callback/acme"]) expect([p, signs(`/api/auth${p}`)]).toEqual([p, true]);
+    for (const p of ["/sign-in/email", "/sign-up/email", "/callback/google", "/verify-email", "/two-factor/verify-totp", "/sso/callback/acme", "/multi-session/set-active", "/passkey/verify-registration"]) expect([p, signs(`/api/auth${p}`)]).toEqual([p, true]);
     for (const p of ["/api/auth/list-sessions", "/api/auth/token", "/api/auth/sign-out", "/api/auth/two-factor/enable", "/other/sign-in/email"]) expect([p, signs(p)]).toEqual([p, false]);
-    const out = withoutSession(new Headers({ cookie: `a=1; ${TOKEN}=t.s; ${TOKEN}_multi-x=t.s`, authorization: "Bearer t.s", origin: "https://a.test" }), TOKEN);
-    expect(Object.fromEntries(out)).toEqual({ cookie: `a=1; ${TOKEN}=; ${TOKEN}_multi-x=t.s`, origin: "https://a.test" });
+    const sent = new Headers({ cookie: `a=1; ${TOKEN}=t.s; ${TOKEN}_multi-x=t.s`, authorization: "Bearer t.s", origin: "https://a.test" });
+    const left = { cookie: `a=1; ${TOKEN}=; ${TOKEN}_multi-x=t.s`, origin: "https://a.test" };
+    expect(Object.fromEntries(withoutSession(sent, TOKEN, true))).toEqual(left);
+    expect(Object.fromEntries(withoutSession(sent, TOKEN, false))).toEqual({ ...left, authorization: "Bearer t.s" });
   });
   it("names of the app's own that begin as the cache's do: only a chunk's is emptied, and never the session's token", () => {
     expect(emptied("app=v; app.0=w; app.sid=t.s; app.theme=dark", "app", "app.sid")).toBe("app=; app.0=; app.sid=t.s; app.theme=dark");

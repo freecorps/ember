@@ -267,21 +267,22 @@ export function withoutCachedSession(headers: Headers, name: string, token: stri
   return out;
 }
 
-/** The routes of Better Auth and its plugins that can answer with a new session, by how they begin. */
-const SIGNS_IN = /^\/(sign-in|sign-up|callback|oauth2\/callback|oauth-proxy-callback|magic-link\/verify|verify-email|email-otp\/verify-email|one-tap\/callback|one-time-token\/verify|passkey\/verify-authentication|phone-number\/verify|siwe\/verify|two-factor\/verify-|sso\/callback|sso\/saml2\/sp\/acs)/;
+/** The routes of Better Auth and its plugins that can answer with another session than the request's, by how they begin. */
+const SIGNS_IN = /^\/(sign-in|sign-up|callback|oauth2\/callback|oauth-proxy-callback|magic-link\/verify|verify-email|email-otp\/verify-email|multi-session\/set-active|one-tap\/callback|one-time-token\/verify|passkey\/verify-(authentication|registration)|phone-number\/verify|siwe\/verify|two-factor\/verify-|sso\/callback|sso\/saml2\/sp\/acs)/;
 export function signsIn(url: URL, basePath: string): boolean {
   return url.pathname.startsWith(`${basePath}/`) && SIGNS_IN.test(url.pathname.slice(basePath.length));
 }
 
 /**
  * `headers` without the session they name: its cookie (`token`) emptied, not removed, so that the request still counts as one
- * with cookies (Better Auth checks its origin for that), and no bearer, which would take the cookie's place.
+ * with cookies (Better Auth checks its origin for that); and with `bearer`, which says that the session came by one, no
+ * `authorization`, which would take the cookie's place. Any other `authorization` is the app's, and stays.
  */
-export function withoutSession(headers: Headers, token: string): Headers {
+export function withoutSession(headers: Headers, token: string, bearer: boolean): Headers {
   const out = new Headers(headers);
   const cookie = headers.get("cookie");
   if (cookie !== null) out.set("cookie", cookie.split(";").map((pair) => (pair.slice(0, Math.max(pair.indexOf("="), 0)).trim() === token ? pair.slice(0, pair.indexOf("=") + 1) : pair)).join(";"));
-  out.delete("authorization");
+  if (bearer) out.delete("authorization");
   return out;
 }
 

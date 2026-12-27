@@ -8,7 +8,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createEmailVerificationToken } from "better-auth/api";
 import { afterEach, describe, expect, it } from "vitest";
 import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
-import { DEVICE_CLIENT, ember, linkedAccounts, otps } from "./auth.config.ts";
+import { DEVICE_CLIENT, ember, linkedAccounts, magicLinks, otps } from "./auth.config.ts";
 import { ORIGIN, password, rnd } from "./helpers.ts";
 import { MAIN, tenantWorld } from "./tenant-world.ts";
 import { auth as plug, cmdShardName, tenantFour, tenantHooks, tenantOne } from "./worker.ts";
@@ -359,9 +359,12 @@ describe("a sign-in in a browser whose session ended elsewhere, with `anonymous(
     expect((await b.req(jar, "GET", "/get-session")).json.user.id).toBe(u.id);
   });
 
-  it("with the ended session as a bearer: the answer names the new one", async () => {
-    const [jar, u] = [await ended(false), await b.signUp()];
-    const old = decodeURIComponent(jar.get(token)!);
+  it.each(["signed", "unsigned, its row still there"])("with the ended session as a bearer (%s): the answer names the new one", async (how) => {
+    const [a, u] = [await b.signUp(), await b.signUp()];
+    const { jar, id, token: plain } = await b.another(a.id, null);
+    if (how === "signed") await b.sql(a.id, `DELETE FROM "session" WHERE "id" = ?`, id);
+    else await b.sql(a.id, `UPDATE "session" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - 1000).toISOString(), id);
+    const old = how === "signed" ? decodeURIComponent(jar.get(token)!) : plain;
     const r = await b.req(new Map(), "POST", "/sign-in/email", { email: u.email, password }, { authorization: `Bearer ${old}` });
     const now = r.headers.get("set-auth-token");
     expect([r.status, !!now, now === old]).toEqual([200, true, false]);
@@ -380,6 +383,17 @@ describe("a sign-in in a browser whose session ended elsewhere, with `anonymous(
     expect((await b.req(guest, "POST", "/sign-in/email", { email: u.email, password })).status).toBe(200);
     expect(linkedAccounts).toContainEqual({ anonymousUserId: anon, newUserId: u.id });
     expect((await b.req(guest, "GET", "/list-sessions")).status).toBe(200);
+  });
+
+  it("a change to another account of the browser, the current one's session having ended", async () => {
+    const [a, u] = [await b.signUp(), await b.signUp()];
+    const mine = (await b.sql(a.id, `SELECT "token" FROM "session" WHERE "userId" = ?`, a.id))[0]!.token;
+    expect((await b.req(a.jar, "POST", "/sign-in/email", { email: u.email, password })).status).toBe(200);
+    await b.sql(u.id, `DELETE FROM "session" WHERE "userId" = ?`, u.id);
+    ember.readAfter = true;
+    const r = await b.req(a.jar, "POST", "/multi-session/set-active", { sessionToken: mine });
+    expect(r.status, r.text).toBe(200);
+    expect((await b.req(a.jar, "GET", "/get-session")).json.user.id).toBe(a.id);
   });
 
   it("by a code in an email", async () => {
@@ -411,6 +425,62 @@ it.each(Object.entries(worlds))("a sign-in in a browser whose session ended else
   ember.readAfter = true;
   expect((await b.req(old.jar, "POST", "/sign-in/email", { email: u.email, password })).status).toBe(200);
   expect((await b.req(old.jar, "GET", "/get-session")).json.user.id).toBe(u.id);
+});
+
+describe("a sign-in at N = 4 while the Auth shard of the browser's former session does not answer", () => {
+  const w = worlds["organizations, N = 4"]!;
+  const b = browserOf(w);
+  const token = `${w.prefix}.session_token`;
+  const signIn = async (jar: Map<string, string>, headers: Record<string, string>) => {
+    const u = await b.signUp();
+    return { u, go: () => b.req(jar, "POST", "/sign-in/email", { email: u.email, password }, headers) };
+  };
+  const link = async (jar: Map<string, string>, headers: Record<string, string>) => {
+    const u = await b.signUp();
+    expect((await b.req(new Map(), "POST", "/sign-in/magic-link", { email: u.email })).status).toBe(200);
+    const one = magicLinks.findLast((m) => m.email === u.email)!;
+    return { u, go: () => b.req(jar, "GET", `/magic-link/verify?token=${one.token}`, undefined, headers) };
+  };
+
+  it.each([
+    ["its cookie", false, false, signIn],
+    ["its bearer", true, false, signIn],
+    ["its cookie, and the shard hangs", false, true, signIn],
+    ["its cookie, by a link that is good for one use", false, false, link],
+  ])("with %s: signed in, and nothing of the failure is in the answer", async (_what, bearer, hangs, way) => {
+    let [asked, over] = [0, () => {}];
+    const gate = new Promise<void>((r) => (over = r));
+    const former = await b.signUp();
+    const old = (await b.another(former.id, null)).jar;
+    const [jar, headers]: [Map<string, string>, Record<string, string>] = bearer ? [new Map(), { authorization: `Bearer ${decodeURIComponent(old.get(token)!)}` }] : [old, {}];
+    // The sign-in runs on its user's home: another one than the former session's.
+    let next = await way(jar, headers);
+    while (b.home(next.u.id) === b.home(former.id)) next = await way(jar, headers);
+    tenantHooks.remote = async (_op, model) => {
+      if (model !== "session") return;
+      asked++;
+      if (hangs) await gate;
+      throw new Error("test: this Auth shard does not answer");
+    };
+    const r = await next.go();
+    tenantHooks.remote = undefined;
+    over();
+    expect(r.status, r.text).toBe(200);
+    expect((await b.req(jar, "GET", "/get-session")).json.user.id).toBe(next.u.id);
+    expect(asked).toBe(1);
+  });
+});
+
+it.each([["a key of the app's own", "Bearer app-service-key-123"], ["another scheme", "Basic YTpi"]])("an `authorization` that is no session's reaches the app on a sign-in: %s", async (what, authorization) => {
+  const b = browserOf(worlds["organizations, N = 1"]!);
+  const [a, u] = [await b.signUp(), await b.signUp()];
+  const old = await b.another(a.id, null);
+  await b.sql(a.id, `DELETE FROM "session" WHERE "id" = ?`, old.id);
+  const seen: unknown[] = [];
+  ember.before = async (ctx) => void seen.push(ctx.headers?.get("authorization"));
+  // Without cookies, and beside those of a session that ended.
+  for (const jar of [new Map<string, string>(), old.jar]) expect((await b.req(jar, "POST", "/sign-in/email", { email: u.email, password }, { authorization })).status, what).toBe(200);
+  expect(seen).toEqual([authorization, authorization]);
 });
 
 describe.each([1, 4])("what an answer writes into the browser's cookie cache (N = %i)", (N) => {
