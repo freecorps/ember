@@ -125,6 +125,8 @@ const SLOTS = 4;
 const HOLD_MS = 10_000;
 const HOLD_JITTER_MS = 5_000;
 const CLASS1_WINDOW_MS = 10_000;
+/** A held request looks for its turn every `POLL_MS`: one that did not for this long is gone (it ended, its object was reset). */
+const HELD_LOST_MS = 1_000;
 /** A fetch older than this is taken as lost (its request ended): a new one may start. */
 const STUCK_MS = 10_000;
 const POLL_MS = 10;
@@ -138,6 +140,8 @@ type Key = { imp: ImportedSigningKey; ep: string; seq: number; at: number; p0: n
 type Fallback = { reason: GetSessionFallbackReason; sid?: string };
 /** What a `/token` request carried (check 1): its session token and transport, and whether it sent a grant itself. */
 type Carried = { token: string | null; kind: "bearer" | "cookie" | null; grant: boolean };
+/** A request held by admission: `seen`, when it last looked for its turn; `out`, taken off its queue by another. */
+type Held = { seen: number; out: boolean };
 type Filter = { ep: string; kid: string; from: number; to: number; bits: Uint8Array };
 const NO_COOKIES = new Map<string, string>();
 
@@ -236,8 +240,8 @@ export class RefreshPath {
   #off = -Infinity;
   /** The last key fetch that left no usable key (failed, no page), and the last one a strange kid asked for. */
   #keyFailedAt = -Infinity;
-  /** The key fetch running now, joined by any other (M2). */
-  #keyPending: Promise<boolean> | null = null;
+  /** The key fetch running now, joined by any other (M2) by what it publishes in `ok`, never by its promise. */
+  #keyPending: { at: number; ok: boolean | null } | null = null;
   /** The last refresh a stale snapshot waited for that left none within A (paced like a key fetch, b5-9). */
   #feedFailedAt = -Infinity;
   /** The last refresh an epoch mismatch with a fresh P asked for (at most one per A/2, B1). */
@@ -249,9 +253,10 @@ export class RefreshPath {
   #kidChanged = false;
   readonly #keyFlight: Flight;
   readonly #feedFlight: Flight;
-  #slots = 0;
-  readonly #q1: object[] = [];
-  readonly #q2: object[] = [];
+  /** Slots in use, the oldest first. */
+  readonly #slots = new Set<{ at: number }>();
+  readonly #q1: Held[] = [];
+  readonly #q2: Held[] = [];
   readonly #recent = new Map<string, number>();
   readonly #logged = new Set<string>();
   /** The colo tier for the static issuer (§3.4), set by the first `/token` that knows it; null: no Cache API. */
@@ -740,23 +745,29 @@ export class RefreshPath {
    * `signingKey()` (§4.1): the key, the grant subkeys, and its open page, a snapshot by itself. Whether it left a
    * usable key; one that did not (it failed, the DO refused, no page) starts no key fetch for A/2 (b5-9). Every key
    * fetch goes through here, whichever flight runs it (the feed refresh's K refetch, the key check's, a cold or
-   * strange-kid wait): one at a time per isolate, a caller during one joins it, and none starts while paced (M2).
+   * strange-kid wait): one at a time per isolate, a caller during one joins it, and none starts while paced (M2). One that began
+   * `STUCK_MS` ago is lost, as in `Flight`: the request that ran it ended, or its object was reset, and nothing of it
+   * runs any more; one of those that waited fetches for all of them.
    */
-  #fetchKey(env: Record<string, unknown>): Promise<boolean> {
-    if (this.#keyPending) return this.#keyPending;
-    if (!this.#keyFetchable()) return Promise.resolve(false);
-    const p = (async () => {
-      let ok = false;
-      try {
-        ok = await this.#loadKey(env);
-      } finally {
-        if (!ok) this.#keyFailedAt = this.#now();
-        this.#keyPending = null;
-      }
-      return ok;
-    })();
-    this.#keyPending = p;
-    return p;
+  async #fetchKey(env: Record<string, unknown>): Promise<boolean> {
+    for (let k = this.#keyPending; k; k = this.#keyPending) {
+      const running = k;
+      await until(() => running.ok !== null, running.at + (this.#o.waits?.stuckMs ?? STUCK_MS) - Date.now());
+      if (running.ok !== null) return running.ok;
+      if (this.#keyPending === running) this.#keyPending = null;
+    }
+    if (!this.#keyFetchable()) return false;
+    const mine: { at: number; ok: boolean | null } = { at: Date.now(), ok: null };
+    this.#keyPending = mine;
+    let ok = false;
+    try {
+      ok = await this.#loadKey(env);
+    } finally {
+      if (!ok) this.#keyFailedAt = this.#now();
+      mine.ok = ok;
+      if (this.#keyPending === mine) this.#keyPending = null;
+    }
+    return ok;
   }
 
   async #loadKey(env: Record<string, unknown>): Promise<boolean> {
@@ -1090,7 +1101,33 @@ export class RefreshPath {
 
   /** Admission's state (for tests): slots in use and requests held. */
   admission(): { inFlight: number; held: number } {
-    return { inFlight: this.#slots, held: this.#q1.length + this.#q2.length };
+    return { inFlight: this.#slots.size, held: this.#q1.length + this.#q2.length };
+  }
+
+  /** The held request whose turn it is; those before it that stopped looking are gone and leave the line. */
+  #turn(): Held | undefined {
+    const t = Date.now();
+    for (const q of [this.#q1, this.#q2]) {
+      while (q.length && t - q[0]!.seen > HELD_LOST_MS) q.shift()!.out = true;
+      if (q.length) return q[0];
+    }
+    return undefined;
+  }
+
+  /**
+   * A slot, or null. One is given back by its request, which cannot when it ended early or its object was reset: after
+   * the longest hold it counts no more, as nobody waits for a slot longer than that either.
+   */
+  #takeSlot(hold: { ms: number; jitterMs: number }): { at: number } | null {
+    const t = Date.now();
+    for (const s of this.#slots) {
+      if (t - s.at <= hold.ms + hold.jitterMs) break;
+      this.#slots.delete(s);
+    }
+    if (this.#slots.size >= SLOTS) return null;
+    const slot = { at: t };
+    this.#slots.add(slot);
+    return slot;
   }
 
   /**
@@ -1110,30 +1147,30 @@ export class RefreshPath {
     const q = first ? this.#q1 : this.#q2;
     // A slot is taken in the same synchronous step that finds it free (and this request at the head), and given back
     // once, in the `finally` below: none is taken after the request left the queue.
-    let slot = false;
-    if (this.#slots < SLOTS && !this.#q1.length && !this.#q2.length) {
-      this.#slots++;
-      slot = true;
-    } else {
+    const hold = this.#o.hold ?? { ms: HOLD_MS, jitterMs: HOLD_JITTER_MS };
+    let slot = this.#turn() ? null : this.#takeSlot(hold);
+    if (!slot) {
       this.stats.admissionHeld++;
-      const me = {};
+      const me: Held = { seen: t, out: false };
       q.push(me);
-      const hold = this.#o.hold ?? { ms: HOLD_MS, jitterMs: HOLD_JITTER_MS };
       const holdEnd = t + hold.ms + this.#random() * hold.jitterMs;
       await until(() => {
-        const head = this.#q1.length ? this.#q1[0] : this.#q2[0];
-        if (head !== me || this.#slots >= SLOTS) return false;
-        this.#slots++;
-        slot = true;
-        return true;
+        me.seen = Date.now();
+        // Taken for gone (the isolate was busy for that long): in line again.
+        if (me.out) {
+          me.out = false;
+          q.push(me);
+        }
+        if (this.#turn() === me) slot = this.#takeSlot(hold);
+        return slot !== null;
       }, holdEnd - Date.now());
-      q.splice(q.indexOf(me), 1);
+      if (!me.out) q.splice(q.indexOf(me), 1);
     }
     if (!slot) return run();
     try {
       return await run();
     } finally {
-      this.#slots--;
+      this.#slots.delete(slot);
     }
   }
 

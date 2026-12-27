@@ -213,7 +213,7 @@ async function settledWithin(p: Promise<unknown>, ms: number): Promise<void> {
  * stub call), and hang if the starter ends first. The fetch publishes plain values (`set`), read here on the
  * waiter's own timers.
  */
-function until(done: () => boolean, ms: number): Promise<void> {
+export function until(done: () => boolean, ms: number): Promise<void> {
   const deadline = Date.now() + Math.max(0, ms);
   return new Promise<void>((resolve) => {
     const look = () => (done() || Date.now() >= deadline ? resolve() : void setTimeout(look, JOIN_POLL_MS));

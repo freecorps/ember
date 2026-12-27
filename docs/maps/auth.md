@@ -14,7 +14,7 @@ The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plai
 
 ## Verifying and refreshing a token
 
-- `verify-core.ts` and `verify.ts`; `remote.ts` for an app whose users are elsewhere (`remoteAuth`), with a brake per client address on tokens that the origin refuses in `refused-checks.ts` (#674, `test/refused-checks.test.ts`). `client-address.ts` has the rules of addresses.
+- `verify-core.ts` and `verify.ts`; `remote.ts` for an app whose users are elsewhere (`remoteAuth`), with a brake per client address on tokens that the origin refuses in `refused-checks.ts` (#674, `test/refused-checks.test.ts`). `client-address.ts` has the rules of addresses. What a request asks and others of the isolate wait for (keys, a session's lookup in `remote-session.ts`, the fetches and the line of `worker-path.ts`) is joined by the value it publishes, on the waiter's own timers (`until`), and counts as lost after a bound: a request that ended runs nothing any more.
 - **Refresh on the Worker** in `refresh/` ([auth-refresh.md](../design/auth-refresh.md), and [get-session-worker.md](../design/get-session-worker.md) for `/get-session`): the grant `grant.ts`, the invalidation feed `feed.ts`, the spill filter `spill.ts`, the colo tier `colo.ts`, the Worker's path `worker-path.ts`. `test/refresh-*.test.ts` and `test/node/refresh-*.test.ts`.
 - **Pre-warm** (#243): `minted.ts` (`ember.prewarm`, `tellMinted`) tells the runtime which tenant a new token is for (`test/prewarm.test.ts`).
 

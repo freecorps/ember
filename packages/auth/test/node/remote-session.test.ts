@@ -93,6 +93,22 @@ describe("session lookup: deadline and cache", () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
+  it("a lookup whose request ended does not hold the later calls of its session: one of them asks again", async () => {
+    let calls = 0;
+    const fetch = (async () => (++calls === 1 ? new Promise<Response>(() => undefined) : Response.json({ active: true }))) as unknown as typeof globalThis.fetch;
+    const s = createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 40 }, { fetch, env: () => ({}), log: () => {} });
+    // The request that asks first ends there: its deadline never fires, and nothing of it settles.
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementationOnce((() => 0) as unknown as typeof setTimeout);
+    void s.check(claims("s1"));
+    timers.mockRestore();
+    expect(await Promise.all([s.check(claims("s1")), s.check(claims("s1"))])).toEqual([true, true]);
+    expect(s.stats()).toMatchObject({ lookups: 2, failures: 0 });
+    // While one that is alive asks, the others take its answer, a failure too.
+    const down = createSessionCheck({ url: "https://origin.test/s", secret: "k" }, { fetch: (async () => new Response(null, { status: 500 })) as unknown as typeof globalThis.fetch, env: () => ({}), log: () => {} });
+    const codes = await Promise.all([1, 2, 3].map(() => down.check(claims("s1")).catch((e: { code: string }) => e.code)));
+    expect([codes, down.stats().lookups]).toEqual([["AuthUnavailable", "AuthUnavailable", "AuthUnavailable"], 1]);
+  });
+
   it("the cache stays bounded, evicting the oldest entry per insert; expired entries go when read", async () => {
     let t = 1_000_000;
     const answers = new Map<string, boolean>();
