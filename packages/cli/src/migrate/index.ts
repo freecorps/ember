@@ -252,11 +252,12 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const host = hostWith(new Map([...outside.texts].map(([f, text]) => [join(src, f), text])), compiler);
   const known = new Set(code);
   // (Only tests use them: test-files.ts converts these, and no rule for the app's code looks at them.)
-  const tests = testFiles(code, start, (from, spec) => {
+  const resolveCode = (from: string, spec: string): string | undefined => {
     const to = ts.resolveModuleName(spec, join(src, from), compiler, host).resolvedModule?.resolvedFileName;
     const f = to && posix(relative(src, to));
     return f && known.has(f) ? f : undefined;
-  });
+  };
+  const tests = testFiles(code, start, resolveCode);
   const own = [...code.filter((f) => !tests.has(f)), ...outside.copies.keys()];
   // (One of convex.config.ts, say: nothing is converted without it.)
   for (const [f, error] of left) if (!own.includes(f)) throw new FileError(new Map([[f, error]]));
@@ -288,6 +289,13 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const httpModule = code.filter((f) => /^http\.(ts|tsx|js|mjs)$/.test(f));
   const name = (file: string) => outside.copies.get(rel(file)) ?? rel(file);
   const a = new Analysis(program, new Set(abs.keys()), rel, name);
+  a.tests = {
+    files: [...tests].map((f) => ({ file: f, text: start(f) })),
+    resolve: (from, spec) => {
+      const f = resolveCode(from, spec);
+      return f === undefined ? undefined : join(src, f);
+    },
+  };
   // (One that is there already: the app was converted before, and its auth ported.)
   const ported = join(outDir, "auth.config.ts");
   if (outDir !== src && existsSync(ported)) a.replacedClaims = new Set(replacedClaims(readFileSync(ported, "utf8")));

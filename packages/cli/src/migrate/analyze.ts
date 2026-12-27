@@ -27,6 +27,8 @@ import { Total } from "./total.ts";
 import { inOrder } from "./type-order.ts";
 import type { State } from "./module-state.ts";
 import { Generators } from "./generators.ts";
+import { GivenQueries } from "./given-queries.ts";
+import type { Tests } from "./tested.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -506,6 +508,9 @@ export class Analysis {
   /** The claims of the user's row that the app's own `ember.claims` returns (identity.ts). */
   replacedClaims: ReadonlySet<string> = new Set();
 
+  /** What only tests use, which is not in the program (test-files.ts). */
+  tests: Tests | undefined;
+
   constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string, name = rel) {
     this.program = program;
     this.files = files;
@@ -734,6 +739,8 @@ export class Analysis {
   readonly started = new StartedCalls(this);
   /** Where the value of an `async function*` is read (generators.ts). */
   readonly generators = new Generators(this);
+  /** The parameters that are given a query (given-queries.ts). */
+  readonly givenQueries = new GivenQueries(this);
   readonly written = new WrittenTypes(this);
   /** The members that are given another function after their declaration (member-writes.ts). */
   private readonly memberWrites = new MemberWrites(this);
@@ -771,6 +778,9 @@ export class Analysis {
     let all = this.others.get(x);
     if (!all) this.others.set(x, (all = this.callers.records.calledAt(x)?.filter((g) => g !== f) ?? []));
     return all;
+  }
+  isOverloaded(fn: FnNode): boolean {
+    return this.overloads(fn).length > 0;
   }
   /** The other declarations of a function or a method in the same place: its overloads. */
   private overloads(fn: FnNode): FnNode[] {
@@ -1770,36 +1780,43 @@ export class Analysis {
       this.at = c.node;
       this.addNested(c);
     }
-    for (let grew = true; grew; ) {
-      grew = false;
-      const anyPure = [...this.candidates.values()].some((c) => c.pure);
-      for (const sf of sources) {
-        const visit = (n: ts.Node) => {
-          if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n)) {
-            // (One that something else may call stays as it is.)
-            const callee = this.callers.unseen(n) ? undefined : this.usesCandidate(n, (c) => (!c.mixed || !!c.mixed.caller) && !c.pure);
-            if (callee) {
-              if (!this.takesAction(n)) {
-                this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
+    const spread = (): void => {
+      for (let grew = true; grew; ) {
+        grew = false;
+        const anyPure = [...this.candidates.values()].some((c) => c.pure);
+        for (const sf of sources) {
+          const visit = (n: ts.Node) => {
+            if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n)) {
+              // (One that something else may call stays as it is.)
+              const callee = this.callers.unseen(n) ? undefined : this.usesCandidate(n, (c) => (!c.mixed || !!c.mixed.caller) && !c.pure);
+              if (callee) {
+                if (!this.takesAction(n)) {
+                  this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
+                  grew = true;
+                }
+              } else if (anyPure && (this.mayBePure(n) || this.mayPassOn(n)) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
+                const c = this.add(n, "query", "transitive", this.nameOf(n));
+                c.pure = true;
+                this.addNested(c);
                 grew = true;
               }
-            } else if (anyPure && (this.mayBePure(n) || this.mayPassOn(n)) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
-              const c = this.add(n, "query", "transitive", this.nameOf(n));
-              c.pure = true;
-              this.addNested(c);
-              grew = true;
             }
-          }
-          ts.forEachChild(n, visit);
-        };
-        this.at = sf;
-        visit(sf);
+            ts.forEachChild(n, visit);
+          };
+          this.at = sf;
+          visit(sf);
+        }
       }
-    }
-    for (const c of this.candidates.values()) {
-      this.at = c.node;
-      if (!c.parent) this.bindLocals(c.node);
-    }
+      for (const c of this.candidates.values()) {
+        this.at = c.node;
+        if (!c.parent) this.bindLocals(c.node);
+      }
+    };
+    spread();
+    // 5. Helpers that are given a query, and nothing of a ctx (`bounded(ctx.db.query("books"), 10)`).
+    const given = this.givenQueries.find(sources, (fn) => !this.insideAction(fn));
+    for (const fn of given) this.addNested(this.add(fn, "query", "helper", this.nameOf(fn)));
+    if (given.length) spread();
     this.caches.find(sources);
     this.at = undefined;
     this.settle();
@@ -3174,6 +3191,7 @@ export class Analysis {
     if (ts.isIdentifier(b)) {
       if (this.ctxPath(b)) return false; // a ctx path is a chain (isOpenQuery)
       const d = this.declOf(b);
+      if (d && ts.isParameter(d)) return !!this.givenQueries.argsOf(b)?.every((e) => this.isQueryValue(e, seen));
       if (!d || !ts.isVariableDeclaration(d)) return false;
       if (seen.has(d)) return true; // `q = q.filter(...)`: a query if every other assignment is one
       seen.add(d);
@@ -3705,6 +3723,15 @@ export class Analysis {
         const rs = this.returnsOf(fn);
         if (this.givesBack.has(fn)) this.unpromise(fn.type, e);
         else if (rs.length === 1) this.madeType(fn.type, rs[0], e);
+      }
+      for (const p of paramsOf(fn)) {
+        for (const t of this.givenQueries.promisesOf(p)) this.unpromise(t, e);
+        const over = this.givenQueries.iterableOf(p);
+        if (!over) continue;
+        const isOne = !(ts.isUnionTypeNode(over.item) || ts.isIntersectionTypeNode(over.item) || ts.isFunctionTypeNode(over.item) || ts.isConditionalTypeNode(over.item) || ts.isTypeOperatorNode(over.item));
+        e.replace(over.type.getStart(sf), over.item.getStart(sf), `{ collect(): ${isOne ? "" : "("}`);
+        e.replace(over.item.end, over.type.end, `${isOne ? "" : ")"}[] }`);
+        count("AsyncIterable<T> of a query → { collect(): T[] }");
       }
       for (const p of c.callbacks ?? []) if (promiseFn(p.type)) this.unpromise(promiseFn(p.type)!.type, e);
       const checked: ts.Node[] = [];
@@ -4314,8 +4341,8 @@ export class Analysis {
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
           const sites = new Set(t.refs.map((r) => `${this.name(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
           this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} ${c.callbacks ? `runs a function it is given (\`${norm(c.mixed!.param, 60)}\`), synchronous in some calls and not in others` : `takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`)`}`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); ${c.callbacks ? "the other calls" : "actions"} keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
-        } else if (c.pure && this.converts(c) && !c.parent) {
-          this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (${c.callbacks ? "every call hands it functions that are" : "its WebCrypto calls have synchronous forms, or it awaits only functions that do"}): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
+        } else if ((c.pure || this.givenQueries.isGiven(c.node)) && this.converts(c) && !c.parent) {
+          this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (${!c.pure ? "every call gives it a query" : c.callbacks ? "every call hands it functions that are" : "its WebCrypto calls have synchronous forms, or it awaits only functions that do"}): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
         }
         continue;
       }

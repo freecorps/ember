@@ -2813,6 +2813,9 @@ export class Held {
       // (A loop runs the steps of the generator that it reads.)
       const loop = ts.isForOfStatement(y) || (ts.isYieldExpression(y) && y.asteriskToken) ? y.expression : undefined;
       for (const c of loop && !this.a.generators.isCall(skipOuter(loop)) ? this.a.generators.given(loop).calls : []) merge(effects, this.direct(c, (f) => void runs.add(f)));
+      const queries = ts.isForOfStatement(y) ? this.a.givenQueries.readBy(y) : undefined;
+      if (queries === "unknown") effects.reads.add("*");
+      else queries?.forEach((e) => runs.add(e));
       ts.forEachChild(y, visit);
     };
     visit(n);
@@ -2913,6 +2916,11 @@ export class Held {
         else if (x !== "auth" && x !== "meta") return everything();
         return out;
       }
+      // (`q.take(n)`: it reads what is asked where `q` is made, or what each call gives it.)
+      const queries = this.a.givenQueries.readBy(n);
+      if (queries === "unknown") out.reads.add("*");
+      else queries?.forEach(follow);
+      if (queries === "unknown" || queries?.size) return out;
       const component = this.a.components.touches(n);
       if (component) {
         if (component.what === "*") return everything();
