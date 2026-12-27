@@ -517,6 +517,18 @@ describe("cd under the JWE strategy, chunked (review round 1)", () => {
     expect(d.user.image).toContain("bbbb");
     expect((await grantOf(w, r))!.cd).toBe(await hash16(JSON.stringify([d.session, d.user, d.version ?? "1"])));
   });
+
+  it("an endpoint that only read the session writes none that the request carried, in one cookie or in several", async () => {
+    feedSwitch.variant = "jwe";
+    const w = await world();
+    const written = async () => (await w.c.req("/api/auth/list-sessions")).headers.getSetCookie().filter((c) => c.startsWith("acme.session_data"));
+    expect(w.c.jar.has("acme.session_data")).toBe(true);
+    expect(await written()).toEqual([]);
+    await sql(w.stub, `UPDATE "user" SET "image" = ? WHERE id = ?`, `https://img.example/${"b".repeat(6000)}`, w.session.userId);
+    expect((await written()).length).toBeGreaterThan(1); // (another content; in the client's jar from here on)
+    expect(w.c.jar.has("acme.session_data.0")).toBe(true);
+    expect(await written()).toEqual([]);
+  });
 });
 
 describe("the capture binds the outer request's session (review round 1)", () => {

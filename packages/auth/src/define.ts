@@ -246,6 +246,7 @@ function defineAuthValue<const O extends DefineAuthInput>(options: O): EmberAuth
     }
   }
   assertEmberExtras((options as { ember?: unknown }).ember);
+  assertCookieNames(options);
   // In mode "worker", a `session.cookieCache.version` Better Auth would read as "1" is refused (it folds into `cv`).
   const refresh = refreshOptionsOf((options as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "defineAuth");
   if (refresh?.mode === "worker") claimsVersionOf(refresh.claimsVersion, options, "defineAuth");
@@ -256,6 +257,21 @@ function defineAuthValue<const O extends DefineAuthInput>(options: O): EmberAuth
   }
   if (((options as { ember?: { shards?: number } }).ember?.shards ?? 1) > 1) assertShardable(options);
   return Object.freeze({ ...options, __emberAuth: true as const }) as unknown as EmberAuthConfig<O & BetterAuthOptions, ClaimsOfOptions<O>>;
+}
+
+/**
+ * A `session_token` cookie named as the cookie cache or one of its chunks (`<session_data>.<number>`) is not told from them:
+ * Better Auth expires it with them and reads it as one of them. The project's name, which the default `session_data` begins
+ * with, is not known here, so any name of that form counts.
+ */
+function assertCookieNames(options: DefineAuthInput): void {
+  if (options.session?.cookieCache?.enabled === false) return;
+  const { session_token: token, session_data: data } = options.advanced?.cookies ?? {};
+  if (typeof token?.name !== "string") return;
+  const name = token.name;
+  const chunk = /^\s*[+-]?\d/.test(name.slice(name.lastIndexOf(".") + 1)) || name.endsWith(".");
+  const clash = data?.name ? name === data.name || (chunk && name.startsWith(`${data.name}.`)) : name.endsWith(".session_data") || (chunk && name.includes(".session_data."));
+  if (clash) throw new Error(`defineAuth: advanced.cookies.session_token.name "${name}" is also the name of ${chunk ? "a part of " : ""}the session_data cookie (${data?.name ? `"${data.name}"` : `"<project>.session_data"`}, whose parts are "….0", "….1"): the two would overwrite each other. Choose a name that does not continue it with a number, like "app.token"`);
 }
 
 /** Checks the parts of the `ember` block that are plain data (embedded in the Worker entry, read at codegen). */

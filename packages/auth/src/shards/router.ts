@@ -1861,6 +1861,17 @@ export function createRouter(h: RouterHost) {
       if (r) r.memo ??= new Map();
       return recording.run(true, fn);
     },
+    /**
+     * Runs `fn`, a read that the running request can do without, for `ms` at most: what fails in it is this call's rejection
+     * and not the request's failure, which would replace the answer. Nothing that it read is kept for the request either: a
+     * slow step may come first (a provider's answer, a hook of the app's), and a revocation meanwhile must be seen.
+     */
+    async aside<R>(fn: () => Promise<R>, ms: number): Promise<R> {
+      const out = await within(inRequest(fn), ms);
+      if ("error" in out) throw out.error;
+      if (out.failure) throw out.failure; // (Better Auth may have made an answer of it)
+      return out.value;
+    },
     /** The active organization the running request's session update set (null: cleared; undefined: none, #217 c5b3). */
     activeSet: (): string | null | undefined => getRequest()?.active,
     /** Whether a transaction of this shard is open in this context (the no-RPC-in-transaction assertion, §4.2). */

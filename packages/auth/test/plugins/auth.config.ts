@@ -3,7 +3,7 @@
  * sso (OIDC + SAML), scim, oauthProvider (the project as an OAuth 2.1 / OIDC provider), stripe and expo, plus magic
  * links (the expo deep-link case); and the first-party plugins of `better-auth/plugins`: anonymous, admin,
  * multiSession, genericOAuth, oneTimeToken, customSession, lastLoginMethod, haveIBeenPwned, deviceAuthorization,
- * openAPI, oneTap and siwe. One Better Auth instance holds them all, as one app would. External parties are fakes in
+ * openAPI, oneTap, siwe, emailOTP and twoFactor. One Better Auth instance holds them all, as one app would. External parties are fakes in
  * this isolate (`fakes.ts`).
  */
 import { apiKey } from "@better-auth/api-key";
@@ -20,6 +20,7 @@ import {
   anonymous,
   customSession,
   deviceAuthorization,
+  emailOTP,
   genericOAuth,
   haveIBeenPwned,
   lastLoginMethod,
@@ -30,6 +31,7 @@ import {
   openAPI,
   organization,
   siwe,
+  twoFactor,
 } from "better-auth/plugins";
 import Stripe from "stripe";
 import { defineAuth } from "../../src/index.ts";
@@ -42,6 +44,9 @@ export const PRICE_PRO = "price_pro_monthly";
 
 /** Captured magic links (same isolate as the tests). */
 export const magicLinks: { email: string; url: string; token: string }[] = [];
+
+/** Captured one-time codes, by address. */
+export const otps = new Map<string, string>();
 
 /** genericOAuth: the app's clients at the fake IdP (`worker.ts` registers them there). */
 export const GENERIC_OIDC = { providerId: "acme", clientId: "acme-oidc-client", clientSecret: "acme-oidc-secret" };
@@ -72,6 +77,12 @@ export const ember = {
    * `getSessionFromCtx(ctx)` and Better Auth's defaults, cookie cache included). Counts the reads that found one.
    */
   readSession: false,
+  /** Told of every endpoint that ran, over HTTP or by a server-side call, and of the session it had (`ended-session.test.ts`). */
+  seen: undefined as ((path: string, session: unknown) => void) | undefined,
+  /** The app's `hooks.before`, for what a test does in it. */
+  before: undefined as ((ctx: { path: string; headers?: Headers | undefined }) => Promise<void>) | undefined,
+  /** On: the app's `hooks.after` asks for the caller's session, as a hook that logs who did what would. */
+  readAfter: false,
   sessionReads: 0,
   /** `ember.claims`' `tier` of a user, and the error it throws while set (#651, `claims.test.ts`). */
   tiers: new Map<string, string>(),
@@ -93,6 +104,9 @@ type Db = {
 export default defineAuth((env) => ({
   appName: "ember-plugins-test",
   emailAndPassword: { enabled: true },
+  // (On so that their endpoints get as far as the session, for `ended-session.test.ts`.)
+  user: { deleteUser: { enabled: true } },
+  emailVerification: { sendVerificationEmail: async () => {} },
   rateLimit: { enabled: false },
   logger: {
     log: (level, message, ...args) => {
@@ -133,8 +147,11 @@ export default defineAuth((env) => ({
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
       if (ember.readSession && (await getSessionFromCtx(ctx))) ember.sessionReads++;
+      await ember.before?.(ctx);
     }),
     after: createAuthMiddleware(async (ctx) => {
+      ember.seen?.(ctx.path, ctx.context.session);
+      if (ember.readAfter) await getSessionFromCtx(ctx);
       if (!ctx.path?.startsWith("/scim/v2/Users") || ember.deprovisioned.length === 0) return;
       for (const subject of ember.deprovisioned.splice(0)) await ember.revoke?.({ subject });
     }),
@@ -186,7 +203,7 @@ export default defineAuth((env) => ({
         },
       },
     }) as unknown as BetterAuthPlugin,
-    oauthProvider({ loginPage: "/sign-in", consentPage: "/consent", allowDynamicClientRegistration: false }),
+    oauthProvider({ loginPage: "/sign-in", consentPage: "/consent", allowDynamicClientRegistration: true }),
     stripe({
       stripeClient,
       stripeWebhookSecret: String(env.STRIPE_WEBHOOK_SECRET ?? "whsec_test_ember_plugins"),
@@ -227,6 +244,12 @@ export default defineAuth((env) => ({
     haveIBeenPwned(),
     deviceAuthorization({ validateClient: (clientId) => clientId === DEVICE_CLIENT, interval: "1s", expiresIn: "5m" }),
     openAPI(),
+    emailOTP({
+      async sendVerificationOTP({ email, otp }) {
+        otps.set(email, otp);
+      },
+    }),
+    twoFactor({ otpOptions: { sendOTP: () => {} } }),
     oneTap({ clientId: GOOGLE_CLIENT_ID }),
     siwe({
       domain: SIWE_DOMAIN,

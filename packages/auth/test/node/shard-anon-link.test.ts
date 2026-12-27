@@ -163,7 +163,8 @@ describe("#412: the anonymous plugin's delete-on-link off the anonymous user's h
     expect(w.rows()).toEqual({ anonUser: 0, anonSessions: 0, anonMembers: 0, realUsers: 1, realSessions: 1 });
     w.c.fault = () => undefined;
     from = w.c.log.length;
-    // The browser's cookie cache still names the anonymous user: one more served delete, which finds nothing.
+    // The browser's cookie cache still names the anonymous user (the Auth DO empties it, `withoutCachedSession`; the requests
+    // here go to Better Auth as they come): one more served delete, which finds nothing.
     const again = await w.send(B, w.anon, "POST", "/sign-in/email", { email: "real@example.com", password: PASSWORD });
     expect([again.status, again.cookies.length > 0]).toEqual([200, true]);
     expect(w.served(from)).toEqual([`${B}>${A}:ok`]);

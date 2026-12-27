@@ -11,7 +11,7 @@ import { sameStaticSettings } from "../../src/settings.ts";
 import { authTokenNotes, codegenOptions } from "../../src/codegen.ts";
 import { schemaDDL } from "../../src/ddl.ts";
 import { resolveAuthConfig } from "../../src/define.ts";
-import { resolveAuthOptions, strictSessionRequest } from "../../src/options.ts";
+import { resolveAuthOptions, sessionFromRow, strictSessionRequest, withoutCachedSession, signsIn, withoutSession } from "../../src/options.ts";
 
 const secretPlugin = { id: "vault", schema: { user: { fields: { vaultSecret: { type: "string", required: false } } } } } as unknown as BetterAuthPlugin;
 const bad = (ember: unknown) => () => defineAuth({ emailAndPassword: { enabled: true }, ember: ember as never });
@@ -165,6 +165,64 @@ describe("strictSessionRequest", () => {
     expect(flag("/token/")).toBe("true");
     expect(flag("/get-session/")).toBe("true");
     expect(flag("/sign-in/email")).toBeNull();
+  });
+});
+
+describe("withoutCachedSession, sessionFromRow", () => {
+  const TOKEN = "p.session_token";
+  const emptied = (cookie: string, name = "p.session_data", token = TOKEN) => withoutCachedSession(new Headers({ cookie }), name, token).get("cookie");
+  it("empties the cookie cache and its chunks, secure or not, and leaves every other cookie as it is", () => {
+    expect(emptied("p.session_token=t.s; p.session_data=v; theme=dark")).toBe("p.session_token=t.s; p.session_data=; theme=dark");
+    expect(emptied("p.session_data.0=a;p.session_data.1=b=c")).toBe("p.session_data.0=;p.session_data.1=");
+    for (const name of ["p.session_data", "__Secure-p.session_data"]) expect(emptied("__Secure-p.session_data=v; p.session_data=w; __Secure-p.session_data.12=x", name)).toBe("__Secure-p.session_data=; p.session_data=; __Secure-p.session_data.12=");
+    // Twice the same name, spaces around it, and chunk numbers that only a loose reader takes.
+    expect(emptied("p.session_data=v;  p.session_data =w; p.session_data.0x=y; p.session_data.a.1=z")).toBe("p.session_data=;  p.session_data =; p.session_data.0x=; p.session_data.a.1=");
+    const others = "xp.session_data=v; p.session_data2=w; p.session_data-0=x; q=p.session_data; p.session_token=t";
+    expect(emptied(others)).toBe(others);
+    expect(emptied("mine=v; p.session_data=w", "mine")).toBe("mine=; p.session_data=w");
+  });
+  it("a route that may sign in, and a request without the session it names", () => {
+    const signs = (path: string) => signsIn(new URL(`https://a.test${path}`), "/api/auth");
+    for (const p of ["/sign-in/email", "/sign-up/email", "/callback/google", "/verify-email", "/two-factor/verify-totp", "/sso/callback/acme", "/multi-session/set-active", "/passkey/verify-registration"]) expect([p, signs(`/api/auth${p}`)]).toEqual([p, true]);
+    for (const p of ["/api/auth/list-sessions", "/api/auth/token", "/api/auth/sign-out", "/api/auth/two-factor/enable", "/other/sign-in/email"]) expect([p, signs(p)]).toEqual([p, false]);
+    const sent = new Headers({ cookie: `a=1; ${TOKEN}=t.s; ${TOKEN}_multi-x=t.s`, authorization: "Bearer t.s", origin: "https://a.test" });
+    const left = { cookie: `a=1; ${TOKEN}=; ${TOKEN}_multi-x=t.s`, origin: "https://a.test" };
+    expect(Object.fromEntries(withoutSession(sent, TOKEN, true))).toEqual(left);
+    expect(Object.fromEntries(withoutSession(sent, TOKEN, false))).toEqual({ ...left, authorization: "Bearer t.s" });
+  });
+  it("names of the app's own that begin as the cache's do: only a chunk's is emptied, and never the session's token", () => {
+    expect(emptied("app=v; app.0=w; app.sid=t.s; app.theme=dark", "app", "app.sid")).toBe("app=; app.0=; app.sid=t.s; app.theme=dark");
+    // A token named as a chunk: the first is the one Better Auth takes; another one of that name could only be a cache.
+    expect(emptied("app.1=t.s; app.1=v; app.0=w", "app", "app.1")).toBe("app.1=t.s; app.1=; app.0=");
+    expect(emptied("__Secure-app.1=t.s; __Secure-app=v", "__Secure-app", "__Secure-app.1")).toBe("__Secure-app.1=t.s; __Secure-app=");
+  });
+  it("is the same object without a cache, and no reader of Better Auth's finds one in what it gives", async () => {
+    const { getCookieCache } = await import("better-auth/cookies");
+    const none = new Headers({ cookie: "p.session_token=t.s" });
+    expect(withoutCachedSession(none, "p.session_data", TOKEN)).toBe(none);
+    const once = withoutCachedSession(new Headers({ cookie: "p.session_data=v" }), "p.session_data", TOKEN);
+    expect(withoutCachedSession(once, "p.session_data", TOKEN)).toBe(once);
+    const secret = "s".repeat(32);
+    const config = { secret, cookiePrefix: "p", isSecure: false } as const;
+    const session = { session: { id: "i", token: "t", userId: "u", expiresAt: new Date(Date.now() + 60_000), createdAt: new Date(), updatedAt: new Date() }, user: { id: "u", email: "e@example.test", emailVerified: true, name: "n", createdAt: new Date(), updatedAt: new Date() }, updatedAt: Date.now(), version: "1" };
+    const { createHMAC } = await import("@better-auth/utils/hmac");
+    const expiresAt = Date.now() + 60_000;
+    const signature = await createHMAC("SHA-256", "base64urlnopad").sign(secret, JSON.stringify({ ...session, expiresAt }));
+    const value = Buffer.from(JSON.stringify({ session, expiresAt, signature })).toString("base64url");
+    const half = value.length >> 1;
+    for (const cookie of [`p.session_data=${value}`, `p.session_data.0=${value.slice(0, half)}; p.session_data.1=${value.slice(half)}`, `p.session_data.a.0x=${value}`]) {
+      const headers = new Headers({ cookie });
+      expect(await getCookieCache(headers, config), cookie.slice(0, 24)).toMatchObject({ session: { id: "i" } });
+      expect(await getCookieCache(withoutCachedSession(headers, "p.session_data", TOKEN), config)).toBeNull();
+    }
+  });
+  it("every request has an empty cache, one of a route that mints the flag too, and a second time changes nothing", async () => {
+    const of = (path: string) => sessionFromRow(new Request(`https://a.test/api/auth${path}`, { method: "POST", headers: { cookie: "p.session_data=v" }, body: "b" }), "/api/auth", "p.session_data", TOKEN);
+    const token = of("/token");
+    expect([token.url, token.headers.get("cookie")]).toEqual(["https://a.test/api/auth/token?disableCookieCache=true", "p.session_data="]);
+    expect(sessionFromRow(token, "/api/auth", "p.session_data", TOKEN)).toBe(token);
+    const other = of("/update-user");
+    expect([other.url, other.method, other.headers.get("cookie"), await other.text()]).toEqual(["https://a.test/api/auth/update-user", "POST", "p.session_data=", "b"]);
   });
 });
 
@@ -345,6 +403,18 @@ describe("genericOAuth: background discovery and a request's retry", () => {
       restore();
     }
   });
+});
+
+describe("the name of the session's cookie", () => {
+  const cookies = (session_token: string, session_data?: string, enabled?: boolean) => () =>
+    defineAuth({ advanced: { cookies: { session_token: { name: session_token }, ...(session_data ? { session_data: { name: session_data } } : {}) } }, ...(enabled === undefined ? {} : { session: { cookieCache: { enabled } } }) });
+  it.each([["app", "app"], ["app.0", "app"], ["app.1", "app"], ["app.x.2", "app"], ["shop.session_data", undefined], ["shop.session_data.1", undefined]])("defineAuth refuses %s beside %s: the cache's, or a part of it", (token, data) => {
+    expect(cookies(token, data)).toThrow(/advanced\.cookies\.session_token\.name ".+" is also the name of (a part of )?the session_data cookie/);
+  });
+  it.each([["app.sid", "app"], ["app1", "app"], ["app.1", "other"], ["sid", undefined], ["shop.1", undefined]])("%s beside %s is fine", (token, data) => {
+    expect(cookies(token, data)).not.toThrow();
+  });
+  it("without a cookie cache there is nothing to clash with", () => expect(cookies("app.1", "app", false)).not.toThrow());
 });
 
 describe("genericOAuth: one instance per config", () => {

@@ -188,7 +188,7 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     });
   });
 
-  it("a stale cookie cache is not read when the query disables it: the organization is the row's", async () => {
+  it("a stale cookie cache is not read: the organization is the row's", async () => {
     const [t, before] = [await world(N === 1 ? 0 : 3), await w.tenant(2, 2)];
     const session = await w.session(t.owner, before.id);
     const token = (await w.on(w.at(t.owner), `SELECT "token" FROM "session" WHERE "id" = ?`, session))[0]!.token as string;
@@ -198,11 +198,8 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     const cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]!).join("; ");
     expect(cookie).toContain("session_data=");
     await w.on(w.at(t.owner), `UPDATE "session" SET "activeOrganizationId" = ? WHERE "id" = ?`, t.id, session);
-    const remove = (query?: Data) => auth.api("removeMember", { body: { memberIdOrEmail: t.email }, headers: [authorization, ["cookie", cookie]], ...(query ? { query } : {}) }, env as never);
-    // With the cache, Better Auth takes the organization it still names.
-    expect(await remove()).toMatchObject({ ok: false, error: { status: 400 } });
-    expect(await left(t)).toEqual([true, true, true]);
-    expect(await remove({ disableCookieCache: true })).toMatchObject({ ok: true, value: { member: { id: t.member } } });
+    // The cache still names the organization from before.
+    expect(await auth.api("removeMember", { body: { memberIdOrEmail: t.email }, headers: [authorization, ["cookie", cookie]] }, env as never)).toMatchObject({ ok: true, value: { member: { id: t.member } } });
     expect(await left(t)).toEqual([false, false, false]);
   });
 
