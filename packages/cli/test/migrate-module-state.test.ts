@@ -650,7 +650,7 @@ export const lentAll = mutation({ args: { id }, handler: async (ctx): Promise<un
     expect(out.endsWith("// the end\n\n// Every shard of the isolate shares these: a write to one throws.\nemberDeepFreeze({ A, B: [...B], C, D });\n")).toBe(true);
     expect(all.findings.filter((x) => x.code === "frozen-constant").map((x) => [x.severity, x.line, x.message.slice(0, 109)])).toEqual([["review", 5, "`A`, `B`, `C`, `D`: nothing is seen to write to them, and not every use of them can be followed (`[A, C, D]`,"]]);
     const again = migrateFiles({ "a.ts": out });
-    expect([again.outputs, again.findings.filter((x) => /state|frozen/.test(x.code))]).toEqual([{}, []]);
+    expect([Object.keys(again.outputs), again.findings.filter((x) => /state|frozen/.test(x.code))]).toEqual([["ember.config.ts"], []]);
   });
 
   it("the item is where it is declared, one for all its uses, and names the first that is not known", () => {

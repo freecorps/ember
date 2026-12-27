@@ -73,6 +73,8 @@ const storedFile = (storageId: string, sha256: string | null, contentType: strin
     return new Blob([o.bytes as Uint8Array<ArrayBuffer>]).stream();
   },
   arrayBuffer: async () => o.bytes.slice().buffer,
+  text: async () => new TextDecoder().decode(o.bytes),
+  blob: async () => new Blob([o.bytes as Uint8Array<ArrayBuffer>], { type: contentType ?? "" }),
 });
 
 /** `ctx.storage` of an action / HTTP action on `shard`. */

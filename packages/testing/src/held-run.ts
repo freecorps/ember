@@ -59,7 +59,7 @@ export const blobsOf = (get: ActionStorage["get"], getMetadata: MutationCtx["sto
   if (!file) return null;
   // (Stored without a type, it has none, as in convex-test; `StoredFile` says `application/octet-stream`.)
   const blob = new Blob([await file.arrayBuffer()], { type: getMetadata(id)?.contentType ?? "" });
-  return Object.assign(blob, { storageId: file.storageId, sha256: file.sha256, contentType: file.contentType, body: blob.stream() });
+  return Object.assign(blob, { storageId: file.storageId, sha256: file.sha256, contentType: file.contentType, body: blob.stream(), blob: async () => blob });
 };
 /** `run`: `t.run`'s callback. `mutation`, `query`: a function given to `t.mutation`, `t.query`, whose answer is encoded as theirs is. */
 export type HeldKind = "run" | "mutation" | "query";

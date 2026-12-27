@@ -252,8 +252,11 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const plan = name === undefined ? undefined : (table(name), plans.get(name));
     for (const [k, x] of Object.entries(value)) {
       if (k.startsWith("_")) {
-        if (current && (k === "_id" || k === "_creationTime") && (x === undefined || x === current[k])) continue;
-        if (!plan || !isE2eeSystemField(plan, k)) throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+        if (current && (k === "_id" || k === "_creationTime") && x === current[k]) continue;
+        if (!plan || !isE2eeSystemField(plan, k)) {
+          if (x === undefined) continue;
+          throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+        }
         if (current && k === E2EE_FIELD && x === undefined && isEncryptedDoc(current) && patching) {
           throw new EmberError("ValidationError", `e2ee: a patch cannot remove _e2ee from ${name} documents (use replace with the whole document in clear)`, { path: E2EE_FIELD });
         }

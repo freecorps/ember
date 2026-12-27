@@ -729,6 +729,8 @@ describe("the options, the routes and the triggers", () => {
     expect(messages[1]).toContain('"auth:member": authTrigger<"auth:member">(authTriggers.member)');
     expect(messages[2]).toContain("ember.replicate.events.session");
     expect(messages[3]).toContain("ember.replicate.subscription: true");
+    // Those that run in the organization's shard say who does not see what they write.
+    for (const [i, m] of messages.entries()) expect(m.includes("A converted function reads `global:main` unless it has a `shard`"), m).toBe(i === 1 || i === 3);
   });
 });
 

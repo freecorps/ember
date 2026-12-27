@@ -135,6 +135,18 @@ describe("runLocalMutation", () => {
     expect(write(mutation((ctx) => ctx.tokens.mint({ purpose: "p", ttlMs: 1 })))).toThrow(/ctx\.tokens\.mint.*not available/);
   });
 
+  it("a system field that is undefined is no field, as on the server", () => {
+    const r = overlayReader(EMPTY, schema);
+    const go = (f: (ctx: any) => unknown) => runLocalMutation(mutation(f), {}, { schema, reader: r }).value as any;
+    const NONE = { _id: undefined, _creationTime: undefined };
+    const id = go((ctx) => ctx.db.insert("users", { ...NONE, name: "Ada", email: "a@x.dev", admin: false }));
+    go((ctx) => ctx.db.patch(id, { ...NONE, name: "Bea" }));
+    expect(r.get("users", id)).toEqual({ _id: id, _creationTime: expect.any(Number), name: "Bea", email: "a@x.dev", admin: false });
+    go((ctx) => ctx.db.replace(id, { ...NONE, name: "Cid", email: "a@x.dev", admin: false }));
+    expect(r.get("users", id)).toMatchObject({ _id: id, name: "Cid" });
+    expect(() => go((ctx) => ctx.db.insert("users", { _id: null, name: "Ada", email: "a@x.dev", admin: false }))).toThrow("System field _id cannot be written");
+  });
+
   it("a handler that throws leaves the caller's overlay as it was", () => {
     const r = overlayReader(EMPTY, schema);
     expect(() =>

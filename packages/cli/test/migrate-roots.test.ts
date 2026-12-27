@@ -85,6 +85,7 @@ describe("ember migrate convex: the root-cause report", () => {
     // The findings themselves are the analyzer's: exactly these, without report fields; the report's copies add only
     // `blockers`.
     expect(r.findings.map((f) => `${f.file}:${f.line}:${f.severity}:${f.code}`)).toEqual([
+      "ember.config.ts:1:info:limits",
       "jobs.ts:9:manual:async-handler",
       "jobs.ts:11:review:async-callback",
       "jobs.ts:21:manual:async-handler",

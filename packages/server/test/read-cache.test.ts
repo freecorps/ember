@@ -38,6 +38,28 @@ function setup(functions: Record<string, unknown> = {}) {
   return { engine, run, selects, read };
 }
 
+// `{ ...row, _id: undefined }`: Convex leaves an `undefined` field out, whatever its name.
+test("a system field that is undefined is no field, in each write; any other value of one is refused", () => {
+  const { run, read } = setup();
+  const NONE = { _id: undefined, _creationTime: undefined, _other: undefined };
+  const first = run((ctx) => ctx.db.insert("counters", { name: "a", value: 1 })) as string;
+  const row = read("a");
+  const second = run((ctx) => ctx.db.insert("counters", { ...ctx.db.get(first), ...NONE, name: "b" })) as string;
+  expect(second).not.toBe(first);
+  expect(read("b")).toEqual({ _id: second, _creationTime: expect.any(Number), name: "b", value: 1 });
+  run((ctx) => ctx.db.patch(first, { ...NONE, value: 2 }));
+  expect(read("a")).toEqual({ ...row, value: 2 });
+  run((ctx) => ctx.db.replace(first, { ...NONE, name: "a", value: 3 }));
+  expect(read("a")).toEqual({ ...row, value: 3 });
+  for (const bad of [{ _id: "x" }, { _id: null }, { _creationTime: 1 }, { _other: 0 }, { _id: second }]) {
+    const message = `System field ${Object.keys(bad)[0]} cannot be written`;
+    expect(() => run((ctx) => ctx.db.insert("counters", { name: "c", value: 1, ...bad })), JSON.stringify(bad)).toThrow(message);
+    expect(() => run((ctx) => ctx.db.patch(first, bad)), JSON.stringify(bad)).toThrow(message);
+    expect(() => run((ctx) => ctx.db.replace(first, { name: "c", value: 1, ...bad })), JSON.stringify(bad)).toThrow(message);
+  }
+  expect(read("a")).toEqual({ ...row, value: 3 });
+});
+
 describe("mutation read cache", () => {
   test("query then patch reads the document once; increment reads it once", () => {
     const s = setup();

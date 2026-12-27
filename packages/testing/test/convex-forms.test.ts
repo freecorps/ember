@@ -5,16 +5,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   actionGeneric as action,
   anyApi,
+  DEFAULT_LIMITS,
+  defineApp,
   defineSchema,
   defineShard,
   defineTable,
   internalActionGeneric as internalAction,
   internalMutationGeneric as internalMutation,
+  MAX_LIMITS,
   mutationGeneric as mutation,
   queryGeneric as query,
   unsafeRef,
   v,
   type ApiFromModules,
+  type AppDefinition,
   type DataModelFromSchema,
 } from "@freecorps/ember-server";
 import { convexTest, defineTestApp, type ComponentRegistration, type ConvexTestOptions, type TestConvex, type TestConvexForDataModel, type TestConvexForDataModelAndIdentity, type TestConvexRoot } from "../src/convex-test.ts";
@@ -83,8 +87,72 @@ describe("convexTest({ schema, modules })", () => {
     await expect(t.run((ctx) => [1, 2].forEach((seats) => ctx.db.insert("classes", { name: "x", seats })))).rejects.toMatchObject({ code: "TooManyWrites" });
   });
 
-  it("transactionLimits of its own, no schema, no modules: an error that says what to do", async () => {
-    for (const transactionLimits of [{}, { bytesRead: 1024 }]) expect(() => convexTest({ schema, transactionLimits: transactionLimits as never })).toThrow(/transactionLimits with limits of its own is not supported.*limits: \{ rowsRead: 100 \}/);
+  describe("transactionLimits with values", () => {
+    const seed = (n: number) => (ctx: { db: { insert(table: "classes", doc: { name: string; seats: number }): unknown } }) => {
+      for (let seats = 0; seats < n; seats++) ctx.db.insert("classes", { name: `yoga ${seats}`, seats });
+    };
+
+    it("documentsRead, bytesRead and bytesWritten are the app's limits: for the error, and for what is left", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      using t = convexTest({ schema, modules: { gym }, transactionLimits: { documentsRead: 10.5, bytesRead: 5000, bytesWritten: 4000 } });
+      await t.run(seed(10));
+      const left = await t.run((ctx) => {
+        ctx.db.query("classes").take(3);
+        const { documentsRead, bytesRead, bytesWritten } = ctx.meta.getTransactionMetrics();
+        return [documentsRead, bytesRead.used + bytesRead.remaining, bytesWritten];
+      });
+      expect(left).toEqual([{ used: 3, remaining: 7 }, 5000, { used: 0, remaining: 4000 }]);
+      expect(await t.query(api.gym.names, {})).toHaveLength(10);
+      await t.run(seed(1));
+      await expect(t.query(api.gym.names, {})).rejects.toMatchObject({ code: "TooManyDocumentsRead" });
+      await expect(t.run((ctx) => ctx.db.insert("classes", { name: "x".repeat(4001), seats: 1 }))).rejects.toMatchObject({ code: "TooManyBytesWritten" });
+      await t.run((ctx) => ctx.db.insert("classes", { name: "x".repeat(3000), seats: 100 }));
+      await t.run((ctx) => ctx.db.insert("classes", { name: "x".repeat(3000), seats: 101 }));
+      await expect(t.run((ctx) => ctx.db.query("classes").order("desc").take(2))).rejects.toMatchObject({ code: "TooManyBytesRead" });
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("the limit of documents is not hidden by that of SQLite rows, and `limits` goes before both", async () => {
+      const metrics = async (transactionLimits: object, limits?: object, app?: AppDefinition) => {
+        using t = convexTest({ schema, transactionLimits, ...(limits ? { limits } : {}), ...(app ? { app } : {}) });
+        return await t.run((ctx) => {
+          const m = ctx.meta.getTransactionMetrics();
+          return [m.documentsRead.remaining, m.rowsRead.remaining, m.rowsWritten.remaining];
+        });
+      };
+      expect(await metrics({ documentsRead: 100 })).toEqual([100, DEFAULT_LIMITS.rowsRead, DEFAULT_LIMITS.rowsWritten]);
+      expect(await metrics({ documentsRead: 32_000 })).toEqual([32_000, 128_000, DEFAULT_LIMITS.rowsWritten]);
+      expect(await metrics({ documentsRead: 100 }, undefined, defineApp({ limits: { rowsRead: 150, rowsWritten: 7 } }))).toEqual([100, 400, 7]);
+      expect(await metrics({ documentsRead: 100, rowsRead: 150 })).toEqual([100, 150, DEFAULT_LIMITS.rowsWritten]);
+      expect(await metrics({ documentsRead: 100 }, { documentsRead: 50, rowsRead: 60, rowsWritten: undefined })).toEqual([50, 60, DEFAULT_LIMITS.rowsWritten]);
+      // More than Ember can give: what it can.
+      for (const most of [MAX_LIMITS.documentsRead + 1, Infinity]) expect(await metrics({ documentsRead: most, rowsWritten: most })).toEqual([MAX_LIMITS.documentsRead, MAX_LIMITS.rowsRead, MAX_LIMITS.rowsWritten]);
+      expect(await metrics({})).toEqual([DEFAULT_LIMITS.documentsRead, DEFAULT_LIMITS.rowsRead, DEFAULT_LIMITS.rowsWritten]);
+    });
+
+    it("what Ember has no limit of checks nothing, and one warning names it", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      using t = convexTest({ schema, modules: { gym }, transactionLimits: { databaseQueries: 1, documentsWritten: 2, functionsScheduled: 1, scheduledFunctionArgsBytes: 1, documentsRead: 100 } });
+      await t.run(seed(5));
+      expect(await t.query(api.gym.names, {})).toHaveLength(5);
+      const left = await t.run((ctx) => {
+        const m = ctx.meta.getTransactionMetrics();
+        return [m.databaseQueries, m.documentsWritten, m.functionsScheduled, m.scheduledFunctionArgsBytes].map((x) => x.remaining === Infinity);
+      });
+      expect(left).toEqual([true, true, true, true]);
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(/transactionLimits\.databaseQueries, \.documentsWritten, \.functionsScheduled, \.scheduledFunctionArgsBytes check nothing/)]]);
+      using _ = convexTest({ schema, transactionLimits: { filesRead: 1, databaseQueries: undefined } as never });
+      expect(warn.mock.calls.slice(1)).toEqual([[expect.stringMatching(/transactionLimits\.filesRead checks nothing/)]]);
+    });
+
+    it("another name, or what is no number of 1 or more, is an error", () => {
+      for (const [given, says] of [[{ documentRead: 1 }, /unknown transactionLimits\.documentRead \(known: .*documentsRead/], [{ bytesRead: 0 }, /bytesRead must be a number of 1 or more/], [{ bytesRead: NaN }, /1 or more/], [{ bytesRead: "9" }, /1 or more/], ["yes", /a boolean or an object/], [[1], /a boolean or an object/]] as const) {
+        expect(() => convexTest({ schema, transactionLimits: given as never }), String(says)).toThrow(says);
+      }
+    });
+  });
+
+  it("no schema, no modules: an error that says what to do", async () => {
     for (const none of [() => convexTest(undefined as never), () => convexTest({ modules: { gym } } as never)]) expect(none).toThrow(/no schema.*ember\/schema\.ts/);
     using t = convexTest(schema);
     for (const call of [t.query(api.gym.names, {}), t.mutation(api.gym.add, { name: "x" }), t.action(api.gym.system, {})]) await expect(call).rejects.toThrow(/given no modules.*import\.meta\.glob/);

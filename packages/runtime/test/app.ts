@@ -535,11 +535,14 @@ const files = {
       const again = await ctx.storage.store(new TextEncoder().encode(text), { contentType: "image/png" });
       const back = await ctx.storage.get(id);
       const body = back ? new TextDecoder().decode(await back.arrayBuffer()) : null;
+      const blob = await (await ctx.storage.get(id))!.blob();
+      const read = [await (await ctx.storage.get(id))!.text(), blob instanceof Blob, blob.type, blob.size, await blob.slice(3).text()];
+      const typeless = (await (await ctx.storage.get(await ctx.storage.store("no type")))!.blob()).type;
       const thumb = await ctx.images.thumbnail(id, { width: 64 });
       const thumbMeta = await ctx.storage.getMetadata(thumb);
       const info = await ctx.images.info(id);
       const url = await ctx.storage.getUrl(id);
-      return { id, again, body, thumb, thumbMeta, info, url };
+      return { id, again, body, read, typeless, thumb, thumbMeta, info, url };
     },
   }),
 };

@@ -12,7 +12,7 @@ it.each(Object.entries(CASES))("the codemod changes nothing when it runs again o
     const source = cased(fnOf("f0", c));
     const first = migrateFiles({ "b.ts": source, ...STATE });
     const again = migrateFiles({ "b.ts": first.outputs["b.ts"] ?? source, ...STATE });
-    if (Object.keys(again.outputs).length) left.push(n);
+    if (Object.keys(again.outputs).some((f) => f !== "ember.config.ts")) left.push(n);
   }
   expect(left).toEqual([]);
 }, 240_000);

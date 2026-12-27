@@ -102,6 +102,9 @@ it("what t.run and a function given in the call answer has none either, and an e
   const row = () => ({ name: "tea", closedAt: undefined });
   for (const answer of [await t.run(row), await t.query(row), await t.mutation(row), await t.action(row)]) expect(answer).toStrictEqual({ name: "tea" });
   await expect(t.run(() => { throw new AppError("Forbidden", "no", { code: "FORBIDDEN" }); })).rejects.toThrow('{"code":"FORBIDDEN"}');
+  await expect(t.run(() => { throw new AppError("Forbidden", "no", { at: undefined, n: 5n }); })).rejects.toThrow('{"at":"undefined","n":"5n"}');
+  const long = await t.run(() => { throw new AppError("Forbidden", "no", { all: "x".repeat(17_000) }); }).then(() => "", (e: Error) => e.message);
+  expect([long.length, long.slice(0, 10), long.slice(-16)]).toEqual([16_384, '{"all":"xx', "xx[...truncated]"]);
   await expect(t.run(() => { throw new AppError("Gone", "it is gone", undefined); })).rejects.toThrow("it is gone");
 });
 
