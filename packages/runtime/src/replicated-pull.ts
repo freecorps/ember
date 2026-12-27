@@ -149,7 +149,7 @@ async function joined<T>(s: Shared<T>): Promise<T | typeof LOST> {
   try {
     return await Promise.race([s.p, new Promise<typeof LOST>((r) => (timer = setTimeout(() => r(LOST), Math.max(0, s.lostAt - Date.now()))))]);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
