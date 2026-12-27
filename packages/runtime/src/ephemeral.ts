@@ -48,6 +48,8 @@ export interface EphemeralHost {
   send(ws: WebSocket, frame: string): void;
   /** The socket's access expired or was revoked (told `authExpired` once, as on a patch). */
   blocked(sid: string): boolean;
+  /** `blocked`, for a frame that the socket sent: by what was decided as the frame's turn came (`Shard.frameRefused`), not by the clock again. */
+  refused(sid: string): boolean;
   /** Closes the socket and forgets it: its channels included (the shard's close drops it here, as any close does). */
   close(ws: WebSocket, code: number, reason: string): void;
   /** Last auto-response (`ping` → `pong`) of the socket, ms since epoch (0: none). */
@@ -220,7 +222,7 @@ export class EphemeralChannels {
       this.left(ws, name, code, message, ref);
     };
     if (!CHANNEL_NAME.test(name)) return refuse("bad_channel", "channel names are 1 to 128 of A-Z a-z 0-9 _ . : @ / -");
-    if (this.host.blocked(sid)) return refuse("auth_expired", 'the token expired; send {t:"auth"} with a fresh one');
+    if (this.host.refused(sid)) return refuse("auth_expired", 'the token expired; send {t:"auth"} with a fresh one');
     const match = matchChannel(this.host.channels(), name);
     if (!match || !authorizeChannel(match.def, att.identity, { name, param: match.param, shard: this.host.shard() })) {
       // Not (or no longer) allowed: out.
@@ -276,7 +278,7 @@ export class EphemeralChannels {
     if (!att?.eph) return this.error(ws, name, "bad_frame", "channels need feature ephemeral", ref);
     const member = this.rooms.get(name)?.get(sid);
     if (!member) return this.error(ws, name, "not_joined", `join ${name} before publishing to it`, ref);
-    if (this.host.blocked(sid)) return this.error(ws, name, "auth_expired", 'the token expired; send {t:"auth"} with a fresh one', ref);
+    if (this.host.refused(sid)) return this.error(ws, name, "auth_expired", 'the token expired; send {t:"auth"} with a fresh one', ref);
     const json = stringify(data);
     if (json.length > EPHEMERAL_MAX_PAYLOAD_CHARS) return this.error(ws, name, "too_large", `a message is at most ${EPHEMERAL_MAX_PAYLOAD_CHARS} chars of JSON`, ref);
     const match = matchChannel(this.host.channels(), name);

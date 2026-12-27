@@ -1270,6 +1270,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     },
     send: (ws, frame) => this.send(ws, frame),
     blocked: (sid) => this.expiredSocket(sid),
+    refused: (sid) => {
+      const att = this.attachments.get(sid);
+      if (!att || !this.frameRefused(att)) return false;
+      this.expiredSocket(sid); // (tells the client, once)
+      return true;
+    },
     close: (ws, code, reason) => {
       const sid = this.attachmentOf(ws)?.sid;
       this.closeNow(ws, code, reason);
@@ -8339,6 +8345,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /**
+   * Whether a frame of a socket that has `att` now is refused, once its turn came (`handleOne`). The end of an identity that the
+   * shard renews itself is not asked for here: the loop in `handleOne` did, and let the frame through because it had not come. Read
+   * again, a clock that moved in between (it does in local workerd, also without I/O) would refuse a frame of a session with which
+   * nothing is wrong, and tell its client `authExpired`. A revocation counts until the last moment.
+   */
+  private frameRefused(att: Attachment): boolean {
+    return (att.renew === undefined && isExpired(att.identity)) || this.isRevoked(att.identity);
+  }
+
   private async handleOne(ws: WebSocket, msg: ClientMessage): Promise<void> {
     // Before a message that may await (token checks): other events can run meanwhile and read the attachment.
     if (msg.t === "hello" || msg.t === "auth" || msg.t === "mut") this.flushSubs(ws);
@@ -8350,7 +8366,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.send(ws, { t: "err", code: "no_hello", message: "send hello first" });
       return;
     }
-    // An identity that the shard renews itself: the frame runs under the renewed one, in its place.
+    // An identity that the shard renews itself: the frame runs under the renewed one, in its place. Whether it ended is decided
+    // here, once for the frame (`frameRefused`).
     if (att.renew !== undefined && (msg.t === "sub" || msg.t === "mut" || msg.t === "q" || msg.t === "join" || msg.t === "pub")) {
       if (att.token) this.tokenChecks.used(att.token);
       while (att.renew !== undefined && isExpired(att.identity) && !this.isRevoked(att.identity)) {
@@ -8360,9 +8377,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         att = this.attachmentOf(ws);
       }
       this.renewEarly(ws, att);
+      // As it is now: a revocation in this turn took `renew` out of it, whether or not it is remembered (`revokeSockets`).
+      att = this.attachments.get(att.sid) ?? att;
     }
     // An expired (or revoked) token never runs anything anonymously: the frame is refused until the client sends `auth`.
-    if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && (isExpired(att.identity) || this.isRevoked(att.identity))) {
+    if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && this.frameRefused(att)) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
       this.send(ws, this.authExpiredFrame(att.identity));
       if (msg.t === "mut") this.send(ws, { t: "mres", mid: msg.mid, ok: false, error });
