@@ -17,6 +17,7 @@ import { type Analysis, type FnNode, inType, isAsync, isFnNode, isGiven as isThe
 import { dbArgs, dbTables } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { claimOf } from "./claims.ts";
+import { GivenAway } from "./given-away.ts";
 import { Knots } from "./knots.ts";
 import { MixedIn } from "./mixed-in.ts";
 import { ChangedParts } from "./parts.ts";
@@ -82,6 +83,10 @@ export interface Touches {
   /** What is changed, and how: `add` (to a `Set`) and `=true` come out the same in any order, `push` in another order, "" does not. */
   changes: Map<Held, string>;
   sees: Set<Held>;
+  /** It runs code of a package, which may read what it was given before. (Not among `sees`: it reads nothing of the app's by a name.) */
+  asks?: boolean;
+  /** Whether it changes what code that is not followed was given before, and may have kept (given-away.ts). Only asked beside one that `asks`. */
+  changesGiven?: () => boolean;
   /** The caches that it asks and may fill, and that one load alone fills (`memoOf`). */
   memos?: Set<Memo>;
   /** The first place of which it is not known what it does. */
@@ -362,7 +367,9 @@ const isBinding = (how: string): boolean => how.startsWith(BINDING);
 const isChanged = (x: Touches, y: Touches): boolean =>
   ((x.changes.has("any") || x.changes.has("added")) && y.sees.size + y.changes.size > 0) || (x.changes.size > 0 && y.sees.has("any")) || [...x.changes].some(([d, how]) => y.sees.has(d) || (y.changes.has(d) && (!how || how === BINDING || how === CLAIM || how === "push" || y.changes.get(d) !== how)));
 /** Whether one reads what the other writes or changes, or both change it in a way that depends on the order. */
-export const clash = (x: Touches, y: Touches): boolean => isShared(x.reads, y.writes) || isShared(x.writes, y.reads) || isChanged(x, y) || isChanged(y, x) || isCounting(x, y) || isCounting(y, x);
+export const clash = (x: Touches, y: Touches): boolean => isShared(x.reads, y.writes) || isShared(x.writes, y.reads) || isChanged(x, y) || isChanged(y, x) || isCounting(x, y) || isCounting(y, x) || isTold(x, y) || isTold(y, x);
+/** Whether a package that `y` asks may have what `x` changes. */
+const isTold = (x: Touches, y: Touches): boolean => !!y.asks && !!x.changesGiven?.();
 /** Whether `x` asks how much was read and written so far (`ctx.meta.getTransactionMetrics()`), and `y` does more of it. */
 export const isCounting = (x: Pick<Touches, "sees">, y: Pick<Touches, "reads" | "writes">): boolean => x.sees.has(USED) && y.reads.size + y.writes.size > 0;
 
@@ -372,12 +379,22 @@ export class Database {
   private readonly known = new Map<ts.Node, Touches>();
   private readonly asking = new Set<ts.Node>();
   private readonly followsGiven: boolean;
+  private readonly away: GivenAway;
   /** `followsGiven`: also what a parameter runs, by all the calls of its function (`handedOver`). races.ts has that by each call, for itself. */
   constructor(a: Analysis, followsGiven = false) {
     this.a = a;
     this.followsGiven = followsGiven;
     this.types = { get checker() { return a.checker; }, isValue, isOpen, isOfLibrary: (t) => a.checker.isTupleType(t) || this.isOfLibrary(t) };
     this.changedParts = new ChangedParts(a, (n, p) => [...this.outline(n).changes.keys()].some((d) => ownerOf(d) === p), (e) => this.targets(e), (e) => isValue(a.checker.getTypeAtLocation(e)));
+    this.away = new GivenAway(a, {
+      isValue,
+      isLibrary: (d) => this.isLibrary(d),
+      isSeen: (d) => this.isSeen(d),
+      targets: (e) => this.targets(e),
+      callbacks: (e) => this.callbacks(e),
+      valuesIn: (d) => this.valuesIn(d),
+      staysIn: (n, f) => this.staysIn(n, f, new Set()),
+    });
     this.uses = new Uses(a, { targetsOf: (x) => (a.promiseStatic(x) ? undefined : this.targets(x.expression)), codeOf: (e) => this.codeAt(e) });
   }
 
@@ -385,7 +402,7 @@ export class Database {
   of(n: ts.Node): Touches {
     const hit = this.known.get(n);
     if (hit) return hit;
-    const all: Touches = { reads: new Set(), writes: new Set(), changes: new Map(), sees: new Set() };
+    const all: Touches = { reads: new Set(), writes: new Set(), changes: new Map(), sees: new Set(), changesGiven: () => this.changesGiven(n) };
     const seen = new Set<ts.Node>([n]);
     for (const x of seen) {
       const own = this.ownOf(x);
@@ -393,6 +410,7 @@ export class Database {
       for (const t of own.writes) all.writes.add(t);
       for (const [d, how] of own.changes) change(all.changes, d, how);
       for (const d of own.sees) all.sees.add(d);
+      if (own.asks) all.asks = true;
       all.unknown ??= own.unknown;
       all.lost ??= own.unknown ?? own.lost;
       for (const m of own.memos ?? []) (all.memos ??= new Set()).add(m);
@@ -1706,6 +1724,22 @@ export class Database {
     const is = (d: Held): boolean => typeof d === "string" || !this.isOfRun(d, n);
     return { ...all, changes: new Map([...all.changes].filter(([d]) => is(d))), sees: new Set([...all.sees].filter(is)) };
   }
+  /** Whether `n` changes something after code that is not followed was given it: there, or by what it gives a function that it runs. */
+  private changesGiven(n: ts.Node): boolean {
+    let is = this.toldOf.get(n);
+    if (is === undefined) {
+      const seen = new Set<ts.Node>([n]);
+      for (const x of seen) for (const y of this.ownOf(x).runs) seen.add(y); // (a `Set` goes on to what is added)
+      is = [...seen].some((x) => {
+        const { at, calls } = this.ownOf(x);
+        if (at?.some((y) => this.away.isAt(y.of))) return true;
+        return calls.some((c) => !!c.f.body && [...this.of(c.f.body).changes.keys()].some((d) => (d === c.f || (typeof d !== "string" && ts.isParameter(d) && d.parent === c.f)) && this.argsOf(c, d).some((e) => !!e && ts.isExpression(e) && this.away.isAt(e))));
+      });
+      this.toldOf.set(n, is);
+    }
+    return is;
+  }
+  private readonly toldOf = new Map<ts.Node, boolean>();
   /**
    * Whether each run of a function below `n` has a `d` of its own, that ends with it: a variable that holds nothing but what was
    * made there, and every function in it that names `d` is only run there, and waited for (`staysIn`).
@@ -1783,7 +1817,7 @@ export class Database {
     const changes = new Map<Held, string>();
     for (const x of all) for (const [d, how] of x.changes) change(changes, d, how);
     const sees = new Set(all.flatMap((x) => [...x.sees]));
-    if (all.some((x) => all.some((y) => isCounting(x, y)))) return { clash: true };
+    if (all.some((x) => all.some((y) => isCounting(x, y) || isTold(x, y)))) return { clash: true };
     const item = paramsOf(each)[0];
     const given = !!item && changes.delete(item);
     if (given) {
@@ -1990,6 +2024,7 @@ export class Database {
         if (d && !this.isOfMemos(d)) this.names(d, own.sees);
         if (this.isOfGlobal(x) || (this.written.patched.has(x.text) && this.isLibrary(this.a.declOf(x)))) own.sees.add("any");
       } else if (ts.isPropertyAccessExpression(x)) {
+        if (this.away.readsKept(x)) own.asks = true;
         if (this.isSuper(x.expression)) return read(x.expression, x.name.text);
         if (STARTS.has(x.name.text) && ts.isCallExpression(x.parent) && this.isJobOf(x.parent)) return; // (as of the scheduler of a ctx)
         const g = this.variableOf(x);
@@ -1997,6 +2032,7 @@ export class Database {
         read(x.expression, x.name.text);
         if (this.isUnknown(x)) all();
       } else if (ts.isElementAccessExpression(x)) {
+        if (this.away.readsKept(x)) own.asks = true;
         const k = skipOuter(x.argumentExpression);
         const isIndex = !!(checker.getTypeAtLocation(k).flags & ts.TypeFlags.NumberLike);
         if (isIndex) {
@@ -3714,6 +3750,7 @@ export class Database {
 
   private call(x: ts.CallExpression | ts.NewExpression, own: Own, n: ts.Node, all: () => void): void {
     const a = this.a;
+    if (this.away.keeps(x)) own.asks = true;
     const run = (f: FnNode, by?: Made): void => {
       if (f.body) this.enter({ f, x: by }, own);
     };

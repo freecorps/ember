@@ -831,9 +831,9 @@ export class StartedCalls {
   /** Whether what `x` runs may change something that `n` reads, but a table. */
   goesBy(n: ts.Node, x: ts.Node): boolean {
     const none = { reads: new Set<string>(), writes: new Set<string>() };
-    const { sees } = this.outside(n);
+    const { sees, asks = false } = this.outside(n);
     const does = this.outside(isFnNode(x) ? (x.body ?? x) : x);
-    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }) || this.db.meet(n, isFnNode(x) ? (x.body ?? x) : x));
+    return (sees.size > 0 || asks) && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees, asks }, { ...none, changes: does.changes, sees: new Set(), ...(does.changesGiven ? { changesGiven: does.changesGiven } : {}) }) || this.db.meet(n, isFnNode(x) ? (x.body ?? x) : x));
   }
   /** Whether what `x` runs may write a table that `n` reads. */
   isWrittenBy(n: ts.Node, x: ts.Node): boolean {
@@ -940,8 +940,7 @@ export class StartedCalls {
       const d = ts.isIdentifier(skipOuter(e)) ? this.a.declOf(skipOuter(e)) : undefined;
       return !!d && (ts.isParameter(d) || ts.isVariableDeclaration(d)) && !this.a.reassigned(d);
     };
-    const does = this.db.of(x);
-    return put.arguments.every(isFixed) && !does.writes.size && !does.changes.size && !this.db.outside(n).changes.size;
+    return put.arguments.every(isFixed) && !this.db.outside(n).changes.size;
   }
   /** Whether `x`, that runs while `n` does, only reads, and `n` does not write. */
   private isStill(x: ts.Node, n: ts.CallExpression): boolean {
