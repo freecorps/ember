@@ -3,10 +3,11 @@
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { defineSchema, defineTable, DocSetHash, fileKey, makeConvexId, makeId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
+import { defineSchema, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
-import { api, connect, hello, shardStub, sleep } from "./helpers.ts";
+import { forgetVerifiedInIsolate } from "../src/shard.ts";
+import { api, connect, hello, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const rnd = seededRandom(11);
@@ -200,5 +201,185 @@ describe("import endpoints", () => {
     const conflict = await post("begin", { shard, foreignIds: { convex: { [MESSAGES]: "photos" } }, tables: [] });
     expect(conflict.status).toBe(409);
     expect(conflict.body.error.code).toBe("ImportConflict");
+  });
+});
+
+describe("while an import is open (contracts.md \"Files\", \"While an import is open\")", () => {
+  /** A file in R2 and two imported documents that name it; the import is not finished. */
+  const opened = async (shard: string) => {
+    const data = new TextEncoder().encode(`bytes of ${shard}`);
+    const sha256 = hex(await crypto.subtle.digest("SHA-256", data));
+    const key = fileKey(shard, sha256);
+    await env.EMBER_FILES.put(key, data, { sha256 });
+    const file = newStorageId(Date.now());
+    const docs = [makeConvexId(PHOTOS, rnd), makeConvexId(PHOTOS, rnd)].map((_id) => ({ _id, _creationTime: 5, title: "t", file }));
+    expect((await post("begin", { shard, foreignIds, tables: ["photos"] })).status).toBe(200);
+    expect((await post("files", { shard, rows: [{ id: file, sha256, size: data.length, contentType: "text/plain", createdAt: 5 }] })).status).toBe(200);
+    expect((await post("batch", { shard, table: "photos", docs })).body.value.written).toBe(2);
+    return { file, docs, there: async () => (await env.EMBER_FILES.head(key)) !== null };
+  };
+  /** The alarm after every grace: a whole turn that begins now. (`runDurableObjectAlarm` does nothing while one runs, and a delete has one run at once.) */
+  const muchLater = (shard: string) =>
+    runInDurableObject(shardStub(shard), async (i, s) => {
+      s.storage.sql.exec("UPDATE _files SET zero_since = 1 WHERE zero_since > 1");
+      await (i as unknown as { alarm(): Promise<void> }).alarm();
+    });
+  const openImport = (shard: string) => runInDurableObject(shardStub(shard), async (i) => (await (i as unknown as { inspect(): Promise<{ openImport: { since: number; last: number; settlesAt: number | null } | null }> }).inspect()).openImport);
+  const counts = (shard: string) => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT refcount FROM _files").toArray().map((r) => Number(r.refcount)));
+
+  it("the app deletes one of the documents that name a file: the file stays, before and after the end", async () => {
+    const shard = "global:import-open-remove";
+    const { docs, there } = await opened(shard);
+    expect((await api("mutation", { fn: "files:remove", args: { id: docs[0]!._id }, shard })).body.ok).toBe(true);
+    await muchLater(shard);
+    expect(await there()).toBe(true);
+    expect((await post("finish", { shard })).body.value.missingFiles).toBeUndefined();
+    await muchLater(shard);
+    expect([await there(), await counts(shard), await openImport(shard)]).toEqual([true, [1], null]);
+  });
+
+  it("a delete of a file that they name is refused, and one that nobody names goes", async () => {
+    const shard = "global:import-open-delete";
+    const { file, docs, there } = await opened(shard);
+    const del = async () => (await api("mutation", { fn: "files:deleteFile", args: { id: file }, shard })).body;
+    expect((await del()).error).toMatchObject({ code: "FileInUse" });
+    await muchLater(shard);
+    expect(await there()).toBe(true);
+    for (const d of docs) await api("mutation", { fn: "files:remove", args: { id: d._id }, shard });
+    expect((await del()).ok).toBe(true);
+    await muchLater(shard);
+    // The turn that took it may be the one that the delete armed: its answer from R2 comes when it comes.
+    await expect.poll(there, SOON).toBe(false);
+  });
+
+  it("a batch alone, whose documents name a file, has the alarm know its end", async () => {
+    const shard = "global:import-open-batch";
+    await post("begin", { shard, foreignIds, tables: ["photos"] });
+    const alarm = () => runInDurableObject(shardStub(shard), (_i, s) => s.storage.getAlarm());
+    await runInDurableObject(shardStub(shard), (_i, s) => s.storage.deleteAlarm());
+    await evictDurableObject(shardStub(shard));
+    expect(await alarm()).toBeNull();
+    await post("batch", { shard, table: "photos", docs: [{ _id: makeConvexId(PHOTOS, rnd), _creationTime: 5, title: "t", file: newStorageId(5) }] });
+    expect(await alarm()).toBeLessThanOrEqual((await openImport(shard))!.settlesAt!);
+  });
+
+  /** As 0.11.2 leaves a shard in which it began an import: it wrote the tables down, and not that it is open. */
+  const byOlder = async (shard: string) => {
+    await runInDurableObject(shardStub(shard), (_i, s) => {
+      s.storage.sql.exec("DELETE FROM _ember_meta WHERE key = 'import_open'");
+      s.storage.sql.exec(`UPDATE _ember_meta SET value = '["_files","photos"]' WHERE key = 'import_touched'`);
+      s.storage.sql.exec("UPDATE _files SET zero_since = 1");
+    });
+    await evictDurableObject(shardStub(shard));
+  };
+
+  it.each(["a new isolate", "the same isolate"])("an import that 0.11.2 left open: the alarm that wakes the shard, before any call, deletes nothing (%s)", async (where) => {
+    const shard = `global:import-open-older-${where.length}`;
+    const { there } = await opened(shard);
+    await byOlder(shard);
+    if (where === "a new isolate") forgetVerifiedInIsolate(shardStub(shard).id.toString());
+    await muchLater(shard);
+    expect([await there(), await openImport(shard)]).toEqual([true, expect.objectContaining({ older: true })]);
+    expect((await post("finish", { shard })).body.value.missingFiles).toBeUndefined();
+    await muchLater(shard);
+    expect([await there(), await counts(shard)]).toEqual([true, [2]]);
+  });
+
+  it("the same, and the first call is the clean-up of stuck uploads: it asks the documents", async () => {
+    const shard = "global:import-open-older-stuck";
+    const { file } = await opened(shard);
+    await runInDurableObject(shardStub(shard), (_i, s) => void s.storage.sql.exec("UPDATE _files SET state = 'failed'"));
+    await byOlder(shard);
+    expect(await shardStub(shard).fileStuckCollect(shard, [file], { graceMs: 0 })).toMatchObject({ ok: true, value: { queued: [], refused: [{ id: file, reason: "referenced" }] } });
+  });
+
+  it.each([
+    ["a batch of a table that was not begun", "ImportNotBegun", (shard: string) => post("batch", { shard, table: "messages", docs: [{ _id: makeConvexId(MESSAGES, rnd), _creationTime: 1, channel: "c", body: "b" }] }).then((r) => r.body.error.code)],
+    ["a begin with another table for a number", "ImportConflict", (shard: string) => post("begin", { shard, foreignIds: { convex: { [MESSAGES]: "photos" } }, tables: [] }).then((r) => r.body.error.code)],
+    [
+      "a job whose commit fails",
+      "refused",
+      (shard: string) =>
+        runInDurableObject(shardStub(shard), (i) => {
+          const { committing, driver, engine } = i as unknown as { committing(fn: () => void): void; driver: { transaction(fn: () => void): void }; engine: { runMutationBatch(items: object[]): unknown } };
+          try {
+            committing.call(i, () => driver.transaction(() => {
+              engine.runMutationBatch([{ name: "files:remove", args: { id: makeConvexId(PHOTOS, rnd) }, ctx: { identity: null } }]);
+              throw new Error("refused");
+            }));
+          } catch (e) {
+            return (e as Error).message;
+          }
+        }),
+    ],
+  ] as const)("the same, and the first call fails (%s): the delete after it asks the documents all the same", async (what, code, first) => {
+    const shard = `global:import-open-older-fails-${what.length}`;
+    const { file, there } = await opened(shard);
+    await byOlder(shard);
+    expect(await first(shard)).toBe(code);
+    expect((await api("mutation", { fn: "files:deleteFile", args: { id: file }, shard })).body.error).toMatchObject({ code: "FileInUse" });
+    await muchLater(shard);
+    expect(await there()).toBe(true);
+  });
+
+  it("a shard without one asks once, and no alarm or `inspect` after it", async () => {
+    const shard = "global:import-open-none";
+    await post("begin", { shard, foreignIds, tables: ["photos"] });
+    const asked = await runInDurableObject(shardStub(shard), async (i) => {
+      const { driver, alarm, inspect } = i as unknown as { driver: { exec(sql: string, ...p: unknown[]): unknown }; alarm(): Promise<void>; inspect(): Promise<unknown> };
+      await alarm.call(i);
+      const exec = driver.exec;
+      const sql: string[] = [];
+      driver.exec = function (s, ...p) {
+        sql.push([s, ...p].join(" "));
+        return exec.call(this, s, ...p);
+      };
+      try {
+        await alarm.call(i);
+        await inspect.call(i);
+      } finally {
+        driver.exec = exec;
+      }
+      return [sql.length > 0, sql.filter((s) => s.includes("import_open"))];
+    });
+    expect(asked).toEqual([true, []]);
+  });
+
+  it("nobody finishes it: `inspect` says so, and an hour after its last call the alarm counts and says it", async () => {
+    const shard = "global:import-open-stopped";
+    const { there } = await opened(shard);
+    const open = (await openImport(shard))!;
+    expect(open.settlesAt).toBe(open.last + IMPORT_IDLE_MS);
+    // The alarm knows the time without another write.
+    expect(await runInDurableObject(shardStub(shard), (_i, s) => s.storage.getAlarm())).toBeLessThanOrEqual(open.settlesAt!);
+    await runInDurableObject(shardStub(shard), (_i, s) => void s.storage.sql.exec("UPDATE _ember_meta SET value = ? WHERE key = 'import_open'", JSON.stringify({ since: 1, last: 1 })));
+    const warned: string[] = [];
+    const warn = console.warn;
+    console.warn = (...a: unknown[]) => void warned.push(a.join(" "));
+    try {
+      await runDurableObjectAlarm(shardStub(shard));
+    } finally {
+      console.warn = warn;
+    }
+    expect(warned.filter((w) => w.includes("was not finished"))).toEqual([expect.stringContaining(`${shard}: an import that began 1970-01-01`)]);
+    expect([await openImport(shard), await counts(shard), await there()]).toEqual([null, [2], true]);
+  });
+
+  it("the count did not end: the next alarm does not begin it again, says so once, and only `finish` ends the import", async () => {
+    const shard = "global:import-open-killed";
+    const { there } = await opened(shard);
+    await runInDurableObject(shardStub(shard), (_i, s) => void s.storage.sql.exec("UPDATE _ember_meta SET value = ? WHERE key = 'import_open'", JSON.stringify({ since: 1, last: 1, counting: true })));
+    const said: string[] = [];
+    const error = console.error;
+    console.error = (...a: unknown[]) => void said.push(a.join(" "));
+    try {
+      for (let i = 0; i < 2; i++) await muchLater(shard);
+    } finally {
+      console.error = error;
+    }
+    expect(said.filter((x) => x.includes(shard))).toEqual([expect.stringMatching(/to count the references to files here did not end .*: until the import is run to its end/)]);
+    expect([await openImport(shard), await counts(shard), await there()]).toEqual([{ since: 1, last: 1, tooLarge: true, settlesAt: null }, [0], true]);
+    await post("finish", { shard });
+    expect([await openImport(shard), await counts(shard)]).toEqual([null, [2]]);
   });
 });

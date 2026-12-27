@@ -870,8 +870,8 @@ describe("an export and an import (docs/design/blob-fields.md §7)", () => {
 
 describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
   const DAY = 24 * 3_600_000;
-  /** A document whose body lost it `ago` ms before now, and is back without it. Nothing of the import is finished. */
-  const back = (ago: number, blobGraceMs?: number) => {
+  /** A document whose body lost it `ago` ms before now, and is back without it, after the collector's turn `before`. Nothing of the import is finished. */
+  const back = (ago: number, blobGraceMs?: number, before?: (bodies: (graceMs?: number) => BlobBodies, now: number) => void) => {
     const t = setup(blobGraceMs === undefined ? {} : { storage: { blobGraceMs } });
     const id = t.insert({ title: "a", body: BIG });
     const { body } = t.get(id);
@@ -881,9 +881,10 @@ describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
     t.run("t:remove", { id });
     t.now.t = Date.now();
     t.sql(`UPDATE "_files" SET "zero_since" = ?`, t.now.t - ago);
+    const bodies = (graceMs?: number) => BlobBodies.ofDriver(t.driver, { shard: () => SHARD, ...(graceMs === undefined ? {} : { blobGraceMs: graceMs }) });
+    before?.(bodies, t.now.t);
     t.engine.importer.begin({ tables: ["notes"] } as never);
     expect(t.engine.importer.documents("notes", [doc]).invalid).toEqual([]);
-    const bodies = (graceMs?: number) => BlobBodies.ofDriver(t.driver, { shard: () => SHARD, ...(graceMs === undefined ? {} : { blobGraceMs: graceMs }) });
     return { t, id, body, bodies, row: () => t.files()[0]! };
   };
 
@@ -916,9 +917,7 @@ describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
 
   test("the grace that counts is the one the delete was sent with, however long the next one is, and wherever the clock is", () => {
     for (const next of [31 * DAY, 90 * DAY]) {
-      const { t, id, body, row, bodies } = back(2 * 3_600_000, next);
-      const due = bodies(3_600_000).due(t.now.t, 10);
-      bodies(3_600_000).deleting(due);
+      const { t, id, body, row, bodies } = back(2 * 3_600_000, next, (b, now) => b(3_600_000).deleting(b(3_600_000).due(now, 10)));
       expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
       t.now.t -= 3 * 3_600_000;
       expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
@@ -962,11 +961,13 @@ describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
   });
 
   test("the note only grows: a later turn with bodies that are older takes nothing back", () => {
-    const { t, id, bodies } = back(2 * 3_600_000);
-    const short = bodies(3_600_000);
-    const [body] = short.due(t.now.t, 10);
-    short.deleting([body!]);
-    short.deleting([{ ...body!, id: "older", zeroSince: body!.zeroSince - DAY }]);
+    let body: ReturnType<BlobBodies["due"]>[number] | undefined;
+    const { t, id } = back(2 * 3_600_000, undefined, (bodies, now) => {
+      const short = bodies(3_600_000);
+      [body] = short.due(now, 10);
+      short.deleting([body!]);
+      short.deleting([{ ...body!, id: "older", zeroSince: body!.zeroSince - DAY }]);
+    });
     expect(deletedUpTo((s, ...p) => t.driver.exec(s, ...p).rows)).toBe(body!.zeroSince);
     expect(codeOf(() => t.run("t:copy", { id }))).toBe("BlobRefUnknown");
   });
@@ -988,7 +989,8 @@ describe("when a body is gone (docs/design/blob-fields.md §7)", () => {
     t.engine.importer.documents("notes", [doc]);
     t.now.t = Date.now();
     t.run("t:remove", { id: t.run("t:copy", { id: doc._id }) });
-    expect(t.files()).toMatchObject([{ refcount: 0, zero_since: t.now.t }]);
+    // Nobody can tell yet whether that was the last one: its time does not run.
+    expect(t.files()).toMatchObject([{ refcount: 0, zero_since: null }]);
     expect(t.engine.importer.finish().missingFiles).toBeUndefined();
     expect(t.files()).toMatchObject([{ refcount: 1, zero_since: null }]);
   });

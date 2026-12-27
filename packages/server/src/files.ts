@@ -15,6 +15,7 @@ import type { BlobBacklog } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError, type EmberErrorCode } from "./errors.ts";
 import { ulid } from "./ids.ts";
+import { openImport, settlesAt, type OpenImport } from "./import-window.ts";
 import { base64, encodeKeyPath, hexToBytes, hmacSha256, hex, presignUrl, type SigV4Credentials } from "./sigv4.ts";
 import { isStorageId, STORAGE_ID_RE } from "./storage-ids.ts";
 
@@ -652,6 +653,11 @@ export interface FileStoreOptions {
   /** Signs the URLs of bodies; null: there is no bucket. */
   blobUrls?: BlobUrls | null;
   /**
+   * How often documents name the file `id`, read from the documents; null: there are too many to read for one file. Asked while an import
+   * is open, when `refcount` does not say it (import-window.ts). Without it, no file goes for want of a reference until the import ends.
+   */
+  countRefs?: (id: string) => number | null;
+  /**
    * Called before every statement that may write `_files` (the shard drops its cached next GC time: `armAlarm`). A
    * write that is later rolled back still calls it (a spurious re-read, never a missed one).
    */
@@ -849,12 +855,26 @@ export class FileStore {
       this.options.onDelete?.(id, "none");
       throw err("FileNotFound", `File ${id} does not exist in this shard (or was deleted)`);
     }
-    if (r.refcount > 0 && (!allow || inUse === "refuse")) throw err("FileInUse", `File ${id} is referenced by ${r.refcount} document field(s)`);
+    if (!allow || inUse === "refuse") {
+      const refs = this.refsOf(r, this.openImport());
+      if (refs === null) throw err("StorageError", `File ${id} cannot be deleted now: an import into this shard has not ended, and it has too many documents to read for whether one names the file. Try again once it has ended (contracts.md "Files", "While an import is open")`);
+      if (refs > 0) throw err("FileInUse", `File ${id} is referenced by ${refs} document field(s)`);
+    }
     // zero_since = 0: due on the next GC turn, grace or not.
     this.write(`UPDATE ${q(FILES_TABLE)} SET "refcount" = 0, "zero_since" = 0, "updated_at" = ? WHERE "id" = ?`, now, id);
     if (!allow) return;
     this.write(`INSERT INTO "_files_deleted" ("id", "at") VALUES (?, ?) ON CONFLICT ("id") DO NOTHING`, id, now);
     this.options.onDelete?.(id, r.refcount > 0 ? "named" : "unnamed");
+  }
+
+  /** The import that is open: until it ends, the counts are not what the documents say. */
+  openImport(): OpenImport | null {
+    return openImport(this.exec);
+  }
+
+  /** The references of `r`: its count, or, while an import is open, what the documents say; null: nobody can tell now. */
+  private refsOf(r: FileRow, open: OpenImport | null): number | null {
+    return open ? (this.options.countRefs?.(r.id) ?? null) : r.refcount;
   }
 
   /** `StorageWriter.stored`. */
@@ -1088,7 +1108,7 @@ export class FileStore {
   }
 
   /** When the next GC turn is due (ms), or null when nothing is collectable (or to be kept: `keepDue`). */
-  nextGcAt(): number | null {
+  nextGcAt(open = this.openImport()): number | null {
     // Ordered seeks instead of a CASE over every unreferenced row: a turn that failed to delete its objects (retried a
     // minute later; `_files_deleting`), the oldest unreferenced pending upload (held `pendingHoldMs`) and the oldest
     // other unreferenced row (held `graceMs`): the oldest of each state on `_files_gc_due`, a pending upload counting
@@ -1104,6 +1124,9 @@ export class FileStore {
         `WHERE EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED}) OR EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} WHERE "state" = 'deleting')`,
     )[0];
     const at: number[] = [];
+    // (While an import is open: `gcBegin`. The turn at `settlesAt` ends one that stopped.)
+    const settles = open && settlesAt(open);
+    if (settles !== null) at.push(settles);
     const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
     const d = num(r?.d);
     const p = num(r?.p);
@@ -1111,10 +1134,10 @@ export class FileStore {
     const slack = this.options.unreferenced === "keep" ? Math.min(this.graceMs, KEEP_SLACK_MS) : 0;
     for (const [i, state] of GC_STATE_LIST.entries()) {
       const g = num(r?.[`g${i}`]);
-      if (g !== null) at.push(g + this.graceMs + (state === "ready" && g > 0 ? slack : 0));
+      if (g !== null && (!open || g <= 0)) at.push(g + this.graceMs + (state === "ready" && g > 0 ? slack : 0));
     }
     if (d !== null) at.push(d + GC_RETRY_MS);
-    if (p !== null) at.push(p + this.pendingHoldMs);
+    if (p !== null && !open) at.push(p + this.pendingHoldMs);
     return at.length ? Math.min(...at) : null;
   }
 
@@ -1135,15 +1158,21 @@ export class FileStore {
    * GC phase 1 (in a transaction): rows unreferenced for longer than the grace period become `deleting`. Returns
    * them with whether their object may be deleted (no live row shares the key; a failed upload is none: it holds no object). Rows left `deleting` by a crashed
    * turn are returned again.
+   *
+   * While an import is open (import-window.ts), only files that were deleted (`zero_since` = 0): `delete` has asked the documents, and a batch that names
+   * one since takes that back (`Importer.keepFiles`). For any other, a count of 0 says nothing before the import's end.
    */
   gcBegin(now: number, limit = 100): Array<{ id: string; key: string; deleteObject: boolean }> {
-    const keep = this.options.unreferenced === "keep";
+    const open = this.openImport() !== null;
+    const keep = !open && this.options.unreferenced === "keep";
     if (keep) this.keepDue(now);
     // Stale `deleting` rows (a turn that crashed or failed) are retried; fresh ones are claimed.
     this.write(`UPDATE ${q(FILES_TABLE)} SET "updated_at" = ? WHERE "state" = 'deleting' AND "updated_at" <= ?`, now, now - GC_RETRY_MS);
     const due = (states: string) => `SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" IN ${states} AND "zero_since" <= ? AND ${FileStore.DUE_AT} <= ?`;
     // (With "keep", of the ready ones those that were deleted and those stored with `collect`: `keepDue` may have left some of the others for the next turn.)
-    const claim = keep
+    const claim = open
+      ? `${due(GC_STATES)} AND "zero_since" <= 0`
+      : keep
       ? `SELECT "id" FROM (${due(`('pending', 'failed')`)} UNION ALL SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" = 'ready' AND "zero_since" <= 0 ` +
         `UNION ALL SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${KEEP_DUE} AND ${MARKED})`
       : due(GC_STATES);
@@ -1208,15 +1237,16 @@ export class FileStore {
     const pendingBefore = Math.min(o.olderThan, o.now - this.pendingHoldMs);
     const queued: string[] = [];
     const refused: Array<{ id: string; reason: "not_found" | "referenced" | "not_stuck" | "young" }> = [];
+    const open = this.openImport();
     for (const id of [...new Set(ids)]) {
       const r = typeof id === "string" ? this.get(id) : null;
       if (!r) refused.push({ id: String(id), reason: "not_found" });
       else if (r.state !== "failed" && r.state !== "pending") refused.push({ id, reason: "not_stuck" });
-      else if (r.refcount > 0) refused.push({ id, reason: "referenced" });
+      else if (this.refsOf(r, open) !== 0) refused.push({ id, reason: "referenced" });
       else if (r.createdAt > (r.state === "pending" ? pendingBefore : o.olderThan)) refused.push({ id, reason: "young" });
       else {
         const done = this.write(
-          `UPDATE ${q(FILES_TABLE)} SET "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "refcount" = 0 AND "state" IN ('failed', 'pending') RETURNING 1 AS x`,
+          `UPDATE ${q(FILES_TABLE)} SET "refcount" = 0, "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" IN ('failed', 'pending') RETURNING 1 AS x`,
           o.now, id,
         );
         if (done.length) queued.push(id);

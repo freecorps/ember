@@ -20,6 +20,7 @@ import {
   queryGeneric,
   runLocalQuery,
   seededRandom,
+  settlesAt,
   v,
   type CollectFile,
   type Doc,
@@ -255,7 +256,8 @@ describe("engine import", () => {
     expect(store.nextGcAt()).toBeLessThanOrEqual(Date.now() + day);
     // The export is imported again, and that turn comes before `finish`.
     imported();
-    expect([store.nextGcAt(), store.gcBegin(Date.now() + day)]).toEqual([null, []]);
+    // (What is left to wait for is the end of the import: test/import-window.test.ts.)
+    expect([store.nextGcAt(), store.gcBegin(Date.now() + day)]).toEqual([settlesAt(store.openImport()!), []]);
     expect(engine.importer.finish().refcounts).toBe(1);
     expect(sql("SELECT id, state, refcount, zero_since FROM _files")).toEqual([{ id: f, state: "ready", refcount: 1, zero_since: null }]);
   });
@@ -349,8 +351,9 @@ describe("engine import", () => {
     engine.importer.finish();
     waiting();
     const day = 24 * 3_600_000 + 1;
-    // Only the one that is named: the collector's turn comes before `finish`.
+    // Only the one that is named: the collector's turn comes before `finish`, and takes the other, which the app deleted.
     begin();
+    store.delete(other, Date.now());
     expect(engine.importer.documents("tasks", [doc]).written).toBe(1);
     const held = store.gcBegin(Date.now() + day);
     expect(held.map((x) => x.id)).toEqual([other]);
@@ -452,7 +455,7 @@ describe("import changes (onChanges, #371)", () => {
     expect(() => engine.importer.documents("orgs", [{ _id: orgId(), _creationTime: 3, name: "C" }], { onChanges: refuse })).toThrow("refused");
     expect(() => engine.importer.delete("orgs", [b], { onChanges: refuse })).toThrow("refused");
     expect(sql(`SELECT "_id", "name" FROM "orgs" ORDER BY "_id"`)).toEqual([{ _id: b, name: "B2" }]);
-    expect(sql(`SELECT "value" FROM "_ember_meta" WHERE key = 'import_touched'`)).toEqual([{ value: JSON.stringify(["orgs"]) }]);
+    expect(sql(`SELECT "value" FROM "_ember_meta" WHERE key = 'import_touched'`)).toEqual([{ value: JSON.stringify(["*", "orgs"]) }]);
   });
 });
 

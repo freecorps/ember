@@ -29,7 +29,7 @@ Cloudflare and no Node-only API. Each file starts with a comment that says more.
 
 - **Stored files** in `files.ts`; `defineApp({ storage: { fileIds, unreferenced, deleteInUse } })` are its rules (contracts.md "Files"), and a component marks what it stores for itself (`collect`) (`test/files.test.ts`, `test/files-delete-in-use.test.ts`). `ctx.storage.open(id)` in actions: `OpenedFile` in `actionFiles.ts`.
 - **`v.blob()`** (#244, [blob-fields.md](../design/blob-fields.md)): `blobs.ts` (the write, and `goneUpTo`, the one rule for when a body is gone), `blob-bodies.ts` (the copy to R2, the collection, `ctx.blobs`, the signed URLs, `backlogNow()` and `usage()` for an operator). `test/blobs.test.ts`.
-- **Import and export**: `importer.ts` (bodies, `writtenHere`: an import writes no copy of a replicated table).
+- **Import and export**: `importer.ts` (bodies, `writtenHere`: an import writes no copy of a replicated table). `import-window.ts`: an import that is open, when no count of `_files` is to be relied on. Whatever deletes for want of a reference asks it (`files.ts`, `blob-bodies.ts`), and every full count (`recountFiles`) ends it; what 0.11 left after a rollback shows by the mark in `import_touched` (`leftByOlder`), and the shard hears of it from `engine.openImport()`; `test/import-window.test.ts`.
 - **The engine against a JS model**, by random walks over values whose equality is easy to get wrong (`-0`, NaN): `test/random-model.test.ts` (`EMBER_WALK=41-2000` for more seeds). A stored key is found again only by its key: `Object.is`, `compareValues` or the encoding, never `===`.
 
 ## Routing, tokens and global indexes

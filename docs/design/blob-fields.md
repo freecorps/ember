@@ -184,6 +184,8 @@ refuses every shard with a higher one, also in apps without blobs. Boot runs DDL
 Therefore the first write of a blob does it, in its own transaction: it looks whether `_files` has `tbl`, and if not runs
 `ALTER TABLE "_files" ADD COLUMN "tbl" TEXT` and creates the two tables. After that the answer is kept in memory. A shard without blobs
 never gets any of it, and whatever reads the column or the tables looks first whether they are there. An older runtime ignores them, since its statements name their columns.
+It ignores the references too: the end of an import counts them all again, and there 0.11 finds none to a body. The next start of a runtime that knows bodies
+notices and counts again before it collects any (contracts.md "Files", "While an import is open").
 
 - **The key is the blob's own.** There is no dedup by content, so a write never meets the collection of the same content,
   and two rows with an equal body are two objects.

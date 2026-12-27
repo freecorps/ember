@@ -72,6 +72,15 @@ describe("ember shards", () => {
     expect(text({ bodies: 2, bytes: 2048, oldestAt: 1_790_000_000_000, lastError: "copy to R2: down" })).toMatch(/^  bodies      2 v\.blob\(\) bodies wait for the copy to R2 \(2\.0 KiB of 1\.0 GiB, past which they are refused\), the oldest since 20.*; copy to R2: down$/);
   });
 
+  it("inspect: an import that nobody finished, and when the shard ends it; nothing about it in a shard without one", async () => {
+    const r = await inspectShard({ url: "http://127.0.0.1:8787", adminToken: "adm", fetch: fakeWorker().fetchImpl }, "org:acme");
+    expect([r.live!.openImport, formatShardReport(r)]).toEqual([null, expect.not.stringMatching(/^  import /m)]);
+    const text = (o: object) => /^  import .*$/m.exec(formatShardReport({ ...r, live: { ...r.live!, openImport: { since: 1_790_000_000_000, last: 1_790_000_100_000, settlesAt: 1_790_003_700_000, ...o } } }))![0];
+    expect(text({})).toMatch(/^  import      not finished: since 20.*, last call 20.*; no file is collected until it ends, or 20/);
+    expect(text({ settlesAt: null })).toMatch(/too large to count by itself/);
+    expect(text({ older: true, last: 0, settlesAt: 3_600_000 })).toMatch(/^  import      begun or ended by an older version of Ember; no file is collected until it ends, or 20/);
+  });
+
   it("inspect: size, versions, tables, jobs and subscriptions from the existing admin endpoints", async () => {
     const w = fakeWorker();
     const r = await inspectShard({ url: "http://127.0.0.1:8787", adminToken: "adm", fetch: w.fetchImpl }, "org:acme");
