@@ -8,6 +8,7 @@ import { actionStorage, type FileRpc } from "../src/files.ts";
 import type { EmberConfig } from "../src/index.ts";
 import { deploy, idOf, INBOX, inside, mutate, past, type Inst } from "./cut-turns.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
 import { shardStub } from "./helpers.ts";
 import { asOlder, NEWER, newerOf, olderApp } from "./older-app.ts";
 import { config } from "./worker.ts";
@@ -36,6 +37,40 @@ describe("a shard of 0.11.2, the same schema", () => {
     await left("older:boot");
     expect(await tables("older:boot")).toEqual(NEWER);
     expect(await inside("older:boot", (_i, s) => rows(s, "SELECT id FROM _ember_migrations"))).toHaveLength(1);
+  });
+
+  it("where they cannot be made, it says what it is and may be restored, and the next boot tries again", async () => {
+    const shard = "older:full";
+    await left(shard);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const exec = DoSqlDriver.prototype.exec;
+    const full = vi.spyOn(DoSqlDriver.prototype, "exec").mockImplementation(function (this: DoSqlDriver, sql, ...p) {
+      if (/^\s*CREATE .*"_files_(?:gone|collect|deleted)"/.test(sql)) throw new Error("database or disk is full: SQLITE_FULL");
+      return exec.call(this, sql, ...p);
+    });
+    // The second boot in the same isolate is no other: the first left no mark there.
+    for (const boot of ["first", "second"]) {
+      expect(await shardStub(shard).status(shard), boot).toMatchObject({ shard, ready: true });
+      expect((await shardStub(shard).bookmarks(shard)).map((b) => b.reason), boot).toContain("deploy:test-version-1");
+      expect(await inside(shard, (i) => mutate(i, shard, "o:add", { text: "second" })), boot).toMatchObject({ ok: false });
+      expect(await tables(shard), boot).toEqual([]);
+      expect(logged.mock.calls.filter((c) => String(c[0]).includes("could not be made")), boot).toHaveLength(boot === "first" ? 1 : 2);
+      await evictDurableObject(shardStub(shard));
+    }
+    full.mockRestore();
+    expect(await tables(shard)).toEqual(NEWER);
+    expect(await inside(shard, (i) => mutate(i, shard, "o:add", { text: "second" }))).toMatchObject({ ok: true });
+  });
+
+  it("an isolate that has seen the shard under this version does not take it for whole after another one restored it to a time before", async () => {
+    const shard = "older:restored";
+    deploy(olderApp);
+    // The mark is there once a boot of this version is stored.
+    await inside(shard, (i) => mutate(i, shard, "o:add", { text: "first" }));
+    expect(await tables(shard)).toEqual(NEWER);
+    await runInDurableObject(shardStub(shard), (_i, s) => asOlder(s, shard));
+    await evictDurableObject(shardStub(shard));
+    expect(await tables(shard)).toEqual(NEWER);
   });
 
   // A due job is a call of the engine, before the collector: so also without one.

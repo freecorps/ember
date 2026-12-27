@@ -52,6 +52,8 @@ export async function asOlder(s: DurableObjectState, shard: string): Promise<voi
   await s.storage.deleteAlarm();
   const encoded = fileKey(shard, "").split("/")[1]!;
   for (const sql of older) s.storage.sql.exec(sql.replaceAll("{{shard}}", shard).replaceAll("{{encoded}}", encoded));
+  // Another deploy than the one that runs now.
+  s.storage.sql.exec("UPDATE _ember_rt_meta SET v = 'older-version' WHERE k = 'deploy_version'");
 }
 /** What is Ember's own, and 0.11.2 does not have. */
 export const NEWER = ["_files_collect", "_files_deleted", "_files_gone"];
