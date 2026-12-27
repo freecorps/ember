@@ -15,10 +15,20 @@ export interface PendingMutationRecord {
   createdAt: number;
   /**
    * Who issued it (the token's subject when it was queued). It only ever goes out as that identity: it waits while
-   * signed out, and is dropped when another identity signs in. Absent (older records, or issued signed out): sent as
-   * who is signed in then.
+   * signed out, and is dropped when another identity signs in. Absent with neither of the next two (issued signed out,
+   * or stored by a client before 0.12): sent as who is signed in then.
    */
   identity?: LocalIdentity | null;
+  /**
+   * Called under a token that does not say whose it is (a session token, an API key): a hash of it, `""` until there is
+   * one. After a restart it goes out only under that token.
+   */
+  tokenHash?: string;
+  /**
+   * Called before its token source had answered: who was signed in last with this storage. After a restart it is that
+   * user's; null: nobody knows whose it is, and it is not sent.
+   */
+  lastUser?: LocalIdentity | null;
   /** It went out signed out: it may have run, so it never goes as someone who signed in since. */
   sentSignedOut?: boolean;
 }
@@ -31,16 +41,30 @@ export interface PendingStorage {
   load(): PendingMutationRecord[] | Promise<PendingMutationRecord[]>;
   put(record: PendingMutationRecord): void | Promise<void>;
   remove(mid: string): void | Promise<void>;
+  /**
+   * Optional: who was signed in last (from their JWT; null after a sign-out). A mutation called before the token source
+   * answers (a start with no network) is that user's if the app is closed before it does. Without these two it is
+   * dropped then. (An offline `StorageAdapter` has `setIdentity` for it.)
+   */
+  getLastUser?(): LocalIdentity | null | Promise<LocalIdentity | null>;
+  setLastUser?(user: LocalIdentity | null): void | Promise<void>;
 }
 
 export class MemoryPendingStorage implements PendingStorage {
   private clientId: string | null = null;
+  private lastUser: LocalIdentity | null = null;
   private readonly records = new Map<string, PendingMutationRecord>();
   getClientId() {
     return this.clientId;
   }
   setClientId(id: string) {
     this.clientId = id;
+  }
+  getLastUser() {
+    return this.lastUser;
+  }
+  setLastUser(user: LocalIdentity | null) {
+    this.lastUser = user;
   }
   load() {
     return [...this.records.values()];
@@ -59,30 +83,55 @@ export interface KeyValueStore {
   setItem(key: string, value: string): void | Promise<void>;
   /** Optional (localStorage and AsyncStorage have it): without it, removed keys are overwritten with `""`. */
   removeItem?(key: string): void | Promise<void>;
+  /** Optional, how the keys are listed: `length` and `key` as `localStorage` has them, or AsyncStorage's `getAllKeys`. */
+  readonly length?: number;
+  key?(index: number): string | null;
+  getAllKeys?(): Promise<readonly string[]> | readonly string[];
 }
 
+/** A stored mutation: its place in the queue, and the record. */
+type Entry = [at: number, record: PendingMutationRecord];
+
 /**
- * PendingStorage over a key-value store (one JSON blob). Args must be JSON/tagged-JSON serializable.
- * Writes are serialized so an async store never sees them out of order, and coalesced: every `put`/`remove` made
- * while the previous write runs (or in the same microtask) goes out as one `setItem` of the resulting queue — a burst of
- * N mutations, or their N confirmations, rewrites the blob once instead of N times. Each call resolves when the
- * write that includes it is done (rejects if it fails; the queue in memory then stays as stored).
+ * PendingStorage over a key-value store. Args must be JSON/tagged-JSON serializable.
+ *
+ * Each mutation has a key of its own (`<prefix>:pending:<mid>`), so tabs over one `localStorage` never write over each
+ * other's. A store that cannot list its keys (`KeyValueStore`) holds them all under `<prefix>:pending`, read again before
+ * each write: enough for tabs of a synchronous store, and for an asynchronous one that a single client uses. That one key
+ * is also what clients before 0.12 wrote: what it holds is moved when the queue is loaded.
+ *
+ * Writes are serialized, so an async store never sees them out of order. Every `put`/`remove` made while the previous
+ * write runs (or in the same microtask) goes with the next one, only the last of each mutation. Each call resolves when
+ * its mutation is written, and rejects if that fails.
  */
 export class KeyValuePendingStorage implements PendingStorage {
-  private cache: PendingMutationRecord[] | null = null;
   private chain: Promise<unknown> = Promise.resolve();
-  /** Changes waiting for the next write (null: none queued). */
-  private batch: Array<{ f(l: PendingMutationRecord[]): PendingMutationRecord[]; resolve(): void; reject(e: unknown): void }> | null = null;
+  /** Changes waiting for the next write (null: none queued): the record, or null for one that goes. */
+  private batch: Map<string, PendingMutationRecord | null> | null = null;
+  private written: Promise<Map<string, unknown>> | null = null;
+  /** The place of each mutation seen here, and the last one given. */
+  private readonly places = new Map<string, number>();
+  private last = 0;
+  private readonly lists: boolean;
   constructor(
     private readonly kv: KeyValueStore,
     private readonly prefix = "ember",
     private readonly codec: { stringify(v: unknown): string; parse(s: string): unknown } = JSON,
-  ) {}
+  ) {
+    this.lists = typeof kv.getAllKeys === "function" || (typeof kv.key === "function" && typeof kv.length === "number");
+  }
   async getClientId() {
     return await this.kv.getItem(`${this.prefix}:clientId`);
   }
   async setClientId(id: string) {
     await this.kv.setItem(`${this.prefix}:clientId`, id);
+  }
+  async getLastUser() {
+    return (this.parse(await this.kv.getItem(`${this.prefix}:lastUser`)) as LocalIdentity | undefined) ?? null;
+  }
+  async setLastUser(user: LocalIdentity | null) {
+    const key = `${this.prefix}:lastUser`;
+    await (user ? this.kv.setItem(key, this.codec.stringify(user)) : this.drop(key));
   }
   /**
    * In line with the writes: a `put` made before `load()` (a mutation issued while the client starts) is never
@@ -91,49 +140,115 @@ export class KeyValuePendingStorage implements PendingStorage {
   load(): Promise<PendingMutationRecord[]> {
     // Changes made after this call go to a write behind the read (it returns what was put before it).
     this.batch = null;
-    const r = this.chain.then(() => this.read());
+    const r = this.chain.then(() => (this.lists ? this.read() : this.blob()));
     this.chain = r.catch(() => undefined);
-    return r.then((list) => [...list]);
-  }
-  private async read(): Promise<PendingMutationRecord[]> {
-    const raw = await this.kv.getItem(`${this.prefix}:pending`);
-    try {
-      this.cache = raw ? (this.codec.parse(raw) as PendingMutationRecord[]) : [];
-    } catch {
-      this.cache = [];
-    }
-    return this.cache;
+    return r;
   }
   put(r: PendingMutationRecord) {
-    // Stored again (a call queued before the user was known, for one), it keeps its place: the order is the one the calls are sent in after a restart.
-    return this.write((list) => (list.some((x) => x.mid === r.mid) ? list.map((x) => (x.mid === r.mid ? r : x)) : [...list, r]));
+    return this.write(r.mid, r);
   }
   remove(mid: string) {
-    return this.write((list) => list.filter((x) => x.mid !== mid));
+    return this.write(mid, null);
   }
-  private write(f: (l: PendingMutationRecord[]) => PendingMutationRecord[]): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      if (this.batch) {
-        this.batch.push({ f, resolve, reject });
-        return;
+
+  private parse(raw: string | null): unknown {
+    try {
+      return raw ? this.codec.parse(raw) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private drop(key: string): void | Promise<void> {
+    return this.kv.removeItem ? this.kv.removeItem(key) : this.kv.setItem(key, "");
+  }
+  private at(mid: string): string {
+    return `${this.prefix}:pending:${mid}`;
+  }
+  /** Stored again (a call queued before the user was known, for one), it keeps its place: the order is the one the calls are sent in after a restart. */
+  private place(mid: string): number {
+    let at = this.places.get(mid);
+    if (at === undefined) this.places.set(mid, (at = this.last = Math.max(Date.now(), this.last + 1)));
+    return at;
+  }
+  private async blob(): Promise<PendingMutationRecord[]> {
+    return this.list(await this.kv.getItem(`${this.prefix}:pending`));
+  }
+  private list(raw: string | null): PendingMutationRecord[] {
+    const list = this.parse(raw);
+    return Array.isArray(list) ? (list as PendingMutationRecord[]) : [];
+  }
+
+  private async read(): Promise<PendingMutationRecord[]> {
+    const { kv } = this;
+    const start = this.at("");
+    const keys = kv.getAllKeys ? await kv.getAllKeys() : Array.from({ length: kv.length! }, (_, i) => kv.key!(i) ?? "");
+    const all: Entry[] = [];
+    for (const key of keys) {
+      if (!key.startsWith(start)) continue;
+      const e = this.parse(await kv.getItem(key)) as Entry | undefined;
+      if (e?.[1]) all.push(e);
+    }
+    all.sort((a, b) => a[0] - b[0]);
+    for (const [at, { mid }] of all) {
+      this.places.set(mid, at);
+      this.last = Math.max(this.last, at);
+    }
+    const old = (await this.blob()).filter((r) => !this.places.has(r.mid));
+    // (Older than all of them, unless a client before 0.12 is still open in another tab.)
+    const first = Math.min(Date.now(), all[0]?.[0] ?? Infinity) - old.length;
+    old.forEach((r, i) => this.places.set(r.mid, first + i));
+    try {
+      for (const r of old) await kv.setItem(this.at(r.mid), this.codec.stringify([this.place(r.mid), r]));
+      if (await kv.getItem(`${this.prefix}:pending`)) await this.drop(`${this.prefix}:pending`);
+    } catch {
+      // No room for them twice: they stay where they are, and the next load tries again.
+    }
+    return [...old, ...all.map((e) => e[1])];
+  }
+
+  private async flush(batch: Map<string, PendingMutationRecord | null>): Promise<Map<string, unknown>> {
+    const failed = new Map<string, unknown>();
+    if (!this.lists) {
+      // (Read and written in one go when the store is synchronous: no other writer comes in between.)
+      const raw = this.kv.getItem(`${this.prefix}:pending`);
+      let list = this.list(typeof raw === "string" || !raw ? raw : await raw);
+      for (const [mid, r] of batch) {
+        const i = list.findIndex((x) => x.mid === mid);
+        if (!r) list = list.filter((x) => x.mid !== mid);
+        else if (i < 0) list.push(r);
+        else list[i] = r;
       }
-      const batch = (this.batch = [{ f, resolve, reject }]);
-      const next = this.chain
+      await this.kv.setItem(`${this.prefix}:pending`, this.codec.stringify(list));
+      return failed;
+    }
+    for (const [mid, r] of batch) {
+      try {
+        await (r ? this.kv.setItem(this.at(mid), this.codec.stringify([this.place(mid), r])) : this.drop(this.at(mid)));
+        if (!r) this.places.delete(mid);
+      } catch (e) {
+        failed.set(mid, e);
+      }
+    }
+    return failed;
+  }
+
+  private write(mid: string, r: PendingMutationRecord | null): Promise<void> {
+    if (!this.batch) {
+      const batch = (this.batch = new Map());
+      this.written = this.chain
         .then(() => undefined)
-        .then(async () => {
+        .then(() => {
           // From here on, changes go to the next write.
           if (this.batch === batch) this.batch = null;
-          if (!this.cache) await this.read();
-          let list = this.cache!;
-          for (const b of batch) list = b.f(list);
-          await this.kv.setItem(`${this.prefix}:pending`, this.codec.stringify(list));
-          this.cache = list;
+          return this.flush(batch);
         });
-      this.chain = next.catch(() => undefined);
-      next.then(
-        () => batch.forEach((b) => b.resolve()),
-        (e) => batch.forEach((b) => b.reject(e)),
-      );
+      this.chain = this.written.catch(() => undefined);
+    }
+    this.batch.set(mid, r);
+    // (Its place is the first call's, also when another one is written before it.)
+    if (r && this.lists) this.place(mid);
+    return this.written!.then((failed) => {
+      if (failed.has(mid)) throw failed.get(mid);
     });
   }
 }

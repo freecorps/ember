@@ -64,8 +64,9 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
   The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`, or a 429 when too many tokens from one address were refused) are the platform's, not the caller's:
   the call may be sent again, and the session is still valid (only a 401 `unauthenticated` renews the token).
-- Storage: `MemoryPendingStorage`, `KeyValuePendingStorage` (over any `KeyValueStore`; writes of one burst coalesced
-  into one `setItem`), `memorySnapshotCache`,
+- Storage: `MemoryPendingStorage`, `KeyValuePendingStorage` (over any `KeyValueStore`: a key per mutation, so tabs over one
+  `localStorage` keep each other's; a store that cannot list its keys, with no `key`/`length` nor `getAllKeys`, holds the
+  queue under one key. It also keeps who was signed in last, see "Offline and identity"), `memorySnapshotCache`,
   `keyValueSnapshotCache` (one key per query plus a small index, only what changed written; the old single-blob format
   is not migrated: it is removed, so the first load after upgrading is cold). One writer per store across tabs, elected with Web Locks over a `BroadcastChannel`: only in a page that
   has both, and over a store other than `sessionStorage` (two stores in one origin need different `prefix`es).
@@ -228,7 +229,8 @@ last value: a tab that subscribes later gets it at once). The leader's own tab t
   from its dedup, so nothing is lost or run twice while the shard still holds that mid's outcome. It holds it at least
   7 days and at most 14 (an outcome still in the change-log ring, with feature `ack`, stays answerable while its ring
   slot exists, even past 14 days); a resend after the outcome is gone (a tab back from a freeze or an offline queue
-  older than that) counts as a new mutation and runs again.
+  older than that) counts as a new mutation and runs again. A tab that read another's queue looks in the storage again
+  before it sends any of it, and leaves what was answered meanwhile.
 - **Fallback.** Without Web Locks or BroadcastChannel (React Native, older Node, old browsers) it does nothing; a socket
   the leader does not take within `openTimeoutMs` (default 1 s) opens on its own.
 - Options: `{ name, openTimeoutMs, clientIdTimeoutMs, lifecycle, locks, BroadcastChannel, onRoleChange }`;
@@ -260,6 +262,14 @@ identity that issued it: signed out it waits, another identity signing in drops 
   else: `identity_changed` with `outcome: "unknown"` says that it may have run.
 - One that went out and lost its answer is sent again. If the shard then refuses it without looking at what became of the
   first try (`auth_expired`, a function removed by a deploy), it also says `outcome: "unknown"`.
+- The mutations of a shard run in the order of the calls, also when the token expires with some on their way: the later
+  ones wait until the refused ones went out again.
+- After a restart, one called under a token that is not a JWT goes out only under that same token (its record has a hash
+  of it, never the token). One called before the token source had answered is of the user who was signed in last on this
+  device, when there is one: a start with no network, a write, and the app killed lose nothing. In every other case it
+  is not sent, and `onRestoredMutationResult` is told `identity_changed` with `outcome: "unknown"`. A `PendingStorage` of
+  your own needs `getLastUser` and `setLastUser` for it.
+- Signed out (`setAuth(undefined)`, or a source that answers null), what the snapshot cache holds of that user is removed.
 - **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
   for the same user's, and a mutation that waits runs under it. Call `setAuth` when the user changes.
 

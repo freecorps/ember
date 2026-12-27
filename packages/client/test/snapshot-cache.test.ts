@@ -2,7 +2,7 @@
 // per flush, values parsed once, format 1 never read (the writer removes it), entries checked against their own header, quota
 // handled, versions kept current on page hide (`touch`), and one writer per store however many tabs share it.
 import { describe, expect, it, vi } from "vitest";
-import { keyValueSnapshotCache, memorySnapshotCache, unsafeRef, type CachedSnapshot, type QuerySnapshot, type SnapshotCache, type SnapshotCacheOptions } from "../src/index.ts";
+import { keyValueSnapshotCache, MemoryPendingStorage, memorySnapshotCache, unsafeRef, type CachedSnapshot, type QuerySnapshot, type SnapshotCache, type SnapshotCacheOptions } from "../src/index.ts";
 import type { ConnectivityEvent } from "../src/connectivity.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 import { channelHub, fakeLocks } from "./snapshot-tabs.ts";
@@ -1525,5 +1525,61 @@ describe("snapshot cache: what an instance that writes nothing does (PR 4C-2)", 
     m.set("ember:snapshots:v2", m.get("ember:snapshots:v2")!);
     expect(reader.get("anon", "missing")).toBeUndefined();
     expect(ixReads).toBe(2);
+  });
+});
+
+describe("snapshot cache: a source that answers for nobody", () => {
+  const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub, exp: 4e9 })).replace(/=+$/, "")}.s`;
+  /** A list of ana's, cached on the device, and the clients that open there. */
+  async function cached() {
+    const server = messagesServer({ ident: true, verify: (t) => ({ subject: (JSON.parse(atob(t.split(".")[1]!)) as { sub: string }).sub }) });
+    server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "private" });
+    const { m, store } = kv();
+    const storage = new MemoryPendingStorage();
+    let who: string | null = "ana";
+    const open = () => {
+      const c = makeClient(server, { auth: () => who && jwt(who), storage, snapshotCache: keyValueSnapshotCache(store, { tabs: null }), onError: () => {} });
+      c.subscribe(unsafeRef<"query">("messages:list"), { channel: "a" }, {}, () => {});
+      return c;
+    };
+    const kept = () => [...m].some(([, v]) => v.includes("private") && v.includes("ana"));
+    const first = open();
+    await until(kept);
+    return { server, open, kept, first, answer: (x: string | null) => void (who = x) };
+  }
+
+  it("the same client, after its user signed out elsewhere: nothing of theirs stays stored", async () => {
+    const t = await cached();
+    t.answer(null);
+    t.server.expireAuth(SHARD);
+    await until(() => !t.kept());
+    t.first.close();
+  });
+
+  it("a source set in place of the one before, that answers for nobody", async () => {
+    const t = await cached();
+    t.first.setAuth(() => null);
+    await until(() => !t.kept());
+    t.first.close();
+  });
+
+  it("the first answer after a restart", async () => {
+    const t = await cached();
+    t.first.close();
+    expect(t.kept()).toBe(true);
+    t.answer(null);
+    const c = t.open();
+    await until(() => !t.kept());
+    c.close();
+  });
+
+  it("a renewal keeps it", async () => {
+    const t = await cached();
+    t.first.close();
+    const c = t.open();
+    await until(() => t.server.subscriptionCount() === 1);
+    await tick(30);
+    expect(t.kept()).toBe(true);
+    c.close();
   });
 });
