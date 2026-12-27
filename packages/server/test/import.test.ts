@@ -505,3 +505,67 @@ describe("import into a sparse index", () => {
     expect((engine.runQuery(keyed).value as Doc[]).map((d) => d.a)).toEqual(["with"]);
   });
 });
+
+describe("import while a search index is being built", () => {
+  const notes = () => defineTable({ body: v.string() });
+  const before = defineSchema({ tables: { notes: notes() } });
+  const after = defineSchema({ tables: { notes: notes().searchIndex("find", { searchField: "body" }).index("by_body", ["body"]).aggregate("per_body", { by: ["body"], count: true }) } });
+  const world = () => {
+    const driver = createNodeSqliteDriver();
+    let clock = 1_700_000_000_000;
+    const open = (s: typeof before | typeof after) => {
+      const engine = createEngine({ schema: s as typeof after, driver, now: () => ++clock });
+      engine.migrate();
+      return engine;
+    };
+    type Engine = ReturnType<typeof open>;
+    const tx = <T>(e: Engine, h: (db: any) => T) => e.runMutation(mutationGeneric({ handler: (ctx: any) => h(ctx.db) } as any) as any).value as T;
+    const query = (e: Engine, h: (db: any) => unknown) => e.runQuery(queryGeneric({ handler: (ctx: any) => h(ctx.db) } as any) as any).value;
+    const find = (e: Engine, term: string) => (query(e, (db) => db.query("notes").withSearchIndex("find", (q: any) => q.search("body", term)).collect()) as Doc[]).map((d) => d.body).sort();
+    const drain = (e: Engine) => {
+      while (!e.backfillStep(1).done);
+    };
+    // Throws when the index has not exactly the terms of the documents.
+    const sound = () => driver.exec(`INSERT INTO "notes__find" ("notes__find", rank) VALUES ('integrity-check', 1)`);
+    const first = open(before);
+    const ids = tx(first, (db) => ["apple one", "apple two", "apple three", "apple four"].map((body) => db.insert("notes", { body }))) as string[];
+    return { open, tx, query, find, drain, sound, first, ids };
+  };
+
+  test("an import that begins before the backfill's end: the index is whole at once, and no row is in it twice", () => {
+    const { open, tx, query, find, drain, sound, ids } = world();
+    const engine = open(after);
+    engine.backfillStep(1);
+    engine.importer.begin({ tables: ["notes"] });
+    // The search index was filled again whole; the others go on with their backfill.
+    expect(["find", "by_body", "per_body"].map((name) => engine.indexReady("notes", name))).toEqual([true, false, false]);
+    expect(find(engine, "apple")).toEqual(["apple four", "apple one", "apple three", "apple two"]);
+    tx(engine, (db) => db.patch(ids[3], { body: "pear" }));
+    drain(engine);
+    engine.importer.documents("notes", [{ _id: ids[0], _creationTime: 1_700_000_000_000, body: "plum" }]);
+    engine.importer.finish();
+    drain(engine);
+    tx(engine, (db) => db.patch(ids[2], { body: "fig" }));
+    expect(["apple", "pear", "plum", "fig"].map((term) => find(engine, term))).toEqual([["apple two"], ["pear"], ["plum"], ["fig"]]);
+    sound();
+    expect((query(engine, (db) => db.query("notes").withIndex("by_body").collect()) as Doc[]).map((d) => d.body)).toEqual(["apple two", "fig", "pear", "plum"]);
+    expect(query(engine, (db) => ["fig", "apple one"].map((b) => db.aggregate("notes", "per_body").get([b]).count))).toEqual([1, 0]);
+  });
+
+  test("a deploy that adds the index while an import is open", () => {
+    const { open, tx, find, drain, sound, first, ids } = world();
+    first.importer.begin({ tables: ["notes"] });
+    first.importer.documents("notes", [{ _id: ids[0], _creationTime: 1_700_000_000_000, body: "plum" }]);
+    const engine = open(after);
+    engine.backfillStep(1);
+    // A row on each side of the backfill, and a second `begin`, as a CLI that starts over calls it.
+    engine.importer.begin({ tables: ["notes"] });
+    expect(engine.indexReady("notes", "find")).toBe(false);
+    engine.importer.documents("notes", [{ _id: ids[0], _creationTime: 1_700_000_000_000, body: "quince" }, { _id: ids[3], _creationTime: 1_700_000_000_003, body: "pear" }]);
+    engine.importer.finish();
+    drain(engine);
+    tx(engine, (db) => db.patch(ids[2], { body: "fig" }));
+    expect(["apple", "plum", "quince", "pear", "fig"].map((term) => find(engine, term))).toEqual([["apple two"], [], ["quince"], ["pear"], ["fig"]]);
+    sound();
+  });
+});

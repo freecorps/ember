@@ -196,14 +196,6 @@ const schema = defineSchema({
       processed: v.optional(v.number()),
       changed: v.optional(v.number()),
       conflicts: v.optional(v.number()),
-      /** The old bodies of `v.blob()` fields that no document uses any more, and those that another document still refers to. */
-      bodiesReplaced: v.optional(v.number()),
-      bodiesHeld: v.optional(v.number()),
-      /** The old files, and at the end those whose bytes another file has, with some of their ids. `filesCursor`: how far the end has looked. */
-      filesReplaced: v.optional(v.number()),
-      filesHeld: v.optional(v.number()),
-      heldFiles: v.optional(v.array(v.string())),
-      filesCursor: v.optional(v.union(v.string(), v.null())),
       batches: v.optional(v.number()),
       lastError: v.optional(v.string()),
       finishedAt: v.optional(v.number()),
@@ -236,6 +228,21 @@ const schema = defineSchema({
     })
       .index("by_state", ["orgId", "state"])
       .index("by_name", ["name"]),
+    /**
+     * What a job replaced: absent while that is nothing. Not fields of `migration_jobs`: a release from before them refuses a
+     * shard in which a job has one, and leaves a table it does not know as it is (`packages/cli/test/component-rollback.test.ts`).
+     */
+    migration_olds: defineTable({
+      job: v.string(),
+      /** The old bodies of `v.blob()` fields that no document uses any more, and those that another document still refers to. */
+      bodiesReplaced: v.optional(v.number()),
+      bodiesHeld: v.optional(v.number()),
+      /** The old files, and at the end those whose bytes another file has, with some of their ids. `filesCursor`: how far the end has looked. */
+      filesReplaced: v.optional(v.number()),
+      filesHeld: v.optional(v.number()),
+      heldFiles: v.optional(v.array(v.string())),
+      filesCursor: v.optional(v.string()),
+    }).index("by_job", ["job"]),
     /** The files that a job replaced, until their bytes are gone (`checkpoint`). No reference to them: `file` is text. */
     migration_files: defineTable({ job: v.string(), file: v.string(), sha256: v.string() }).index("by_job", ["job", "file"]),
     /**
@@ -1089,13 +1096,27 @@ const REFUSED = "refused: ";
 /** Old files that one `checkpoint` looks at, and the ids of held ones that a job says. */
 const FILES_PAGE = 500;
 const HELD_NAMED = 20;
+/** The row of `migration_olds`, without its `job`. */
+type Olds = { [K in "bodiesReplaced" | "bodiesHeld" | "filesReplaced" | "filesHeld"]?: number | undefined } & { heldFiles?: string[] | undefined; filesCursor?: string | undefined };
+const oldsRow = (db: LooseDb, name: unknown): Row | null => db.query("migration_olds").withIndex("by_job", (q) => q.eq("job", name)).first();
+const oldsIn = (r: Row | null | undefined): Olds => {
+  if (!r) return {};
+  const { _id, _creationTime, job, ...olds } = r;
+  return olds as Olds;
+};
+/** Writes them, when there is something to write. `row`: what is there. */
+function setOlds(db: LooseDb, name: string, row: Row | null, olds: Olds): void {
+  const doc = Object.fromEntries(Object.entries(olds).filter(([, x]) => x !== undefined));
+  if (row) db.replace(row._id, { job: name, ...doc });
+  else if (Object.keys(doc).length) db.insert("migration_olds", { job: name, ...doc });
+}
 /**
  * At the end of a clean pass: which of the files that the job replaced are gone with their bytes. `waits`: some are not yet, or not
  * all have been looked at (`more`: there is no need to wait for that). `job`: how far it got. What a file that was not deleted has as well (the same one in another
  * document, or another with the same content) stays: counted, not waited for.
  */
-function oldFiles(db: LooseDb, storage: { stored(sha256: string): "kept" | "deleted" | null }, r: Row): { waits?: string; more?: boolean; job: Record<string, unknown> } {
-  const p = db.query("migration_files").withIndex("by_job", (q) => q.eq("job", r.name)).paginate({ cursor: (r.filesCursor as string | null | undefined) ?? null, numItems: FILES_PAGE });
+function oldFiles(db: LooseDb, storage: { stored(sha256: string): "kept" | "deleted" | null }, name: string, olds: Olds): { waits?: string; more?: boolean; job: Olds } {
+  const p = db.query("migration_files").withIndex("by_job", (q) => q.eq("job", name)).paginate({ cursor: olds.filesCursor ?? null, numItems: FILES_PAGE });
   const held: string[] = [];
   /** By content: hundreds of documents may have had a copy of one file. */
   const stored = new Map<string, "kept" | "deleted" | null>();
@@ -1109,12 +1130,12 @@ function oldFiles(db: LooseDb, storage: { stored(sha256: string): "kept" | "dele
     else db.delete(f._id);
   }
   if (waiting) return { waits: `${waiting} old files are being deleted from the storage. If this stays, look for errors of the R2 bucket in the logs`, job: {} };
-  const job = { filesCursor: p.isDone ? undefined : p.continueCursor, filesHeld: ((r.filesHeld as number | undefined) ?? 0) + held.length, heldFiles: [...((r.heldFiles as string[] | undefined) ?? []), ...held].slice(0, HELD_NAMED) };
+  const job: Olds = { filesCursor: p.isDone ? undefined : p.continueCursor, ...(held.length ? { filesHeld: (olds.filesHeld ?? 0) + held.length, heldFiles: [...(olds.heldFiles ?? []), ...held].slice(0, HELD_NAMED) } : {}) };
   return p.isDone ? { job } : { waits: "the old files are being looked at", more: true, job };
 }
 
 const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
-function jobStatus(r: Row): Record<string, unknown> {
+function jobStatus(r: Row, olds: Olds): Record<string, unknown> {
   const out: Record<string, unknown> = {
     name: r.name,
     direction: r.kind,
@@ -1135,11 +1156,7 @@ function jobStatus(r: Row): Record<string, unknown> {
     ...(r.forced === true && typeof r.forcedPass === "number" ? { forcedPass: r.forcedPass } : {}),
     updatedAt: r.updatedAt,
   };
-  if (r.bodiesReplaced !== undefined) out.bodiesReplaced = r.bodiesReplaced;
-  if (r.bodiesHeld !== undefined) out.bodiesHeld = r.bodiesHeld;
-  if (r.filesReplaced !== undefined) out.filesReplaced = r.filesReplaced;
-  if (r.filesHeld) out.filesHeld = r.filesHeld;
-  if (r.filesHeld && r.heldFiles !== undefined) out.heldFiles = r.heldFiles;
+  for (const k of ["bodiesReplaced", "bodiesHeld", "filesReplaced", "filesHeld", "heldFiles"] as const) if (olds[k] !== undefined) out[k] = olds[k];
   if (r.lastError !== undefined) out.lastError = r.lastError;
   if (r.finishedAt !== undefined) out.finishedAt = r.finishedAt;
   return out;
@@ -1235,7 +1252,7 @@ function rekeyAndMigrationFunctions() {
             // left, a new `run` starts one). A client-side job is taken over by the new runner (a new `run`): the
             // previous runner's writes are refused from then on.
             const stale = a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
-            if (r.side !== "client" && !stale) return jobStatus(r) as never;
+            if (r.side !== "client" && !stale) return jobStatus(r, oldsIn(oldsRow(db, a.name))) as never;
           }
           const fresh = !r || restart || r.state === "done";
           const forced = a.forced === true || (!!r && r.forced === true && r.state !== "done" && a.restart !== true);
@@ -1255,10 +1272,6 @@ function rekeyAndMigrationFunctions() {
             batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
-            // (Also from the job before: until its old bodies are gone, `ember e2ee status` says when they go.)
-            ...(r?.bodiesReplaced === undefined ? {} : { bodiesReplaced: r.bodiesReplaced }),
-            ...(fresh || r!.bodiesHeld === undefined ? {} : { bodiesHeld: r!.bodiesHeld }),
-            ...(fresh || r!.filesReplaced === undefined ? {} : { filesReplaced: r!.filesReplaced }),
             ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
             // A resume or a takeover keeps the head the documents behind the cursor were judged under: its first batch
             // is compared with it (a rotation while paused dirties the pass).
@@ -1274,15 +1287,21 @@ function rekeyAndMigrationFunctions() {
           };
           if (r) db.replace(r._id, doc);
           else db.insert("migration_jobs", doc);
-          return jobStatus({ ...doc, _id: "" }) as never;
+          const row = r && oldsRow(db, a.name);
+          const { bodiesReplaced, bodiesHeld, filesReplaced } = oldsIn(row);
+          // (`bodiesReplaced` also from the job before: until its old bodies are gone, `ember e2ee status` says when they go.)
+          const olds: Olds = { bodiesReplaced, ...(fresh ? {} : { bodiesHeld, filesReplaced }) };
+          if (row) setOlds(db, a.name, row, olds);
+          return jobStatus({ ...doc, _id: "" }, olds) as never;
         },
       }),
       status: query({
         args: { name: v.string() },
         returns: v.nullable(vMigrationStatus),
         handler: (ctx, a) => {
-          const r = jobOf(dbOf(ctx as unknown as AnyCtx), a.name);
-          return (r ? jobStatus(r) : null) as never;
+          const db = dbOf(ctx as unknown as AnyCtx);
+          const r = jobOf(db, a.name);
+          return (r ? jobStatus(r, oldsIn(oldsRow(db, a.name))) : null) as never;
         },
       }),
       list: query({
@@ -1290,7 +1309,8 @@ function rekeyAndMigrationFunctions() {
         returns: v.array(vMigrationStatus),
         handler: (ctx) => {
           const db = dbOf(ctx as unknown as AnyCtx);
-          return db.query("migration_jobs").withIndex("by_name").take(256).filter((r) => typeof r.name === "string").map(jobStatus) as never;
+          const olds = new Map(db.query("migration_olds").withIndex("by_job").take(256).map((r) => [r.job, r]));
+          return db.query("migration_jobs").withIndex("by_name").take(256).filter((r) => typeof r.name === "string").map((r) => jobStatus(r, oldsIn(olds.get(r.name)))) as never;
         },
       }),
       /** Running → paused (the step in flight writes nothing: its `run` is stale). False when it was not running. */
@@ -1316,7 +1336,7 @@ function rekeyAndMigrationFunctions() {
           const reset = r ? passReset(r) : {};
           if (!transition(c, a.name, stale ? ["running"] : ["paused", "failed", "canceled"], "running")) return null;
           if (Object.keys(reset).length) dbOf(c).patch(r!._id, reset);
-          return jobStatus(jobOf(dbOf(c), a.name)!) as never;
+          return jobStatus(jobOf(dbOf(c), a.name)!, oldsIn(oldsRow(dbOf(c), a.name))) as never;
         },
       }),
       /** Running or paused → canceled. */
@@ -1380,6 +1400,9 @@ function rekeyAndMigrationFunctions() {
             return { ok: true, state: "running" };
           }
           const refused = a.refused !== undefined ? `${REFUSED}${a.refused}` : was.startsWith(REFUSED) ? was : undefined;
+          const row = oldsRow(db, a.name);
+          const had = oldsIn(row);
+          let olds = had;
           const pass = (r.pass as number | undefined) ?? 1;
           const recorded = r.head as ChainHead | undefined;
           // The batch is judged at `judgedHead`: its own imports (between that and `head`) are not a move.
@@ -1418,13 +1441,14 @@ function rekeyAndMigrationFunctions() {
             } else next = { cursor: null, pass: pass + 1, dirty: false, forcedPass: pass + 1, head: undefined };
           } else if (state === "running" && a.end) {
             if (!dirty) {
-              const left = oldFiles(db, ctx.storage, r);
+              const left = oldFiles(db, ctx.storage, a.name, olds);
               if (left.waits !== undefined) {
-                db.patch(r._id, { lastError: `${WAITS}${left.waits}`, updatedAt: c.now, ...left.job });
+                db.patch(r._id, { lastError: `${WAITS}${left.waits}`, updatedAt: c.now });
+                if (left.more) setOlds(db, a.name, row, { ...olds, ...left.job });
                 return { ok: true, state: "running", waits: left.waits, ...(left.more ? { more: true } : {}) };
               }
               state = "done";
-              next = { ...next, ...left.job };
+              olds = { ...olds, ...left.job };
             }
             else if (pass >= MIGRATION_MAX_PASSES) {
               state = "failed";
@@ -1445,16 +1469,17 @@ function rekeyAndMigrationFunctions() {
             files++;
           }
           // (Another pass, or a failure: the end looks at all of them again.)
-          if (state !== "done" && r.filesCursor !== undefined) next = { ...next, filesCursor: undefined, filesHeld: undefined, heldFiles: undefined };
+          if (state !== "done" && olds.filesCursor !== undefined) olds = { ...olds, filesCursor: undefined, filesHeld: undefined, heldFiles: undefined };
+          if (files) olds = { ...olds, filesReplaced: (olds.filesReplaced ?? 0) + files };
+          if (a.bodiesReplaced) olds = { ...olds, bodiesReplaced: (olds.bodiesReplaced ?? 0) + a.bodiesReplaced };
+          if (a.bodiesHeld) olds = { ...olds, bodiesHeld: (olds.bodiesHeld ?? 0) + a.bodiesHeld };
+          if (olds !== had) setOlds(db, a.name, row, olds);
           db.patch(r._id, {
             ...next,
             ...pendingPatch,
-            ...(files ? { filesReplaced: ((r.filesReplaced as number | undefined) ?? 0) + files } : {}),
             processed: ((r.processed as number | undefined) ?? 0) + a.processed,
             changed: ((r.changed as number | undefined) ?? 0) + a.changed,
             conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
-            ...(a.bodiesReplaced ? { bodiesReplaced: ((r.bodiesReplaced as number | undefined) ?? 0) + a.bodiesReplaced } : {}),
-            ...(a.bodiesHeld ? { bodiesHeld: ((r.bodiesHeld as number | undefined) ?? 0) + a.bodiesHeld } : {}),
             batches: ((r.batches as number | undefined) ?? 0) + 1,
             state,
             updatedAt: c.now,
