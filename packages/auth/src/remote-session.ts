@@ -48,6 +48,8 @@ export const DEFAULT_SESSION_LOOKUP_TIMEOUT_MS = 2000;
 type Failed = { failed: string };
 /** How long after its deadline a lookup without an answer counts as lost. */
 const LOST_SLACK_MS = 250;
+/** A lookup under way. `answer`: what the one that asks publishes. `next`: once this one was lost, the one asked instead. */
+type Asked = { at: number; answer: SessionLookupAnswer | Failed | null; next: Asked | null };
 /** Most cached answers per isolate. */
 export const MAX_CACHED_SESSIONS = 10_000;
 const MAX_CACHED = MAX_CACHED_SESSIONS;
@@ -70,8 +72,8 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
   const cacheMs = Math.max(0, common.cacheMs ?? 0);
   const target = sessionLookupTarget(settings);
   const cache = new Map<string, { alive: boolean; until: number }>();
-  /** The lookups under way, by session. `answer`: what the one that asks publishes for those that joined it. */
-  const inflight = new Map<string, { at: number; answer: SessionLookupAnswer | Failed | null }>();
+  /** The lookups under way, by session. */
+  const inflight = new Map<string, Asked>();
   const stats = { lookups: 0, failures: 0, cacheHits: 0 };
 
   const fail = (why: string): Failed => {
@@ -140,16 +142,19 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
    * One question at a time per session: a call during one joins it by its answer, looked at on the call's own timers,
    * never by its promise. A request that ends (or an object that is reset) while it asks runs nothing any more, not
    * even its deadline, and its entry would hold every later sensitive call of that session. Past the deadline it is
-   * lost, and one of those that waited asks for them.
+   * lost, and one of those that waited asks for them: the others find its lookup by `next`, however late their timers
+   * fire, also when it has been answered (and left the map) by then.
    */
   async function askOnce(key: string, claims: SessionLookupClaims): Promise<SessionLookupAnswer | Failed> {
-    for (let running = inflight.get(key); running; running = inflight.get(key)) {
-      const r = running;
-      await until(() => r.answer !== null, r.at + timeoutMs + LOST_SLACK_MS - Date.now());
-      if (r.answer) return r.answer;
-      if (inflight.get(key) === r) inflight.delete(key);
+    let lost: Asked | null = null;
+    for (let r = inflight.get(key) ?? null; r; r = r.next) {
+      const running = r;
+      await until(() => running.answer !== null, running.at + timeoutMs + LOST_SLACK_MS - Date.now());
+      if (running.answer) return running.answer;
+      lost = running;
     }
-    const mine: { at: number; answer: SessionLookupAnswer | Failed | null } = { at: Date.now(), answer: null };
+    const mine: Asked = { at: Date.now(), answer: null, next: null };
+    if (lost) lost.next = mine;
     inflight.set(key, mine);
     try {
       return (mine.answer = await ask(claims));

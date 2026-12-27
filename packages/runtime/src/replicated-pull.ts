@@ -136,9 +136,10 @@ type Decoded = { lines: ObjectLine[]; bytes: number };
  * A read that one Durable Object began and others of its isolate wait for. An object that is reset (`ctx.abort()`, as
  * `ember restore` does) runs no continuation, no timer and no `finally` any more, so `p` may never settle and nobody
  * clears its place: whoever joins waits by a timer of its own (`joined`), until `lostAt` (real time). A reader that is
- * alive has always settled `p` by then, as each of its steps has its own timeout.
+ * alive has always settled `p` by then, as each of its steps has its own timeout. `next`: once this one was lost, the
+ * read made instead, for those whose timers fire later than all of it.
  */
-type Shared<T> = { p: Promise<T>; lostAt: number };
+type Shared<T> = { p: Promise<T>; lostAt: number; next?: Shared<T> };
 const LOST = Symbol("lost");
 /** What a shared read may take past the timeouts of its steps (parsing, inflating, hashing) before it counts as lost. */
 export const LOST_SLACK_MS = 1_000;
@@ -204,7 +205,8 @@ export class HeadSource {
         const f = await joined(running);
         if (f !== LOST) {
           if (!fresh || usable(f)) return out(f);
-        } else if (this.inflight === running) this.inflight = null; // the first to notice reads, the others join its read
+          // The first to notice reads; the others join its read, or find it in the memo.
+        } else if (this.inflight === running) this.inflight = null;
         continue;
       }
       const viaCache = !fresh && !!this.cache;
@@ -277,20 +279,21 @@ export class HeadSource {
    */
   async object(ref: ObjectRef, fresh = false, step?: () => void): Promise<Decoded | null> {
     const k = objectSlot(ref, fresh);
-    for (;;) {
+    let lost: Shared<Decoded | null> | undefined;
+    for (let running = this.objects.get(k); running; running = running.next) {
       step?.();
-      const running = this.objects.get(k);
-      if (!running) {
-        const p: Promise<Decoded | null> = this.loadObject(ref, fresh).finally(() => {
-          if (this.objects.get(k)?.p === p) this.objects.delete(k);
-        });
-        this.objects.set(k, { p, lostAt: Date.now() + this.objectBound });
-        return await p;
-      }
       const o = await joined(running);
       if (o !== LOST) return o;
-      if (this.objects.get(k) === running) this.objects.delete(k);
+      lost = running;
     }
+    step?.();
+    const p: Promise<Decoded | null> = this.loadObject(ref, fresh).finally(() => {
+      if (this.objects.get(k)?.p === p) this.objects.delete(k);
+    });
+    const mine: Shared<Decoded | null> = { p, lostAt: Date.now() + this.objectBound };
+    if (lost) lost.next = mine;
+    this.objects.set(k, mine);
+    return await p;
   }
 
   /** The longest a live object takes for one object of R2: the cache's lookup, its delete, the GET, the decoding. */

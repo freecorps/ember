@@ -292,6 +292,30 @@ describe("a request that ended in the middle holds nobody (its fetch never settl
     expect(fake.calls).toMatchObject({ signingKey: 2, handle: 0 });
   });
 
+  it("a lost key fetch is made again once: a caller whose timer fires after the whole of it takes its key too", async () => {
+    const path = makePath(fake, clock, { waits: { tierMs: FOREVER, coldMs: FOREVER, stuckMs: 50 } });
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    // K is due and P too old: the feed refresh fetches the key, and its request ends there.
+    clock.t += 11 * 60_000;
+    fake.keyGate = NEVER;
+    void refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }));
+    await turnsUntil(() => fake.calls.signingKey === 2, "the key fetch of the feed refresh");
+    fake.keyGate = null;
+    // A grant under a strange kid asks for the key on the other flight: it waits, and its look fires only below.
+    const looks: Array<() => void> = [];
+    const real = globalThis.setTimeout;
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void, ms?: number) => (ms === 10 ? looks.push(f) : real(f, ms))) as unknown as typeof setTimeout);
+    const late = refresh(path, tokenRequest({ grant: "eg1.strange.cGF5bG9hZA.bWFj" }));
+    await turnsUntil(() => looks.length === 1, "the one that waits for it");
+    timers.mockRestore();
+    await new Promise((r) => setTimeout(r, 60));
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    expect(fake.calls.signingKey).toBe(3);
+    looks.forEach((f) => f());
+    expect((await late).reason).toBe("bad-grant");
+    expect(fake.calls.signingKey).toBe(3);
+  });
+
   it("admission: slots that were never given back count for the longest hold, no more", async () => {
     const path = makePath(fake, clock, { hold: { ms: 100, jitterMs: 0 } });
     fake.handleGate = NEVER;
