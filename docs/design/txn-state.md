@@ -379,7 +379,7 @@ What a trigger does with a value is followed in all of these forms. It may be ha
 (`note({ db: ctx.innerDb, touched: ctx.touched }, id)`, where every call of `note` gives it such an object: `c.touched` stays as it is there). It may be the key of a `WeakMap` of the module: each
 mutation has its own value in Convex and in Ember, so nothing kept by it outlives the mutation. If the value did not become a slot after all, the `WeakMap` has its `module-state` item as before.
 
-A flush may be given one member of its `ctx` to hand on (`book(ctx.scheduler, run)`), and what it writes through helpers fires the triggers when its `ctx` does.
+A flush may hand on `ctx.db` or `ctx.scheduler` by itself (`book(ctx.scheduler, run)`), and what it writes through helpers fires the triggers when its `ctx` does.
 
 ### Triggers registered in a loop
 

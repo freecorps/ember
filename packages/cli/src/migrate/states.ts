@@ -11,8 +11,10 @@
 // - What makes it is a value of the language and nothing else: literals, `new Set/Map/Array(…)` of such, or a function whose whole
 //   body is one `return` of those (`plain`).
 // - `onSuccess` does nothing but flush them, each once, one after the other: `await f(ctx, value)`, or a loop over the record
-//   that makes them (`await RUNS[k].flush(ctx, ctx[k])`). A check of one value after its flush (`if (touched.size) throw …`)
-//   stays, word for word, at the end of that flush.
+//   that makes them (`await RUNS[k].flush(ctx, ctx[k])`), there or in a function that is read with what the call gives it: a loop is each
+//   of its keys in turn. A check of one value after its flush (`if (touched.size) throw …`) stays, word for word, at the end of that flush.
+// - A check after them that only finds what was added to one after its flush, and then only throws or logs, goes: Ember throws. What it
+//   compares is run (`Watch`, fresh.ts). Then a value, or a part of it, may be nowhere that no `ctx` leads to (`keepsRun`).
 // - A flush reads nothing of `ctx` that a builder added, but for these.
 // - Where the flush of a value that nothing used may do something (fresh.ts), the builder asks for it itself, in a `.use()`: in Convex
 //   `onSuccess` ran in each of its mutations.

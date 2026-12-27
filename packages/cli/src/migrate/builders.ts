@@ -94,7 +94,7 @@ const JOBS = new Set(["scheduler.runAfter", "scheduler.runAt", "scheduler.cancel
 /** Writes: in Ember each fires the triggers of its table (`Reader.write`). */
 const WRITES = new Set(["db.insert", "db.patch", "db.replace", "db.delete"]);
 /** What of its `ctx` it may give a function of the app by itself. */
-const HANDED = new Set(["db", "scheduler", "auth"]);
+const HANDED = new Set(["db", "scheduler"]);
 /** What Convex gives a trigger besides what a builder added to `ctx`. */
 /** What of a trigger's `ctx` writes to no table there. (`innerDb`: `innerUses` reads it.) */
 const NO_WRITES = new Set(["auth", "storage", "scheduler", "innerDb"]);
