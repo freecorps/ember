@@ -103,7 +103,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { heldBack, renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
+import { heldBack, renewalTime, TokenChecks, within, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -124,9 +124,11 @@ import {
   type AppSyncRead,
   type AuditCursor,
   type AuditPage,
+  type EmberAuthVerifyOptions,
   type EmberConfig,
   type EmberEnv,
   type ReplicationSourceRpc,
+  type TokenRenewal,
 } from "./config.ts";
 import type { AuthCtx, Engine, Identity, Job, MutationBatchItem, ReadSet, RowChange } from "./engine-types.ts";
 import {
@@ -1108,10 +1110,38 @@ const isExpired = (identity: Identity | null): boolean => identity?.exp !== unde
 
 /** Which identities a revocation reaches: one subject, or every identity whose claim `claim` equals `value`. */
 export type RevokeMatch = { subject: string } | { claim: string; value: string | number };
-/** How long a revocation is remembered by default (an unexpired token presented again is refused meanwhile). */
+/** How long a revocation is remembered at least, unless the call says (an unexpired token presented again is refused meanwhile). */
 const REVOKE_MS = 10 * 60_000;
 /** The longest a revocation is remembered. */
 const REVOKE_MAX_MS = 24 * HOUR;
+/** Past the life of a token, for clocks that differ. */
+const REVOKE_MARGIN_MS = 60_000;
+/** How long an upgrade may take from the Worker's check of its token to the shard: a revocation that is not remembered counts for it that long. */
+const UPGRADE_MS = 60_000;
+/** How long the hook has to say how long a token lives (`tokenTtl`): the sockets are cut after it. */
+const TOKEN_TTL_WAIT_MS = 2_000;
+/** How often a token is asked about before its socket is refused, because each answer was overtaken by a revocation. */
+const TOKEN_ASKS = 3;
+
+/**
+ * How long a revocation is remembered when the call does not say: as long as a token issued before it can live
+ * (`EmberAuthHook.tokenTtl`), so none is good again before it ends, and 10 minutes at least. A hook that knows no limit, or
+ * fails to say in time, gets the longest there is; one without `tokenTtl` (`remoteAuth`, an app's own) the 10 minutes.
+ */
+export async function revokeMsOf(hook: { tokenTtl?(): number | null | Promise<number | null> } | null | undefined): Promise<number> {
+  if (!hook?.tokenTtl) return REVOKE_MS;
+  const ttl = await within((async () => hook.tokenTtl!())().catch(() => null), TOKEN_TTL_WAIT_MS);
+  return typeof ttl === "number" && Number.isFinite(ttl) ? Math.min(REVOKE_MAX_MS, Math.max(REVOKE_MS, ttl * 1000 + REVOKE_MARGIN_MS)) : REVOKE_MAX_MS;
+}
+
+/** Whose a token was found to be, for a hook that is asked about it again. */
+const whose = ({ subject, claims }: Identity): Omit<TokenRenewal, "used"> => ({ subject, ...(typeof claims?.sid === "string" ? { sid: claims.sid } : {}) });
+
+/** When the token of `identity` was issued (ms), or null when it does not say (a session token, an API key). */
+const issuedAt = (identity: Identity): number | null => {
+  const iat = typeof identity.iat === "number" ? identity.iat : identity.claims?.iat;
+  return typeof iat === "number" ? iat * 1000 : null;
+};
 
 /** Why `match` is not a `RevokeMatch` (null when it is). */
 export function revokeMatchError(match: unknown): string | null {
@@ -8236,17 +8266,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A new socket begins a due pull check; its first messages wait for it (§6.1).
     this.pullGate();
     const idHeader = request.headers.get("x-ember-identity");
-    const identity = idHeader ? kept(JSON.parse(idHeader) as Identity) : null;
-    // The Worker verified the token, but this shard was told its session ended (`revokeSockets`).
-    if (this.isRevoked(identity)) return new Response("access revoked: sign in again", { status: 401 });
+    let identity = idHeader ? kept(JSON.parse(idHeader) as Identity) : null;
     const token = identity ? (request.headers.get("x-ember-token") ?? undefined) : undefined;
+    // The client's address goes with the socket as a tag, which a hibernation keeps: the auth hook counts by it (`EmberAuthVerifyOptions.client`).
+    const ip = request.headers.get("cf-connecting-ip");
+    const from = ip && ip.length <= 64 ? ip : undefined;
+    // The Worker verified the token, but this shard was told its session ended (`revokeSockets`).
+    let revoked = this.isRevoked(identity);
+    if (identity && !revoked && this.mayPredate(identity, this.unremembered)) {
+      // It may have verified it before that, and the identity does not say: asked again here.
+      const now = token === undefined ? null : await this.verifyToken(token, from, identity);
+      if (now?.unavailable) return new Response("the token could not be checked: retry", { status: 503, headers: { "retry-after": "1" } });
+      revoked = !now?.identity;
+      identity = now?.identity ?? null;
+    }
+    if (revoked) return new Response("access revoked: sign in again", { status: 401 });
     const pair = new WebSocketPair();
     const server = pair[1];
     const sid = crypto.randomUUID();
     if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
-    // The client's address goes with the socket as a tag, which a hibernation keeps: the auth hook counts by it (`EmberAuthVerifyOptions.client`).
-    const from = request.headers.get("cf-connecting-ip");
-    this.ctx.acceptWebSocket(server, [`sid:${sid}`, ...(from && from.length <= 64 ? [`ip:${from}`] : [])]);
+    this.ctx.acceptWebSocket(server, [`sid:${sid}`, ...(from ? [`ip:${from}`] : [])]);
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -8435,7 +8474,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
-          const v = await this.verifyToken(msg.token, ws);
+          const v = await this.verifyToken(msg.token, this.addressOf(ws));
           if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
@@ -8552,7 +8591,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // `token: null` = sign out: the socket continues anonymously.
         let identity: Identity | null = null;
         if (msg.token !== null) {
-          const v = await this.verifyToken(msg.token, ws);
+          const v = await this.verifyToken(msg.token, this.addressOf(ws));
           if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
@@ -8625,10 +8664,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return { renew: renewalTime(identity.exp) };
   }
 
-  private asker(ws: WebSocket, sid: string, token: string, { subject, claims }: Identity): Asker {
-    const id = claims?.sid;
+  private asker(ws: WebSocket, sid: string, token: string, identity: Identity): Asker {
     return {
-      renewal: () => ({ subject, ...(typeof id === "string" ? { sid: id } : {}) }),
+      renewal: () => whose(identity),
       waits: () => this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token,
     };
   }
@@ -8818,21 +8856,51 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** The auth hook's background work (the JWKS refresh after its TTL) outlives the event that started it. */
   private readonly waitUntil = (p: Promise<unknown>): void => this.ctx.waitUntil(p);
 
+  /** The address that the client of `ws` connected from, where it is known. */
+  private addressOf(ws: WebSocket): string | undefined {
+    return this.ctx.getTags(ws).find((t) => t.startsWith("ip:"))?.slice(3);
+  }
+
   /**
-   * A verified, unexpired, unrevoked identity, or null; `revoked` when a remembered revocation (`revokeSockets`) refused
+   * A verified, unexpired, unrevoked identity, or null; `revoked` when a revocation (`revokeSockets`) refused
    * it (#217 b4: the refusal says so, and the client asks for a fresh token); `unavailable` when it could not be checked
    * (the hook threw), which says nothing about the token (#424).
+   *
+   * An answer may be from before a revocation that came while it was on its way, and one without `iat` (a session token)
+   * does not say. The hook is then asked again, of the live session: that answer is from after it, so a session that
+   * ended is refused and a new sign-in is not. A JWT is refused instead: it says the same however often it is asked about.
+   * `said`: the Worker's answer, asked about again at once.
    */
-  private async verifyToken(token: string, ws: WebSocket): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
+  private async verifyToken(token: string, client: string | undefined, said?: Identity): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
+    const jwt = unverifiedJwtPayload(token) !== null;
+    if (said && jwt) return { identity: null, revoked: true };
+    const ask = (opts: Partial<EmberAuthVerifyOptions>) => (async () => hook.verify(token, { waitUntil: this.waitUntil, ...(client ? { client } : {}), ...opts }))();
     try {
-      const client = this.ctx.getTags(ws).find((t) => t.startsWith("ip:"))?.slice(3);
-      const verified = (await hook.verify(token, { waitUntil: this.waitUntil, ...(client ? { client } : {}) })) ?? null;
-      const identity = verified && outsideIdentity(verified);
-      if (isExpired(identity)) return { identity: null, revoked: false };
-      if (this.isRevoked(identity)) return { identity: null, revoked: true };
-      return { identity: identity && kept(identity), revoked: false };
+      for (let asks = said ? 1 : 0, last = said; asks < TOKEN_ASKS; asks++) {
+        const meanwhile: RevokeMatch[] = [];
+        this.arriving.add(meanwhile);
+        let verified: Identity | null;
+        try {
+          if (!last) verified = (await ask({})) ?? null;
+          else {
+            const again = await within(ask({ sensitive: true, renewal: { ...whose(last), used: false } }).then((identity) => ({ identity })), this.tokenChecks.limits.attemptMs);
+            if (!again) throw new Error("no answer in time to a check after a revocation");
+            verified = again.identity ?? null;
+          }
+        } finally {
+          this.arriving.delete(meanwhile);
+        }
+        const identity = verified && kept(outsideIdentity(verified));
+        if (!identity || isExpired(identity)) return { identity: null, revoked: last !== undefined };
+        if (this.isRevoked(identity)) return { identity: null, revoked: true };
+        const came = meanwhile.some((m) => revokeMatches(m, identity));
+        if (!came && (last || !this.mayPredate(identity))) return { identity, revoked: false };
+        if (jwt || issuedAt(identity) !== null) return { identity: null, revoked: true };
+        last = identity;
+      }
+      return { identity: null, revoked: true };
     } catch (e) {
       // (One that the hook holds back is as many as its client sends.)
       if (heldBack(e) === null) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
@@ -9247,23 +9315,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * Ends access for an identity on this shard now, instead of when its token expires (an app's session-end hook: a
    * sign-out, a revoked session, a password reset, a member removed). Every socket whose identity `match` reaches is
    * told `authExpired` and runs nothing until it sends a fresh token (`close: true` closes it instead, code 4401). For
-   * `forMs` (default 10 minutes, at most 24 hours) a token for that identity issued before now is refused here, on
+   * `forMs` (default: as long as a token of the app's lives, 10 minutes at least; at most 24 hours) a token for that identity issued before now is refused here, on
    * sockets and on HTTP calls, so a client cannot come back with the same unexpired JWT; a token whose `iat` is later
    * (a new sign-in) is not affected. `{ claim: "sid", value }` reaches one session; `{ subject }` every session of a
    * user. An identity is whole or its socket has none (`saveAttachment`), so every claim is matched. Returns the sockets reached.
    *
    * No mutation this shard already holds under that identity commits once this returned, whatever `forMs` and the token's
    * `iat` (`refuseWaiting`): those queued for a group commit, and calls whose identity is known and that wait to be queued.
-   * What waits behind a `hello` or `auth` still being verified has none yet.
+   * What waits behind a `hello` or `auth` still being verified has none yet; that socket gets no access by an answer from
+   * before the revocation (`verifyToken`).
+   *
+   * `forMs` left out: `revokeMsOf`, as long as a token of the app's lives.
    */
   async revokeSockets(shard: string, match: RevokeMatch, opts: { forMs?: number; close?: boolean } = {}): Promise<{ sockets: number }> {
     this.setShardName(shard);
     const invalid = revokeMatchError(match);
     if (invalid) throw Object.assign(new Error(invalid), { code: "InvalidArgument" });
+    const forMs = Math.min(REVOKE_MAX_MS, Math.max(0, opts.forMs ?? (await revokeMsOf(this.cfg.auth))));
     // Not remembered: the caller must know the revocation did not happen (sockets here run nothing anyway).
     this.assertNotAhead();
     const now = Date.now();
-    const forMs = Math.min(REVOKE_MAX_MS, Math.max(0, opts.forMs ?? REVOKE_MS));
+    this.unremembered = this.unremembered.filter((r) => r.until > now);
     this.driver.exec("DELETE FROM _ember_revoked WHERE until <= ?", now);
     if (forMs > 0) {
       this.driver.exec(
@@ -9273,6 +9345,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } else {
       // Remember nothing: an earlier revocation of the same identity is forgotten too.
       this.driver.exec("DELETE FROM _ember_revoked WHERE k = ?", revokeKey(match));
+      this.unremembered.push({ match, until: now + UPGRADE_MS });
     }
     this.revocations = null;
     this.tokenChecks.forget((identity) => revokeMatches(match, identity));
@@ -9348,29 +9421,46 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Revocations still remembered (`revokeSockets`), cached until the next one. */
   private revocations: Array<{ match: RevokeMatch; at: number; until: number }> | null = null;
 
-  /** Whether `identity` holds a token issued before a revocation that reaches it and is still remembered. */
-  private isRevoked(identity: Identity | null): boolean {
+  /**
+   * The revocations of the last minute that are not remembered (`forMs: 0`), for an upgrade whose token the Worker checked before one
+   * of them. In memory only: an object that starts again in between has forgotten them, and goes by the Worker's answer.
+   */
+  private unremembered: Array<{ match: RevokeMatch; until: number }> = [];
+
+  private remembered(): Array<{ match: RevokeMatch; at: number; until: number }> {
     // A shard that only reads (`readOnlyStop`): `_ember_revoked` is not read, and nothing runs for any identity anyway (callers
     // refuse right after; `checkIdentity` refuses on its own).
-    if (!identity || this.readOnlyStop) return false;
-    if (!this.revocations) {
-      this.revocations = this.driver
-        .exec("SELECT k, at, until FROM _ember_revoked")
-        .rows.map((r) => ({ match: revokeOf(r.k as string), at: r.at as number, until: r.until as number }))
-        .filter((r): r is { match: RevokeMatch; at: number; until: number } => r.match !== null);
-    }
-    if (!this.revocations.length) return false;
+    if (this.readOnlyStop) return [];
+    return (this.revocations ??= this.driver
+      .exec("SELECT k, at, until FROM _ember_revoked")
+      .rows.map((r) => ({ match: revokeOf(r.k as string), at: r.at as number, until: r.until as number }))
+      .filter((r): r is { match: RevokeMatch; at: number; until: number } => r.match !== null));
+  }
+
+  /** Whether `identity` holds a token issued before a revocation that reaches it and is still remembered. */
+  private isRevoked(identity: Identity | null): boolean {
+    if (!identity || !this.remembered().length) return false;
     const now = Date.now();
-    const issued = typeof identity.iat === "number" ? identity.iat : typeof identity.claims?.iat === "number" ? (identity.claims.iat as number) : null;
-    const iat = issued === null ? null : issued * 1000;
-    return this.revocations.some(
+    const iat = issuedAt(identity);
+    return this.remembered().some(
       (r) =>
         r.until > now &&
         revokeMatches(r.match, identity) &&
         // No `iat`: a session's own revocation (its `sid`) still refuses it, but a whole user's cannot, since a new
-        // sign-in could not be told apart (opaque session tokens are checked against the session store anyway).
+        // sign-in could not be told apart. The token of a socket is asked about again instead (`mayPredate`).
         (iat === null ? !("subject" in r.match) : iat <= r.at),
     );
+  }
+
+  /**
+   * Whether what was said of a token may be from before a revocation of its whole user, or before one of `others`, which
+   * the identity cannot tell: it has no `iat`.
+   */
+  private mayPredate(identity: Identity, others: ReadonlyArray<{ match: RevokeMatch; until: number }> = []): boolean {
+    if (issuedAt(identity) !== null) return false;
+    const now = Date.now();
+    const reaches = (r: { match: RevokeMatch; until: number }) => r.until > now && revokeMatches(r.match, identity);
+    return this.remembered().some(reaches) || others.some(reaches);
   }
 
   /** For the Worker before it runs an action as `identity`: the refusal when this shard holds it as revoked. */

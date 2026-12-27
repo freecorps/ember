@@ -726,6 +726,16 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   gone. Code outside that shard which looks for sessions by `activeOrganizationId` after a removal finds none.
 - **After `ember restore` of an organization's shard**, its `auth:*` rows are those of the bookmark until the `Auth` object
   has sent them again, normally moments later. The command waits for them, and warns when they did not come.
+- **How long a revocation holds.** A shard that was told of one (`auth/revoke`, `revokeSockets`) refuses the tokens issued
+  before it for `ember.jwtTtl` and a minute more, 10 minutes at least and 24 hours at most, so an older JWT is not good
+  again before it ends. Your own `forMs` in `revokeSockets` goes first: give at least `jwtTtl`. Keep `jwtTtl` to minutes;
+  over 24 hours (or a number, an absolute time) a JWT can outlive the revocation, and `ember codegen` warns. With
+  `remoteAuth` Ember does not know how long the origin's JWTs live, and holds a revocation for 10 minutes: an origin with
+  longer ones gives `forMs` with each call. A hook of your own around `emberAuth`'s passes
+  `tokenTtl: () => auth.tokenTtl()` on.
+- A **`session_data` value** (Better Auth's cookie cache) sent as a token is checked against its session, one `Auth` call
+  each time, so it ends with the session. `verifyRequest`, in code of your own, still answers a request's *cookies* from
+  that cache, as Better Auth does: pass `{ sensitive: true }` where a session that ended must be refused.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
   `input: false`; `ember codegen` refuses one that a user can write (not a value made from another one:
   `user.tier === "staff" ? "support" : null` is not seen, so make sure that no user can write `tier`). The role is in

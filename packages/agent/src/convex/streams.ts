@@ -3,7 +3,7 @@
 // backfill: a stream is found from the open row of its generation, whose link names it, and its chunks from its tail.
 import { defineTable, EmberError, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { fitting, type Ctx, type ReadCtx } from "../component.ts";
+import { fitting, sibling, type Ctx, type ReadCtx } from "../component.ts";
 import { messagesOf, NOTHING, reduceChunks } from "./chunks.ts";
 import type { StreamDelta, StreamMessage } from "./validators.ts";
 
@@ -52,8 +52,6 @@ type Db = {
   delete(id: string): void;
 };
 const db = (ctx: ReadCtx) => ctx.db as unknown as Db;
-/** The id of `table` with the end of `id`, or with `end`: an id of a component starts with the component's name. */
-export const sibling = (id: string, table: string, end = id.slice(id.lastIndexOf("_") + 1)) => id.replace(/[A-Za-z]+_[^_]+$/, `${table}_${end}`);
 const endOf = (id: string) => id.slice(id.lastIndexOf("_") + 1);
 const streamAt = (ctx: ReadCtx, id: string): Stream | null => (/(^|\W)streams_[^_]+$/.test(id) ? db(ctx).get<"streams">(id) : null);
 const chunkAt = (ctx: ReadCtx, id: string): Chunk | null => db(ctx).get<"streamChunks">(id);

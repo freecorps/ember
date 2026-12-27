@@ -10,7 +10,7 @@ The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plai
 
 - `lazy.ts` is what the generated Worker imports: Better Auth loads on first use, and nothing light may import it (`settings.ts`, `routing.ts`, `verify-core.ts`, `minted.ts`, `stub.ts` do not). `worker.ts` is the whole of it with the Durable Object.
 - `options.ts` makes the options Better Auth runs with. The app's option and plugin objects are never written: `overlay.ts` is the only way to change one (#497).
-- `codegen.ts` is what the CLI reads (descriptors, reserved names, `operatorClaimProblem`); `reserved-tables.ts` is an entry that imports nothing. `todo.ts` is an option still missing (#238; the CLI's `auth-todo.ts`).
+- `codegen.ts` is what the CLI reads (descriptors, reserved names, `operatorClaimProblem`, and `authTokenNotes`: a `jwtTtl` that a revocation cannot outlast); `reserved-tables.ts` is an entry that imports nothing. `todo.ts` is an option still missing (#238; the CLI's `auth-todo.ts`).
 
 ## Verifying and refreshing a token
 
@@ -24,6 +24,7 @@ The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plai
 
 ## What Ember adds to Better Auth's rows
 
+- **How long a revocation holds**: the hook's `tokenTtl` (`worker.ts`, `lazy.ts`; in the build's settings), read by `revokeMsOf` of the runtime's `shard.ts`; `remote.ts` has none. A token whose check a revocation overtakes, and a cookie-cache value shown as one (`verify-core.ts` asks its session), with the real object: `test/plugins/revoke.test.ts`.
 - **What never leaves the object**: `hidden.ts`. A field that a plugin's `init` hides, while rows go to the app's shards, refuses every call (`init-fields.ts`, `AuthFieldHidden`; `AUTH_HIDDEN_USER` in `own-alarm.ts`; #507, `test/plugins/init-hides.test.ts`).
 - **One `member` row per person and organization** (#611): `one-member.ts`, and `import-members.ts` for an import.
 - **The end of a membership** clears the active organization on the person's sessions, and keeps for the organization's shard which they were (`_ember_active_org_ended`, read by `command-authority.ts`): `active-org.ts` (`test/plugins/active-org.test.ts`).

@@ -792,7 +792,7 @@ export interface WorkerBuild {
   authRefreshMissing?: "auth-package" | "not-evaluated";
   /**
    * #358: what codegen warns about local auth's `ember.refresh` (`authRefreshNotes`: the mode off because of
-   * `disabledPaths`, an entry that matches nothing), carried so a `--prebuilt` deploy, which runs no codegen, says it too.
+   * `disabledPaths`, an entry that matches nothing) and its `ember.jwtTtl` (`authTokenNotes`), carried so a `--prebuilt` deploy, which runs no codegen, says it too.
    */
   authRefreshNotes?: string[];
   /** The options missing in ember/auth.config.ts (`todo()`): a deploy refuses the build, a `--prebuilt` one too. */
@@ -1019,11 +1019,15 @@ function shardsAsked(cfg: unknown): number {
   }
 }
 
-/** `authRefreshNotes` of an evaluated ember/auth.config.ts; none from an auth package without it. */
+/** `authRefreshNotes` and `authTokenNotes` of an evaluated ember/auth.config.ts; none from an auth package without them. */
 async function refreshNotes(cfg: unknown): Promise<string[]> {
   const mod = await import("@freecorps/ember-auth");
-  if (!("authRefreshNotes" in mod) || typeof mod.authRefreshNotes !== "function" || cfg === undefined || cfg === null) return [];
-  return mod.authRefreshNotes(cfg as Parameters<typeof mod.authRefreshNotes>[0]);
+  if (cfg === undefined || cfg === null) return [];
+  const config = cfg as Parameters<typeof mod.authRefreshNotes>[0];
+  return [
+    ...("authRefreshNotes" in mod && typeof mod.authRefreshNotes === "function" ? mod.authRefreshNotes(config) : []),
+    ...("authTokenNotes" in mod && typeof mod.authTokenNotes === "function" ? mod.authTokenNotes(config) : []),
+  ];
 }
 
 /** `authRefreshOptions` of an evaluated ember/auth.config.ts; undefined from an auth package without it. */

@@ -327,6 +327,7 @@ export function remoteAuth(sso: SsoSettings) {
     /** `EmberAuthHook.renews`: a session token's identity ends with the JWT it was exchanged for, not with the session. */
     renews: () => true,
     verifier: () => verifier,
+    // No `tokenTtl`: how long the origin's JWTs live is the origin's to know. A shard remembers a revocation for 10 minutes, or for the call's `forMs`.
     /** Where users, sessions and keys live (`EmberAuthHook.remote`): the dashboard says so instead of an error. */
     remote: { from: sso.from },
     /** Session lookup counters (tests, diagnostics); null without `sessionLookup`. */

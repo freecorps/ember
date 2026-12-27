@@ -357,9 +357,17 @@ export class AggregateMaintainer {
     }
     // Other copies of `x` are left: one written row, and min/max stay as they are (no seek). The last copy: the
     // UPDATE matches nothing and the entry is deleted (one written row, not an update to 0 and then a delete).
-    if (this.exec(`UPDATE ${mmTable} SET "n" = "n" - 1 WHERE "key" = ? AND "n" > 1 RETURNING "n"`, k).length) return;
-    this.exec(`DELETE FROM ${mmTable} WHERE "key" = ?`, k);
-    if (!seek) return;
+    const takeOut = (entry: Uint8Array): "copies left" | "gone" | "none" => {
+      if (this.exec(`UPDATE ${mmTable} SET "n" = "n" - 1 WHERE "key" = ? AND "n" > 1 RETURNING "n"`, entry).length) return "copies left";
+      return this.exec(`DELETE FROM ${mmTable} WHERE "key" = ? RETURNING "n"`, entry).length ? "gone" : "none";
+    };
+    let out = takeOut(k);
+    // Before 0.12 a zero that only changed its sign kept its first entry (`0` and `-0` have two keys): it is that one.
+    if (out === "none" && x === 0) {
+      x = Object.is(x, -0) ? 0 : -0;
+      out = takeOut(concatBytes(prefix, encodeKey([x])));
+    }
+    if (out === "copies left" || !seek) return;
     const first = (dir: "ASC" | "DESC"): unknown => {
       const r = this.exec(`SELECT "key" FROM ${mmTable} WHERE "key" > ? AND "key" < ? ORDER BY "key" ${dir} LIMIT 1`, prefix, concatBytes(prefix, Uint8Array.of(0xff)))[0];
       if (!r) return null;
@@ -408,8 +416,8 @@ function addSums(fields: readonly string[], next: AggregateValue, doc: Doc, sign
 /** Fields with a min/max multiset (index = field number in the mm key). */
 const mmFields = (spec: AggregateSpec): string[] => [...new Set([...spec.config.min, ...spec.config.max])];
 
-/** Equal as an aggregate sees them (an absent value equals only another absent one). */
-const sameValue = (x: unknown, y: unknown): boolean => x === y || (x !== undefined && y !== undefined && compareValues(x, y) === 0);
+/** Equal as an aggregate sees them (an absent value equals only another absent one). By key: `0` and `-0` have two. */
+const sameValue = (x: unknown, y: unknown): boolean => Object.is(x, y) || (x !== undefined && y !== undefined && compareValues(x, y) === 0);
 
 function sameContribution(plan: Plan, a: Doc, b: Doc): boolean {
   for (const f of plan.contribution) if (!sameValue(fieldOf(a, f), fieldOf(b, f))) return false;

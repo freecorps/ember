@@ -45,7 +45,7 @@ const SPREAD = 0.2;
 export const renewalTime = (exp: number, now = Date.now()): number => Math.floor(exp * 1000 - Math.random() * SPREAD * Math.max(0, exp * 1000 - now));
 
 /** `p`, or null after `ms`. Its timer goes with it: one left behind would keep the object from hibernating. */
-async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
+export async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     return await Promise.race([p, new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))]);
