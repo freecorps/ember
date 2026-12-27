@@ -7999,9 +7999,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * The import that is open (server import-window.ts). A shard without one is asked once in its life, so that it pays nothing at an arm or an alarm; that
-   * first time it notices what an older runtime left, before anything goes by `_files`. Only for when and whether to ask: whatever takes a file or a body
-   * away reads it in its own transaction.
+   * The import that is open (server import-window.ts). Each instance of a shard without one asks once, at its first arm, in a statement that reads
+   * no row; later arms and alarms pay nothing. That first time it notices what an older runtime left, before anything goes by `_files`. Only for when and
+   * whether to ask: whatever takes a file or a body away reads it in its own transaction.
    */
   private importNow(): OpenImport | null {
     if (this.noImport) return null;
