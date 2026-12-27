@@ -1,7 +1,7 @@
 // `finishAllScheduledFunctions(vi.runAllTimers)` moves the clock while a scheduled action runs. The action's own deadline must not
 // pass while it works, and one that sleeps must still wake up.
 import { defineSchema, defineTable, internalActionGeneric as internalAction, mutationGeneric as mutation, queryGeneric as query, unsafeRef, v, type ActionCtx } from "@freecorps/ember-server";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { convexTest } from "../src/convex-test.ts";
 
 const MINUTE = 60_000;
@@ -151,4 +151,71 @@ it("one job sleeps while another works", async () => {
 it("an action that polls sees what a later job writes", async () => {
   const { log } = await run({ fn: "poll" }, { fn: "nap", args: { ms: 10_000, what: "ready" } });
   expect(log).toEqual(["ready", "seen"]);
+});
+
+describe("the rounds of finishAllScheduledFunctions", () => {
+  /** `chain`: jobs one after the other, `ms` apart. `fork`: a job without an end, and one that is far ahead. */
+  const lines = {
+    chain: mutation({ args: { n: v.number(), ms: v.number() }, handler: (ctx, { n, ms }) => {
+      ctx.db.insert("log", { what: `chain ${n}`, at: ctx.now });
+      if (n > 1) ctx.scheduler.runAfter(ms, unsafeRef<"mutation">("lines:chain"), { n: n - 1, ms });
+    } }),
+    forever: mutation({ args: { ms: v.number() }, handler: (ctx, { ms }) => void ctx.scheduler.runAfter(ms, unsafeRef<"mutation">("lines:forever"), { ms }) }),
+    fork: mutation({ args: { ms: v.number() }, handler: (ctx, { ms }) => {
+      ctx.scheduler.runAfter(ms, unsafeRef<"mutation">("lines:forever"), { ms });
+      ctx.scheduler.runAfter(60 * MINUTE, unsafeRef<"mutation">("lines:chain"), { n: 1, ms });
+    } }),
+    log: query({ handler: (ctx) => ctx.db.query("log").collect().map((l) => l.what) }),
+  };
+  const start = async (fn: "chain" | "forever" | "fork", args: object) => {
+    const t = convexTest(schema, { lines });
+    await t.mutation(unsafeRef<"mutation">(`lines:${fn}`), args as never);
+    return { t, log: () => t.query(unsafeRef<"query">("lines:log"), {}) as Promise<string[]> };
+  };
+  /** Moves the clock at every `n`th call: the turns between wait, however fast the machine is. */
+  const every = (n: number) => {
+    let calls = 0;
+    return () => void (++calls % n === 0 && vi.runAllTimers());
+  };
+
+  it("a turn that waits for a timer is none", async () => {
+    const { t, log } = await start("chain", { n: 5, ms: 1000 });
+    // Four sets of jobs, with nineteen turns before each.
+    await t.finishAllScheduledFunctions(every(20), 5);
+    expect(await log()).toEqual(["chain 5", "chain 4", "chain 3", "chain 2", "chain 1"]);
+  });
+
+  it("nor is one under real timers", async () => {
+    vi.useRealTimers();
+    const { t, log } = await start("chain", { n: 5, ms: 5 });
+    await t.finishAllScheduledFunctions(() => undefined, 5);
+    expect(await log()).toHaveLength(5);
+  });
+
+  it("each is a set of jobs that ran, and one more has to be allowed than there are, as in convex-test", async () => {
+    const { t } = await start("chain", { n: 5, ms: 1000 });
+    await expect(t.finishAllScheduledFunctions(vi.runAllTimers, 4)).rejects.toThrow(/after 4 rounds.*maxIterations/);
+    const again = await start("chain", { n: 5, ms: 1000 });
+    await again.t.finishAllScheduledFunctions(vi.runAllTimers, 5);
+  });
+
+  it.each(["fake", "real"])("a job without an end is an error, that names what waits and how often each ran (%s timers)", async (timers) => {
+    if (timers === "real") vi.useRealTimers();
+    const { t } = await start("fork", { ms: 1000 / (timers === "real" ? 200 : 1) });
+    const e = await t.finishAllScheduledFunctions(timers === "real" ? () => undefined : () => vi.advanceTimersByTime(1000), 7).then(() => "no error", (e: Error) => e.message);
+    expect(e).toMatch(/still pending after 7 rounds/);
+    expect(e).toMatch(/Pending: lines:forever \(due .*lines:chain \(due /);
+    // (Two of them within one turn, where a real clock jumps.)
+    expect(Number(/Ran meanwhile: lines:forever (\d+) times/.exec(e)![1])).toBeGreaterThanOrEqual(7);
+    t.close();
+  });
+
+  it("a timer that never fires is given up after twenty turns, and what is left waits on", async () => {
+    const { t } = await start("chain", { n: 2, ms: 1000 });
+    let turns = 0;
+    await t.finishAllScheduledFunctions(() => void turns++, 5);
+    expect(turns).toBeGreaterThanOrEqual(20);
+    expect(turns).toBeLessThanOrEqual(25);
+    expect((await t.ember()).scheduled()).toHaveLength(1);
+  });
 });

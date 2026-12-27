@@ -131,6 +131,10 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   loop, so that a deadline which a function sets for its own work does not pass while it works. An action that waits for
   something else than `ctx` and timers (a `fetch` that is not mocked) may still see the clock move. A function whose timer it cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left
   out without an error, as in convex-test.
+- `finishAllScheduledFunctions(advanceTimers, maxIterations = 100)`: a round is a set of scheduled functions that ran, and there have
+  to be fewer than `maxIterations`. The error names what still waits and how often each function ran. A turn that only waits for a
+  timer is no round (convex-test counts those too, so that a few short delays under real timers may use them up). After 20 such
+  turns in a row a job is left out as above, and after 2,000 a command of `ctx.authCommands` that is tried again is an error.
 - `convexTest({ schema, modules })` is the same as `convexTest(schema, modules)`, and takes the options below in the same
   object. `TestConvex<typeof schema>` is the type of its `t`, for a helper that takes one. Over a data model, as Convex has
   them: `TestConvexForDataModelAndIdentity<DataModel>` (or `TestConvexRoot`) is the same `t`, `TestConvexForDataModel<DataModel>`
