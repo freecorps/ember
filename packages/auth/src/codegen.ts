@@ -112,6 +112,18 @@ export function authRefreshNotes(config: EmberAuthConfig | EmberAuthFactory | Be
     .map((p) => `auth: disabledPaths lists ${JSON.stringify(p)}, which Better Auth never matches (it compares entries verbatim with the path after ${JSON.stringify(basePath)}, without a trailing slash): /token stays served, by the Worker refresh too; list "/token" to disable it`);
 }
 
+/** The longest `ember.jwtTtl`, in seconds, that a shard remembers a revocation for (24 hours, less the minute that it adds: `REVOKE_MAX_MS` of `@freecorps/ember-runtime`). */
+const REVOCABLE_TTL_S = 86_400 - 60;
+
+/** What codegen warns about `ember.jwtTtl`: JWTs that may outlive the revocation of their session. Empty otherwise. */
+export function authTokenNotes(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): string[] {
+  const { jwtTtl } = (resolveAuthConfig(config, {}) as { ember?: { jwtTtl?: unknown } }).ember ?? {};
+  const ttl = jwtTtlSeconds(jwtTtl);
+  if (ttl !== null && ttl <= REVOCABLE_TTL_S) return [];
+  const why = ttl === null ? "is no duration, so nobody can tell how long a token lives" : "is longer than that";
+  return [`auth: a shard remembers for at most 24 hours that a session was revoked, and ember.jwtTtl (${JSON.stringify(jwtTtl)}) ${why}: a token of a revoked session may be accepted again after it. Set a duration below 24 hours, like "5m"`];
+}
+
 /** The operators of a `fromAuth(claim, { operator })` function, as `@freecorps/ember-server` keeps them (`OperatorSpec`). */
 export type OperatorClaim = { claim: string; in: readonly (string | true)[] };
 

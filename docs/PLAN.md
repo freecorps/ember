@@ -274,7 +274,7 @@ Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2
 
 ## 9. Auth (first-party Better Auth)
 
-- ✅ **Server-side revocation** (Brigade G8): an app's session-end hook calls `revokeSockets(shard, { claim: "sid", value } | { subject })`; sockets for that session receive `authExpired` immediately (or close), and for 10 min the shard rejects any token issued before that point, over both WebSocket and HTTP (contracts.md "Auth").
+- ✅ **Server-side revocation** (Brigade G8): an app's session-end hook calls `revokeSockets(shard, { claim: "sid", value } | { subject })`; sockets for that session receive `authExpired` immediately (or close), and for as long as a token lives (`ember.jwtTtl`; 10 min at least, 24 h at most) the shard rejects any token issued before that point, over both WebSocket and HTTP (contracts.md "Auth").
 
 Proven in the spike ✅:
 - DO SQLite adapter passes **460/460** tests from the official suite.

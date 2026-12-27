@@ -52,14 +52,15 @@ describe("emberAuthLazy", () => {
   let sessionToken = "";
 
   it("static settings come from the config (value form) and not from the function form", () => {
-    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
-    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, prewarm: { org: "org" }, worker: { hasher: "default" } });
-    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, prewarm: { org: "org" }, worker: { hasher: "default" } });
+    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
+    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
+    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({
       basePath: "/auth",
       baseURL: "https://x.test",
       cookieStrategy: "jwe",
       appClaims: false,
+      tokenTtl: 300,
       prewarm: { org: "org" },
       worker: { hasher: "default" },
     });
@@ -70,6 +71,17 @@ describe("emberAuthLazy", () => {
     const ipAddress = { ipAddressHeaders: ["x-real-ip"], ipv6Subnet: 48 as const, trustedProxies: ["10.0.0.0/8"], disableIpTracking: false };
     expect(authStaticSettings(defineAuth({ advanced: { ipAddress } }))?.worker).toEqual({ hasher: "default", ipAddress });
     expect(authStaticSettings(config)).toBeNull();
+  });
+
+  it("tokenTtl: from the build's settings without loading Better Auth, else from the config; null for an absolute time", async () => {
+    const hour = { emailAndPassword: { enabled: true }, ember: { jwtTtl: "1h" } };
+    const settings = authStaticSettings(defineAuth(hour))!;
+    const known = fresh(settings, {}, hour as never);
+    expect([await known.a.tokenTtl(), known.loads.impl]).toEqual([3_600, 0]);
+    const { tokenTtl: _, ...older } = settings;
+    const asks = fresh(older, {}, hour as never);
+    expect([await asks.a.tokenTtl(), asks.loads.impl]).toEqual([3_600, 1]);
+    expect(authStaticSettings(defineAuth({ ember: { jwtTtl: 1_900_000_000 } }))!.tokenTtl).toBeNull();
   });
 
   it("other paths and bad tokens are answered without loading Better Auth", async () => {

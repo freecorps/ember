@@ -51,7 +51,14 @@ export interface CommandCall {
   abort(): void;
 }
 export const commandGate: { on?: ((call: CommandCall) => Promise<AuthCommandOut[]>) | undefined } = {};
+/** Runs once the object has its answer about a session, before it gives it (`revoke.test.ts`). */
+export const lookupGate: { on?: (() => Promise<void>) | undefined } = {};
 export class Auth extends outbox.wrap(auth.Auth) {
+  override async lookupSession(...a: Parameters<InstanceType<typeof auth.Auth>["lookupSession"]>) {
+    const said = await super.lookupSession(...a);
+    await lookupGate.on?.();
+    return said;
+  }
   override applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
     const run = () => super.applyCommands(source, batch);
     return commandGate.on ? commandGate.on({ shard: 0, source, batch, run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
@@ -306,10 +313,15 @@ export const hanging = new Set<string>();
 /** #235: the commands' sender, with short waits (`commands.test.ts`). */
 export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };
 
+/** An app whose JWTs live for an hour (`revoke.test.ts`). */
+export const hourAuth = emberAuth({ baseURL: ORIGIN, emailAndPassword: { enabled: true }, ember: { jwtTtl: "1h" } }, { project: "plug-hour", binding: "AUTH_HOUR" });
+export const HourAuth = hourAuth.Auth;
+
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
 // `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
 // N = 1 deliveries are unchanged by it (they never use the inbox).
-const worker = createEmberWorker({ schema: app.schema, functions: { app, claims, operator, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, replicas: subsReplicas, triggers: subsTriggers, createEngine });
+export const appAuth = { ...auth, appSync: shardsOutboxAuth.appSync! };
+const worker = createEmberWorker({ schema: app.schema, functions: { app, claims, operator, users: { sync: app.sync } }, auth: appAuth, authCommands: COMMANDS, replicas: subsReplicas, triggers: subsTriggers, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;

@@ -474,6 +474,8 @@ export interface EmberAuth {
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
   /** `EmberAuthHook.renews`: true with `ember.claims`, whose session identities end after `ember.jwtTtl` (#651). */
   renews(): boolean;
+  /** `EmberAuthHook.tokenTtl`: how long a JWT lives, in seconds (`ember.jwtTtl`); null when that is no duration. */
+  tokenTtl(): number | null;
   /** `EmberAuthHook.shardOf`: the Auth shard that a renewal of `token` asks; undefined without `ember.shards`. */
   shardOf(token: string, renewal: { sid?: string }): number | undefined;
   /** Always the authoritative DO lookup (revocation-exact). Null or `AuthUnavailable`, as `verify`. */
@@ -3142,6 +3144,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
     verify: (token: string, o?: VerifyOptions): Promise<Identity | null> => getVerifier().verify(token, o),
     renews: () => staticSettings.appClaims !== false,
+    tokenTtl: () => staticSettings.tokenTtl ?? null,
     // (As `verify` asks at a renewal, verify-core.ts.)
     shardOf: (token: string, { sid }: { sid?: string }) => (layout ? lookupShard(sid ? { sessionId: sid } : { token }) : undefined),
     verifySensitive: (token: string) => getVerifier().verify(token, { sensitive: true }),

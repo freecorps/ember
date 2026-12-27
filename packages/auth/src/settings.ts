@@ -229,6 +229,11 @@ export interface AuthStaticSettings {
    */
   appClaims?: number | false;
   /**
+   * How long a JWT lives, in seconds (`ember.jwtTtl`); null where that is no duration (a number is an absolute time). A
+   * shard remembers a revocation for as long (`EmberAuthHook.tokenTtl`). Absent from a build by an older CLI: not known.
+   */
+  tokenTtl?: number | null;
+  /**
    * The oauth-provider plugin is on: it answers the issuer metadata (`/.well-known/openid-configuration`,
    * `/.well-known/oauth-authorization-server`) at the origin's root, outside `basePath`, where OAuth clients look for it.
    */
@@ -327,6 +332,7 @@ export function staticSettingsOfResolved(config: {
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
     cookieStrategy: config.session?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
     appClaims: config.ember?.claims ? claimsTtl(config.ember.jwtTtl) : false,
+    tokenTtl: jwtTtlSeconds(config.ember?.jwtTtl),
     ...(config.plugins?.some((p) => p?.id === "oauth-provider") ? { issuerMetadata: true as const } : {}),
     // `userPasswordHooks`: the config's hooks are used only when it gives both.
     worker: {
@@ -349,6 +355,7 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     a.cookieStrategy === b.cookieStrategy &&
     // An older CLI's settings do not say (the Worker then acts as with them, which is right for both).
     (a.appClaims === undefined || b.appClaims === undefined || a.appClaims === b.appClaims) &&
+    (a.tokenTtl === undefined || b.tokenTtl === undefined || a.tokenTtl === b.tokenTtl) &&
     a.issuerMetadata === b.issuerMetadata &&
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
     (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
