@@ -112,11 +112,16 @@ test("what deletes a message deletes its row of `toolSteps`; an earlier release 
     send();
     return [threadId, lib("finishStep", { messageId, runId, parts: [{ type: "tool-call", toolCallId: "one", toolName: "look", args: {} }] }).toolMessageId];
   };
-  const [[whole], [, one], [, left], [, kept]] = [thread(), thread(), thread(), thread()];
-  expect(beside()).toBe(4);
+  const [[whole], [, one], [, other], [, left], [, kept]] = [thread(), thread(), thread(), thread(), thread()];
+  expect(beside()).toBe(5);
   h.run((ctx) => main.deleteThread(ctx, whole));
-  expect(beside()).toBe(3);
+  expect(beside()).toBe(4);
   h.run((ctx) => ctx.runMutation(c.messages.deleteByIds, { messageIds: [one] }));
+  expect(beside()).toBe(3);
+  // One that the app made another message of since.
+  h.run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: other, result: { status: "success" } }));
+  h.run((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: other, patch: { message: { role: "user", content: "never mind" } } }));
+  h.run((ctx) => ctx.runMutation(c.messages.deleteByIds, { messageIds: [other] }));
   expect(beside()).toBe(2);
   open(earlier, h.driver).mutate("@agent/lib:drop", { id: left });
   expect(beside()).toBe(2);
