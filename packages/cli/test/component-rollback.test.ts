@@ -1,9 +1,11 @@
 // Going back to the last release: its schema opens a shard that this one wrote. A field that the release does not know, in a
 // document of a table that it does, stops the whole shard there (`MigrationRefused`), whatever else the app does; a table that
 // it does not know stays as it is. So what every app comes to write needs a table of its own, and a new field of a table that
-// exists is in `ADDED`, with who writes it. `fixtures/released-component-schemas.json` has the tables of the release
+// exists is in `ADDED`, with who writes it. An index that the release has and this version dropped or changed does not stop the
+// shard: the release builds it again. Until it is built, each query by it throws `IndexNotReady`, so none is, either. `fixtures/released-component-schemas.json` has the tables of the release
 // (`scripts/component-schemas.ts` records them, docs/RELEASING.md).
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { anyComponents, createEngine, defineApp, defineSchema, defineTable, internalActionGeneric, mutationGeneric, unsafeRef, v, type ComponentDefinition, type MutationCtx, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 import { afterEach, expect, test, vi } from "vitest";
 import { COMPONENTS, componentSchema, RELEASED, type Released } from "../scripts/component-schemas.ts";
@@ -37,6 +39,9 @@ test(`no component drops or changes what ${released.version} reads, and every fi
       continue;
     }
     const [was, is] = [fieldsOf(released.manifest, table), fieldsOf(manifest, table)];
+    for (const x of released.manifest.tables[table]!.indexes) {
+      if (!manifest.tables[table]!.indexes.some((y) => isDeepStrictEqual(x, y))) changed.push(`${table}: index ${x.name}`);
+    }
     for (const f of new Set([...Object.keys(was), ...Object.keys(is)])) {
       if (!(f in was)) added.push(`${table}.${f}`);
       else if (JSON.stringify(was[f]) !== JSON.stringify(is[f])) changed.push(`${table}.${f}`);
