@@ -26,12 +26,17 @@ const vars = env as unknown as { EMBER_GIDX: string | undefined };
 
 const schema = defineSchema({ tables: { orders: defineTable({ amount: v.number() }).aggregate("total", { by: [], sum: ["amount"] }), notes: defineTable({ body: v.string() }) } });
 type Db = { insert(t: string, d: unknown): string; delete(id: string): void; query(t: string): { collect(): Array<{ _id: string; amount: number }> }; aggregate(t: string, name: string): { get(key: unknown[]): { sum: { amount: number } } } };
-/** Shards whose `map` throws, by the sum of their orders; and the runs so far, by that sum. */
+/** Shards whose `map` throws, by the sum of their orders. */
 let broken = (_sum: number): boolean => false;
+/**
+ * The runs so far of the test's own projections, by that sum. A list for each test, emptied and never replaced within one: what a
+ * test that ran out of time left behind goes on writing to its own.
+ */
 let runs: number[] = [];
 /** One projection a test: a bucket keeps what other tests sent. */
-const projection = (name: string, o: { version?: number; debounceMs?: number; aggregate?: boolean } = {}) =>
-  defineProjection(name, {
+const projection = (name: string, o: { version?: number; debounceMs?: number; aggregate?: boolean } = {}) => {
+  const mine = runs;
+  return defineProjection(name, {
     from: ["orders" as never],
     shard: "org",
     version: o.version ?? 1,
@@ -41,11 +46,12 @@ const projection = (name: string, o: { version?: number; debounceMs?: number; ag
     map: ({ db }) => {
       const d = db as unknown as Db;
       const sum = o.aggregate ? d.aggregate("orders", "total").get([]).sum.amount : d.query("orders").collect().reduce((n, r) => n + r.amount, 0);
-      runs.push(sum);
+      mine.push(sum);
       if (broken(sum)) throw new Error(`no sum of ${sum}`);
       return { sum };
     },
   });
+};
 const functions = {
   t: {
     put: mutation({ args: { amount: v.number() }, handler: (ctx, a) => (ctx as unknown as { db: Db }).db.insert("orders", a) }),
@@ -58,7 +64,8 @@ let current: ProjectionDefinition;
 let app: EmberConfig;
 const deploy = (p: ProjectionDefinition | null, build = 1, tables: object = schema) => {
   if (p) current = p;
-  app = { ...config, schema: tables, functions, triggers: undefined, app: defineApp({ projections: p ? [p] : [] }) } as unknown as EmberConfig;
+  // `groupCommit`: as in an app that says nothing of it. The one of worker.ts holds each commit for 5 ms, most of what 1,000 take.
+  app = { ...config, groupCommit: undefined, schema: tables, functions, triggers: undefined, app: defineApp({ projections: p ? [p] : [] }) } as unknown as EmberConfig;
   setEmberConfig(app);
   vars.EMBER_GIDX = JSON.stringify(p && build ? { [p.manifest.id]: build } : {});
 };
@@ -129,12 +136,11 @@ describe("from a commit to the list", () => {
     await ready();
     const [a, b] = [fresh(), fresh()];
     await run(a);
-    await sent(a, 1);
     await run(b, "put", { amount: 50 });
-    await sent(b, 50);
+    await Promise.all([sent(a, 1), sent(b, 50)]);
     const calls = vi.fn();
     network((x, pass) => (x.shard === a && calls(x.calls.length), pass()));
-    runs = [];
+    runs.length = 0;
     const before = singletonTotals();
     const at = await inside(a, async (i) => {
       const alarms: Array<number | null> = [];
@@ -156,8 +162,8 @@ describe("from a commit to the list", () => {
   });
 
   it("1,000 commits in one shard: at most one run and one request for each window (#249)", async () => {
-    // Long against the pace of the calls, so that a run for each call would show.
-    const window = 3_000;
+    // Long against the pace of the calls (1 to 3 ms each), so that a run for each call would show.
+    const window = 1_000;
     deploy(projection(own(), { debounceMs: window, aggregate: true }));
     await ready();
     const org = fresh();
@@ -165,7 +171,7 @@ describe("from a commit to the list", () => {
     await sent(org, 1);
     const calls = vi.fn();
     network((x, pass) => (x.shard === org && calls(), pass()));
-    runs = [];
+    runs.length = 0;
     const [commits, ms] = await inside(org, async (i) => {
       const shard = i as unknown as Pick<Shard, "mutation"> & { version: number };
       const [from, version] = [Date.now(), shard.version];
@@ -238,7 +244,7 @@ describe("from a commit to the list", () => {
     }
     // One commit in a shard that is being imported waits with it.
     await run(had, "put", { amount: 2 });
-    runs = [];
+    runs.length = 0;
     await sleep(1_500);
     for (const org of [had, empty]) await evictDurableObject(shardStub(org));
     await batch(had, 60);
@@ -288,7 +294,7 @@ describe("from a commit to the list", () => {
         began = (await (i as unknown as Shard).importBegin(org, { tables: ["orders"] })).ok;
       };
     });
-    runs = [];
+    runs.length = 0;
     await run(org);
     await until(() => expect(began).toBe(true));
     await sleep(300);
@@ -416,7 +422,7 @@ describe("what goes wrong", () => {
     await run(org);
     await sent(org, 1);
     await run(org);
-    runs = [];
+    runs.length = 0;
     // As the platform leaves it when `map` ended the isolate: the mark is overdue, and no line of it says why.
     await inside(org, async (_i, s) => {
       await s.storage.deleteAlarm();
