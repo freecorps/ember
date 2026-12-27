@@ -117,6 +117,36 @@ describe("ConvexQueryClient", () => {
     await until(() => result.current.data === null);
   });
 
+  test("another user signs in: an action's result goes too, and one on the screen runs again as who is signed in", async () => {
+    const asked: string[] = [];
+    const fetch = vi.fn(async (_: unknown, init: RequestInit) => {
+      const token = new Headers(init.headers).get("authorization")?.slice(7);
+      asked.push(token ? subjectOf(token).sub : "nobody");
+      return Response.json({ ok: true, value: `of ${asked.at(-1)}` });
+    });
+    const { client, wrapper, queryClient } = setup(makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }) }), { ember: { fetch: fetch as never } });
+    const action = { ...api.add } as unknown as Parameters<typeof convexAction>[0];
+    client.setAuth(async () => jwt("ana"));
+    const gone = { ...convexAction(action, { n: 1 }), gcTime: Infinity };
+    expect(await queryClient.fetchQuery(gone)).toBe("of ana");
+    const seen: unknown[] = [];
+    const { result, unmount } = renderHook(() => (seen.push(useQuery(convexAction(action, { n: 2 })).data), seen.at(-1)), { wrapper });
+    await until(() => result.current === "of ana");
+    // The same user with another source of tokens: both stay, and nothing runs again.
+    await act(async () => client.setAuth(async () => jwt("ana", 4e9, 2)));
+    await act(() => tick(20));
+    expect([asked, result.current, queryClient.getQueryData(gone.queryKey)]).toEqual([["ana", "ana"], "of ana", "of ana"]);
+    seen.length = 0;
+    await act(async () => client.setAuth(async () => jwt("bob")));
+    await until(() => result.current === "of bob");
+    expect(queryClient.getQueryData(gone.queryKey)).toBeUndefined();
+    expect(seen.slice(seen.findIndex((x) => x !== "of ana"))).not.toContain("of ana");
+    await act(async () => client.clearAuth());
+    await until(() => result.current === "of nobody");
+    expect(asked).toEqual(["ana", "ana", "bob", "nobody"]);
+    unmount();
+  });
+
   test("not connected, or connected twice: Convex's errors", async () => {
     const { client } = makeClient(makeServer());
     const c = new ConvexQueryClient(client);

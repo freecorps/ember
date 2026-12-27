@@ -192,7 +192,8 @@ What is not the same as in Convex, and is not refused either:
 - **`skipConvexDeploymentUrlCheck`** has no effect: an Ember address has no form to check.
 - **React Query.** A server render reads each query's latest state, so two queries of one page may be of two moments:
   `dangerouslyUseInconsistentQueriesDuringSSR` has no effect. When another user signs in, or the user signs out, the
-  queries of the one before leave the cache.
+  queries of the one before leave the cache, and so do the results of `convexAction`: one on the screen runs again as who
+  is signed in now.
 
 These throw, and are type errors: `consistentQuery` of `ConvexHttpClient`, and the options `reportDebugInfoToConvex` and
 `onServerDisconnectError` of `ConvexReactClient` (`ember: { onError }` hears of every error that is no call's). The
