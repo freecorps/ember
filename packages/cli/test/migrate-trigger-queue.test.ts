@@ -185,11 +185,14 @@ const MOVED = `async function moved(ctx: { scheduler: MutationCtx["scheduler"] }
 }
 `;
 const jobs = (more: string, call = "await moved(ctx, change);") => shop({ queue: "", run: "", more, work: "const work = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: triggers.wrapDB(ctx), args: {} }) });\n", each: `triggers.register("books", async (ctx, change) => { ${call} });\n` });
+const CALLS = `export const CALLS = new Map<string, typeof moved>([["moved", moved]]);\n`;
 const LOGGED = "class Logged { constructor(private readonly own: MutationCtx[\"scheduler\"]) {} n = 0; get scheduler() { this.n++; return this.own; } }\n";
 describe("a job that a helper starts, which is given a part of the ctx by its type", () => {
   it.each<[string, string, Record<string, string>?]>([
     ["and has the ctx", jobs(MOVED)],
     ["and has the ctx, in an app that puts a `Proxy` in the place of a scheduler", jobs(MOVED), PROXIES],
+    // (By the types nobody gives it another scheduler.)
+    ["and has the ctx, of one that is called where it is not seen too", jobs(`${MOVED}${CALLS}`)],
     ["and has the scheduler of the ctx, in an object", jobs(MOVED, "await moved({ scheduler: ctx.scheduler }, change);")],
   ])("is one as any: %s", async (_, b, more) => {
     const { why, converts, all } = await add(b, more);
@@ -203,7 +206,8 @@ describe("a job that a helper starts, which is given a part of the ctx by its ty
     ["a scheduler of the app's own", jobs(`${MOVED}const OWN = { ran: 0 };\nconst own = { runAfter: async () => { OWN.ran += 1; return "" as never; } } as unknown as MutationCtx["scheduler"];\n`, "await moved({ scheduler: own }, change);")],
     ["an object of a class", jobs(`${MOVED}${LOGGED}`, "await moved(new Logged(ctx.scheduler), change);")],
     ["what has no type", jobs(MOVED, "await moved(ctx, change); await moved((change as any).more, change);")],
-    ["a call that is not seen", jobs(`${MOVED}export const CALLS = new Map<string, typeof moved>([["moved", moved]]);\n`)],
+    ["a call that is not seen, which gives it one of the app's own", jobs(`${MOVED}${CALLS}const own = { runAfter: async () => "" as never } as unknown as MutationCtx["scheduler"];\nexport const other = (change: Change<DataModel, "books">) => CALLS.get("moved")!({ scheduler: own }, change);\n`)],
+    ["a call that is not seen, which gives it what has no type", jobs(`${MOVED}${CALLS}export const other = (it: any, change: Change<DataModel, "books">) => CALLS.get("moved")!(it, change);\n`)],
   ])("is not known where the helper may have %s", async (_, b) => {
     const { why, converts } = await add(b);
     expect(why).toMatch(/what an element changes is not known, by `(ctx\.scheduler\.runAfter|moved\()/);
