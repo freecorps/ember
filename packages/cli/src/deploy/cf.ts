@@ -37,6 +37,26 @@ export class CloudflareApiError extends Error {
   }
 }
 
+/** An answer that says it went well and has no list where one was asked for. */
+export class UnlistedError extends Error {
+  override name = "UnlistedError";
+  constructor(asked: string) {
+    super(
+      `${asked}: the Cloudflare API answered that it went well, without the list it was asked for. What the account has is not known, and to take it for nothing could replace secrets or data. ` +
+        `Run the same command again; if it stays so, look at https://www.cloudflarestatus.com and try later`,
+    );
+  }
+}
+
+/**
+ * The list of an answer that went well. One without it (`UnlistedError`) is an answer that could not be read, never an empty
+ * list: a deploy that took the Worker for one with no secrets would send new ones over them, and every session and link would end.
+ */
+export function listed<T>(list: readonly T[] | null | undefined, asked: string): T[] {
+  if (!Array.isArray(list)) throw new UnlistedError(asked);
+  return list as T[];
+}
+
 /** Known error codes from the remote spike (docs/spikes/remote/RESULTS.md R1/R2). */
 function hint(errors: Array<{ code: number }>): string {
   const codes = new Set(errors.map((e) => e.code));

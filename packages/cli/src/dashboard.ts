@@ -19,7 +19,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import * as esbuild from "esbuild";
 import { WORKER_BUILD_OPTIONS } from "./build.ts";
-import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
+import { CloudflareApiError, listed, type CfClient } from "./deploy/cf.ts";
 import { workerForm } from "./deploy/index.ts";
 import { DEFAULT_METRICS_DATASET, type Binding, type WorkerMetadata } from "./deploy/plan.ts";
 import { adminTokenKey } from "@freecorps/ember-dashboard/projects";
@@ -160,7 +160,7 @@ async function currentVars(client: CfClient, name: string): Promise<Record<strin
   if (!r.success && (r.status === 404 || r.errors.some((e) => e.code === 10007))) return null;
   if (!r.success) throw new CloudflareApiError(`GET /workers/scripts/${name}/settings (needed to keep the dashboard's Access and role settings)`, r.status, r.errors);
   const out: Record<string, string> = {};
-  for (const b of r.result?.bindings ?? []) if (b.type === "plain_text" && typeof b.text === "string") out[b.name] = b.text;
+  for (const b of listed(r.result?.bindings, `GET /workers/scripts/${name}/settings`)) if (b.type === "plain_text" && typeof b.text === "string") out[b.name] = b.text;
   return out;
 }
 
@@ -194,7 +194,7 @@ export async function deployDashboard(client: CfClient, o: DashboardDeployOption
   const name = o.name ?? DEFAULT_DASHBOARD_NAME;
   const build = o.build ?? (await buildDashboard());
   const existing = await client.request<Array<{ name: string }>>("GET", `/workers/scripts/${name}/secrets`);
-  const secrets = new Set(existing.success ? (existing.result ?? []).map((s) => s.name) : []);
+  const secrets = new Set(existing.success ? listed(existing.result, `GET /workers/scripts/${name}/secrets`).map((s) => s.name) : []);
 
   const current = await currentVars(client, name);
   const before = current ?? {};

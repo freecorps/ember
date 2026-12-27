@@ -6,7 +6,7 @@
 // aud, exp against the team's certs). Needs a Zero Trust organization in the account and a token with Access
 // (Apps and Policies) edit; the team domain comes from `GET /access/organizations` or `--access-team`.
 
-import type { CfClient } from "./deploy/cf.ts";
+import { listed, type CfClient } from "./deploy/cf.ts";
 
 export interface AccessOptions {
   /** Host the application protects (e.g. `ember-dashboard.<subdomain>.workers.dev`). */
@@ -45,7 +45,7 @@ export async function ensureAccessApp(client: CfClient, o: AccessOptions): Promi
       );
     }
   }
-  const apps = (await client.call<App[]>("GET", "/access/apps?per_page=1000")) ?? [];
+  const apps = listed(await client.call<App[]>("GET", "/access/apps?per_page=1000"), "GET /access/apps");
   const existing = apps.find((a) => a.domain === o.host || a.domain === `${o.host}/`);
   if (existing) {
     log(`  access: reusing application ${existing.name} for ${o.host}`);

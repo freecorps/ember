@@ -64,7 +64,8 @@ created for the tag, whoever creates it copies that section into the Release's b
 
 1. Collect the "Operator notes" of the PRs since the last release into the release PR's "Breaking / operator notes"
    section (see above).
-2. Bump the version in every `packages/*/package.json` (they must all match), commit, and merge.
+2. Bump the version in every `packages/*/package.json` (they must all match) and `SDK` in `packages/client/src/rum.ts`,
+   the version that clients report (`packages/client/test/rum.test.ts` fails when it is another), commit, and merge.
 3. `git tag v0.1.0 && git push origin v0.1.0`.
 4. `.github/workflows/release.yml` runs the whole of `ci.yml` (types, every test suite, `verify-pack` on Node 24)
    and `verify-pack` on Node 22, then `build` and
