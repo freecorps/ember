@@ -1,9 +1,10 @@
 // Going back from `/convex` to the main entry, or to a release without `/convex` (#239): the same tables but one, which
 // stays (`packages/cli/test/schema-fingerprints.test.ts` holds the main entry's). And forward again.
-import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
+import { actionGeneric, componentsOf, defineApp, defineComponent, defineSchema, mutationGeneric, unsafeRef, v, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
 import { jsonSchema } from "ai";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { functions as component, message, mutation, schema as tables } from "../src/component.ts";
 import * as convex from "../src/convex.ts";
 import { zeroAccessHistory } from "../src/e2ee.ts";
 import { NO_SEAL_KEY, Agent, agent, mockModel, type AgentComponentApi } from "../src/index.ts";
@@ -89,6 +90,40 @@ test("a generation of `/convex`, opened by the main entry's component and back: 
   expect([(await go(forward, { promptMessageId })).text, says.doGenerateCalls.length]).toEqual(["found", 2]);
   await go(forward, { promptMessageId, regenerate: true });
   expect(forward.list(threadId).filter((m) => m.order === 0).map((m) => m.message!.role)).toEqual(["assistant", "tool", "assistant", "user"]);
+});
+
+// Two replies to one prompt (#637): `toolSteps` has a row for a tool message that another reply keeps from its step.
+test("what deletes a message deletes its row of `toolSteps`; an earlier release leaves it, for purgeOrphans", async () => {
+  /** An earlier release's component: it deletes messages, and knows no `toolSteps`. */
+  const earlier = defineComponent({
+    name: "agent",
+    schema: tables,
+    functions: { lib: { ...component.lib, drop: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => void ctx.db.delete(message(ctx, id)!._id) }) } },
+  }) as unknown as typeof agent;
+  const h = open(convex.agent);
+  const lib = (name: string, args: unknown): any => h.mutate(`@agent/lib:${name}`, args);
+  const beside = () => h.sql(`SELECT "_id" FROM "agent$toolSteps"`).length;
+  /** A thread, and in it a tool message that is not right after its step. */
+  const thread = (): [string, string] => {
+    const threadId = h.run((ctx) => convex.createThread(ctx, c));
+    const send = (prompt?: object): string => lib("send", { threadId, ...prompt, generate: { action: "&api:generate", agentName: "a" } }).responseId;
+    const messageId = send({ prompt: { parts: [{ type: "text", text: "go" }] } });
+    const { runId } = lib("start", { messageId, recentMessages: 5 });
+    send();
+    return [threadId, lib("finishStep", { messageId, runId, parts: [{ type: "tool-call", toolCallId: "one", toolName: "look", args: {} }] }).toolMessageId];
+  };
+  const [[whole], [, one], [, left], [, kept]] = [thread(), thread(), thread(), thread()];
+  expect(beside()).toBe(4);
+  h.run((ctx) => main.deleteThread(ctx, whole));
+  expect(beside()).toBe(3);
+  h.run((ctx) => ctx.runMutation(c.messages.deleteByIds, { messageIds: [one] }));
+  expect(beside()).toBe(2);
+  open(earlier, h.driver).mutate("@agent/lib:drop", { id: left });
+  expect(beside()).toBe(2);
+  const forward = open(convex.agent, h.driver);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(h.sql(`SELECT "_id" FROM "agent$toolSteps"`).map((r) => String(r._id).split("_").at(-1))).toEqual([kept.split("_").at(-1)]);
 });
 
 // The tables of a stream are not known there: they stay as they are, in no reader's way.

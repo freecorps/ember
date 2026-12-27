@@ -10,11 +10,11 @@ The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plai
 
 - `lazy.ts` is what the generated Worker imports: Better Auth loads on first use, and nothing light may import it (`settings.ts`, `routing.ts`, `verify-core.ts`, `minted.ts`, `stub.ts` do not). `worker.ts` is the whole of it with the Durable Object.
 - `options.ts` makes the options Better Auth runs with. The app's option and plugin objects are never written: `overlay.ts` is the only way to change one (#497).
-- `codegen.ts` is what the CLI reads (descriptors, reserved names, `operatorClaimProblem`); `reserved-tables.ts` is an entry that imports nothing. `todo.ts` is an option still missing (#238; the CLI's `auth-todo.ts`).
+- `codegen.ts` is what the CLI reads (descriptors, reserved names, `operatorClaimProblem`, and `authTokenNotes`: a `jwtTtl` that a revocation cannot outlast); `reserved-tables.ts` is an entry that imports nothing. `todo.ts` is an option still missing (#238; the CLI's `auth-todo.ts`).
 
 ## Verifying and refreshing a token
 
-- `verify-core.ts` and `verify.ts`; `remote.ts` for an app whose users are elsewhere (`remoteAuth`), with a brake per client address on tokens that the origin refuses in `refused-checks.ts` (#674, `test/refused-checks.test.ts`). `client-address.ts` has the rules of addresses.
+- `verify-core.ts` and `verify.ts`; `remote.ts` for an app whose users are elsewhere (`remoteAuth`), with a brake per client address on tokens that the origin refuses in `refused-checks.ts` (#674, `test/refused-checks.test.ts`). `client-address.ts` has the rules of addresses. What a request asks and others of the isolate wait for (keys, a session's lookup in `remote-session.ts`, the fetches and the line of `worker-path.ts`) is joined by the value it publishes, on the waiter's own timers (`until`), and counts as lost after a bound: a request that ended runs nothing any more.
 - **Refresh on the Worker** in `refresh/` ([auth-refresh.md](../design/auth-refresh.md), and [get-session-worker.md](../design/get-session-worker.md) for `/get-session`): the grant `grant.ts`, the invalidation feed `feed.ts`, the spill filter `spill.ts`, the colo tier `colo.ts`, the Worker's path `worker-path.ts`. `test/refresh-*.test.ts` and `test/node/refresh-*.test.ts`.
 - **Pre-warm** (#243): `minted.ts` (`ember.prewarm`, `tellMinted`) tells the runtime which tenant a new token is for (`test/prewarm.test.ts`).
 
@@ -24,6 +24,7 @@ The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plai
 
 ## What Ember adds to Better Auth's rows
 
+- **How long a revocation holds**: the hook's `tokenTtl` (`worker.ts`, `lazy.ts`; in the build's settings), read by `revokeMsOf` of the runtime's `shard.ts`; `remote.ts` has none. A token whose check a revocation overtakes, and a cookie-cache value shown as one (`verify-core.ts` asks its session), with the real object: `test/plugins/revoke.test.ts`.
 - **What never leaves the object**: `hidden.ts`. A field that a plugin's `init` hides, while rows go to the app's shards, refuses every call (`init-fields.ts`, `AuthFieldHidden`; `AUTH_HIDDEN_USER` in `own-alarm.ts`; #507, `test/plugins/init-hides.test.ts`).
 - **One `member` row per person and organization** (#611): `one-member.ts`, and `import-members.ts` for an import.
 - **An integer id is never given twice**: `id-floor.ts` (`test/node/id-floor.test.ts`, `test/plugins/id-floor.test.ts`). `canonicalInteger` of server `ids.ts` is the one rule for how one is written.

@@ -88,7 +88,14 @@ export interface EmberAuthExtras {
    * the app that takes a secret of its own and not the session.
    */
   claims?: (session: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>>;
-  /** JWT lifetime, and how long the claims of `claims` are used for any other credential. Default "5m" (PLAN §9). */
+  /**
+   * JWT lifetime, and how long the claims of `claims` are used for any other credential. Default "5m" (PLAN §9).
+   *
+   * A JWT says who somebody is until it ends, whatever happens to the session. What ends it earlier is a revocation, on the
+   * shards that it reaches (`auth/revoke`, `revokeSockets`), and a shard remembers one for this long and a minute more, 10
+   * minutes at least and **24 hours at most**. So with a longer life, or a number (an absolute time to Better Auth), a
+   * token may be good again after that: codegen warns. Keep it to minutes, an hour if need be.
+   */
   jwtTtl?: string | number;
   /** Cookie-cache lifetime in seconds. Default 300. */
   cookieCacheMaxAge?: number;

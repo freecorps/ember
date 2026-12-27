@@ -8,7 +8,7 @@ import type { BetterAuthPlugin } from "better-auth";
 import { organization } from "better-auth/plugins";
 import { authReplicaSpec, authStaticSettings, authTablesManifest, defineAuth, userJournalDDL } from "../../src/index.ts";
 import { sameStaticSettings } from "../../src/settings.ts";
-import { codegenOptions } from "../../src/codegen.ts";
+import { authTokenNotes, codegenOptions } from "../../src/codegen.ts";
 import { schemaDDL } from "../../src/ddl.ts";
 import { resolveAuthConfig } from "../../src/define.ts";
 import { resolveAuthOptions, strictSessionRequest } from "../../src/options.ts";
@@ -51,6 +51,21 @@ describe("defineAuth: ember.passwordRules", () => {
     const without = authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))!;
     expect(without.worker).toEqual({ hasher: "default" });
     expect(sameStaticSettings(s, without)).toBe(false);
+  });
+});
+
+describe("ember.jwtTtl and how long a revocation is remembered", () => {
+  it("codegen warns where a token may outlive it: past 24 hours less a minute, or no duration", () => {
+    const notes = (jwtTtl?: string | number) => authTokenNotes(defineAuth({ emailAndPassword: { enabled: true }, ember: { ...(jwtTtl === undefined ? {} : { jwtTtl }) } }));
+    for (const ok of [undefined, "5m", "1h", "1439m"]) expect(notes(ok)).toEqual([]);
+    for (const long of ["1440m", "24h", "7d"]) expect(notes(long)).toEqual([expect.stringContaining(`ember.jwtTtl ("${long}") is longer than that`)]);
+    expect(notes(1_900_000_000)).toEqual([expect.stringMatching(/ember\.jwtTtl \(1900000000\) is no duration/)]);
+  });
+
+  it("the build's settings and the config differ in it, unless an older CLI made the build", () => {
+    const s = (jwtTtl: string) => authStaticSettings(defineAuth({ ember: { jwtTtl } }))!;
+    const { tokenTtl: _, ...older } = s("5m");
+    expect([sameStaticSettings(s("5m"), s("1h")), sameStaticSettings(older, s("1h"))]).toEqual([false, true]);
   });
 });
 

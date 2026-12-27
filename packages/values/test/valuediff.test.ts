@@ -134,6 +134,21 @@ describe("valuediff", () => {
     expect(reuseUnchanged({ a: NaN }, { a: NaN })).toEqual({ a: NaN });
   });
 
+  test("reuseUnchanged: a zero that changed its sign is another value, and NaN is the same one", () => {
+    // `toBe` and `toEqual` tell `0` from `-0`.
+    for (const [from, to] of [[0, -0], [-0, 0]] as const) {
+      expect(reuseUnchanged(from, to)).toBe(to);
+      expect(reuseUnchanged([1, from], [1, to])).toEqual([1, to]);
+      expect(reuseUnchanged({ a: from, b: 1 }, { a: to, b: 1 })).toEqual({ a: to, b: 1 });
+      const prev = { rows: [{ _id: "x", n: from }, { _id: "y", n: from }] };
+      const out = reuseUnchanged(prev, { rows: [{ _id: "x", n: to }, { _id: "y", n: from }] });
+      expect(out).toEqual({ rows: [{ _id: "x", n: to }, { _id: "y", n: from }] });
+      expect(out.rows[1]).toBe(prev.rows[1]);
+    }
+    const nan = { rows: [{ _id: "x", n: NaN, list: [NaN] }] };
+    expect(reuseUnchanged(nan, { rows: [{ _id: "x", n: NaN, list: [NaN] }] })).toBe(nan);
+  });
+
   test("bandwidth: a 500-row page, one new row on top", () => {
     const prev = page(1000, 500);
     const next = page(1001, 500);

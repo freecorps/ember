@@ -55,6 +55,7 @@ The unit tests run in Node and in workerd (`vitest.workerd.config.ts`, no Worker
 
 - `/migrations` (`src/migrations.ts`): `E2eeMigrations`, the app's side of `ember e2ee migrate`. Path A is `encrypt` on the server, zero-access, as workpool steps with a CAS per document (`docHash`) and a `(run, seq)` token. Path B is `runClientMigration` on the operator's machine (`decrypt`, `rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`, `encrypt` into `scope-aes-gcm`), with a CAS on the `kc` it read. Bodies go in every direction (`BodyWork`).
 - A `legacy_import` is appended and covered by Key Transparency before any write. The client runner acts only on a chain that is pinned or verified, keeps a grant only when it proves the item's old key (`grantProof`), and `done` is a clean full pass.
+- What a job replaced is in the component's tables `migration_olds` and `migration_files`, never in new fields of `migration_jobs` (contracts.md "Components", going back a release).
 - The component's side is `migrations.*`, `legacy.*`, `grants.rekey` and `keyboxes.forRecipients({ chainGen })` in `src/component.ts`; the deploy's guard is in server `migrate.ts` (`E2EE_RELAXED_BY`, `EMBER_E2EE_ALLOW`).
 - Tests: `test/node/migrations*.test.ts` (`-review`, `-recheck` and `-round3` are regressions of reviews, `-pr6` the blind-index keys and the epoch guard, `-bodies` the bodies) and `test/workerd-migrations/`.
 

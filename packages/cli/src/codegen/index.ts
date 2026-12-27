@@ -592,6 +592,8 @@ async function authManifest(project: Project, loaded: LoadedProject, manifest: E
   // An older @freecorps/ember-auth has no replication.
   // #358: `ember.refresh` mode "worker" against Better Auth's `disabledPaths` (an older @freecorps/ember-auth says nothing).
   if ("authRefreshNotes" in mod && typeof mod.authRefreshNotes === "function") warnings.push(...(mod.authRefreshNotes(cfg) as string[]));
+  // `ember.jwtTtl` past what a shard remembers of a revocation.
+  if ("authTokenNotes" in mod && typeof mod.authTokenNotes === "function") warnings.push(...(mod.authTokenNotes(cfg) as string[]));
   const replicas = "authReplicaTables" in mod && typeof mod.authReplicaTables === "function" ? (mod.authReplicaTables(cfg, { project: mode.project }) as ReplicaTableManifest[]) : [];
   return { mode: "local", tables: authTablesManifest(cfg, { project: mode.project }), ...(replicas.length ? { replicas } : {}) };
 }

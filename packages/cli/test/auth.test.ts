@@ -66,7 +66,7 @@ describe("codegen and entry with ember/auth.config.ts", () => {
     // Better Auth and auth.config.ts behind import(): the Shard isolates never evaluate them.
     expect(src).toContain(`import { emberAuthLazy } from "@freecorps/ember-auth/lazy";`);
     expect(src).not.toMatch(/^import authConfig/m);
-    expect(src).toMatch(/const auth = emberAuthLazy\(\(\) => import\(".*auth\.config\.ts"\), \{ project: "chat", onUserChange: outbox\.onUserChange, static: \{"basePath":"\/api\/auth","cookieStrategy":"compact","appClaims":false,"worker":\{"hasher":"default"\},"prewarm":\{"org":"org"\}\} \}\);/);
+    expect(src).toMatch(/const auth = emberAuthLazy\(\(\) => import\(".*auth\.config\.ts"\), \{ project: "chat", onUserChange: outbox\.onUserChange, static: \{"basePath":"\/api\/auth","cookieStrategy":"compact","appClaims":false,"tokenTtl":300,"worker":\{"hasher":"default"\},"prewarm":\{"org":"org"\}\} \}\);/);
     expect(src).toContain("export const Auth = outbox.wrap(auth.Auth);");
     expect(src).toContain("createEmberWorker({ schema, functions, crons, auth, app, http, triggers })");
   });
@@ -211,6 +211,20 @@ describe("codegen and entry with ember/auth.config.ts", () => {
       const on = await codegen(project);
       expect(on.warnings.filter((w) => w.includes("ember.refresh") || w.includes("disabledPaths"))).toEqual([]);
       expect((await buildWorker(project, { outDir: join(project.stateDir, "build", "notes-358"), loaded: on.loaded })).authRefreshNotes).toBeUndefined();
+    } finally {
+      writeFileSync(file, orig);
+    }
+  });
+
+  it("an ember.jwtTtl over what a shard remembers of a revocation: a warning, which the build carries", async () => {
+    const file = join(project.dir, "auth.config.ts");
+    const orig = readFileSync(file, "utf8");
+    try {
+      writeFileSync(file, orig.replace("emailAndPassword: { enabled: true },", `emailAndPassword: { enabled: true },\n  ember: { jwtTtl: "7d" },`));
+      const gen = await codegen(project);
+      const notes = gen.warnings.filter((w) => w.includes("jwtTtl"));
+      expect(notes).toEqual([expect.stringMatching(/at most 24 hours .* ember\.jwtTtl \("7d"\) is longer than that/)]);
+      expect((await buildWorker(project, { outDir: join(project.stateDir, "build", "notes-ttl"), loaded: gen.loaded })).authRefreshNotes).toEqual(notes);
     } finally {
       writeFileSync(file, orig);
     }

@@ -3692,7 +3692,7 @@ export class EmberClient {
       if (optimistic) this.optimisticSubs.add(s);
       else this.optimisticSubs.delete(s);
       const cur = s.snapshot;
-      if (cur.status === status && cur.value === value && cur.error === error && cur.optimistic === optimistic && cur.source === source) continue;
+      if (cur.status === status && Object.is(cur.value, value) && cur.error === error && cur.optimistic === optimistic && cur.source === source) continue;
       s.snapshot =
         status === "loading" && !error
           ? LOADING
