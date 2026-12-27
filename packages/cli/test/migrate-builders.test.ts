@@ -303,7 +303,7 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
   const GUARD = `async (ctx: any, change: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); if (change.operation === "insert") await ctx.db.insert("audit", { by: change.newDoc.body }); }`;
   const TRIGGERS: Record<string, { source: string; stops?: RegExp; has?: string; item?: RegExp }> = {
     registered: { source: `const triggers = new Triggers<any>();\ntriggers.register("docs", ${GUARD});\ntriggers.register("audit", async () => {});` },
-    loop: { source: `const triggers = new Triggers<any>();\nfor (const t of ["docs"] as const) triggers.register(t, ${GUARD});`, stops: /not every trigger/ },
+    loop: { source: `const triggers = new Triggers<any>();\nconst tables = () => ["docs"] as const;\nfor (const t of tables()) triggers.register(t, ${GUARD});`, stops: /not every trigger/ },
     condition: { source: `const triggers = new Triggers<any>();\nif (mutation) triggers.register("docs", ${GUARD});`, stops: /not every trigger/ },
     namedFunction: { source: `const triggers = new Triggers<any>();\nconst guard = ${GUARD};\ntriggers.register("docs", guard);`, stops: /not every trigger/ },
     elsewhere: { source: `const triggers = new Triggers<any>();\nconst add = (t: typeof triggers) => t.register("docs", ${GUARD});\nadd(triggers);`, stops: /not every trigger/ },

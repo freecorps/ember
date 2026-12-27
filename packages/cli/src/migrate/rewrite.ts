@@ -1147,6 +1147,7 @@ export class FileRewriter {
     const registries = new Set<ts.Symbol>();
     this.dropRegistryExports();
     const looped: string[] = [];
+    let made = "";
     for (const r of regs) {
       const stmt = r.call.parent;
       const fnExpr = r.call.arguments[1] && skipOuter(r.call.arguments[1]);
@@ -1162,10 +1163,24 @@ export class FileRewriter {
       this.count("triggers.register → export (ember/triggers.ts)");
       if (r.loop) {
         const { make } = r.loop;
-        const made = this.a.nameOf(make);
         const own = regs.filter((x) => x.call === r.call);
+        if (own[0] === r) {
+          made = make ? this.a.nameOf(make) : this.unusedName("triggerOn", used);
+          used.add(made);
+          this.listItem(r.loop);
+        }
         looped.push(`export const ${name} = ${wrap}${made}(${JSON.stringify(r.table)})${nested ? "" : ", { nested: false })"};`);
-        if (own.at(-1) === r) this.e.replace(r.loop.loop.getStart(sf), r.loop.loop.end, looped.splice(0).join("\n"));
+        if (own.at(-1) === r) {
+          const { loop } = r.loop;
+          const said = this.commentsIn(r.loop);
+          const all = looped.splice(0).join("\n");
+          if (make) this.e.replace(loop.getStart(sf), loop.end, said + all);
+          else {
+            // `for (const table of TABLES) triggers.register(table, fn);` → `const triggerOn = (table: "a" | "b") => fn;`, and its calls.
+            this.e.replace(loop.getStart(sf), fnExpr.getStart(sf), `${said}const ${made} = (${this.eachText(r.call.arguments[0]!)}) => `);
+            this.e.replace(fnExpr.end, loop.end, `;\n${all}`);
+          }
+        }
       } else {
         this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = ${wrap}`);
         this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
@@ -1174,11 +1189,13 @@ export class FileRewriter {
       const fn = fnExpr as FnNode;
       if (r.loop) {
         // `(table) => triggers.register(table, fn)` → `(table) => fn`: one function for all of them, edited once.
-        if (r.loop.tables[0] !== r.table || this.e.consumed(r.call.getStart(sf), fn.getStart(sf))) continue;
         const { make } = r.loop;
-        if (make.type) this.e.replace(make.parameters.end, make.type.end, ")");
-        this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), make.body === r.call ? "" : "return ");
-        this.e.replace(fn.end, r.call.end, "");
+        if (regs.find((x) => x.call === r.call) !== r) continue;
+        if (make) {
+          if (make.type) this.e.replace(make.parameters.end, make.type.end, ")");
+          this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), make.body === r.call ? "" : "return ");
+          this.e.replace(fn.end, r.call.end, "");
+        }
       }
       const tables = [...new Set(r.loop?.tables ?? [r.table])];
       const on = tables.join(" and ");
@@ -1208,7 +1225,7 @@ export class FileRewriter {
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
       // (Of several tables, a field that only one has is an error in Ember's type: what had none by `any` keeps it.)
-      const isLoose = tables.length > 1 && this.isAnyChange(paramsOf(fn)[1]);
+      const isLoose = (r.loop || tables.length > 1) && this.isAnyChange(paramsOf(fn)[1]);
       const types = [this.ownType("TriggerCtx"), isLoose ? "any" : paramsOf(fn).length < 2 ? "" : `${this.ownType("Change")}<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
       paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
@@ -1230,11 +1247,32 @@ export class FileRewriter {
       const stmt = d?.parent?.parent;
       if (!d || !stmt || !ts.isVariableStatement(stmt) || stmt.declarationList.declarations.length !== 1) continue;
       if (!this.goes(d) || this.refsOutside(s, stmt)) {
-        this.find(d, "manual", "trigger", "the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand");
+        this.find(d, "manual", "trigger", `the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand${ts.isVariableDeclaration(d) && !this.goes(d) ? `. The first is ${this.a.unmovedText(d)}` : ""}`);
         continue;
       }
       this.deleteLine(stmt);
     }
+  }
+
+  /** The item about the names of a list that are written out: in Convex, one that is added there has the trigger too. */
+  private listItem({ loop, tables, lists }: RegisterLoop): void {
+    if (!lists.length) return;
+    const from = lists.map((d) => `\`${d.name.getText()}\` (${this.a.where(d)})`).join(" and ");
+    this.find(loop, "review", "trigger", `the loop over \`${norm(loop.expression, 60)}\` became one trigger for each table that it goes over now: ${tables.join(", ")}. The names come from ${from}. A table that is added there later has no trigger in Ember: write its \`export const\` here too, and put it in ember/triggers.ts`);
+  }
+  /** The comments in a loop before what it does: they go before what becomes of it. */
+  private commentsIn({ loop, does }: RegisterLoop): string {
+    const { text } = this.sf;
+    let out = "";
+    for (let s: ts.Node = does; s !== loop; s = s.parent) out = (ts.getLeadingCommentRanges(text, s.pos) ?? []).map((c) => `${text.slice(c.pos, c.end)}\n`).join("") + out;
+    return out;
+  }
+  /** The variable of a loop as the parameter of a function. */
+  private eachText(e: ts.Expression): string {
+    const type = this.a.checker.getTypeAtLocation(e);
+    const all = type.isUnion() ? type.types : [type];
+    const text = all.every((t) => t.isStringLiteral()) ? all.map((t) => JSON.stringify((t as ts.StringLiteralType).value)).join(" | ") : "string";
+    return /\.[cm]?jsx?$/.test(this.sf.fileName) ? e.getText() : `${e.getText()}: ${text}`;
   }
 
   /** The helpers that are given the `ctx` of a trigger, by triggers alone, and read `innerDb` on it. */

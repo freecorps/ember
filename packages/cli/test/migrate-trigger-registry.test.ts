@@ -22,6 +22,7 @@ describe("triggers that a loop registers", () => {
     ["with the table as a type of its own", `${TABLES}function watch<T extends (typeof TABLES)[number]>(table: T) { triggers.register(table, ${FN}); }\n${LOOP}`],
     ["a list written there", `const watch = (table: "docs" | "audit") => triggers.register(table, ${FN});\nfor (const table of ["docs", "audit"] as const) watch(table);\n`],
     ["a function of the language", `${TABLES}const watch = (table: (typeof TABLES)[number]) => triggers.register(table, ${FN.replace("async (ctx: any, change: any) =>", "async function (ctx: any, change: any)")});\n${LOOP}`],
+    ["a list made of another", `const FIRST = ["docs"] as const;\nconst TABLES = [...FIRST, "audit"] as const;\n${WATCH}${LOOP}`],
     ["a list that another loop goes through, and a type of", `${TABLES}type Table = (typeof TABLES)[number];\nconst watch = (table: Table) => triggers.register(table, ${FN});\n${LOOP}export const names: string[] = [];\nfor (const t of TABLES) names.push(t);\n`],
   ])("%s", async (_, source) => {
     const { text, a } = await converts(`${NEW}${source}`);
@@ -73,12 +74,11 @@ describe("triggers that a loop registers", () => {
   }, 60_000);
 
   it.each<[form: string, source: string]>([
-    ["the loop registers itself", `${TABLES}for (const table of TABLES) triggers.register(table, ${FN});\n`],
     ["by `forEach`", `${TABLES}${WATCH}TABLES.forEach((t) => watch(t));\n`],
     ["the list is changed", `${TABLES}${WATCH}(TABLES as unknown as string[]).pop();\n${LOOP}`],
     ["the list may change", `const TABLES: Array<"docs" | "audit"> = ["docs", "audit"];\n${WATCH}${LOOP}`],
     ["the list has more than texts", `const ONE = "audit";\nconst TABLES = ["docs", ONE] as const;\n${WATCH}${LOOP}`],
-    ["the list is made of another", `const FIRST = ["docs"] as const;\nconst TABLES = [...FIRST, "audit"] as const;\n${WATCH}${LOOP}`],
+    ["the list is made of another, that is changed", `const FIRST = ["docs"] as const;\nconst TABLES = [...FIRST, "audit"] as const;\n(FIRST as unknown as string[]).pop();\n${WATCH}${LOOP}`],
     ["the function is called by more", `${TABLES}${WATCH}${LOOP}watch("docs");\n`],
     ["the function does more", `${TABLES}let count = 0;\nconst watch = (table: (typeof TABLES)[number]) => { count++; triggers.register(table, ${FN}); };\n${LOOP}`],
     ["the function is given more", `${TABLES}const watch = (table: (typeof TABLES)[number], _x: number) => triggers.register(table, ${FN});\nfor (const table of TABLES) watch(table, 1);\n`],

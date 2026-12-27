@@ -388,8 +388,36 @@ export const holdsTrigger = trigger(watch("holds"), { nested: false });   // whe
 A `change` that is `any` there, or has documents that are, stays `any`: a field of one table is an error in `Change<"loans" | "holds">`. An export is
 named `loansTrigger2`, `loansTrigger3`, … when the file has that word already.
 
-The function may have the table as a type of its own (`<T extends (typeof TABLES)[number]>(table: T)`). The list is texts under `as const`, and only loops go through it. The function only registers, and only the loop calls it. Any other loop, `forEach`, a list made of
-others or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
+The function may have the table as a type of its own (`<T extends (typeof TABLES)[number]>(table: T)`). It only registers, and only the loop calls it.
+
+The loop may have a condition on the name, and may register by itself, which becomes a function of the table:
+
+```ts
+for (const table of STOCK) { if (table !== "bills") index(table); }          // no trigger for "bills"
+for (const table of ["stamps", "parts"] as const) triggers.register(table, async (_ctx, change) => { if (change.oldDoc) throw new Error(`${table} never changes`); });
+
+const triggerOn = (table: "stamps" | "parts") => (_ctx: TriggerCtx, change: Change<"stamps" | "parts">) => { ... };
+export const stampsTrigger = triggerOn("stamps");
+export const partsTrigger = triggerOn("parts");
+```
+
+A table may be in several loops and have a `register` of its own: its triggers run in the order of the loops and calls in the file, as in Convex.
+
+**The list** may be a constant of any file of the app, or of a package of the same repository, and may be worked out there (`packages/cli/src/migrate/table-lists.ts`):
+
+```ts
+export const DEFS = { member: { table: "members" }, loan: { table: "loans" }, late: { table: "loans" } } as const;
+export const KINDS = Object.keys(DEFS) as Kind[];
+export const STOCK = Array.from(new Set(KINDS.map((kind) => DEFS[kind].table))) as StockTable[];
+```
+
+- **What is read** is a closed list: texts, numbers, objects and lists under `as const`, spreads of these, `Object.keys`, `values` and `entries`, `map` and `filter` with an arrow that reads members and compares (`===`, `!==`, `!`, `&&`, `||`), `Set` and `Array.from`. A call of anything else, `process.env`, a name that
+  stands for a text, a key that is worked out: the item names it. A type is no proof, for a cast may say anything.
+- **Nothing may change it, or what it is made of**, in any file. Each use of these constants is one that is known to change nothing (a read, `includes`, a copy, a callback, a helper of the app that does no more, an object that has it and is only read). Any other, such as `sort`, a package that is given it, or its module taken whole
+  (`import()`), keeps the triggers manual, and the item names it. `[...LIST]` gives such code a copy.
+- The names are written out, so **a table that is added to the list later has no trigger in Ember**. An item to review names the list and its file.
+
+Any other loop, `forEach`, or a loop or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
 
 ### What still refuses, and why
 
@@ -398,7 +426,7 @@ the parts that stop it. 1 and 2 convert, and are of use by themselves. Its build
 
 | # | What stops it | What a safe conversion would be |
 | --- | --- | --- |
-| 1 | Triggers registered in a loop | Converts, in the form above |
+| 1 | Triggers registered in a loop | Converts, in the forms above |
 | 2 | `ctx.innerDb` handed on | Converts, as in "`innerDb` writes" (§2) |
 | 3 | The value in that object: `note({ db: ctx.innerDb, touched: ctx.touched }, id)`. The helper's `c.touched` counts as a read of a `ctx` | `ctx.txn.get(touchedState)` in the object, and the helper as it is, if every caller of it passes such an object |
 | 4 | The values given to the flush as an argument: `flushRuns(ctx, runs)` | One more kind of value, read only as `runs[k]` |
