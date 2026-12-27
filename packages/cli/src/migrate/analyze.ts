@@ -3720,7 +3720,15 @@ export class Analysis {
         if (this.givesBack.has(fn)) this.unpromise(fn.type, e);
         else if (rs.length === 1) this.madeType(fn.type, rs[0], e);
       }
-      for (const p of paramsOf(fn)) for (const t of this.givenQueries.promisesOf(p)) this.unpromise(t, e);
+      for (const p of paramsOf(fn)) {
+        for (const t of this.givenQueries.promisesOf(p)) this.unpromise(t, e);
+        const over = this.givenQueries.iterableOf(p);
+        if (!over) continue;
+        const isOne = !(ts.isUnionTypeNode(over.item) || ts.isIntersectionTypeNode(over.item) || ts.isFunctionTypeNode(over.item) || ts.isConditionalTypeNode(over.item) || ts.isTypeOperatorNode(over.item));
+        e.replace(over.type.getStart(sf), over.item.getStart(sf), `{ collect(): ${isOne ? "" : "("}`);
+        e.replace(over.item.end, over.type.end, `${isOne ? "" : ")"}[] }`);
+        count("AsyncIterable<T> of a query → { collect(): T[] }");
+      }
       for (const p of c.callbacks ?? []) if (promiseFn(p.type)) this.unpromise(promiseFn(p.type)!.type, e);
       const checked: ts.Node[] = [];
       /** `syncValue(<the expression>)` in place of `[from, x.end)`, which holds it. */
