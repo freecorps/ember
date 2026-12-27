@@ -47,6 +47,13 @@ class Db {
     Object.assign(list[i]!, structuredClone(doc));
     return null;
   }
+  replace(id: string, doc: object): null {
+    const [list, i] = this.at(id);
+    if (i < 0) throw new Error(`replace: no ${id}`);
+    const { _id, _creationTime } = list[i]!;
+    list[i] = { ...structuredClone(doc), _id, _creationTime };
+    return null;
+  }
   delete(id: string): null {
     const [list, i] = this.at(id);
     if (i < 0) throw new Error(`delete: no ${id}`);
@@ -140,6 +147,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
       query: query((t) => step(true, () => db.collect(t)), () => step(true, () => undefined)),
       insert: (t: string, doc: object) => step(false, () => db.insert(t, doc)),
       patch: (id: string, doc: object) => step(false, () => db.patch(id, doc)),
+      replace: (id: string, doc: object) => step(false, () => db.replace(id, doc)),
       delete: (id: string) => step(false, () => db.delete(id)),
     },
     runQuery: (ref: Ref, args: unknown) => step(false, () => ref(db, args)),
@@ -178,7 +186,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
 /** The converted handler as Ember runs it. */
 export function runEmber(handler: Handler, args: unknown, rows: Rows): Outcome {
   const db = new Db(rows);
-  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) }, runQuery: (ref: Ref, args: unknown) => ref(db, args), meta: db.meta };
+  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), replace: (id: string, d: object) => db.replace(id, d), delete: (id: string) => db.delete(id) }, runQuery: (ref: Ref, args: unknown) => ref(db, args), meta: db.meta };
   try {
     const value = syncRun("mutation", "f", () => handler(ctx, args)); // (which ends with a failure under `keep` that nothing read)
     if (typeof (value as { then?: unknown } | null)?.then === "function") return { error: "AsyncHandler", rows };
