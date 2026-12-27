@@ -340,6 +340,8 @@ const READS_ALL = new Set("stringify assign entries values structuredClone fromE
 const DEEP = new Set(["stringify", "structuredClone"]);
 /** These ask an object what it has, and read no member of it: a `Proxy` with a `get` alone is not asked. */
 const LOOKS = new Set(["keys", "hasOwn", "isArray"]);
+/** These too, and one of these may run what a `Proxy` answers by: `Reflect.has(o, key)`, `Object.getOwnPropertyDescriptor(o, key)`. */
+const ASKS_OF = new Set("keys hasOwn has ownKeys getOwnPropertyNames getOwnPropertySymbols getOwnPropertyDescriptor getOwnPropertyDescriptors".split(" "));
 /** How a list or a map is gone over that the language makes at once, and nothing else is run for. */
 const LAZY = /^(Async)?(Iterable|Iterator|IteratorObject|IterableIterator|Generator|IterableIteratorObject)$/;
 /** What runs nothing of its own: all that it does is in its parts, which are read too. */
@@ -3946,7 +3948,7 @@ export class Database {
       // (`Object.keys(client)`, `String(client)`; `xs.push(client)` asks it nothing.)
       const inside = new Set<Handler>();
       if (!on && (this.isTrap(y) || (DEEP.has(name) && this.isTrapIn(y, inside)))) return all();
-      if (!on && LOOKS.has(name) && name !== "isArray") this.asked(y, all);
+      if (!on && ASKS_OF.has(name)) this.asked(y, all);
       const by = [...new Set([...(this.isCaught(y) ? [] : this.handlersAt(y, t)), ...inside])];
       if (!on && by.length && !READS_ALL.has(name) && !READS_TEXT.has(name) && !LOOKS.has(name)) return all();
       if (!by.length && (this.isData(t) || this.isPlain(y) || ((traps || handlers.length) && this.isHere(y)))) continue;
