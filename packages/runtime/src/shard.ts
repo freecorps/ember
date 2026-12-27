@@ -329,7 +329,10 @@ const JOB_GC_MAX = 20_000;
  */
 const RUNNING_RECOVERY_MS = 5 * 60_000;
 const MAX_ATTACHMENT_BYTES = 16_000;
-/** What may wait behind a socket's renewal (`Shard.renew`): over it the socket is closed, and its client sends all of it again. */
+/**
+ * What may wait behind a socket's renewal (`Shard.renew`), or behind the check of the token in its `hello` or `auth`
+ * (`Shard.waitingOf`): over it the socket is closed, and its client sends all of it again.
+ */
 const MAX_WAITING_FRAMES = 256;
 const MAX_WAITING_BYTES = 1024 * 1024;
 /** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
@@ -1251,6 +1254,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Gates of queries with `authorize`, per (fn, args, identity). */
   private readonly gates = new Map<string, GateEntry>();
   private readonly chains = new Map<string, Promise<void>>();
+  /**
+   * Of each socket: its frames that wait for their turn, whether the one that has it is a `hello` or an `auth` whose token
+   * is being checked, and whether the socket was closed for good (`closeForGood`), after which none of its frames runs.
+   */
+  private readonly waiting = new WeakMap<WebSocket, { frames: number; bytes: number; check: boolean; over: boolean }>();
   /** What the opaque tokens of this shard's sockets answer now: one check per token (#651). */
   private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
     const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
@@ -8345,19 +8353,41 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return true;
   }
 
+  private waitingOf(ws: WebSocket) {
+    let w = this.waiting.get(ws);
+    if (!w) this.waiting.set(ws, (w = { frames: 0, bytes: 0, check: false, over: false }));
+    return w;
+  }
+
   override async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
     // A hibernated socket's message names no shard (`setShardName`), and may be all this instance ever gets.
     if (this.unarmed) this.armUnarmed();
+    const w = this.waitingOf(ws);
+    if (w.over) return; // (closed: what was still on its way)
     const att = this.attachmentOf(ws);
     this.eph.touch(att.sid);
+    const size = typeof data === "string" ? data.length : data.byteLength;
     const waiting = this.renewing.get(att.sid);
-    if (waiting && att.renew === 0 && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += typeof data === "string" ? data.length : data.byteLength) > MAX_WAITING_BYTES)) {
+    // Behind a check, what waits is counted and not what came since it began: an `auth` may wait behind another one.
+    if (
+      (waiting && att.renew === 0 && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += size) > MAX_WAITING_BYTES)) ||
+      (w.check && (w.frames >= MAX_WAITING_FRAMES || w.bytes + size > MAX_WAITING_BYTES))
+    ) {
       return this.closeToRetry(ws, att, "ember: too much waits for the session's check");
     }
+    w.frames++;
+    w.bytes += size;
+    const turn = () => {
+      w.frames--;
+      w.bytes -= size;
+    };
     // Serialize handling per socket: `hello` may await token verification.
     const prev = this.chains.get(att.sid) ?? Promise.resolve();
     const pulling = this.pullGate();
-    const next = (pulling ? Promise.all([prev, pulling]) : prev).then(() => this.handleMessage(ws, data)).catch((e) => {
+    const next = (pulling ? Promise.all([prev, pulling]) : prev).then(() => (turn(), this.handleMessage(ws, data)), (e: unknown) => {
+      turn();
+      throw e;
+    }).catch((e) => {
       this.send(ws, { t: "err", code: "internal", message: errInfo(e, "internal").message });
     });
     this.chains.set(att.sid, next);
@@ -8374,12 +8404,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return;
     }
     // A batch (feature "batch") runs in order, as if its messages had come one frame each.
+    const w = this.waitingOf(ws);
     try {
       for (const msg of msgs) {
-        if (msg instanceof ProtocolError) this.send(ws, { t: "err", code: msg.code, message: msg.message });
-        else await this.handleOne(ws, msg);
+        if (w.over) return;
+        if (msg instanceof ProtocolError) {
+          this.send(ws, { t: "err", code: msg.code, message: msg.message });
+          continue;
+        }
+        w.check = (msg.t === "hello" || msg.t === "auth") && typeof msg.token === "string";
+        await this.handleOne(ws, msg);
+        w.check = false;
       }
     } finally {
+      w.check = false;
       this.flushSubs(ws);
     }
   }
@@ -8456,6 +8494,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
           const v = await this.verifyToken(msg.token, this.addressOf(ws));
+          if (this.waitingOf(ws).over) return; // (closed meanwhile: too much waited)
           if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
@@ -8573,6 +8612,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let identity: Identity | null = null;
         if (msg.token !== null) {
           const v = await this.verifyToken(msg.token, this.addressOf(ws));
+          if (this.waitingOf(ws).over) return; // (closed meanwhile: too much waited)
           if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
@@ -8759,6 +8799,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Nothing that `ws` still sent runs. */
   private closeForGood(ws: WebSocket, att: Attachment, code: number, why: string): void {
     this.cut.add(ws);
+    this.waitingOf(ws).over = true;
     // Stored, not only in `cut`: the object may be evicted before the close is done. No `hello`: no frame runs at all.
     this.putAttachment(ws, { sid: att.sid, identity: null, clientId: att.clientId, hello: false });
     this.closeNow(ws, code, why);

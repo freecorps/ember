@@ -1181,4 +1181,70 @@ for (const frame of ["hello", "auth"] as const) {
     expect(await code).toBe(1013);
     expect(c.frames).toEqual([expect.objectContaining({ t: "err", code: "auth_unavailable" })]);
   });
+
+  describe(`frames behind the check of the token in \`${frame}\``, () => {
+    /** A socket whose `hello` or `auth` is being checked, until `release`. */
+    async function checking() {
+      const shard = newShard();
+      const c = await dial(shard);
+      opened.push(c);
+      if (frame === "auth") await hello(c, "c1");
+      c.frames.length = 0;
+      const release = held();
+      const token = session();
+      const again = () => c.send({ t: "auth", token } as ClientMessage);
+      if (frame === "hello") c.send({ t: "hello", clientId: "c1", protocol: 1, token } as ClientMessage);
+      else again();
+      await until(() => asked.length === 1, "asked");
+      return { shard, c, release, again };
+    }
+
+    it("256 wait in order, and run as who the token says", async () => {
+      const { shard, c, release } = await checking();
+      const mids = Array.from({ length: 256 }, (_, i) => `m${i}`);
+      for (const m of mids) add(c, m);
+      release();
+      expect(await answer(c, "m255")).toMatchObject({ ok: true, value: "a" });
+      expect(await wrote(shard)).toEqual(mids);
+    });
+
+    for (const [what, frames] of [
+      ["the 257th", Array.from({ length: 257 }, (_, i) => `f${i}`)],
+      ["over 1 MiB", Array.from({ length: 4 }, (_, i) => String(i).repeat(300_000))],
+    ] as const) {
+      it(`${what}: closed with 1013, none ran and none is answered, nor what comes after`, async () => {
+        const { shard, c, release } = await checking();
+        const code = closing(c);
+        for (const [i, f] of [...frames, "late"].entries()) add(c, `m${i}`, f);
+        expect(await code).toBe(1013);
+        release();
+        await sleep(20);
+        expect(await wrote(shard)).toEqual([]);
+        expect(c.frames).toEqual([]);
+        expect(asked).toHaveLength(1);
+      });
+    }
+
+    it("an `auth` after another counts what waits, not what came since its own check began", async () => {
+      const { c, release, again } = await checking();
+      const code = closing(c);
+      for (let i = 0; i < 200; i++) again();
+      // One check ends and the next one begins: 199 still wait.
+      release();
+      const next = held();
+      await until(() => asked.length === 2, "the second check");
+      for (let i = 0; i < 58; i++) add(c, `m${i}`);
+      expect(await code).toBe(1013);
+      next();
+    });
+  });
 }
+
+it("frames that wait for nothing but their turn are not counted: 600 at once run", async () => {
+  const shard = newShard();
+  const c = await open(shard, session());
+  const mids = Array.from({ length: 600 }, (_, i) => `m${i}`);
+  for (const m of mids) add(c, m);
+  expect(await answer(c, "m599")).toMatchObject({ ok: true });
+  expect(await wrote(shard)).toEqual(mids);
+});
