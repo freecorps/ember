@@ -4,7 +4,7 @@
 
 import { shapeAtPath, type BlobRef, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { wellFormed } from "./directory.ts";
-import { IMPORT_IS_OPEN, TOUCHED_META } from "./import-window.ts";
+import { bodiesKnown, IMPORT_IS_OPEN } from "./import-window.ts";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexReadPaths } from "./e2ee.ts";
 import { EmberError } from "./errors.ts";
@@ -307,8 +307,7 @@ export function makeBlobTables(exec: Exec): boolean {
   if (column && tables) return false;
   if (!column) exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
   for (const s of BLOBS_DDL) exec(s);
-  // From now on the end of an import by an older runtime shows (`leftByOlder`).
-  exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES ('${TOUCHED_META}', '[]') ON CONFLICT ("key") DO NOTHING`);
+  bodiesKnown(exec);
   return true;
 }
 

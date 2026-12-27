@@ -1096,7 +1096,7 @@ export class FileStore {
   }
 
   /** When the next GC turn is due (ms), or null when nothing is collectable (or to be kept: `keepDue`). */
-  nextGcAt(): number | null {
+  nextGcAt(open = this.openImport()): number | null {
     // Ordered seeks instead of a CASE over every unreferenced row: a turn that failed to delete its objects (retried a
     // minute later; `_files_deleting`), the oldest unreferenced pending upload (held `pendingHoldMs`) and the oldest
     // other unreferenced row (held `graceMs`): the oldest of each state on `_files_gc_due`, a pending upload counting
@@ -1113,7 +1113,6 @@ export class FileStore {
     )[0];
     const at: number[] = [];
     // (While an import is open: `gcBegin`. The turn at `settlesAt` ends one that stopped.)
-    const open = this.openImport();
     const settles = open && settlesAt(open);
     if (settles !== null) at.push(settles);
     const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));

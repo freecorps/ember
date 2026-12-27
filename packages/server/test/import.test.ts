@@ -455,7 +455,7 @@ describe("import changes (onChanges, #371)", () => {
     expect(() => engine.importer.documents("orgs", [{ _id: orgId(), _creationTime: 3, name: "C" }], { onChanges: refuse })).toThrow("refused");
     expect(() => engine.importer.delete("orgs", [b], { onChanges: refuse })).toThrow("refused");
     expect(sql(`SELECT "_id", "name" FROM "orgs" ORDER BY "_id"`)).toEqual([{ _id: b, name: "B2" }]);
-    expect(sql(`SELECT "value" FROM "_ember_meta" WHERE key = 'import_touched'`)).toEqual([{ value: JSON.stringify(["orgs"]) }]);
+    expect(sql(`SELECT "value" FROM "_ember_meta" WHERE key = 'import_touched'`)).toEqual([{ value: JSON.stringify(["*", "orgs"]) }]);
   });
 });
 

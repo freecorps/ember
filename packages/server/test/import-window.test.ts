@@ -63,7 +63,7 @@ function setup(o: { driver?: SqlDriver; storage?: Partial<FileStoreOptions>; tab
   /** The shard's alarm: `settleImport`. */
   const settle = (maxRows?: number) => {
     const open = engine.importer.stopped(Date.now());
-    return open && { ...open, ...engine.importer.settle(maxRows) };
+    return open && { ...open, ...engine.importer.settle({ killed: open.counting === true, ...(maxRows === undefined ? {} : { maxRows }) }) };
   };
   return { settle, driver, engine, store, sql, run, file, doc, imported, row, bodies, taken };
 }
@@ -161,6 +161,30 @@ describe("the collector", () => {
     expect(t.taken()).toEqual([gone]);
   });
 
+  test("its next turn is the import's end, whatever waits for its grace: a file, or an upload that was abandoned", () => {
+    const t = setup();
+    t.run("t:remove", { id: t.run("t:insert", { table: "docs", doc: { n: 1, file: t.file() } }) });
+    const upload = t.file();
+    t.sql(`UPDATE "_files" SET "state" = 'pending', "zero_since" = ? WHERE "id" = ?`, Date.now(), upload);
+    later(40 * DAY);
+    expect(t.store.nextGcAt()).toBeLessThanOrEqual(Date.now());
+    for (const state of ["ready", "pending"]) {
+      const one = setup({ driver: t.driver });
+      one.imported("docs", one.doc("docs", { n: 1 }));
+      one.sql(`UPDATE "_files" SET "state" = ?`, state);
+      expect([one.store.nextGcAt(), one.taken()], state).toEqual([Date.now() + HOUR, []]);
+    }
+  });
+
+  test("bodies alone, and nothing that names them: the end of that import starts their time", () => {
+    const t = setup();
+    const id = newStorageId(1);
+    t.engine.importer.bodies([{ id, size: 1, text: true, table: "notes", createdAt: 1, bytes: new Uint8Array([97]) }], { objects: new Map(), maxAgeMs: DAY });
+    expect(t.store.openImport()).toEqual({ since: T0, last: T0 });
+    t.engine.importer.finish();
+    expect(t.row(id)).toMatchObject({ refcount: 0, zero_since: T0 });
+  });
+
   test("an import of documents that can name no file opens nothing", () => {
     const t = setup();
     t.imported("plain", t.doc("plain", { x: 1 }));
@@ -247,13 +271,31 @@ describe("an import that nobody finishes", () => {
     expect(t.engine.importer.finish()).toEqual({ staged: [], refcounts: null });
   });
 
-  test("a count that is killed comes back in an hour, and not at once", () => {
+  test("a count that is killed is not done again: the next turn, at once, says that only a `finish` ends the import", () => {
+    const t = setup();
+    const f = t.file();
+    t.imported("docs", t.doc("docs", { n: 2, file: f }));
+    later(IMPORT_IDLE_MS);
+    expect(t.engine.importer.stopped(Date.now())).toEqual({ since: T0, last: T0 });
+    expect(t.store.nextGcAt()).toBeLessThanOrEqual(Date.now());
+    expect(t.settle()).toMatchObject({ counting: true, tooLarge: true });
+    expect([t.store.openImport(), t.store.nextGcAt(), t.settle(), t.row(f)]).toEqual([{ since: T0, last: T0, tooLarge: true }, null, null, expect.objectContaining({ refcount: 0 })]);
+    // The next call begins anew, and so does the shard an hour after it.
+    t.imported("docs", t.doc("docs", { n: 3 }));
+    later(IMPORT_IDLE_MS);
+    expect(t.settle()).toMatchObject({ tooLarge: false });
+    expect(t.row(f)).toMatchObject({ refcount: 1 });
+  });
+
+  test("a count that fails is tried again in an hour; one whose import `finish` ended meanwhile has nothing left", () => {
     const t = setup();
     t.imported("docs", t.doc("docs", { n: 2 }));
     later(IMPORT_IDLE_MS);
-    expect(t.engine.importer.stopped(Date.now())).toEqual({ since: T0, last: T0 });
-    expect([t.settle(), t.store.nextGcAt()]).toEqual([null, Date.now() + HOUR]);
-    // One that `finish` ended meanwhile has nothing left.
+    t.engine.importer.stopped(Date.now());
+    t.engine.importer.settleLater(Date.now());
+    expect([t.settle(), t.store.openImport(), t.store.nextGcAt()]).toEqual([null, { since: T0, last: Date.now() }, Date.now() + HOUR]);
+    later(HOUR);
+    t.engine.importer.stopped(Date.now());
     t.engine.importer.finish();
     expect(t.engine.importer.settle()).toBeNull();
   });
@@ -283,46 +325,135 @@ describe("an import that nobody finishes", () => {
 });
 
 describe("after an older runtime", () => {
-  /** What `finish` of 0.11 leaves: no body has a reference, and `import_touched` is not there. */
-  const finishOfOlder = (t: ReturnType<typeof setup>, ago = 0) => {
-    t.sql(`UPDATE "_files" SET "refcount" = 0, "zero_since" = ? WHERE "tbl" IS NOT NULL`, Date.now() - ago);
-    t.sql(`DELETE FROM "_ember_meta" WHERE "key" = 'import_touched'`);
+  /** What 0.11.2 writes (its importer.ts): `touch` of a batch, and `finish`. It counts files, and does not know bodies or what else is in the list. */
+  const older = (t: ReturnType<typeof setup>) => {
+    const list = (): string[] => JSON.parse((t.sql(`SELECT "value" FROM "_ember_meta" WHERE "key" = 'import_touched'`)[0]?.value as string | undefined) ?? "[]");
+    return {
+      touch(table: string) {
+        const all = new Set(list());
+        if (all.has(table)) return;
+        t.sql(`INSERT INTO "_ember_meta" ("key", "value") VALUES ('import_touched', ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, JSON.stringify([...all.add(table)].sort()));
+      },
+      finish() {
+        const named = new Map<string, number>();
+        const refs = (d: any) => [d.file, ...(d.list ?? []).map((x: any) => x.file)].filter(Boolean) as string[];
+        const page = t.engine.importer.page("docs", -Number.MAX_SAFE_INTEGER, 2000).docs;
+        for (const d of page) for (const id of refs(d)) named.set(id, (named.get(id) ?? 0) + 1);
+        t.sql(`UPDATE "_files" SET "zero_since" = CASE WHEN "refcount" > 0 THEN ? ELSE "zero_since" END, "refcount" = 0 WHERE "refcount" != 0`, Date.now());
+        for (const [id, n] of named) t.sql(`UPDATE "_files" SET "refcount" = ?, "zero_since" = NULL WHERE "id" = ?`, n, id);
+        t.sql(`DELETE FROM "_ember_meta" WHERE "key" = 'import_touched'`);
+      },
+    };
+  };
+  /** A shard with one body, which a document names. */
+  const withBody = () => {
+    const t = setup();
+    t.run("t:insert", { table: "notes", doc: { body: "a" } });
+    return { ...t, id: t.sql(`SELECT "id" FROM "_files"`)[0]!.id as string };
+  };
+  /** The next start of this runtime, before and after its next turn: nothing goes, and the document has its body again. */
+  const healed = (t: ReturnType<typeof withBody>) => {
+    const next = setup({ driver: t.driver });
+    expect(next.store.openImport()).toMatchObject({ older: true });
+    expect(next.taken()).toEqual([]);
+    expect(next.settle()).toMatchObject({ older: true, missing: null, tooLarge: false });
+    expect(next.row(t.id)).toMatchObject({ refcount: 1, zero_since: null });
+    // Once.
+    expect(setup({ driver: t.driver }).store.openImport()).toBeNull();
+    return next;
   };
 
   test("that ended an import: the next start notices, holds the bodies, and the next turn counts them, however long ago it was", () => {
     for (const ago of [0, 40 * DAY]) {
-      const t = setup();
-      t.run("t:insert", { table: "notes", doc: { body: "a" } });
-      const id = t.sql(`SELECT "id" FROM "_files"`)[0]!.id as string;
-      finishOfOlder(t, ago);
-      const next = setup({ driver: t.driver });
-      expect(next.store.openImport()).toMatchObject({ older: true });
-      expect([next.taken(), next.store.nextGcAt()! <= Date.now()]).toEqual([[], true]);
-      expect(next.settle()).toMatchObject({ older: true, missing: null });
-      expect(next.row(id)).toMatchObject({ refcount: 1, zero_since: null });
-      expect(setup({ driver: t.driver }).store.openImport()).toBeNull();
+      const t = withBody();
+      older(t).touch("docs");
+      older(t).finish();
+      later(ago);
+      expect(setup({ driver: t.driver }).store.nextGcAt()).toBeLessThanOrEqual(Date.now());
+      healed(t);
     }
   });
 
-  test("that began one and did not end it: it is open here", () => {
-    const t = setup();
-    t.run("t:insert", { table: "notes", doc: { body: "a" } });
-    finishOfOlder(t, 40 * DAY);
-    t.sql(`INSERT INTO "_ember_meta" ("key", "value") VALUES ('import_touched', '["docs"]')`);
-    const next = setup({ driver: t.driver });
-    expect([next.store.openImport(), next.taken()]).toEqual([{ since: T0, last: T0, older: true }, []]);
-    expect(next.engine.importer.finish().missingFiles).toBeUndefined();
-    expect(next.sql(`SELECT "refcount", "zero_since" FROM "_files"`)).toEqual([{ refcount: 1, zero_since: null }]);
+  test("that ended one and began another, of a table that names no file", () => {
+    const t = withBody();
+    older(t).touch("docs");
+    older(t).finish();
+    older(t).touch("plain");
+    later(40 * DAY);
+    // What the second one left to do waits for its `finish`.
+    expect([...healed(t).engine.importer.touched()]).toEqual(["plain"]);
   });
 
-  test("a shard that never had a body, and one that this runtime left, open nothing", () => {
-    const never = setup({ tables: { docs: tables.docs, plain: tables.plain } });
-    never.imported("docs", never.doc("docs", { n: 1 }));
-    never.engine.importer.finish();
-    never.sql(`DELETE FROM "_ember_meta" WHERE "key" = 'import_touched'`);
-    const t = setup();
+  test("that ended the import which this one had open, and began another", () => {
+    for (const next of [[], ["plain"]]) {
+      const t = withBody();
+      t.imported("docs", t.doc("docs", { n: 1 }));
+      older(t).finish();
+      for (const table of next) older(t).touch(table);
+      later(40 * DAY);
+      expect(setup({ driver: t.driver }).store.openImport()).toEqual({ since: Date.now() - 40 * DAY, last: 0, older: true });
+      healed(t);
+    }
+  });
+
+  test("that began one and did not end it: it is open here, for an hour from the start that found it", () => {
+    for (const ended of [false, true]) {
+      const t = withBody();
+      if (ended) {
+        older(t).touch("docs");
+        older(t).finish();
+      }
+      const f = t.file();
+      t.run("t:remove", { id: t.run("t:insert", { table: "docs", doc: { n: 1, file: f } }) });
+      older(t).touch("docs");
+      later(40 * DAY);
+      const next = setup({ driver: t.driver });
+      expect([next.store.openImport(), next.taken(), next.settle()]).toEqual([{ since: Date.now(), last: Date.now(), older: true }, [], null]);
+      expect(next.engine.importer.finish().missingFiles).toBeUndefined();
+      expect(next.row(t.id)).toEqual({ state: expect.any(String), refcount: 1, zero_since: null });
+    }
+  });
+
+  test("a `finish` that comes before the shard's own count does it", () => {
+    const t = withBody();
+    older(t).touch("docs");
+    older(t).finish();
+    later(40 * DAY);
+    const next = setup({ driver: t.driver });
+    expect(next.engine.importer.finish()).toMatchObject({ staged: [], refcounts: 1 });
+    expect([next.row(t.id), next.store.openImport()]).toMatchObject([{ refcount: 1, zero_since: null }, null]);
+  });
+
+  test("a shard that asks before anything has migrated hears of it, too", () => {
+    const t = withBody();
+    older(t).touch("docs");
+    older(t).finish();
+    const engine = createEngine({ schema: defineSchema({ tables }), functions: functions as never, driver: t.driver, now: () => Date.now(), storage: { shard: () => SHARD, signer: null } });
+    expect(engine.openImport()).toEqual({ since: T0, last: 0, older: true });
+    expect(engine.openImport()).toEqual(t.store.openImport());
+  });
+
+  test("a shard that never had a body, one that has its first, and one that this runtime left, open nothing", () => {
+    const noBodies = { docs: tables.docs, plain: tables.plain };
+    const never = setup({ tables: noBodies });
+    older(never).touch("docs");
+    older(never).finish();
+    expect(setup({ driver: never.driver, tables: noBodies }).store.openImport()).toBeNull();
+    const t = withBody();
+    expect(setup({ driver: t.driver }).store.openImport()).toBeNull();
     t.imported("notes");
+    t.imported("plain", t.doc("plain", { x: 1 }));
+    expect(setup({ driver: t.driver }).store.openImport()).toBeNull();
     t.engine.importer.finish();
-    for (const driver of [never.driver, t.driver]) expect(setup({ driver, ...(driver === never.driver ? { tables: { docs: tables.docs, plain: tables.plain } } : {}) }).store.openImport()).toBeNull();
+    expect(setup({ driver: t.driver }).store.openImport()).toBeNull();
+  });
+
+  test("what this runtime leaves in the list is no table to 0.11.2 and none to a `finish` here", () => {
+    const t = withBody();
+    const [text] = t.sql(`SELECT "value" FROM "_ember_meta" WHERE "key" = 'import_touched'`).map((r) => r.value as string);
+    expect(text).toBe('["*"]');
+    expect(() => defineSchema({ tables: { "*": tables.plain } })).toThrow("Invalid table name");
+    expect([...t.engine.importer.touched()]).toEqual([]);
+    expect(t.engine.importer.finish()).toEqual({ staged: [], refcounts: null });
   });
 });

@@ -18,7 +18,7 @@ import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWri
 import { namedBodies } from "./e2ee-bodies.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
-import { finished, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
+import { finished, importCounting, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
 import { classicTables, toClassic } from "./migrate.ts";
@@ -559,29 +559,34 @@ export class Importer {
   }
 
   /**
-   * The import that is open and whose last call was `IMPORT_IDLE_MS` ago, for `settle`; null: none. Its hour starts again, and the caller
-   * saves that before it goes on: a count that fails, or that the platform kills, comes back in an hour and not at once.
+   * The import that is open and whose last call was `IMPORT_IDLE_MS` ago, for `settle`; null: none. It writes down that the count begins, and
+   * the caller saves that before it goes on. `counting` in the answer: the count before did not end, as when the platform kills it.
    */
   stopped(now: number): OpenImport | null {
     const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
     const open = openImport(exec);
     const at = open && settlesAt(open);
     if (!open || at === null || at > now) return null;
-    this.d.driver.transaction(() => importWrote(exec, now));
+    this.d.driver.transaction(() => importCounting(exec, open));
     return open;
+  }
+
+  /** `settle` threw: again in an hour. */
+  settleLater(now: number): void {
+    this.d.driver.transaction(() => importWrote((sql, ...p) => this.rows(sql, ...p), now));
   }
 
   /**
    * Ends an import that nobody finished: the files are counted, so what no document names may go again. The rest of `finish()` stays to be
-   * done, and a later call opens the import again. `tooLarge`: more than `maxRows` documents and files, which one turn may not get through;
-   * it is not tried again before the next call. null: it has ended meanwhile.
+   * done, and a later call opens the import again. `tooLarge`: more than `maxRows` documents and files, which one turn may not get through, or
+   * (`killed`) one did not; it is not tried again before the next call. null: it has ended meanwhile.
    */
-  settle(maxRows = RECOUNT_MAX_ROWS): { tooLarge: boolean; missing: MissingFiles | null } | null {
+  settle({ maxRows = RECOUNT_MAX_ROWS, killed = false }: { maxRows?: number; killed?: boolean } = {}): { tooLarge: boolean; missing: MissingFiles | null } | null {
     const exec = (sql: string, ...p: SqlValue[]) => this.rows(sql, ...p);
     return this.d.driver.transaction(() => {
       const open = openImport(exec);
       if (!open) return null;
-      const tooLarge = !countable(this.d.driver, this.d.manifest, maxRows);
+      const tooLarge = killed || !countable(this.d.driver, this.d.manifest, maxRows);
       let missing: MissingFiles | null = null;
       if (tooLarge) importTooLarge(exec, open);
       else recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missing = f) });

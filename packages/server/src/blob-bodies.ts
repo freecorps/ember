@@ -262,14 +262,14 @@ export class BlobBodies {
   }
 
   /** When the first body without a document may go; null: there is none, or none may (`held`; the count that ends that asks again). */
-  nextDueAt(): number | null {
+  nextDueAt(held = () => this.held()): number | null {
     // A seek for each state (`_files_gc_due`), and none for the files': their grace is another one.
     const [r] = this.exec(`SELECT ${STATES.map((s, i) => `(SELECT "zero_since" FROM ${UNREFERENCED(s)} ORDER BY "zero_since" LIMIT 1) AS z${i}`).join(", ")}`);
     const at = STATES.map((_, i) => r?.[`z${i}`]).filter((x) => x !== null && x !== undefined).map(Number);
     if (!at.length) return null;
     const first = Math.min(...at);
     if (first <= deletedUpTo(this.exec)) return first;
-    return this.held() ? null : first + this.graceMs;
+    return held() ? null : first + this.graceMs;
   }
 
   /**

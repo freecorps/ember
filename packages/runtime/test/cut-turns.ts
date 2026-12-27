@@ -544,12 +544,27 @@ export const turns: Record<string, Turn> = {
       await attachedTo(i, shard, await twoFiles(i, s, shard));
       s.storage.sql.exec("UPDATE _files SET refcount = 5");
       s.storage.sql.exec("INSERT INTO _ember_meta (key, value) VALUES ('import_open', ?)", JSON.stringify({ since: 1, last: 1 }));
+      // (Written past the shard, which knows of none by now.)
+      Object.assign(i, { noImport: false });
     },
     run: (i) => i.alarm(),
-    // Its hour starts again before the count, and the import is over with the count or not at all.
+    // That it counts is written down before, and the import is over with the count or not at all.
     pair: (d) => {
       const counted = rowsOf(d, "_files").every((r) => r[4] === 1);
       return counted ? !rowsOf(d, "_ember_meta").some((r) => r[0] === "import_open") : rowsOf(d, "_files").every((r) => r[4] === 5) && rowsOf(d, "_ember_meta").some((r) => r[0] === "import_open");
+    },
+  },
+  "the first alarm after 0.11 left an import open": {
+    setup: async (i, s, shard) => {
+      await attachedTo(i, shard, await twoFiles(i, s, shard));
+      s.storage.sql.exec("INSERT INTO _ember_meta (key, value) VALUES ('import_touched', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", JSON.stringify(["_files"]));
+      Object.assign(i, { noImport: false });
+    },
+    run: (i) => i.alarm(),
+    // That it is open, and the mark without which the next start would ask again.
+    pair: (d) => {
+      const of = (key: string) => String(rowsOf(d, "_ember_meta").find((r) => r[0] === key)?.[1] ?? "");
+      return (of("import_open") !== "") === of("import_touched").includes("*");
     },
   },
   "a deploy's migration and what it does to the due rows": {

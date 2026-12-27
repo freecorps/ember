@@ -41,7 +41,7 @@ import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { bodyAt, checkBodies, keptBodies } from "./e2ee-bodies.ts";
 import { Importer } from "./importer.ts";
-import { importOfOlder, leftByOlder, WINDOW_METAS } from "./import-window.ts";
+import { importOfOlder, leftByOlder, openImport, openIn, WINDOW_METAS, type OpenImport } from "./import-window.ts";
 import { countRefs } from "./rebuild.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
 import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, keyColumn, layoutOf, tableLayout, type Layout } from "./layout.ts";
@@ -489,6 +489,11 @@ export interface Engine {
    * `migrate({ build: false })` stages them all. Reads only. Nothing may write between the two: `migrate()` applies this plan.
    */
   buildsIndexes(): boolean;
+  /**
+   * The import that is open here (import-window.ts), or null. It notices what an older runtime left, as `migrate()` does: for a shard that goes
+   * by `_files` before anything has migrated.
+   */
+  openImport(): OpenImport | null;
   /** Dry run of `migrate()`. */
   planMigration(): MigrationPlan;
   /**
@@ -964,13 +969,24 @@ class EngineImpl implements Engine {
   }
 
   /** What an older runtime left of an import: its counts are not to be relied on (import-window.ts). */
-  private noticeOlder(meta: ReadonlyMap<string, string>, hadBodies: boolean): void {
+  private noticeOlder(meta: ReadonlyMap<string, string>, hadBodies: boolean): boolean {
     // (A table that this schema does not have may name files, too.)
     const hasRefs = (t: string) => t === FILES_TABLE || !this.manifest.tables[t] || shapeHasRefs(this.manifest.tables[t].document);
     const left = leftByOlder(meta, { hadBodies, hasRefs });
-    if (!left) return;
+    if (!left) return false;
     this.driver.transaction(() => importOfOlder((sql, ...p) => this.driver.exec(sql, ...p).rows, Date.now(), left));
     this.storageOpts.onWrite?.();
+    return true;
+  }
+
+  openImport(): OpenImport | null {
+    const rows = this.driver.exec(
+      `SELECT "key", "value" FROM "_ember_meta" WHERE "key" IN (${WINDOW_METAS.map(() => "?").join(", ")}) UNION ALL SELECT ?, NULL FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ?`,
+      ...WINDOW_METAS, BLOBS_KEPT, BLOBS_KEPT,
+    ).rows;
+    const meta = new Map(rows.map((r) => [String(r.key), String(r.value)]));
+    const hadBodies = meta.delete(BLOBS_KEPT);
+    return this.noticeOlder(meta, hadBodies) ? openImport((sql, ...p) => this.driver.exec(sql, ...p).rows) : openIn(meta);
   }
 
   migrate(o?: { build?: boolean }): MigrationReport {

@@ -55,6 +55,8 @@ export interface BlobHost {
   readonly restores: BlobRestores;
   /** Not in a shard whose migration was refused: nothing is copied or deleted there, and the alarm goes on for the next deploy. */
   mayWrite(): boolean;
+  /** `BlobBodies.nextDueAt`: whether the bodies wait for a count, as far as the shard knows. `due` reads it. */
+  olderImport?(): boolean;
   transaction<T>(fn: () => T): T;
   /** Arms the alarm again. */
   arm(): void;
@@ -222,7 +224,7 @@ export class BlobMover {
     if (this.copyAt !== null) at.push(this.copyAt);
     if (backlog.used) {
       this.host.news?.();
-      if (this.due === undefined) this.due = bodies.nextDueAt();
+      if (this.due === undefined) this.due = bodies.nextDueAt(this.host.olderImport);
       if (this.due !== null) at.push(Math.max(this.due, this.again.until, this.held()));
     }
     return at;
@@ -358,7 +360,7 @@ export class BlobMover {
     if (!bucket || !this.host.mayWrite() || now < this.again.until) return;
     this.look();
     if (!backlog.used) return;
-    this.due ??= bodies.nextDueAt();
+    this.due ??= bodies.nextDueAt(this.host.olderImport);
     if (this.due === null || this.due > now || this.held() > now) return;
     try {
       const until = await this.restoreHold(bucket);

@@ -1470,6 +1470,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       restores: this.blobRestores,
       bucket: () => (r2BucketOf(this.env) as BlobBucket | undefined) ?? null,
       mayWrite: () => !this.refused && !this.readOnlyStop,
+      olderImport: () => this.importNow()?.older === true,
       transaction: (fn) => this.driver.transaction(fn),
       arm: () => this.armAlarm(),
       background: (p) => this.ctx.waitUntil(p),
@@ -6309,7 +6310,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const reportAt = this.reportAlarmAt();
     if (reportAt !== null) candidates.push(Math.max(reportAt, now));
     if (this.nextFilesAt === undefined) {
-      this.nextFilesAt = this.files.nextGcAt();
+      this.nextFilesAt = this.files.nextGcAt(this.importNow());
       this.alarmStats.alarmFileReads++;
     }
     if (this.nextFilesAt !== null) candidates.push(Math.max(this.nextFilesAt, now));
@@ -7977,7 +7978,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async filesGc(): Promise<number> {
     await this.settleImport();
-    const due = this.files.nextGcAt();
+    const due = this.files.nextGcAt(this.importNow());
     if (due === null || due > Date.now()) return 0;
     const batch = this.driver.transaction(() => this.files.gcBegin(Date.now(), 100));
     if (!batch.length) return 0;
@@ -7994,22 +7995,38 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return batch.length;
   }
 
+  /**
+   * The import that is open (server import-window.ts). A shard without one is asked once in its life, so that it pays nothing at an arm or an alarm; that
+   * first time it notices what an older runtime left, before anything goes by `_files`. Only for when and whether to ask: whatever takes a file or a body
+   * away reads it in its own transaction.
+   */
+  private importNow(): OpenImport | null {
+    if (this.noImport) return null;
+    if (this.refused || this.readOnlyStop) return this.files.openImport();
+    const open = this.engine.openImport();
+    this.noImport = open === null;
+    return open;
+  }
+  /** No import is open here. An import's call forgets it, also one that fails: what it learned in its transaction may not have happened. */
+  private noImport = false;
+
   private openImport(): ShardInspection["openImport"] {
-    const open = this.files.openImport();
+    const open = this.importNow();
     return open && { ...open, settlesAt: settlesAt(open) };
   }
 
   /** An import that stopped an hour ago holds the files no longer (`Importer.settle`), and says what it left. */
   private async settleImport(): Promise<void> {
-    if (this.refused || this.readOnlyStop) return;
+    if (this.refused || this.readOnlyStop || !this.importNow()) return;
     const open = this.engine.importer.stopped(Date.now());
     if (!open) return;
-    // Kept before the count: if that is killed, the next alarm must not begin with it again.
+    // Kept before the count: if that is killed, the next alarm must not do it again.
     await this.ctx.storage.sync();
     let r: ReturnType<typeof this.engine.importer.settle>;
     try {
-      r = this.engine.importer.settle();
+      r = this.engine.importer.settle({ killed: open.counting === true });
     } catch (e) {
+      this.engine.importer.settleLater(Date.now());
       console.error(`ember: ${this.shardName}: the references to files could not be counted after an import that was not finished (again in an hour)`, e);
       return;
     }
@@ -8018,7 +8035,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.blobs.changed();
     const what = open.older ? "an import was run here by an older version of Ember, which does not count every reference to a file or a v.blob() body" : `an import that began ${new Date(open.since).toISOString()} was not finished (its last call: ${new Date(open.last).toISOString()})`;
     if (r.tooLarge) {
-      console.error(`ember: ${this.shardName}: ${what}, and this shard has too many documents and files to count them by itself: until the import is run to its end (or POST /api/_ember/import/finish for this shard), no file and no body is collected, and ctx.storage.delete of a file is refused`);
+      console.error(`ember: ${this.shardName}: ${what}, and ${open.counting ? "to count the references to files here did not end (as when it takes more than the object's CPU limit)" : "this shard has too many documents and files to count them by itself"}: until the import is run to its end (or POST /api/_ember/import/finish for this shard), no file and no body is collected, and ctx.storage.delete of a file is refused`);
       return;
     }
     const lacks = r.missing ? `; its documents name ${r.missing.count} file(s) or bodies that it does not have (${r.missing.ids.join(", ")}${r.missing.count > r.missing.ids.length ? ", ..." : ""})` : "";
@@ -10146,6 +10163,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!write) return { ok: true, value: fn() };
       // The rows and the epoch together: a client must never resume from a version that no longer describes the data.
       const epoch = crypto.randomUUID();
+      this.noImport = false;
       if (arm) this.beforeArmInside();
       const value = this.driver.transaction(() => {
         const out = fn();
@@ -10160,6 +10178,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.resetForImport(epoch);
       return { ok: true, value };
     } catch (e) {
+      this.noImport = false;
       this.insideEnded(false);
       const { code, message } = errorInfo(e);
       return { ok: false, code, message };
@@ -10407,6 +10426,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       // A single read needs no transaction.
       if (readOnly) return { ok: true, value: fn() };
+      // A delete goes by the counts.
+      this.importNow();
       if (arm) this.beforeArmInside();
       const value = this.driver.transaction(() => {
         const out = fn();
