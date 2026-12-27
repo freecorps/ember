@@ -588,13 +588,10 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   if (st.triggers.length) {
     st.triggers.sort((x, y) => order.indexOf(x.module) - order.indexOf(y.module));
     const existing = all.find((f) => /^triggers\.(ts|js)$/.test(f));
-    // (`lists.mts` is imported as `./lists.mjs`: without an ending it is not found.)
-    const ends = new Map(files.map((x) => [x.file.replace(CODE, ""), /\.([cm])[jt]s$/.exec(x.file)?.[1]]));
-    const specOf = (m: string): string => (ends.get(m) ? `./${m}.${ends.get(m)}js` : `./${m}`);
     if (existing) {
       const base = outputs.get(existing) ?? readFileSync(join(src, existing), "utf8");
       const own = st.triggers.every((t) => t.module === "triggers");
-      outputs.set(existing, own ? `${base.trimEnd()}\n\n${triggersDefault(st.triggers, true)}` : `${triggersImports(st.triggers, "triggers", specOf, base)}${base.trimEnd()}\n\n${triggersDefault(st.triggers, false, base)}`);
+      outputs.set(existing, own ? `${base.trimEnd()}\n\n${triggersDefault(st.triggers, true)}` : `${triggersImports(st.triggers, "triggers", base)}${base.trimEnd()}\n\n${triggersDefault(st.triggers, false, base)}`);
       const r = files.find((x) => x.file === existing);
       if (r) {
         if (r.status === "unchanged" || r.status === "copied") r.status = "converted";
@@ -607,7 +604,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
           a.findings.push({ file: modules.get(m) ?? existing, line: 1, severity: "manual", code: "triggers-file", message: `ember/triggers.ts imports the trigger of this file, and this file loads ember/triggers.ts: a cycle, in which one of them reads what the other has not made yet, so the app does not load ("is not a function", "before initialization"). Move what is taken from ember/triggers.ts (a builder, a constant) to a module of its own, and import it from there` });
       a.findings.push({ file: existing, line: 1, severity: "review", code: "triggers-file", message: "ember/triggers.ts is a reserved file in Ember (its default export is defineTriggers; functions defined there are not registered): the default export was appended; move any query/mutation it defines to another module" });
     } else {
-      outputs.set("triggers.ts", `// From the convex-helpers Triggers found by \`ember migrate convex\` (contracts.md "Triggers").\n${triggersImports(st.triggers, null, specOf)}\n${triggersDefault(st.triggers, false)}`);
+      outputs.set("triggers.ts", `// From the convex-helpers Triggers found by \`ember migrate convex\` (contracts.md "Triggers").\n${triggersImports(st.triggers, null)}\n${triggersDefault(st.triggers, false)}`);
       files.push({ file: "triggers.ts", status: "generated", changes: { triggers: st.triggers.length } });
     }
   }
@@ -649,7 +646,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     notConverted: [...failed].map(([file, error]) => ({ file: outside.copies.get(file) ?? file, error })).sort((x, y) => x.file.localeCompare(y.file)),
     findings,
     errors,
-    triggers: st.triggers,
+    triggers: st.triggers.map(({ module, name, table }) => ({ module, name, table })),
     refused: st.refused,
     sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
     written,
@@ -746,11 +743,13 @@ function triggerNames(triggers: MigrationState["triggers"], skipModule: string |
   return out;
 }
 
-function triggersImports(triggers: MigrationState["triggers"], skipModule: string | null, specOf: (module: string) => string, text = ""): string {
+function triggersImports(triggers: MigrationState["triggers"], skipModule: string | null, text = ""): string {
   const names = triggerNames(triggers, skipModule, text);
-  const byModule = new Map<string, string[]>();
-  for (const t of triggers) if (t.module !== skipModule) byModule.set(t.module, [...(byModule.get(t.module) ?? []), names.get(t) === t.name ? t.name : `${t.name} as ${names.get(t)}`]);
-  const imports = [...byModule].map(([m, all]) => `import { ${all.join(", ")} } from ${JSON.stringify(specOf(m))};`);
+  // (`lists.mts` is imported as `./lists.mjs`: without an ending it is not found, or is `lists.ts`.)
+  const specOf = (file: string): string => `./${file.replace(/\.[jt]sx?$/, "").replace(/\.([cm])ts$/, ".$1js")}`;
+  const bySpec = new Map<string, string[]>();
+  for (const t of triggers) if (t.module !== skipModule) bySpec.set(specOf(t.file), [...(bySpec.get(specOf(t.file)) ?? []), names.get(t) === t.name ? t.name : `${t.name} as ${names.get(t)}`]);
+  const imports = [...bySpec].map(([spec, all]) => `import { ${all.join(", ")} } from ${JSON.stringify(spec)};`);
   return `import { defineTriggers } from "./_generated/server";\n${imports.join("\n")}${imports.length ? "\n" : ""}`;
 }
 

@@ -39,7 +39,7 @@ export interface MigrationState {
   /** A class of the app extends the `ErrorBase` of that file (error-classes.ts). */
   errorBase?: boolean;
   /** `<module>:<export>` of each extracted trigger, by table. */
-  triggers: Array<{ module: string; name: string; table: string }>;
+  triggers: Array<{ module: string; file: string; name: string; table: string }>;
   /** The app's Better Auth component, when it uses one. */
   auth?: BetterAuth;
   /** The convex-helpers builders not converted: each refuses every call (builders.ts). */
@@ -1161,7 +1161,7 @@ export class FileRewriter {
       used.add(name);
       const nested = !nesting(this.a).not.has(r.table);
       const wrap = nested ? "" : `${this.generatedName("trigger")}(`;
-      this.st.triggers.push({ module: this.rel.replace(/\.[cm]?[jt]sx?$/, ""), name, table: r.table });
+      this.st.triggers.push({ module: this.rel.replace(/\.[cm]?[jt]sx?$/, ""), file: this.rel, name, table: r.table });
       this.count("triggers.register → export (ember/triggers.ts)");
       if (r.loop) {
         const { make } = r.loop;

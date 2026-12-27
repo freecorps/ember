@@ -1665,7 +1665,8 @@ export class Analysis {
   private readonly lists = new TableLists(this);
   /** (`table`: the first of what `register` is given.) */
   private tablesOf({ loop, each, does, where }: LoopAt, table: ts.Expression, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
-    const of = this.lists.of(loop.expression, each, where);
+    const on = this.registryOf((skipOuter((table.parent as ts.CallExpression).expression) as ts.PropertyAccessExpression).expression)!;
+    const of = this.lists.of(loop.expression, each, on.getSourceFile(), where);
     if ("unread" in of) return of.unread.map(({ at, why }) => ({ at, loop, why }));
     // (`Object.keys(BY) as "docs"[]`: `triggerOn("audit")` would not type-check.)
     const type = this.checker.getTypeAtLocation(table);

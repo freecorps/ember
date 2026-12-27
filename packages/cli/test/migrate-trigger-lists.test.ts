@@ -2,10 +2,12 @@
 // another file, one that is worked out, a condition on the name, and a loop that registers by itself. Each app that converts runs as it
 // was written, under convex-helpers, and converted: the same rows, in the same order. What is not known for sure refuses, and the item
 // names what is not read.
-import { join } from "node:path";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { buildSync } from "esbuild";
 import { beforeAll, describe, expect, it } from "vitest";
-import { app, HEAD } from "./migrate-app.ts";
+import { migrateConvex } from "../src/migrate/index.ts";
+import { app, HEAD, root } from "./migrate-app.ts";
 import { converts, DEFS, NEW } from "./migrate-registry-app.ts";
 import { filesOf, named, reading, READS, REFUSED, says, SHELVES, TSCONFIG } from "./migrate-trigger-lists-forms.ts";
 
@@ -87,6 +89,23 @@ describe("the tables of a loop that registers triggers", () => {
     });
   }, 60_000);
 
+  // (What has nothing of the list may be another file in Convex: a part of a package, or one of npm that calls `require`.)
+  it.each(["the list's own file", "the loop's file"])("where %s loads a file that has another one in its place in Convex", async (by) => {
+    const ticks = `import { tick } from "@acme/store/ticks";\nimport { old } from "oldies";\nexport const late = () => [tick, old];\n`;
+    const isList = by === "the list's own file";
+    const { a } = await converts(`import { NAMES } from "@acme/store/names";\n${isList ? "" : ticks}${NEW}for (const table of NAMES) triggers.register(table, ${says("x")});\n`, {
+      "../store/package.json": JSON.stringify({ name: "@acme/store", version: "0.0.0", type: "module", exports: { "./names": "./names.ts", "./ticks": { convex: "./ticks.convex.ts", default: "./ticks.ts" } } }),
+      "../store/names.ts": `${isList ? ticks : ""}export const NAMES = ["docs", "audit"] as const;\n`,
+      "../store/ticks.ts": "export const tick = 1;\n",
+      "../store/ticks.convex.ts": "export const tick = 2;\n",
+      "../node_modules/oldies/package.json": JSON.stringify({ name: "oldies", version: "0.0.0", main: "index.js", types: "index.d.ts" }),
+      "../node_modules/oldies/index.js": `exports.old = require("./in");\n`,
+      "../node_modules/oldies/in.js": "module.exports = 1;\n",
+      "../node_modules/oldies/index.d.ts": "export declare const old: number;\n",
+    });
+    expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger\],\n {2}audit: \[auditTrigger\]/);
+  }, 60_000);
+
   it("in a file of JavaScript, whose output has no types", async () => {
     const js = (list: string) => `import { Triggers } from "convex-helpers/server/triggers";\n${list}export const triggers = new Triggers();\n`;
     const fn = says("x").replaceAll(": any", "").replace("newDoc?.by", "newDoc?.by");
@@ -105,10 +124,11 @@ describe("the tables of a loop that registers triggers", () => {
     expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger\],\n {2}audit: \[auditTrigger\]/);
   }, 60_000);
 
-  it.each(["mts", "mjs"])("in a `.%s` file, which its output is imported by", async (end) => {
+  it.each([["mts", {}], ["mjs", {}], ["mts", { "t.ts": "export const t = 1;\n" }]] as const)("in a `.%s` file, which its output is imported by (beside %o)", async (end, more) => {
     const of = (fn: string) => (end === "mts" ? fn : fn.replaceAll(": any", ""));
     const { a } = await converts(`import { triggers } from "./t.mjs";\n`, {
       "lists.ts": FIRST,
+      ...more,
       [`t.${end}`]: `import { Triggers } from "convex-helpers/server/triggers";\nimport { NOTED } from "./lists";\nexport const triggers = new Triggers${end === "mts" ? "<any>" : ""}();\nfor (const table of NOTED) triggers.register(table, ${of(says("x"))});\ntriggers.register("docs", ${of(docs("plain")).replace("+ table +", '+ "docs" +')});\n`,
     });
     expect(a.r.outputs["triggers.ts"]).toContain('} from "./t.mjs";');
@@ -141,6 +161,53 @@ describe("the tables of a loop that registers triggers", () => {
     const { text } = await converts(`${NEW}const LIST = ["docs", "audit"] as const;\nfunction index(table: "docs" | "audit") {\n  // c1\n  triggers.register(/* c2 */ table, // c3\n    /* c4 */ ${says("a")} /* c5 */,\n  ); // c6\n}\nfunction give(table: "docs" | "audit") {\n  return /* i1 */ triggers.register(table, ${says("d")} /* i2 */) /* i3 */; // i4\n}\nfor (const table of LIST) give(table);\nconst make = (table: "docs" | "audit") => /* d1 */ triggers.register(table, /* d2 */ ${says("b")}); // d3\nfor (const table of LIST) { // e1\n  index(table); // e2\n  // e3\n}\nfor (const table of /* f1 */ LIST) {\n  /* f2 */ if (table !== "audit") { // f3\n    make(table);\n  } // f4\n}\nfor (const table of LIST) { // g1\n  triggers.register(table, /* g2 */ ${says("c")}, /* g3 */); // g4\n} // g5\ntriggers.register( // h1\n  "docs", /* h2 */ async (ctx: any, change: any) => { /* h3 */ if (change.newDoc?.body === "new") await ctx.innerDb.insert("audit", { by: "s plain" }); } // h4\n); // h5\n`);
     for (const c of ["c1", "c2", "c3", "c4", "c5", "c6", "d1", "d2", "d3", "e1", "e2", "e3", "f1", "f2", "f3", "f4", "g1", "g2", "g3", "g4", "g5", "h1", "h2", "h3", "h4", "h5", "i1", "i2", "i3", "i4"]) expect([c, text.split(new RegExp(`(?:// |/\\* )${c}\\b`)).length - 1]).toEqual([c, 1]);
   }, 60_000);
+});
+
+/** What the codemod says of the triggers of an app with settings of its own; nothing when they convert. (`→ lib/k.ts`: a link to that.) */
+let apps = 0;
+const ownApp = (b: string, options: object, files: Record<string, string>): string => {
+  const dir = join(root, `own-${++apps}`);
+  const all = { "convex/tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, allowJs: true, ...options } }), "convex/b.ts": `${HEAD}${b}for (const table of LIST) triggers.register(table, async (ctx: any) => { await ctx.db.get(table); });\n${DEFS}`, ...files };
+  for (const [path, text] of Object.entries(all)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    if (text.startsWith("→ ")) symlinkSync(join(dir, text.slice(2)), join(dir, path));
+    else writeFileSync(join(dir, path), text);
+  }
+  if (files["px/package.json"]) {
+    mkdirSync(join(dir, "node_modules/@acme"), { recursive: true });
+    symlinkSync(join(dir, "px"), join(dir, "node_modules/@acme/px"), "dir");
+  }
+  const r = migrateConvex({ src: join(dir, "convex"), dryRun: true });
+  const manual = r.findings.find((f) => f.file === "b.ts" && /not every trigger of its `Triggers`/.test(f.message))?.message;
+  expect(/docsTrigger = /.test(r.outputs["b.ts"]!)).toBe(!manual);
+  return manual?.split("known for sure: ")[1] ?? "";
+};
+const TWO = `export const LIST = ["docs", "audit"] as const;\n`;
+const DOCS = `export const LIST = ["docs"] as const;\n`;
+const NODE = { module: "NodeNext", moduleResolution: "NodeNext" };
+const px = (exports: object, more: Record<string, string> = {}) => ({ "package.json": JSON.stringify({ name: "own", type: "module" }), "px/package.json": JSON.stringify({ name: "@acme/px", version: "0.0.0", type: "module", exports }), "px/index.ts": TWO, "px/dist/index.js": `export const LIST = ["docs"];\n`, ...more });
+const FROM_PX = `import { LIST } from "@acme/px";\n${NEW}`;
+const BASE = { module: "ESNext", moduleResolution: "Bundler", baseUrl: "." };
+const ALL = `import { ALL } from "constants/tables";\n${NEW}const LIST = Object.keys(ALL) as ("docs" | "audit")[];\n`;
+const TABLES = `import { CORE } from "labels";\nexport const ALL = { ...CORE, audit: "Audit" } as const;\n`;
+const CORE = `export const CORE = { docs: "Docs" } as const;\n`;
+
+describe("the file that runs, in an app with settings of its own", () => {
+  it.each<[form: string, says: RegExp, b: string, options: object, files: Record<string, string>]>([
+    ["a package with types under `import`, by the resolution of Node", /px\/index\.ts is read, and \S*px\/dist\/index\.js runs/, FROM_PX, NODE, px({ import: { types: "./index.ts", default: "./dist/index.js" } })],
+    ["the same, with other types under `require`", /px\/index\.ts is read, and \S*px\/dist\/index\.js runs/, FROM_PX, NODE, px({ import: { types: "./index.ts", default: "./dist/index.js" }, require: { types: "./index.d.cts", default: "./dist/index.cjs" } }, { "px/index.d.cts": "export declare const LIST: readonly string[];\n", "px/dist/index.cjs": "exports.LIST = [];\n" })],
+    ["a package of one file, by the resolution of Node", /^$/, FROM_PX, NODE, px({ import: "./index.ts" })],
+    ["a cycle by a folder that is called as a module of Node", /loads this one too/, `import { n } from "./labels";\nexport const m = n;\n${ALL}`, BASE, { "convex/constants/tables.ts": TABLES, "convex/labels.ts": `import { ALL } from "constants/tables";\n${CORE}export const n = () => Object.keys(ALL).length;\n` }],
+    ["a file with a twin in such a folder", /constants\/tables\.ts is read, and \S*constants\/tables\.tsx runs/, `import { LIST } from "constants/tables";\n${NEW}`, BASE, { "convex/constants/tables.ts": TWO, "convex/constants/tables.tsx": DOCS }],
+    ["such a folder, beside a module of Node", /^$/, `import { EventEmitter } from "events";\nexport const e = EventEmitter;\n${ALL}`, BASE, { "convex/constants/tables.ts": TABLES, "convex/labels.ts": CORE }],
+    ["a file that is a link, whose own is changed", /k\.ts is a link to a file in another place/, `import "../lib/set";\nimport { LIST } from "./k";\n${NEW}`, BASE, { "convex/k.ts": "→ lib/k.ts", "lib/k.ts": TWO, "lib/set.ts": `import { LIST } from "./k";\n(LIST as any).pop();\n` }],
+    ["a file of a folder that is a link, which another changes by its own path", /k\.ts is read as two files, and is one in Convex/, `import "../set";\nimport { LIST } from "./way/k";\n${NEW}`, BASE, { "convex/way": "→ lib", "lib/k.ts": TWO, "set.ts": `import { LIST } from "./lib/k";\n(LIST as any).pop();\n` }],
+    ["a file of a folder that is a link, and has another file beside it", /core\.ts is read, and \S*own\/core\.ts runs/, `import { LIST } from "./way/k";\n${NEW}`, BASE, { "convex/way": "→ own/lib", "own/lib/k.ts": `import { C } from "../core";\nexport const LIST = [...C, "audit"] as const;\n`, "own/core.ts": "export const C = [] as const;\n", "convex/core.ts": `export const C = ["docs"] as const;\n` }],
+    ["the same, of a file that is given the list, and is there by its own path too", /core\.ts is read, and \S*own\/core\.ts runs/, `import "./way/mid";\nimport "../own/lib/mid";\n${FROM_PX}`, BASE, px({ ".": "./index.ts" }, { "convex/way": "→ own/lib", "own/lib/mid.ts": `import { LIST } from "@acme/px";\nimport { sizeOf } from "../core";\nsizeOf(LIST);\n`, "own/core.ts": "export const sizeOf = (all: readonly string[]) => all.length;\n", "convex/core.ts": "export const sizeOf = (all: readonly string[]) => all.length;\n" })],
+    ["a folder that is a link", /^$/, `import { LIST } from "./way/k";\n${NEW}`, BASE, { "convex/way": "→ lib", "lib/k.ts": TWO }],
+  ])("%s", (_, says, b, options, files) => {
+    expect(ownApp(b, options, files)).toMatch(says);
+  });
 });
 
 describe("a list that is not known for sure refuses, and the item says what is not read", () => {

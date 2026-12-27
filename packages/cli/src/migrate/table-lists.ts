@@ -85,6 +85,8 @@ class Mix {
     this.isOpen = isOpen;
   }
 }
+/** A list of which only is asked whether it stays one of the language: not one with a `map` of its own. */
+class Bag extends List {}
 type Plain = string | number | boolean | null | undefined;
 type Value = Plain | Opaque | List | Rec | Mix;
 type Env = ReadonlyMap<ts.Declaration, Value>;
@@ -106,6 +108,8 @@ function isConst(e: ts.Expression): boolean {
 const isWritten = (e: ts.Expression): boolean => ts.isArrayLiteralExpression(skipOuter(e)) || ts.isObjectLiteralExpression(skipOuter(e));
 
 const set = (names: string): ReadonlySet<string> => new Set(names.split(" "));
+/** Those that change what is in it, and not what it is. */
+const CHANGES = set("push pop shift unshift splice sort reverse fill");
 /** Methods of a list, or of a `Set`, that are given nothing of it. (`join` makes a text of each that is in it.) */
 const ASKS = set("has includes indexOf lastIndexOf join");
 /** Those that give what is in it to a function. */
@@ -139,11 +143,14 @@ export class TableLists {
     this.a = a;
   }
 
-  /** The names in the list `e`; or what of it is not read, up to `MOST_NAMED`. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.) */
-  of(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): { names: readonly string[] } | { unread: readonly Unread[] } {
+  /**
+   * The names in the list `e`; or what of it is not read, up to `MOST_NAMED`. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.
+   * `on`: where the `Triggers` is that it registers on.)
+   */
+  of(e: ts.Expression, each: ts.VariableDeclaration, on: ts.SourceFile, where?: ts.Expression): { names: readonly string[] } | { unread: readonly Unread[] } {
     this.uses = [];
     const names = this.names(e, each, where);
-    const other = names instanceof Unread || this.uses.length ? names : this.notRun(e, where);
+    const other = names instanceof Unread || this.uses.length ? names : this.notRun(e, on, where);
     if (other instanceof Unread) this.note(other);
     return names instanceof Unread || this.uses.length ? { unread: this.uses.slice(0, MOST_NAMED) } : { names };
   }
@@ -166,7 +173,7 @@ export class TableLists {
     }
   }
   /** Whether other code runs than what is read here, or a constant may not be there yet when it is read. */
-  private notRun(e: ts.Expression, where?: ts.Expression): Unread | undefined {
+  private notRun(e: ts.Expression, on: ts.SourceFile, where?: ts.Expression): Unread | undefined {
     const home = e.getSourceFile();
     const all = new Map([...this.constants(e), ...(where ? this.constants(where) : [])].map(([d, at]) => [d, [at]]));
     for (const [d] of all) for (const [to, at] of this.constants(d.initializer!)) all.set(to, [...(all.get(to) ?? []), at]);
@@ -178,7 +185,7 @@ export class TableLists {
       const [by, of] = [at.getSourceFile(), d.getSourceFile()];
       if (by !== of && runs.reaches(of, by)) return new Unread(at, `its file (${this.a.where(d)}) loads this one too, so it may not be there yet when this one runs`);
     }
-    const why = [runs.otherThanRead(home), ...[...files].map((sf) => runs.otherThanHas(sf))].find((x) => x !== undefined);
+    const why = [runs.notKnown(home), ...[...files.add(on)].map((sf) => runs.otherThanHas(sf))].find((x) => x !== undefined);
     return why === undefined ? undefined : new Unread(e, why);
   }
   /** The constants that `e` names. */
@@ -391,6 +398,7 @@ export class TableLists {
   // ------------------------------------------------------------------------------------- that nothing changes it
 
   private readonly followed = new Map<ts.Node, Set<Value>>();
+  private readonly bags = new Set<ts.VariableDeclaration>();
   /** Each use of a name of `vs`, in all files: those that may change it are kept in `uses`. */
   private follow(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, vs: readonly Value[]): void {
     let done = this.followed.get(d);
@@ -532,6 +540,7 @@ export class TableLists {
     return f instanceof Opaque && ts.isArrowFunction(f.by.at);
   }
   private method(call: ts.CallExpression, name: string, v: List): void {
+    if (v instanceof Bag && CHANGES.has(name)) return;
     const [fn] = call.arguments;
     if (ASKS.has(name) && !(name === "join" && isOpen(v))) return;
     if (GOES_OVER.has(name)) {
@@ -593,7 +602,15 @@ export class TableLists {
     if (ts.isConditionalExpression(x)) return this.isArray(x.whenTrue) && this.isArray(x.whenFalse);
     if (ts.isIdentifier(x) || (ts.isPropertyAccessExpression(x) && this.isModule(x.expression))) {
       const d = this.a.declOf(ts.isIdentifier(x) ? x : x.name);
-      return !!d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !!d.initializer && !!(d.parent.flags & ts.NodeFlags.Const) && isOwn(d.getSourceFile()) && !isInNamespace(d) && this.isArray(d.initializer);
+      // (Its `map` is given what the callback gives.)
+      if (d && d.getSourceFile() !== x.getSourceFile()) this.files.add(d.getSourceFile());
+      if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !d.initializer || !(d.parent.flags & ts.NodeFlags.Const) || !isOwn(d.getSourceFile()) || isInNamespace(d) || !this.isArray(d.initializer)) return false;
+      // (`bag.map = …`, `Object.assign(bag, …)`)
+      if (ts.isArrayLiteralExpression(skipOuter(d.initializer)) && !this.bags.has(d)) {
+        this.bags.add(d);
+        this.follow(d, [new Bag([])]);
+      }
+      return true;
     }
     const on = ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;
     if (!on || !ts.isPropertyAccessExpression(on)) return false;
