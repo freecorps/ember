@@ -134,9 +134,11 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
         () => shardStub(shard).status(shard),
         (s) => (s.authInbox?.stuckProfileSync.length ?? 0) > 0,
       );
-      expect(status.authInbox!.stuckProfileSync).toMatchObject([{ userId: "k1-stu", uver: 1, attempts: 10, error: expect.stringContaining("sync down") }]);
+      expect(status.authInbox!.stuckProfileSync).toMatchObject([{ userId: "k1-stu", uver: 1, error: expect.stringContaining("sync down") }]);
+      // (It goes on being retried, so the status that a slow machine reads may have more; the warning says when it was reported.)
+      expect(status.authInbox!.stuckProfileSync[0]!.attempts).toBeGreaterThanOrEqual(10);
       expect(status.authInbox!.stuck).toBe(1);
-      expect(warn.mock.calls.filter((c) => String(c[0]).includes("stuckProfileSync")).length).toBe(1);
+      expect(warn.mock.calls.map((c) => String(c[0])).filter((w) => w.includes("stuckProfileSync"))).toEqual([expect.stringContaining("user k1-stu's profile row failed 10 times")]);
       // Never parked: it keeps being retried while reported.
       const tried = appProbes.syncCalls;
       await until(async () => appProbes.syncCalls, (n) => n > tried + 1);
@@ -170,7 +172,8 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
       appProbes.syncChanges = (user) => { delete user.id; throw new Error("sync broke"); };
       await auth(1).writeUser("update", { id: "k1-ann", email: "a2@x.test" });
       const status = await until(() => shardStub(shard).status(shard), (s) => (s.authInbox?.stuckProfileSync.length ?? 0) > 0);
-      expect(status.authInbox!.stuckProfileSync).toMatchObject([{ userId: "k1-ann", attempts: 10, error: expect.stringContaining("sync broke") }]);
+      expect(status.authInbox!.stuckProfileSync).toMatchObject([{ userId: "k1-ann", error: expect.stringContaining("sync broke") }]);
+      expect(status.authInbox!.stuckProfileSync[0]!.attempts).toBeGreaterThanOrEqual(10);
     } finally {
       appProbes.syncChanges = undefined;
     }
