@@ -59,6 +59,8 @@ const LEFT: Array<[what: string, body: string, call: string]> = [
 const handler = (kind: string, name: string, body: string) => `export const ${name} = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body} return null; } });\n`;
 /** The functions that are items, and what each is said to call. */
 const items = (r: App["r"], name: string) => r.findings.filter((f) => f.severity === "manual" && new RegExp(`^(query|mutation) ${name} `).test(f.message)).map((f) => f.message);
+/** Those that convert, where it is not known whether something goes on. */
+const unwatched = (r: App["r"], name: string) => r.findings.filter((f) => f.code === "left-under-way" && f.message.startsWith(`${name}: `)).map((f) => [f.severity, f.message.split(". ")[0]!.slice(name.length + 2)]);
 const GOES_ON = "which has the `ctx`, and does not wait for it";
 
 describe("what is left under way with the ctx", () => {
@@ -108,6 +110,7 @@ describe("what is not", () => {
   });
   it.each(FINE.map(([what], i) => [what, i] as const))("%s", (_, i) => {
     expect(items(a.r, `fine${i}`)).toEqual([]);
+    expect(unwatched(a.r, `fine${i}`)).toEqual([]);
     expect(a.r.outputs["b.ts"]).toMatch(new RegExp(`export const fine${i} = mutation\\(\\{ args: [^\\n]* handler: \\(ctx`));
     expect(holes({ fine: out[`fine${i}`]! })).toEqual({});
   });
@@ -122,5 +125,65 @@ describe("what is not", () => {
     const { r } = await app("left-scheduler", `${HEAD}import { internal } from "./_generated/api";\n${handler("mutation", "later", `void ctx.scheduler.runAfter(0, internal.b.go, {}); ctx.storage.getUrl("k" as any);`)}export const go = internalQuery({ args: {}, handler: async () => null });\n`, {}, true);
     expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
     expect(r.outputs["b.ts"]).toContain("handler: (ctx, { id }) => { void ctx.scheduler.runAfter(0,");
+  });
+});
+
+// (#898) Nothing says that these give a Promise, or that what they are given has the ctx: they convert, and say what may be lost.
+const TOOLS = `const tools: any = { note, noteDb, noteOf };
+declare const outside: any;
+declare function hint(x: unknown): any;
+declare function ask(x: unknown): unknown;
+declare function tell(x: unknown): void;
+const loose = (f: any) => f;
+const letGo = async (box: { ctx?: any; all?: any[]; by?: Map<string, any> }) => { await wait(); await (box.ctx ?? box.all?.[0] ?? box.by?.get("ctx")).db.insert("audit", { by: "late" }); };
+`;
+const ASKS = "nothing says what it gives, and nothing looks at it";
+const WAITS = "nothing waits for the Promise that it gives";
+const UNWATCHED: Array<[what: string, body: string, call: string, why: string]> = [
+  ["a call of no type", "tools.note(ctx);", "tools.note(ctx)", ASKS],
+  ["void", "void tools.note(ctx);", "tools.note(ctx)", ASKS],
+  ["a part of the ctx", "tools.noteDb(ctx.db);", "tools.noteDb(ctx.db)", ASKS],
+  ["in an object", `tools.noteOf({ ctx, by: "o" });`, `tools.noteOf({ ctx, by: "o" })`, ASKS],
+  ["its error is caught", "tools.note(ctx).catch(() => {});", "tools.note(ctx)", ASKS],
+  ["a function of no type", "loose(note)(ctx);", "loose(note)(ctx)", ASKS],
+  ["what was made with it", "const log: any = new Log(ctx); log.add(\"log\");", `log.add("log")`, ASKS],
+  ["a function that says `any`", "hint(ctx);", "hint(ctx)", ASKS],
+  ["a function that says `unknown`", "ask({ ctx });", "ask({ ctx })", ASKS],
+  ["what is not found", "outside(ctx);", "outside(ctx)", ASKS],
+  ["after `&&`", "id && tools.note(ctx);", "tools.note(ctx)", ASKS],
+  ["in one of two", "id ? tools.note(ctx) : null;", "tools.note(ctx)", ASKS],
+  ["in an object, later", "const box: { ctx?: any } = {}; box.ctx = ctx; void letGo(box);", "letGo(box)", WAITS],
+  ["the same with `.catch`", "const box: { ctx?: any } = {}; box.ctx = ctx; letGo(box).catch(() => {});", "letGo(box)", WAITS],
+  ["in a list of it", "const box = { all: [] as any[] }; box.all.push(ctx); void letGo(box);", "letGo(box)", WAITS],
+  ["in a map of it", `const box = { by: new Map<string, any>() }; box.by.set("ctx", ctx); void letGo(box);`, "letGo(box)", WAITS],
+  ["by `Object.assign`", "const box: { ctx?: any } = {}; Object.assign(box, { ctx }); void letGo(box);", "letGo(box)", WAITS],
+  ["later, and of no type", "const box: any = {}; box.ctx = ctx; tools.letGo(box);", "tools.letGo(box)", ASKS],
+];
+const WATCHED: Array<[what: string, body: string]> = [
+  ["what has only values", `const d = (await ctx.db.get(id)) as any; tools.note(id); tools.note(d); d.tags?.push(id); tools.note({ id, d }); outside(typeof ctx);`],
+  ["what says that it gives nothing", "tell(ctx); console.log(typeof tools);"],
+  ["a call that is kept, given back or asked", "const kept = tools.count(ctx); if (tools.isOpen(ctx)) void kept; void [tools.count(ctx)];"],
+  ["an object that has something else put in it", `const box: { ctx?: any; by?: any } = {}; box.by = id; box.ctx = id; void letGo(box);`],
+  ["a call that is synchronous now", `(ctx as any).db.insert("audit", { by: "a" });`],
+];
+describe("what may go on, and nothing says", () => {
+  let r: App["r"];
+  beforeAll(async () => {
+    const cases = [...UNWATCHED.map(([, body], i) => handler("mutation", `loose${i}`, body)), ...WATCHED.map(([, body], i) => handler("mutation", `sure${i}`, body))];
+    r = (await app("left-loose", `${HEAD}${HELPERS}${TOOLS}${cases.join("")}${handler("query", "asks", "tools.note(ctx);")}${handler("action", "acts", "tools.note(ctx);")}const keep = async (ctx: MutationCtx) => { ${ROW} tools.note(ctx); };\n${handler("mutation", "keeps", "await keep(ctx);")}`, {}, true)).r;
+  }, 60_000);
+  it.each(UNWATCHED.map(([what, , call, why], i) => [what, call, why, i] as const))("%s", (_, call, why, i) => {
+    expect(unwatched(r, `loose${i}`)).toEqual([["review", `\`${call}\` may have the \`ctx\`, and ${why}`]]);
+    expect(items(r, `loose${i}`)).toEqual([]);
+    expect(r.outputs["b.ts"]).toMatch(new RegExp(`export const loose${i} = mutation\\(\\{ args: [^\\n]* handler: \\(ctx`));
+  });
+  it.each(WATCHED.map(([what], i) => [what, i] as const))("none: %s", (_, i) => {
+    expect(unwatched(r, `sure${i}`)).toEqual([]);
+    expect(items(r, `sure${i}`)).toEqual([]);
+  });
+  it("a query and a helper too, and no action", () => {
+    expect(unwatched(r, "asks")).toHaveLength(1);
+    expect(unwatched(r, "keep")).toHaveLength(1);
+    expect(unwatched(r, "acts")).toEqual([]);
   });
 });
