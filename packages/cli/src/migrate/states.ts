@@ -34,6 +34,7 @@
 import ts from "typescript";
 import { inType, isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
+import { CONVEX, PICKS } from "./ctx-parts.ts";
 import { Packaged } from "./packaged.ts";
 import { readsOutside, strayUse } from "./trigger-writes.ts";
 import { appStates, constantOf, ctxReads, freshName, isAssigned, isCtxMember, isMemberName, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usedApart, usesOf, writtenBy } from "./builders.ts";
@@ -110,6 +111,7 @@ const WHY = {
   hook: "`onSuccess` is not a function without parameters that is written in what `input` returns: what it does becomes the flush, which has the `ctx` and the object, and neither the `args` nor the `result`",
   local: (name: string) => `\`onSuccess\` uses \`${name}\` of \`input\`: what it does becomes the flush, which has the \`ctx\` that \`wrapDB\` made and the object, and nothing else that is made there`,
   raw: (name: string) => `\`onSuccess\` uses \`${name}\`, the \`ctx\` that \`input\` was given: it has none of the values, and its writes run no trigger, as every write does in Ember. Use the one that \`wrapDB\` made`,
+  place: (key: string, type: string, at: string, where: string) => `the type \`${type}\` in \`${at}\` (${where}) is that of a \`ctx\` with \`${key}\`, or made from one. No \`ctx\` has it in Ember, and the codemod does not know how to take it off there: write that type without it, or as that of a parameter, a variable or a member`,
   type: (key: string, type: string) => `the type written for \`${key}\` in \`input\` (\`${type}\`) uses a name of that function, and what makes it moves out of it: write that type at the top level of the module`,
   changed: (key: string, what: string, where: string) => `\`${what}\` (${where}) may put another value in \`${key}\`: \`ctx\` has the one from before, and in Ember both are the same object`,
   reads: (what: string, field: string) => `\`${what}\` reads ${field} of its \`ctx\`, which Convex does not give it and a builder may: a flush has the \`ctx\` of every mutation`,
@@ -1155,17 +1157,28 @@ function boundOf(a: Analysis, type: ts.TypeNode): ts.TypeNode {
   const d = ts.isTypeReferenceNode(type) ? a.checker.getTypeFromTypeNode(type).symbol?.declarations?.[0] : undefined;
   return d && ts.isTypeParameterDeclaration(d) && d.constraint ? d.constraint : type;
 }
-/** Whether a type says what a value is: a parameter's, also in the type of a function, a variable's, a member's, what a function gives back, what a type parameter is at least, and as a part of one of those. */
-function isPlace(a: Analysis, n: ts.TypeNode): boolean {
+/**
+ * The type of a `ctx` that has a kept value, by where it is written. `"off"`: it says there what a value is, and loses the key. `"part"`: it
+ * is a part of another type, which is looked at where that one is written (`type LoanCtx = MutationCtx & Kept`, `LoanCtx["db"]`,
+ * `Pick<LoanCtx, "db">`). Any other place is not known, and refuses.
+ */
+function placeOf(a: Analysis, n: ts.TypeNode): "off" | "part" | undefined {
   const p = n.parent;
-  if (ts.isParameter(p) || ts.isVariableDeclaration(p) || ts.isPropertySignature(p) || ts.isPropertyDeclaration(p) || ts.isFunctionLike(p)) return p.type === n;
-  if (ts.isTypeParameterDeclaration(p)) return p.constraint === n;
+  if (ts.isParenthesizedTypeNode(p)) return placeOf(a, p);
+  if (ts.isIntersectionTypeNode(p) || ts.isTypeAliasDeclaration(p) || (ts.isTypeOperatorNode(p) && p.operator === ts.SyntaxKind.KeyOfKeyword) || (ts.isIndexedAccessTypeNode(p) && p.objectType === n)) return "part";
+  if (ts.isTypeReferenceNode(p) || ts.isExpressionWithTypeArguments(p)) return isPick(p) ? "part" : "off";
+  if (ts.isCallExpression(p) || ts.isNewExpression(p) || ts.isUnionTypeNode(p) || ts.isArrayTypeNode(p) || ts.isTupleTypeNode(p) || ts.isOptionalTypeNode(p)) return "off";
+  if (ts.isParameter(p) || ts.isVariableDeclaration(p) || ts.isPropertySignature(p) || ts.isPropertyDeclaration(p) || ts.isFunctionLike(p) || ts.isNamedTupleMember(p) || ts.isMappedTypeNode(p)) return p.type === n ? "off" : undefined;
+  if (ts.isTypeParameterDeclaration(p)) return p.constraint === n || p.default === n ? "off" : undefined;
+  if (ts.isConditionalTypeNode(p)) return p.trueType === n || p.falseType === n ? "off" : undefined;
   // (`ctx as LoanCtx`)
-  if (ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isTypeAssertionExpression(p)) return isCtx(a, p.expression);
-  // (`Omit<LoanCtx, …>` asks which members it has.)
-  if (ts.isTypeReferenceNode(p)) return ts.isIdentifier(p.typeName) && !["Omit", "Pick", "Partial", "Required", "Readonly", "Extract", "Exclude"].includes(p.typeName.text);
-  return ts.isUnionTypeNode(p) || ts.isArrayTypeNode(p) || ts.isTupleTypeNode(p) || ts.isParenthesizedTypeNode(p) || ts.isTypeOperatorNode(p) && p.operator === ts.SyntaxKind.ReadonlyKeyword;
+  return (ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isTypeAssertionExpression(p)) && isCtx(a, p.expression) ? "off" : undefined;
 }
+/** `Pick<LoanCtx, …>`: which members of another type it has. */
+const isPick = (n: ts.Node): n is ts.NodeWithTypeArguments => {
+  const name = ts.isTypeReferenceNode(n) ? n.typeName : ts.isExpressionWithTypeArguments(n) ? n.expression : undefined;
+  return !!name && ts.isIdentifier(name) && (PICKS.has(name.text) || name.text === "Extract" || name.text === "Exclude");
+};
 /** The files the app wrote, also those outside its folder that are not converted. */
 const isWritten = (sf: ts.SourceFile): boolean => !sf.isDeclarationFile && !/\/(node_modules|_generated)\//.test(sf.fileName);
 
@@ -1236,12 +1249,35 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
     return !!param && givenObjects(a, param, key);
   };
   const isRead = (e: ts.Expression) => !isOther(e) && mayBe(checker.getTypeAtLocation(e));
-  /** `LoanCtx`, where a type of what an expression may be is written: one that has it and what every `ctx` has. */
+  /** Whether a type has it, and the `db` of Convex: `all` that a `ctx` has, or some. */
+  const ofCtx = (n: ts.TypeNode): "all" | "some" | undefined => {
+    const t = checker.getTypeFromTypeNode(n);
+    // (`C`, whose constraint has it, and `LoanCtx | null`, whose parts are looked at.)
+    if (t.flags & ts.TypeFlags.TypeParameter || t.isUnion() || !checker.getPropertyOfType(t, key)) return undefined;
+    const db = checker.getPropertyOfType(t, "db");
+    const parts = (x: ts.Type): ts.Type[] => (x.isUnionOrIntersection() ? x.types.flatMap(parts) : [x]);
+    if (db && parts(checker.getTypeOfSymbol(db)).some((x) => x.symbol?.declarations?.some((d) => CONVEX.test(d.getSourceFile().fileName)))) return ["auth", "storage"].every((x) => checker.getPropertyOfType(t, x)) ? "all" : "some";
+    // (`Pick<LoanCtx, "touched">`)
+    return isPick(n) && n.typeArguments?.[0] && ofCtx(n.typeArguments[0]) ? "some" : undefined;
+  };
+  /** `LoanCtx`, wherever it is written. */
   const typesOf = (n: ts.Node): void => {
-    if (ts.isTypeNode(n) && isPlace(a, n) && !(ts.isParameter(n.parent) && givenObjects(a, n.parent, key))) {
-      const t = checker.getTypeFromTypeNode(n);
-      // (`C`, whose constraint has it.)
-      if (!(t.flags & ts.TypeFlags.TypeParameter) && !t.isUnion() && [key, "db", "auth", "storage"].every((x) => checker.getPropertyOfType(t, x))) return void out.types.add(n);
+    // (`ctx: LoanCtx` of a tuple is no type by itself, nor is what a class extends.)
+    const is = ts.isTypeNode(n) && !ts.isNamedTupleMember(n) && !ts.isOptionalTypeNode(n) && !ts.isRestTypeNode(n) && !ts.isExpressionWithTypeArguments(n) ? ofCtx(n) : undefined;
+    const at = is && placeOf(a, n as ts.TypeNode);
+    if (is && at !== "part") {
+      let whole: ts.Node = n;
+      while (ts.isUnionTypeNode(whole.parent) || ts.isParenthesizedTypeNode(whole.parent)) whole = whole.parent;
+      const p = whole.parent;
+      const isObjects = ts.isParameter(p) && givenObjects(a, p, key);
+      const cast = ts.isAsExpression(p) || ts.isTypeAssertionExpression(p) ? outer(p).parent : undefined;
+      // `{ db: Db; touched: Set<string> }` may be that of an object of the app: a parameter, a variable and a cast say it by what they are
+      // given (`visit`). (`(ctx as { db: Db; touched: Set<string> }).touched` is written anew as a whole.)
+      const isSeen = is === "some" && (ts.isParameter(p) || ts.isVariableDeclaration(p) || (!!cast && ts.isPropertyAccessExpression(cast) && cast.name.text === key));
+      if (!isObjects && !isSeen) {
+        if (at && (is === "all" || cast)) return void out.types.add(n as ts.TypeNode);
+        why ??= WHY.place(key, norm(n, 60), norm(p, 80), a.where(n));
+      }
     }
     ts.forEachChild(n, typesOf);
   };

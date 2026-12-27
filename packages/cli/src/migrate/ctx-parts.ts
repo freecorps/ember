@@ -11,13 +11,13 @@ import { type Analysis, isFnNode, keyOf, outerOf, skipOuter, writeOf } from "./a
 import { isNew, writes } from "./own-ctx.ts";
 
 /** Those whose types and values are Convex's: what they give under `runQuery` is the ctx's. */
-const CONVEX = /\/(node_modules\/(convex|convex-helpers|@convex-dev\/[^/]+)|_generated)\//;
+export const CONVEX = /\/(node_modules\/(convex|convex-helpers|@convex-dev\/[^/]+)|_generated)\//;
 
 /** A ctx of `convex/server`: what it is of (`GenericQueryCtx<DataModel>`) is the app's tables. */
 const CTX = /^Generic(Query|Mutation|Action)Ctx$/;
 const SERVER = /\/node_modules\/convex\//;
 /** The types of TypeScript's own that say which members of another type a value has. */
-const PICKS = new Set(["Pick", "Omit", "Partial", "Required", "Readonly"]);
+export const PICKS = new Set(["Pick", "Omit", "Partial", "Required", "Readonly"]);
 
 /** The errors and validators of `convex/values`. */
 const VALUES = /\/node_modules\/convex\/dist\/[^/]+\/values\//;

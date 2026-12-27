@@ -313,7 +313,8 @@ list of what is accepted, and anything else refuses.
   `rest.touched`, `ctx["touched"]`, or one whose object may be that `ctx` and is not known to be, refuses. By its type it may be when that asks for nothing
   the `ctx` does not have (`{ touched?: Set<string> }`), in any file that the app's functions import: a type is only ever a reason to refuse. An object of the app that a helper
   may take for the `ctx` (`note({ touched: new Set() } as LoanCtx)`) refuses too. The type of such a `ctx` loses it wherever the app
-  writes one (a parameter, also in the type of a function, a constraint, a variable, a member, what a function returns): `Omit<LoanCtx, "touched">`. A function type whose calls give it that `ctx` and something else refuses.
+  writes one (a parameter, also in the type of a function, a constraint, a variable, a member, what a function returns): `Omit<LoanCtx, "touched">`. A function type whose calls give it that `ctx` and something else refuses. So does a place
+  that is not on that list (`x is LoanCtx`), and a type made from that one, or with its `db`, that is not a parameter's or a variable's (`Pick<LoanCtx, "db" | "touched">`): the item names it. A type whose `db` is not Convex's stays.
 - **A `ctx` that has it is in sight wherever it goes**, whatever any type says of it. The `ctx` of each function built with it, of the builders over it, of the triggers and of the
   flushes is followed, through other names, spreads, objects, lists and what functions return; a name that may be one of several is all of them. A use is one of those reads,
   another member's name, or an argument of functions that are all known and followed. `k in ctx`, `for (k in ctx)`, `Object.keys(ctx)`, `Reflect.get`, `ctx[k]`,

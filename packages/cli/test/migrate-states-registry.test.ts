@@ -312,7 +312,23 @@ const first = async (ctx: MutationCtx, run: ShelfRun, k: string) => { let own = 
 /** The type of the `ctx` that has the values, wherever it is written: it has none of them any more. */
 const HELP = (helper: string, call = "add(ctx, change.newDoc!.body)") => LIBRARY(HANDS(`{ ${call}; ctx.shelfRun.set("x", 1); }`, helper));
 const IN = (helper: string, does: string) => `${LIBRARY({ more: helper })}export const addFn = lend({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { await ctx.db.get(id); ${does} return 1; } });\n`;
-const TYPED: Record<string, string> = {
+const ADDS = "(ctx, body) => { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; }";
+const TYPED: Record<string, string | Pick<Case, "source" | "files" | "has">> = {
+  tupleOfNames: { source: LIBRARY({ more: "type NoteArgs = [ctx: LibraryCtx, by: string];\nexport const noted: NoteArgs[] = [];" }), has: ['type NoteArgs = [ctx: Omit<LibraryCtx, "loanRun" | "shelfRun">, by: string];'] },
+  tupleWithRest: { source: LIBRARY({ more: "type NoteArgs<A extends unknown[]> = [ctx: LibraryCtx, ...rest: A];\nexport const noted: Array<NoteArgs<string[]>> = [];" }), has: ['[ctx: Omit<LibraryCtx, "loanRun" | "shelfRun">, ...rest: A]'] },
+  tupleOfNamesGiven: IN("type NoteArgs = [ctx: LibraryCtx, by: string];", "const all: NoteArgs = [ctx, 'own']; if (!all[0].db) throw new Error(\"denied\");"),
+  optional: IN("", "const all: [string, LibraryCtx?] = ['own', ctx]; if (!all[1]!.db) throw new Error(\"denied\");"),
+  otherwise: HELP(`type Handler<C = LibraryCtx> = (ctx: C, body: string) => void;\nconst add: Handler = ${ADDS};`),
+  qualified: { source: `import type * as T from "./types";\n${HELP(`const add: T.Handler<LibraryCtx> = ${ADDS};`)}`, files: { "types.ts": "export type Handler<C> = (ctx: C, body: string) => void;\n" } },
+  branches: HELP(`type Of<M> = M extends "w" ? LibraryCtx : QueryCtx;\ntype Handler = (ctx: Of<"w">, body: string) => void;\nconst add: Handler = ${ADDS};`),
+  mapped: IN("", "const all: { [K in \"a\"]: LibraryCtx } = { a: ctx }; if (!all.a.db) throw new Error(\"denied\");"),
+  extended: HELP(`type Handler<C> = (ctx: C, body: string) => void;\ninterface Adds extends Handler<LibraryCtx> { by?: string }\nconst add: Adds = ${ADDS};`),
+  given: IN("", "const all = new Array<LibraryCtx>(); if (all.length || !ctx.db) throw new Error(\"denied\");"),
+  // A type of the app's own, whose `db` is not Convex's: as it was.
+  notOfACtx: {
+    source: LIBRARY({ more: "interface Services { db: { url: string }; auth: { key: string }; storage: { bucket: string }; loanRun: string[] }\nexport function start(s: Services): number { return s.loanRun.length; }\nexport const same = (s: Services): Services => s;" }),
+    has: ["export function start(s: Services): number { return s.loanRun.length; }", "export const same = (s: Services): Services => s;", "storage: { bucket: string }; loanRun: string[] }"],
+  },
   member: LIBRARY().replace("flush: (ctx: MutationCtx, run: Run)", "flush: (ctx: LibraryCtx, run: Run)"),
   method: LIBRARY().replace("flush: (ctx: MutationCtx, run: Run) => Promise<void>", "flush(ctx: LibraryCtx, run: Run): Promise<void>"),
   alias: LIBRARY({ more: "type Flush = (ctx: LibraryCtx, runs: Runs) => Promise<void>;\nconst flushAll: Flush = async (ctx, runs) => { await writeAll(ACCUMULATORS, ctx, runs); };", hook: "await flushAll(wrapped, runs);" }),
@@ -364,9 +380,16 @@ const TWO: Record<string, { source: string; files?: Record<string, string>; name
   "in two files": { source: `import { shelve } from "./shelves";\n${LOANS}${BUILT}`, files: { "shelves.ts": APART(SHELVES) }, names: { lend: "runs", shelve: "runs2" } },
   "in two files, the other one first": { source: `import { shelve } from "./archive";\n${LOANS}${BUILT}`, files: { "archive.ts": APART(SHELVES) }, names: { lend: "runs2", shelve: "runs" } },
 };
+const UNPLACED = (type: string) => new RegExp(`the type \`${type.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\` in \`[^\`]+\` \\([^)]+\\) is that of a \`ctx\` with`);
 const WITHIN = /the type written for `(runs|touched)` in `input` \(`[^`]+`\) uses a name of that function/;
 
 const STOPS: Record<string, Case> = {
+  // Where the type of a `ctx` that has them is written, and nobody thought of.
+  "the type of a ctx, in a type predicate": { source: IN("const isOurs = (x: MutationCtx): x is LibraryCtx => !!x.db;", "if (!isOurs(ctx)) throw new Error('denied');"), stops: UNPLACED("LibraryCtx") },
+  "the type of a ctx, that another is asked for": { source: IN("type Is<C> = C extends LibraryCtx ? 1 : 0;\nconst one: Is<LibraryCtx> = 1;", "if (!one) throw new Error('denied');"), stops: UNPLACED("LibraryCtx") },
+  "the type of a part of a ctx, that is given back": { source: IN("const part = (ctx: LibraryCtx): Pick<LibraryCtx, \"db\" | \"loanRun\"> => ctx;", "if (!part(ctx).db) throw new Error('denied');"), stops: UNPLACED('Pick<LibraryCtx, "db" | "loanRun">') },
+  "the type of one member of a ctx, that is given back": { source: IN("const part = (ctx: LibraryCtx): Pick<LibraryCtx, \"loanRun\"> => ctx;", "if (!part(ctx)) throw new Error('denied');"), stops: UNPLACED('Pick<LibraryCtx, "loanRun">') },
+  "a type with the db of a ctx, of a list": { source: IN("", "const all: { db: MutationCtx[\"db\"]; loanRun: LoanRun }[] = [ctx]; if (!all[0]!.db) throw new Error('denied');"), stops: UNPLACED('{ db: MutationCtx["db"]; loanRun: LoanRun }') },
   "a type of `input`'s own, of the constant": { source: LIBRARY({ made: "type Own = Runs; const runs: Own = createRuns();" }), stops: WITHIN },
   "a type of `input`'s own, in a cast": { source: LIBRARY({ made: "type Own = Runs; const runs = createRuns() as Own;" }), stops: WITHIN },
   "a type parameter of `input`": { source: LIBRARY({ tests: "", wrap: "function wrap<C extends MutationCtx, R extends Runs = Runs>(ctx: C) { const runs: R = createRuns() as R; const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await writeAll(ACCUMULATORS, wrapped, runs); } }; }" }), stops: WITHIN },
@@ -454,7 +477,10 @@ describe("ember migrate convex: what a builder keeps, by a loop over the keys of
     expect(item!.message).toMatch(/which the builders `lend` \(b\.ts:\d+\), `lendAgain` \(b\.ts:\d+\) added to the `ctx` given to `wrapDB`.* and the one of each builder are one change: /);
   }, 60_000);
 
-  it.each(Object.entries(TYPED))("the type of a ctx that has them, written in %s", async (name, source) => void (await check(`registry-typed-${name}`, { source, calls: [...FNS, ...(source.includes("addFn") ? ["addFn"] : [])] })), 60_000);
+  it.each(Object.entries(TYPED))("the type of a ctx that has them, written in %s", async (name, row) => {
+    const c = typeof row === "string" ? { source: row } : row;
+    await check(`registry-typed-${name}`, { ...c, calls: [...FNS, ...(c.source.includes("addFn") ? ["addFn"] : [])] });
+  }, 60_000);
 
   // (By a function that is given it, or by a member that is called on it: `records.ts` says so too, of what it follows.)
   it.each(Object.entries(TWO))("two builders whose object has the same name, %s", async (name, { source, files, names }) => {

@@ -145,7 +145,7 @@ The design is [txn-state.md](txn-state.md) (#240).
 | `migrate/trigger-writes.ts` | Writes that fired no trigger in Convex and do in Ember, and where a `ctx` with a builder's value goes (`strayUse`; `test/migrate-trigger-registry.test.ts`) |
 | `migrate/caught.ts` | Where an error is caught while the mutation goes on (`test/migrate-caught-triggers.test.ts`) |
 | `migrate/claims.ts` | What is done once in a transaction by a mark on the `ctx` (`test/migrate-trigger-queue.test.ts`) |
-| `migrate/states.ts` | What a builder keeps for its triggers becomes `defineTxnState`: one per value, or one with `keep` for an object that has several, whose `onSuccess` moves as it is written. What makes a value and what reads its record are closed lists (`isFresh`, `Uses.isOnlyRead`); `readsOf` finds the reads and the types of a `ctx` that lose the key, `nameStates` names them |
+| `migrate/states.ts` | What a builder keeps for its triggers becomes `defineTxnState`: one per value, or one with `keep` for an object that has several, whose `onSuccess` moves as it is written. What makes a value and what reads its record are closed lists (`isFresh`, `Uses.isOnlyRead`); `readsOf` finds the reads and the types of a `ctx` that lose the key (`placeOf`: the closed list of places, any other refuses), `nameStates` names them |
 | `migrate/streams.ts` | `stream(ctx.db, schema)` and `mergedStream`: one that is used again, or a merge of a merge, is an item (`test/migrate-streams.test.ts`) |
 
 The tests of `states.ts`, by what a new row is about: an accepted form and its variations, `test/migrate-states-forms.test.ts`; how a `ctx` gets to a read, how it
