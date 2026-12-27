@@ -8,10 +8,14 @@
 //
 // The same runs a check that `onSuccess` does after the flushes (`Watch`): of what a mutation kept there is only known that it is what it
 // was (`Told`: two of one text are the same).
+//
+// Both answers go one way: "does nothing" and "says no" take code away, so each is only given for what is on a list here, about values that
+// are all known (`isKnown`: also what is in a list, at any depth). The methods that are run are the language's own, on the value itself: a
+// loop over a list that it adds to goes on over what it added. Whatever is thrown on the way is an answer that is not known.
 
 import ts from "typescript";
-import { keyOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
-import { constantOf, readFn } from "./builders.ts";
+import { isAsync, keyOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { constantOf, outer, readFn } from "./builders.ts";
 
 /** A value of the language, as what makes it says: the one that nothing used yet. */
 export type Fresh = string | number | boolean | null | undefined | Set<Fresh> | Map<Fresh, Fresh> | Fresh[] | { [key: string]: Fresh };
@@ -47,21 +51,46 @@ class Closure {
     this.names = names;
   }
 }
+/** What an `async` function answers, or `Promise.all`: it is waited for where it is called, or given back there. */
+class Later {
+  readonly value: unknown;
+  constructor(value: unknown) {
+    this.value = value;
+  }
+}
+/** What `values()` and its like answer: it is gone through once, over what is there by then. */
+class Iter {
+  readonly each: Iterable<unknown>;
+  constructor(each: Iterable<unknown>) {
+    this.each = each;
+  }
+}
 type Names = Map<ts.Symbol, unknown>;
 type End = { returned: unknown } | undefined;
 
 const LOOPS = 100;
 const STEPS = 2000;
-const isOwn = (v: unknown): v is object => typeof v === "object" && v !== null && !(v instanceof Closure) && !(v instanceof Told) && !(v instanceof Known);
-const isPrimitive = (v: unknown): boolean => v === null || (typeof v !== "object" && typeof v !== "symbol" && typeof v !== "function");
-/** The methods it calls, by what they are on: of the language, and with no function given to them. */
+const isPrimitive = (v: unknown): v is string | number | boolean | null | undefined => v === null || ["string", "number", "boolean", "undefined"].includes(typeof v);
+/** `{ count: 0 }`: an object that the code itself makes, or that is in the value. */
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+type List = unknown[] | Set<unknown> | Map<unknown, unknown>;
+const isList = (v: unknown): v is List => Array.isArray(v) || v instanceof Set || v instanceof Map;
+/** Whether all of a value is known: nothing that a mutation kept is in it, no `ctx`, and no function. */
+function isKnown(v: unknown, depth = 0): boolean {
+  if (isPrimitive(v)) return true;
+  if (depth > 8 || (v instanceof Set || v instanceof Map ? v.size : Array.isArray(v) ? v.length : 0) > LOOPS) return false;
+  const all = v instanceof Map ? [...v].flat(1) : isList(v) ? [...v] : isRecord(v) ? Object.values(v) : undefined;
+  return !!all && all.every((x) => isKnown(x, depth + 1));
+}
+/** The methods it calls when all of what they are on, and are given, is known. */
 const METHODS: ReadonlyArray<readonly [abstract: abstract new (...args: never) => object, names: ReadonlySet<string>]> = [
   [Set, new Set(["has", "add", "delete", "clear", "keys", "values", "entries"])],
   [Map, new Set(["has", "get", "set", "delete", "clear", "keys", "values", "entries"])],
   [Array, new Set(["includes", "indexOf", "slice", "concat", "join", "push", "keys", "values", "entries"])],
 ];
 const CHANGES = new Set(["add", "set", "delete", "clear", "push"]);
-/** Those that are given one, and call it with each. */
+const ITERATORS = new Set(["keys", "values", "entries"]);
+/** Those that are given a function, and call it with each. */
 const EACH = new Set(["map", "filter", "forEach", "some", "every", "flatMap"]);
 const BINARY: { readonly [kind: number]: (l: never, r: never) => unknown } = {
   [ts.SyntaxKind.GreaterThanToken]: (l, r) => l > r,
@@ -72,6 +101,9 @@ const BINARY: { readonly [kind: number]: (l: never, r: never) => unknown } = {
   [ts.SyntaxKind.MinusToken]: (l, r) => l - r,
   [ts.SyntaxKind.AsteriskToken]: (l, r) => l * r,
 };
+
+/** Their right side is only run sometimes. */
+const SOMETIMES: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]);
 
 /** What the reader of `onSuccess` knows (states.ts). */
 export interface Outside {
@@ -108,8 +140,8 @@ class Run {
       if (p.dotDotDotToken) stop();
       this.bind(p.name, args[i] === undefined && p.initializer ? this.value(p.initializer, names, depth) : args[i], names);
     });
-    if (!ts.isBlock(fn.body)) return this.value(fn.body, names, depth);
-    return this.block(fn.body.statements, names, depth)?.returned;
+    const out = ts.isBlock(fn.body) ? this.block(fn.body.statements, names, depth)?.returned : this.value(fn.body, names, depth);
+    return isAsync(fn) ? new Later(out instanceof Later ? out.value : out) : out;
   }
 
   // ------------------------------------------------------------------------------------------------ statements
@@ -143,7 +175,9 @@ class Run {
       return undefined;
     }
     if (ts.isForOfStatement(s) && !s.awaitModifier && ts.isVariableDeclarationList(s.initializer) && s.initializer.flags & ts.NodeFlags.Const) {
-      for (const x of this.list(this.value(s.expression, names, depth))) {
+      let n = 0;
+      for (const x of this.each(this.value(s.expression, names, depth))) {
+        if (++n > LOOPS) return stop();
         const inner: Names = new Map(names);
         this.bind(s.initializer.declarations[0]!.name, x, inner);
         const end = this.statement(s.statement, inner, depth);
@@ -164,25 +198,42 @@ class Run {
       else this.bind((x as ts.BindingElement).name, this.member(v, key), names);
     }
   }
+  /** Something is changed now: not where it is not known whether that is run. */
+  private changes(): void {
+    if (this.maybe) stop();
+  }
+  /** What a loop goes over: the list itself. */
+  private each(v: unknown): Iterable<unknown> {
+    if (v instanceof Iter) {
+      this.changes();
+      return v.each;
+    }
+    return isList(v) ? v : stop();
+  }
   /** Each thing of a list, as it is now. */
   private list(v: unknown): unknown[] {
-    const all = Array.isArray(v) || v instanceof Set || v instanceof Map ? [...v] : stop();
-    return all.length <= LOOPS ? all : stop();
+    const out: unknown[] = [];
+    for (const x of this.each(v)) if (out.push(x) > LOOPS) stop();
+    return out;
   }
 
   // ------------------------------------------------------------------------------------------------ expressions
 
   private test(e: ts.Expression, names: Names, depth: number): boolean {
-    const v = this.value(e, names, depth);
-    return v === CTX || v instanceof Told || v instanceof Known ? stop() : !!v;
+    return this.truth(this.value(e, names, depth));
+  }
+  /** (A list or an object is one, whatever is in it.) */
+  private truth(v: unknown): boolean {
+    return isPrimitive(v) ? !!v : isList(v) || isRecord(v) ? true : stop();
   }
   private member(on: unknown, key: string): unknown {
     if (on === CTX) return CTX;
     if (on instanceof Told) return new Told(`${on.text}.${key}`, on.at);
     if (on instanceof Known) return this.entry(on, key);
-    if (on instanceof Set || on instanceof Map) return key === "size" ? on.size : stop();
+    if (on instanceof Set || on instanceof Map) return key === "size" && isKnown(on) ? on.size : stop();
     if (Array.isArray(on)) return key === "length" ? on.length : stop();
-    return isOwn(on) && Object.hasOwn(on, key) ? (on as Record<string, unknown>)[key] : stop();
+    // (A member that it does not have may be the language's own, or one that the app gives every object.)
+    return isRecord(on) && Object.hasOwn(on, key) ? on[key] : stop();
   }
   /** `RUNS[key]`, `runs[key]` */
   private entry(on: Known, key: string): unknown {
@@ -206,7 +257,10 @@ class Run {
       return there.is === "value" ? this.kept(there.key) : new Known(there.is === "entry" ? { is: "entry", key: there.key } : { is: there.is });
     }
     const of = (y: ts.Expression) => this.value(y, names, depth);
-    if (ts.isAwaitExpression(x)) return of(x.expression);
+    if (ts.isAwaitExpression(x)) {
+      const v = of(x.expression);
+      return v instanceof Later ? v.value : v;
+    }
     if (ts.isStringLiteralLike(x)) return x.text;
     if (ts.isNumericLiteral(x)) return Number(x.text);
     if (x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return x.kind === ts.SyntaxKind.TrueKeyword;
@@ -233,23 +287,27 @@ class Run {
     }
     if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) {
       const v = of(x.operand);
-      return v instanceof Told ? new Told(`!${v.text}`, v.at) : v === CTX || v instanceof Known ? stop() : !v;
+      return v instanceof Told ? new Told(`!${v.text}`, v.at) : !this.truth(v);
     }
     if (ts.isBinaryExpression(x)) return this.binary(x, names, depth);
-    if (ts.isNewExpression(x) && this.isGlobal(x.expression, "Set", "Map")) return x.arguments?.length ? this.from(x.expression.getText(), this.list(of(x.arguments[0]!))) : this.from(x.expression.getText(), []);
+    if (ts.isNewExpression(x) && this.isGlobal(x.expression, "Set", "Map")) {
+      const [from, more] = x.arguments ?? [];
+      return more ? stop() : this.from((skipOuter(x.expression) as ts.Identifier).text, from ? this.list(of(from)) : []);
+    }
     return ts.isCallExpression(x) && !x.questionDotToken && !x.arguments.some(ts.isSpreadElement) ? this.answer(x, names, depth) : stop();
   }
   private text(v: unknown): string {
     return isPrimitive(v) ? String(v) : stop();
   }
   private from(name: string, all: unknown[]): unknown {
-    if (name === "Set") return new Set(all);
-    return all.every((y) => Array.isArray(y) && y.length === 2) ? new Map(all as Array<[unknown, unknown]>) : stop();
+    if (name === "Set") return isKnown(all) ? new Set(all) : stop();
+    // (Which of two reads is which is not known: one may only be what is put under a key.)
+    return all.every((y) => Array.isArray(y) && y.length === 2 && isKnown(y[0])) ? new Map(all as Array<[unknown, unknown]>) : stop();
   }
   private binary(x: ts.BinaryExpression, names: Names, depth: number): unknown {
     const op = x.operatorToken.kind;
     const of = (y: ts.Expression) => this.value(y, names, depth);
-    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+    if (SOMETIMES.has(op)) {
       const l = of(x.left);
       if (l instanceof Told) {
         const before = this.maybe;
@@ -258,26 +316,27 @@ class Run {
         this.maybe = before;
         return this.told(x, l, r);
       }
-      return l === CTX || l instanceof Known ? stop() : !!l === (op === ts.SyntaxKind.AmpersandAmpersandToken) ? of(x.right) : l;
+      const is = this.truth(l);
+      const goesOn = op === ts.SyntaxKind.QuestionQuestionToken ? l === null || l === undefined : is === (op === ts.SyntaxKind.AmpersandAmpersandToken);
+      return goesOn ? of(x.right) : l;
     }
     if (op === ts.SyntaxKind.EqualsToken) {
-      if (this.maybe) return stop();
+      this.changes();
       // `run.count = 0`
       const to = skipOuter(x.left);
       const on = ts.isPropertyAccessExpression(to) ? of(to.expression) : stop();
-      this.member(on, (to as ts.PropertyAccessExpression).name.text);
-      if (!isOwn(on) || on instanceof Set || on instanceof Map || Array.isArray(on)) return stop();
-      return ((on as Record<string, unknown>)[(to as ts.PropertyAccessExpression).name.text] = of(x.right));
+      const name = (to as ts.PropertyAccessExpression).name.text;
+      return isRecord(on) && Object.hasOwn(on, name) ? (on[name] = of(x.right)) : stop();
     }
     const [l, r] = [of(x.left), of(x.right)];
-    if (l === CTX || r === CTX || l instanceof Known || r instanceof Known) return stop();
     if (l instanceof Told || r instanceof Told) {
       const isSame = op === ts.SyntaxKind.EqualsEqualsEqualsToken;
       if (!(l instanceof Told && r instanceof Told && l.text === r.text && (isSame || op === ts.SyntaxKind.ExclamationEqualsEqualsToken))) return this.told(x, l, r);
-      for (const [key, from] of l.at) this.compared.push({ key, from: Math.min(from, r.at.get(key)!), to: Math.max(from, r.at.get(key)!) });
+      // (One that is only asked for sometimes sees nothing for sure.)
+      if (!this.maybe) for (const [key, from] of l.at) this.compared.push({ key, from: Math.min(from, r.at.get(key)!), to: Math.max(from, r.at.get(key)!) });
       return isSame;
     }
-    if (op === ts.SyntaxKind.QuestionQuestionToken) return l ?? r;
+    if (![l, r].every((v) => isPrimitive(v) || isList(v) || isRecord(v))) return stop();
     if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) return l === r;
     if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return l !== r;
     return BINARY[op] && isPrimitive(l) && isPrimitive(r) ? BINARY[op](l as never, r as never) : stop();
@@ -285,13 +344,18 @@ class Run {
   /** `run.count > 0`: what it gives is not known, and it is the same each time. */
   private told(x: ts.BinaryExpression, l: unknown, r: unknown): Told {
     const op = x.operatorToken.kind;
-    if (!(BINARY[op] || op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken)) return stop();
-    const text = (v: unknown) => (v instanceof Told ? v.text : isPrimitive(v) ? (JSON.stringify(v) ?? String(v)) : stop());
+    if (!(BINARY[op] || op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken || SOMETIMES.has(op))) return stop();
+    const text = (v: unknown) => (v instanceof Told ? v.text : isPrimitive(v) ? (typeof v === "string" ? JSON.stringify(v) : Object.is(v, -0) ? "-0" : String(v)) : stop());
     const at = [l, r].flatMap((v) => (v instanceof Told ? [...v.at] : []));
     return new Told(`(${text(l)} ${x.operatorToken.getText()} ${text(r)})`, new Map(at.map(([key]) => [key, Math.min(...at.filter(([k]) => k === key).map(([, n]) => n))])));
   }
-  /** What a call answers. */
+  /** What a call answers. What is only there later is waited for at once: what runs in between is not known. */
   private answer(x: ts.CallExpression, names: Names, depth: number): unknown {
+    const out = this.called(x, names, depth);
+    const p = outer(x).parent;
+    return out instanceof Later && !(ts.isAwaitExpression(p) || ts.isReturnStatement(p) || ts.isArrowFunction(p)) ? stop() : out;
+  }
+  private called(x: ts.CallExpression, names: Names, depth: number): unknown {
     const callee = skipOuter(x.expression);
     const args = () => x.arguments.map((y) => this.value(y, names, depth));
     const given = (f: Closure | FnNode, xs: readonly unknown[]) => (f instanceof Closure ? this.call(f.fn, xs, f.names, depth + 1) : this.call(f, xs, undefined, depth + 1));
@@ -304,37 +368,51 @@ class Run {
     const name = callee.name.text;
     if (callee.questionDotToken) return stop();
     if (this.isGlobal(callee.expression, "Object", "Array", "Promise")) {
-      const [v, more] = args();
-      const of = `${callee.expression.getText()}.${name}`;
-      if (more !== undefined) return stop();
-      if (of === "Array.from" || of === "Promise.all") return this.list(v);
-      if (!isOwn(v) || v instanceof Set || v instanceof Map) return stop();
+      const all = args();
+      const [v] = all;
+      const of = `${(skipOuter(callee.expression) as ts.Identifier).text}.${name}`;
+      if (all.length !== 1) return stop();
+      if (of === "Array.from") return this.list(v);
+      // (Two that wait run in turns.)
+      if (of === "Promise.all") return new Later(this.list(v).map((y) => (y instanceof Later ? stop() : y)));
+      if (!isRecord(v)) return stop();
       return of === "Object.keys" ? Object.keys(v) : of === "Object.values" ? Object.values(v) : of === "Object.entries" ? Object.entries(v) : stop();
     }
     const on = this.value(callee.expression, names, depth);
-    if (on === CTX || on instanceof Told) return stop();
     if (on instanceof Known) {
       const f = on.of.is === "entry" ? this.outside!.member(on.of.key, name) : undefined;
       return f ? given(f, args()) : stop();
     }
+    if (!isList(on) || (Array.isArray(on) && on.length > LOOPS)) return stop();
     const xs = args();
-    const [f] = xs;
+    const [f, second] = xs;
+    if (CHANGES.has(name)) this.changes();
     if (f instanceof Closure) {
-      if (!EACH.has(name) || xs.length !== 1 || !(Array.isArray(on) || (name === "forEach" && (on instanceof Set || on instanceof Map)))) return stop();
-      const each = Array.isArray(on) ? on.map((y, i) => [y, i]) : on instanceof Map ? [...on].map(([k, v]) => [v, k]) : [...(on as Set<unknown>)].map((y) => [y, y]);
-      const all = this.list(each).map((y) => given(f, y as unknown[]));
-      if (name === "forEach") return undefined;
-      if (name === "map") return all;
-      if (name === "flatMap") return all.flat(1);
-      const is = all.map((y) => (y === CTX || y instanceof Told || y instanceof Known ? stop() : !!y));
-      return name === "some" ? is.includes(true) : name === "every" ? !is.includes(false) : (on as unknown[]).filter((_, i) => is[i]);
+      if (!EACH.has(name) || xs.length !== 1 || !(Array.isArray(on) || name === "forEach")) return stop();
+      const each = (...ys: unknown[]): unknown => {
+        const y = given(f, ys);
+        return y instanceof Later ? stop() : y;
+      };
+      if (!Array.isArray(on) || name === "forEach") return void on.forEach((y: unknown, i: unknown) => void each(y, i, on));
+      if (name === "map") return on.map((y, i) => each(y, i, on));
+      // (What is not known may be a list, whose things it takes.)
+      if (name === "flatMap") {
+        return on.flatMap((y, i) => {
+          const z = each(y, i, on);
+          return isPrimitive(z) || isList(z) || isRecord(z) ? z : stop();
+        });
+      }
+      const is = (y: unknown, i: number) => this.truth(each(y, i, on));
+      return name === "some" ? on.some(is) : name === "every" ? on.every(is) : on.filter(is);
     }
-    if (!METHODS.some(([type, names]) => on instanceof type && names.has(name))) return stop();
-    if (CHANGES.has(name) && this.maybe) return stop();
-    // (Which of two reads is which is not known: one may only be what is put under a key, or at the end of a list.)
-    if (xs.some((v, i) => (v instanceof Told || v instanceof Known) && !(name === "push" || (name === "set" && i === 1)))) return stop();
-    const out = (on as Record<string, (...args: unknown[]) => unknown>)[name]!(...xs);
-    return ["keys", "values", "entries"].includes(name) ? [...(out as Iterable<unknown>)] : out;
+    // What is read of a mutation's may be put at the end of a list, or under a key that is known, and taken from there: no more is asked of a list that has one.
+    if (Array.isArray(on) && name === "push" && xs.length === 1) return on.push(f);
+    if (on instanceof Map && name === "set" && xs.length === 2 && isKnown(f)) return on.set(f, second);
+    if (on instanceof Map && name === "get" && xs.length === 1 && isKnown(f) && isKnown([...on.keys()])) return on.get(f);
+    if (on instanceof Map && ITERATORS.has(name) && !xs.length) return new Iter(on[name as "keys"]());
+    if (!METHODS.some(([type, names]) => on instanceof type && names.has(name)) || !isKnown(on) || !isKnown(xs)) return stop();
+    const out = (on as unknown as Record<string, (...args: unknown[]) => unknown>)[name]!(...xs);
+    return ITERATORS.has(name) ? new Iter(out as Iterable<unknown>) : out;
   }
   /** A name of the language: `Object`, that no declaration of the app or import is. */
   private isGlobal(e: ts.Expression, ...names: string[]): boolean {
@@ -349,9 +427,8 @@ export function isIdle(a: Analysis, fn: FnNode, args: ReadonlyArray<"ctx" | "sta
   try {
     new Run(a).call(fn, args.map((x) => (x === "ctx" ? CTX : structuredClone(fresh))));
     return true;
-  } catch (e) {
-    if (e instanceof Stop) return false;
-    throw e;
+  } catch {
+    return false;
   }
 }
 
@@ -371,8 +448,7 @@ export class Watch {
     const before = this.run.compared.length;
     try {
       return { v: work() };
-    } catch (e) {
-      if (!(e instanceof Stop)) throw e;
+    } catch {
       this.run.compared.length = before;
       return undefined;
     }

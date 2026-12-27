@@ -810,6 +810,17 @@ export class FileRewriter {
     }
     this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${some ? `; one that puts nothing in it flushes nothing, where \`onSuccess\` ran each time${always.length ? "" : ": the flush of a value that nothing used was read, and does nothing"}` : ""}${always.length ? `. ${always.join(", ")}: the flush may do something also with a value that nothing used, so this builder asks for it in each mutation (\`.use()\`), as \`onSuccess\` did; a mutation built without it does not` : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
   }
+  /** `// @ts-expect-error` before one of them → `@ts-ignore`: the error may be gone with what made it. */
+  private ignores(...before: ReadonlyArray<ts.Node | undefined>): void {
+    const WORD = "@ts-expect-error";
+    const { text } = this.sf;
+    for (const n of new Set(before)) {
+      for (const c of (n && ts.getLeadingCommentRanges(text, n.pos)) ?? []) {
+        const i = text.slice(c.pos, c.end).indexOf(WORD);
+        if (i >= 0) this.e.replace(c.pos + i, c.pos + i + WORD.length, "@ts-ignore");
+      }
+    }
+  }
   /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
   private txnStates(): void {
     const sf = this.sf;
@@ -831,6 +842,9 @@ export class FileRewriter {
     }
     for (const { at, ctx, fn } of tests.filter((x) => here(x.at))) {
       this.e.rearrange(at.getStart(sf), at.end, [[ctx.getStart(sf), ctx.end]]);
+      // (`: LibraryCtx`, or a Promise of it: it answers what it is given, which has none of them.)
+      if (fn.type) this.e.rearrange(fn.type.pos - 1, fn.type.end, []);
+      this.ignores(ts.findAncestor(at, ts.isStatement), ts.findAncestor(fn, ts.isStatement));
       const keys = states.map((s) => `\`ctx.${s.key}\` is \`ctx.txn.get(${s.name})\``).join(", ");
       this.find(at, "review", "txn-state", `${this.a.nameOf(fn)} gives back the \`ctx\` it is given: no code of the app calls it, and its tests may. In Ember the triggers run for every write, also for those of \`t.run\`, and what they fill is flushed at the end, which this function did not do: a test that counts rows may see those of the flush. There ${keys}`);
     }

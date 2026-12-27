@@ -1094,13 +1094,6 @@ class Reader {
     this.reasons.add(HOW.ctx(norm(at, chars)));
     this.written.add(undefined);
   }
-  /** A call gives it to a function of the app; what the names of that one are, while another call of it is read, is kept. */
-  private handOn(f: FnNode, i: number, path: readonly string[], fires: Fires): void {
-    const before = new Map(this.firing);
-    this.read(f, i, path, fires === this.fires ? false : fires);
-    this.firing.clear();
-    for (const [s, by] of before) this.firing.set(s, by);
-  }
   /** One use of `ctx`, or of the member of it at `path`. */
   private use(fn: FnNode, id: ts.Identifier, path: readonly string[]): void {
     let at = outer(id);
@@ -1130,7 +1123,7 @@ class Reader {
       const i = call.arguments.indexOf(e as ts.Expression);
       const f = readFn(this.a, call.expression);
       if (i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || of.length > 2) return bad();
-      this.handOn(f, i, of, fires);
+      this.read(f, i, of, fires === this.fires ? false : fires);
     };
     if (ts.isCallExpression(p) && p.expression !== at) return given(at, p, path);
     let members = path.slice(1);

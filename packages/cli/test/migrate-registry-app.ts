@@ -27,7 +27,7 @@ host.getSourceFile = (f, ...x) => {
   return parsed.get(f);
 };
 /** The errors of Ember's types in the converted files that have triggers. */
-const typeErrors = (dir: string, files: readonly string[]): string[] => {
+export const typeErrors = (dir: string, files: readonly string[]): string[] => {
   const program = ts.createProgram(files.map((f) => join(dir, "ember", f)), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] }, host);
   return files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, "ember", f))).map((d) => `${f}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
 };

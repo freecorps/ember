@@ -54,6 +54,8 @@ export interface BuilderStates {
   flushes: Array<{ fn: FnNode; at: number; fires: ts.VariableDeclaration | false }>;
   /** The check of what was added after a flush, that Ember does itself, and the keys a later flush may add to. */
   late?: { at: ts.Node; adds: readonly string[] };
+  /** The keys that `onSuccess` checks after the flush of another: nothing may hold one of these besides the `ctx`. */
+  checked: ReadonlySet<string>;
   /** `withRuns(ctx).ctx`, in a function that only tests call. */
   tests: readonly ForTests[];
   /** Nothing else is left of the builder. */
@@ -151,6 +153,8 @@ class Maker {
   why: string | undefined;
   /** The check of what was added after a flush: the first statement of it that would do something. */
   late: ts.Node | undefined;
+  /** The keys whose check moves to the end of their own flush, from after that of another. */
+  readonly moved = new Set<string>();
   /** What it compares. */
   readonly compared: readonly Compared[];
   private readonly watch: Watch;
@@ -390,9 +394,13 @@ class Maker {
     if (d && this.a.inProject(d)) return undefined;
     return x.arguments[0];
   }
+  /** What a record of the module is: a literal, also under `Object.freeze`. */
+  private recordIn(e: ts.Expression): ts.ObjectLiteralExpression | undefined {
+    return literalOf(this.a, this.libraryCall(e, "freeze") ?? e);
+  }
   /** The keys of a record of the module, in its order; undefined when some cannot be read. */
   private keysOf(d: ts.VariableDeclaration): string[] | undefined {
-    const o = literalOf(this.a, d.initializer!);
+    const o = this.recordIn(d.initializer!);
     const keys = o?.properties.map((p) => keyOf(p.name));
     // (Numbers go first, whatever the order they are written in.)
     if (!keys?.length || !keys.every((k) => k !== undefined && !/^\d/.test(k)) || new Set(keys).size !== keys.length || !this.isOnlyRead(d)) return undefined;
@@ -443,7 +451,7 @@ class Maker {
   }
   /** `RUNS[key].flush`: `{ create, flush }`, or what a function that gives back its argument is given. */
   private member(d: ts.VariableDeclaration, key: string, name: string): FnNode | undefined {
-    const p = literalOf(this.a, d.initializer!)?.properties.find((x) => keyOf(x.name) === key);
+    const p = this.recordIn(d.initializer!)?.properties.find((x) => keyOf(x.name) === key);
     let v = p && valueOf(p);
     const call = v && skipOuter(v);
     if (call && ts.isCallExpression(call) && call.arguments.length === 1) {
@@ -452,7 +460,13 @@ class Maker {
       if (!f || !back || !ts.isIdentifier(skipOuter(back)) || this.a.symbolOf(skipOuter(back)) !== this.a.checker.getSymbolAtLocation(paramsOf(f)[0]!.name)) return undefined;
       v = call.arguments[0];
     }
-    const m = v && literalOf(this.a, v)?.properties.find((x) => keyOf(x.name) === name);
+    // (`...more` or a second one of that name may be the one that runs, and so may what is put in a constant that something else uses.)
+    const x = v && skipOuter(v);
+    if (x && ts.isIdentifier(x) && usesOf(this.a, x)?.length !== 1) return undefined;
+    const all = x && literalOf(this.a, x)?.properties;
+    const names = all?.map((y) => keyOf(y.name));
+    if (!all || names!.includes(undefined) || new Set(names).size !== names!.length) return undefined;
+    const m = all.find((y) => keyOf(y.name) === name);
     if (!m) return undefined;
     if (ts.isMethodDeclaration(m)) return m.asteriskToken ? undefined : m;
     const e = valueOf(m);
@@ -485,8 +499,7 @@ class Maker {
       const d = onlyDecl(this.a, x);
       const init = constantOf(this.a, x);
       if (!init || !d) return undefined;
-      const o = skipOuter(init);
-      return ts.isObjectLiteralExpression(o) && isTopLevel(d) ? { is: "record", of: d as ts.VariableDeclaration } : this.value(init, scope, depth + 1);
+      return isTopLevel(d) && ts.isObjectLiteralExpression(skipOuter(this.libraryCall(init, "freeze") ?? init)) ? { is: "record", of: d as ts.VariableDeclaration } : this.value(init, scope, depth + 1);
     }
     for (const [name, is] of [["keys", "keys"], ["entries", "entries"]] as const) {
       const of = this.libraryCall(x, name);
@@ -570,7 +583,7 @@ class Maker {
   }
   /** Whether an expression does nothing but work something out: it waits for nothing, assigns nothing, has no `ctx` and calls only what is not the app's. */
   private isQuiet(e: ts.Node, scope: Scope): boolean {
-    if (ts.isAwaitExpression(e) || ts.isDeleteExpression(e) || isAssigned(e) || (isFnNode(e) && !ts.isArrowFunction(e))) return false;
+    if (ts.isAwaitExpression(e) || ts.isDeleteExpression(e) || ts.isTaggedTemplateExpression(e) || isAssigned(e) || (isFnNode(e) && !ts.isArrowFunction(e))) return false;
     if (ts.isIdentifier(e)) {
       const s = this.a.symbolOf(e);
       if (s && (scope.get(s)?.is === "ctx" || this.a.ctxPath(e))) return false;
@@ -601,6 +614,7 @@ class Maker {
       // (A flush that depends on something is no check.)
       return void this.fail((thrown ? WHY.check : WHY.flush)(norm(s, 60)));
     }
+    if (this.order.at(-1) !== flushed) this.moved.add(flushed.key);
     flushed.checks.push((state) => `if (${this.textOf(s.expression, scope, state)}) throw ${this.textOf(thrown, scope, state)};`);
     this.namesIn(s, scope, flushed.names);
   }
@@ -883,13 +897,15 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   }
   const left = given.properties.filter((p) => !m.gone.has(p));
   const whole = isEmpty && left.every((p) => ts.isSpreadAssignment(p) && a.symbolOf(skipOuter(p.expression)) === (paramsOf(fn)[0] && a.checker.getSymbolAtLocation(paramsOf(fn)[0]!.name))) && isOnly(fn, m.gone, answer!);
-  if (m.late) {
-    for (const f of m.order) {
+  // (A flush after it may add to it by a way that is no `ctx`, which only the check would see where it was.)
+  const checked = new Set(m.late ? m.made.keys() : m.moved);
+  for (const f of m.order) {
+    if (checked.has(f.key)) {
       const kept = keepsRun(a, paramsOf(f.fn)[1 - f.arg]?.name);
       if (kept) return { why: WHY.stored(f.key, norm(kept, 60), a.where(kept)) };
     }
   }
-  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires && registry! })), whole, ...(m.late ? { late: { at: m.late, adds: [...adds] } } : {}), tests: [] };
+  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires && registry! })), whole, ...(m.late ? { late: { at: m.late, adds: [...adds] } } : {}), checked, tests: [] };
 }
 /** Whether `input` does nothing but make them and answer. */
 function isOnly(fn: FnNode, gone: ReadonlySet<ts.Node>, answer: ts.Expression): boolean {
@@ -927,8 +943,8 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
       for (const x of r.reads) reads.add(x);
       s.name = nameFor(a, s);
     }
-    if (out === all && all.late) {
-      for (const s of all.states) for (const r of k.reads.get(s.key)!.reads) {
+    if (out === all) {
+      for (const s of all.states) if (all.checked.has(s.key)) for (const r of k.reads.get(s.key)!.reads) {
         const kept: ts.Node | undefined = out === all ? keepsRun(a, r) : undefined;
         if (kept) out = { why: WHY.stored(s.key, norm(kept, 60), a.where(kept)) };
       }
@@ -964,7 +980,11 @@ function forTests(a: Analysis, u: ts.Identifier): ForTests | undefined {
   if (!fn || !ts.isPropertyAccessExpression(at) || at.expression !== x || at.name.text !== "ctx" || at.questionDotToken || isAssigned(at)) return undefined;
   const d = ctx && ts.isIdentifier(ctx) ? onlyDecl(a, ctx) : undefined;
   if (!d || !ts.isParameter(d) || d.parent !== fn || d.initializer || d.dotDotDotToken || !usesOf(a, d.name)?.every((y) => !isAssigned(y))) return undefined;
+  // `return withRuns(ctx).ctx`: its type is that of `ctx` then, so no other may be said of it.
+  const to = outer(at).parent;
+  if (!ts.isReturnStatement(to) && to !== fn && !(ts.isVariableDeclaration(to) && !to.type && isConstant(to) && !fn.type)) return undefined;
   const st = outer(fn).parent;
+  if (ts.isVariableDeclaration(st) && st.type) return undefined;
   const name = ts.isFunctionDeclaration(fn) ? fn.name : ts.isVariableDeclaration(st) && isConstant(st) && ts.isIdentifier(st.name) ? st.name : undefined;
   return name && isTopLevel(ts.isFunctionDeclaration(fn) ? fn : st) && usesOf(a, name)?.every(inType) ? { at, ctx: ctx as ts.Identifier, fn } : undefined;
 }
@@ -1112,7 +1132,7 @@ export function keptKey(a: Analysis, e: ts.Expression, seen: readonly ts.Node[] 
   if (ts.isIdentifier(x)) {
     const d = onlyDecl(a, x);
     const init = constantOf(a, x);
-    if (d && init) return isTopLevel(d) ? undefined : same([init], d);
+    if (d && init) return same([init], d);
     if (d && ts.isParameter(d)) return same(argumentsOf(a, d), d);
     // `({ db, touched }) => …`, of an object written in each call.
     const of = d && ts.isBindingElement(d) && !d.dotDotDotToken && !d.initializer && usesOf(a, x)?.every((u) => !isAssigned(u)) ? d.parent.parent : undefined;

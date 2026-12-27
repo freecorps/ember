@@ -294,18 +294,19 @@ list of what is accepted, and anything else refuses.
 - **`input` is a function that only builders use.** One with a name that other code calls (`(await withRuns(ctx)).ctx`) refuses:
   what is written through that `ctx` is flushed there only if the caller runs `onSuccess`, and in Ember always. Its type may be used. One form is
   read: `return withRuns(ctx).ctx;` in a function that no code of the app calls, so a helper of its tests, when `input` does nothing but keep the values.
-  It gives back the `ctx` it is given, its other statements stay, and a review item says what a test may see: the triggers run for every write, also those of `t.run`, and
+  It gives back the `ctx` it is given and says no other type of it, its other statements stay, and a review item says what a test may see: the triggers run for every write, also those of `t.run`, and
   what they fill is flushed at the end.
 - **`onSuccess` does nothing but flush**, each value once, one after the other, always: `await reindex(ctx, touched)`, there or in a function that
   only does that. `return` counts as the last statement of a function, never in a loop or a block. A condition, a call that is not awaited, a flush that
   uses `args` or `result`, `Promise.all` or any other work refuses. Several become slots with `order` 1, 2, 3 in the order they are flushed.
 - **A check of one value after its flush stays**: `if (touched.size > 100) throw new Error("...")` goes, word for word, to the end of that slot's
   `flush`. It asks about that value alone (its `size`, `length` or fields against literals, or a function whose whole body is that), and must not hold for a
-  value that nothing used, which Ember does not flush. Any other check refuses. None is deleted.
+  value that nothing used, which Ember does not flush. Any other check refuses. None is deleted. Where another flush stands between the two, the check moves to before that one: then the
+  value, or a part of it, may be nowhere that the other flush reaches without `ctx`, as in "What is kept stays where it is seen" below.
 - **The flush of a value that nothing used is run by the codemod**, on what `create` makes (`packages/cli/src/migrate/fresh.ts`): in Convex `onSuccess` flushes in every mutation of the
   builder, in Ember only a slot that something asked for is flushed. When it does nothing then (a loop over nothing, an `if` that says no, an early `return`), the two are the same and the
   builder becomes its base. When it does something (a heartbeat, a check of who calls), or the codemod cannot tell, the builder asks for the slot itself:
-  `mutation.use((ctx) => { ctx.txn.get(touchedState); })`. What it can run is a closed list; anything else counts as doing something, which is right in both cases.
+  `mutation.use((ctx) => { ctx.txn.get(touchedState); })`. What it can run is a closed list, on values that are all known; anything else, and whatever throws, counts as doing something, which is right in both cases.
 - **A flush reads nothing of `ctx` that a builder added**, but for the slots: it gets the `ctx` of every mutation.
 - **No flush uses what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out, and in Ember
   every such call fails with `TxnStateFlushed`. The item names the value and the flush. One thing lets it through: the app's own check of that, below. A flush that adds to
@@ -379,16 +380,18 @@ Each key becomes a slot, with `order` its place in the loop that flushes. The co
 (the record, the wrapped or the plain `ctx`, `runs`, `runs[k]`), so none of the names or texts above matter. Read are:
 
 - **The record**: a constant of the module, a literal with every key written out, each entry a literal, or one given to a function whose whole body is a `return` of its argument.
+  `Object.freeze({ ... })` is read too. An entry has no spread, no computed and no repeated name either, and a constant that holds one is used for nothing else.
   Every use of it is a read. A spread, a computed or a repeated key, a key that starts with a digit (those go first, whatever the order they are written in), an entry that is changed,
   a list of the keys that is sorted or reversed: refuses, since the order would be a guess.
 - **The loop**: one awaited flush for each key. A flush under an `if`, in a `Promise.all` or a second time refuses. So does a list of keys written by hand.
 - **The check after them.** What it works out for itself is run (`Watch` in `fresh.ts`): local constants, a `Map` or a list that it fills, `filter`, comparisons, `pending`.
-  About the values it knows one thing: a read that comes later gives the same as before, unless something was added. If each `if` then says no, or each list is empty, the check only finds
+  About the values it knows one thing: a read that comes later gives the same as before, unless something was added (or it is `NaN`, which the app's check finds each time). What a count is, it never
+  knows, so a list or a set that has one only has a length, or gives back what is under a key: `counts.includes(2)` refuses. If each `if` then says no, or each list is empty, the check only finds
   what was added after a flush. It goes, with one review item for the whole of it: Ember throws `TxnStateFlushed` for any `get` of a value whose turn is over, also one that `pending` does not
   count or that only reads, where the app's check may only have written to the console. Then a flush that may add to a value before it is no reason to refuse, and the item names that value. What the check
   does when it finds something may only be `throw` and `console`: anything more refuses. A check of one value by itself (`if (RUNS[k].pending(ctx[k])) throw ...`) stays at the end of
   its slot's `flush`, as above.
-- **What is kept stays where it is seen**, where there is such a check. A value, or a part of it that is no plain one, put in another value, in a variable of the module, in what a function returns or given to a
+- **What is kept stays where it is seen**, where there is such a check, or one of a value by itself that comes after another flush. A value, or a part of it that is no plain one, put in another value, in a variable of the module, in what a function returns or given to a
   package may be added to by a way that is no `get`: the app's check would find that, and Ember does not. It refuses.
 - **The helper that flushes** goes when nothing else calls it. An exported one stays, synchronous, for the app's tests, unless it asks a `ctx` for the values.
 

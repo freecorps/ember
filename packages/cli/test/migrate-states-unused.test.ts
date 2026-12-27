@@ -38,9 +38,27 @@ const SOMETHING: Record<string, [body: string, helpers?: string]> = {
   sorted: [`const all = [...bodies].sort(); if (all.length) await ctx.db.insert("audit", { by: all.join() });`],
 };
 
+/** The same of a value that starts with one, "1": a loop goes on over what is added to its list. */
+const GROWS: Record<string, string> = {
+  set: `for (const by of bodies) { if (by === "1") bodies.add("2"); if (by === "2") await ctx.db.insert("audit", { by }); }`,
+  list: `const all = [...bodies]; for (const by of all) { if (by === "1") all.push("2"); if (by === "2") await ctx.db.insert("audit", { by }); }`,
+  forEach: `const out: string[] = []; bodies.forEach((by) => { if (by === "1") bodies.add("2"); if (by === "2") out.push(by); }); for (const by of out) await ctx.db.insert("audit", { by });`,
+  whole: `const out = [...bodies].filter((by, _, all) => all.length > 0); for (const by of out) await ctx.db.insert("audit", { by });`,
+  // What is on the right of `??` is not run.
+  nullish: `const n = bodies.size ?? bodies.clear(); if (n > 5) return; ${EACH}`,
+};
+const SEEDED = `const touched = new Set<string>(["1"]);`;
+
 const CASES: Record<string, Case> = {
   ...Object.fromEntries(Object.entries(NOTHING).map(([k, [body, helpers]]) => [`nothing: ${k}`, { source: `${lend(input(), flush(body, helpers))}${QUIET}`, calls: CALLS, has: ["export const lend = mutation;"] }])),
   ...Object.fromEntries(Object.entries(SOMETHING).map(([k, [body, helpers]]) => [`something: ${k}`, { source: `${lend(input(), flush(body, helpers))}${QUIET}`, calls: CALLS, has: [ASKS] }])),
+  ...Object.fromEntries(Object.entries(GROWS).map(([k, body]) => [`grows: ${k}`, { source: `${lend(input({ made: SEEDED }), flush(body))}${QUIET}`, calls: CALLS, has: [ASKS] }])),
+  // A list with nothing in its places.
+  holes: {
+    source: `${lend(input({ made: "const touched = new Array<string>(3);" }), `${TRIGGER.replace("touched.add", "touched.push")}\nconst reindex = async (ctx: MutationCtx, bodies: string[]) => { const all = bodies.filter((by) => by !== "none").map((by) => by + "!"); for (const by of all) await ctx.db.insert("audit", { by }); };`)}${QUIET}`,
+    calls: CALLS,
+    has: ["export const lend = mutation;"],
+  },
   // The builder does more: it asks after its own.
   more: { source: `${lend(input({ before: SIGNED, ctx: "triggers.wrapDB({ ...ctx, reader: 1, touched })" }), HEARTBEAT, `await ctx.db.insert("audit", { by: "reader " + ctx.reader });`)}${QUIET}`, calls: CALLS, has: [/\.use\(\{ args: \{\}, handler: [\s\S]*\}\)\.use\(\(ctx\) => \{ ctx\.txn\.get\(touchedState\); \}\);/] },
   moreHeld: {

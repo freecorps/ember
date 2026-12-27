@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { app, compare, HEAD, type App } from "./migrate-app.ts";
+import { typeErrors } from "./migrate-registry-app.ts";
 import { ADD, check, NEW, reasons, type Case } from "./migrate-states-app.ts";
 
 type Part = "loan" | "shelf" | "keys" | "runs" | "after" | "settle" | "book" | "more" | "trigger" | "wrap" | "made" | "given" | "hook" | "tests" | "flushed" | "loop" | "extra";
@@ -90,6 +91,20 @@ export async function write(ctx: MutationCtx, by: string) { await ctx.db.insert(
 `,
 };
 const AT_DESK = `import * as Desk from "./desk";\n`;
+/** Its trigger puts the first in the second, and the flush of the second adds to it there: the check of the first comes after both. */
+const HELD = {
+  trigger: `triggers.register("docs", async (ctx: LibraryCtx, change: any) => { if (isNew(change)) { ctx.loanRun.count++; ctx.shelfRun.set("x", ctx.loanRun as never); } });`,
+  settle: `async function settle(ctx: MutationCtx, run: LoanRun) { run.count = 0; }`,
+  book: `async function book(ctx: MutationCtx, run: ShelfRun) { for (const kept of run.values()) (kept as unknown as LoanRun).count++; run.clear(); }`,
+};
+const EACH_CHECKED = { after: "for (const key of keys) { if (accumulators[key].pending(runs[key])) throw new Error(\"denied\"); }", loop: "for (const key of keys) await accumulators[key].flush(ctx, runs[key]);" };
+/** What the check after them asks of the counts: not whether one changed. */
+const COUNTS = (test: string, made = "") => ({ ...NO_TESTS, after: `const counts = keys.map((key) => accumulators[key].pending(runs[key])); ${made} if (${test}) throw new Error("denied");` });
+/** The module's own, beside its record. */
+const ENTRY = (loan: string, more: string) => ({ ...NO_TESTS, loan, book: `async function book(ctx: MutationCtx, run: ShelfRun) { if (run.size > 9) throw new Error("denied"); }\n${more}` });
+const WRITES_EACH = "create: createLoanRun, flush: (ctx: MutationCtx, run: LoanRun) => settle(ctx, run), pending: (run: LoanRun) => run.count";
+const BEATS = `async (ctx: MutationCtx, run: LoanRun) => { await ctx.db.insert("audit", { by: "beat" }); }`;
+const CANNOT = /is not a call that flushes|cannot be kept/;
 
 const CONVERTS: Record<string, Case> = {
   whole: { source: LIBRARY(), has: [...SLOTS, ...BASES, "export function withTriggersForTest(ctx: MutationCtx) { return ctx; }", "export function flushInOrder<"] },
@@ -98,6 +113,27 @@ const CONVERTS: Record<string, Case> = {
   ownHelper: { source: LIBRARY({ flushed: `async function flushInOrder(all: typeof ACCUMULATORS, ctx: MutationCtx, runs: Runs) { for (const key of KEYS) await all[key].flush(ctx, runs[key] as never); }` }), has: [...SLOTS, ...BASES, /^(?![\s\S]*flushInOrder)/] },
   inTheHook: { source: LIBRARY({ flushed: "", hook: `const at = new Map<string, number>(); for (const key of KEYS) { const kept = ACCUMULATORS[key]; await kept.flush(wrapped, runs[key] as never); at.set(key, kept.pending(runs[key] as never)); } for (const key of KEYS) if (ACCUMULATORS[key].pending(runs[key] as never) !== at.get(key)) throw new Error("late " + key);` }), has: [...SLOTS, ...BASES] },
   entries: { source: LIBRARY({ loop: "for (const [key, own] of Object.entries(accumulators) as Array<[string, Accumulator<any>]>) { await own.flush(ctx, runs[key]); flushedAt.set(key, own.pending(runs[key])); }" }), has: [...SLOTS, ...BASES] },
+  frozen: { source: LIBRARY().replace("const ACCUMULATORS = {", "const ACCUMULATORS = Object.freeze({").replace("};\nconst KEYS", "});\nconst KEYS"), has: [...SLOTS, ...BASES] },
+  // A check of each, after all of them: it goes to the end of its own flush.
+  checkedAfter: { source: LIBRARY({ ...EACH_CHECKED, book: HELD.book.replace(/for .*\+\+; /, "") }), has: [/ACCUMULATORS\.loanRun\.flush\(ctx, state\);\n\s+if \(ACCUMULATORS\.loanRun\.pending\(state\)\) throw new Error\("denied"\);/, ...BASES] },
+  // A part that may not be there, and is none then.
+  optional: {
+    source: LIBRARY({
+      more: `type LateRun = { told: boolean; late?: Map<string, { body: string }> };
+async function flushLate(scheduler: MutationCtx["scheduler"], run: LateRun) {
+  if (run.told || !run.late?.size) return;
+  run.told = true;
+  if (run.late.size > 2) for (const row of run.late.values()) await scheduler.runAfter(0, anyApi.b!.quietFn, { row });
+}`,
+      extra: "lateRun: accumulator<LateRun>({ create: () => ({ told: false, late: new Map() }), flush: (ctx, run) => flushLate(ctx.scheduler, run), pending: (run) => run.late?.size ?? 0 }),",
+      trigger: `triggers.register("docs", async (ctx: LibraryCtx & { lateRun: LateRun }, change: any) => { if (isNew(change)) { ctx.loanRun.count++; ctx.shelfRun.set(change.newDoc!.body, 1); ctx.lateRun.late?.set(change.newDoc!.body, { body: change.newDoc!.body }); } });`,
+    }).replace(/^/, `import { anyApi } from "convex/server";\n`),
+    has: [...SLOTS, /lateRunState = defineTxnState\("lateRun", \{[^}]*order: 3,/, ...BASES],
+  },
+  // (Right after it: what the second flush adds to it comes later, there and in Ember.)
+  checkedThere: { source: LIBRARY({ ...HELD, flushed: "", hook: `await settle(wrapped, runs.loanRun); if (runs.loanRun.count > 0) throw new Error("denied"); await book(wrapped, runs.shelfRun);` }), has: [/settle\(ctx, state\);\n\s+if \(state\.count > 0\) throw new Error\("denied"\);/, ...BASES] },
+  // (A member that the value does not have is not known: the builder asks for it.)
+  noMember: { source: LIBRARY({ settle: `async function settle(ctx: MutationCtx, run: LoanRun) { if ((run as { more?: string }).more) return; for (const by of run.bodies) await ctx.db.insert("audit", { by }); run.count = 0; }` }), has: [...SLOTS, "export const lend = mutation.use((ctx) => { ctx.txn.get(loanRunState); });"] },
   // Without a loop: a literal of them, and each flush written out.
   literal: { source: LIBRARY({ made: "const runs = { loanRun: createLoanRun(), shelfRun: new Map<string, number>() };", runs: "", flushed: "", hook: "await settle(wrapped, runs.loanRun); await book(wrapped, runs.shelfRun);" }), has: [...SLOTS, ...BASES] },
   written: { source: LIBRARY({ flushed: "", hook: "await ACCUMULATORS.loanRun.flush(wrapped, runs.loanRun); await ACCUMULATORS.shelfRun.flush(wrapped, runs.shelfRun);" }), has: [...SLOTS, ...BASES] },
@@ -176,21 +212,62 @@ const STOPS: Record<string, Case> = {
   changedByAnother: { source: LIBRARY({ ...NO_TESTS, more: "Object.assign(ACCUMULATORS, { shelfRun: ACCUMULATORS.shelfRun });" }), stops: /may add, or replace, what the triggers read/ },
   changedInHelper: { source: LIBRARY({ ...NO_TESTS, more: "const swap = (all: any) => { all.shelfRun = all.loanRun; };\nexport const swapFn = () => swap(ACCUMULATORS);" }), stops: /may add, or replace, what the triggers read/ },
   ownList: { source: LIBRARY({ ...NO_TESTS, keys: `["shelfRun", "loanRun"] as const` }), stops: /may add, or replace, what the triggers read/ },
+  // What an entry has is not written there, or another is.
+  entrySpread: { source: LIBRARY(ENTRY(`loanRun: { ${WRITES_EACH}, ...BEAT },`, `const BEAT = { flush: ${BEATS} };`)), stops: /may add, or replace, what the triggers read|is not a call that flushes/ },
+  entrySeed: { source: LIBRARY(ENTRY(`loanRun: { ${WRITES_EACH}, ...SEED },`, `const SEED = { create: (): LoanRun => ({ bodies: new Set(["seed"]), shelves: new Map(), count: 1 }) };`)), stops: /may add, or replace, what the triggers read/ },
+  entryTwice: { source: LIBRARY(ENTRY(`loanRun: { ${WRITES_EACH},\n  // @ts-ignore\n  flush: ${BEATS} },`, "")), stops: /may add, or replace, what the triggers read/ },
+  entryComputed: { source: LIBRARY(ENTRY(`loanRun: { ${WRITES_EACH}, [String("flush")]: ${BEATS} },`, "")), stops: /may add, or replace, what the triggers read/ },
+  entryChanged: { source: LIBRARY({ ...ENTRY("loanRun: LOAN,", `const LOAN = { ${WRITES_EACH} };`), more: `LOAN.flush = ${BEATS};` }), stops: /may add, or replace, what the triggers read/ },
+  entryDefault: { source: LIBRARY(NO_TESTS).replace("definition: Accumulator<Run>)", "definition: Accumulator<Run> = {} as never)"), stops: /may add, or replace, what the triggers read/ },
   // One of them, sometimes.
   some: { source: LIBRARY({ ...NO_TESTS, loop: "for (const key of keys) { if (accumulators[key].pending(runs[key])) await accumulators[key].flush(ctx, runs[key]); }" }), stops: /is not a call that flushes|cannot be kept/ },
   twice: { source: LIBRARY({ ...NO_TESTS, hook: "await flushInOrder(ACCUMULATORS, wrapped, runs); await flushInOrder(ACCUMULATORS, wrapped, runs);" }), stops: /flushes `loanRun` more than once/ },
   together: { source: LIBRARY({ ...NO_TESTS, loop: "await Promise.all(keys.map((key) => accumulators[key].flush(ctx, runs[key])));" }), stops: /is not a call that flushes/ },
+  // What the counts are is not known, by whatever way it is asked.
+  countsSet: { source: LIBRARY(COUNTS("dirty.has(true)", "const dirty = new Set(counts.map((n) => n > 0));")), stops: CANNOT },
+  countsOneSet: { source: LIBRARY(COUNTS("[...new Set(counts)].length < 2")), stops: CANNOT },
+  countsNested: { source: LIBRARY(COUNTS("new Set(counts.map((n) => [n > 0])).size === 2")), stops: CANNOT },
+  countsIncludes: { source: LIBRARY(COUNTS("counts.includes(2)")), stops: CANNOT },
+  countsIndexOf: { source: LIBRARY(COUNTS("counts.indexOf(2) >= 0")), stops: CANNOT },
+  countsJoin: { source: LIBRARY(COUNTS("counts.join() === '0,2'")), stops: CANNOT },
+  countsConcat: { source: LIBRARY(COUNTS("counts.concat([7]).includes(2)")), stops: CANNOT },
+  countsSome: { source: LIBRARY(COUNTS("counts.some((n) => n > 0)")), stops: CANNOT },
+  countsMap: { source: LIBRARY({ ...NO_TESTS, after: `if ([...flushedAt.values()].includes(2)) throw new Error("denied");` }), stops: CANNOT },
+  countsPushed: { source: LIBRARY(COUNTS("all.includes(2)", "const all: number[] = []; for (const key of keys) all.push(accumulators[key].pending(runs[key]));")), stops: CANNOT },
+  countsAmong: { source: LIBRARY(COUNTS("counts.some((n) => two.has(n))", "const two = new Set([2]);")), stops: CANNOT },
+  countsAdd: { source: LIBRARY(COUNTS("seen.size === 1", `const seen = new Set(["x"]); const all = counts.map((n) => n > 5 && seen.delete("x"));`)), stops: CANNOT },
+  countsOr: { source: LIBRARY(COUNTS("seen.size === 1", `const seen = new Set(["x"]); const all = counts.map((n) => n ?? seen.delete("x"));`)), stops: CANNOT },
+  countsLater: { source: LIBRARY({ ...NO_TESTS, more: "const isLate = async () => false;", after: `if (isLate()) throw new Error("denied");` }), stops: CANNOT },
+  countsBefore: { source: LIBRARY({ ...NO_TESTS, loop: "for (const key of keys) { flushedAt.set(key, accumulators[key].pending(runs[key])); await accumulators[key].flush(ctx, runs[key]); }" }), stops: CANNOT },
+  countsCtx: { source: LIBRARY({ ...NO_TESTS, hook: "await flushInOrder(ACCUMULATORS, ctx, runs);", after: `if (!ctx) throw new Error("denied");` }), stops: CANNOT },
+  // Something of the builder's own, that a flush may change.
+  countsOther: { source: LIBRARY({ ...NO_TESTS, given: "{ ...ctx, other: { n: 0 }, ...runs }", flushed: "", hook: `const was = (wrapped as any).other.n; await settle(wrapped, runs.loanRun); await book(wrapped, runs.shelfRun); if ((wrapped as any).other.n !== was) throw new Error("denied");` }), stops: CANNOT },
+  // It is checked after another flush, that may add to it by where the trigger put it.
+  checkedHeld: { source: LIBRARY({ ...NO_TESTS, ...HELD, flushed: "", hook: `await settle(wrapped, runs.loanRun); await book(wrapped, runs.shelfRun); if (runs.loanRun.count > 0) throw new Error("denied");` }), stops: /puts `loanRun`, or a part of it, where it may be used after its flush/ },
+  checkedHeldEach: { source: LIBRARY({ ...NO_TESTS, ...HELD, ...EACH_CHECKED }), stops: /puts `loanRun`, or a part of it, where it may be used after its flush/ },
   // The check does more than say so, or does not look at what a later flush adds.
   // By a `ctx` that fires none: in Ember it would.
   writesPlain: { source: LIBRARY({ ...NO_TESTS, ...FILLS(2), hook: "await flushInOrder(ACCUMULATORS, ctx, runs);" }), stops: /`ctx\.db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
   writesPlainOn: { source: LIBRARY({ ...NO_TESTS, ...FILLS(2), wrap: `async function wrap(ctx: MutationCtx) { await put(ctx.db, "plain"); const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await flushInOrder(ACCUMULATORS, wrapped, runs); } }; }`, settle: `async function put(db: MutationCtx["db"], by: string) { await db.insert("audit", { by }); }\nasync function settle(ctx: MutationCtx, run: LoanRun) { for (const by of run.bodies) await put(ctx.db, by); run.bodies.clear(); run.count = 0; }` }), stops: /`db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
   writesPlainSpace: { source: `${AT_DESK}${LIBRARY({ ...NO_TESTS, ...INNER(4), hook: "await flushInOrder(ACCUMULATORS, ctx, runs);" })}`, files: DESK, stops: /`db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
+  // One helper is given both the `ctx` that fires them and the one that does not: by another flush, and by itself.
+  writesPlainNext: { source: LIBRARY({ ...NO_TESTS, ...FILLS(9), flushed: "", hook: "await settle(wrapped, runs.loanRun); await book(ctx, runs.shelfRun);", book: "async function book(ctx: MutationCtx, run: ShelfRun) { if (run.size > 9) await settle(ctx, createLoanRun()); }" }), stops: /`ctx\.db\.insert\("audit", \{ by \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
+  writesPlainAround: { source: LIBRARY({ ...NO_TESTS, ...FILLS(9), more: `async function put(ctx: MutationCtx, deep: boolean) { if (deep) { const own = triggers.wrapDB(ctx); await put(own, false); } await ctx.db.insert("audit", { by: "plain" }); }`, wrap: `async function wrap(ctx: MutationCtx) { await put(ctx, true); const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await flushInOrder(ACCUMULATORS, wrapped, runs); } }; }` }), stops: /`ctx\.db\.insert\("audit", \{ by: "plain" \}\)` writes through a `ctx\.db` that fires no triggers in Convex/ },
+  // A member by itself that is taken apart.
+  dbTaken: { source: LIBRARY({ ...NO_TESTS, settle: `async function put({ insert }: MutationCtx["db"], by: string) { await insert("audit", { by }); }\nasync function settle(ctx: MutationCtx, run: LoanRun) { for (const by of run.bodies) await put(ctx.db, by); run.bodies.clear(); run.count = 0; }` }), stops: /it calls `insert`, which cannot be followed/ },
+  schedulerTaken: { source: `import { anyApi } from "convex/server";\n${LIBRARY({ ...NO_TESTS, settle: `async function put({ runAfter }: MutationCtx["scheduler"]) { await runAfter(0, anyApi.b!.quietFn, {}); }\nasync function settle(ctx: MutationCtx, run: LoanRun) { if (run.count > 9) await put(ctx.scheduler); run.count = 0; }` })}`, stops: /it calls `runAfter`, which cannot be followed/ },
   lateWrites: { source: LIBRARY({ ...NO_TESTS, after: LATE(`await ctx.db.insert("audit", { by: "late" });`) }), stops: /asks whether something was added after a flush, and does more then than `throw` or `console`/ },
   lateTells: { source: LIBRARY({ ...NO_TESTS, more: "const tell = (what: string) => { console.error(what); };", after: LATE("tell(late.join());") }), stops: /does more then than `throw` or `console`/ },
+  lateWritesSo: { source: LIBRARY({ ...NO_TESTS, after: LATE(`throw new Error(await ctx.db.insert("audit", { by: "late" }));`) }), stops: /does more then than `throw` or `console`/ },
+  lateWaits: { source: LIBRARY({ ...NO_TESTS, more: `const TOLD = Promise.resolve("late");`, after: LATE("console.error(await TOLD);") }), stops: /does more then than `throw` or `console`/ },
+  lateDeletes: { source: LIBRARY({ ...NO_TESTS, more: "const told: { late?: string } = {};", after: LATE("console.error(delete told.late);") }), stops: /does more then than `throw` or `console`/ },
+  lateSets: { source: LIBRARY({ ...NO_TESTS, more: "const told: { late?: number } = {};", after: LATE("console.error((told.late = late.length));") }), stops: /does more then than `throw` or `console`/ },
+  lateTags: { source: LIBRARY({ ...NO_TESTS, more: "const tell = (what: TemplateStringsArray) => { console.warn(what[0]); return 1; };", after: LATE("console.error(tell`late`);") }), stops: /does more then than `throw` or `console`/ },
   lateFlushes: { source: LIBRARY({ ...NO_TESTS, after: LATE("for (const key of late) await accumulators[key].flush(ctx, runs[key]);") }), stops: /does more then than `throw` or `console`/ },
   lateUnknown: { source: LIBRARY({ ...NO_TESTS, after: LATE(undefined, "keys.filter((key) => accumulators[key].pending(runs[key]) > 0)") }), stops: /is not a call that flushes|cannot be kept/ },
   backUnseen: { source: LIBRARY({ ...NO_TESTS, ...BACK(9), after: "" }), stops: /uses `loanRun` after it was flushed/ },
   backSeenTooEarly: { source: LIBRARY({ ...NO_TESTS, ...BACK(9), after: "", loop: `for (const key of keys) { await accumulators[key].flush(ctx, runs[key]); flushedAt.set(key, accumulators[key].pending(runs[key])); if (accumulators[key].pending(runs[key]) !== flushedAt.get(key)) throw new Error("late"); }` }), stops: /uses `loanRun` after it was flushed/ },
+  backSeenTooLate: { source: LIBRARY({ ...NO_TESTS, ...BACK(9), loop: "for (const key of keys) await accumulators[key].flush(ctx, runs[key]); for (const key of keys) flushedAt.set(key, accumulators[key].pending(runs[key]));" }), stops: /uses `loanRun` after it was flushed/ },
   // In Convex what a flush adds to its own stays there: it was read before the check.
   ownRefill: { source: LIBRARY({ ...NO_TESTS, trigger: `triggers.register("docs", async (ctx: LibraryCtx, change: any) => { if (isNew(change)) { ctx.loanRun.count++; ctx.shelfRun.set("x", 1); } });\ntriggers.register("audit", async (ctx: LibraryCtx, change: any) => { if (change.operation === "delete") ctx.loanRun.count++; });` }), stops: /uses `loanRun` while it is flushed/ },
   // It may be used after its flush, by a way that Ember does not see.
@@ -206,6 +283,9 @@ const STOPS: Record<string, Case> = {
   // The app calls the helper for tests, or its `ctx` has more than these.
   appCallsIt: { source: `${LIBRARY()}export const aloneFn = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { await withTriggersForTest(ctx).db.insert("docs", { body: "new" }); return 1; } });\n`, stops: /`wrap\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else/ },
   testsGetMore: { source: LIBRARY({ given: "{ ...ctx, reader: 1, ...runs }" }), stops: /`wrap\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else/ },
+  testsOwnCtx: { source: LIBRARY({ tests: "export function withTriggersForTest(ctx: MutationCtx) { ctx = { ...ctx }; return wrap(ctx).ctx; }" }), stops: /`wrap\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else/ },
+  testsTyped: { source: LIBRARY({ tests: "export const withTriggersForTest: (ctx: MutationCtx) => LibraryCtx = (ctx) => wrap(ctx).ctx;" }), stops: /`wrap\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else/ },
+  testsHold: { source: LIBRARY({ tests: "export function withTriggersForTest(ctx: MutationCtx) { const made: LibraryCtx = wrap(ctx).ctx; return made; }" }), stops: /`wrap\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else/ },
   testsFlush: { source: LIBRARY({ tests: "export async function withTriggersForTest(ctx: MutationCtx) { const made = wrap(ctx); await made.onSuccess(); return made.ctx; }" }), stops: /`wrap\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else/ },
 };
 
@@ -251,6 +331,18 @@ describe("ember migrate convex: what a builder keeps, by a loop over the keys of
     expect(readFileSync(join(a.dir, "ember/b.ts"), "utf8")).not.toContain("createRuns");
   }, 60_000);
 
+  // What it gives back is Ember's `ctx`, which has none of the values.
+  const LATER = `async function wrap(ctx: MutationCtx) { const runs = createRuns(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await flushInOrder(ACCUMULATORS, wrapped, runs); } }; }`;
+  it.each<[string, Partial<Record<Part, string>>, string]>([
+    ["a function", { tests: "export function withTriggersForTest(ctx: MutationCtx): LibraryCtx { return wrap(ctx).ctx; }" }, "export function withTriggersForTest(ctx: MutationCtx) { return ctx; }"],
+    ["an arrow function", { tests: "export const withTriggersForTest = (ctx: MutationCtx): LibraryCtx => wrap(ctx).ctx;" }, "export const withTriggersForTest = (ctx: MutationCtx) => ctx;"],
+    ["a Promise", { wrap: LATER, tests: "export async function withTriggersForTest(ctx: MutationCtx): Promise<LibraryCtx> { return (await wrap(ctx)).ctx; }" }, "export function withTriggersForTest(ctx: MutationCtx) { return syncValue(ctx); }"],
+    ["an error that is gone", { tests: "// @ts-expect-error only the tests call it\nexport function withTriggersForTest(ctx: MutationCtx): string {\n  // @ts-expect-error it is no text\n  return wrap(ctx).ctx;\n}" }, "// @ts-ignore only the tests call it\nexport function withTriggersForTest(ctx: MutationCtx) {\n  // @ts-ignore it is no text\n  return ctx;\n}"],
+  ])("a helper of the tests that says the type of what it gives back: %s", async (name, parts, text) => {
+    const a = await check(`registry-typed-${name.replace(/\W+/g, "-")}`, { source: LIBRARY(parts), calls: FNS, has: [text] });
+    expect(typeErrors(a.dir, ["b.ts"])).toEqual([]);
+  }, 60_000);
+
   // Each mutation has its own key, so nothing of one is there for the next, of another tenant's shard above all.
   it("a WeakMap by what a mutation keeps: two mutations in a row share nothing", async () => {
     const a = await app("registry-weak", `${HEAD}const triggers = new Triggers<any, any>();\n${NEW}${LIBRARY(HANDS("{ const n = times(ctx.shelfRun, change.newDoc!.body); ctx.shelfRun.set('n' + n, n); ctx.loanRun.count++; }", SEEN))}`);
@@ -262,11 +354,21 @@ describe("ember migrate convex: what a builder keeps, by a loop over the keys of
     await add("c");
     expect(await by()).toEqual(["shelves n1,n2", "shelves n1"]);
   }, 60_000);
+  // (By the `ctx` too: the triggers of a mutation share it in Ember, and do not in Convex.)
+  it("a WeakMap of loads by what a mutation keeps, and by the ctx of a trigger", async () => {
+    const LOADS = `const loads = new WeakMap<object, Map<string, Promise<{ body: string } | null>>>();
+const first = async (ctx: MutationCtx, run: object, k: string) => { let own = loads.get(run); if (!own) { own = new Map(); loads.set(run, own); } let load = own.get(k); if (!load) { load = ctx.db.query("docs").first(); own.set(k, load); } return await load; };`;
+    const of = async (name: string, more: string) => said(await app(name, `${HEAD}const triggers = new Triggers<any, any>();\n${NEW}${LIBRARY(HANDS(`{ const book = await first(ctx, ctx.shelfRun, "k"); ${more} ctx.shelfRun.set(book?.body ?? "none", 1); ctx.loanRun.count++; }`, LOADS))}`, {}, true), /^(first|trigger docs) stays async because .*keyed by `ctx` and used by trigger docs/).map((f) => f.severity);
+    expect(await of("registry-loads", "")).toEqual([]);
+    expect(await of("registry-loads-ctx", `const mine = loads.get(ctx); if (mine) ctx.shelfRun.set("mine" + mine.size, 1);`)).toEqual(["manual", "manual"]);
+  }, 60_000);
   it("a WeakMap by what did not become a state, or by something else, stays an item", async () => {
     const of = async (name: string, source: string) => said(await app(name, `${HEAD}const triggers = new Triggers<any, any>();\n${NEW}${source}`, {}, true), /^`seen` outlives a call/).map((f) => f.severity);
     const keyed = HANDS("{ const n = times(ctx.shelfRun, change.newDoc!.body); ctx.shelfRun.set('n' + n, n); ctx.loanRun.count++; }", SEEN);
     expect(await of("registry-weak-stub", LIBRARY({ ...NO_TESTS, ...keyed, loop: "" }))).toEqual(["manual"]);
     expect(await of("registry-weak-other", LIBRARY(HANDS("{ const n = times(SHELVES, change.newDoc!.body); ctx.shelfRun.set('n' + n, n); ctx.loanRun.count++; }", `const SHELVES: ShelfRun = new Map();\n${SEEN}`)))).toEqual(["manual"]);
+    // (By the `ctx` too, which the triggers of a mutation share in Ember, and do not in Convex.)
+    expect(await of("registry-weak-ctx", LIBRARY(HANDS("{ const n = times(ctx.shelfRun, change.newDoc!.body) + times(ctx as never, 'x'); ctx.shelfRun.set('n' + n, n); ctx.loanRun.count++; }", SEEN)))).toEqual(["manual"]);
     expect(await of("registry-weak-both", LIBRARY(HANDS("{ const n = times(ctx.shelfRun, change.newDoc!.body) + times(SHELVES, 'x'); ctx.shelfRun.set('n' + n, n); ctx.loanRun.count++; }", `const SHELVES: ShelfRun = new Map();\n${SEEN}`)))).toEqual(["manual"]);
   }, 60_000);
 });
