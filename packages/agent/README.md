@@ -657,15 +657,18 @@ same call made again goes on from what was saved.
 - The dead call, if it was only late, saves nothing more: it throws.
 - A call with `prompt` and no `promptMessageId` saves that prompt again each time it is made.
 
-**Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
-what `messageDetails` holds, which stays in its table. A reply that was being written stays under way, empty, until
+**Going back** to the main entry, or to a release without `/convex` (0.11.2: CI opens a shard with a tool turn and two
+replies to one prompt with that release's tables): every thread and message opens as before, without
+what `messageDetails` holds, which stays in its table. Where two replies to one prompt took turns, that release does not
+know which step a tool's results are of (`toolSteps`): it gives the model that prompt's messages in the order they were
+written, as it always did. A reply that was being written stays under way, empty, until
 something ends it; what it had said stays in `streams` and `streamChunks`, which that component does not know either.
 A message that asked for an approval, or answers one, opens there without that part; the earlier release
 runs no approved call, and leaves what was begun in `approvalClaims`. Coming forward, the messages are whole again, with no index to
 wait for, and a call that was begun is not run again; a message that was given another answer meanwhile (`retry`) has nothing of the one before. (One case is not told
 apart: a failed reply that `updateMessage` had given only a source, and whose `retry` failed again in the very same way,
 has that source back.) But a component that
-does not know the tables leaves the details of what it deletes or replaces, and the streams of what it ends, and loses the
+does not know the tables leaves the details of what it deletes or replaces (and rows of `toolSteps`, which are two ids), the streams of what it ends, and loses the
 timeout of one that no action writes any more: after coming forward, run this once in every
 shard, from a mutation (it goes on in jobs of its own):
 
