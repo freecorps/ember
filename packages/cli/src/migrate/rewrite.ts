@@ -10,7 +10,7 @@ import type { BetterAuth } from "./better-auth.ts";
 import { errorClassOf, isConvexError, isLostUse } from "./error-classes.ts";
 import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
+import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
 import { readsOfState, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -300,6 +300,7 @@ export class FileRewriter {
     const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
     if (routes) this.count("routes on Ember's own paths left out", routes);
     this.triggerRegistrations();
+    this.triggerHelpers();
     this.separate(this.sf);
     this.twins();
     this.freeze();
@@ -806,7 +807,7 @@ export class FileRewriter {
     // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
     const typed = new Map<ts.ParameterDeclaration, string[]>();
     for (const s of states) for (const p of readsOfState(this.a, s.key).params.filter(here)) typed.set(p, [...(typed.get(p) ?? []), s.key]);
-    const ofTriggers = new Set<ts.Node>(this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])));
+    const ofTriggers = new Set<ts.Node>([...this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])), ...this.a.innerDb.all().keys()]);
     for (const [p, keys] of typed) {
       if (ofTriggers.has(p.parent)) continue;
       this.e.insert(p.type!.getStart(sf), "Omit<");
@@ -1178,15 +1179,12 @@ export class FileRewriter {
       // In Convex a builder may add to the `ctx` of its triggers. Here they run for every write: what is not there must not pass for `undefined`.
       const reads = triggerReads(this.a, fn).filter((x) => x !== "ctx");
       const missing = reads.filter((x) => x !== "innerDb" && !appStates(this.a).states.some((s) => s.key === x));
-      const inner = innerUses(this.a, fn);
+      const inner = this.a.innerDb.uses(fn);
       const both = nesting(this.a).mixed.get(fn);
+      const lost = this.a.innerDb.lost(fn);
       const writes = !inner || both !== undefined || reads.includes("innerDb");
       const who = asksWho(this.a, fn) && wrapsOther(this.a, r.registry);
-      for (const n of inner?.at ?? []) {
-        if (this.e.consumed(n.getStart(sf), n.end)) continue;
-        if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(sf), "db: ");
-        else this.e.replace(n.getStart(sf), n.end, "db");
-      }
+      this.nameDb(inner?.at ?? []);
       if (inner?.at.length) this.count("ctx.innerDb (in a trigger) → ctx.db");
       if ((missing.length || writes || who) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
@@ -1198,7 +1196,7 @@ export class FileRewriter {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
           this.e.insert(fn.body.end, "; }");
         }
-        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
+        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on where it is not followed${lost ? ` (\`${norm(lost, 60)}\`, ${this.a.where(lost)})` : ""}, and it fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
@@ -1231,6 +1229,24 @@ export class FileRewriter {
         continue;
       }
       this.deleteLine(stmt);
+    }
+  }
+
+  /** The helpers that are given the `ctx` of a trigger, by triggers alone, and read `innerDb` on it. */
+  private triggerHelpers(): void {
+    for (const { param, at } of this.a.innerDb.readersIn(this.sf)) {
+      this.nameDb(at);
+      if (!param.type) continue;
+      this.e.replace(param.type.getStart(this.sf), param.type.end, "TriggerCtx");
+      this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
+    }
+  }
+  /** `ctx.innerDb` → `ctx.db`, `{ innerDb }` → `{ db: innerDb }`. */
+  private nameDb(at: readonly (ts.Identifier | ts.StringLiteral)[]): void {
+    for (const n of at) {
+      if (this.e.consumed(n.getStart(this.sf), n.end)) continue;
+      if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(this.sf), "db: ");
+      else this.e.replace(n.getStart(this.sf), n.end, "db");
     }
   }
 

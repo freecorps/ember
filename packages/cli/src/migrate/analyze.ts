@@ -18,6 +18,7 @@
 import ts from "typescript";
 import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
+import { InnerDb } from "./inner-db.ts";
 import { HandedOut } from "./handed-out.ts";
 import { RunBy } from "./run-by.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
@@ -741,6 +742,8 @@ export class Analysis {
   readonly generators = new Generators(this);
   /** The parameters that are given a query (given-queries.ts). */
   readonly givenQueries = new GivenQueries(this);
+  /** What triggers do with `ctx.innerDb` (inner-db.ts); from the end of step 1. */
+  readonly innerDb = new InnerDb(this);
   readonly written = new WrittenTypes(this);
   /** The members that are given another function after their declaration (member-writes.ts). */
   private readonly memberWrites = new MemberWrites(this);
@@ -1489,9 +1492,9 @@ export class Analysis {
   private ctxMember(path: string[], name: string, at: ts.Node): string[] {
     return [...path, name === "innerDb" && path.length === 1 && this.inTrigger(at) ? "db" : name];
   }
-  /** Whether code is written in a function registered on a `Triggers`. */
+  /** Whether code is written in a function registered on a `Triggers`, or in one that is given the ctx of these, and of nothing else. */
   private inTrigger(n: ts.Node | undefined): boolean {
-    for (; n; n = n.parent) if (isFnNode(n) && this.candidates.get(n)?.role === "trigger") return true;
+    for (; n; n = n.parent) if (isFnNode(n) && (this.candidates.get(n)?.role === "trigger" || this.innerDb.reads(n))) return true;
     return false;
   }
 
@@ -1584,13 +1587,13 @@ export class Analysis {
     const make = (block ?? call).parent;
     if (!(ts.isArrowFunction(make) || ts.isFunctionDeclaration(make)) || make.body !== (block ?? call)) return undefined;
     const [param] = make.parameters;
-    if (make.parameters.length !== 1 || !ts.isIdentifier(param!.name) || param!.initializer || param!.dotDotDotToken || param!.questionToken || make.typeParameters || ("asteriskToken" in make && make.asteriskToken)) return undefined;
+    if (make.parameters.length !== 1 || !ts.isIdentifier(param!.name) || param!.initializer || param!.dotDotDotToken || param!.questionToken || ("asteriskToken" in make && make.asteriskToken)) return undefined;
     if (make.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) || this.symbolOf(table!)?.valueDeclaration !== param || this.reassigned(param!)) return undefined;
     const d = ts.isFunctionDeclaration(make) ? make : make.parent;
     if (ts.isVariableDeclaration(d) ? !!d.type || !ts.isIdentifier(d.name) || !ts.isSourceFile(d.parent.parent.parent) || !(d.parent.flags & ts.NodeFlags.Const) : !ts.isSourceFile(d.parent)) return undefined;
     const uses = this.references.of(d);
     const run = uses[0]?.parent;
-    if (uses.length !== 1 || this.references.exposed(d) || this.overloads(make).length || !run || !ts.isCallExpression(run) || run.expression !== uses[0] || run.arguments.length !== 1 || !ts.isExpressionStatement(run.parent)) return undefined;
+    if (uses.length !== 1 || this.references.exposed(d) || this.overloads(make).length || !run || !ts.isCallExpression(run) || run.expression !== uses[0] || run.arguments.length !== 1 || run.typeArguments || !ts.isExpressionStatement(run.parent)) return undefined;
     // `for (const table of TABLES) watch(table);`, at the top level.
     const body = run.parent.parent;
     const loop = ts.isBlock(body) && body.statements.length === 1 ? body.parent : body;
@@ -1735,6 +1738,13 @@ export class Analysis {
       };
       this.at = sf;
       visit(sf);
+    }
+    // (`{ innerDb: MutationCtx["db"]; … }`: the ctx of a trigger, whatever its type says.)
+    for (const [fn, at] of this.innerDb.all()) {
+      const p = paramsOf(fn)[at]!;
+      if (this.candidates.has(fn)) continue;
+      this.bind(p.name, ["ctx"]);
+      this.add(fn, "mutation", "helper", this.nameOf(fn));
     }
     // 2b. Pure helpers: async functions without a ctx that await WebCrypto calls with a synchronous form.
     for (const sf of sources) {

@@ -1,56 +1,9 @@
 // How an app registers its triggers, and what they hand `ctx.innerDb` to (docs/design/txn-state.md §2 "`innerDb` writes"):
 // triggers registered by a loop over a list of tables, and an object with `db: ctx.innerDb` given to a function. Each app
 // runs as it was written, under convex-helpers, and converted; what is not in the closed form stays manual.
-import { join } from "node:path";
-import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { app, compare, HEAD, holes } from "./migrate-app.ts";
+import { converts, NEW, refused } from "./migrate-registry-app.ts";
 import { check, INDEX, input, lend } from "./migrate-states-app.ts";
-
-let n = 0;
-/** A builder over the triggers, and a function that writes to both tables. */
-const DEFS = `\nexport const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any));
-export const add2 = guarded({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { await ctx.db.insert("docs", { body: "new" }); await ctx.db.insert("audit", { by: "new" }); await ctx.db.patch(id, { body: "changed" }); return 1; } } as any);\n`;
-const NEW = "const triggers = new Triggers<any>();\n";
-const run = async (source: string, files: Record<string, string> = {}, fns = ["add2"]) => {
-  const a = await app(`registry-${++n}`, `${HEAD}${source}${DEFS}`, files);
-  const out = await compare(a, fns.map((fn) => ({ fn, kind: "mutation" })));
-  expect(holes(out)).toEqual({});
-  const manual = a.r.findings.filter((f) => f.severity === "manual").map((f) => f.message);
-  return { a, out, manual, text: a.text };
-};
-const host = ts.createCompilerHost({});
-const read = host.getSourceFile;
-const parsed = new Map<string, ts.SourceFile | undefined>();
-// (Each app has the same libraries.)
-host.getSourceFile = (f, ...x) => {
-  if (f.includes("/migrate-app-")) return read(f, ...x);
-  if (!parsed.has(f)) parsed.set(f, read(f, ...x));
-  return parsed.get(f);
-};
-/** The errors of Ember's types in the converted files that have triggers. */
-const typeErrors = (dir: string, files: readonly string[]): string[] => {
-  const program = ts.createProgram(files.map((f) => join(dir, "ember", f)), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] }, host);
-  return files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, "ember", f))).map((d) => `${f}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
-};
-/** It converts, has Ember's types, and does in Ember what it does in Convex (`holes`: the rows too). */
-const converts = async (source: string, files?: Record<string, string>, fns?: string[]) => {
-  const r = await run(source, files, fns);
-  expect(r.manual).toEqual([]);
-  for (const x of Object.values(r.out)) {
-    expect(x.converted).toEqual(x.original);
-    expect(x.original[1]).toHaveProperty("value");
-  }
-  expect(r.text).not.toMatch(/triggers\.register|innerDb|new Triggers/);
-  expect(typeErrors(r.a.dir, ["b.ts", "triggers.ts"])).toEqual([]);
-  return r;
-};
-
-/** What the codemod says of an app that it leaves to do by hand (its triggers refuse every write, so it is not run). */
-const refused = async (source: string) => {
-  const { r } = await app(`registry-${++n}`, `${HEAD}${source}${DEFS}`, {}, true);
-  return { text: r.outputs["b.ts"]!, manual: r.findings.filter((f) => f.severity === "manual").map((f) => f.message) };
-};
 
 const TABLES = `const TABLES = ["docs", "audit"] as const;\n`;
 /** Notes each insert, once: what it writes itself starts with "s". */
@@ -66,6 +19,7 @@ describe("triggers that a loop registers", () => {
     ["with a body", `${TABLES}const watch = (table: string) => { triggers.register(table as never, ${FN}); };\n${LOOP}`.replace("table as never", "table")],
     ["with a body that gives it back, and a type", `${TABLES}const watch = (table: (typeof TABLES)[number]): void => { return triggers.register(table, ${FN}); };\n${LOOP}`],
     ["a declared function, after the loop", `${TABLES}for (const t of TABLES) { watch(t); }\nfunction watch(table: (typeof TABLES)[number]): void { triggers.register(table, ${FN}); }\n`],
+    ["with the table as a type of its own", `${TABLES}function watch<T extends (typeof TABLES)[number]>(table: T) { triggers.register(table, ${FN}); }\n${LOOP}`],
     ["a list written there", `const watch = (table: "docs" | "audit") => triggers.register(table, ${FN});\nfor (const table of ["docs", "audit"] as const) watch(table);\n`],
     ["a function of the language", `${TABLES}const watch = (table: (typeof TABLES)[number]) => triggers.register(table, ${FN.replace("async (ctx: any, change: any) =>", "async function (ctx: any, change: any)")});\n${LOOP}`],
     ["a list that another loop goes through, and a type of", `${TABLES}type Table = (typeof TABLES)[number];\nconst watch = (table: Table) => triggers.register(table, ${FN});\n${LOOP}export const names: string[] = [];\nfor (const t of TABLES) names.push(t);\n`],
@@ -154,6 +108,8 @@ describe("`innerDb` handed on in an object", () => {
     ["taken out of it", `async function note(c: ${PICK}, by: string): Promise<void> { const { db } = c; if (await db.query("docs").first()) await db.insert("audit", { by: "s " + by }); }`],
     ["on to another function", `const put = async (by: string, c: ${PICK}) => { await c.db.insert("audit", { by }); };\nconst note = async (c: ${PICK}, by: string) => { await put("s " + by, c); };`],
     ["to one that calls itself", `const note = async (c: ${PICK}, by: string): Promise<void> => { if (by.length < 5) return await note(c, by + "+"); await c.db.insert("audit", { by: "s " + by }); };`],
+    ["with the change beside it", `const note = async (c: any, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, `{ db: ctx.innerDb, change }`],
+    ["and the function gives the database on", `const put = async (db: MutationCtx["db"], by: string) => { await db.insert("audit", { by }); };\nconst note = async (c: ${PICK}, by: string) => { await put(c.db, "s " + by); };`],
     ["alone in it", `const note = async (c: { db: MutationCtx["db"] }, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, "{ db: ctx.innerDb }"],
   ])("%s", async (_, note, obj) => {
     const { text } = await converts(noting(note, obj));
@@ -176,12 +132,10 @@ describe("`innerDb` handed on in an object", () => {
   it.each<[form: string, note: string, obj?: string, others?: string]>([
     ["with a member that is a function", NOTE, `{ db: ctx.innerDb, put() { return this.db; } }`],
     ["with another object in it", NOTE, `{ ...ctx, db: ctx.innerDb }`],
-    ["with a member that is not of the `ctx`", NOTE, `{ db: ctx.innerDb, change }`],
     ["held in a constant first", `${NOTE}\nconst keep = <T,>(x: T): T => x;`, `keep(${OBJ})`],
     ["the function asks for a file", `const note = async (c: ${PICK}, by: string) => { const meta = await c.db.system.get("_storage", by as never); await c.db.insert("audit", { by: "s " + (meta ? "file" : "none") }); };`],
     ["the function asks for a job, by a name of it", `const note = async (c: ${PICK}, by: string) => { const { db } = c; await db.insert("audit", { by: "s " + ((await db.system.get("_scheduled_functions", by as never)) ? "job" : "none") }); };`],
     ["the function keeps it", `const kept: any[] = [];\nconst note = async (c: any, by: string) => { kept.push(c); await c.db.insert("audit", { by: "s " + by }); };`],
-    ["the function gives the database on", `const put = async (db: any, by: string) => { await db.insert("audit", { by }); };\nconst note = async (c: ${PICK}, by: string) => { await put(c.db, "s " + by); };`],
     ["the function reads it by a name that is not written there", `const K = "db" as string;\nconst note = async (c: any, by: string) => { await c[K].insert("audit", { by: "s " + by }); };`],
     ["a function that is one of two", `const a = async (c: ${PICK}, by: string) => { await c.db.insert("audit", { by: "s " + by }); };\nconst b = async (_: ${PICK}, _by: string) => {};\nconst note = Math.random() < 2 ? a : b;`],
     ["to a function that some call with `ctx.db`: one of each", `const note = async (c: ${PICK}, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, OBJ, `triggers.register("docs", async (ctx, change) => { if (change.operation === "delete") await note({ db: ctx.db, scheduler: ctx.scheduler }, "gone"); });\n`],
