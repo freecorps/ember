@@ -65,7 +65,7 @@ export interface EmberAuthVerifyOptions {
    * workerd does not cancel it when the response ends.
    */
   waitUntil?: (p: Promise<unknown>) => void;
-  /** Set when a socket's token is asked about again (`EmberAuthHook.renews`): see {@link TokenRenewal}. */
+  /** Set when a socket's token is asked about again (`EmberAuthHook.renews`, or after a revocation): see {@link TokenRenewal}. */
   renewal?: TokenRenewal;
   /**
    * The address that the client connects from (Cloudflare's `cf-connecting-ip`), where it is known. A hook that checks no more tokens of it for now
@@ -111,6 +111,12 @@ export interface EmberAuthHook {
    * Absent or false: the token ends at `exp`, and its client is asked for another. A JWT is never asked about again.
    */
   renews?(): boolean;
+  /**
+   * The longest that a token which `verify` takes can live, in seconds: `Shard.revokeSockets` remembers a revocation for that long, and
+   * a minute more, where its call does not say. Null: no limit is known, and it is remembered for the 24 hours that are the
+   * most. Absent: 10 minutes. Only of tokens that say when they were issued; the others are checked against the session.
+   */
+  tokenTtl?(): number | null | Promise<number | null>;
   /**
    * Which of several Auth objects answers for `token` at such a renewal (#670), by any number: the shard counts the checks in
    * flight for each, so one that hangs does not hold up the tokens of the others. Asks nothing. Absent, undefined or a
