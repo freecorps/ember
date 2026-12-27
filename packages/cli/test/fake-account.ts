@@ -7,6 +7,16 @@ import { CfClient } from "../src/deploy/cf.ts";
 const ok = (result: unknown) => new Response(JSON.stringify({ success: true, errors: [], result }), { status: 200 });
 const fail = (status: number, code: number, message: string) => new Response(JSON.stringify({ success: false, errors: [{ code, message }], result: null }), { status });
 
+const pick = (from: any, keys: string[]) => Object.fromEntries(keys.flatMap((k) => (from?.[k] === undefined ? [] : [[k, from[k]]])));
+/**
+ * What a version holds. It is made of its own upload alone: one without `limits` or `placement` has none, whatever the
+ * version before it had (only secrets are inherited, by `keep_bindings`). Cloudflare's multipart metadata page lists
+ * `placement` for both uploads, a version's `resources.script_runtime` has `limits`, and wrangler sends both with each.
+ */
+const VERSION_FIELDS = ["bindings", "limits", "placement", "compatibility_date", "compatibility_flags"];
+/** What the script holds, whatever version runs: set by a Script PUT or `PATCH .../script-settings`, never by a version upload. */
+const SCRIPT_FIELDS = ["observability", "logpush", "tail_consumers", "tags"];
+
 /**
  * Fake Cloudflare account: D1 REST API backed by node:sqlite, a Workers API good enough for `deploy`, zones,
  * custom domains and routes. Every call is recorded.
@@ -24,7 +34,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   const calls: Array<{ method: string; path: string; json?: any; metadata?: any }> = [];
   const workers = new Set<string>();
   const settings = new Map<string, any>();
-  const state = { failSettings: false, failDeployments: 0 };
+  const state = { failSettings: false, failPatch: false, dropLimits: false, failDeployments: 0 };
   /** R2 buckets by name (`ember deploy`'s replicas bucket); `r2.disabled`: R2 not enabled on the account (creation fails). */
   const r2 = { buckets: new Set<string>(), disabled: false };
   /**
@@ -53,8 +63,11 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
    * secrets it does not send (`keep_bindings`), so a version carries them too.
    */
   const versionSecrets = new Map<string, Map<string, string>>();
-  const addVersion = (w: string, bindings: unknown[]) => {
+  /** Each version's fields besides its bindings. */
+  const versionFields = new Map<string, any>();
+  const addVersion = (w: string, bindings: unknown[], metadata: unknown = {}) => {
     const id = `v${versionN++}`;
+    versionFields.set(id, pick(metadata, VERSION_FIELDS));
     (versionsOf.get(w) ?? versionsOf.set(w, new Map()).get(w)!).set(id, bindings);
     versionSecrets.set(id, new Map(secrets.get(w) ?? []));
     return id;
@@ -128,7 +141,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       if (o.versions && method === "GET" && ver) {
         const b = versionsOf.get(name!)?.get(ver[1]!);
         // Like the API: plain bindings with their text, secrets by name only.
-        return b ? ok({ id: ver[1], number: Number(ver[1]!.slice(1)), resources: { bindings: b.map((x: any) => (x.type === "secret_text" ? { type: x.type, name: x.name } : x)) } }) : fail(404, 10007, "no such version");
+        return b ? ok({ id: ver[1], number: Number(ver[1]!.slice(1)), resources: { script_runtime: pick(versionFields.get(ver[1]!), ["limits", "compatibility_date", "compatibility_flags"]), bindings: b.map((x: any) => (x.type === "secret_text" ? { type: x.type, name: x.name } : x)) } }) : fail(404, 10007, "no such version");
       }
       if (method === "GET" && rest === "/secrets") return workers.has(name!) ? ok([...secretsOf(name!).keys()].map((n) => ({ name: n, type: "secret_text" }))) : fail(404, 10007, "no worker");
       if (method === "PUT" && rest === "/secrets") {
@@ -152,17 +165,26 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         if (!workers.has(name!)) return fail(404, 10007, "no worker");
         // Like the API: plain bindings with their text, secrets by name only.
         const plain = (settings.get(name!)?.bindings ?? []).filter((b: any) => b.type !== "secret_text");
-        // Script-level settings the last Script PUT set (a version upload cannot change them).
-        const { limits, placement } = settings.get(name!) ?? {};
-        return ok({ bindings: [...plain, ...[...secretsOf(name!).keys()].map((n) => ({ type: "secret_text", name: n }))], ...(limits ? { limits } : {}), ...(placement ? { placement } : {}) });
+        // The latest uploaded version's fields, and the script's.
+        const { observability: ob, ...now } = pick(settings.get(name!), [...VERSION_FIELDS, ...SCRIPT_FIELDS]);
+        // Measured: no placement is `{}`, and a Worker with everything off shows no `observability`.
+        const on = [ob, ob?.logs, ob?.traces].some((x) => x?.enabled);
+        return ok({ placement: {}, ...now, ...(on ? { observability: ob } : {}), bindings: [...plain, ...[...secretsOf(name!).keys()].map((n) => ({ type: "secret_text", name: n }))] });
+      }
+      if (method === "PATCH" && rest === "/script-settings") {
+        if (!workers.has(name!)) return fail(404, 10007, "no worker");
+        if (state.failPatch) return fail(403, 10000, "Authentication error");
+        settings.set(name!, { ...settings.get(name!), ...pick(call.json, SCRIPT_FIELDS) });
+        return ok(pick(settings.get(name!), SCRIPT_FIELDS));
       }
       if (method === "PUT" && rest === "") {
         workers.add(name!);
         provisioned.set(name!, Object.keys(call.metadata?.exports ?? {}));
         for (const c of provisioned.get(name!)!) if (!nsIds.has(`${name}/${c}`)) nsIds.set(`${name}/${c}`, `ns-${++nsN}-${name}-${c}`);
-        settings.set(name!, call.metadata);
+        // Measured: one without `logpush` resets it. Tail consumers are taken to be the same, and an `observability` that is sent to replace the whole object.
+        settings.set(name!, { ...pick(settings.get(name!), ["tags"]), logpush: false, tail_consumers: [], ...pick(call.metadata, [...VERSION_FIELDS, ...SCRIPT_FIELDS]) });
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
-        if (o.versions) deployNow(name!, [{ version_id: addVersion(name!, call.metadata?.bindings ?? []), percentage: 100 }]);
+        if (o.versions) deployNow(name!, [{ version_id: addVersion(name!, call.metadata?.bindings ?? [], call.metadata), percentage: 100 }]);
         return ok({ id: name });
       }
       if (method === "PUT" && rest === "/schedules") return ok({});
@@ -170,9 +192,9 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       if (method === "POST" && rest === "/versions") {
         // A version's secret_text bindings set those secrets (the others are kept: keep_bindings).
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
-        // The settings show the latest version's bindings (script-level limits / placement stay the Script PUT's).
-        if (settings.has(name!)) settings.set(name!, { ...settings.get(name!), bindings: call.metadata?.bindings ?? [] });
-        return ok({ id: o.versions ? addVersion(name!, call.metadata?.bindings ?? []) : "v1" });
+        const made = { ...pick(call.metadata, VERSION_FIELDS), ...(state.dropLimits ? { limits: undefined } : {}) };
+        settings.set(name!, { ...pick(settings.get(name!), SCRIPT_FIELDS), ...made });
+        return ok({ id: o.versions ? addVersion(name!, call.metadata?.bindings ?? [], made) : "v1", resources: { script_runtime: pick(made, ["limits", "compatibility_date", "compatibility_flags"]) } });
       }
       if (method === "POST" && rest === "/deployments") {
         if (!o.versions) return ok({});
@@ -265,9 +287,13 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, versionSecrets, deployments, history, deleted, deployNow, addVersion, clock, nsIds, r2,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, settings, access, queues, queueState, versionsOf, versionFields, versionSecrets, deployments, history, deleted, deployNow, addVersion, clock, nsIds, r2,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
+    /** `PATCH .../script-settings` is refused. */
+    set failPatch(v: boolean) { state.failPatch = v; },
+    /** A version upload whose `limits` Cloudflare leaves out. */
+    set dropLimits(v: boolean) { state.dropLimits = v; },
     get failDeployments() { return state.failDeployments; },
     set failDeployments(v: number) { state.failDeployments = v; },
     /** With `versions`: time passes for `worker`: each of its deployments is `ms` older. */

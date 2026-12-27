@@ -76,9 +76,11 @@ every rule of a deployed dashboard (Origin, CSRF token, audit).
 }
 ```
 
-Both are script-level settings: they go up with a Script PUT, so a redeploy that would change them deploys at 100% in one
-request, and one whose Worker already has them is a plain code upload. Absent, Ember leaves whatever the Worker has
-(removing a key from `ember.json` does not reset it).
+Both belong to a version of the Worker, which inherits neither from the one before it, so every deploy sends them. A
+redeploy that changes them deploys at 100% in one request (`--gradual` is ignored); one whose Worker already has them is a
+plain code upload. Absent, Ember sends back whatever the Worker has (removing a key from `ember.json` does not reset it).
+A rollback takes the settings of the version it goes back to: one that `ember deploy` 0.10 or 0.11 made as a plain code
+upload has no CPU limit and no placement.
 
 ## `ember.json`: job queues
 

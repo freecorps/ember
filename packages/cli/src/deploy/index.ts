@@ -16,7 +16,7 @@ import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LO
 import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
-import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
+import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, placementName, redactMetadata, type CurrentState, type DeployPlan, type FullObservability, type UploadLimits, type WorkerMetadata } from "./plan.ts";
 import { badTokenNames, isTokenSecretName, newTokenSecret, notTokenNames, TOKEN_SECRET, tokenGenerations } from "../token-keys.ts";
 import { MigrationRefusedError, waitForShards } from "./wait.ts";
 import { interactive } from "../prompt.ts";
@@ -262,7 +262,7 @@ export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes"
  * name the code's `sourceMappingURL` gives). `modules`: the other ES modules of a split build (`WorkerBuild.modules`),
  * each a part named as the main module imports it (`chunk-<hash>.js`, relative to it), with its own `<name>.map`.
  */
-export function workerForm(metadata: WorkerMetadata, code: string, map?: string, modules: readonly WorkerModule[] = []): FormData {
+export function workerForm(metadata: WorkerMetadata & { logpush?: boolean; tail_consumers?: unknown[] }, code: string, map?: string, modules: readonly WorkerModule[] = []): FormData {
   const fd = new FormData();
   fd.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
   const parts = new Set(["metadata"]);
@@ -289,13 +289,16 @@ async function activeVersion(client: CfClient, worker: string): Promise<string |
   return versions.length === 1 ? versions[0]!.version_id : null;
 }
 
+/** The answer to a version upload: with the limits that the version has. */
+type UploadedVersion = { id: string; number?: number; resources?: { script_runtime?: { limits?: UploadLimits } } };
+
 const NAMESPACES_PAGE = 1000;
 
 /**
  * The Worker as it is now. `versionsOnly`: existence and active versions only (one GET; a dry run reads nothing else).
  * Otherwise the deployments, DO namespaces, secrets and workers.dev route are read at once (they do not depend on each
- * other); a Worker that turns out not to exist ignores the other three. `settings`: also its `limits` / `placement`
- * (`GET .../settings`, best effort), when ember.json manages one of them.
+ * other); a Worker that turns out not to exist ignores the other three. `settings`: also its `limits`, `placement` and
+ * `observability` (`GET .../settings`, best effort).
  */
 export async function fetchCurrentState(client: CfClient, worker: string, o: { versionsOnly?: boolean; settings?: boolean } = {}): Promise<CurrentState> {
   const deployments = client.request<{ deployments: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
@@ -311,8 +314,8 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     client.request<Array<{ name: string; type: string }>>("GET", `/workers/scripts/${worker}/secrets`),
     // Best effort: unreadable → the deploy sets the route as always.
     client.request<{ enabled?: boolean; previews_enabled?: boolean }>("GET", `/workers/scripts/${worker}/subdomain`).catch(() => null),
-    // Best effort too: unreadable → the settings count as changed and go up with a Script PUT.
-    o.settings ? client.request<{ limits?: { cpu_ms?: number } | null; placement?: { mode?: string } | null }>("GET", `/workers/scripts/${worker}/settings`).catch(() => null) : null,
+    // Best effort too: unreadable → ember.json's settings count as changed and go up with a Script PUT.
+    o.settings ? client.request<WorkerSettings>("GET", `/workers/scripts/${worker}/settings`).catch(() => null) : null,
   ]);
   if (d.status === 404 || d.errors.some((e) => e.code === 10007)) return { exists: false, provisionedClasses: [], activeVersions: [] };
   if (!d.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/deployments`, d.status, d.errors);
@@ -335,8 +338,21 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     shardNamespace: shardNs,
     ...(unlisted ? { unlisted } : {}),
     ...(s && typeof s.enabled === "boolean" ? { subdomain: { enabled: s.enabled, previews_enabled: s.previews_enabled === true } } : {}),
-    ...(st ? { settings: { cpuMs: typeof st.limits?.cpu_ms === "number" ? st.limits.cpu_ms : null, placement: typeof st.placement?.mode === "string" ? st.placement.mode : null } } : {}),
+    ...(st ? { settings: settingsOf(st) } : {}),
   };
+}
+
+type WorkerSettings = { limits?: Record<string, unknown> | null; placement?: Record<string, unknown> | null; observability?: FullObservability | null; logpush?: boolean; tail_consumers?: unknown[] | null };
+
+/** The fields of `GET .../settings` that an upload can send back (a placement's `status` and `last_analyzed_at` are read-only). */
+function settingsOf(st: WorkerSettings): NonNullable<CurrentState["settings"]> {
+  const some = (from: Record<string, unknown> | null | undefined, keys: string[]) => {
+    const set = Object.fromEntries(keys.flatMap((k) => (from?.[k] ? [[k, from[k]]] : [])));
+    return Object.keys(set).length ? set : undefined;
+  };
+  const limits = some(st.limits, ["cpu_ms", "subrequests"]);
+  const placement = some(st.placement, ["mode", "region", "hostname", "host", "target"]);
+  return { ...(limits ? { limits } : {}), ...(placement ? { placement } : {}), ...(st.observability ? { observability: st.observability } : {}), ...(st.logpush ? { logpush: true } : {}), ...(st.tail_consumers?.length ? { tail_consumers: st.tail_consumers } : {}) };
 }
 
 /** The id of `worker`'s `Shard` Durable Object namespace in a namespaces listing (catalog §7.3, m4), or null. */
@@ -472,9 +488,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const partStep = { queuePartitions: { partitions, queues: desiredPartitionQueues(c.project, env.name, partSpec).map((q) => q.name) } };
   let partPlan: { queuePartitions?: typeof partStep.queuePartitions } = partSpec.actions || partitions > 1 || aiPrune ? partStep : {};
   if (partitions > 1 && !partSpec.actions && !hasAi) log(`  note: queues.partitions is ${partitions} but this environment has no actions queue (resources.actions) nor external indexes: nothing to partition`);
-  // ember.json `limits` / `placement`: script-level, so a redeploy reads the Worker's to skip a write that changes nothing.
+  // ember.json `limits` / `placement`. The Worker's own are read too: what ember.json does not set is sent back as it is.
   const settings = workerSettings(project, env.name);
-  const managesSettings = Object.keys(settings).length > 0;
   const metaInput = {
     ...(accountId ? { accountId } : {}),
     project: c.project,
@@ -658,10 +673,11 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   }
 
 
-  let current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {}).catch((e: unknown) => {
+  let current = await fetchCurrentState(client, worker, { settings: true }).catch((e: unknown) => {
     if (e instanceof UnlistedError) e.message = `${worker} was not deployed, and no secret of it was made or changed. ${e.message}`;
     throw e;
   });
+  if (current.exists && !current.settings) log("  warning: the Worker's settings could not be read: what was set outside ember.json (a CPU or subrequest limit, a placement, Logpush, tail consumers, traces) may be reset by this deploy");
   const readVersion = versionReader(client, worker);
   // One that Ember was never deployed to (bare-worker.ts) is no Worker for every step below: its secrets are all that stays.
   if (current.exists && !opts.directory && !opts.replicas && "exec" in registry) {
@@ -926,11 +942,16 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const badTokens = tokenGenerations(current.secrets ?? []).bad;
   if (badTokens.length) log(`  warning: ${badTokenNames(badTokens, worker)}`);
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
-  const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, ...(replicas.layout ? { replicas: replicas.layout } : {}), provisionedClasses: current.provisionedClasses });
-  const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
+  const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, ...(replicas.layout ? { replicas: replicas.layout } : {}), provisionedClasses: current.provisionedClasses, ...(current.settings ? { settings: current.settings } : {}) });
+  const plan = planDeploy({ worker, managesLogs: c.observability !== undefined, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
   // Whether the deploy leaves the new version sharing traffic (a gradual split), not merely whether `--gradual` was
   // passed: `planDeploy` deploys at 100% when it ignores the flag (a first deploy, an exports change, `--gradual 100`).
   let shownPlan = plan;
+  /** A version whose answer shows another CPU limit than was sent would run with that one: said, never assumed. */
+  const checkLimits = (v: UploadedVersion) => {
+    const sent = metadata.limits?.cpu_ms, runtime = v.resources?.script_runtime;
+    if (sent !== undefined && runtime && runtime.limits?.cpu_ms !== sent) log(`  warning: version ${v.id} was made with limits.cpu_ms ${runtime.limits?.cpu_ms ?? "unset"}, not ${sent}: requests of the Worker have that CPU limit until a deploy sets it`);
+  };
   const splitDeploy = () => plan.steps.some((x) => x.kind === "deploy" && x.versions.length > 1);
   printPlan(plan, build, log, false);
   if (localAuth) log(`  auth: ${authUrl} (EMBER_AUTH_SECRET ${generated ? "generated now" : "kept from the previous deploy"})`);
@@ -1045,7 +1066,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     for (const step of plan.steps) {
       switch (step.kind) {
         case "upload-script": {
-          await goLive(step.method, step.path, workerForm(metadata, build.code, build.map, build.modules));
+          // A Script PUT resets the script's settings that it does not name (measured: `logpush`). Ember manages neither of these.
+          const { logpush, tail_consumers } = current.settings ?? {};
+          await goLive(step.method, step.path, workerForm({ ...metadata, ...(logpush ? { logpush } : {}), ...(tail_consumers ? { tail_consumers } : {}) }, build.code, build.map, build.modules));
           log(`  uploaded ${worker} (${plan.strategy === "settings-change" ? plan.settings.join(", ") : `created ${createdClasses.join(", ") || "no classes"}`})`);
           if (plan.strategy === "exports-change" || plan.strategy === "settings-change" || dueKeys.length || idx) {
             // The Script PUT already deployed it at 100%. Its version is the active one, recorded like a version
@@ -1059,9 +1082,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         }
         case "upload-version": {
           // Annotations are proven on version uploads (R2); the Script PUT path does not send them.
-          // limits / placement are not version fields: the Worker keeps the ones it has (same as ember.json here).
-          const meta = { ...versionMetadata(metadata), annotations: { "workers/message": message.slice(0, 100) } };
-          const r = await client.call<{ id: string; number?: number }>(step.method, step.path, workerForm(meta, build.code, build.map, build.modules));
+          const meta = { ...metadata, annotations: { "workers/message": message.slice(0, 100) } };
+          const r = await client.call<UploadedVersion>(step.method, step.path, workerForm(meta, build.code, build.map, build.modules));
+          checkLimits(r);
           versionId = r.id;
           log(`  uploaded version ${r.id}${r.number !== undefined ? ` (#${r.number})` : ""}`);
           break;
@@ -1098,6 +1121,13 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
             if (active === null) throw new Error(`cannot tell which single version is deployed after deploying ${versionId} twice (the deployments list is unreadable or split): the migration stops; check \`${statusCmd}\` and re-run migrate`);
             if (active !== versionId) throw new Error(`${versionId} is not the deployed version after deploying it twice (another deploy ran meanwhile): the migration stops; check \`${statusCmd}\` and re-run migrate`);
           }
+          break;
+        }
+        case "script-settings": {
+          // The version is live by now: a refusal is reported, and the next deploy compares again.
+          const r = await client.request(step.method, step.path, step.body).catch((e: unknown) => ({ success: false, errors: [{ message: (e as Error).message }] }));
+          const { enabled, head_sampling_rate: rate = 1 } = step.body.observability;
+          log(r.success ? `  Workers Logs: ${enabled ? `on, sampling rate ${rate}` : "off"}` : `  warning: ember.json's "observability" was not applied (${r.errors.map((e) => e.message).join("; ")}): the next deploy tries again`);
           break;
         }
         case "schedules":
@@ -1294,10 +1324,10 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     // checks of the first one ran, and run again for it.
     if (idx?.twice) {
       await idx.second(async (gidx) => {
-        const m = versionMetadata(metadata);
-        const bindings = [...m.bindings.filter((b) => b.name !== GIDX_VAR && b.type !== "secret_text"), { type: "plain_text", name: GIDX_VAR, text: gidx } as (typeof m.bindings)[number]];
+        const bindings = [...metadata.bindings.filter((b) => b.name !== GIDX_VAR && b.type !== "secret_text"), { type: "plain_text", name: GIDX_VAR, text: gidx } as (typeof metadata.bindings)[number]];
         const note = { "workers/message": message.slice(0, 100) };
-        const v = await client.call<{ id: string }>("POST", `/workers/scripts/${worker}/versions`, workerForm({ ...m, bindings, annotations: note }, build.code, build.map, build.modules));
+        const v = await client.call<UploadedVersion>("POST", `/workers/scripts/${worker}/versions`, workerForm({ ...metadata, bindings, annotations: note }, build.code, build.map, build.modules));
+        checkLimits(v);
         await goLive("POST", `/workers/scripts/${worker}/deployments`, { strategy: "percentage", versions: [{ version_id: v.id, percentage: 100 }], annotations: note });
         versionId = v.id;
         log(`  deployed ${v.id.slice(0, 8)}@100% (the second of this deploy, with the builds it began)`);
@@ -1347,7 +1377,7 @@ function printPlan(plan: DeployPlan, build: WorkerBuild, log: (l: string) => voi
   for (const w of plan.warnings) log(`  warning: ${w}`);
   const m = plan.metadata;
   if (m.limits || m.placement) {
-    const what = [...(m.limits ? [`limits.cpu_ms ${m.limits.cpu_ms}`] : []), ...(m.placement ? [`placement ${m.placement.mode}`] : [])].join(", ");
+    const what = [...Object.entries(m.limits ?? {}).map(([k, v]) => `limits.${k} ${v}`), ...(m.placement ? [`placement ${placementName(m.placement)}`] : [])].join(", ");
     log(`  worker settings: ${what}${dry ? "" : plan.settings.length ? ` (changed: ${plan.settings.join(", ")})` : plan.strategy === "create" ? "" : " (unchanged)"}`);
   }
   if (dry) {

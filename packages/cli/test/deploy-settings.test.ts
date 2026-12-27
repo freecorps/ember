@@ -1,4 +1,4 @@
-// ember.json `limits.cpuMs` / `placement` (Script PUT only, no redundant write) and `ember deploy --preview <branch>`
+// ember.json `limits.cpuMs` / `placement` / `observability` (in every version, no redundant write) and `ember deploy --preview <branch>`
 // (derived environments), against the fake Cloudflare account, counting requests.
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { authSettings, envConfig, isDerivedPreview, previewEnvName, projectFrom, resolveEnv, validateConfig, workerName, workerSettings, type EmberConfigFile, type Project } from "../src/config.ts";
-import { deploy, planDeploy, settingsChanges, versionMetadata, type DeployOptions } from "../src/deploy/index.ts";
+import { deploy, planDeploy, settingsChanges, type DeployOptions } from "../src/deploy/index.ts";
 import { indexingQueueName } from "../src/deploy/ai.ts";
 import { filesQueueName } from "../src/deploy/files.ts";
 import { destroy } from "../src/destroy.ts";
@@ -68,19 +68,17 @@ describe("ember.json limits.cpuMs and placement", () => {
     expect(workerSettings(projectFrom("/x", validateConfig(base)), "prod")).toEqual({});
   });
 
-  it("settingsChanges: only what differs; unknown current settings count as changes; versions never carry them", () => {
+  it("settingsChanges: only what differs; unknown current settings count as changes", () => {
     const m = { limits: { cpu_ms: 50 }, placement: { mode: "smart" as const } };
-    expect(settingsChanges(m, { settings: { cpuMs: 50, placement: "smart" } })).toEqual([]);
-    expect(settingsChanges(m, { settings: { cpuMs: null, placement: "smart" } })).toEqual(["limits.cpu_ms unset → 50"]);
+    expect(settingsChanges(m, { settings: { limits: { cpu_ms: 50 }, placement: { mode: "smart" } } })).toEqual([]);
+    expect(settingsChanges(m, { settings: { placement: { mode: "smart" } } })).toEqual(["limits.cpu_ms unset → 50"]);
     expect(settingsChanges(m, {})).toEqual(["limits.cpu_ms unknown → 50", "placement unknown → smart"]);
     expect(settingsChanges({}, {})).toEqual([]);
     const full = { main_module: "index.js", compatibility_date: "2026-10-01", compatibility_flags: [], bindings: [], exports: {}, observability: { enabled: true }, keep_bindings: [], ...m };
-    expect(versionMetadata(full)).not.toHaveProperty("limits");
-    expect(versionMetadata(full)).not.toHaveProperty("placement");
     // A first deploy (Script PUT) carries them and "changes" nothing.
     const first = planDeploy({ worker: "w", current: { exists: false, provisionedClasses: [], activeVersions: [] }, metadata: full, createdClasses: [], hasCrons: false });
     expect([first.strategy, first.settings]).toEqual(["create", []]);
-    const changed = planDeploy({ worker: "w", current: { exists: true, provisionedClasses: [], activeVersions: [{ version_id: "v0", percentage: 100 }], settings: { cpuMs: 30000, placement: null } }, metadata: full, createdClasses: [], hasCrons: false, gradual: 10 });
+    const changed = planDeploy({ worker: "w", current: { exists: true, provisionedClasses: [], activeVersions: [{ version_id: "v0", percentage: 100 }], settings: { limits: { cpu_ms: 30000 } } }, metadata: full, createdClasses: [], hasCrons: false, gradual: 10 });
     expect(changed.strategy).toBe("settings-change");
     expect(changed.steps.map((s) => s.kind)).toContain("upload-script");
     expect(changed.steps.map((s) => s.kind)).not.toContain("upload-version");
@@ -98,7 +96,7 @@ describe("ember.json limits.cpuMs and placement", () => {
     expect(r.lines.join("\n")).toMatch(/worker settings: limits\.cpu_ms 50, placement smart/);
   });
 
-  it("redeploy with the same settings: a version upload without them, no Script PUT", async () => {
+  it("redeploy with the same settings: a version upload that has them again, no Script PUT", async () => {
     const cf = fakeAccount({ namespaces: true });
     const p = repo({ limits: { cpuMs: 50 }, placement: "smart" });
     await run(cf, p);
@@ -109,8 +107,7 @@ describe("ember.json limits.cpuMs and placement", () => {
     expect(w.settingsReads).toHaveLength(1);
     expect(w.scriptPuts).toHaveLength(0);
     expect(w.versions).toHaveLength(1);
-    expect(w.versions[0]!.metadata).not.toHaveProperty("limits");
-    expect(w.versions[0]!.metadata).not.toHaveProperty("placement");
+    expect(w.versions[0]!.metadata).toMatchObject({ limits: { cpu_ms: 50 }, placement: { mode: "smart" } });
     expect(w.deployments).toHaveLength(1);
     expect(r.lines.join("\n")).toMatch(/worker settings: .*\(unchanged\)/);
   });
@@ -159,16 +156,199 @@ describe("ember.json limits.cpuMs and placement", () => {
     expect(dry.lines.join("\n")).not.toMatch(/settings-change|unknown →/);
   });
 
-  it("without limits or placement in ember.json nothing is read or sent", async () => {
+  it("without limits or placement in ember.json none is sent, unless the Worker has them", async () => {
     const cf = fakeAccount({ namespaces: true });
     const p = repo();
     await run(cf, p);
     await run(cf, p);
     const w = writes(cf, "ember-chat-prod");
-    expect(w.settingsReads).toHaveLength(0);
     expect(w.scriptPuts).toHaveLength(1);
-    expect(w.scriptPuts[0]!.metadata).not.toHaveProperty("limits");
-    expect(w.scriptPuts[0]!.metadata).not.toHaveProperty("placement");
+    for (const { metadata } of [w.scriptPuts[0]!, w.versions[0]!]) for (const k of ["limits", "placement"]) expect(metadata).not.toHaveProperty(k);
+  });
+
+  const W = "ember-chat-prod";
+  /** The one version in service, with what it holds. */
+  const serving = (cf: ReturnType<typeof fakeAccount>) => {
+    const [v, ...more] = cf.deployments.get(W)!.versions;
+    expect(more).toEqual([]);
+    return { id: v!.version_id, ...cf.versionFields.get(v!.version_id) };
+  };
+
+  it("a chain: settings-change, code-only, code-only, a rollback, code-only: every version in service has the limit and the placement", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo();
+    await run(cf, p);
+    expect(serving(cf)).not.toHaveProperty("limits");
+    p.config.limits = { cpuMs: 120_000 };
+    p.config.placement = "smart";
+    const all = { limits: { cpu_ms: 120_000 }, placement: { mode: "smart" } };
+    const seen: string[] = [];
+    const step = async () => {
+      const r = await run(cf, p);
+      seen.push(r.plan.strategy);
+      expect(serving(cf)).toMatchObject({ id: r.versionId, ...all });
+      return r.versionId!;
+    };
+    await step();
+    const second = await step();
+    await step();
+    // A rollback is a deployment of an older version, by whatever tool: that version is all it goes back to.
+    await cf.client.call("POST", `/workers/scripts/${W}/deployments`, { strategy: "percentage", versions: [{ version_id: second, percentage: 100 }] });
+    expect(serving(cf)).toMatchObject({ id: second, ...all });
+    await step();
+    expect(seen).toEqual(["settings-change", "code-only", "code-only", "code-only"]);
+  });
+
+  it("the first deploy after a 0.11 code-only one, whose version has no limit, sets it, and it stays", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ limits: { cpuMs: 120_000 }, placement: "smart" });
+    await run(cf, p);
+    // What 0.11 uploaded: no `limits`, no `placement`.
+    const { limits: _l, placement: _p, ...old } = writes(cf, W).scriptPuts[0]!.metadata;
+    const form = new FormData();
+    form.append("metadata", new Blob([JSON.stringify(old)]));
+    const v = await cf.client.call<{ id: string }>("POST", `/workers/scripts/${W}/versions`, form);
+    await cf.client.call("POST", `/workers/scripts/${W}/deployments`, { strategy: "percentage", versions: [{ version_id: v.id, percentage: 100 }] });
+    expect(serving(cf)).not.toHaveProperty("limits");
+    const first = await run(cf, p);
+    expect(first.plan.settings).toEqual(["limits.cpu_ms unset → 120000", "placement unset → smart"]);
+    expect((await run(cf, p)).plan.strategy).toBe("code-only");
+    expect(serving(cf)).toMatchObject({ limits: { cpu_ms: 120_000 }, placement: { mode: "smart" } });
+  });
+
+  it("what was set outside ember.json is sent back: a subrequest limit beside cpuMs, a placement hint; read-only fields are not", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ limits: { cpuMs: 50 } });
+    await run(cf, p);
+    const hint = { mode: "targeted", region: "aws:us-east-1" };
+    cf.settings.set(W, { ...cf.settings.get(W), limits: { cpu_ms: 50, subrequests: 900 }, placement: { ...hint, status: "SUCCESS", last_analyzed_at: "x" } });
+    const kept = await run(cf, p);
+    expect(kept.plan.strategy).toBe("code-only");
+    expect(kept.lines.join("\n")).toMatch(/worker settings: limits\.cpu_ms 50, limits\.subrequests 900, placement \{.*\} \(unchanged\)/);
+    expect(serving(cf)).toMatchObject({ limits: { cpu_ms: 50, subrequests: 900 } });
+    expect(serving(cf).placement).toEqual(hint);
+    // The Script PUT too; and a key that leaves ember.json does not reset the Worker.
+    p.config.limits = { cpuMs: 60 };
+    expect((await run(cf, p)).plan.strategy).toBe("settings-change");
+    delete p.config.limits;
+    expect((await run(cf, p)).plan.strategy).toBe("code-only");
+    expect(serving(cf)).toMatchObject({ limits: { cpu_ms: 60, subrequests: 900 }, placement: hint });
+    // Unreadable: they cannot be kept, and the deploy says so.
+    cf.failSettings = true;
+    expect((await run(cf, p)).lines.join("\n")).toMatch(/warning: the Worker's settings could not be read/);
+  });
+
+  it("a version that Cloudflare made without the limit it was sent is reported", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ limits: { cpuMs: 50 } });
+    await run(cf, p);
+    expect((await run(cf, p)).lines.join("\n")).not.toMatch(/warning/);
+    cf.dropLimits = true;
+    expect((await run(cf, p)).lines.join("\n")).toMatch(/warning: version v2 was made with limits\.cpu_ms unset, not 50/);
+  });
+});
+
+describe("ember.json observability on a Worker that exists", () => {
+  const W = "ember-chat-prod";
+  const patches = (cf: ReturnType<typeof fakeAccount>, from = 0) => cf.calls.slice(from).filter((c) => c.method === "PATCH").map((c) => [c.path, c.json]);
+
+  it("a code-only deploy applies a change with one patch of the script's settings, and only a change", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ observability: true });
+    await run(cf, p);
+    const to = async (o: EmberConfigFile["observability"]) => {
+      p.config.observability = o!;
+      const from = cf.calls.length;
+      expect((await run(cf, p)).plan.strategy).toBe("code-only");
+      return patches(cf, from).map(([path, body]) => (expect(path).toBe(`/workers/scripts/${W}/script-settings`), body.observability));
+    };
+    expect(await to(true)).toEqual([]);
+    expect(await to({ head_sampling_rate: 0.1 })).toEqual([{ enabled: true, head_sampling_rate: 0.1 }]);
+    expect(await to({ head_sampling_rate: 0.1 })).toEqual([]);
+    // Back to every invocation: the rate is named, or the old one could stay.
+    expect(await to(true)).toEqual([{ enabled: true, head_sampling_rate: 1 }]);
+    expect(await to(false)).toEqual([{ enabled: false }]);
+    expect(await to(false)).toEqual([]);
+    expect(await to(true)).toEqual([{ enabled: true, head_sampling_rate: 1 }]);
+    cf.failSettings = true;
+    expect(await to(true)).toEqual([{ enabled: true, head_sampling_rate: 1 }]);
+    cf.failSettings = false;
+    expect(await to(false)).toEqual([{ enabled: false }]);
+    expect(cf.settings.get(W).observability).toEqual({ enabled: false });
+  });
+
+  it("traces and the other log settings of the dashboard stay, by a patch and by a Script PUT; `logs` follows ember.json", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ observability: { head_sampling_rate: 0.5 } });
+    await run(cf, p);
+    const traces = { enabled: true, head_sampling_rate: 0.05 };
+    cf.settings.get(W).observability = { enabled: true, head_sampling_rate: 0.5, logs: { enabled: true, head_sampling_rate: 0.5, persist: false }, traces };
+    await run(cf, p);
+    expect(patches(cf)).toEqual([]);
+    const now = () => cf.settings.get(W).observability;
+    p.config.observability = { head_sampling_rate: 0.1 };
+    expect((await run(cf, p)).plan.strategy).toBe("code-only");
+    expect(now()).toEqual({ enabled: true, head_sampling_rate: 0.1, logs: { enabled: true, head_sampling_rate: 0.1, persist: false }, traces });
+    p.config.observability = false;
+    p.config.limits = { cpuMs: 50 };
+    expect((await run(cf, p)).plan.strategy).toBe("settings-change");
+    expect(now()).toEqual({ enabled: false, logs: { enabled: false, head_sampling_rate: 0.1, persist: false }, traces });
+    // Off, with the traces on: nothing left to change.
+    await run(cf, p);
+    expect(patches(cf)).toHaveLength(1);
+    // A rate that only `logs` has is the Worker's rate.
+    p.config.observability = true;
+    now().logs = { enabled: true, head_sampling_rate: 0.2 };
+    await run(cf, p);
+    expect(now().logs).toEqual({ enabled: true, head_sampling_rate: 1 });
+  });
+
+  it("Logpush and tail consumers of the dashboard are in a Script PUT, which resets what it does not name, and not in a version", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ limits: { cpuMs: 50 } });
+    await run(cf, p);
+    const set = { logpush: true, tail_consumers: [{ service: "tail" }] };
+    Object.assign(cf.settings.get(W), set);
+    p.config.limits = { cpuMs: 60 };
+    const r = await run(cf, p);
+    expect(r.plan.strategy).toBe("settings-change");
+    expect(cf.settings.get(W)).toMatchObject(set);
+    await run(cf, p);
+    expect(cf.settings.get(W)).toMatchObject(set);
+    const w = writes(cf, W);
+    for (const { metadata } of [w.scriptPuts[0]!, w.versions[0]!]) for (const k of Object.keys(set)) expect(metadata).not.toHaveProperty(k);
+    // Unreadable: this Script PUT resets them, and the deploy says what may be lost.
+    cf.failSettings = true;
+    expect((await run(cf, p)).lines.join("\n")).toMatch(/warning: the Worker's settings could not be read: .*Logpush, tail consumers, traces/);
+    expect(cf.settings.get(W).logpush).toBe(false);
+  });
+
+  it("a Script PUT carries it: no patch; without the key a code-only deploy leaves the Worker's", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ observability: true });
+    await run(cf, p);
+    p.config.observability = false;
+    p.config.limits = { cpuMs: 50 };
+    expect((await run(cf, p)).plan.strategy).toBe("settings-change");
+    expect(cf.settings.get(W).observability).toEqual({ enabled: false });
+    delete p.config.observability;
+    expect((await run(cf, p)).plan.strategy).toBe("code-only");
+    expect(cf.settings.get(W).observability).toEqual({ enabled: false });
+    expect(patches(cf)).toEqual([]);
+  });
+
+  it("a refused patch is a warning after a deploy that is live; the next deploy tries again", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const p = repo({ observability: true });
+    await run(cf, p);
+    p.config.observability = false;
+    cf.failPatch = true;
+    const r = await run(cf, p);
+    expect(r.lines.join("\n")).toMatch(/warning: ember\.json's "observability" was not applied \(Authentication error\)/);
+    expect(cf.deployments.get(W)!.versions[0]!.version_id).toBe(r.versionId);
+    cf.failPatch = false;
+    await run(cf, p);
+    expect(cf.settings.get(W).observability).toEqual({ enabled: false });
   });
 });
 

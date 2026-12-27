@@ -157,8 +157,8 @@ Commands:
                                           complete at the end
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
-                                          ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a
-                                          Script PUT only when the Worker does not have them yet
+                                          ember.json "limits": { "cpuMs" } and "placement": "smart" are in every
+                                          version; a deploy that changes them goes live at 100%
                                           Refuses while a shard catalog directory operation holds its lock. A
                                           bucketed catalog's environment gets its directory secrets re-sent from
                                           the registry and checked after; it refuses a runtime without bucket
