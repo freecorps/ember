@@ -919,11 +919,29 @@ export class StartedCalls {
     const to = end.getStart();
     const visit = (x: ts.Node): ts.Node | undefined => {
       if (x.end <= n.end || x.getStart() >= to) return undefined;
-      if (x.getStart() >= n.end && x.end <= to) return this.isStill(x, n) && (this.db.isAtOnce(n) || (!clash(this.db.of(n), this.db.of(x)) && !this.db.otherLoad(n, x))) ? undefined : x;
+      if (x.getStart() >= n.end && x.end <= to) return this.isStill(x, n) && (this.db.isAtOnce(n) || ((!clash(this.db.of(n), this.db.of(x)) || this.isPutAway(x, n)) && !this.db.otherLoad(n, x))) ? undefined : x;
       // (`const [a, b] = await ...`: the names come after what they are given.)
       return ts.isVariableDeclaration(x) ? visit(x.initializer!) : ts.forEachChild(x, visit);
     };
     return visit(block);
+  }
+  /**
+   * `cache.set(key, pending);` beside a call `n` that changes nothing but variables that each run of it has for itself. A `Map` that is
+   * followed gets two references there: it reads nothing of what is made in `n`, which is all that could tell how far that went.
+   */
+  private isPutAway(x: ts.Node, n: ts.CallExpression): boolean {
+    const put = ts.isExpressionStatement(x) ? skipOuter(x.expression) : x;
+    if (!ts.isCallExpression(put) || put.arguments.length !== 2 || !this.a.caches.storedIn(put, put.arguments[1]!)) return false;
+    // (`Map` may be the name of a class of the app's, whose `set` does what it likes.)
+    const by = this.a.checker.getResolvedSignature(put)?.declaration;
+    if (!by || !this.a.program.isSourceFileDefaultLibrary(by.getSourceFile())) return false;
+    // (A name that nothing gives another value: `row.id` may be one of an object that `n` changes, or that runs something.)
+    const isFixed = (e: ts.Expression): boolean => {
+      const d = ts.isIdentifier(skipOuter(e)) ? this.a.declOf(skipOuter(e)) : undefined;
+      return !!d && (ts.isParameter(d) || ts.isVariableDeclaration(d)) && !this.a.reassigned(d);
+    };
+    const does = this.db.of(x);
+    return put.arguments.every(isFixed) && !does.writes.size && !does.changes.size && !this.db.outside(n).changes.size;
   }
   /** Whether `x`, that runs while `n` does, only reads, and `n` does not write. */
   private isStill(x: ts.Node, n: ts.CallExpression): boolean {
