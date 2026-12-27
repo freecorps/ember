@@ -1,6 +1,7 @@
 // What an opaque token (a session token, an API key) answers now, asked once for every socket that holds it (#651,
 // docs/design/contracts.md "Renewal"). Memory only: a new instance asks again.
 import type { Identity } from "@freecorps/ember-server";
+import { within } from "./slow-sends.ts";
 import type { TokenRenewal } from "./config.ts";
 
 /** An answer: the identity the token has now, or null when it is not valid any more. `renewAt`: when its sockets ask again (ms). */
@@ -43,16 +44,6 @@ const SPREAD = 0.2;
 
 /** When an identity vouched for until `exp` (seconds) is asked about again: at random in the last fifth of what is left, so sockets opened together do not all ask together. */
 export const renewalTime = (exp: number, now = Date.now()): number => Math.floor(exp * 1000 - Math.random() * SPREAD * Math.max(0, exp * 1000 - now));
-
-/** `p`, or null after `ms`. Its timer goes with it: one left behind would keep the object from hibernating. */
-export async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([p, new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /**
  * For how many seconds an auth hook that threw `e` checks no more tokens of that client (`EmberAuthVerifyOptions.client`); null: it could not
