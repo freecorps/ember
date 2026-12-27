@@ -35,7 +35,17 @@ const converted: Array<[name: string, dir: string]> = [];
 /** The errors of Ember's types in all that the codemod wrote for these apps: one program for all of them, for most of its time is in the types they share. */
 const typeErrorsOf = (apps: typeof converted): string[] => {
   const files = apps.flatMap(([name, dir]) => (readdirSync(join(dir, "ember"), { recursive: true }) as string[]).filter((f) => /\.[cm]?[jt]sx?$/.test(f) && !/^_generated\b/.test(f)).map((f) => ({ name, f, path: join(dir, "ember", f) })));
-  const program = ts.createProgram(files.map((x) => x.path), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, allowJs: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] });
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, allowJs: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] };
+  const host = ts.createCompilerHost(options);
+  const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), (f) => f, options);
+  // (Each app has packages of its own, and TypeScript takes two of one name and version for the same: without their ids it does not.)
+  host.resolveModuleNameLiterals = (names, from, to, o, sf) => names.map((n) => {
+    const r = ts.resolveModuleName(n.text, from, o, host, cache, to, ts.getModeForUsageLocation(sf, n, o));
+    if (!r.resolvedModule) return r;
+    const { packageId: _, ...resolvedModule } = r.resolvedModule;
+    return { ...r, resolvedModule };
+  });
+  const program = ts.createProgram(files.map((x) => x.path), options, host);
   return files.flatMap(({ name, f, path }) => ts.getPreEmitDiagnostics(program, program.getSourceFile(path)).map((d) => `${name}: ${f}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
 };
 // (Before the apps are removed: the hooks run from the last to the first.)

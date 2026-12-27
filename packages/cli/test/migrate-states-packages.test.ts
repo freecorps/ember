@@ -223,7 +223,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["is a function that does", "bodyOf", true],
         ["has a type", "(doc: { body: string }) => doc.body.length", true],
         ["ranks them by a constant", "(doc: any) => RANK[doc.kind] ?? 0", true],
-        ["ranks them by a constant with no type", "(doc: any) => PLACE[doc.kind] ?? 0", true],
+        ["ranks them by a constant with no type", "(doc: any) => PLACE[doc.kind as \"a\"] ?? 0", true],
         ["ranks them by a list", "(doc: any) => ORDER[doc._creationTime] ?? \"z\"", true],
         ["finds a function by a computed key", "(doc: any) => { (OWN as any)[\"p\" + \"ut\"](doc); return 1; }"],
         ["keeps it in each of a list outside", "(doc: any) => { lists.forEach((s) => { s.last = doc; }); return 1; }"],
