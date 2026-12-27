@@ -90,12 +90,13 @@ const advance = (ms: number) => void (fake += ms);
 const clock = () => fake;
 
 /** The bucket targets read, wrapped: head GETs counted, and `failGets` makes every GET throw (an R2 outage). */
-const r2 = { headGets: 0, objectGets: 0, failGets: false, holdHead: null as Promise<void> | null };
+const r2 = { headGets: 0, objectGets: 0, failGets: false, holdHead: null as Promise<void> | null, onGet: null as ((key: string) => Promise<void>) | null };
 const wrap = (b: ReplicaBucket): ReplicaBucket => ({
   get: async (key) => {
     if (key === HEAD_KEY) r2.headGets++;
     else r2.objectGets++;
     if (key === HEAD_KEY && r2.holdHead) await r2.holdHead;
+    await r2.onGet?.(key);
     if (r2.failGets) throw new Error("r2: 503 service unavailable");
     return b.get(key);
   },
@@ -130,15 +131,15 @@ async function published(): Promise<Head> {
   }
   throw new Error(`global:main never settled after 10 turns: ${JSON.stringify(last)}`);
 }
-/** A head of another lineage than `h`: its snapshot has one row, which the applier refuses or takes. */
-async function publishRow(h: Head, nonce: string, id: string): Promise<void> {
+/** A head of another lineage than `h`: its snapshot has one row, which the applier refuses or takes. `sameIsolate`: what the isolate's shards share stays. */
+async function publishRow(h: Head, nonce: string, id: string, sameIsolate = false): Promise<void> {
   const [g, e] = Object.entries(h.groups)[0]!;
   const enc = await encodeObject(`{"t":"rates","id":${JSON.stringify(id)},"op":"upsert","doc":{"_id":${JSON.stringify(id)},"base":"NEW","rate":0}}`);
   const key = `rep/v1/test/${nonce}.ndjson.gz`;
   await env.EMBER_REPLICAS.put(key, enc.body);
   const head: Head = { ...h, tl: [h.tl[0] + 1, nonce], groups: { [g]: { ...e, seq: 1, base: 1, retainFrom: 1, older: [], deltas: [], snap: { seq: 1, rows: 1, chunks: [{ key, bytes: enc.body.length, sha256: enc.sha256 }] } } } };
   await env.EMBER_REPLICAS.put(HEAD_KEY, JSON.stringify(head));
-  resetPullHeads();
+  if (!sameIsolate) resetPullHeads();
 }
 const groupSeq = (h: Head) => Object.values(h.groups)[0]!.seq;
 const q = async <T>(shard: string, fn: string): Promise<T> => {
@@ -177,7 +178,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   resetPullHeads();
-  Object.assign(r2, { headGets: 0, objectGets: 0, failGets: false });
+  Object.assign(r2, { headGets: 0, objectGets: 0, failGets: false, onGet: null });
   replicasTest.waitMs = 10_000;
   delete replicasTest.beforePullApply;
   // Past every memo of an earlier test.
@@ -984,6 +985,91 @@ describe("targets pull under the test flag", () => {
       expect(p!.checkedAt).not.toBeNull();
       expect(await alarm(t)).toBe(p!.dueAt);
       c.close();
+    });
+  });
+
+  describe("a shard reset (`ctx.abort()`, as `ember restore` does) in the middle of its pull does not hold the others of its isolate", () => {
+    // A reset object runs no continuation, timer or `finally` any more: what it began and the others share stays as it
+    // was. Each row resets one shard in a step of its pull; another, whose request waits for its own check, gets the
+    // new rows. No bound by the wall clock: a check that never ends answers from the old copy after `waitMs`.
+    const NEVER = new Promise<never>(() => undefined);
+    /** A new shard whose object is there and has not pulled yet; `reset` ends it from inside whatever it runs. */
+    const victim = async () => {
+      const shard = target();
+      const state = await runInDurableObject(stub(shard), (_i: Shard, s) => s);
+      let gone = false;
+      const reset = (): Promise<never> => {
+        gone = true;
+        state.abort("reset by the test");
+        return NEVER;
+      };
+      const request = () => stub(shard).query(shard, "t:rates", {}, null).then(() => "answered", () => "reset");
+      return { shard, reset, request, gone: () => gone };
+    };
+    /** A write nobody pulled yet, published; the memo and the colo's entry are too old for the next check. */
+    const change = async () => {
+      const rate = Math.floor(fake % 1_000_000) + 7;
+      await write("t:setRate", { base: "EUR", rate });
+      await published();
+      resetPullHeads();
+      advance(STALENESS_MS + HEAD_TTL_MS);
+      return `EUR=${rate}`;
+    };
+    beforeEach(() => {
+      replicasTest.pullTimeouts = { head: 200, object: 200 };
+      resetPullHeads();
+    });
+    afterEach(() => {
+      delete replicasTest.pullTimeouts;
+      delete replicasTest.beforePullApply;
+      r2.onGet = null;
+      resetPullHeads();
+    });
+
+    it("while it reads the head", async () => {
+      const other = target();
+      await q(other, "t:rates");
+      const row = await change();
+      const x = await victim();
+      r2.onGet = (key) => (key === HEAD_KEY && !x.gone() ? x.reset() : Promise.resolve());
+      expect(await x.request()).toBe("reset");
+      expect(x.gone()).toBe(true);
+      expect(await q<string[]>(other, "t:rates")).toContain(row);
+      expect(await puller(other)).toMatchObject({ stats: { failures: 0 } });
+      expect(r2.headGets).toBe(3); // the first copy, the read that was lost, and one more
+      // And the shard that was reset, in its next object.
+      expect(await q<string[]>(x.shard, "t:rates")).toContain(row);
+    });
+
+    it("while it reads an object of a snapshot that others switch to", async () => {
+      const row = await change();
+      const x = await victim();
+      r2.onGet = (key) => (key !== HEAD_KEY && !x.gone() ? x.reset() : Promise.resolve());
+      expect(await x.request()).toBe("reset");
+      expect(x.gone()).toBe(true);
+      const others = [target(), target(), target()];
+      for (const rates of await Promise.all(others.map((t) => q<string[]>(t, "t:rates")))) expect(rates).toContain(row);
+      for (const t of others) expect(await puller(t)).toMatchObject({ stats: { failures: 0, switches: 1 } });
+    });
+
+    it("while it switches, for a shard that switches to another snapshot", async () => {
+      await change();
+      const orig = await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text();
+      const x = await victim();
+      replicasTest.beforePullApply = (shard) => (shard === x.shard && !x.gone() ? x.reset() : Promise.resolve());
+      expect(await x.request()).toBe("reset");
+      expect(x.gone()).toBe(true);
+      try {
+        const id = await runInDurableObject(gm(), (_i, s) => String(s.storage.sql.exec("SELECT _id FROM rates LIMIT 1").one()._id));
+        await publishRow(JSON.parse(orig) as Head, "after-reset", id, true);
+        advance(HEAD_TTL_MS);
+        const other = target();
+        expect(await q<string[]>(other, "t:rates")).toEqual(["NEW=0"]);
+        expect(await puller(other)).toMatchObject({ stats: { failures: 0, switches: 1 } });
+      } finally {
+        await env.EMBER_REPLICAS.put(HEAD_KEY, orig);
+        await env.EMBER_REPLICAS.delete("rep/v1/test/after-reset.ndjson.gz");
+      }
     });
   });
 

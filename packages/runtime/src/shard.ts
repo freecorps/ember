@@ -2730,7 +2730,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.pullerMemo =
       bucket && group
         ? new Puller({
-            heads: () => headSourceFor(bucket, t.pullBucket, () => this.replicasCache()),
+            heads: () => headSourceFor(bucket, t.pullBucket, () => this.replicasCache(), t.pullTimeouts),
             db: this.driver,
             group,
             apply: (pull) => new Promise((resolve) => this.enqueue({ fn: REPLICA_APPLY_FN, args: { source: REPLICATED_SOURCE, pull }, ctx: callerCtx(null, false), resolve, at: Date.now(), quiet: true })),
