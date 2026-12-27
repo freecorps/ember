@@ -32,6 +32,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-trigger-registry.test.ts": 27.2,
   "test/auth-todo-worker.test.ts": 27.2,
   "test/migrate-handed.test.ts": 27,
+  "test/migrate-trigger-queue.test.ts": 26,
   "test/migrate-run-shapes.test.ts": 25.4,
   "test/migrate-started-again.test.ts": 25.1,
   "test/migrate-states-beside.test.ts": 24.5,
