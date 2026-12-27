@@ -40,7 +40,8 @@ function claimsOf(token: string): { sid?: unknown; exp?: unknown; iat?: unknown 
 const statusOf = (error: unknown) => (error as { status?: unknown } | null | undefined)?.status;
 /** A token as it is held: `end` is when it ends on this device's clock, which may be wrong (`tokenEnd`, #819). */
 interface Held {
-  turn: number;
+  /** Which session it is of: `now.turn` and `signals`. */
+  turn: string;
   call: number;
   token: string;
   end: number | null;
@@ -49,7 +50,7 @@ const endOf = (token: string, last?: Held | undefined) => tokenEnd(claimsOf(toke
 /** The page's token may be from a while ago: with a clock that is not what its times say, nobody knows how much of it is left. */
 const ofPage = (token: string): Held | undefined => {
   const end = endOf(token);
-  return end === Number(claimsOf(token).exp) * 1000 ? { turn: 0, call: 0, token, end } : undefined;
+  return end === Number(claimsOf(token).exp) * 1000 ? { turn: "0 0", call: 0, token, end } : undefined;
 };
 
 /** What a token is made of, without the times that every use of the session moves. */
@@ -85,15 +86,11 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     const later = () => {
       if (tried.users) tried.timer ??= setTimeout(ask, Math.min(250 * 2 ** tried.n, 30_000));
     };
-    const ask = async () => {
+    const ask = () => {
       tried.timer = undefined;
       tried.n++;
-      try {
-        await refetch();
-      } catch {
-        /* `useSession` says it */
-      }
-      later();
+      // (`useSession` says how it went.)
+      Promise.resolve(refetch()).then(later, later);
     };
     tried.users++;
     later();
@@ -109,18 +106,15 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const doubt = useRef(false);
   const held = useRef(first?.held);
   const calls = useRef(0);
-  /** The last call of `/token` before a signal: what it says is of the session before it. */
-  const over = useRef(-1);
-  const asked = useRef<{ turn: number; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
+  /** How many there were: a token from before one, or asked for before it, is of the session before it. */
+  const signals = useRef(0);
+  const asked = useRef<{ turn: string; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
   useEffect(() => {
     const signal = authClient.$store?.atoms.$sessionSignal as { listen(listener: () => void): () => void } | undefined;
     return signal?.listen(() => {
       doubt.current = true;
       told.delete(authClient);
-      // (It stays for its times: `tokenEnd`.)
-      if (held.current) held.current = { ...held.current, turn: -1 };
-      over.current = calls.current;
-      asked.current = undefined;
+      signals.current++;
       setFirst(undefined);
     });
   }, [authClient]);
@@ -144,7 +138,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
 
   const fetchToken = useCallback(
     async ({ fresh = false }: { fresh?: boolean } = {}): Promise<string | null> => {
-      const mine = now.turn;
+      const mine = `${now.turn} ${signals.current}`;
       const ours = (token: string) => {
         const { sid } = claimsOf(token);
         return sid === undefined || now.sid === undefined || sid === now.sid;
@@ -166,7 +160,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
             throw new Error("auth: /token answered for another session");
           }
           // (Not over the answer of a later call.)
-          if (call > over.current && (!held.current || held.current.call < call)) held.current = { turn: mine, call, token: got, end: endOf(got, held.current) };
+          if (!held.current || held.current.call < call) held.current = { turn: mine, call, token: got, end: endOf(got, held.current) };
           return got;
         }
         const status = statusOf(error);
