@@ -3,7 +3,7 @@
 
 import { createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import type { SqlDriver, SqlRawResult, SqlResult, SqlRow, SqlValue } from "./driver.ts";
+import { Undos, type SqlDriver, type SqlRawResult, type SqlResult, type SqlRow, type SqlValue } from "./driver.ts";
 import { memoManifestHash } from "./schema.ts";
 
 export type NodeSqliteDriver = SqlDriver & {
@@ -36,6 +36,7 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
   const cache = new Map<string, StatementSync>();
   const rawCache = new Map<string, StatementSync>();
   let depth = 0;
+  const undos = new Undos();
   let sp = 0;
   const driver: NodeSqliteDriver = {
     db,
@@ -63,6 +64,7 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
       const name = `ember_sp_${sp++}`;
       db.exec(`SAVEPOINT ${name}`);
       depth++;
+      let undone = false;
       try {
         const out = fn();
         if (out && typeof (out as { then?: unknown }).then === "function") {
@@ -72,13 +74,16 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
         db.exec(`RELEASE ${name}`);
         return out;
       } catch (e) {
+        undone = true;
         db.exec(`ROLLBACK TO ${name}`);
         db.exec(`RELEASE ${name}`);
         throw e;
       } finally {
         depth--;
+        undos.ended(depth, undone);
       }
     },
+    ifRolledBack: (undo) => undos.add(depth, undo),
   };
   // Rows as arrays (`setReturnArrays`, Node >= 22.16), or the objects' values in column order on older Nodes. Not
   // enumerable: a test wrapping the driver (`{ ...driver, exec }`) sees every statement through its own `exec`; one

@@ -4,7 +4,7 @@
 
 import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
-import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
+import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
@@ -501,6 +501,12 @@ export interface Engine {
    * shard's storage format is newer than this runtime's (`migrate()` then throws `StorageFormatTooNew`).
    */
   storageBehind(): boolean;
+  /**
+   * Makes the tables and indexes of Ember's own (files, outbox) that this shard lacks, as one whose schema did not change since an
+   * older runtime does; whether there were any. `migrate()` does it too, but nothing else may wait for the first call of the
+   * engine: a file operation and the alarm's collector use them without one. One statement that reads no row when nothing is missing.
+   */
+  ensureTables(): boolean;
   /** Fills up to `limit` rows of a staged index (call until `done`). */
   backfillStep(limit?: number): BackfillProgress;
   /** Whether a db index of `table` is ready: not staged (being backfilled after a schema change, `IndexNotReady`). */
@@ -650,6 +656,16 @@ function ensureDdl(driver: SqlDriver, snap: BootSnapshot, ddl: readonly string[]
     if (drop === undefined || snap.lower.has(drop.toLowerCase())) driver.exec(sql);
   }
 }
+
+/** What Ember keeps beside the schema's tables. It follows the runtime, not the schema version: a shard whose schema did not change gets it too. */
+const OWN_DDL = [...FILES_DDL, ...OUTBOX_DDL];
+
+/** A row if anything that OWN_DDL makes is missing. (Not from `sqlite_master`, which reads a row per table and index of the shard.) */
+const LACKS_OWN_SQL = `SELECT 1 AS x WHERE ${OWN_DDL.flatMap((sql) => {
+  const name = IDEMPOTENT_DDL.exec(sql)?.[1];
+  // A table or an index: each has columns by one of the two.
+  return name === undefined ? [] : [`NOT EXISTS (SELECT 1 FROM ${/^\s*CREATE\s+TABLE/i.test(sql) ? "pragma_table_info" : "pragma_index_info"}(${lit(name)}))`];
+}).join(" OR ")}`;
 
 /** `readStorage` over the snapshot. */
 function storageFromSnapshot(snap: BootSnapshot, table: string): TableStorage {
@@ -996,17 +1012,14 @@ class EngineImpl implements Engine {
     // Before any write: a runtime rolled back under a newer one must not convert (and re-mark) the shard.
     const stored = snap.meta ? storageMarker(snap.meta.get("storage")) : undefined;
     if (storageAhead(stored)) throw storageTooNew(stored!);
-    ensureDdl(this.driver, snap, FILES_DDL);
-    // The outbox's own indexes follow the runtime, not the schema version: a shard whose schema did not change still
-    // gets them on its next wake (they are also in SYSTEM_DDL, which only a migration runs).
-    ensureDdl(this.driver, snap, OUTBOX_DDL);
+    ensureDdl(this.driver, snap, OWN_DDL);
     if (snap.meta) this.noticeOlder(snap.meta, snap.objects.has(BLOBS_KEPT));
     ensureDdl(this.driver, snap, this.privateSql?.ddl ?? []);
     const from = snap.meta?.get("version") ?? null;
     if (from === this.manifest.version && !(this.compact && !storageConverted(stored))) {
       // The common wake: nothing to change, everything read from the snapshot (and `_ember_indexes`, when present).
       const staged = snap.objects.has("_ember_indexes") ? this.driver.exec(`SELECT "tbl", "name", "kind", "cursor", "until" FROM "_ember_indexes" ORDER BY "tbl", "name"`).rows : [];
-      this.migrated = true;
+      this.nowMigrated();
       this.staged = new Map(staged.map((r) => [`${r.tbl}\u0000${r.name}`, { cursor: Number(r.cursor), until: Number(r.until) }] as const));
       for (const t of this.tables.values()) {
         t.storage = storageFromSnapshot(snap, t.name);
@@ -1028,7 +1041,7 @@ class EngineImpl implements Engine {
       const converted = this.compactNow();
       if (converted.length) report = { ...report, changed: true, compacted: converted };
     }
-    this.migrated = true;
+    this.nowMigrated();
     this.refreshStaged();
     this.refreshStorage();
     this.refreshForeign();
@@ -1109,6 +1122,21 @@ class EngineImpl implements Engine {
         (r) => [`${r.tbl}\u0000${r.name}`, { cursor: Number(r.cursor), until: Number(r.until) }] as const,
       ),
     );
+  }
+
+  /**
+   * `migrated` follows the transaction it was set in: the first call of the engine may be inside one of its caller's (a job, a due
+   * batch, an import's call), and if that rolls back, so do the tables that `migrate()` made. The next call migrates again.
+   */
+  private nowMigrated() {
+    this.migrated = true;
+    this.driver.ifRolledBack?.(() => (this.migrated = false));
+  }
+
+  ensureTables(): boolean {
+    if (!this.driver.exec(LACKS_OWN_SQL).rows.length) return false;
+    this.driver.transaction(() => ensureDdl(this.driver, readBootSnapshot(this.driver), OWN_DDL));
+    return true;
   }
 
   private ensureMigrated() {

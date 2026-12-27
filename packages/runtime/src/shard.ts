@@ -1752,8 +1752,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.setMeta(ACCEPT_TRIAL, TRIAL_RUNNING);
       await this.ctx.storage.sync();
     }
-    // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; its newer indexes come with the engine's
-    // migrate, which checks FILES_DDL against sqlite_master): no DDL on such a wake.
+    // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; what is newer of it comes from `ensureTables`,
+    // below): no DDL on such a wake.
     const upgrade = !cached && storedRt !== String(RUNTIME_SCHEMA);
     const deploy = deployId !== null && deployMark !== undefined ? { id: deployId, mark: deployMark, inbox: deployInbox } : null;
     // One transaction (docs/design/partial-writes.md §2): an upgrade cut between its `DROP TABLE _jobs` and the rename
@@ -1867,6 +1867,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           console.error(`ember: migration to ${schemaVersion.slice(0, 12)} refused`, err.message);
         }
       }
+      // The same schema, and an older runtime: what is Ember's own is made here, before the alarm or a file operation needs it.
+      if (!migrated && !this.refused) this.engine.ensureTables();
       // Only once it is durable: were the commit refused (turn-guard.ts) in an isolate that lives on, the next boot would
       // skip the migration.
       if (!this.refused) void this.ctx.storage.sync().then(() => verifiedInIsolate.set(idKey, schemaVersion), () => undefined);
