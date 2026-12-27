@@ -105,8 +105,8 @@ export class InnerDb {
     return this.readers;
   }
   /** Such helpers of a file, whose `ctx` is typed `TriggerCtx`, and where each names it. */
-  readersIn(sf: ts.SourceFile): Array<{ param: ts.ParameterDeclaration; at: readonly Name[] }> {
-    return [...this.all()].flatMap(([fn, at]) => (fn.getSourceFile() === sf ? [{ param: paramsOf(fn)[at]!, at: this.scan(fn, at).at }] : []));
+  readersIn(sf: ts.SourceFile): Array<{ param: ts.ParameterDeclaration; index: number; at: readonly Name[] }> {
+    return [...this.all()].flatMap(([fn, at]) => (fn.getSourceFile() === sf ? [{ param: paramsOf(fn)[at]!, index: at, at: this.scan(fn, at).at }] : []));
   }
   // ------------------------------------------------------------------------------------ the helpers with the `ctx`
 
@@ -209,6 +209,7 @@ export class InnerDb {
     };
     const uses = ts.isIdentifier(p.name) ? a.references.of(p) : [];
     if (ts.isObjectBindingPattern(p.name)) pattern(p.name);
+    else if (a.reassigned(p)) out.lost = p;
     for (const r of uses) {
       if (r === p.name || inType(r)) continue;
       const x = outer(r);

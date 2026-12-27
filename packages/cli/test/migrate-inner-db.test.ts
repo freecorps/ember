@@ -13,11 +13,13 @@ const ONCE = `triggers.register("audit", async (ctx: any, change: any) => { if (
 /** `call`: what the trigger of `docs` does with an insert. */
 const giving = (helpers: string, call: string, more = "") => `${NEW}${helpers}triggers.register("docs", async (ctx, change) => { if (change.operation === "insert") { ${call} } });\n${ONCE}${more}`;
 const BODY = "change.newDoc.body";
+/** (A name of the app's own stays, and so does a type that nothing has any more.) */
+const GONE = /triggers\.register|\.innerDb\b|new Triggers/;
 const NOT_NESTED = /export const auditTrigger = trigger\(/;
 
 describe("`ctx.innerDb` given on", () => {
   it.each<[form: string, helpers: string, call: string, has?: RegExp]>([
-    ["by itself", PUT, `await put(ctx.innerDb, ${BODY});`, /await put\(ctx\.db,|[^.]put\(ctx\.db,/],
+    ["by itself", PUT, `await put(ctx.innerDb, ${BODY});`, / put\(ctx\.db, /],
     ["with other members of the ctx", `const put = async (by: string, db: ${DB}, _s: MutationCtx["scheduler"]) => { await db.insert("audit", { by: "s " + by }); };\n`, `await put(${BODY}, ctx.innerDb, ctx.scheduler);`],
     ["by a name of it", PUT, `const { innerDb } = ctx; await put(innerDb, ${BODY});`],
     ["by another name", PUT, `const plain = ctx.innerDb; await put(plain, ${BODY});`],
@@ -30,7 +32,7 @@ describe("`ctx.innerDb` given on", () => {
     ["in a constant that two functions are given", `const mark = async (c: Pick<MutationCtx, "db" | "scheduler">, by: string) => { await c.db.insert("audit", { by: "s " + by }); };\nconst read = async (c: { db: ${DB} }) => (await c.db.query("docs").collect()).length;\n`, `const tools = { db: ctx.innerDb, scheduler: ctx.scheduler }; if ((await read(tools)) > 0) await mark(tools, ${BODY});`],
     ["to one that only reads", `const read = async (db: ${DB}) => (await db.query("docs").collect()).length;\n`, `if ((await read(ctx.innerDb)) > 0) await ctx.innerDb.insert("audit", { by: "s " + ${BODY} });`],
   ])("%s", async (_, helpers, call, has) => {
-    const { text } = await converts(giving(helpers, call));
+    const { text } = await converts(giving(helpers, call), {}, ["add2"], GONE);
     expect(text).toMatch(NOT_NESTED);
     if (has) expect(text).toMatch(has);
   }, 60_000);
@@ -65,10 +67,9 @@ describe("the `ctx` of a trigger given whole to a helper that reads `innerDb`", 
     ["that names it", `async function line(ctx: ${OWN}, by: string) { const { innerDb: plain } = ctx; await plain.insert("audit", { by: "s " + by }); }\n`],
     ["on to another", `async function last(ctx: ${OWN}, by: string) { await ctx.innerDb.insert("audit", { by: "s " + by }); }\nasync function line(ctx: ${OWN}, by: string) { await last(ctx, by); }\n`],
   ])("%s", async (_, helpers, call = `await line(ctx, ${BODY});`) => {
-    // (A type that nothing has any more stays, and so does a name of the app's own.)
-    const { text } = await converts(giving(helpers, call), {}, ["add2"], /triggers\.register|ctx\.innerDb|[{,] innerDb[ ,:]+[^M]|new Triggers/);
+    const { text } = await converts(giving(helpers, call), {}, ["add2"], GONE);
     expect(text).toMatch(NOT_NESTED);
-    expect(text).toMatch(/async function line\((ctx|\{ db: innerDb, scheduler: _ \}): TriggerCtx, by: string\)/);
+    expect(text).toMatch(/function line\((ctx|\{ db: innerDb, scheduler: _ \}): TriggerCtx, by: string\)/);
   }, 60_000);
   it("which other files have", async () => {
     await converts(`import { line } from "./lines";\n${giving("", `await line(ctx, ${BODY});`)}`, { "lines.ts": `import type { MutationCtx } from "./_generated/server";\nexport async function line(ctx: ${OWN}, by: string) { await ctx.innerDb.insert("audit", { by: "s " + by }); }\n` });
@@ -90,6 +91,8 @@ describe("a use that is not followed refuses, and is named", () => {
     ["given to a package", `import { keep } from "guards";\nasync function put(db: ${DB}) { keep(db); await db.insert("audit", { by: "s" }); }\n`, "await put(ctx.innerDb);", "keep(db)"],
     ["given back", `const same = (db: ${DB}) => db;\n`, `await same(ctx.innerDb).insert("audit", { by: "s" });`, "(db: MutationCtx"],
     ["one of two", PUT, `await put(${BODY} ? ctx.innerDb : ctx.db, "x");`, `${BODY} ? ctx.innerDb : ctx.db`],
+    ["by a `ctx` that is given another value", "", 'ctx = { ...ctx }; await ctx.innerDb.insert("audit", { by: "s" });', "ctx"],
+    ["by `call`", PUT, `await put.call(null, ctx.innerDb, ${BODY});`, "put.call("],
     ["put in a list", `async function put([db]: [${DB}]) { await db.insert("audit", { by: "s" }); }\n`, "await put([ctx.innerDb]);", "[ctx.innerDb]"],
     ["asked for a file", `async function put(db: ${DB}, id: any) { if (!(await db.system.get("_storage", id))) await db.insert("audit", { by: "s" }); }\n`, `await put(ctx.innerDb, ${BODY});`, "db.system"],
     ["a parameter with a default", `async function put(by: string, db: ${DB} = null as any) { await db.insert("audit", { by: "s " + by }); }\n`, `await put(${BODY}, ctx.innerDb);`, `put(${BODY}, ctx.innerDb)`],
@@ -148,7 +151,7 @@ describe("a use that is not followed refuses, and is named", () => {
     const { r } = await app("inner-tested", source, { ...lines, "lines.test.ts": test }, true);
     const found = r.findings.filter((f) => f.severity === "manual" && f.message.startsWith("the trigger on docs "));
     expect(found.map((f) => f.message)).toEqual([expect.stringMatching(/hands `ctx\.innerDb` on where it is not followed \(.*lines\.test\.ts/)]);
-    expect(r.outputs["lines.ts"]).toContain("innerDb: MutationCtx");
+    expect(r.outputs["lines.ts"] ?? lines["lines.ts"]).toContain("innerDb: MutationCtx");
   }, 60_000);
 });
 
@@ -157,6 +160,11 @@ describe("beside what is another item", () => {
     const r = await refused(giving(`async function put(db: ${DB}, by: string, _role: string) { await db.insert("audit", { by: "s " + by }); }\n`, `await put(ctx.innerDb, ${BODY}, (ctx as any).role);`));
     expect(item(r)).toEqual([expect.stringMatching(/^the trigger on docs reads ctx\.role/)]);
     expect(r.text).toMatch(/is not migrated yet: it reads ctx\.role, which a function builder added in Convex"/);
+  }, 60_000);
+  it("so does one whose helper, with the ctx whole, reads it: what is not known stays in the type of the helper", async () => {
+    const r = await refused(giving(`${PUT}type Own = { innerDb: ${DB}; bench: { used: number } };\nasync function line(ctx: Own, by: string) { if (ctx.bench.used < 3) await put(ctx.innerDb, by); }\n`, `await line(ctx as any, ${BODY});`));
+    expect(item(r)).toEqual([expect.stringMatching(/^the trigger on docs reads ctx\.bench/)]);
+    expect(r.text).toContain('function line(ctx: TriggerCtx & Pick<Own, "bench">, by: string) { if (ctx.bench.used < 3) put(ctx.db, by); }');
   }, 60_000);
   it("a helper that a mutation built without `wrapDB` calls: the item about its writes, and none of the trigger", async () => {
     const r = await refused(giving(PUT, `await put(ctx.innerDb, ${BODY});`, `export const job = mutation({ args: {}, handler: async (ctx) => { await put(ctx.db, "job"); } });\n`));

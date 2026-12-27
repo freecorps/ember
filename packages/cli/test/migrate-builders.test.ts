@@ -335,7 +335,8 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
       }),
     ),
     innerGiven: { source: `const triggers = new Triggers<any>();\nconst first = async (db: any) => (await db.query("docs").first()).body;\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity()) || !(await first(ctx.innerDb))) throw new Error("denied"); });`, stops: /not every trigger/ },
-    innerInHelper: { source: `const triggers = new Triggers<any>();\nconst note = async (ctx: any) => { await ctx.innerDb.insert("audit", { by: "inner" }); };\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await note(ctx); });`, stops: /not every trigger|a trigger reads/ },
+    // Its helper has the `ctx` whole: the write is the trigger's own, through `innerDb`.
+    innerInHelper: { source: `const triggers = new Triggers<any>();\nconst note = async (ctx: any) => { await ctx.innerDb.insert("audit", { by: "inner" }); };\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await note(ctx); });`, has: `}, { nested: false });` },
     ownClass: { source: `class Triggers { wrapDB = (ctx: any) => ({ ...ctx, db: secured(ctx) }); }\nconst triggers = new Triggers();`, stops: /not every trigger/ },
   };
   it.each(Object.entries(TRIGGERS))("a builder over triggers: %s", async (name, { source, stops, has, item }) => {

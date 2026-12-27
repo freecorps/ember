@@ -1234,10 +1234,13 @@ export class FileRewriter {
 
   /** The helpers that are given the `ctx` of a trigger, by triggers alone, and read `innerDb` on it. */
   private triggerHelpers(): void {
-    for (const { param, at } of this.a.innerDb.readersIn(this.sf)) {
+    for (const { param, index, at } of this.a.innerDb.readersIn(this.sf)) {
       this.nameDb(at);
       if (!param.type) continue;
-      this.e.replace(param.type.getStart(this.sf), param.type.end, "TriggerCtx");
+      // (What a builder added, and Ember has nothing for, stays in the type: its triggers refuse, and say so.)
+      const has = this.a.checker.getTypeFromTypeNode(param.type);
+      const left = triggerReads(this.a, param.parent as FnNode, index).filter((x) => x !== "ctx" && !appStates(this.a).states.some((s) => s.key === x) && this.a.checker.getPropertyOfType(has, x));
+      this.e.replace(param.type.getStart(this.sf), param.type.end, left.length ? `TriggerCtx & Pick<${param.type.getText(this.sf)}, ${left.map((x) => JSON.stringify(x)).join(" | ")}>` : "TriggerCtx");
       this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
     }
   }

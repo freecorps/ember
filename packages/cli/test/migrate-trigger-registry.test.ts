@@ -108,7 +108,7 @@ describe("`innerDb` handed on in an object", () => {
     ["taken out of it", `async function note(c: ${PICK}, by: string): Promise<void> { const { db } = c; if (await db.query("docs").first()) await db.insert("audit", { by: "s " + by }); }`],
     ["on to another function", `const put = async (by: string, c: ${PICK}) => { await c.db.insert("audit", { by }); };\nconst note = async (c: ${PICK}, by: string) => { await put("s " + by, c); };`],
     ["to one that calls itself", `const note = async (c: ${PICK}, by: string): Promise<void> => { if (by.length < 5) return await note(c, by + "+"); await c.db.insert("audit", { by: "s " + by }); };`],
-    ["with the change beside it", `const note = async (c: any, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, `{ db: ctx.innerDb, change }`],
+    ["with the change beside it", `const note = async (c: { db: MutationCtx["db"]; change: unknown }, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, `{ db: ctx.innerDb, change }`],
     ["and the function gives the database on", `const put = async (db: MutationCtx["db"], by: string) => { await db.insert("audit", { by }); };\nconst note = async (c: ${PICK}, by: string) => { await put(c.db, "s " + by); };`],
     ["alone in it", `const note = async (c: { db: MutationCtx["db"] }, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, "{ db: ctx.innerDb }"],
   ])("%s", async (_, note, obj) => {
