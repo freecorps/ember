@@ -835,7 +835,7 @@ export class FileRewriter {
     const made = new Map<ts.Statement, string[]>();
     for (const s of states) {
       if (here(s.at) && !s.of) {
-        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.key)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
+        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.label)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
         made.set(s.at, [...(made.get(s.at) ?? []), text]);
         this.count("a value kept for triggers → defineTxnState");
       }

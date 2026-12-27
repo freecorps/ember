@@ -40,8 +40,10 @@ import { appStates, constantOf, ctxReads, freshName, isAssigned, isCtxMember, is
 
 export interface State {
   key: string;
-  /** The constant it becomes, or that of the object it is in. */
+  /** The constant it becomes, or that of the object it is in (`nameStates`, once all of the app's are known). */
   name: string;
+  /** What `defineTxnState` calls it: its key. */
+  label: string;
   /** Its declaration goes before this statement. */
   at: ts.Statement;
   create: string;
@@ -54,7 +56,7 @@ export interface State {
 /** `const runs = createRuns()`, and the `onSuccess` that writes it out: `defineTxnState("runs", { create, flush, keep: true })`. */
 export interface Kept {
   name: string;
-  /** The app's own name for it, `runs`. */
+  /** What `defineTxnState` calls it: the app's own name for it, `runs`. */
   label: string;
   at: ts.Statement;
   /** The function they are in. */
@@ -108,6 +110,7 @@ const WHY = {
   hook: "`onSuccess` is not a function without parameters that is written in what `input` returns: what it does becomes the flush, which has the `ctx` and the object, and neither the `args` nor the `result`",
   local: (name: string) => `\`onSuccess\` uses \`${name}\` of \`input\`: what it does becomes the flush, which has the \`ctx\` that \`wrapDB\` made and the object, and nothing else that is made there`,
   raw: (name: string) => `\`onSuccess\` uses \`${name}\`, the \`ctx\` that \`input\` was given: it has none of the values, and its writes run no trigger, as every write does in Ember. Use the one that \`wrapDB\` made`,
+  type: (key: string, type: string) => `the type written for \`${key}\` in \`input\` (\`${type}\`) uses a name of that function, and what makes it moves out of it: write that type at the top level of the module`,
   changed: (key: string, what: string, where: string) => `\`${what}\` (${where}) may put another value in \`${key}\`: \`ctx\` has the one from before, and in Ember both are the same object`,
   reads: (what: string, field: string) => `\`${what}\` reads ${field} of its \`ctx\`, which Convex does not give it and a builder may: a flush has the \`ctx\` of every mutation`,
   use: (what: string, where: string) => `\`${what}\` (${where}) uses a \`ctx\` that has it in a way that is neither a read that can be rewritten, nor another member's name, nor an argument of functions that are followed`,
@@ -160,8 +163,8 @@ const fnsAt = (a: Analysis, callee: ts.Expression): readonly FnNode[] => {
 
 // ------------------------------------------------------------------------------------------------ what makes them
 
-/** Whether an expression means the same at the top level of its module. */
-function hoists(a: Analysis, e: ts.Expression): boolean {
+/** Whether an expression, with the types written in it, or a type means the same at the top level of its module. */
+function hoists(a: Analysis, e: ts.Expression | ts.TypeNode): boolean {
   let ok = true;
   const visit = (n: ts.Node): void => {
     if (n.kind === ts.SyntaxKind.ThisKeyword || ts.isAwaitExpression(n) || (isFnNode(n) && isAsync(n))) ok = false;
@@ -430,10 +433,16 @@ class Maker {
     return undefined;
   }
 
+  /** Whether a type that is written there, of the constant or in a cast, uses a name of `input`'s own. */
+  private isTypedWithin(key: string, e: ts.Expression, type: ts.TypeNode | undefined): boolean {
+    const own = type && !hoists(this.a, type) ? type : hoists(this.a, e) ? undefined : e;
+    if (own) this.fail(WHY.type(key, norm(own, 40)));
+    return !!own;
+  }
   /** A key and what makes its value, as `input` writes it. */
   private make(key: string, e: ts.Expression, type?: ts.TypeNode): void {
-    // (One of its types may be a name of the function's own.)
-    if (this.made.has(key) || !isFresh(this.a, e) || !hoists(this.a, e)) return void this.fail(WHY.create(key));
+    if (this.made.has(key) || !isFresh(this.a, e) || !hoists(this.a, skipOuter(e))) return void this.fail(WHY.create(key));
+    if (this.isTypedWithin(key, e, type)) return;
     const body = ts.isObjectLiteralExpression(skipOuter(e)) ? `(${e.getText()})` : e.getText();
     this.made.set(key, { create: `()${type ? `: ${type.getText()}` : ""} => ${body}`, at: statementOf(e) });
   }
@@ -497,6 +506,7 @@ class Maker {
     if (own(all.keys)) return;
     if (this.whole) return void this.fail(WHY.mixed(all.keys[0]!));
     if (all.why || !hoists(this.a, from)) return void this.fail(all.why ?? WHY.create(all.keys[0]!));
+    if (this.isTypedWithin(ts.isIdentifier(x) ? x.text : all.keys[0]!, made!, (d as ts.VariableDeclaration | undefined)?.type)) return;
     this.whole = { spread: p, made: made!, keys: all.keys, ...(d ? { d: d as ts.VariableDeclaration } : {}), ...(all.literal ? { literal: all.literal } : {}) };
     if (d) this.hold(d as ts.VariableDeclaration, all.keys[0]!);
   }
@@ -805,7 +815,7 @@ function readEach(a: Analysis, m: Maker, of: Answer, registry: ts.VariableDeclar
     const i = m.order.findIndex((x) => x.key === key);
     const flushed = m.order[i];
     if (flushed && flushed.at.getSourceFile() !== made.at.getSourceFile()) return { why: WHY.files(key) };
-    states.push({ key, name: "", at: made.at, create: made.create, ...(flushed ? { flush: flushText(a, flushed), ...(m.order.length > 1 ? { order: i + 1 } : {}) } : {}) });
+    states.push({ key, name: "", label: key, at: made.at, create: made.create, ...(flushed ? { flush: flushText(a, flushed), ...(m.order.length > 1 ? { order: i + 1 } : {}) } : {}) });
   }
   return { states, gone: m.gone, moved: new Set(), flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires && registry! })), whole: isWhole(a, of, m.gone), tests: [] };
 }
@@ -851,7 +861,7 @@ function readObject(a: Analysis, m: Maker, whole: Whole, of: Answer): Result {
   const label = d ? d.name.getText() : ts.isCallExpression(made) ? made.expression.getText() : "kept";
   const names = body && used.has(d!) ? [used.has(wrapped!) ? of.wrapped!.text : freshName(a, "ctx", [body], [d!.name.getText()]), d!.name.getText()] : used.size ? [of.wrapped!.text] : [];
   const kept: Kept = { name: "", label, at, input, made: whole.made, ...(d?.type ? { type: d.type } : {}), ...(body ? { flush: { body, names } } : {}) };
-  return { states: keys.map((key) => ({ key, name: "", at, create: "", of: kept })), gone: new Set(), moved, object: whole, flushes: [], whole: isWhole(a, of, moved), tests: [] };
+  return { states: keys.map((key) => ({ key, name: "", label, at, create: "", of: kept })), gone: new Set(), moved, object: whole, flushes: [], whole: isWhole(a, of, moved), tests: [] };
 }
 /** Whether `input` does nothing but make them and answer. */
 function isOnly(fn: FnNode, gone: ReadonlySet<ts.Node>, answer: ts.Expression): boolean {
@@ -881,7 +891,6 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
     const given = givenTo(fn);
     const reads = new Set<ts.Node>();
     const { gone, moved } = out;
-    const names = new Map<Kept, string>();
     for (const s of out.states) {
       const r = readsOf(a, s.key, new Set([...gone, ...[...moved].filter((n) => ts.isSpreadAssignment(n) || ts.isStatement(n))]), fn, given, out.object);
       if ("why" in r) {
@@ -890,8 +899,6 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
       }
       k.reads.set(s.key, r);
       for (const x of r.reads) reads.add(x);
-      if (s.of) s.of.name ||= nameFor(a, s.of.label);
-      s.name = s.of?.name ?? nameFor(a, s.key);
     }
     const tests: ForTests[] = [];
     const apart = out === all ? usedApart(a, fn, (u) => {
@@ -1029,13 +1036,26 @@ function argumentsOf(a: Analysis, param: ts.ParameterDeclaration): ts.Expression
 /** Where the app reads `ctx.<key>`. */
 export const readsOfState = (a: Analysis, key: string): StateReads => known.get(a)?.reads.get(key) ?? { reads: [], types: new Set() };
 
-/** `touchedState`: a name of nothing else in the app's files that use it. */
-function nameFor(a: Analysis, of: string): string {
-  const base = `${of.replace(/[^A-Za-z0-9_$]/g, "_").replace(/^(\d)/, "_$1")}State`;
-  const taken = (name: string) => a.program.getSourceFiles().some((sf) => a.files.has(sf.fileName) && new RegExp(`(^|[^\\w$])${name.replace(/\$/g, "\\$")}($|[^\\w$])`).test(sf.text));
-  let name = base;
-  for (let i = 2; taken(name); i++) name = `${base}${i}`;
-  return name;
+/**
+ * The names of all of them, each given once: that of the constant (`touchedState`, which no file of the app has), and what `defineTxnState` calls it, for an app has no two of one name. In
+ * the order of the files' paths and of what is written in them.
+ */
+export function nameStates(a: Analysis, states: readonly State[]): void {
+  const given = new Set<string>();
+  const give = (base: string, isTaken = (_: string): boolean => false): string => {
+    let name = base;
+    for (let i = 2; given.has(name) || isTaken(name); i++) name = `${base}${i}`;
+    given.add(name);
+    return name;
+  };
+  const inText = (name: string) => a.program.getSourceFiles().some((sf) => a.files.has(sf.fileName) && new RegExp(`(^|[^\\w$])${name.replace(/\$/g, "\\$")}($|[^\\w$])`).test(sf.text));
+  const constant = (of: string) => give(`${of.replace(/[^A-Za-z0-9_$]/g, "_").replace(/^(\d)/, "_$1")}State`, inText);
+  const [file, pos] = [(s: State) => a.rel(s.at.getSourceFile().fileName), (s: State) => (s.of?.made ?? s.at).pos];
+  for (const s of [...states].sort((x, y) => (file(x) === file(y) ? pos(x) - pos(y) : file(x) < file(y) ? -1 : 1))) {
+    if (!s.of) [s.label, s.name] = [give(s.key), constant(s.key)];
+    else if (!s.of.name) [s.of.label, s.of.name] = [give(s.of.label), constant(s.of.label)];
+    s.name = s.of?.name ?? s.name;
+  }
 }
 
 /**

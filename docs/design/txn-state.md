@@ -312,7 +312,8 @@ list of what is accepted, and anything else refuses.
   that every call of its function gives one; when a call gives it something else too, it refuses. An assignment, `const { touched } = ctx`, `const { ...rest } = ctx` and then
   `rest.touched`, `ctx["touched"]`, or one whose object may be that `ctx` and is not known to be, refuses. By its type it may be when that asks for nothing
   the `ctx` does not have (`{ touched?: Set<string> }`), in any file that the app's functions import: a type is only ever a reason to refuse. An object of the app that a helper
-  may take for the `ctx` (`note({ touched: new Set() } as LoanCtx)`) refuses too. A helper's `ctx` loses it from its type: `Omit<LoanCtx, "touched">`.
+  may take for the `ctx` (`note({ touched: new Set() } as LoanCtx)`) refuses too. The type of such a `ctx` loses it wherever the app
+  writes one (a parameter, also in the type of a function, a constraint, a variable, a member, what a function returns): `Omit<LoanCtx, "touched">`. A function type whose calls give it that `ctx` and something else refuses.
 - **A `ctx` that has it is in sight wherever it goes**, whatever any type says of it. The `ctx` of each function built with it, of the builders over it, of the triggers and of the
   flushes is followed, through other names, spreads, objects, lists and what functions return; a name that may be one of several is all of them. A use is one of those reads,
   another member's name, or an argument of functions that are all known and followed. `k in ctx`, `for (k in ctx)`, `Object.keys(ctx)`, `Reflect.get`, `ctx[k]`,
@@ -373,6 +374,8 @@ export const runsState = defineTxnState("runs", {
 // ctx.search → ctx.txn.get(runsState).search; the builder: mutation.use((ctx) => { ctx.txn.get(runsState); })
 ```
 
+The slot has the app's own name for the object. Where two builders use the same one, each with values of its own, the second (by the paths of the files, then as they are written) is `runs2`.
+
 `create` is what made the object, and `flush` is the body of `onSuccess`, moved as it is written: the loop, the order, the counts and the check after them are the app's own code on the app's own
 object, so nothing of them is read, and a form that nobody thought of is no difference. `keep: true` is what makes it the same as in Convex. One slot for each value is not: an accumulator is also a
 cache, which its own flush and a later one read through the `ctx`. Per value, the first of these reads would start a new round (an empty cache beside the real one), and the second would throw
@@ -383,11 +386,13 @@ What must hold:
 - **The keys are known, and so is what makes the values.** The object is a literal, or `Object.fromEntries(Object.keys(RECORD).map((key) => [key, RECORD[key].create()]))` (`Object.entries` too), there or in a
   function whose whole body is a `return` of that, over a literal of the module that nothing changes (`Object.freeze({ ... })` is read too). A spread, a computed or a repeated key refuses, since a trigger could then read a key that
   is not seen. Each value is made as above. The object is spread in the literal given to `wrapDB`, and has every value that the triggers read.
+- **The types written with them in `input` mean the same at the top level of the module.** A type declared in `input`, or a type parameter of it, refuses: the state is made outside it.
 - **`onSuccess` is written in `input`, takes no parameters**, and uses the `ctx` that `wrapDB` made, the object, and names of the module. `args`, `result` and any other value of `input` refuse. So does the `ctx` that `input` was given: it
   has none of the values, and what is written through it fires no trigger in Convex and does in Ember.
 - **Nothing puts another value under a key of the object** (`runs.search = new Set()`): `ctx` has the one from before in Convex, and in Ember both are the same object.
 - **It becomes synchronous.** All that it calls does, `accumulators[key].flush(ctx, runs[key])` over a record included, and what each does with its `ctx` is followed as in any builder: the tables it
-  writes to, the `ctx` it hands on (also `ctx.db` or `ctx.scheduler` by itself). A `Promise.all` in it refuses. It reads no field of its `ctx` but these values, and none by a key that is worked out (`ctx[key]`).
+  writes to, the `ctx` it hands on (also `ctx.db` or `ctx.scheduler` by itself). A `Promise.all` in it refuses. A function that is given that `ctx` may read these values of it (`ctx.search`), and no other
+  field that a builder added, nor any by a key that is worked out (`ctx[key]`). `onSuccess` itself has them in the object: `wrapped.search` written there refuses, where `runs.search` does not.
 
 A slot that nothing used before the flush of a later `order` asks for it throws `TxnStateFlushed`, with `keep` too. The builder asks for this one at the start, so that is only so for a mutation built without the builder.
 

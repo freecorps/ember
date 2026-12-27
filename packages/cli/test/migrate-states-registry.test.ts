@@ -1,12 +1,13 @@
 // The values that a builder keeps for its triggers in one object, made and flushed by loops over the keys of a record (#240): the object becomes
 // one state that is kept until the mutation ends, and `onSuccess` its flush, as it is written. Each app runs as it was written, under the real
 // convex-helpers, and converted, in Ember's engine.
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { app, compare, HEAD, type App } from "./migrate-app.ts";
 import { typeErrors } from "./migrate-registry-app.ts";
-import { ADD, check, NEW, reasons, type Case } from "./migrate-states-app.ts";
+import { ADD, check, input, lend, NEW, reasons, type Case } from "./migrate-states-app.ts";
 
 type Part = "loan" | "shelf" | "keys" | "runs" | "after" | "settle" | "book" | "more" | "trigger" | "wrap" | "made" | "given" | "hook" | "tests" | "flushed" | "loop" | "extra";
 /** Loans and shelves: what a mutation changed of them is written out at its end, in the order of `ACCUMULATORS`. */
@@ -334,7 +335,47 @@ const TYPED: Record<string, string> = {
   cast: IN("function add(ctx: LibraryCtx, body: string) { ctx.loanRun.bodies.add(body); ctx.loanRun.count++; }", "add(ctx as LibraryCtx, 'own');"),
   read: HELP("type Own = LibraryCtx[\"loanRun\"];\nfunction add(ctx: LibraryCtx, body: string) { const own: Own = ctx.loanRun; own.bodies.add(body); own.count++; }"),
 };
+/** A builder with a `Triggers` of its own, whose object is `runs` too, and what is built with it. */
+const OWN = (builder: string, table: string, field: string, key: string) => {
+  // (`triggers` is there already.)
+  const [type, own] = [`${builder}Runs`, builder === "lend" ? "triggers" : `${builder}Triggers`];
+  return `
+${own === "triggers" ? "" : `const ${own} = new Triggers<any, any>();`}
+interface ${type} { ${key}: Set<string> }
+const ${builder}Create = (): ${type} => ({ ${key}: new Set() });
+async function ${builder}Flush(ctx: MutationCtx, runs: ${type}) { const book = await ctx.db.query("docs").first(); if (!book || runs.${key}.size > 1) throw new Error("denied"); }
+${own}.register("${table}", async (ctx: MutationCtx & ${type}, change: any) => { if (change.newDoc && change.newDoc.${field} !== "secret") ctx.${key}.add(change.newDoc.${field}); });
+export const ${builder} = customMutation(mutation, { args: {}, input: async (ctx) => { const runs = ${builder}Create(); const wrapped = ${own}.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await ${builder}Flush(wrapped, runs); } }; } });
+`;
+};
+const LOANS = OWN("lend", "docs", "body", "loans");
+const SHELVES = OWN("shelve", "audit", "by", "shelves");
+const BUILT = (["lend", "shelve"] as const).map((b) => {
+  const row = (n: number) => (b === "lend" ? `await ctx.db.insert("docs", { body: "l${n}" });` : `await ctx.db.insert("audit", { by: "s${n}" });`);
+  const fn = (name: string, rows: string) => `export const ${name} = ${b}({ args: { id: v.id("docs") }, handler: async (ctx) => { ${rows} return [...ctx.${b === "lend" ? "loans" : "shelves"}]; } });\n`;
+  return fn(`${b}Fn`, row(1)) + fn(`${b}Two`, row(1) + row(2));
+}).join("");
+/** Another file with one of them. */
+const APART = (of: string) => `${HEAD}${of}`;
+/** Where each is, and what names the two get: in the order of their files, and then as they are written. */
+const TWO: Record<string, { source: string; files?: Record<string, string>; names: Record<string, string> }> = {
+  "in one file": { source: LOANS + SHELVES + BUILT, names: { lend: "runs", shelve: "runs2" } },
+  "in one file, that has the name of the constant": { source: `export const runsState = 1;\n${LOANS}${SHELVES}${BUILT}`, names: { lend: "runs/runsState2", shelve: "runs2/runsState3" } },
+  "in two files": { source: `import { shelve } from "./shelves";\n${LOANS}${BUILT}`, files: { "shelves.ts": APART(SHELVES) }, names: { lend: "runs", shelve: "runs2" } },
+  "in two files, the other one first": { source: `import { shelve } from "./archive";\n${LOANS}${BUILT}`, files: { "archive.ts": APART(SHELVES) }, names: { lend: "runs2", shelve: "runs" } },
+};
+const WITHIN = /the type written for `(runs|touched)` in `input` \(`[^`]+`\) uses a name of that function/;
+
 const STOPS: Record<string, Case> = {
+  "a type of `input`'s own, of the constant": { source: LIBRARY({ made: "type Own = Runs; const runs: Own = createRuns();" }), stops: WITHIN },
+  "a type of `input`'s own, in a cast": { source: LIBRARY({ made: "type Own = Runs; const runs = createRuns() as Own;" }), stops: WITHIN },
+  "a type parameter of `input`": { source: LIBRARY({ tests: "", wrap: "function wrap<C extends MutationCtx, R extends Runs = Runs>(ctx: C) { const runs: R = createRuns() as R; const wrapped = triggers.wrapDB({ ...ctx, ...runs }); return { ctx: wrapped, args: {}, onSuccess: async () => { await writeAll(ACCUMULATORS, wrapped, runs); } }; }" }), stops: WITHIN },
+  "a type of `input`'s own, of one value": { source: lend(input({ made: "type Own = Set<string>; const touched: Own = new Set();" })), stops: WITHIN },
+  "a type of `input`'s own, in a cast of one value": { source: lend(input({ made: "type Own = Set<string>; const touched = new Set() as Own;" })), stops: WITHIN },
+  "a type of a function that is given a ctx and something else": {
+    source: LIBRARY({ ...HANDS("{ add(ctx); ctx.loanRun.bodies.add(change.newDoc!.body); ctx.loanRun.count++; }", "type Handler = (c: { loanRun: LoanRun }) => void;\nlet added = 0;\nconst add: Handler = () => { added++; };\nexport const addOne = () => add(createRuns());") }),
+    stops: /`loanRun` is used at/,
+  },
   // Which values there are is not known, or not that the loop has those.
   spread: { source: LIBRARY({ ...NO_TESTS, more: "", extra: "...({} as {})," }), stops: /may add, or replace, what the triggers read/ },
   computed: { source: LIBRARY({ ...NO_TESTS, extra: `[String("late")]: accumulator<ShelfRun>({ create: () => new Map(), flush: (ctx, run) => book(ctx, run), pending: (run) => run.size }),` }), stops: /may add, or replace, what the triggers read/ },
@@ -416,6 +457,18 @@ describe("ember migrate convex: what a builder keeps, by a loop over the keys of
   it.each(Object.entries(TYPED))("the type of a ctx that has them, written in %s", async (name, source) => void (await check(`registry-typed-${name}`, { source, calls: [...FNS, ...(source.includes("addFn") ? ["addFn"] : [])] })), 60_000);
 
   // (By a function that is given it, or by a member that is called on it: `records.ts` says so too, of what it follows.)
+  it.each(Object.entries(TWO))("two builders whose object has the same name, %s", async (name, { source, files, names }) => {
+    const a = await check(`registry-two-${name}`, { source, ...(files ? { files } : {}), calls: ["lendFn", "shelveFn"] });
+    // Each flush is that of its own builder, and refuses two.
+    const out = await compare(a, ["lendTwo", "shelveTwo"].map((fn) => ({ fn, kind: "mutation" as const })));
+    for (const x of Object.values(out)) expect([x.original, x.converted], a.text).toEqual(Array(2).fill([{ error: "denied" }, { error: "denied" }]));
+    const all = [a.text, ...Object.keys(files ?? {}).map((f) => readFileSync(join(a.dir, "ember", f), "utf8"))].join("\n");
+    for (const [builder, as] of Object.entries(names)) {
+      const [label, constant = `runsState${label!.slice(4)}`] = as.split("/");
+      expect(all).toContain(`export const ${constant} = defineTxnState("${label}", {\n  create: () => ${builder}Create(),`);
+      expect(all).toContain(`export const ${builder} = mutation.use((ctx) => { ctx.txn.get(${constant}); });`);
+    }
+  }, 60_000);
   it.each(Object.entries(CHANGES))("refuses what may change the record: %s", async (name, more) => {
     const { r } = await app(`registry-changes-${name}`, `${HEAD}const triggers = new Triggers<any, any>();\n${NEW}${DESKS(more)}`, {}, true);
     expect(r.findings.filter((f) => f.code === "custom-builder").map((f) => f.message)).toEqual([expect.stringMatching(/`\.\.\.runs` in the literal given to `wrapDB` may add, or replace, what the triggers read/)]);

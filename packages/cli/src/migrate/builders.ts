@@ -27,7 +27,7 @@ import { dbArgs, dbTable } from "./db-call.ts";
 import { replacedMember } from "./own-ctx.ts";
 import { BUILDERS, CUSTOM_BUILDERS, isServerModule, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
-import { isFlushed, keepsData, statesOf, type BuilderStates, type State } from "./states.ts";
+import { isFlushed, keepsData, nameStates, statesOf, type BuilderStates, type State } from "./states.ts";
 import { isOwn, isTest } from "./references.ts";
 
 export type BuilderPlan =
@@ -1580,6 +1580,7 @@ export function appStates(a: Analysis): AppStates {
     ts.forEachChild(n, visit);
   };
   a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
+  nameStates(a, [...states]);
   kept.set(a, (out = { states: [...states], gone, moved, flushes, tests: [...tests] }));
   return out;
 }
