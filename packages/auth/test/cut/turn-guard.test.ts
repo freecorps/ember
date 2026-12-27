@@ -90,13 +90,22 @@ it.each([
   ["on an Auth shard", "_ember_auth_memberships", (s: DurableObjectState) => booted(shardOn(s))],
 ] as const)("the trigger that clears the active organization, %s: a boot stopped at any write leaves no new table without it, the next one makes it, and the one after writes nothing", async (_n, table, boot) => {
   const TRIGGER = "_ember_active_org";
-  const on = (s: DurableObjectState) => s.storage.sql.exec("SELECT tbl_name AS t FROM sqlite_master WHERE type = 'trigger' AND name = ?", TRIGGER).toArray().map((r) => r.t);
+  // With what it writes down, and the two triggers that keep that: all of them or none.
+  const PARTS = [["TRIGGER", `${TRIGGER}_u`], ["TRIGGER", `${TRIGGER}_d`], ["TABLE", `${TRIGGER}_ended`]] as const;
+  const on = (s: DurableObjectState) => {
+    const has = (name: string) => s.storage.sql.exec("SELECT tbl_name AS t FROM sqlite_master WHERE name = ?", name).toArray().map((r) => r.t);
+    const parts = PARTS.filter(([, name]) => has(name).length).length;
+    return parts === (has(TRIGGER).length ? PARTS.length : 0) ? has(TRIGGER) : ["torn"];
+  };
   for (const older of [false, true]) {
     let cuts = 0;
     for (let at = 0; ; at++) {
       const stub = box();
       // As a version before it left the object.
-      if (older) await runInDurableObject(stub(), async (_i, s) => (await boot(s), s.storage.sql.exec(`DROP TRIGGER "${TRIGGER}"`)));
+      if (older) await runInDurableObject(stub(), async (_i, s) => {
+        await boot(s);
+        for (const [kind, name] of [["TRIGGER", TRIGGER], ...PARTS]) s.storage.sql.exec(`DROP ${kind} "${name}"`);
+      });
       const { cut } = await cutObject(stub, (_i, s) => boot(s), at);
       await runInDurableObject(stub(), async (_i, s) => {
         const there = s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table).toArray().length > 0;

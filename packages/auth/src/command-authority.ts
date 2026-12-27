@@ -17,6 +17,7 @@
  */
 import type { getAuthTables } from "better-auth/db";
 import type { Where } from "@better-auth/core/db/adapter";
+import { ALL_ROWS } from "./adapter.ts";
 import type { CommandAuthority } from "./command-classes.ts";
 import { COPY_FIELDS } from "./shards/refs.ts";
 
@@ -36,6 +37,7 @@ type Command = { model: string; op: string; where: unknown[]; data: Row; /** A r
 /** The transaction's adapter, as far as the checks read it. */
 interface Reads {
   findOne<T>(q: { model: string; where: Where[] }): Promise<T | null>;
+  findMany<T>(q: { model: string; where: Where[]; limit: number }): Promise<T[]>;
 }
 
 const ALL = ["create", "update", "delete", "deleteMany"];
@@ -153,16 +155,36 @@ const teamOrg = async (db: Reads, teamId: unknown): Promise<unknown> =>
 /** The value of a clause every matched row must meet: `field` equal to it. */
 const named = (c: Command, field: string): unknown => (c.where as Where[]).find((w) => w.field === field && (w.operator ?? "eq") === "eq" && w.connector !== "OR")?.value;
 
+/** `where` without a clause that only says "active in the organization itself": `ownRows` finds those, and the ones cleared since. */
+export const askedOf = (a: CommandAuthority, c: Command, where: Where[]): Where[] =>
+  a.as === "org" && c.model === "session" ? where.filter((w) => !(w.field === "activeOrganizationId" && w.value === a.org && (w.operator ?? "eq") === "eq" && w.connector !== "OR")) : where;
+
+/**
+ * An organization's sessions: those active in it, and those that were when their person's membership ended, until somebody
+ * writes their active organization again (`ended`, `active-org.ts`): so it signs out whom it has just removed. One clause
+ * joined by AND: an OR would join the command's own.
+ */
+async function orgSessions(org: string, db: Reads, asked: Where[], ended: (org: string) => string[]): Promise<Where[]> {
+  const active = [eq("activeOrganizationId", org)];
+  const was = ended(org);
+  if (!was.length) return active;
+  const ids = async (own: Where[]) => (await db.findMany<Row>({ model: "session", where: [...asked, ...own], limit: ALL_ROWS })).map((r) => String(r.id));
+  // The active ones first: at N > 1 a `where` that names no shard is refused there, as ever.
+  const now = await ids(active);
+  return [{ field: "id", operator: "in", value: [...now, ...(await ids([{ field: "activeOrganizationId", value: null }, { field: "id", operator: "in", value: was }]))] }];
+}
+
 /**
  * §7.2: the clause that keeps a command's `where` to the source's rows (Better Auth joins it by AND with the command's
  * own, whatever their connectors), or null when it matches none of them. It is part of the search, not a check of the
  * first row found: another tenant's row that matches too would then hide the source's own, and so show itself.
+ * `asked`: the command's `where` as the adapter takes it. `ended`: `endedSessions`.
  */
-export async function ownRows(a: CommandAuthority, db: Reads, c: Command): Promise<Where[] | null> {
+export async function ownRows(a: CommandAuthority, db: Reads, c: Command, asked: Where[], ended: (org: string) => string[]): Promise<Where[] | null> {
   if (a.as === "system") return [];
   if (a.as === "none") return null;
   if (a.as === "user") return [eq(c.model === "user" ? "id" : "userId", a.user)];
-  if (c.model === "session") return [eq("activeOrganizationId", a.org)];
+  if (c.model === "session") return orgSessions(a.org, db, asked, ended);
   if (c.model !== "teamMember" && c.model !== "user") return [eq(ORG_FIELD[c.model]!, a.org)];
   // No column of these two names the organization: the command names one row, which `owns` then checks, or one team.
   const team = c.model === "teamMember" ? named(c, "teamId") : undefined;

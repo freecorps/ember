@@ -715,10 +715,15 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
   `org` shard, or `ember: { prewarm: false }` to turn it off.
 - **`fromAuth("org")` is routing, not a proof of membership.** It takes the caller to the organization that was active
-  when their token was made. Somebody who is removed loses the active organization on all their sessions, so their next
-  token has no `org`, but the token they hold works until it expires (5 minutes by default). In a function that only
-  members may use, read the caller's `auth:member` row, as `rename` does above; to end their access at once, use
-  `revokeSockets`.
+  when their token was made. Somebody who is removed loses the active organization on all their sessions, so what is
+  made from the session after that has no `org`. What was made before still has it: a token until it expires (5 minutes by
+  default), and a request with cookies only while the cookie cache holds the session (`session_data`, 5 minutes by default).
+  With `ember.refresh` mode `"worker"` one more token with it can be made for up to `feedMaxAge` + 1 s (11 s by default).
+  In a function that only members may use, read the caller's `auth:member` row, as `rename` does above; to end their
+  access at once, use `revokeSockets`.
+- **To sign out somebody the organization's shard has just removed**, name their sessions by `userId`
+  (`ctx.authCommands.session.deleteMany`): it ends those that had the organization active, also after the member's row is
+  gone. Code outside that shard which looks for sessions by `activeOrganizationId` after a removal finds none.
 - **After `ember restore` of an organization's shard**, its `auth:*` rows are those of the bookmark until the `Auth` object
   has sent them again, normally moments later. The command waits for them, and warns when they did not come.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
