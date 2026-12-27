@@ -172,19 +172,20 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     const r = await run(cf.fetchImpl);
     expect(r.plan.strategy).toBe("create");
     // The current state's reads go out at once (the Worker is not there: only the deployments answer counts).
-    expect(cf.calls.slice(0, 4).map((c) => `${c.method} ${c.path}`).sort()).toEqual([
+    expect(cf.calls.slice(0, 5).map((c) => `${c.method} ${c.path}`).sort()).toEqual([
       "GET /workers/durable_objects/namespaces?per_page=1000",
       "GET /workers/scripts/ember-chat-prod/deployments",
       "GET /workers/scripts/ember-chat-prod/secrets",
+      "GET /workers/scripts/ember-chat-prod/settings",
       "GET /workers/scripts/ember-chat-prod/subdomain",
     ]);
-    expect(cf.calls.slice(4).map((c) => `${c.method} ${c.path}`)).toEqual([
+    expect(cf.calls.slice(5).map((c) => `${c.method} ${c.path}`)).toEqual([
       "PUT /workers/scripts/ember-chat-prod",
       "PUT /workers/scripts/ember-chat-prod/schedules",
       "POST /workers/scripts/ember-chat-prod/subdomain",
       "GET /workers/subdomain",
     ]);
-    const put = cf.calls[4]!;
+    const put = cf.calls[5]!;
     expect(put.metadata.exports).toEqual({
       Shard: { type: "durable-object", storage: "sqlite", state: "created" },
       System: { type: "durable-object", storage: "sqlite", state: "created" },
@@ -202,8 +203,8 @@ describe("ember deploy (mocked Cloudflare API)", () => {
       ]),
     );
     expect(put.module).toEqual({ name: "index.js", type: "application/javascript+module", text: CODE });
-    expect(cf.calls[5]!.json).toEqual([{ cron: "* * * * *" }]);
-    expect(cf.calls[6]!.json).toEqual({ enabled: true, previews_enabled: false });
+    expect(cf.calls[6]!.json).toEqual([{ cron: "* * * * *" }]);
+    expect(cf.calls[7]!.json).toEqual({ enabled: true, previews_enabled: false });
     expect(r.url).toBe("https://ember-chat-prod.acme.workers.dev");
     expect(loadDeployments(project).prod?.url).toBe(r.url);
   });
@@ -248,7 +249,7 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     };
     const r = await run(slow);
     expect(r.plan.strategy).toBe("code-only");
-    expect(peak).toBe(4); // deployments, DO namespaces, secrets, workers.dev route
+    expect(peak).toBe(5); // deployments, DO namespaces, secrets, workers.dev route, settings
     const writes = cf.calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.path}`);
     expect(writes).toEqual(["POST /workers/scripts/ember-chat-prod/versions", "POST /workers/scripts/ember-chat-prod/deployments", "PUT /workers/scripts/ember-chat-prod/schedules"]);
     expect(r.url).toBe("https://ember-chat-prod.acme.workers.dev");

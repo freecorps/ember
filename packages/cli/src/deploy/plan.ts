@@ -44,23 +44,41 @@ export interface WorkerObservability {
   head_sampling_rate?: number;
 }
 
+/** `limits` of an upload. Ember manages `cpu_ms`; `subrequests` is only ever one set outside ember.json, sent back. */
+export interface UploadLimits {
+  cpu_ms?: number;
+  subrequests?: number;
+}
+
+/** `placement` of an upload: `{ mode: "smart" }` from ember.json, or a placement hint set outside it, sent back. */
+export interface UploadPlacement {
+  mode?: string;
+  region?: string;
+  hostname?: string;
+  host?: string;
+  target?: unknown[];
+}
+
 export interface WorkerMetadata {
   main_module: string;
   compatibility_date: string;
   compatibility_flags: string[];
   bindings: Binding[];
   exports: Record<string, ExportEntry>;
-  /** Workers Logs: on, or off; `head_sampling_rate` (0..1) keeps that fraction of invocations' logs. */
+  /**
+   * Workers Logs: on, or off; `head_sampling_rate` (0..1) keeps that fraction of invocations' logs. A setting of the
+   * script, not of a version: only a Script PUT applies it, so beside a version upload it is patched (`script-settings`).
+   */
   observability: WorkerObservability;
   /** Binding types carried over from the previous version (secrets set with `ember env set` / `ember keys rotate`). */
   keep_bindings: string[];
   annotations?: Record<string, string>;
   /**
-   * ember.json `limits` / `placement`. Script-level settings: a Script PUT carries them, a version upload does not
-   * (its metadata has no such fields), so a redeploy that changes them goes up as a Script PUT (`settings-change`).
+   * ember.json `limits` / `placement`, over what the Worker already has. They belong to a version, which inherits
+   * neither: one uploaded without them runs with Cloudflare's defaults. So every upload carries them.
    */
-  limits?: { cpu_ms: number };
-  placement?: { mode: "smart" };
+  limits?: UploadLimits;
+  placement?: UploadPlacement;
 }
 
 export interface CurrentState {
@@ -81,10 +99,11 @@ export interface CurrentState {
    */
   subdomain?: { enabled: boolean; previews_enabled: boolean };
   /**
-   * The Worker's `limits.cpu_ms` and `placement.mode` (`GET .../settings`; null = not set), read only when ember.json
-   * manages one of them. Absent with such a setting: unknown (the deploy applies it).
+   * The Worker's settings (`GET .../settings`: the latest uploaded version's `limits` and `placement`, the script's
+   * `observability`); a field that is absent is not set. All absent: they could not be read (the deploy applies
+   * ember.json's).
    */
-  settings?: { cpuMs: number | null; placement: string | null };
+  settings?: { limits?: UploadLimits; placement?: UploadPlacement; observability?: { enabled?: boolean; head_sampling_rate?: number | null } };
 }
 
 export interface MetadataInput {
@@ -138,6 +157,8 @@ export interface MetadataInput {
   limits?: WorkerLimits;
   /** ember.json `placement`. */
   placement?: WorkerPlacement;
+  /** What the Worker has now: the `limits` and `placement` that ember.json does not set are sent back as they are. */
+  settings?: CurrentState["settings"];
 }
 
 type ComponentsLike = Record<
@@ -352,6 +373,8 @@ export function buildMetadata(i: MetadataInput): { metadata: WorkerMetadata; cre
     bindings.push({ type: "plain_text", name: "EMBER_REPLICAS_LAYOUT", text: i.replicas });
   }
   if (i.componentBindings) bindings.push(...i.componentBindings.filter((b) => b.type !== "ai" || !bindings.some((x) => x.type === "ai")));
+  const limits: UploadLimits = { ...i.settings?.limits, ...(i.limits?.cpuMs !== undefined ? { cpu_ms: i.limits.cpuMs } : {}) };
+  const placement: UploadPlacement | undefined = i.placement ? { mode: i.placement } : i.settings?.placement;
   const metadata: WorkerMetadata = {
     main_module: "index.js",
     compatibility_date: i.compatibilityDate,
@@ -360,8 +383,8 @@ export function buildMetadata(i: MetadataInput): { metadata: WorkerMetadata; cre
     exports,
     observability: i.observability ?? { enabled: true },
     keep_bindings: ["secret_text", "secret_key"],
-    ...(i.limits?.cpuMs !== undefined ? { limits: { cpu_ms: i.limits.cpuMs } } : {}),
-    ...(i.placement ? { placement: { mode: i.placement } } : {}),
+    ...(Object.keys(limits).length ? { limits } : {}),
+    ...(placement ? { placement } : {}),
   };
   return { metadata, createdClasses: created };
 }
@@ -374,15 +397,24 @@ export function settingsChanges(metadata: Pick<WorkerMetadata, "limits" | "place
   const out: string[] = [];
   const now = current.settings;
   const show = (x: number | string | null | undefined) => (!now ? "unknown" : x === null || x === undefined ? "unset" : String(x));
-  if (metadata.limits && now?.cpuMs !== metadata.limits.cpu_ms) out.push(`limits.cpu_ms ${show(now?.cpuMs)} → ${metadata.limits.cpu_ms}`);
-  if (metadata.placement && now?.placement !== metadata.placement.mode) out.push(`placement ${show(now?.placement)} → ${metadata.placement.mode}`);
+  if (metadata.limits?.cpu_ms !== undefined && now?.limits?.cpu_ms !== metadata.limits.cpu_ms) out.push(`limits.cpu_ms ${show(now?.limits?.cpu_ms)} → ${metadata.limits.cpu_ms}`);
+  const placed = now?.placement && placementName(now.placement);
+  if (metadata.placement && placed !== placementName(metadata.placement)) out.push(`placement ${show(placed)} → ${placementName(metadata.placement)}`);
   return out;
 }
 
-/** The metadata of a version upload: no script-level settings (`limits`, `placement`). */
-export function versionMetadata(m: WorkerMetadata): WorkerMetadata {
-  const { limits: _l, placement: _p, ...rest } = m;
-  return rest;
+/** A placement in one word, or as JSON when it is a hint. */
+export const placementName = (p: UploadPlacement): string => (p.mode && Object.keys(p).length === 1 ? p.mode : JSON.stringify(p));
+
+/**
+ * What to patch for the Worker's logs to be as ember.json says; null when they are. The rate is always named, as a
+ * patch without it may keep the old one.
+ */
+export function observabilityChange(want: WorkerObservability, now: CurrentState["settings"]): WorkerObservability | null {
+  const rate = want.head_sampling_rate ?? 1;
+  const has = now?.observability;
+  if (now && (has?.enabled ?? false) === want.enabled && (!want.enabled || (has?.head_sampling_rate ?? 1) === rate)) return null;
+  return want.enabled ? { enabled: true, head_sampling_rate: rate } : { enabled: false };
 }
 
 /** The metadata with secret values replaced (for printing). */
@@ -398,8 +430,8 @@ export type Strategy =
   /** Code-only: version upload, then a 100% or percentage deployment (R2: DO ids stick to one version). */
   | "code-only"
   /**
-   * `limits` / `placement` change: one Script PUT (it carries them; a version upload cannot) deploys at 100%. A
-   * redeploy whose Worker already has them is code-only: no extra write.
+   * `limits` / `placement` change: one Script PUT deploys them with the code at 100%, never beside a version that has
+   * the old ones. A redeploy whose Worker already has them is code-only, and its version carries them again.
    */
   | "settings-change";
 
@@ -407,6 +439,8 @@ export type Step =
   | { kind: "upload-script"; method: "PUT"; path: string }
   | { kind: "upload-version"; method: "POST"; path: string }
   | { kind: "deploy"; method: "POST"; path: string; versions: Array<{ version_id: string; percentage: number }> }
+  /** `observability` changed beside a version upload, which does not apply it. */
+  | { kind: "script-settings"; method: "PATCH"; path: string; body: { observability: WorkerObservability } }
   | { kind: "schedules"; method: "PUT"; path: string; body: Array<{ cron: string }> }
   | { kind: "subdomain"; method: "POST"; path: string; body: { enabled: true; previews_enabled: false } }
   /** After the deploy: GET <url>/api/auth/jwks and store it as the EMBER_AUTH_JWKS secret (first verifies need no DO call). */
@@ -468,6 +502,8 @@ export function planDeploy(input: {
   now?: number;
   /** Percentage (1–99) of traffic for the new version; code-only deploys only. */
   gradual?: number;
+  /** ember.json has `observability`: a code-only deploy applies it too. Without the key it leaves the Worker's. */
+  managesLogs?: boolean;
   /** Embed the Auth DO's JWKS as a secret after deploying (local auth, secret not set yet). */
   authJwks?: boolean;
   /** Provision and wire the files bucket/queue (`resources.files`). */
@@ -508,7 +544,7 @@ export function planDeploy(input: {
       steps.push({ kind: "upload-script", method: "PUT", path: base });
       if (input.gradual !== undefined && input.gradual < 100) warnings.push(`--gradual ignored: exports change (${createdClasses.join(", ")}) must deploy at 100% (R2, error 100405).`);
     } else if (strategy === "settings-change") {
-      // limits / placement are script-level: only a Script PUT sets them, and it deploys at 100%.
+      // A Script PUT deploys at 100%: no two versions with different limits or placement share the traffic.
       steps.push({ kind: "upload-script", method: "PUT", path: base });
       if (input.gradual !== undefined && input.gradual < 100) warnings.push(`--gradual ignored: ${settings.join(", ")} goes up with the code as one Script PUT, at 100%.`);
     } else {
@@ -520,6 +556,8 @@ export function planDeploy(input: {
         else versions = [{ version_id: NEW_VERSION, percentage: input.gradual }, { version_id: old.version_id, percentage: 100 - input.gradual }];
       }
       steps.push({ kind: "deploy", method: "POST", path: `${base}/deployments`, versions });
+      const observability = input.managesLogs ? observabilityChange(metadata.observability, current.settings) : null;
+      if (observability) steps.push({ kind: "script-settings", method: "PATCH", path: `${base}/script-settings`, body: { observability } });
     }
   }
   // One Cron Trigger drives the System DO, which evaluates crons.ts per time zone (PLAN D10): only on the minutes some

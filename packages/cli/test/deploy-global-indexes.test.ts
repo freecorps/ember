@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { defineProjection, defineSchema, defineTable, globalIndexesOf, type ProjectionManifest, v } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectionRuntimeProblem } from "../src/build.ts";
-import { projectFrom, validateConfig } from "../src/config.ts";
+import { type EmberConfigFile, projectFrom, validateConfig } from "../src/config.ts";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
 import { deploy, deployExitCode, type DeployOptions } from "../src/deploy/index.ts";
 import { outcomeLines } from "../src/deploy/global-indexes.ts";
@@ -28,10 +28,10 @@ const ids = Object.fromEntries(globalIndexesOf(schemaOf(ORDERS, USERS)).map((i) 
 const A = ids[ORDERS]!, B = ids[USERS]!;
 
 let n = 0;
-async function world() {
+async function world(extra: Partial<EmberConfigFile> = {}) {
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
-  const config = validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: { prod: {} } });
+  const config = validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: { prod: {} }, ...extra });
   writeFileSync(join(dir, "ember.json"), JSON.stringify(config));
   const clock = { now: Date.UTC(2026, 11, 1) };
   const cf = fakeAccount({ namespaces: true, versions: true, d1Now: () => clock.now });
@@ -706,6 +706,14 @@ describe("two deploys", () => {
     const uploads = w.cf.calls.filter((c) => c.metadata);
     expect(uploads.map((c) => c.metadata.bindings.some((b: { type: string }) => b.type === "secret_text"))).toEqual([true, false]);
     expect(uploads[1]!.metadata.keep_bindings).toContain("secret_text");
+  });
+
+  it("the second version has the CPU limit and the placement of the first", async () => {
+    const w = await world({ limits: { cpuMs: 50 }, placement: "smart" });
+    await w.run([ORDERS]);
+    const made = w.cf.history.get(WORKER)!.map((d) => w.cf.versionFields.get(d.versions[0]!.version_id));
+    expect(made).toHaveLength(2);
+    for (const v of made) expect(v).toMatchObject({ limits: { cpu_ms: 50 }, placement: { mode: "smart" } });
   });
 
   it("a secret that the deploy itself writes after its first version is no other deploy", async () => {
