@@ -7,12 +7,14 @@ import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as theirs from "@convex-dev/better-auth/react";
 import { convexClient as theirPlugin } from "@convex-dev/better-auth/client/plugins";
+import { EmberAuthProvider } from "@freecorps/ember-auth/react";
+import { EmberClient, unsafeRef } from "@freecorps/ember-client";
 import { FakeFunctionError } from "@freecorps/ember-client/testing";
 import * as ours from "../src/better-auth/react.ts";
 import { convexClient } from "../src/better-auth/client/plugins.ts";
 import { Authenticated, useConvexAuth, useMutation, useQuery } from "../src/react.ts";
 import type { FunctionReference } from "../src/server.ts";
-import { api, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
+import { api, HOME, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
 
 vi.mock("convex/react", () => import("../src/react.ts"));
 
@@ -477,4 +479,35 @@ test("`convexClient()`: the token's call is Better Auth's own, to Ember's `/toke
   expect(redirects).toEqual(["manual", "manual", "manual"]);
   await mine.convex.token({ fetchOptions: { redirect: "error" } });
   expect(redirects.at(-1)).toBe("error");
+});
+
+/** Ember's own provider, over a real client: what the children call before it is known who is signed in. */
+test.each([
+  ["a session", session("ana"), "ana"],
+  ["nobody", NONE, null],
+])("`EmberAuthProvider` while Better Auth loads: a write and a query wait, then run as whoever it is (%s)", async (_, answer, who) => {
+  const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
+  const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false });
+  const auth = fakeAuth(PENDING);
+  const seen: unknown[] = [];
+  const Child = () => {
+    useEffect(() => {
+      void client.mutation(unsafeRef<"mutation">("notes:add"), {});
+      return client.subscribe(unsafeRef<"query">("items:me"), {}, {}, (x) => seen.push(x.status === "success" ? x.value : x.status));
+    }, []);
+    return null;
+  };
+  render(
+    <EmberAuthProvider client={client} authClient={auth.client}>
+      <Child />
+    </EmberAuthProvider>,
+  );
+  await act(() => tick(40));
+  expect([s.rows(HOME, "notes"), seen.filter((x) => x !== "loading")]).toEqual([[], []]);
+  auth.set(answer);
+  await until(() => s.rows(HOME, "notes").length === 1 && seen.at(-1) === who);
+  expect(s.rows(HOME, "notes").map((r) => r.by)).toEqual([who]);
+  expect(seen.filter((x) => x !== "loading").every((x) => x === who)).toBe(true);
+  cleanup();
+  client.close();
 });

@@ -151,13 +151,38 @@ interface TokenClient {
   setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>): void;
   clearAuth(): void;
 }
+type Source = BetterAuthToken["fetchToken"];
+
+/** How long a question for a token waits for Better Auth to say who is signed in. The client asks again after that. */
+const WAIT_MS = 10_000;
+
+/** A source for the time until it is known who is signed in: whoever asks waits for that, and it goes on as `answer`. */
+function waiting() {
+  let to: Source | null | undefined;
+  const asked = new Set<() => void>();
+  const source: Source = async (options) => {
+    if (to === undefined) {
+      await new Promise<void>((resolve, reject) => {
+        const go = () => (clearTimeout(timer), resolve());
+        const timer = setTimeout(() => (asked.delete(go), reject(new Error("auth: Better Auth has not said yet who is signed in"))), WAIT_MS);
+        asked.add(go);
+      });
+    }
+    return to ? to(options) : null;
+  };
+  return { source, answer: (is: Source | null) => ((to = is), asked.forEach((go) => go()), asked.clear()) };
+}
+
 /** The token source each client has from a provider. One given twice is another user to the client, and empties it. */
-const given = new WeakMap<object, unknown>();
+const given = new WeakMap<object, Source | null | undefined | ReturnType<typeof waiting>>();
 
 export interface EmberAuthProviderProps {
   client: TokenClient;
   authClient: BetterAuthReactClient;
-  /** What `getToken()` gave the page on the server. */
+  /**
+   * What `getToken()` gave the page on the server; null: nobody was signed in. Without it, what the app calls waits until
+   * Better Auth has said who is signed in.
+   */
   initialToken?: string | null | undefined;
   children?: ReactNode;
 }
@@ -166,16 +191,28 @@ export interface EmberAuthProviderProps {
 export function EmberAuthProvider({ client, authClient, initialToken, children }: EmberAuthProviderProps): ReactNode {
   const { isLoading, isAuthenticated, fetchToken } = useBetterAuthToken(authClient, initialToken);
   // Effects run in order: the client has the token before the children subscribe.
-  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null }), children);
+  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken === undefined }), children);
 }
 
-function Token({ client, source }: { client: TokenClient; source: BetterAuthToken["fetchToken"] | null | undefined }) {
+function Token({ client, source, wait }: { client: TokenClient; source: Source | null | undefined; wait: boolean }) {
   useEffect(() => {
+    const before = given.get(client);
+    if (source === undefined && wait && !given.has(client)) {
+      const w = waiting();
+      given.set(client, w);
+      return client.setAuth(w.source);
+    }
+    if (before && "answer" in before) {
+      if (source === undefined) return;
+      // The same source goes on: with another one the client would take what was called meanwhile for somebody else's.
+      given.set(client, source);
+      return before.answer(source);
+    }
     // (Not known, after somebody was: nobody, until it is.)
-    if ((given.get(client) ?? null) === (source ?? null)) return;
+    if ((before ?? null) === (source ?? null)) return;
     given.set(client, source);
     if (source) client.setAuth(source);
     else client.clearAuth();
-  }, [client, source]);
+  }, [client, source, wait]);
   return null;
 }

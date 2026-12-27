@@ -367,11 +367,63 @@ describe("EmberAuthProvider", () => {
     expect([client.setAuth.mock.calls.length, client.clearAuth.mock.calls.length]).toEqual([1, 0]);
   });
 
-  it("leaves the client alone while nobody knows, and when nobody was ever signed in", () => {
+  it("leaves the client alone when the server said that nobody is signed in: what the page holds stays", () => {
     const auth = fake();
-    render(createElement(EmberAuthProvider, { client: target(), authClient: auth.client }, createElement(Child)));
+    render(createElement(EmberAuthProvider, { client: target(), authClient: auth.client, initialToken: null }, createElement(Child)));
     auth.set(NONE);
     expect(log).toEqual(["child"]);
+  });
+
+  describe("while it is not known who is signed in", () => {
+    function pending(strict = false) {
+      const auth = fake();
+      const client = target();
+      const tree = createElement(EmberAuthProvider, { client, authClient: auth.client }, createElement(Child));
+      render(strict ? createElement(StrictMode, null, tree) : tree);
+      return { auth, client, source: client.setAuth.mock.calls[0]![0] as BetterAuthToken["fetchToken"] };
+    }
+
+    it.each([false, true])("the client has a source that waits, before the children call anything, and it goes on as the session's (StrictMode: %s)", async (strict) => {
+      const { auth, client, source } = pending(strict);
+      expect(log.slice(0, 2)).toEqual(["setAuth", "child"]);
+      const token = jwt("s1");
+      auth.answers.push(() => ({ data: { token } }));
+      const asked = [source(), source({ fresh: true })];
+      expect(await Promise.race([asked[0], Promise.resolve("waits")])).toBe("waits");
+      auth.set(session("s1"));
+      expect(await asked[0]).toBe(token);
+      await asked[1];
+      expect(auth.asked).toContainEqual(["/token", { disableCookieCache: true }]);
+      // One source, or the client would take what the children called for somebody else's.
+      expect(client.setAuth).toHaveBeenCalledTimes(1);
+      auth.set(session("s2"));
+      expect(client.setAuth).toHaveBeenCalledTimes(2);
+      auth.set(NONE);
+      expect(client.clearAuth).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([["nobody is signed in", NONE], ["the session cannot be asked", failed(503)]])("%s: signed out, and a later sign-in is another source", async (_, answer) => {
+      const { auth, client, source } = pending();
+      const asked = source();
+      auth.set(answer);
+      expect([await asked, await source()]).toEqual([null, null]);
+      // (Asked again when the window has the focus.)
+      auth.set(PENDING);
+      auth.set(session("s1"));
+      expect([client.setAuth.mock.calls.length, client.clearAuth.mock.calls.length]).toEqual([2, 0]);
+    });
+
+    it("no answer comes: each question ends as an error, and one that comes late is still taken", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { auth, source } = pending();
+      const first = source().catch((e: Error) => e.message);
+      vi.advanceTimersByTime(10_000);
+      expect(await first).toBe("auth: Better Auth has not said yet who is signed in");
+      const second = source();
+      auth.set(NONE);
+      expect(await second).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 
   describe("a signal whose question ends in a 5xx, with Better Auth's own client", () => {
