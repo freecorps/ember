@@ -1395,10 +1395,14 @@ export class ModuleState {
   }
   /** Whether a constant that is in another one, and would be frozen with it, is changed anywhere. */
   private isChanged(v: ts.VariableDeclaration): boolean {
-    if (!ts.isIdentifier(v.name)) return true;
+    // (Asked again while it is asked: `box.a = box;`, or two that have each other. It is changed as its module loads.)
+    if (!ts.isIdentifier(v.name) || this.changing.has(v)) return true;
+    this.changing.add(v);
     const q = this.firstOf(this.refsTo(v), {}, v);
+    this.changing.delete(v);
     return !!q.write || q.loads.size > 0;
   }
+  private readonly changing = new Set<ts.Node>();
   /** Whether `e` gives only plain objects and lists of texts, numbers, functions of the app, regular expressions that remember nothing, and these. (An instance of a class, a map, a date, or what a package made, is never frozen.) */
   private isData(e: ts.Expression, given: Given = new Map(), depth = 0): boolean {
     const a = this.a;

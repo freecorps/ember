@@ -482,6 +482,9 @@ export class Held {
     for (const start of starts) {
       if (this.a.classify(start).k === "value") continue;
       const it = `\`${norm(start, 40)}\` (line ${this.a.line(start)})`;
+      // (`Object.assign(Map.prototype, { set })`: what it does there, it does while the load runs.)
+      const swapped = kept?.of?.starts.some((s) => ts.isCallExpression(s.set)) ? started.changesMaps() : undefined;
+      if (swapped) return `${it} is put in \`${name}\` by a \`Map\`, and the app may have changed what every \`Map\` does (${this.a.where(swapped)}): in Convex that runs while the load does, and once synchronous after it. Leave \`Map.prototype\` as it is, and do that in a function that is called there`;
       if (!this.always(start)) return `${it} is not known to give a Promise each time: what it gives at once is there as it is in Convex, and is not told from a result here. Make what it calls an \`async\` function`;
       if (ts.isCallExpression(start) && started.isSafe(start)) continue;
       const mark = sees.find((n) => !this.isAsk(n) && this.reaches(start, fnOf(n)));

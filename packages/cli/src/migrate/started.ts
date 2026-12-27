@@ -625,7 +625,6 @@ export class StartedCalls {
   private errors(root: Candidate, at: ts.Node, list: ts.Expression): void {
     if (this.failing.has(at)) return;
     const by = this.errorRead(at);
-    if (!by) return;
     const fail: ts.Node[] = [];
     const look = (e: ts.Expression, as?: ts.Node): void => {
       const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
@@ -638,7 +637,30 @@ export class StartedCalls {
       if (each?.length ? each.some((f) => (f.body ? this.db.mayFail(f.body) : this.db.mayFail(x))) : this.db.mayFail(x)) fail.push(as ?? x, ...(each?.length ? [as ?? x] : []));
     };
     look(list);
-    if (fail.length > 1) this.failing.set(at, { root, fail: [fail[0]!, fail[1]!], by });
+    if (fail.length < 2) return;
+    const both: [ts.Node, ts.Node] = [fail[0]!, fail[1]!];
+    if (by) this.failing.set(at, { root, fail: both, by });
+    else this.unread.set(at, { root, fail: both });
+  }
+  /** The lists that may fail twice, of which nothing in the same function looks at the error. */
+  private readonly unread = new Map<ts.Node, { root: Candidate; fail: [ts.Node, ts.Node] }>();
+  /** The loads that are put in a cache while they go on (`isPutAway`). */
+  private readonly putAway = new Set<ts.Node>();
+  /** What looks at an error that comes out of `n`, in a function that calls the one of `n`, where that is by a load of `putAway`. */
+  private readFurther(n: ts.Node, isBy = false, seen = [new Set<ts.Node>(), new Set<ts.Node>()] as const): ts.Node | undefined {
+    const { fn } = around(n);
+    const mine = seen[isBy ? 1 : 0];
+    if (!isFnNode(fn) || mine.has(fn) || (this.a.candidates.get(fn)?.role === "handler" && !this.a.declName(fn))) return undefined;
+    mine.add(fn);
+    for (const e of this.a.callers.records.ends(fn)) {
+      const call = outerOf(e.at).parent;
+      const at = e.call && ts.isCallExpression(call) ? call : e.at;
+      const is = isBy || this.putAway.has(at);
+      const by = this.errorRead(at);
+      const found = by ? (is ? by : undefined) : this.readFurther(at, is, seen);
+      if (found) return found;
+    }
+    return undefined;
   }
   /** What gets the error of the Promise at `at`, in the same function, and looks at it or hands it on. */
   private errorRead(at: ts.Node): ts.Node | undefined {
@@ -819,6 +841,10 @@ export class StartedCalls {
   touches(n: ts.Node): Touches {
     return this.db.of(n);
   }
+  /** Where a method of every `Map` may get another in its place. */
+  changesMaps(): ts.Node | undefined {
+    return this.db.changesMaps();
+  }
   /** The same, without the variables that each run of it has for itself. */
   outside(n: ts.Node): Touches {
     return this.db.outside(n);
@@ -834,9 +860,9 @@ export class StartedCalls {
   /** Whether what `x` runs may change something that `n` reads, but a table. */
   goesBy(n: ts.Node, x: ts.Node): boolean {
     const none = { reads: new Set<string>(), writes: new Set<string>() };
-    const { sees } = this.outside(n);
+    const { sees, asks = false } = this.outside(n);
     const does = this.outside(isFnNode(x) ? (x.body ?? x) : x);
-    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }) || this.db.meet(n, isFnNode(x) ? (x.body ?? x) : x));
+    return (sees.size > 0 || asks) && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees, asks }, { ...none, changes: does.changes, sees: new Set(), ...(does.changesGiven ? { changesGiven: does.changesGiven } : {}) }) || this.db.meet(n, isFnNode(x) ? (x.body ?? x) : x));
   }
   /** Whether what `x` runs may write a table that `n` reads. */
   isWrittenBy(n: ts.Node, x: ts.Node): boolean {
@@ -922,11 +948,30 @@ export class StartedCalls {
     const to = end.getStart();
     const visit = (x: ts.Node): ts.Node | undefined => {
       if (x.end <= n.end || x.getStart() >= to) return undefined;
-      if (x.getStart() >= n.end && x.end <= to) return this.isStill(x, n) && (this.db.isAtOnce(n) || (!clash(this.db.of(n), this.db.of(x)) && !this.db.otherLoad(n, x))) ? undefined : x;
+      if (x.getStart() >= n.end && x.end <= to) return this.isStill(x, n) && (this.db.isAtOnce(n) || ((!clash(this.db.of(n), this.db.of(x)) || this.isPutAway(x, n)) && !this.db.otherLoad(n, x))) ? undefined : x;
       // (`const [a, b] = await ...`: the names come after what they are given.)
       return ts.isVariableDeclaration(x) ? visit(x.initializer!) : ts.forEachChild(x, visit);
     };
     return visit(block);
+  }
+  /**
+   * `cache.set(key, pending);` beside a call `n` that changes nothing but variables that each run of it has for itself. A `Map` that is
+   * followed gets two references there: it reads nothing of what is made in `n`, which is all that could tell how far that went.
+   */
+  private isPutAway(x: ts.Node, n: ts.CallExpression): boolean {
+    const put = ts.isExpressionStatement(x) ? skipOuter(x.expression) : x;
+    if (!ts.isCallExpression(put) || put.arguments.length !== 2 || !this.a.caches.storedIn(put, put.arguments[1]!)) return false;
+    // (`Map` may be the name of a class of the app's, whose `set` does what it likes.)
+    const by = this.a.checker.getResolvedSignature(put)?.declaration;
+    if (!by || !this.a.program.isSourceFileDefaultLibrary(by.getSourceFile())) return false;
+    // (A name that nothing gives another value: `row.id` may be one of an object that `n` changes, or that runs something.)
+    const isFixed = (e: ts.Expression): boolean => {
+      const d = ts.isIdentifier(skipOuter(e)) ? this.a.declOf(skipOuter(e)) : undefined;
+      return !!d && (ts.isParameter(d) || ts.isVariableDeclaration(d)) && !this.a.reassigned(d);
+    };
+    const is = put.arguments.every(isFixed) && !this.db.outside(n).changes.size;
+    if (is) this.putAway.add(n);
+    return is;
   }
   /** Whether `x`, that runs while `n` does, only reads, and `n` does not write. */
   private isStill(x: ts.Node, n: ts.CallExpression): boolean {
@@ -1113,6 +1158,10 @@ export class StartedCalls {
     for (const [list, { root, adds, given }] of this.items) {
       if (adds) say(root, list, "parallel-writes", `each item of \`${norm(list, 60)}\` adds to one list or \`Set\` (${this.a.where(adds)}): in Convex they go on by turns, and now all that one adds comes before what the next adds. It holds the same; check that nothing depends on its order`);
       if (given) say(root, list, "parallel-writes", `each item of \`${norm(list, 60)}\` changes what it is given: if one object is in the list twice, in Convex both change it by turns, and now one after the other. Check that no two are the same`);
+    }
+    for (const [at, { root, fail }] of this.unread) {
+      const by = this.readFurther(at);
+      if (by) this.failing.set(at, { root, fail, by });
     }
     for (const { root, fail: [x, y], by } of this.failing.values())
       say(root, x, "parallel-errors", `${x === y ? `two items of \`${norm(x, 60)}\`` : `\`${norm(x, 60)}\` and \`${norm(y, 60)}\``} may both fail, and the error is looked at (${this.a.where(by)}): in Convex it is that of the first to fail, and now that of the first of the list. Check that the two may be taken for each other, or await them in the order that is meant`);
