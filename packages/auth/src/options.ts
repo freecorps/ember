@@ -226,40 +226,55 @@ export function strictSessionRequest(request: Request, basePath: string): Reques
 }
 
 /** Whether `url` is one of `MINTS_JWT`. Trailing slashes off: with `advanced.skipTrailingSlashes` the router sends `/token/` to `/token`. */
-function mintsRoute(url: URL, basePath: string): boolean {
+export function mintsRoute(url: URL, basePath: string): boolean {
   return url.pathname.startsWith(basePath) && MINTS_JWT.has(url.pathname.slice(basePath.length).replace(/\/+$/, ""));
 }
 
 /**
  * `headers` with the cookie cache (`name`, the `session_data` cookie, and its chunks) emptied; the same object when they
- * carry none. No endpoint in the Auth DO takes a session from the cache: the row is what says that it has not ended, and
- * the Auth DO has it. Better Auth's flag (`disableCookieCache`) is not enough here: it is read from the endpoint's own query,
- * which an endpoint with a query schema of its own drops, and a strict one refuses.
+ * carry none, or none any more. No endpoint in the Auth DO takes a session from the cache: the row is what says that it has
+ * not ended, and the Auth DO has it. Better Auth's flag (`disableCookieCache`) is not enough: it is read from the endpoint's
+ * own query, which an endpoint with a query schema of its own drops, and a strict one refuses; and a call that a hook makes
+ * with the request's headers has a query of its own.
  *
  * Emptied, not removed: Better Auth reads an empty value as no cache, and still finds the names, so a chunk that a new
- * value does not need, or a sign-out ends, is expired in the browser. It writes the cache as before, for who reads it
- * outside (`verifyRequest` in the Worker).
+ * value does not need, or a sign-out ends, is expired in the browser.
+ *
+ * `token`: the session cookie's name, which an app may choose so that it looks like a chunk (`advanced.cookies`). It stays;
+ * only the first of that name, which is the one that Better Auth takes for the token.
  */
-export function withoutCachedSession(headers: Headers, name: string): Headers {
+export function withoutCachedSession(headers: Headers, name: string, token: string): Headers {
   const cookie = headers.get("cookie");
-  if (!cookie?.includes(name.replace(/^__Secure-/, ""))) return headers;
-  const bare = name.replace(/^__Secure-/, "");
-  // Whatever follows the dot: Better Auth takes a chunk's number loosely (`parseInt` of its last part).
-  const cache = (key: string) => `${key.replace(/^__Secure-/, "")}.`.startsWith(`${bare}.`);
-  const out = new Headers(headers);
-  out.set("cookie", cookie.split(";").map((pair) => {
+  const plain = (n: string) => n.replace(/^__Secure-/, "");
+  const [bare, session] = [plain(name), plain(token)];
+  if (!cookie?.includes(bare)) return headers;
+  const cache = (key: string) => {
+    if (key === bare) return true;
+    // As the loosest of Better Auth's readers takes a chunk's number (`getCookieCache`): `parseInt` of its last part.
+    return key.startsWith(`${bare}.`) && !Number.isNaN(Number.parseInt(key.slice(key.lastIndexOf(".") + 1) || "0", 10));
+  };
+  const seen = new Set<string>();
+  const emptied = cookie.split(";").map((pair) => {
     const eq = pair.indexOf("=");
-    return eq > 0 && cache(pair.slice(0, eq).trim()) ? pair.slice(0, eq + 1) : pair;
-  }).join(";"));
+    const key = pair.slice(0, Math.max(eq, 0)).trim();
+    if (!cache(plain(key))) return pair;
+    if (plain(key) === session && !seen.has(key)) return seen.add(key), pair;
+    return pair.slice(0, eq + 1);
+  }).join(";");
+  if (emptied === cookie) return headers;
+  const out = new Headers(headers);
+  out.set("cookie", emptied);
   return out;
 }
 
-/** A request to Better Auth as the Auth DO makes every one: its session is the row's (`strictSessionRequest`, `withoutCachedSession`). */
-export function sessionFromRow(request: Request, basePath: string, name: string): Request {
-  // These have the flag, for the endpoint and every hook alike, and the capture knows them by the request object itself.
-  if (mintsRoute(new URL(request.url), basePath)) return strictSessionRequest(request, basePath);
-  const headers = withoutCachedSession(request.headers, name);
-  return headers === request.headers ? request : new Request(request, { headers });
+/**
+ * A request to Better Auth as the Auth DO makes every one: its session is the row's, for the endpoint, for every hook and
+ * for a call that one makes with this request's headers (`withoutCachedSession`; on the routes that mint, the flag of
+ * `strictSessionRequest` too). The same object when nothing is to change: a second time never makes another one.
+ */
+export function sessionFromRow(request: Request, basePath: string, name: string, token: string): Request {
+  const headers = withoutCachedSession(request.headers, name, token);
+  return strictSessionRequest(headers === request.headers ? request : new Request(request, { headers }), basePath);
 }
 
 /**
@@ -274,7 +289,7 @@ export function sessionFromRow(request: Request, basePath: string, name: string)
  *   `cookieCacheMaxAge`) would keep minting fresh 5 min identities for a session already ended (signed out elsewhere,
  *   revoked, the user banned or removed). These endpoints run in the Auth DO next to its SQLite, so the read is local.
  *   Over HTTP the Auth DO also puts the flag in the URL (`strictSessionRequest`), for the hooks that run before this.
- *   Every other endpoint gets a request whose cookie cache is empty (`withoutCachedSession`).
+ *   The request's cookie cache is empty as well, there and for every other endpoint (`withoutCachedSession`).
  */
 function emberSessionPlugin(capture?: SessionCapture): BetterAuthPlugin {
   return {

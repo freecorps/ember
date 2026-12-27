@@ -200,8 +200,9 @@ const tenantOptions = {
   trustedOrigins: [ORIGIN],
   databaseHooks: Object.fromEntries(["user", "session", "member", "team", "teamMember", "organization", "invitation"].map((m) => [m, tenantHooksOf(m)])),
   session: { cookieCache: { enabled: true } },
-  hooks: { after: createAuthMiddleware(async (ctx) => ember.seen?.(ctx.path, ctx.context.session)) },
-  user: { additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
+  hooks: { before: createAuthMiddleware(async (ctx) => ember.before?.(ctx)), after: createAuthMiddleware(async (ctx) => ember.seen?.(ctx.path, ctx.context.session)) },
+  emailVerification: { sendVerificationEmail: async () => {} },
+  user: { deleteUser: { enabled: true }, additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
   plugins: [
     organization({
       teams: { enabled: true },

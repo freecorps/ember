@@ -74,6 +74,8 @@ export const ember = {
   readSession: false,
   /** Told of every endpoint that ran, over HTTP or by a server-side call, and of the session it had (`ended-session.test.ts`). */
   seen: undefined as ((path: string, session: unknown) => void) | undefined,
+  /** The app's `hooks.before`, for what a test does in it. */
+  before: undefined as ((ctx: { path: string; headers?: Headers | undefined }) => Promise<void>) | undefined,
   sessionReads: 0,
   /** `ember.claims`' `tier` of a user, and the error it throws while set (#651, `claims.test.ts`). */
   tiers: new Map<string, string>(),
@@ -95,6 +97,9 @@ type Db = {
 export default defineAuth((env) => ({
   appName: "ember-plugins-test",
   emailAndPassword: { enabled: true },
+  // (On so that their endpoints get as far as the session, for `ended-session.test.ts`.)
+  user: { deleteUser: { enabled: true } },
+  emailVerification: { sendVerificationEmail: async () => {} },
   rateLimit: { enabled: false },
   logger: {
     log: (level, message, ...args) => {
@@ -135,6 +140,7 @@ export default defineAuth((env) => ({
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
       if (ember.readSession && (await getSessionFromCtx(ctx))) ember.sessionReads++;
+      await ember.before?.(ctx);
     }),
     after: createAuthMiddleware(async (ctx) => {
       ember.seen?.(ctx.path, ctx.context.session);
@@ -189,7 +195,7 @@ export default defineAuth((env) => ({
         },
       },
     }) as unknown as BetterAuthPlugin,
-    oauthProvider({ loginPage: "/sign-in", consentPage: "/consent", allowDynamicClientRegistration: false }),
+    oauthProvider({ loginPage: "/sign-in", consentPage: "/consent", allowDynamicClientRegistration: true }),
     stripe({
       stripeClient,
       stripeWebhookSecret: String(env.STRIPE_WEBHOOK_SECRET ?? "whsec_test_ember_plugins"),

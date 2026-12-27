@@ -28,7 +28,7 @@ import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type
 import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, sessionFromRow, strictSessionRequest, userPasswordHooks, withoutCachedSession, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, mintsRoute, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, sessionFromRow, strictSessionRequest, userPasswordHooks, withoutCachedSession, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
@@ -126,7 +126,7 @@ import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, shardedRefresh, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { mintsJwt, tellMinted, type Minted } from "./minted.ts";
 import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
-import { sessionDataDigest } from "./refresh/cookie.ts";
+import { chunkedCookie, decodeSessionData, parseCookies, sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
 import {
   ACTIVE_ORG_HEADER,
@@ -2009,22 +2009,53 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return (s as { session?: { activeOrganizationId?: unknown } } | null)?.session ?? null;
     }
 
-    /** The cookie cache's name, where Better Auth reads one (with the cache off it only expires what a browser still has, by its value). */
-    async #cacheName(): Promise<string | null> {
-      const ctx = (await this.auth.$context) as unknown as { authCookies: { sessionData: { name: string } }; options: BetterAuthOptions };
-      return ctx.options.session?.cookieCache?.enabled ? ctx.authCookies.sessionData.name : null;
+    /** The cookie cache, where Better Auth reads one (with the cache off it only expires what a browser still has, by its value). */
+    async #cookieCache(): Promise<{ name: string; token: string; strategy: "compact" | "jwe"; secret: string; secretConfig: SecretConfig } | null> {
+      const ctx = (await this.auth.$context) as unknown as { secret: string; secretConfig: SecretConfig; authCookies: { sessionData: { name: string }; sessionToken: { name: string } }; options: BetterAuthOptions };
+      const cc = ctx.options.session?.cookieCache;
+      if (!cc?.enabled) return null;
+      return { name: ctx.authCookies.sessionData.name, token: ctx.authCookies.sessionToken.name, strategy: cc.strategy === "jwe" ? "jwe" : "compact", secret: ctx.secret, secretConfig: ctx.secretConfig };
     }
 
     async #fromRow(request: Request): Promise<Request> {
-      const name = request.headers.has("cookie") ? await this.#cacheName() : null;
-      return name === null ? strictSessionRequest(request, basePath) : sessionFromRow(request, basePath, name);
+      const cache = request.headers.has("cookie") ? await this.#cookieCache() : null;
+      return cache ? sessionFromRow(request, basePath, cache.name, cache.token) : strictSessionRequest(request, basePath);
     }
 
-    /** Better Auth's handler, for a request whose session is the row's (`sessionFromRow`); the routed limiter's `AUTH_BUSY` (thrown in its `onRequest`, N > 1 only) answered. */
-    #authHandler(request: Request): Promise<Response> {
+    /**
+     * Better Auth's handler, for a request whose session is the row's (`sessionFromRow`); the routed limiter's `AUTH_BUSY`
+     * (thrown in its `onRequest`, N > 1 only) answered. `sent`: the headers as the browser sent them.
+     */
+    #authHandler(request: Request, sent: Headers = request.headers): Promise<Response> {
       // Only the routed limiter (N > 1) throws what `busyAnswer` answers: at N = 1, Better Auth's handler as is.
-      const answer = this.#fromRow(request).then((r) => this.auth.handler(r));
+      const answer = this.#fromRow(request).then(async (r) => this.#withoutRepeatedCache(await this.auth.handler(r), new URL(r.url), sent));
       return layout ? answer.catch(busyAnswer) : answer;
+    }
+
+    /**
+     * An answer without the `session_data` that the browser has already. Better Auth writes the cache wherever it reads the
+     * session's row, which every endpoint now does: one that only read it would write it back into a browser that signed out
+     * meanwhile. Kept: another content than the one sent (or none was, or its time is over), what goes with a session cookie
+     * (a sign-in, a change of the session or the user), and the routes that mint, which renew it.
+     */
+    async #withoutRepeatedCache(response: Response, url: URL, sent: Headers): Promise<Response> {
+      const set = response.headers.getSetCookie();
+      const cookie = sent.get("cookie");
+      if (!set.length || !cookie || mintsRoute(url, basePath)) return response;
+      const cache = await this.#cookieCache();
+      if (!cache) return response;
+      const names = (sc: string, name: string) => sc.startsWith(`${name}=`) || (sc.startsWith(`${name}.`) && /^\d+=/.test(sc.slice(name.length + 1)));
+      if (set.some((sc) => sc.startsWith(`${cache.token}=`))) return response;
+      const value = setCookieValue(set, cache.name);
+      const had = value && chunkedCookie(parseCookies(cookie), cache.name);
+      if (!had) return response;
+      const written = await setSessionData(value, cache.strategy, cache.secretConfig);
+      const held = written && (await decodeSessionData(had, { strategy: cache.strategy, secret: cache.secret, version: String(written.version ?? "1"), now: Date.now() }));
+      if (!held || (await sessionDataDigest(held)) !== (await sessionDataDigest(written))) return response;
+      const headers = new Headers(response.headers);
+      headers.delete("set-cookie");
+      for (const sc of set) if (!names(sc, cache.name)) headers.append("set-cookie", sc);
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
 
     async #serve(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined, knownPath?: string): Promise<Response> {
@@ -2053,6 +2084,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const mints = route === "/token" || route === "/get-session";
       // §5.1: the request's own session, resolved before the endpoint runs (a sign-out deletes its row).
       const ownToken = route !== "/token" ? await this.#ownToken(request) : null;
+      const replay = mints ? request.clone() : null;
+      // As Better Auth gets it: the capture knows it by this very object.
+      const handled = await bounded(() => this.#fromRow(request));
       let point: FeedPoint | null = null;
       try {
         point = this.#point();
@@ -2061,15 +2095,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       // Read in the same synchronous step as `h0`: the identity whose rows `(h0, head]` is checked for.
       const own = point && ownToken !== null ? this.#identityOf(ownToken) : null;
-      const replay = mints ? request.clone() : null;
-      const handled = strictSessionRequest(request, basePath);
       const at = point;
       const box: CaptureBox = { request: handled, classify: at ? (c) => this.#syntheticAt(c, at) : null, sessions: [] };
       // #217 c4b (D-77, D-84): a session this shard does not hold (its home is another shard) gets its reset from the
       // remote writes the request sends there; on its own shard, the check below, as at N = 1.
       const scope = layout && point && ownToken !== null && !own ? { token: ownToken, reset: null as string | null } : null;
       let response = await bounded(() =>
-        scope ? remoteReset.run(scope, () => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled)))) : captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled))),
+        scope ? remoteReset.run(scope, () => captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled, request.headers)))) : captureStore.run(box, () => planStore.run(plan, () => this.#authHandler(handled, request.headers))),
       );
       if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
       const caps = mints && response.status === 200 ? box.sessions : [];
@@ -2833,8 +2865,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
       if (typeof fn !== "function") return { ok: false, error: { status: 404, code: "UNKNOWN_ENDPOINT", message: `auth: no endpoint ${endpoint}` } };
       try {
-        const cache = await this.#cacheName();
-        const headers = cache === null ? asHeaders(input.headers ?? []) : withoutCachedSession(asHeaders(input.headers ?? []), cache);
+        const cache = await this.#cookieCache();
+        const headers = cache ? withoutCachedSession(asHeaders(input.headers ?? []), cache.name, cache.token) : asHeaders(input.headers ?? []);
         const call = () =>
           fn({
             ...(input.body !== undefined ? { body: input.body } : {}),

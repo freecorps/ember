@@ -742,7 +742,10 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
 - A **`session_data` value** (Better Auth's cookie cache) sent as a token is checked against its session, one `Auth` call
   each time, so it ends with the session. `verifyRequest`, in code of your own, still answers a request's *cookies* from
   that cache, as Better Auth does, for up to `ember.cookieCacheMaxAge` (5 minutes by default) after the session ended,
-  by a revocation too: pass `{ sensitive: true }` where a session that ended must be refused. Better Auth's own routes
+  by a revocation too: pass `{ sensitive: true }` where a session that ended must be refused. Two cases take a little
+  longer: in refresh mode `"worker"` the time counts from when the Worker sees the revocation (`feedMaxAge` and a second,
+  about 11 s by default), and with the `jwe` strategy a session that is not remembered has 300 s whatever the setting,
+  and 15 s are allowed for clocks. Better Auth's own routes
   (`/api/auth/*`) and `auth.api` do not use the cache: they read the session, and refuse one that ended at once.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
   `input: false`; `ember codegen` refuses one that a user can write (not a value made from another one:
