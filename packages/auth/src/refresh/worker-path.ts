@@ -130,6 +130,8 @@ const HELD_LOST_MS = 1_000;
 /** A fetch older than this is taken as lost (its request ended): a new one may start. */
 const STUCK_MS = 10_000;
 const POLL_MS = 10;
+/** A key fetch: `ok`, whether it left a usable key (null: it runs). `next`: once this one was lost, the one made instead. */
+type KeyFetch = { at: number; ok: boolean | null; next: KeyFetch | null };
 
 type Snapshot = Omit<AuthFeedPage, "n" | "closed" | "rows" | "mac">;
 /** A page copy: its wire rows sorted by key in the compact index (`compact`, whose `rows` they are), at every N (#384). */
@@ -241,7 +243,7 @@ export class RefreshPath {
   /** The last key fetch that left no usable key (failed, no page), and the last one a strange kid asked for. */
   #keyFailedAt = -Infinity;
   /** The key fetch running now, joined by any other (M2) by what it publishes in `ok`, never by its promise. */
-  #keyPending: { at: number; ok: boolean | null } | null = null;
+  #keyPending: KeyFetch | null = null;
   /** The last refresh a stale snapshot waited for that left none within A (paced like a key fetch, b5-9). */
   #feedFailedAt = -Infinity;
   /** The last refresh an epoch mismatch with a fresh P asked for (at most one per A/2, B1). */
@@ -747,17 +749,19 @@ export class RefreshPath {
    * fetch goes through here, whichever flight runs it (the feed refresh's K refetch, the key check's, a cold or
    * strange-kid wait): one at a time per isolate, a caller during one joins it, and none starts while paced (M2). One that began
    * `STUCK_MS` ago is lost, as in `Flight`: the request that ran it ended, or its object was reset, and nothing of it
-   * runs any more; one of those that waited fetches for all of them.
+   * runs any more; one of those that waited fetches for all of them (`next`: also for one whose timer fires after it).
    */
   async #fetchKey(env: Record<string, unknown>): Promise<boolean> {
-    for (let k = this.#keyPending; k; k = this.#keyPending) {
+    let lost: KeyFetch | null = null;
+    for (let k = this.#keyPending; k; k = k.next) {
       const running = k;
       await until(() => running.ok !== null, running.at + (this.#o.waits?.stuckMs ?? STUCK_MS) - Date.now());
       if (running.ok !== null) return running.ok;
-      if (this.#keyPending === running) this.#keyPending = null;
+      lost = running;
     }
     if (!this.#keyFetchable()) return false;
-    const mine: { at: number; ok: boolean | null } = { at: Date.now(), ok: null };
+    const mine: KeyFetch = { at: Date.now(), ok: null, next: null };
+    if (lost) lost.next = mine;
     this.#keyPending = mine;
     let ok = false;
     try {

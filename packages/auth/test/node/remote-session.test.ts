@@ -109,6 +109,52 @@ describe("session lookup: deadline and cache", () => {
     expect([codes, down.stats().lookups]).toEqual([["AuthUnavailable", "AuthUnavailable", "AuthUnavailable"], 1]);
   });
 
+  it("a lost lookup is asked again once: a call whose timer fires after the whole answer takes it too, also when the one that asked again was lost", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const flush = () => new Promise<void>((r) => setImmediate(r));
+    /** Runs `begin`; the timers it sets fire only when the function it gives is called. */
+    const heldTimers = async <T>(begin: () => T) => {
+      const held: Array<() => void> = [];
+      const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void) => held.push(f)) as unknown as typeof setTimeout);
+      const value = begin();
+      await flush();
+      timers.mockRestore();
+      return { value, fire: () => held.splice(0).forEach((f) => f()) };
+    };
+    try {
+      for (const lost of [1, 2]) {
+        for (const answer of [{ active: true }, null]) {
+          let asked = 0;
+          const check = () => (++asked <= lost ? new Promise<never>(() => undefined) : (answer as { active: boolean }));
+          const s = createSessionCheck({ check, timeoutMs: 40 }, { fetch, env: () => ({}), log: () => {} });
+          const call = () => s.check(claims("s1")).catch((e: { code: string }) => e.code);
+          const said = answer ? true : "AuthUnavailable";
+          // The first asks, and its request ends there: none of its timers fires. The others wait.
+          await heldTimers(call);
+          const late = await heldTimers(() => [call(), call(), call()]);
+          if (lost === 2) {
+            // The one that asks again ends too, once it has asked.
+            const next = await heldTimers(call);
+            await vi.advanceTimersByTimeAsync(300);
+            await heldTimers(next.fire);
+            expect(asked).toBe(2);
+          }
+          const quick = call();
+          await vi.advanceTimersByTimeAsync(300);
+          expect([await quick, asked]).toEqual([said, lost + 1]);
+          // Its question is over. Only now do the timers of those that waited with it fire.
+          late.fire();
+          await vi.advanceTimersByTimeAsync(300);
+          expect([await Promise.all(late.value), asked]).toEqual([[said, said, said], lost + 1]);
+          // A call that begins now asks for itself.
+          expect([await call(), asked]).toEqual([said, lost + 2]);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("the cache stays bounded, evicting the oldest entry per insert; expired entries go when read", async () => {
     let t = 1_000_000;
     const answers = new Map<string, boolean>();

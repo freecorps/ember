@@ -489,6 +489,30 @@ describe("what an object of the isolate began and never ended (it was reset, §6
     expect(w.gets(key)).toBe(2);
   });
 
+  it.each(["the head", "an object"])("a lost read of %s is made again once: those whose timers fire after the whole of it take it too", async (what) => {
+    const w = await world2();
+    const key = what === "the head" ? HEAD_KEY : "snap/g1";
+    const ask = (): Promise<unknown> => (what === "the head" ? w.src.read(w.clock, HEAD_TTL_MS, w.clock()) : w.src.object(w.ref));
+    w.hold(key);
+    await w.gone(ask, () => w.gets(key) === 1);
+    // Three wait for it, and their isolate is busy: their timers fire only when the test says so.
+    const timers: Array<() => void> = [];
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void) => timers.push(f)) as unknown as typeof setTimeout);
+    const late = [ask(), ask(), ask()];
+    spy.mockRestore();
+    expect(timers.length).toBe(3);
+    const quick = ask();
+    await pass(what === "the head" ? 11 * S : 41 * S);
+    const answer = await quick;
+    expect(w.gets(key)).toBe(2);
+    timers.forEach((f) => f());
+    const said = await Promise.all(late);
+    expect(w.gets(key)).toBe(2);
+    // One decoded copy for all of them.
+    if (what === "an object") expect(said.every((o) => o === answer)).toBe(true);
+    else expect(said).toEqual(late.map(() => expect.objectContaining({ head: (answer as HeadRead).head })));
+  });
+
   it("a lookup of the head in the colo's cache that never answers is a miss after its timeout", async () => {
     const layer: HeadCacheLayer = { getHead: never, putHead: async () => {}, getObject: async () => null, putObject: async () => {}, deleteObject: async () => {} };
     const w = await world2(layer);
