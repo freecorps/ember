@@ -39,7 +39,7 @@ function itemOf(a: Analysis, t: ts.TypeNode | undefined): ts.TypeNode | undefine
 }
 
 /** Whether something else than its own parameters says what the type of `f` is: `const size: Size = async (q) => …`, a member of what `satisfies Sizes`, a method of a class that implements one. */
-function isTypedBy(a: Analysis, f: FnNode): boolean {
+export function isTypedBy(a: Analysis, f: FnNode): boolean {
   if (ts.isFunctionDeclaration(f)) return false;
   const member = ts.isMethodDeclaration(f) ? f : ts.isPropertyDeclaration(outerOf(f).parent) ? (outerOf(f).parent as ts.PropertyDeclaration) : undefined;
   if (member && ts.isClassLike(member.parent) && member.parent.heritageClauses?.length) return true;
