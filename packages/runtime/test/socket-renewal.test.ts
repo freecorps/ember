@@ -3,7 +3,7 @@
 // Auth object is a map (`sessions`); packages/auth/test/plugins/claims.test.ts has the real one, and
 // packages/client/test/workerd/renewal.workerd.test.ts the real client.
 import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { defineApp, defineSchema, defineTable, fromAuth, mutation, query, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import type { TokenRenewal } from "../src/config.ts";
@@ -37,6 +37,10 @@ let down = false;
 let renews: boolean | undefined = true;
 /** What the shard asked `shardOf`. */
 let placed: unknown[] = [];
+/** Runs in `shardOf`, which is asked as a check begins: in the turn of the frame that is due for one, before it runs. */
+let onPlace: (() => void) | null = null;
+/** How often `app:list` ran. */
+let lists = 0;
 const verify = async (token: string, o?: { renewal?: TokenRenewal }): Promise<Identity | null> => {
   asked.push(token);
   known.push(o?.renewal);
@@ -54,7 +58,7 @@ const bodies = (ctx: unknown) => (ctx as Ctx).db.query("notes").collect().map((n
 const byOrg = { org: fromAuth("org") } as never;
 const functions = {
   app: {
-    list: query({ handler: (ctx) => bodies(ctx) }),
+    list: query({ handler: (ctx) => (lists++, bodies(ctx)) }),
     org: query({ handler: (ctx) => ({ org: org(ctx), notes: bodies(ctx).length }) }),
     mine: query({ shard: byOrg, handler: (ctx: unknown) => bodies(ctx) } as never),
     add: mutation({ args: { body: v.string() }, handler: (ctx, { body }) => (void (ctx as unknown as Ctx).db.insert("notes", { body }), org(ctx)) }),
@@ -73,7 +77,7 @@ beforeAll(() => {
     }),
     schema: defineSchema({ tables: { notes: defineTable({ body: v.string() }) } }),
     functions,
-    auth: { verify, renews: () => renews === true, shardOf: (token: string, renewal: unknown) => (placed.push([token, renewal]), 3) },
+    auth: { verify, renews: () => renews === true, shardOf: (token: string, renewal: unknown) => (placed.push([token, renewal]), onPlace?.(), 3) },
   } as never);
   // The upgrade is the Worker's, which has its own config.
   vi.spyOn(config.auth!, "verify").mockImplementation(verify);
@@ -85,7 +89,7 @@ afterAll(() => {
 const logged = vi.spyOn(console, "error").mockImplementation(() => {});
 beforeEach(() => {
   logged.mockClear();
-  [asked, known, gate, down, renews] = [[], [], null, false, true];
+  [asked, known, gate, down, renews, onPlace] = [[], [], null, false, true, null];
 });
 
 let n = 0;
@@ -662,11 +666,15 @@ describe("after the end of the identity", () => {
 });
 
 it("by the clock: an identity of a second goes on for longer, on one socket", async () => {
+  // The test's own clock: a computer that stands still, or is slow, does not move it.
+  let now = Date.now();
+  onTestFinished(() => clock.mockRestore());
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
   const shard = newShard();
   const token = session({ org: "a" }, 1);
   const c = await open(shard, token);
   await sub(c, "o", "app:org");
-  for (const end = Date.now() + 2_600; Date.now() < end; await sleep(100)) {
+  for (const end = now + 2_600; now < end; now += 100) {
     const mid = `m${++n}`;
     add(c, mid);
     expect(await answer(c, mid)).toMatchObject({ ok: true, value: "a" });
@@ -675,7 +683,178 @@ it("by the clock: an identity of a second goes on for longer, on one socket", as
   // The upgrade's look, then about one a second.
   expect(asked.length).toBeGreaterThanOrEqual(3);
   expect(asked.length).toBeLessThanOrEqual(8);
-}, 15_000);
+});
+
+describe("each kind of frame that waits for a renewal", () => {
+  type Any = ServerMessage & Record<string, unknown>;
+  /** The frame, its answer, what a good one has, and what a refused one is. */
+  const FRAMES: Array<[string, ClientMessage, (m: Any) => boolean, object, object]> = [
+    ["mut", { t: "mut", mid: "x", fn: "app:add", args: { body: "x" } }, (m) => m.t === "mres", { ok: true, value: "a" }, { ok: false, error: { code: "auth_expired" } }],
+    ["q", { t: "q", qid: "x", fn: "app:list", args: {} }, (m) => m.t === "qres", { ok: true }, { ok: false, error: { code: "auth_expired" } }],
+    ["sub", { t: "sub", qid: "x", fn: "app:list", args: {} }, (m) => (m.t === "snap" || m.t === "err") && m.qid === "x", { t: "snap" }, { t: "err", code: "auth_expired" }],
+    ["join", { t: "join", ch: "room:2", ref: 7 }, (m) => m.ref === 7, { t: "joined" }, { t: "left", code: "auth_expired" }],
+    ["pub", { t: "pub", ch: "room:1", data: "x", ref: 7 }, (m) => m.ref === 7, { t: "published" }, { t: "err", code: "auth_expired" }],
+  ];
+  /** A socket in `room:1`, which somebody else is in too. */
+  async function joined(shard: string, token = session()) {
+    const [c, other] = [await open(shard, token), await open(shard, session())];
+    for (const x of [c, other]) {
+      x.send({ t: "join", ch: "room:1", ref: 1 } as ClientMessage);
+      await x.waitFor((m) => m.t === "joined");
+    }
+    return { c, other, sid: (await attachments(shard)).find((a) => a.token === token)!.sid };
+  }
+  const setTime = (shard: string, sid: string, exp: number, renew?: number) =>
+    inside(shard, (i, st) => {
+      for (const ws of st.getWebSockets()) {
+        const { renew: _r, ...att } = ws.deserializeAttachment() as Attachment;
+        if (att.sid === sid) i.saveAttachment(ws, { ...att, ...(renew !== undefined ? { renew } : {}), identity: { ...att.identity!, exp } } as Attachment);
+      }
+    });
+
+  // In local workerd the clock moves while code runs, so the identity may end between any two looks at it.
+  describe.each([["due for a renewal", true], ["not due yet", false]])("%s, and the identity ends at any look at the clock", (_, due) => {
+    it.each(FRAMES)("%s: answered, and the client hears of nothing", async (_t, frame, isAnswer, good) => {
+      const shard = newShard();
+      const { c, sid } = await joined(shard);
+      let looks = Infinity;
+      let left = 0;
+      for (; left <= looks; left++) {
+        // (What the last check said would do for this one.)
+        await inside(shard, (i) => i.tokenChecks.forget(() => true));
+        const end = Math.floor(Date.now() / 1000) + 60;
+        await setTime(shard, sid, end, due ? 1 : end * 1000);
+        c.frames.length = 0;
+        let now = end * 1000 - left;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now++);
+        try {
+          c.send(frame);
+          expect(await c.waitFor(isAnswer as never), `the end is ${left} looks away`).toMatchObject(good);
+          looks = now - (end * 1000 - left);
+        } finally {
+          clock.mockRestore();
+        }
+        expect(c.frames.filter((m) => m.t === "authExpired" || m.t === "err" || m.t === "left"), `the end is ${left} looks away`).toEqual([]);
+        if (frame.t === "sub") c.send({ t: "unsub", qid: "x" });
+        if (frame.t === "join") c.send({ t: "leave", ch: "room:2" } as ClientMessage);
+      }
+      expect(left).toBeGreaterThan(2);
+    });
+  });
+
+  it.each(FRAMES)("%s: refused at the end of an identity that the shard does not renew", async (_t, frame, isAnswer, _good, bad) => {
+    const jwt = `${btoa("{}")}.${btoa(JSON.stringify({ sub: "ann" }))}.x${++n}`;
+    for (const how of ["a JWT", "a session that is gone"]) {
+      const token = how === "a JWT" ? jwt : session();
+      sessions.set(token, { claims: { org: "a" }, ttl: HOUR });
+      const shard = newShard();
+      const { c, sid } = await joined(shard, token);
+      if (how === "a JWT") await setTime(shard, sid, 1);
+      else {
+        sessions.get(token)!.gone = true;
+        await pass(shard, "end");
+        c.send({ t: "q", qid: "ends it", fn: "app:list", args: {} });
+        await c.waitFor(is("qres"));
+      }
+      asked = [];
+      c.frames.length = 0;
+      c.send(frame);
+      expect(await c.waitFor(isAnswer as never), how).toMatchObject(bad);
+      if (how === "a JWT") expect(c.frames.filter(is("authExpired"))).toEqual([{ t: "authExpired" }]);
+      expect(asked).toEqual([]);
+      expect(await wrote(shard)).toEqual([]);
+    }
+  });
+
+  it.each(FRAMES)("%s: refused by a revocation that comes after the frame was let through, before it runs", async (_t, frame, isAnswer, _good, bad) => {
+    // Remembered, and not.
+    for (const forMs of [60_000, 0]) {
+      const shard = newShard();
+      const { c, sid } = await joined(shard);
+      await setTime(shard, sid, Date.now() / 1000 + 60, 1);
+      await inside(shard, (i) => {
+        i.tokenChecks.forget(() => true);
+        onPlace = () => ((onPlace = null), void (i as unknown as Shard).revokeSockets(shard, { claim: "org", value: "a" }, { forMs }));
+      });
+      c.send(frame);
+      expect(await c.waitFor(isAnswer as never), `for ${forMs} ms`).toMatchObject(bad);
+      expect(onPlace).toBeNull();
+      expect(await wrote(shard)).toEqual([]);
+    }
+  });
+
+  it.each(FRAMES)("%s: does not run on a socket that is closed after the frame was let through", async (_t, frame) => {
+    const shard = newShard();
+    const { c, other, sid } = await joined(shard);
+    await setTime(shard, sid, Date.now() / 1000 + 60, 1);
+    await inside(shard, (i) => {
+      i.tokenChecks.forget(() => true);
+      onPlace = () => ((onPlace = null), void (i as unknown as Shard).revokeSockets(shard, { claim: "org", value: "a" }, { forMs: 0, close: true }));
+    });
+    // (Not reached by the revocation: it would hear a message.)
+    await inside(shard, (i, st) => {
+      for (const ws of st.getWebSockets()) {
+        const att = ws.deserializeAttachment() as Attachment;
+        if (att.sid !== sid) i.saveAttachment(ws, { ...att, identity: { ...att.identity!, claims: { org: "b" } } });
+      }
+    });
+    other.frames.length = 0;
+    lists = 0;
+    const closed = closing(c);
+    c.send(frame);
+    expect(await closed).toBe(4401);
+    expect(lists).toBe(0);
+    expect(await wrote(shard)).toEqual([]);
+    expect(other.frames.filter(is("msg"))).toEqual([]);
+  });
+
+  // Not reached by `revokeSockets`, which ends the access of every socket itself: the last word is still the revocation's.
+  describe("an access that a remembered revocation reaches, and that was not ended", () => {
+    /** The answer to `frame`; the revocation is remembered for `looks` more looks at the clock. */
+    async function revoked(frame: ClientMessage, isAnswer: (m: Any) => boolean, ended: boolean, looks: number) {
+      const shard = newShard();
+      const { c, sid } = await joined(shard);
+      const start = Date.now();
+      await setTime(shard, sid, ended ? 1 : start / 1000 + HOUR, ended ? 1 : start + HOUR * 1000);
+      await inside(shard, (i, st) => {
+        st.storage.sql.exec("INSERT INTO _ember_revoked(k, at, until) VALUES (?, ?, ?)", 'claim:org="a"', start, start + looks);
+        (i as unknown as { revocations: null }).revocations = null;
+        i.tokenChecks.forget(() => true);
+      });
+      asked = [];
+      c.frames.length = 0;
+      let now = start;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now++);
+      try {
+        c.send(frame);
+        const m = await c.waitFor(isAnswer as never);
+        return { m, looked: now - start, checked: asked.length > 0, told: c.frames.filter(is("authExpired")), rows: await wrote(shard) };
+      } finally {
+        clock.mockRestore();
+      }
+    }
+
+    it.each(FRAMES)("%s: refused, and the client is told once", async (_t, frame, isAnswer, _good, bad) => {
+      for (const ended of [true, false]) {
+        const r = await revoked(frame, isAnswer, ended, 60_000);
+        expect(r.m, `ended: ${ended}`).toMatchObject(bad);
+        expect(r.told, `ended: ${ended}`).toEqual([{ t: "authExpired", revoked: true }]);
+        expect([r.checked, r.rows], `ended: ${ended}`).toEqual([false, []]);
+      }
+    });
+
+    it.each(FRAMES)("%s: when it lapses at any look at the clock, never run under the identity that ended", async (_t, frame, isAnswer, good, bad) => {
+      const seen = new Set<boolean>();
+      for (let left = 0, { looked } = await revoked(frame, isAnswer, true, 60_000); left <= looked; left++) {
+        const r = await revoked(frame, isAnswer, true, left);
+        // Good only under an identity that the token was asked for again.
+        expect(r.m, `it lapses ${left} looks away`).toMatchObject(r.checked ? good : bad);
+        seen.add(r.checked);
+      }
+      expect(seen).toEqual(new Set([true, false]));
+    });
+  });
+});
 
 const asker = (waits = () => true): Asker => ({ renewal: () => ({ subject: "ann" }), waits });
 
