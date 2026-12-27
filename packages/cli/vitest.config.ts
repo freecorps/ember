@@ -23,6 +23,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-states-held.test.ts": 38.2,
   "test/auth-todo.test.ts": 37.6,
   "test/migrate-started-table.test.ts": 36.5,
+  "test/migrate-inner-db.test.ts": 36,
   "test/migrate-auth-property.test.ts": 36.3,
   "test/import-replicated.test.ts": 36.2,
   "test/migrate-touches.test.ts": 33.7,
