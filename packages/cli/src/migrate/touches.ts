@@ -255,6 +255,8 @@ interface Fills {
   flat: Array<{ x: ts.CallExpression | ts.NewExpression; i: number }>;
   /** What is returned of it, by any function. */
   back: ts.Expression[];
+  /** Whether a method is called on it that may put what it has in another place of it: `rows.copyWithin(0, 1)`, `rows[name](0, 1)`. */
+  isMixed: boolean;
 }
 /** Where what is read comes from, as far as it is followed. */
 interface Origin {
@@ -279,6 +281,8 @@ const OF_PARTS = new Set(["entries", "fromEntries", "keys", "values"]);
 const EACH = new Set("map filter find some every forEach flatMap".split(" "));
 /** What gives some of the elements of a list, or all of them, in some order. */
 const KEEPS_EACH = new Set("filter slice sort toSorted reverse toReversed values".split(" "));
+/** What puts nothing in a list but what it is given (`Fills.put`), and leaves each element that it has in one place, or in none. */
+const LEAVES_EACH = new Set([...EACH, ...KEEPS_EACH, ..."push unshift splice fill pop shift set add delete clear next".split(" ")]);
 const isEmpty = (e: ts.Expression): boolean => { const x = skipOuter(e); return ts.isArrayLiteralExpression(x) && !x.elements.length; };
 /** What a query of Convex's own has before it is asked: each gives the same rows, or fewer. */
 const NARROWS = new Set("withIndex withSearchIndex fullTableScan filter order".split(" "));
@@ -3981,7 +3985,7 @@ export class Database {
     const hit = this.filled.get(d);
     if (hit) return hit;
     // (The same: anything may be put in it.)
-    const all: Fills = { put: [], given: [], open: this.filling.has(d), kept: [], flat: [], back: [] };
+    const all: Fills = { put: [], given: [], open: this.filling.has(d), kept: [], flat: [], back: [], isMixed: false };
     if (all.open) return all;
     this.filling.add(d);
     const isCut = this.knots.isCut(() => this.fill(d, all));
@@ -4008,6 +4012,7 @@ export class Database {
         const name = ts.isPropertyAccessExpression(e) ? e.name.text : "";
         if (this.functionOf(e as ts.Expression)) return void (this.isStill(p) || (all.open = true));
         if (this.a.mayBeOwn(e as ts.Expression)) return void (all.open = true);
+        all.isMixed ||= !isPure(name) && !LEAVES_EACH.has(name) && !((ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) && isValue(this.a.checker.getTypeAtLocation(e.expression)));
         for (const y of p.arguments) {
           const fns = this.callbacks(y);
           if (fns) for (const f of fns) f.parameters.forEach((q) => under(q.name));
@@ -5131,11 +5136,11 @@ export class Database {
     }
     return false;
   }
-  /** Whether nothing is put in the list that `d` names, there or by a function that is given it. */
+  /** Whether nothing is put in the list that `d` names, nor one of its own once more, there or by a function that is given it. */
   private isAsGiven(d: ts.Node, seen = new Set<ts.Node>()): boolean {
     if (seen.has(d)) return true;
     seen.add(d);
-    const { put, given, open, flat } = this.fills(d);
+    const { put, given, open, flat, isMixed } = this.fills(d);
     const isNoId = (y: ts.Expression): boolean => partsOf(this.a.checker.getTypeAtLocation(y)).every((t) => !!(t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
     const isLeft = (f: FnNode, i: number): boolean => {
       // (`...lines` is a list of its own, which has it as a part.)
@@ -5143,7 +5148,7 @@ export class Database {
       return !usesArguments(f) && (!p || (ts.isIdentifier(p.name) && this.isAsGiven(p, seen)));
     };
     // (`flat`: a list of texts, given to anything. A package may put something in it too; the language's own `new Set(ids)` does not.)
-    return !open && put.every(isNoId) && given.every(({ f, i }) => isLeft(f, i)) && flat.every(({ x, i }) => {
+    return !open && !isMixed && put.every(isNoId) && given.every(({ f, i }) => isLeft(f, i)) && flat.every(({ x, i }) => {
       if (this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration)) return true;
       const fs = ts.isCallExpression(x) && !x.arguments.slice(0, i).some(ts.isSpreadElement) ? this.targets(x.expression) : undefined;
       return !!fs?.length && fs.every((f) => isLeft(f, i));
