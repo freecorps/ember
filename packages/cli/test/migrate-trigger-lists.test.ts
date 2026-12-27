@@ -165,9 +165,9 @@ describe("the tables of a loop that registers triggers", () => {
 
 /** What the codemod says of the triggers of an app with settings of its own; nothing when they convert. (`→ lib/k.ts`: a link to that.) */
 let apps = 0;
-const ownApp = (b: string, options: object, files: Record<string, string>): string => {
+const ownApp = (b: string, options: object, files: Record<string, string>, head = HEAD): string => {
   const dir = join(root, `own-${++apps}`);
-  const all = { "convex/tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, allowJs: true, ...options } }), "convex/b.ts": `${HEAD}${b}for (const table of LIST) triggers.register(table, async (ctx: any) => { await ctx.db.get(table); });\n${DEFS}`, ...files };
+  const all = { "convex/tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, allowJs: true, ...options } }), "convex/b.ts": `${head}${b}for (const table of LIST) triggers.register(table, async (ctx: any) => { await ctx.db.get(table); });\n${DEFS}`, ...files };
   for (const [path, text] of Object.entries(all)) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     if (text.startsWith("→ ")) symlinkSync(join(dir, text.slice(2)), join(dir, path));
@@ -180,8 +180,12 @@ const ownApp = (b: string, options: object, files: Record<string, string>): stri
   const r = migrateConvex({ src: join(dir, "convex"), dryRun: true });
   const manual = r.findings.find((f) => f.file === "b.ts" && /not every trigger of its `Triggers`/.test(f.message))?.message;
   expect(/docsTrigger = /.test(r.outputs["b.ts"]!)).toBe(!manual);
-  return manual?.split("known for sure: ")[1] ?? "";
+  // (No file is left out for an error of the codemod.)
+  if (manual) expect(r.outputs["b.ts"]).toContain('notMigrated("guarded")');
+  return manual?.split("known for sure: ")[1] ?? (manual ? REFUSES : "");
 };
+const REFUSES = "(of which the item names no list)";
+const LIST = `const LIST = ["docs", "audit"] as const;\n`;
 const TWO = `export const LIST = ["docs", "audit"] as const;\n`;
 const DOCS = `export const LIST = ["docs"] as const;\n`;
 const NODE = { module: "NodeNext", moduleResolution: "NodeNext" };
@@ -207,6 +211,15 @@ describe("the file that runs, in an app with settings of its own", () => {
     ["a folder that is a link", /^$/, `import { LIST } from "./way/k";\n${NEW}`, BASE, { "convex/way": "→ lib", "lib/k.ts": TWO }],
   ])("%s", (_, says, b, options, files) => {
     expect(ownApp(b, options, files)).toMatch(says);
+  });
+  // (`Triggers` is a name that others may have.)
+  it.each<[form: string, b: string, files: Record<string, string>]>([
+    ["a class of the app over the one of convex-helpers", `import { Triggers as Base } from "convex-helpers/server/triggers";\nclass Triggers extends Base<any> {}\n${LIST}const triggers = new Triggers();\n`, {}],
+    ["a package that exports it again", `import { Triggers } from "@acme/px";\n${LIST}${NEW}`, px({ ".": "./index.ts" }, { "px/index.ts": `export { Triggers } from "convex-helpers/server/triggers";\n` })],
+  ])("a loop refuses on the `Triggers` of %s", (_, b, files) => {
+    const head = HEAD.replace(/^import \{ Triggers \}.*\n/m, "");
+    expect(head).not.toBe(HEAD);
+    expect(ownApp(b, BASE, files, head)).toBe(REFUSES);
   });
 });
 

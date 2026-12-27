@@ -398,7 +398,8 @@ export class TableLists {
   // ------------------------------------------------------------------------------------- that nothing changes it
 
   private readonly followed = new Map<ts.Node, Set<Value>>();
-  private readonly bags = new Set<ts.VariableDeclaration>();
+  /** What `follow` found of each list that is asked whether it stays one. */
+  private readonly bags = new Map<ts.VariableDeclaration, { uses: Unread[]; files: Set<ts.SourceFile> }>();
   /** Each use of a name of `vs`, in all files: those that may change it are kept in `uses`. */
   private follow(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, vs: readonly Value[]): void {
     let done = this.followed.get(d);
@@ -595,6 +596,18 @@ export class TableLists {
     if (d.getSourceFile() !== x.getSourceFile()) this.files.add(d.getSourceFile());
     return this.a.bodyOf(d);
   }
+  private bag(d: ts.VariableDeclaration): void {
+    let hit = this.bags.get(d);
+    if (!hit) {
+      this.bags.set(d, (hit = { uses: [], files: new Set() }));
+      const { uses, files } = this;
+      [this.uses, this.files] = [hit.uses, hit.files];
+      this.follow(d, [new Bag([])]);
+      [this.uses, this.files] = [uses, files];
+    }
+    this.note(...hit.uses);
+    for (const sf of hit.files) this.files.add(sf);
+  }
   /** Whether it is a list of the language: one that is written there, or made of such a one. A type is no proof. */
   private isArray(e: ts.Expression): boolean {
     const x = skipOuter(e);
@@ -606,10 +619,7 @@ export class TableLists {
       if (d && d.getSourceFile() !== x.getSourceFile()) this.files.add(d.getSourceFile());
       if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !d.initializer || !(d.parent.flags & ts.NodeFlags.Const) || !isOwn(d.getSourceFile()) || isInNamespace(d) || !this.isArray(d.initializer)) return false;
       // (`bag.map = …`, `Object.assign(bag, …)`)
-      if (ts.isArrayLiteralExpression(skipOuter(d.initializer)) && !this.bags.has(d)) {
-        this.bags.add(d);
-        this.follow(d, [new Bag([])]);
-      }
+      if (ts.isArrayLiteralExpression(skipOuter(d.initializer))) this.bag(d);
       return true;
     }
     const on = ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;

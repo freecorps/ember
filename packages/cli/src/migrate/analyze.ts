@@ -1665,7 +1665,9 @@ export class Analysis {
   private readonly lists = new TableLists(this);
   /** (`table`: the first of what `register` is given.) */
   private tablesOf({ loop, each, does, where }: LoopAt, table: ts.Expression, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
-    const on = this.registryOf((skipOuter((table.parent as ts.CallExpression).expression) as ts.PropertyAccessExpression).expression)!;
+    const on = this.registryOf((skipOuter((table.parent as ts.CallExpression).expression) as ts.PropertyAccessExpression).expression);
+    // (A class of that name that is not the one of convex-helpers.)
+    if (!on) return [{ at: table.parent }];
     const of = this.lists.of(loop.expression, each, on.getSourceFile(), where);
     if ("unread" in of) return of.unread.map(({ at, why }) => ({ at, loop, why }));
     // (`Object.keys(BY) as "docs"[]`: `triggerOn("audit")` would not type-check.)
