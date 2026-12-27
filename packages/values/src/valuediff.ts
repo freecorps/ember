@@ -240,11 +240,12 @@ const idOf = (x: unknown): string | undefined => {
 
 /**
  * Every part is compared before it is shared, so matching rows by `_id` needs no validation (a duplicate id only
- * shares less). Decoded values are plain objects and arrays: no allocation per object (no `Object.keys`).
+ * shares less). Decoded values are plain objects and arrays: no allocation per object (no `Object.keys`). Equal is
+ * `Object.is`, as on the wire: `0` is not `-0`, and NaN is NaN.
  */
 function share(prev: unknown, next: unknown, depth: number): unknown {
-  if (prev === next) return prev;
-  if (typeof next !== "object" || next === null) return Object.is(prev, next) ? prev : next;
+  if (Object.is(prev, next)) return prev;
+  if (typeof next !== "object" || next === null) return next;
   if (typeof prev !== "object" || prev === null || depth > 64) return next;
   if (Array.isArray(next)) {
     if (!Array.isArray(prev)) return next;
@@ -265,7 +266,7 @@ function share(prev: unknown, next: unknown, depth: number): unknown {
       const before = byId ? (id === undefined ? undefined : byId.get(id)) : prev[i];
       const v = before === undefined ? x : share(before, x, depth + 1);
       if (v !== x) next[i] = v;
-      if (same && v !== prev[i]) same = false;
+      if (same && !Object.is(v, prev[i])) same = false;
     }
     return same ? prev : next;
   }
@@ -282,7 +283,7 @@ function share(prev: unknown, next: unknown, depth: number): unknown {
     const pv = k === "__proto__" && !Object.prototype.hasOwnProperty.call(p, k) ? undefined : p[k];
     const v = pv === undefined ? nv : share(pv, nv, depth + 1);
     if (v !== nv) setField(o, k, v);
-    if (same && v !== pv) same = false;
+    if (same && !Object.is(v, pv)) same = false;
   }
   if (same) {
     let before = 0;

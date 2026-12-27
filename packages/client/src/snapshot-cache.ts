@@ -680,7 +680,7 @@ class SplitCache implements SnapshotCache {
     if (this.role === "closed") return;
     const q = qid(identity, key);
     const e = this.entries.get(q);
-    if (e && e.loaded && e.value === entry.value && e.epoch === entry.epoch && e.ik === entry.ik) {
+    if (e && e.loaded && Object.is(e.value, entry.value) && e.epoch === entry.epoch && e.ik === entry.ik) {
       // the very value held, confirmed at a newer version
       this.touch(identity, key, entry);
       return;
@@ -713,7 +713,7 @@ class SplitCache implements SnapshotCache {
   touch(identity: string, key: string, entry: CachedSnapshot): void {
     if (this.role === "closed") return;
     const e = this.entries.get(qid(identity, key));
-    if (!e || !e.loaded || e.value !== entry.value || e.epoch !== entry.epoch || e.ik !== entry.ik || !(entry.version > e.version)) return;
+    if (!e || !e.loaded || !Object.is(e.value, entry.value) || e.epoch !== entry.epoch || e.ik !== entry.ik || !(entry.version > e.version)) return;
     e.version = entry.version;
     if (this.role === "writer") {
       if (e.stored?.[8] === e.gen) this.indexDirty = true;
