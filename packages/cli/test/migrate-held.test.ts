@@ -258,6 +258,52 @@ const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  awa
   it.each(["(x as string)", "x!", "...([x] as const)", "JSON.parse(x)", "ctx.auth"])("a function that cannot fail, given `%s`: manual", (given) => {
     expect(run("mutation", KEYED.replace("keyOf(x)", `keyOf(${given})`), keyOf("")).manual.map((x) => x.message).join()).toMatch(/an element may throw before it is a Promise/);
   });
+  // (`TITLES[1].title` is not there, and only a cast says that it is.)
+  const LOANS = `const TITLES = '[{"title":"a"},{},{"title":"c"}]';\n`;
+  const over = (list: string, given = "loan.title", first = "") => `    ${first}\n${KEYED.replace("ids.map((x)", `${list}.map((loan)`).replace("keyOf(x)", `keyOf(${given})`)}`;
+  const listed = (before: string, ...of: Parameters<typeof over>) => run("mutation", over(...of), `${LOANS}interface Loan { title: string; of?: { title: string } }\n${before}${keyOf("")}`);
+  it.each<[string, string, ...Parameters<typeof over>]>([
+    ["a list that a cast makes", "", "loans", "loan.title", "const loans = JSON.parse(TITLES) as { title: string }[];"],
+    ["one written there", "", "(JSON.parse(TITLES) as Loan[])"],
+    ["one with a type, of what may be anything", "", "loans", "loan.title", "const loans: Loan[] = JSON.parse(TITLES);"],
+    ["one of a module", "const ALL = JSON.parse(TITLES) as Loan[];\n", "ALL"],
+    ["one that a function gives", "const load = (): Loan[] => JSON.parse(TITLES);\n", "load()"],
+    ["one that a function gives, by a name of its own", "function load() {\n  const all = JSON.parse(TITLES) as Loan[];\n  return all.filter((x) => x.of === undefined);\n}\n", "load()"],
+    ["what is made of one", "", "loans", "loan.title", "const loans = (JSON.parse(TITLES) as Loan[]).map((x) => ({ title: x.title }));"],
+    ["what is pushed", "", "loans", "loan.title", "const loans: Loan[] = [];\n    loans.push(JSON.parse(TITLES) as Loan);"],
+    ["what is put in one later", "", "loans", "loan.title", 'const loans: Loan[] = [{ title: "a" }];\n    loans[0]!.title = JSON.parse(TITLES);'],
+    ["what is spread", "", "[...(JSON.parse(TITLES) as Loan[])]"],
+    ["a member by a pattern", "", "ids", "title", "const { title } = JSON.parse(TITLES) as Loan;"],
+    ["one of a list by its place", "", "ids", "loans[1]!.title", 'const loans: Loan[] = [{ title: "a" }];'],
+    ["one of a record by its name", "", "ids", "titles.none", 'const titles: Record<string, string> = { a: "a" };'],
+    ["a `let`", "", "ids", "title", 'let title = "a";\n    if (ids.length) title = JSON.parse(TITLES);'],
+  ])("a function that cannot fail, given a text of %s: manual", (_, before, ...of) => {
+    const { why, handler } = listed(before, ...of);
+    expect(why).toMatch(/an element may throw before it is a Promise \(`keyOf\(/);
+    expect(handler).not.toContain("runAll(");
+  });
+  it("the same, of what a helper is given by a cast: manual", () => {
+    const save = `async function save(ctx: MutationCtx, loans: Loan[]) {\n${over("loans").replaceAll("    ", "  ")}\n}\n`;
+    const at = (given: string) => run("mutation", `    await save(ctx, ${given});`, `${LOANS}interface Loan { title: string }\n${keyOf("")}${save}`).manual.map((x) => x.message).join();
+    expect(at("JSON.parse(TITLES) as Loan[]")).toMatch(/an element may throw before it is a Promise \(`keyOf\(loan\.title\)`/);
+    expect(at("ids.map((x) => ({ title: x }))")).toBe("");
+  });
+  it.each<[string, string, ...Parameters<typeof over>]>([
+    ["a list that is written there", "", '[{ title: "a" }]'],
+    ["a list of a module", 'const ALL: Loan[] = [{ title: "a" }, { title: "b" }];\n', "ALL"],
+    ["what is made of what the handler is given", "", "loans", "loan.title", "const loans = ids.map((x) => ({ title: x.trim() }));"],
+    ["what is pushed", "", "loans", "loan.title", "const loans: Loan[] = [];\n    for (const x of ids) loans.push({ title: x });"],
+    ["what a function gives", 'const load = (ids: string[]): Loan[] => ids.map((title) => ({ title }));\n', "load(ids)"],
+  ])("a function that cannot fail, given a text of %s: runAll", (_, before, ...of) => {
+    const { manual, handler } = listed(before, ...of);
+    expect(manual).toEqual([]);
+    expect(handler).toContain("runAll(");
+  });
+  it("a text by `padStart` of a width that is written there: runAll, but not of one that makes it too long", () => {
+    const pad = (by: string) => run("mutation", KEYED, `const keyOf = (value: string) => value.${by};\n`).manual.map((x) => x.message).join();
+    for (const by of ['padStart(8, "0")', "padEnd(10_000)"]) expect(pad(by)).toBe("");
+    for (const by of ['padStart(1e10, "x")', "padEnd(536870889)", "padStart(value.length)"]) expect(pad(by)).toMatch(/an element may throw before it is a Promise \(`keyOf\(x\)`/);
+  });
   it("what a text of the app is made of, by functions that cannot fail: runAll", () => {
     const more = 'const GAP = /\\s+/g;\nconst LONG = 40;\nconst clean = (text: string) => text.trim().replace(GAP, " ");\n';
     const before = `${more}function keyOf(value: string, end = "") {\n  const text = clean(value).normalize("NFC");\n  return text.slice(0, LONG) + end;\n}\n`;
@@ -283,7 +329,7 @@ const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  awa
     ["what is given another", LIST, DAYS.replace('"days" in kind', '"days" in (kind = JSON.parse("1"))')],
     ["another object", LIST, DAYS.replace("in kind", 'in (JSON.parse("1") as object)')],
   ])("`in` of %s: manual", (_, list, body) => {
-    const { why, handler } = inKinds(list, body);
+    const { why, handler } = inKinds(list, (body ?? DAYS).replace("keyOf(kind.label)", '"a"'));
     expect(why).toMatch(/an element may throw before it is a Promise \(`"days" in /);
     expect(handler).not.toContain("runAll(");
   });

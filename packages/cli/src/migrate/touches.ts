@@ -1822,7 +1822,65 @@ export class Database {
     // (A write that may have a trigger to run: each waits for the triggers of the one before it, `lockedWrite`.)
     const w = skipOuter(call);
     const segs = ts.isCallExpression(w) ? this.a.ctxPath(w.expression) : undefined;
-    return segs?.[1] === "db" && segs.length === 3 && !READS.has(segs[2]!) && !(w as ts.CallExpression).arguments.some((y) => clash(this.of(y), this.of(w)));
+    if (segs?.[1] !== "db" || segs.length !== 3 || READS.has(segs[2]!)) return false;
+    // (Of tables of which only some have one, those that have none wait for nobody, and go in between.)
+    if (this.isMixed(w as ts.CallExpression)) return false;
+    return !(w as ts.CallExpression).arguments.some((y) => clash(this.of(y), this.of(w)));
+  }
+  /** Whether the write `w`, of one of `tables`, may be of one that has a trigger and then of one that has none. */
+  private isMixed(w: ts.CallExpression, tables = this.tablesOf(w)): boolean {
+    // (One table has a trigger or not, for every write.)
+    return (tables.length !== 1 || (tables[0] === ALL && !this.isOfOneQuery(dbArgs(this.a.checker, this.a.ctxPath(w.expression)?.[2] ?? "", w.arguments).id))) && !tables.every((t) => this.a.hasTriggers(t)) && tables.some((t) => this.a.triggersOf(t).length > 0);
+  }
+  /** `r._id` of `rows.map((r) => ...)` over the rows of one query: they are of one table, also where the types do not say which. */
+  private isOfOneQuery(id: ts.Expression | undefined): boolean {
+    const x = id && skipOuter(id);
+    const of = x && ts.isPropertyAccessExpression(x) && x.name.text === "_id" ? skipOuter(x.expression) : undefined;
+    const p = of && ts.isIdentifier(of) ? this.a.declOf(of) : undefined;
+    if (!p || this.a.reassigned(p)) return false;
+    const f = ts.isParameter(p) && isFnNode(p.parent) && p.parent.parameters[0] === p ? outerOf(p.parent as ts.Expression) : undefined;
+    const call = f?.parent;
+    let list = call && ts.isCallExpression(call) && call.arguments[0] === f && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "map" ? skipOuter(call.expression.expression) : undefined;
+    for (let i = 0; list && i < 16; i++) {
+      if (ts.isAwaitExpression(list)) list = skipOuter(list.expression);
+      else if (ts.isIdentifier(list)) list = ((y) => y && skipOuter(y))(this.a.constInit(list));
+      else if (!ts.isCallExpression(list)) return false;
+      else if (this.a.isQueryTerminal(list) || (this.a.isSyncCtxCall(list) && QUERY_TERMINALS.has(((y) => (ts.isPropertyAccessExpression(y) ? y.name.text : ""))(list.expression)))) return true;
+      else if (ts.isPropertyAccessExpression(list.expression) && /^(filter|slice|sort|toSorted|reverse)$/.test(list.expression.name.text)) list = skipOuter(list.expression.expression);
+      else return false;
+    }
+    return false;
+  }
+  /**
+   * `ids.map((x) => ctx.db.patch(x, doc))` of ids of two tables, of which one has a trigger that reads or writes the other: the write of
+   * that other waits for no lock, so in Convex it lands before the trigger of the first runs. The call, in what `each` runs, and that
+   * table (`ALL`: one that is not known).
+   */
+  outOfTurn(each: FnNode): { at: ts.CallExpression; table: string } | undefined {
+    const triggers = new Set<unknown>(this.a.triggersOf(ALL).flatMap((f) => (f ? [f, f.body] : [])));
+    const seen = new Set<ts.Node>([each.body!]);
+    let hit: { at: ts.CallExpression; table: string } | undefined;
+    for (const f of seen) {
+      const visit = (n: ts.Node): void => {
+        if (hit) return;
+        const segs = ts.isCallExpression(n) ? this.a.ctxPath(n.expression) : undefined;
+        if (segs?.[1] === "db" && segs.length === 3 && !READS.has(segs[2]!)) {
+          const tables = this.tablesOf(n as ts.CallExpression);
+          const free = this.isMixed(n as ts.CallExpression, tables) ? new Set(tables.filter((t) => !this.a.hasTriggers(t))) : new Set<string>();
+          for (const by of free.size ? tables.flatMap((t) => this.a.triggersOf(t)) : []) {
+            const does = by?.body && this.of(by.body);
+            const table = does ? [...free].find((t) => isShared(new Set([t]), does.reads) || isShared(new Set([t]), does.writes)) : ALL;
+            if (table !== undefined) hit ??= { at: n as ts.CallExpression, table };
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(f);
+      if (hit) return hit;
+      // (What a trigger writes is written while no other write that has one goes on.)
+      for (const g of this.ownOf(f).runs) if (!triggers.has(g)) seen.add(g);
+    }
+    return undefined;
   }
   /** The `Set` that both add to. */
   bothAdd(x: ts.Node, y: ts.Node): ts.Node | undefined {
@@ -2835,7 +2893,19 @@ export class Database {
     if (this.throwsOnly !== undefined) return this.throwsOnly;
     this.throwsOnly = false; // (asked for again on the way: `throw e`, of what it is asked for)
     const isCatchs = (e: ts.Expression): boolean => ((x) => ts.isIdentifier(x) && ((d) => !!d && ts.isCatchClause(d.parent) && !this.a.reassigned(d))(this.a.declOf(x)))(skipOuter(e));
-    const isError = (e: ts.Expression): boolean => !ts.isSpreadElement(e) && (isCatchs(e) || !this.isTrap(e));
+    // (Where a `Proxy` may be of any type, `throw follow(error)`: only what is made there, or in the function that gives it.)
+    const hasHandlers = this.written.handlers.length > 0 || this.written.trapped.some((t) => t.by);
+    const isMade = (e: ts.Expression, seen: readonly ts.Node[] = []): boolean => {
+      const x = skipOuter(e);
+      const next = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
+      if (isCatchs(x) || isValue(this.a.checker.getTypeAtLocation(x))) return true;
+      if (next && next !== x) return isMade(next, seen);
+      if (ts.isConditionalExpression(x)) return isMade(x.whenTrue, seen) && isMade(x.whenFalse, seen);
+      if (ts.isNewExpression(x)) return !this.isProxy(x.expression);
+      const f = ts.isCallExpression(x) ? this.a.functionOf(x.expression) : undefined;
+      return !!f && !seen.includes(f) && this.a.returnsOf(f).every((r) => !!r && isMade(r, [...seen, f]));
+    };
+    const isError = (e: ts.Expression): boolean => !ts.isSpreadElement(e) && (isCatchs(e) || (!this.isTrap(e) && (!hasHandlers || isMade(e))));
     // (`new Promise((done, fail) => ...)`: `fail(x)`, and nothing else is done with it.)
     const fails = (n: ts.NewExpression): boolean => {
       const f = n.arguments?.[0] && skipOuter(n.arguments[0]);

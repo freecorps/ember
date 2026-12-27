@@ -132,6 +132,8 @@ function merges(s: ts.Statement): { by: ts.IfStatement; on: readonly ts.Expressi
   if (!none || !some || next.thenStatement.statements.length < 2 || one === undefined || one !== other || !ts.isIdentifier(key) || !isPath(on)) return undefined;
   return [none, some].every((y) => y.key === key.text && textOf(y.on) === textOf(on)) ? { by: next, on: [on, none.on, some.on] } : undefined;
 }
+/** The name of the `Set` or the flag that what is done once is marked in: `started`. Undefined of what is merged by a key. */
+export const markedBy = (by: ts.Node): string | undefined => (ts.isIfStatement(by) ? takes(by)?.asked.on.name.text : undefined);
 /** Whether it is what is merged by a key, and not what is done once. */
 export const isMerge = (by: ts.Node): boolean => ts.isIfStatement(by) && !takes(by);
 /** The `if` by which `on`, `run.queued` or `run.started`, is taken: of where it is asked, and of where it is marked. */

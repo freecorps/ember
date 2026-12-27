@@ -1825,6 +1825,8 @@ export class Analysis {
   private readonly actionMiddlewares = new Set<FnNode>();
   /** Each `onSuccess` of a customization, and what it runs in. */
   readonly hookKinds = new Map<FnNode, BuilderKind>();
+  /** What a customization of a query or a mutation gives with an `onSuccess` that is not found. */
+  unseenHook: ts.Node | undefined;
   /** Those of a query or mutation builder that action code uses too: they stay async (`addMiddlewares`). */
   readonly sharedWithActions = new Set<FnNode>();
   /** Who may call each function (callers.ts); from the end of step 1. */
@@ -1842,6 +1844,8 @@ export class Analysis {
     for (const fn of this.actionMiddlewares) for (const hook of this.hooksOf(fn)) this.hookKinds.set(hook, "action");
     this.each(this.middlewares, (m) => m.fn, ({ fn, kind, name }) => {
       for (const hook of this.hooksOf(fn)) this.hookKinds.set(hook, kind);
+      const gives = this.returnsOf(fn).filter((r) => !!r && !!this.checker.getNonNullableType(this.checker.getTypeAtLocation(r)).getProperty("onSuccess"));
+      if (gives.length > this.hooksOf(fn).length) this.unseenHook ??= gives[0] ?? undefined;
       const caller = this.callers.unseen(fn);
       if (caller) {
         // Queries and mutations get a copy of it, or the builder is one that refuses.
@@ -3853,8 +3857,9 @@ export class Analysis {
 
   /** What an element does once in the transaction, by a mark on the ctx, or merges there: in Convex the code after the `catch` may have done it before. */
   private doneOnce(plan: RunAll): string {
-    const say = (what: string, by: ts.Node | undefined): string => (by ? `, and with what is ${what} by them (\`${norm(by, 40)}\`, ${this.where(by)})` : "");
-    return say("done once done", plan.once?.find((by) => !isMerge(by))) + say("merged by a key merged", plan.once?.find(isMerge));
+    const say = (what: string, by: ts.Node | undefined, so: string): string => (by ? `, and with what is ${what} by them (\`${norm(by, 40)}\`, ${this.where(by)}): ${so}` : "");
+    return say("done once done", plan.once?.find((by) => !isMerge(by)), "a later call that comes to the same mark does nothing here, and in Convex it may have been the one that did it, with what it was given, so the result may be another")
+      + say("merged by a key merged", plan.once?.find(isMerge), "what goes over it later finds all of them here, and in Convex it may have missed the ones still running, so the result may be another");
   }
   /** `runAll([() => a(ctx), ...xs.map((x) => () => b(ctx, x))])`: each element waits for its turn. */
   private runAllEdits(plan: RunAll, e: Edits): void {

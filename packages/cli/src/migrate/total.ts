@@ -15,6 +15,8 @@ const set = (names: string): ReadonlySet<string> => new Set(names.split(" "));
 /** Methods that end with a value on what they are of, given what `args` allows. */
 const OF_TEXT = set("at charAt charCodeAt codePointAt concat endsWith includes indexOf lastIndexOf padEnd padStart replace slice split startsWith substring toLowerCase toString toUpperCase trim trimEnd trimStart");
 const FORMS = set("NFC NFD NFKC NFKD");
+/** `8` of `padStart(8, "0")`: the text that `padStart(1e10, "x")` would make is too long, and it fails. */
+const isWidth = (e: ts.Expression): boolean => ((x) => ts.isNumericLiteral(x) && +x.text <= 10_000)(skipOuter(e));
 const OF_LIST = set("at concat every filter flat flatMap forEach includes indexOf join map reverse slice some sort subarray toString");
 const OPERATORS = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken, K.AmpersandToken, K.BarToken, K.CaretToken, K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken]);
 const ANY_VALUE = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken]);
@@ -317,7 +319,7 @@ export class Total {
     // (`normalize(form)` of a form that is none of these fails.)
     if (method === "normalize" && this.isOf(on, TEXT)) return !args.length || (args.length === 1 && ts.isStringLiteralLike(skipOuter(args[0]!)) && FORMS.has(textOf(args[0]!) ?? ""));
     // (`replaceAll` of a `RegExp` that is not global fails.)
-    if (this.isOf(on, TEXT)) return (OF_TEXT.has(method) || (method === "replaceAll" && this.isOf(args[0] ?? on, TEXT))) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && !(method.startsWith("pad") && !ts.isNumericLiteral(skipOuter(args[0]!)));
+    if (this.isOf(on, TEXT)) return (OF_TEXT.has(method) || (method === "replaceAll" && this.isOf(args[0] ?? on, TEXT))) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && (!method.startsWith("pad") || (!!args[0] && isWidth(args[0])));
     // (A frozen list has no `sort`.)
     if ((method === "sort" || method === "reverse") && !ts.isArrayLiteralExpression(on) && !ts.isCallExpression(on)) return false;
     return this.isList(on) && OF_LIST.has(method) && (method !== "join" || this.isPlainList(on)) && args.every((y) => (this.a.functionOf(y) || isFnNode(skipOuter(y)) ? this.runs(y) : this.isNoFunction(this.a.checker.getTypeAtLocation(y))));

@@ -124,7 +124,7 @@ describe("a `Promise.all` of writes whose triggers queue work once, by a mark on
     const { why, review, converts } = await add(b, more);
     expect(why).toBe("");
     expect(converts).toBe(true);
-    expect(review).toMatch(/and with what is done once done by them \(`if \((ctx\.)?run\.queued\.has\(of\)\) return;`, b\.ts:\d+\)$/);
+    expect(review).toMatch(/and with what is done once done by them \(`if \((ctx\.)?run\.queued\.has\(of\)\) return;`, b\.ts:\d+\): a later call that comes to the same mark does nothing here, and in Convex it may have been the one that did it, .* so the result may be another$/);
   }, 60_000);
 
   it.each<[string, string]>([
@@ -140,6 +140,42 @@ describe("a `Promise.all` of writes whose triggers queue work once, by a mark on
     const { why, converts } = await add(b);
     expect(why).toMatch(/an element marks on the ctx what it does once \(`if \(run\.queued\.has\(of\)\) return;`, b\.ts:\d+\), and .* may read what is on the ctx in another way/);
     expect(converts).toBe(false);
+  }, 60_000);
+
+  // What a builder does once the handler has ended: in Convex the ones still running may have marked nothing yet.
+  const ended = (body: string, queue = QUEUE, ends = `onSuccess: async () => { ${body} }`) => shop({ queue, work: WORK.replace("args: {} };", `args: {}, ${ends} };`) });
+  const LOUD = "await ctx.scheduler.runAfter(0, sort, { started: true });";
+  it.each<[string, string]>([
+    ["asks for the flag", ended(`if (run.started) ${LOUD}`)],
+    ["gives the flag to a job", ended("await ctx.scheduler.runAfter(0, sort, { by: run.started });")],
+    ["asks how many are queued", ended(`if (run.queued.size) ${LOUD}`)],
+    ["takes the flag out by a pattern", ended(`const { started } = run; if (started) ${LOUD}`)],
+    ["has the object by another name", ended(`const mine = run; if (mine.started) ${LOUD}`)],
+    ["gives it to a helper that asks", ended(`if (many(run)) ${LOUD}`, `${QUEUE}const many = (all: { queued: Set<string> }) => all.queued.size > 1;\n`)],
+    ["gives it to one that is not known", ended("console.log(JSON.stringify(run));")],
+    ["copies it", ended(`const mine = { ...run }; await ctx.scheduler.runAfter(0, sort, mine);`)],
+    ["reads it by a name that is not seen", ended(`for (const k of ["started"] as const) if (run[k]) ${LOUD}`)],
+    ["gets it on the ctx", ended("", QUEUE, `onSuccess: async ({ ctx }: { ctx: MutationCtx & { run: Run } }) => { if (ctx.run.started) ${LOUD} }`)],
+    ["is a function of the module's", ended("", `${QUEUE}const finish = (run: Run, ctx: MutationCtx) => async () => { if (run.started) ${LOUD} };\n`, "onSuccess: finish(run, ctx)")],
+  ])("stays async where the `onSuccess` of the builder %s", async (_, b) => {
+    const { why, converts } = await add(b);
+    expect(why).toMatch(/an element marks on the ctx what it does once \(`if \(run\.(queued\.has\(of\)|started)\) return;`, b\.ts:\d+\), and `.*` \(b\.ts:\d+\), in what the `onSuccess` of a builder runs, may read the mark/);
+    expect(converts).toBe(false);
+  }, 60_000);
+  it("stays async where a builder of the app's own asks for the flag after the handler", async () => {
+    const own = `const work = <A extends PropertyValidators, R>(of: { args: A; handler: (ctx: Own, args: ObjectType<A>) => Promise<R> }) => mutation({ args: of.args, handler: async (ctx, args) => { const run: Run = { queued: new Set<string>(), started: false }; const out = await of.handler(triggers.wrapDB({ ...ctx, run }) as Own, args as ObjectType<A>); if (run.started) ${LOUD} return out; } });\n`;
+    const { why, converts } = await add(shop({ work: own }).replace('import { v } from "convex/values";', 'import { type ObjectType, type PropertyValidators, v } from "convex/values";'));
+    expect(why).toMatch(/an element marks on the ctx what it does once .* may read what is on the ctx in another way/);
+    expect(converts).toBe(false);
+  }, 60_000);
+  it.each<[string, string]>([
+    ["reads something else", ended('await ctx.scheduler.runAfter(0, sort, { by: "end" });')],
+    ["marks it as not done", ended("run.started = false;")],
+    ["does the same by the same mark", ended('await enqueue(ctx.db, ctx.scheduler, { shelf: "a" as Id<"shelves">, of: "end" }, run);')],
+  ])("converts where the `onSuccess` of the builder %s", async (_, b) => {
+    const { why, converts } = await add(b);
+    expect(why).toBe("");
+    expect(converts).toBe(true);
   }, 60_000);
 });
 
@@ -277,7 +313,7 @@ describe("a `Promise.all` of writes whose triggers merge by a key what waits, in
     const { why, review, converts } = await add(b, PROXIES);
     expect(why).toBe("");
     expect(converts).toBe(true);
-    expect(review).toMatch(/and with what is done once done by them \(`if \(run\?\.queued\.has\(of\)\) return null;`, b\.ts:\d+\), and with what is merged by a key merged by them \(`if \(!before\) \{ run\.waiting\.set\(key.*, b\.ts:\d+\)$/);
+    expect(review).toMatch(/and with what is done once done by them \(`if \(run\?\.queued\.has\(of\)\) return null;`, b\.ts:\d+\): a later call .*, and with what is merged by a key merged by them \(`if \(!before\) \{ run\.waiting\.set\(key.*, b\.ts:\d+\): what goes over it later finds all of them here, .* so the result may be another$/);
   }, 60_000);
 
   it.each<[string, string]>([

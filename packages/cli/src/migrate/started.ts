@@ -595,6 +595,12 @@ export class StartedCalls {
         this.add(root, n, "calls", `\`${norm(n, 60)}\`, of which an item reads or changes what another one changes: in Convex they go on by turns, one step at each \`await\`, and once synchronous each ends before the next begins, which may read something else. Do them in turn, \`for (const x of ...) await ...\`, or keep what each needs in a variable of its own`, n);
         return true;
       }
+      const free = this.db.outOfTurn(each);
+      if (free) {
+        const { at, table } = free;
+        this.add(root, n, "calls", `\`${norm(n, 60)}\`, of which an item writes a row of one of several tables (\`${norm(at, 60)}\`, ${this.a.where(at)}), and a trigger of one of them reads or changes ${table === "*" ? "what may be another" : `\`${table}\``}, which has none: in Convex only the writes that have a trigger wait for each other, so the others are done before it runs, and once synchronous each write ends, with its triggers, before the next begins. Do them in turn, \`for (const x of ...) await ...\`, in the order that is meant`, n);
+        return true;
+      }
       const other = this.db.otherLoad(each);
       if (other) {
         this.add(root, n, "calls", `\`${norm(n, 60)}\`, and ${whoFirst(other)}`, n);
