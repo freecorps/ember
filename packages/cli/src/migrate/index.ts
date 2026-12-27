@@ -37,6 +37,7 @@ import { Routes } from "./routes.ts";
 import { shareDeclarations } from "../shared-sources.ts";
 import { streamItems } from "./streams.ts";
 import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, testFiles, type TestResult } from "./test-files.ts";
+import { keptCachesItems } from "./states.ts";
 import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, triggersOrderItem, unloadedTriggersItems } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
@@ -325,7 +326,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), auth, routes, entries: new Map() };
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), late: new Set(), auth, routes, entries: new Map() };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
   for (const [f, error] of failed) {
@@ -467,6 +468,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     triggersOrderItem(a);
     survivedTriggersItems(a);
     stateReadsItems(a);
+    keptCachesItems(a);
     dbUsesItem(a);
     claimsItem(a);
     unconvertedItems(a);

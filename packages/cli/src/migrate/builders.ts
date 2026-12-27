@@ -93,6 +93,8 @@ const ACTION_CALLS = new Set(["runMutation", "runAction"]);
 const JOBS = new Set(["scheduler.runAfter", "scheduler.runAt", "scheduler.cancel", "runMutation"]);
 /** Writes: in Ember each fires the triggers of its table (`Reader.write`). */
 const WRITES = new Set(["db.insert", "db.patch", "db.replace", "db.delete"]);
+/** What of its `ctx` it may give a function of the app by itself. */
+const HANDED = new Set(["db", "scheduler", "auth"]);
 /** What Convex gives a trigger besides what a builder added to `ctx`. */
 /** What of a trigger's `ctx` writes to no table there. (`innerDb`: `innerUses` reads it.) */
 const NO_WRITES = new Set(["auth", "storage", "scheduler", "innerDb"]);
@@ -402,9 +404,9 @@ export function madeWith(a: Analysis, fn: FnNode): ReadonlySet<ts.Node> | undefi
 }
 /**
  * A use of a function given to builders as their `input` that is something else, `undefined` when there is none: what calls it by itself
- * (`(await withRuns(ctx)).ctx`) writes through the `ctx` it answers, and calls its `onSuccess` or leaves it out.
+ * (`(await withRuns(ctx)).ctx`) writes through the `ctx` it answers, and calls its `onSuccess` or leaves it out. `isFine`: one that is read.
  */
-export function usedApart(a: Analysis, fn: FnNode): ts.Node | undefined {
+export function usedApart(a: Analysis, fn: FnNode, isFine: (u: ts.Identifier) => boolean): ts.Node | undefined {
   if (ts.isMethodDeclaration(fn)) return undefined;
   const held = outer(fn).parent;
   const name = ts.isFunctionDeclaration(fn) ? fn.name : ts.isVariableDeclaration(held) ? held.name : undefined;
@@ -421,7 +423,7 @@ export function usedApart(a: Analysis, fn: FnNode): ts.Node | undefined {
   a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   const uses = usesOf(a, name);
   // (`ReturnType<typeof withRuns>` calls nothing.)
-  return uses ? uses.find((u) => !inputs.has(u) && !ts.isTypeQueryNode(u.parent)) : name;
+  return uses ? uses.find((u) => !inputs.has(u) && !ts.isTypeQueryNode(u.parent) && !isFine(u)) : name;
 }
 const statesIn = (plan: BuilderPlan): BuilderStates | undefined => (plan.form === "base" && plan.of === "states" ? plan.states : plan.form === "object" ? plan.states : undefined);
 
@@ -946,11 +948,7 @@ class Reader {
       this.seen.clear();
       this.read(fn, 0, ["ctx"]);
       for (const hook of this.hooks) if (!isWithin(hook, fn)) this.read(hook);
-      for (const f of this.states?.flushes ?? []) {
-        const s = f.fires ? this.a.checker.getSymbolAtLocation(paramsOf(f.fn)[f.at]!.name) : undefined;
-        if (s) this.firing.set(s, f.fires);
-        this.read(f.fn, f.at, ["ctx"]);
-      }
+      for (const f of this.states?.flushes ?? []) this.read(f.fn, f.at, ["ctx"], f.fires);
     }
     const isRead = (n: ts.Node): boolean => (isFnNode(n) && this.seen.has(n)) || (!!n.parent && isRead(n.parent));
     for (const call of this.identities) for (const u of identityUses(this.a, call, isRead)) if (!isKept(this.a, u)) this.reasons.add(HOW.identity(norm(u.node, 60), u.field));
@@ -1093,9 +1091,9 @@ class Reader {
     return o && ts.isObjectLiteralExpression(o) && usesOf(this.a, x)?.every((u) => u === x) ? o : undefined;
   }
 
-  /** Reads a function whose parameter `at` is `path` (none: it gets nothing of `ctx`). */
-  read(fn: FnNode, at = -1, path: readonly string[] = []): void {
-    const key = `${at}:${path.join(".")}`;
+  /** Reads a function whose parameter `at` is `path` (none: it gets nothing of `ctx`), of a `ctx` that fires those triggers. */
+  read(fn: FnNode, at = -1, path: readonly string[] = [], fires: Fires = false): void {
+    const key = `${at}:${path.join(".")}${fires ? "!" : ""}`;
     const seen = this.seen.get(fn) ?? new Set();
     if (seen.has(key)) return;
     this.seen.set(fn, seen.add(key));
@@ -1113,6 +1111,9 @@ class Reader {
       const bind = (n: ts.Node, p: readonly string[]) => {
         const s = this.a.checker.getSymbolAtLocation(n);
         if (s) ctx.set(s, p);
+        // (Another call may give it one that fires none.)
+        if (s && fires) this.firing.set(s, fires);
+        else if (s) this.firing.delete(s);
       };
       if (ts.isIdentifier(param.name)) bind(param.name, path);
       else if (ts.isObjectBindingPattern(param.name) && param.name.elements.every((x) => !x.dotDotDotToken && !x.initializer && ts.isIdentifier(x.name) && (!x.propertyName || ts.isIdentifier(x.propertyName)))) {
@@ -1177,6 +1178,13 @@ class Reader {
     this.reasons.add(HOW.ctx(norm(at, chars)));
     this.written.add(undefined);
   }
+  /** A call gives it to a function of the app; what the names of that one are, while another call of it is read, is kept. */
+  private handOn(f: FnNode, i: number, path: readonly string[], fires: Fires): void {
+    const before = new Map(this.firing);
+    this.read(f, i, path, fires === this.fires ? false : fires);
+    this.firing.clear();
+    for (const [s, by] of before) this.firing.set(s, by);
+  }
   /** One use of `ctx`, or of the member of it at `path`. */
   private use(fn: FnNode, id: ts.Identifier, path: readonly string[]): void {
     let at = outer(id);
@@ -1204,13 +1212,21 @@ class Reader {
       const i = p.arguments.indexOf(at as ts.Expression);
       const f = readFn(this.a, p.expression);
       if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || path.length > 2) return bad();
-      return this.read(f, i, path);
+      return this.handOn(f, i, path, fires);
     }
     let members = path.slice(1);
     while (ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && !at.parent.questionDotToken) {
       members = [...members, at.parent.name.text];
       if (this.values.has(at.parent)) return;
       at = outer(at.parent);
+    }
+    // `book(ctx.scheduler, run)`: what the function does with it is read as the `ctx`'s.
+    const given = at.parent;
+    if (members.length === 1 && HANDED.has(members[0]!) && ts.isCallExpression(given) && given.expression !== at) {
+      const i = given.arguments.indexOf(at as ts.Expression);
+      const f = readFn(this.a, given.expression);
+      const own = f && paramsOf(f)[i]?.name;
+      return i < 0 || given.arguments.slice(0, i).some(ts.isSpreadElement) || !own || !ts.isIdentifier(own) ? bad() : this.handOn(f, i, ["ctx", members[0]!], fires);
     }
     // A field the builder it is made from added (`ctx.user.role`): read, or a method of the language's own on it.
     const [first] = members;
@@ -1601,6 +1617,7 @@ export interface AppStates {
   states: State[];
   gone: ReadonlySet<ts.Node>;
   flushes: BuilderStates["flushes"];
+  tests: BuilderStates["tests"];
 }
 const kept = new WeakMap<Analysis, AppStates>();
 /** The states of the transaction that the converted builders' values became, and what goes with them (states.ts). */
@@ -1610,6 +1627,7 @@ export function appStates(a: Analysis): AppStates {
   const states = new Set<State>();
   const gone = new Set<ts.Node>();
   const flushes: BuilderStates["flushes"] = [];
+  const tests = new Set<BuilderStates["tests"][number]>();
   const visit = (n: ts.Node): void => {
     const which = ts.isCallExpression(n) ? a.importOf(n.expression)?.name : undefined;
     if (which && CUSTOM_BUILDERS.has(which)) {
@@ -1617,6 +1635,7 @@ export function appStates(a: Analysis): AppStates {
       const of = statesIn(plan);
       flushes.push(...(of?.flushes ?? []));
       for (const s of of?.states ?? []) states.add(s);
+      for (const t of of?.tests ?? []) tests.add(t);
       for (const x of of?.gone ?? []) gone.add(x);
       // The constant that held it: nothing is left of it.
       const held = plan.form === "base" && plan.of === "states" && plan.name ? onlyDecl(a, plan.name as ts.Identifier)?.parent.parent : undefined;
@@ -1625,6 +1644,6 @@ export function appStates(a: Analysis): AppStates {
     ts.forEachChild(n, visit);
   };
   a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
-  kept.set(a, (out = { states: [...states], gone, flushes }));
+  kept.set(a, (out = { states: [...states], gone, flushes, tests: [...tests] }));
   return out;
 }

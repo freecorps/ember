@@ -274,8 +274,11 @@ list of what is accepted, and anything else refuses.
   the first `get`, not when `input` runs, so what else that code does would run at another time or not at all.
 - **The literal given to `wrapDB`** is `...ctx`, keys written out, and spreads of an object whose keys are known and are none of these. `input`
   uses the value there and in `onSuccess` only.
-- **`input` is a function that only builders use.** One with a name that other code calls (`(await withRuns(ctx)).ctx`, a helper for tests) refuses:
-  what is written through that `ctx` is flushed there only if the caller runs `onSuccess`, and in Ember always. Its type may be used.
+- **`input` is a function that only builders use.** One with a name that other code calls (`(await withRuns(ctx)).ctx`) refuses:
+  what is written through that `ctx` is flushed there only if the caller runs `onSuccess`, and in Ember always. Its type may be used. One form is
+  read: `return withRuns(ctx).ctx;` in a function that no code of the app calls, so a helper of its tests, when `input` does nothing but keep the values.
+  It gives back the `ctx` it is given, its other statements stay, and a review item says what a test may see: the triggers run for every write, also those of `t.run`, and
+  what they fill is flushed at the end.
 - **`onSuccess` does nothing but flush**, each value once, one after the other, always: `await reindex(ctx, touched)`, there or in a function that
   only does that. `return` counts as the last statement of a function, never in a loop or a block. A condition, a call that is not awaited, a flush that
   uses `args` or `result`, `Promise.all` or any other work refuses. Several become slots with `order` 1, 2, 3 in the order they are flushed.
@@ -288,7 +291,8 @@ list of what is accepted, and anything else refuses.
   `mutation.use((ctx) => { ctx.txn.get(touchedState); })`. What it can run is a closed list; anything else counts as doing something, which is right in both cases.
 - **A flush reads nothing of `ctx` that a builder added**, but for the slots: it gets the `ctx` of every mutation.
 - **No flush uses what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out, and in Ember
-  every such call fails with `TxnStateFlushed`. It refuses with a check after both or without one, and the item names the value and the flush.
+  every such call fails with `TxnStateFlushed`. The item names the value and the flush. One thing lets it through: the app's own check of that, below. A flush that adds to
+  its own value refuses with it too, and one that adds to a value flushed later is right as it is.
 - **The builder under it has no `onSuccess`**: convex-helpers runs that one after this one's, and in Ember every flush is last. One in a builder over it
   is right as it is.
 - **Every `ctx.touched` in the app is a read**, and becomes `ctx.txn.get(touchedState)`. An assignment, `const { touched } = ctx`, `const { ...rest } = ctx` and then
@@ -340,18 +344,42 @@ to it: a mutation, a query or an action whose `ctx` goes where it is not followe
 have such a function, and so may what a function of the package is called with where it is used as a value: both are named. The item about
 triggers that now also run for functions built without `wrapDB` names the same ones. A query or an action has no `ctx.txn`, so it fails there; one that is seen to come to the read makes the builder a stub.
 
-The accumulators may also be one literal record, with a loop over it:
+The accumulators may also be one literal record, with loops over its keys:
 
 ```ts
 const RUNS = { search: accumulator({ create, flush, pending }), totals: accumulator({ create, flush, pending }) };   // accumulator: identity
 const start = () => Object.fromEntries(Object.keys(RUNS).map((k) => [k, RUNS[k].create()]));
-// input: ctx = triggers.wrapDB({ ...ctx, ...start() }); onSuccess: a helper that flushes RUNS[k] for each key, in the record's order
+export async function flushInOrder(accumulators, ctx, runs) {
+  const flushedAt = new Map<string, number>();
+  for (const k of Object.keys(accumulators)) { await accumulators[k].flush(ctx, runs[k]); flushedAt.set(k, accumulators[k].pending(runs[k])); }
+  const late = Object.keys(accumulators).filter((k) => accumulators[k].pending(runs[k]) !== flushedAt.get(k));
+  if (late.length > 0) throw new Error(`late: ${late}`);
+}
+// input: const runs = start(); const wrapped = triggers.wrapDB({ ...ctx, ...runs }); onSuccess: await flushInOrder(RUNS, wrapped, runs);
 ```
 
-Each key becomes a slot, with `order` its place in the record. The codemod recognizes the record of `{ create, flush }` (through an identity helper or
-not), the function that creates one of each, spread into the ctx given to `wrapDB`, and the loop in `onSuccess`. The app's own "gained work after its
-flush" check (`if (RUNS[k].pending(ctx[k])) throw ...`, in a loop too) stays at the end of each slot's `flush`. Triggers that read `ctx.search` and hand it to a helper read `ctx.txn.get(search)`.
-If the loop cannot be proven to flush each key once and in order, the builder is a stub and its item says to write the slots by hand.
+Each key becomes a slot, with `order` its place in the loop that flushes. The codemod reads a loop as each of its keys in turn, and a function it calls with what that call gives it
+(the record, the wrapped or the plain `ctx`, `runs`, `runs[k]`), so none of the names or texts above matter. Read are:
+
+- **The record**: a constant of the module, a literal with every key written out, each entry a literal, or one given to a function whose whole body is a `return` of its argument.
+  Every use of it is a read. A spread, a computed or a repeated key, a key that starts with a digit (those go first, whatever the order they are written in), an entry that is changed,
+  a list of the keys that is sorted or reversed: refuses, since the order would be a guess.
+- **The loop**: one awaited flush for each key. A flush under an `if`, in a `Promise.all` or a second time refuses. So does a list of keys written by hand.
+- **The check after them.** What it works out for itself is run (`Watch` in `fresh.ts`): local constants, a `Map` or a list that it fills, `filter`, comparisons, `pending`.
+  About the values it knows one thing: a read that comes later gives the same as before, unless something was added. If each `if` then says no, or each list is empty, the check only finds
+  what was added after a flush. It goes, with one review item for the whole of it: Ember throws `TxnStateFlushed` for any `get` of a value whose turn is over, also one that `pending` does not
+  count or that only reads, where the app's check may only have written to the console. Then a flush that may add to a value before it is no reason to refuse, and the item names that value. What the check
+  does when it finds something may only be `throw` and `console`: anything more refuses. A check of one value by itself (`if (RUNS[k].pending(ctx[k])) throw ...`) stays at the end of
+  its slot's `flush`, as above.
+- **What is kept stays where it is seen**, where there is such a check. A value, or a part of it that is no plain one, put in another value, in a variable of the module, in what a function returns or given to a
+  package may be added to by a way that is no `get`: the app's check would find that, and Ember does not. It refuses.
+- **The helper that flushes** goes when nothing else calls it. An exported one stays, synchronous, for the app's tests, unless it asks a `ctx` for the values.
+
+What a trigger does with a value is followed in all of these forms. It may be handed to a helper, by itself or in an object that is written in the call
+(`note({ db: ctx.innerDb, touched: ctx.touched }, id)`, where every call of `note` gives it such an object: `c.touched` stays as it is there). It may be the key of a `WeakMap` of the module: each
+mutation has its own value in Convex and in Ember, so nothing kept by it outlives the mutation. If the value did not become a slot after all, the `WeakMap` has its `module-state` item as before.
+
+A flush may be given one member of its `ctx` to hand on (`book(ctx.scheduler, run)`), and what it writes through helpers fires the triggers when its `ctx` does.
 
 ### Triggers registered in a loop
 
@@ -379,20 +407,17 @@ others or a function that does more keeps the whole `Triggers` manual: which tab
 
 ### What still refuses, and why
 
-A larger shape was tried part by part: a record of `{ create, flush, pending }` flushed by a helper, over triggers registered in a loop that hand `ctx.innerDb` on. These are
-the parts that stop it. 1 and 2 convert, and are of use by themselves. Its builders need all six, so 3 to 6 were left: each fits that one shape, and none of them frees a builder alone.
+A builder with several accumulators needs all of the parts above. These still stop it:
 
-| # | What stops it | What a safe conversion would be |
-| --- | --- | --- |
-| 1 | Triggers registered in a loop | Converts, in the form above |
-| 2 | `ctx.innerDb` handed on in an object | Converts, as in "`innerDb` writes" (§2) |
-| 3 | The value in that object: `note({ db: ctx.innerDb, touched: ctx.touched }, id)`. The helper's `c.touched` counts as a read of a `ctx` | `ctx.txn.get(touchedState)` in the object, and the helper as it is, if every caller of it passes such an object |
-| 4 | The values given to the flush as an argument: `flushRuns(ctx, runs)` | One more kind of value, read only as `runs[k]` |
-| 5 | A map of what was `pending` after each flush, compared at the end | Drop it with an item, in that form only: a flush that adds to a value that was flushed refuses already, and fails in Ember with `TxnStateFlushed` |
-| 6 | The builder's function called by itself, by a helper for tests | When no code of the app calls the helper, its body becomes a refusal with an item |
+| What stops it | Why |
+| --- | --- |
+| `ctx.innerDb` handed on by itself: `note(ctx.innerDb, change)` | "`innerDb` writes" (§2) |
+| The keys of the record in an order that is worked out | `order` would be a guess |
+| A check after the flushes that does more than `throw` or `console` | It is work that `onSuccess` does, and Ember has nothing to run it in |
+| The app calls the helper that gives back the builder's `ctx` | In Convex nothing it adds is flushed unless the caller does it |
+| A value that is reached through what a method answers (`runs.get(id).add(...)` of a list of values) | It is not known to be that value |
 
-What does not stop it: the record, a function that gives back its argument (`pass({ ... })`), a list of its keys, making the values by key, `input` as a named function, and one
-customization given to two builders. A helper whose `db` is of type `any` keeps its trigger asynchronous, and so manual: `MutationCtx["db"]`, or a `Pick` of `MutationCtx`, does not.
+A helper whose `db` is of type `any` keeps its trigger asynchronous, and so manual: `MutationCtx["db"]`, or a `Pick` of `MutationCtx`, does not.
 
 ## 4. C: `mergeStreams`
 

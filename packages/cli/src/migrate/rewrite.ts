@@ -11,7 +11,7 @@ import { errorClassOf, isConvexError, isLostUse } from "./error-classes.ts";
 import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
-import { readsOfState, type State } from "./states.ts";
+import { readsOfState, type BuilderStates, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { type Packaged, packageFunctions } from "./package-functions.ts";
@@ -45,6 +45,8 @@ export interface MigrationState {
   refused: RefusedBuilder[];
   /** The app's own wrappers of builders that have their item. */
   wrappers: Set<ts.Node>;
+  /** The checks of what was added after a flush that an item is about: several builders may have one. */
+  late: Set<ts.Node>;
   /** The routes on paths Ember serves itself. */
   routes?: Routes;
   /** The Convex packages that became their `/convex` entry, and where one is first used. */
@@ -702,7 +704,7 @@ export class FileRewriter {
       this.e.rearrange(base.end, n.end, [close + this.alwaysAsked(plan.states.states)]);
       this.dropped.set(n.arguments[1]!, undefined);
       this.count("customMutation(…, { args, input }) that keeps values for its triggers → builder");
-      return this.keptItem(n, plan.states.states);
+      return this.keptItem(n, plan.states);
     }
     if (plan.form === "base") {
       this.e.replace(base.end, n.end, close);
@@ -768,7 +770,7 @@ export class FileRewriter {
     if (plan.states) {
       // (After it: what makes one does nothing else.)
       this.e.insert(n.end, this.alwaysAsked(plan.states.states));
-      this.keptItem(n, plan.states.states);
+      this.keptItem(n, plan.states);
     }
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
@@ -780,16 +782,21 @@ export class FileRewriter {
     for (const s of asked) if (s.at.getSourceFile() !== this.sf) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
     return asked.length ? `.use((ctx) => { ${asked.map((s) => `ctx.txn.get(${s.name});`).join(" ")} })` : "";
   }
-  private keptItem(n: ts.CallExpression, states: readonly State[]): void {
+  private keptItem(n: ts.CallExpression, { states, late }: BuilderStates): void {
     const flushed = states.filter((s) => s.flush);
     const always = flushed.filter((s) => s.always).map((s) => `\`${s.name}\``);
     const some = flushed.length > always.length;
+    if (late && !this.st.late.has(late.at)) {
+      this.st.late.add(late.at);
+      const names = states.filter((s) => late.adds.includes(s.key)).map((s) => `\`${s.name}\``);
+      this.a.find(late.at, "review", "txn-state", `\`${norm(late.at, 60)}\` looked for what was added to a value after its flush. Ember does that itself: a trigger or a flush that asks for a value whose turn is over fails the mutation (\`TxnStateFlushed\`), always, also where this only wrote to the console, and also when it only reads it. ${names.length ? `A later flush may do that to ${names.join(", ")}: give what is filled last the last \`order\`` : "No flush was found that does"}`);
+    }
     this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${some ? `; one that puts nothing in it flushes nothing, where \`onSuccess\` ran each time${always.length ? "" : ": the flush of a value that nothing used was read, and does nothing"}` : ""}${always.length ? `. ${always.join(", ")}: the flush may do something also with a value that nothing used, so this builder asks for it in each mutation (\`.use()\`), as \`onSuccess\` did; a mutation built without it does not` : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
   }
   /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
   private txnStates(): void {
     const sf = this.sf;
-    const { states, gone } = appStates(this.a);
+    const { states, gone, tests } = appStates(this.a);
     if (!states.length) return;
     const here = (n: ts.Node): boolean => n.getSourceFile() === sf;
     const made = new Map<ts.Statement, string[]>();
@@ -804,6 +811,11 @@ export class FileRewriter {
         if (!here(s.at)) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
         this.count("ctx.<value> → ctx.txn.get(…)");
       }
+    }
+    for (const { at, ctx, fn } of tests.filter((x) => here(x.at))) {
+      this.e.rearrange(at.getStart(sf), at.end, [[ctx.getStart(sf), ctx.end]]);
+      const keys = states.map((s) => `\`ctx.${s.key}\` is \`ctx.txn.get(${s.name})\``).join(", ");
+      this.find(at, "review", "txn-state", `${this.a.nameOf(fn)} gives back the \`ctx\` it is given: no code of the app calls it, and its tests may. In Ember the triggers run for every write, also for those of \`t.run\`, and what they fill is flushed at the end, which this function did not do: a test that counts rows may see those of the flush. There ${keys}`);
     }
     // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
     const typed = new Map<ts.ParameterDeclaration, string[]>();
