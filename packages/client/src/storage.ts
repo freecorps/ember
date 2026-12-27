@@ -20,8 +20,8 @@ export interface PendingMutationRecord {
    */
   identity?: LocalIdentity | null;
   /**
-   * Called under a token that does not say whose it is (a session token, an API key): a hash of it, `""` until there is
-   * one. After a restart it goes out only under that token.
+   * Called under a token that does not say whose it is (a session token, an API key): a hash of it. After a restart it
+   * goes out only under that token.
    */
   tokenHash?: string;
   /**
@@ -118,6 +118,7 @@ export class KeyValuePendingStorage implements PendingStorage {
   /** The place of each mutation seen here, and the last one given. */
   private readonly places = new Map<string, number>();
   private last = 0;
+  private loaded = false;
   /** What the one key still holds after a load that found no room to move it: also taken out there when it goes. */
   private left = new Set<string>();
   private readonly lists: boolean;
@@ -202,10 +203,19 @@ export class KeyValuePendingStorage implements PendingStorage {
       const e = this.parse(await kv.getItem(key)) as Entry | undefined;
       if (e?.[1]) all.push(e);
     }
+    // What was called here before the first load comes after all that it finds, whatever the clock says.
+    const ours = new Set(this.loaded ? [] : this.places.keys());
+    this.loaded = true;
+    let last = 0;
     for (const [at, { mid }] of all) {
+      if (ours.has(mid)) continue;
       this.places.set(mid, at);
-      this.last = Math.max(this.last, at);
+      last = Math.max(last, at);
     }
+    for (const mid of ours) this.places.set(mid, (last = Math.max(this.places.get(mid)!, last + 1)));
+    this.last = Math.max(this.last, last);
+    const late = all.filter((e) => e[0] !== this.places.get(e[1].mid));
+    for (const e of late) e[0] = this.places.get(e[1].mid)!;
     const blob = await this.blob();
     const moved = new Set(all.map((e) => e[1].mid));
     const old = blob.filter((r) => !moved.has(r.mid));
@@ -217,6 +227,7 @@ export class KeyValuePendingStorage implements PendingStorage {
       at = this.places.get(mid)!;
     }
     try {
+      for (const e of late) await kv.setItem(this.at(e[1].mid), this.codec.stringify(e));
       for (const r of old) await kv.setItem(this.at(r.mid), this.codec.stringify([this.place(r.mid), r]));
       if (await kv.getItem(`${this.prefix}:pending`)) await this.drop(`${this.prefix}:pending`);
       this.left.clear();

@@ -169,6 +169,31 @@ describe.each([false, true])("KeyValuePendingStorage, a key per mutation (async:
     expect(mids(await new KeyValuePendingStorage(kv).load())).toEqual(names);
   });
 
+  it.each(["written", "on its way", "called while it is read"])("called before the first load (%s), it is behind all that is found, also when the clock was set back", async (when) => {
+    const { kv } = listing({ async });
+    const names = ["m-0", "m-1", "m-2"];
+    const now = vi.spyOn(Date, "now").mockReturnValue(5_000_000);
+    try {
+      const before = new KeyValuePendingStorage(kv);
+      await Promise.all(names.map((n) => before.put(rec(n))));
+      now.mockReturnValue(1_000_000);
+      const p = new KeyValuePendingStorage(kv);
+      const puts: Promise<void>[] = [];
+      const call = async () => void puts.push(p.put(rec("new-1")), p.put(rec("new-2")));
+      if (when !== "called while it is read") await call();
+      if (when === "written") await Promise.all(puts);
+      const load = p.load();
+      if (when === "called while it is read") await call();
+      expect(mids(await load).slice(0, 3)).toEqual(names);
+      await Promise.all([...puts, p.put(rec("new-3"))]);
+      const all = [...names, "new-1", "new-2", "new-3"];
+      expect(mids(await new KeyValuePendingStorage(kv).load())).toEqual(all);
+      expect(mids(await p.load())).toEqual(all);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("the queue of a client before 0.12 is moved once, ahead of what was called since", async () => {
     const { m, kv } = listing({ async });
     m.set("ember:pending", JSON.stringify([rec("old-1"), rec("old-2")]));
