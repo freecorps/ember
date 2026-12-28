@@ -237,6 +237,36 @@ describe("pairing attacks (the relay is the attacker)", () => {
     expect(hub.log.some((x) => x.frame.k === "kem")).toBe(false);
   });
 
+  it("a hello that says all that the QR says, with other keys: one is refused before anything answers it, and the device's own goes on", async () => {
+    const u = await user();
+    const hub = new Hub();
+    const n = track(startPairing({ transport: hub.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u.state }));
+    let held = true;
+    hub.route = (from, _to, f) => (held && from.id === "N" ? null : f);
+    // (One strike of five: the limit has no part in it.)
+    const e = track(joinPairing({ transport: hub.endpoint("ana", "E"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: u.append, askIntervalMs: 10, maxAttempts: 5 }));
+    const { pid, expiresAt } = qrParts(n.qr);
+    const theirs = await setupEncryptedAccount({ userId: "ana", suite: "classic", now: 1 });
+    const kem = generateHpkeKeyPair(hpkeSuiteOf("x25519"));
+    const forged = encodeLabeled(PL("hello"), HELLO, {
+      userId: "ana",
+      pid,
+      suite: "classic",
+      expiresAt,
+      kemPublicKey: kem.publicKey,
+      rCommit: randomBytes(32),
+      device: { deviceId: theirs.device.deviceId, signingKey: { suite: theirs.device.signing.suite, publicKey: theirs.device.signing.publicKey }, encKey: { kem: theirs.device.enc.kem, publicKey: theirs.device.enc.publicKey } },
+    });
+    const eEp = hub.eps.find((x) => x.id === "E")!;
+    hub.inject("relay", "ana", frameOf(pid, "hello", forged), eEp);
+    await vi.waitFor(() => expect(hub.delivered.filter((x) => x.to === "E" && x.k === "hello")).toHaveLength(1), { timeout: 2000, interval: 5 });
+    await settle();
+    expect([e.state(), hub.log.some((x) => x.from === "E" && x.frame.k !== "ask")]).toEqual(["waiting", false]);
+    held = false;
+    const [sn, se] = await Promise.all([n.sas, e.sas]);
+    expect(sn).toEqual(se);
+  });
+
   it("a server that swaps in its own KEM message: N's SAS differs from E's", async () => {
     const u = await user();
     const hub = new Hub();
@@ -408,6 +438,36 @@ describe("pairing attacks (the relay is the attacker)", () => {
     await settle();
     expect(held.calls()).toBe(1); // the repeated co-signature never reached a second append
     expect(u.chain).toHaveLength(3);
+  });
+
+  it("a co-signature that comes again is no strike: neither while the first is read, nor while its link is appended", async () => {
+    for (const when of ["read", "appended"] as const) {
+      const u = await user();
+      const hub = new Hub();
+      const held = heldAppend(u);
+      const n = track(startPairing({ transport: hub.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u.state }));
+      const e = track(joinPairing({ transport: hub.endpoint("ana", "E"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: held.append, askIntervalMs: 10, maxAttempts: 2 }));
+      const eEp = hub.eps.find((x) => x.id === "E")!;
+      const deliver = hub.deliver.bind(hub);
+      let first: Parameters<Hub["deliver"]>[1] | undefined;
+      hub.deliver = (to, m) => {
+        deliver(to, m);
+        if (to !== eEp || m.data.k !== "cosig" || first) return;
+        first = m;
+        // In the very turn of the first one, which is being decrypted.
+        if (when === "read") for (let i = 0; i < 3; i++) deliver(to, m);
+      };
+      await Promise.all([n.sas, e.sas]);
+      n.confirm(true);
+      e.confirm(true);
+      await vi.waitFor(() => expect(held.calls()).toBe(1), { timeout: 2000, interval: 5 });
+      if (when === "appended") for (let i = 0; i < 3; i++) deliver(eEp, first!);
+      expect(hub.delivered.filter((x) => x.to === "E" && x.k === "cosig")).toHaveLength(4);
+      // (Past the limit, the session would say `attempts` once the app's mutation was refused.)
+      held.release("reject");
+      expect(await errorOf(e.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "append" } });
+      expect(held.calls()).toBe(1);
+    }
   });
 
   it("a hello that matches the QR but carries device keys of another suite is a strike, not the end of the session", async () => {
