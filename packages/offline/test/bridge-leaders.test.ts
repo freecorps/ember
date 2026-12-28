@@ -466,6 +466,72 @@ describe("a changed value that crosses the next leader's announcement", () => {
     expect([...w.store.values.keys()]).toEqual([stableStringify({ q: 1 })]);
   });
 
+  /** The answer to `older` was lost, the one to `newer` was not, and another tab leads: what that one runs for this tab. */
+  const lostThenAnswered = async (older: Kind, newer: Kind) => {
+    const w = await following();
+    w.call(older);
+    await turn();
+    while (w.leader().inbox.length) w.read(w.leader());
+    await turn();
+    w.miss();
+    expect([w.seen.answersMissed, w.open().length]).toEqual([1, 1]);
+    w.call(newer);
+    await w.even();
+    const open = w.open().length;
+    w.change();
+    await w.quiet();
+    allIsWell(w);
+    return { open, ran: w.ran };
+  };
+
+  it.each<[Kind, Kind]>([
+    ["identity", "identity"],
+    ["clientId", "clientId"],
+    ["put", "remove"],
+    ["patch", "patch"],
+    ["patch", "clear"],
+  ])("the answer to a call was lost (%s), and a later one that replaces it was answered (%s): the next leader does not get it", async (older, newer) => {
+    expect(await lostThenAnswered(older, newer)).toEqual({ open: 0, ran: [] });
+  });
+
+  it.each<[Kind, Kind, string]>([
+    ["put", "patch", "put"],
+    ["put", "put", "put"],
+    ["put", "flush", "put"],
+    ["identity", "clientId", "setIdentity"],
+    ["clear", "put", "clear"],
+  ])("the answer to a call was lost (%s), and a later one about something else was answered (%s): the next leader runs it", async (older, newer, ran) => {
+    expect(await lostThenAnswered(older, newer)).toEqual({ open: 1, ran: [ran] });
+  });
+
+  it("the answer to a call was lost, and a later one that would replace it was refused: the next leader runs it", async () => {
+    const sent: any[] = [];
+    let hear!: (e: { data: unknown }) => void;
+    const remote = new RemoteStorage({ postMessage: (m) => void sent.push(...flat(m as Wire)), addEventListener: (_t, l) => void (hear = l), removeEventListener: () => {} });
+    const say = (m: object) => hear({ data: { ember: "offline/1", to: remote.id, ...m } });
+    void remote.setIdentity({ subject: "ana" });
+    const refused = expect(remote.setIdentity({ subject: "bia" })).rejects.toThrow("disk full");
+    say({ k: "res", id: sent[1].id, ok: false, e: { name: "Error", message: "disk full" } });
+    await refused;
+    sent.length = 0;
+    say({ k: "leader", from: "tab", f: [], l: "next" });
+    expect(sent.filter((m) => m.k === "req").map((m) => [m.op, m.a])).toEqual([["setIdentity", [{ subject: "ana" }]]]);
+  });
+
+  it("the answer to a clear was lost, and a value after it was answered: the next leader clears again", async () => {
+    const w = await following();
+    w.call("clear");
+    await turn();
+    while (w.leader().inbox.length) w.read(w.leader());
+    await turn();
+    w.miss();
+    w.call("patch");
+    await w.even();
+    w.change();
+    await w.quiet();
+    expect([w.ran, w.open(), w.store.values.size]).toEqual([["clear"], [], 0]);
+  });
+
   it("the page comes back from a cache and never hears of the new leader: that one runs its calls", async () => {
     const w = await following();
     w.call("patch");
@@ -746,6 +812,46 @@ describe("walks over the orders of the messages", () => {
       if (w.seen.answersMissed) missed++;
     }
     expect(missed).toBeLessThan(75);
+  });
+
+  it("answers lost often, and leaders that go: once all was sent again, nothing old is back", async () => {
+    const WRITES = ["patch", "put", "remove", "clientId", "identity", "clear"] as const;
+    let again = 0;
+    for (const seed of seeds(150)) {
+      const d = dice(seed);
+      const w = await following({}, 2);
+      for (let i = 0; i < 40; i++) {
+        const what = d(100);
+        if (what < 40) w.call(WRITES[d(WRITES.length)]!, d(3));
+        else if (what < 80) {
+          const waiting = w.tabs.filter((t) => t.inbox.length);
+          if (waiting.length) w.read(waiting[d(waiting.length)]!);
+        } else if (what < 90) w.miss();
+        else if (what < 95) await w.even();
+        else w.change();
+        await turn();
+      }
+      await w.even();
+      // Some more, whose answers are lost, and some after them, which are answered.
+      for (let i = 0; i < 4; i++) w.call(WRITES[d(WRITES.length)]!, d(3));
+      await turn();
+      while (w.leader().inbox.length) w.read(w.leader());
+      await turn();
+      w.miss();
+      for (let i = 0; i < 2; i++) w.call(WRITES[d(WRITES.length)]!, d(3));
+      await w.even();
+      if (w.open().length) again++;
+      w.change();
+      await w.quiet();
+      expect({ seed, ...said(w) }).toEqual({ seed, ...WELL });
+      const { values, ...rest } = w.store;
+      const { values: last, ...expected } = w.expected;
+      expect(rest, `seed ${seed}`).toEqual(expected);
+      // (A clear that ran again took some with it.)
+      for (const [key, value] of values) expect(value, `seed ${seed}`).toEqual(last.get(key));
+    }
+    // Calls without an answer until the end, or this shows nothing.
+    expect(again).toBeGreaterThan(50);
   });
 
   // (A leader of an older version runs what is in its line, so what was undone may come back there, as before.)
