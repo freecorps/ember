@@ -9,7 +9,7 @@ import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleR2Even
 import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import { schemaRefused } from "./app.ts";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 import worker, { config, probes } from "./worker.ts";
 
 const enc = new TextEncoder();
@@ -1366,7 +1366,10 @@ describe("files: objects no row references (orphan sweep)", () => {
     expect(del.status).toBe(200);
     expect(del.body.value.queued).toEqual([abandoned.storageId]);
     expect(Object.fromEntries(del.body.value.refused.map((r: { id: string; reason: string }) => [r.id, r.reason]))).toEqual({ [used.storageId]: "referenced", [fresh.storageId]: "young", _storage_nope: "not_found" });
+    // The alarm may have gone off by itself, and then this runs none: wait for that turn. It reads as null until the turn, after its GC, arms
+    // the next one (the fresh upload's).
     await runDurableObjectAlarm(shardStub(shard));
+    await expect.poll(() => runInDurableObject(shardStub(shard), (_i: Shard, state) => state.storage.getAlarm()), SOON).not.toBeNull();
     expect(await rpc(shard).fileMeta(shard, abandoned.storageId)).toBeNull();
     expect(await rpc(shard).fileMeta(shard, used.storageId)).toMatchObject({ state: "failed", refcount: 1 });
     // Bad requests.

@@ -127,6 +127,8 @@ async function sub(c: Client, qid: string, fn = "app:list") {
 }
 const add = (c: Client, mid: string, body = mid) => c.send({ t: "mut", mid, fn: "app:add", args: { body } } as ClientMessage);
 const answer = (c: Client, mid: string, ms?: number) => c.waitFor<Extract<ServerMessage, { t: "mres" }>>(is("mres", (m) => m.mid === mid), ms);
+/** For hundreds of commits, thousands of frames or many MiB: 1 s on a laptop, more than 5 on a busy runner. They only have to be done. */
+const MANY = 30_000;
 /** A commit by nobody's socket. */
 const commit = async (shard: string, body: string) => {
   const res = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:add", args: { body }, shard }) });
@@ -1201,8 +1203,6 @@ for (const frame of ["hello", "auth"] as const) {
       return { shard, c, release, again };
     }
 
-    /** For thousands of frames or many MiB: 1 s on a laptop, more than 5 on a busy runner. They only have to be done. */
-    const MANY = 30_000;
     /** The shard has `n` frames of some socket waiting: sent is not arrived. */
     const arrived = (shard: string, n: number) =>
       until(() => inside(shard, (i, st) => st.getWebSockets().some((ws) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number }> }).waiting.get(ws)?.frames === n)), `${n} waiting`, MANY);
@@ -1425,6 +1425,6 @@ it("frames that wait for nothing but their turn are not counted: 600 at once run
   const c = await open(shard, session());
   const mids = Array.from({ length: 600 }, (_, i) => `m${i}`);
   for (const m of mids) add(c, m);
-  expect(await answer(c, "m599")).toMatchObject({ ok: true });
+  expect(await answer(c, "m599", MANY)).toMatchObject({ ok: true });
   expect(await wrote(shard)).toEqual(mids);
-});
+}, 2 * MANY);
