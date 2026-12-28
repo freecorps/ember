@@ -924,6 +924,8 @@ function errInfo(e: unknown, fallback: string): { code: string; message: string;
 
 /** Identity tag (feature "ident"): any stable short string per identity works for the fake. */
 function identTag(identity: FakeIdentity | null): string {
+  // As every shard's.
+  if (!identity) return "950fm1zb10";
   let h = 5381;
   for (const ch of identityKey(identity)) h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
   return h.toString(36);

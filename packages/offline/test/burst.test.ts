@@ -200,7 +200,7 @@ describe("bursts of updates", () => {
     await Promise.all(p);
     // Before: three bursts (3 commits) and four pending writes.
     expect(be.commits).toHaveLength(1);
-    expect(be.commits[0]!.c.put!.map((r) => r.fn)).toEqual(["messages:list", "messages:list", "messages:count"]);
+    expect(be.commits[0]!.c.put!.map((r) => r.fn)).toEqual(["messages:list", "messages:list", "messages:count", ""]); // (And the new shard's mark: `sweptMark`.)
     expect(removes).toEqual(["m1"]);
     expect(puts).toEqual(["m2", "m3"]);
     // One backend transaction for the batch (the order the mids first came).
