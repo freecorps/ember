@@ -834,6 +834,49 @@ describe("whose a value is, before the client knows it", () => {
     expect((await next(null)).filter((x) => x.includes("carl"))).toEqual([]);
   });
 
+  it.each(["the same source", "another source"])("no network: %s says that nobody is signed in any more, without `setAuth(undefined)`, after one whose token does not say who it is", async (which) => {
+    const { srv, make, next } = setup();
+    const { c, says, network } = moving(srv, make(), "opaque-carl");
+    const [open, late]: [string[], string[]] = [[], []];
+    c.subscribe(LIST, A, {}, (s) => open.push(text(s)));
+    await vi.waitFor(() => expect(open.at(-1)).toBe("server: carl's"));
+    await network(false);
+    const from = open.length;
+    if (which === "the same source") await says(null);
+    else {
+      // (Replaced once more before the first one has answered.)
+      c.setAuth(() => new Promise(() => {}));
+      c.setAuth(async () => null);
+      await (c as any).fetchToken();
+    }
+    c.subscribe(LIST, A, {}, (s) => late.push(text(s)));
+    await vi.waitFor(() => expect([open.at(-1), late.at(-1)]).toEqual(["local: ", "local: "]));
+    expect([...open.slice(from), ...late].filter((x) => x.includes("carl"))).toEqual([]);
+    await finish(c);
+    expect((await next(null)).filter((x) => x.includes("carl"))).toEqual([]);
+  });
+
+  it("no network: a component that subscribes right before the sign-out is not shown the page of who signed out, whenever that is", async () => {
+    // (How far the read of the storage has come: turns of the microtask queue.)
+    for (let turns = 0; turns < 20; turns++) {
+      const { srv, make } = setup();
+      const { c, network } = moving(srv, make(), "opaque-carl");
+      c.subscribe(LIST, A, {}, () => {});
+      await vi.waitFor(() => expect(c.localQueryResult(LIST, A)?.value).toBeDefined(), { interval: 1 });
+      await c.flushStorage();
+      await network(false);
+      const shown: string[] = [];
+      // (Another query, over the same rows.)
+      c.subscribe(unsafeRef("messages:latest"), { channel: "a", n: 5 }, {}, (s) => shown.push(text(s)));
+      for (let i = 0; i < turns; i++) await null;
+      const from = shown.length;
+      c.setAuth(undefined);
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("local: "), { interval: 1 });
+      expect([turns, shown.slice(from).filter((x) => x.includes("carl"))]).toEqual([turns, []]);
+      await finish(c);
+    }
+  });
+
   it.each(["ana", "opaque-carl"])("the source answers null for a moment (%s): a write that waits goes out as theirs, once, and a named user's pages stay on the device", async (who) => {
     const ran: string[] = [];
     const s = setup();

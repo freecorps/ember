@@ -178,7 +178,6 @@ interface Watch {
   readSet: ReadSet | null;
   /** The last result sent (null: none yet). */
   last: LocalQueryResult | undefined | null;
-  dirty: boolean;
   closed: boolean;
   failed: boolean;
   onResult(r: LocalQueryResult | undefined): void;
@@ -271,7 +270,8 @@ export class OfflineStore implements StorageAdapter {
   /** `${shard}\0${id}` → the row as last written / read (unknown after a restart until needed). */
   private readonly rows: RowCache;
   private readonly watches = new Set<Watch>();
-  private rerunQueued = false;
+  /** The queue step of re-runs still accepting more watches (closed as `burst` is). */
+  private rerunStep: Set<Watch> | null = null;
   /** The burst of `applyPatch` calls still accepting more (closed by any other queued operation). */
   private burst: Pending[] | null = null;
   /** The batch of pending-queue writes still accepting more (closed by any queued operation but another one). */
@@ -520,7 +520,8 @@ export class OfflineStore implements StorageAdapter {
    */
   private enqueue<T>(f: () => Promise<T>, pending = false): Promise<T> {
     // Anything queued after a burst of updates runs after it: later updates start a new burst.
-    if (!pending) this.burst = null;
+    // (And so does a watch asked for after it: a re-run queued before may be the last one for who was signed in then.)
+    if (!pending) this.burst = this.rerunStep = null;
     // Nothing joins a batch of pending writes once anything else is queued after it: they never run earlier.
     this.pendingOps = null;
     const next = this.chain.then(() => this.open()).then(f);
@@ -1322,7 +1323,6 @@ export class OfflineStore implements StorageAdapter {
       fn: this.registry.get(req.fn),
       readSet: null,
       last: null,
-      dirty: false,
       closed: false,
       failed: false,
       onResult,
@@ -1337,25 +1337,21 @@ export class OfflineStore implements StorageAdapter {
   }
 
   private schedule(ws: Iterable<Watch>): void {
-    let any = false;
-    for (const w of ws) {
-      if (w.closed) continue;
-      w.dirty = true;
-      any = true;
+    const open = [...ws].filter((w) => !w.closed);
+    if (!open.length) return;
+    if (!this.rerunStep) {
+      const step = new Set<Watch>();
+      // In the write queue: a re-run sees every write handed to the store before it, and none half-done.
+      void this.enqueue(async () => {
+        if (this.rerunStep === step) this.rerunStep = null;
+        for (const w of step) if (!w.closed) await this.rerun(w);
+      }).catch(() => undefined);
+      this.rerunStep = step;
     }
-    if (!any || this.rerunQueued) return;
-    this.rerunQueued = true;
-    // In the write queue: a re-run sees every write handed to the store before it, and none half-done.
-    void this.enqueue(async () => {
-      this.rerunQueued = false;
-      for (const w of [...this.watches]) if (w.dirty) await this.rerun(w);
-    }).catch(() => {
-      this.rerunQueued = false;
-    });
+    for (const w of open) this.rerunStep.add(w);
   }
 
   private async rerun(w: Watch): Promise<void> {
-    w.dirty = false;
     let result: LocalQueryResult | undefined;
     try {
       const r = await this.evaluate(w.req, w.fn);
@@ -1445,19 +1441,38 @@ export class OfflineStore implements StorageAdapter {
    */
   async clear(): Promise<void> {
     await this.enqueue(async () => {
-      // Every shard, read or not yet (what was in one is told: `forget`).
-      for (const shard of [...this.unloaded]) await this.loadShard(shard);
-      for (const shard of new Set([...[...this.records.values()].map((r) => r.shard), ...((await this.backend.storedShards?.()) ?? [])])) {
-        const mine = [...this.records.values()].filter((r) => r.shard === shard);
-        // (Told what is there all the same: a backend may know nothing of `all`.)
-        const rows = [...new Set(mine.flatMap((r) => r.ids))].flatMap((id) => {
-          const table = localTableOfId(this.options.schema.manifest, id, this.options.foreignIds);
-          return table ? [{ table, id }] : [];
-        });
-        await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows });
-        this.forget(shard);
+      // One that cannot be read, or not emptied, does not keep the others: it is told at the end.
+      const errors: unknown[] = [];
+      let stored: string[] = [];
+      try {
+        stored = (await this.backend.storedShards?.()) ?? [];
+      } catch (e) {
+        errors.push(e);
       }
+      for (const shard of new Set([...this.unloaded, ...[...this.records.values()].map((r) => r.shard), ...stored])) {
+        try {
+          await this.clearShard(shard);
+        } catch (e) {
+          errors.push(e);
+        }
+      }
+      if (errors.length) throw errors[0];
     });
+  }
+
+  private async clearShard(shard: string): Promise<void> {
+    // Read or not yet: what was in it is told (`forget`). Where that fails, a backend that knows `all` empties it all the same.
+    await this.loadShard(shard).catch((e: unknown) => {
+      if (!this.backend.storedShards) throw e;
+    });
+    const mine = [...this.records.values()].filter((r) => r.shard === shard);
+    // (Told what is there all the same: a backend may know nothing of `all`.)
+    const rows = [...new Set(mine.flatMap((r) => r.ids))].flatMap((id) => {
+      const table = localTableOfId(this.options.schema.manifest, id, this.options.foreignIds);
+      return table ? [{ table, id }] : [];
+    });
+    await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows });
+    this.forget(shard);
   }
 
   /** Nothing is left of a shard on the disk: nor in memory. */

@@ -262,7 +262,7 @@ describe.each(SHARED)("clear() in one of two tabs: %s", (kind) => {
     expect(await onDisk(await open())).toEqual([]);
   });
 
-  it("one that fails in the second of three shards: what is gone is gone, the rest is there, and the next one takes it", async () => {
+  it("one that fails in the second of three shards: the others are gone all the same, it says so at the end, and the next one takes that one", async () => {
     const { open, one: s } = await tabs();
     const shards = [SHARD, "org:other", "org:third"];
     for (const shard of shards) await put(s, "list", { channel: "a" }, [row(1, "bob's")], bob, 1, shard);
@@ -275,12 +275,92 @@ describe.each(SHARED)("clear() in one of two tabs: %s", (kind) => {
     await expect(s.clear()).rejects.toThrow("disk");
     be.commit = commit;
     const next = await open();
-    for (const t of [s, next]) expect(await Promise.all(shards.map((shard) => reads(t, bob, "a", shard)))).toEqual([[], ["bob's"], ["bob's"]]);
+    for (const t of [s, next]) expect(await Promise.all(shards.map((shard) => reads(t, bob, "a", shard)))).toEqual([[], ["bob's"], []]);
     // (And it still knows whose that is.)
     await s.setIdentity(ana);
     expect(await reads(s, ana, "a", "org:other")).toEqual([]);
     await s.clear();
     expect(await Promise.all(shards.map((shard) => onDisk(s, shard)))).toEqual([[], [], []]);
+  });
+});
+
+describe.each(["memory", "sqlite", "indexeddb"] as const)("clear() where something cannot be read: %s", (kind) => {
+  const shards = [SHARD, "org:other", "org:third"];
+  const setup = async () => {
+    const b = backend(kind);
+    cleanups.push(b.cleanup);
+    const s = b.make({ schema, queries: offlineQueries });
+    cleanups.push(() => s.close().catch(() => undefined));
+    await s.load();
+    for (const shard of shards) await put(s, "list", { channel: "a" }, [row(1, "bob's")], bob, 1, shard);
+    // Not read yet in this session, as after a start of SQLite.
+    const be = io(s);
+    const next = memoryStorage({ schema, queries: offlineQueries, backend: be as MemoryBackend });
+    return { be, next, left: () => Promise.all(shards.map((shard) => onDisk(next, shard))) };
+  };
+  const lazily = (be: OfflineBackend, unreadable: string) => {
+    const open = be.open.bind(be);
+    be.open = async () => ({ meta: (await open()).meta, queries: [], log: [], lazy: shards });
+    be.openShard = (shard) => {
+      if (shard === unreadable) throw new Error("not JSON");
+      return { queries: [], log: [] };
+    };
+  };
+
+  it("a shard whose records cannot be read is emptied as well", async () => {
+    for (const shard of shards) {
+      const { be, next, left } = await setup();
+      lazily(be, shard);
+      await next.clear();
+      expect([shard, await left()]).toEqual([shard, [[], [], []]]);
+    }
+  });
+
+  it("a backend that cannot empty one unread: the others are gone, and it says so", async () => {
+    for (const shard of shards) {
+      const { be, next, left } = await setup();
+      lazily(be, shard);
+      await next.load();
+      be.storedShards = undefined as never;
+      await expect(next.clear()).rejects.toThrow("not JSON");
+      expect([shard, await left()]).toEqual([shard, shards.map((s) => (s === shard ? ["bob's"] : []))]);
+    }
+  });
+
+  it("nor does a list of the shards that cannot be read keep those it knows", async () => {
+    const { be, next, left } = await setup();
+    lazily(be, "none");
+    await next.load();
+    be.storedShards = () => {
+      throw new Error("no list");
+    };
+    await expect(next.clear()).rejects.toThrow("no list");
+    expect(await left()).toEqual([[], [], []]);
+  });
+});
+
+describe.each(["memory", "sqlite", "indexeddb", "tinybase"] as const)("nothing of a shard is left after `Commit.all`: %s", (kind) => {
+  it("nor the log, nor what the backend had read", async () => {
+    const b = backend(kind);
+    cleanups.push(b.cleanup);
+    const open = async () => {
+      const s = b.make({ schema, queries: offlineQueries });
+      cleanups.push(() => s.close().catch(() => undefined));
+      await s.load();
+      return s;
+    };
+    const s = await open();
+    // Whole, and then a change of it, which goes to the log.
+    const rows = Array.from({ length: 10 }, (_, i) => row(i + 1, `bob's ${i}`));
+    await put(s, "list", { channel: "a" }, rows, bob, 1);
+    await put(s, "list", { channel: "a" }, rows.slice(1), bob, 2);
+    expect((await onDisk(s)).length).toBe(9);
+    // By the backend alone: the store names each record that it knows, and its log goes with that.
+    const be = io(s);
+    await be.commit(SHARD, { all: true });
+    expect(await onDisk(s)).toEqual([]);
+    const { log = [] } = await be.open();
+    expect(kind === "sqlite" ? (be.openShard!(SHARD) as { log: unknown[] }).log : log).toEqual([]);
   });
 });
 
