@@ -1,5 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
-import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
+import { defineConfig, type Plugin } from "vitest/config";
 import { BaseSequencer } from "vitest/node";
 import { workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 import { bundleRule, workerdBundle } from "../../vitest.workerd-bundle.mjs";
@@ -16,9 +17,20 @@ const workerd = () =>
   });
 const include = ["test/workerd-bundle/*.test.ts"];
 
-/** What a run of test/workerd-bundle.test.ts asks `fails` for: its files, one after the other in this order in one worker; its setup files, and whether these run in `parallel` or as a `list`. */
-const asked = (process.env["EMBER_BUNDLE_FAILS"] ?? "").split(",").filter(Boolean);
-const setup = (process.env["EMBER_BUNDLE_SETUP"] ?? "").split(",").filter(Boolean);
+/**
+ * What a run of test/workerd-bundle.test.ts asks `fails` for: its files, one after the other in this order in one worker; its setup
+ * files, and whether these run in `parallel` or as a `list`; and what Vitest runs before the build's own setup file: the setup files
+ * that a later plugin puts in front of it, a snapshot serializer and a `diff`.
+ */
+const names = (variable: string) => (process.env[variable] ?? "").split(",").filter(Boolean);
+const inFails = (name: string) => `./test/workerd-bundle/fails/${name}.ts`;
+const asked = names("EMBER_BUNDLE_FAILS");
+const setup = names("EMBER_BUNDLE_SETUP");
+const [diff] = names("EMBER_BUNDLE_DIFF").map(inFails);
+const inFront = (): Plugin => ({
+  name: "in-front",
+  configureVitest: ({ project }) => void project.config.setupFiles.unshift(...names("EMBER_BUNDLE_IN_FRONT").map((name) => fileURLToPath(new URL(inFails(name), import.meta.url)))),
+});
 class AsAsked extends BaseSequencer {
   override async sort(files: Parameters<BaseSequencer["sort"]>[0]) {
     const at = (file: (typeof files)[number]) => asked.findIndex((name) => file.moduleId.endsWith(`/${name}.test.ts`));
@@ -42,8 +54,15 @@ export default defineConfig({
       { extends: true, plugins: [workerdBundle(), workerd()], define: { __EMBER_BUNDLE_TEST__: "true" }, test: { name: "flag", include, provide: { flag: true, bundled: true } } },
       {
         extends: true,
-        plugins: [workerdBundle(), workerd()],
-        test: { name: "fails", include: asked.map((name) => `test/workerd-bundle/fails/${name}.test.ts`), isolate: asked.length < 2, setupFiles: setup.map((name) => `./test/workerd-bundle/fails/${name}.ts`) },
+        plugins: [workerdBundle(), workerd(), inFront()],
+        test: {
+          name: "fails",
+          include: asked.map((name) => `test/workerd-bundle/fails/${name}.test.ts`),
+          isolate: asked.length < 2,
+          setupFiles: setup.map(inFails),
+          snapshotSerializers: names("EMBER_BUNDLE_SERIALIZER").map(inFails),
+          ...(diff ? { diff } : {}),
+        },
       },
     ],
   },
