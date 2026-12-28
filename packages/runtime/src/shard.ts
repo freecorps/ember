@@ -6620,9 +6620,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * What this alarm turn does about jobs. A marker is a turn that died while they ran: the kill is counted, durably
-   * before anything else runs, and no mutation job runs in this turn, so jobs never cost the platform's alarm more than
-   * two failures in a row. Then normal turns and turns of one suspect alternate: a suspect pays for no one else's CPU
-   * time, and the shard's other work goes on between two of them.
+   * before anything else runs, and no mutation job runs in this turn, so jobs do not cost the platform's alarm more than
+   * two failures in a row (the exceptions: partial-writes.md §11.2). Then normal turns and turns of one suspect alternate: a
+   * suspect pays for no one else's CPU time, and the shard's other work goes on between two of them.
    */
   private async jobTurn(retry: boolean): Promise<JobTurn> {
     const st = this.jobKills.read();
@@ -7171,8 +7171,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly subscriberKills = new SubscriberKills({ getMeta: (k) => this.getMeta(k), setMeta: (k, v) => this.setMeta(k, v), deleteMeta: (k) => this.deleteMeta(k), inTransaction: () => this.driver.depth > 0 });
   /** This alarm turn's inbox entries run one by one under a marker: from its start (a sign of a kill), or since the first that did. */
   private inboxMarking = false;
-  /** The turn before found a marker. Lost with the instance: then the platform's retry, or an entry's lateness, is the sign. */
+  /** The turn before found a marker. Lost with the instance: then the platform's retry, or an entry's age, is the sign. */
   private inboxSuspect = false;
+  /** When this instance started. */
+  private readonly startedAt = Date.now();
+  /** An entry may have been due before that: read until none is, since what this instance writes never is. */
+  private inboxMayBeOlder = true;
+
+  /**
+   * Whether an entry was due before this instance started: the one before may have died of it. The platform says so too, by
+   * running the alarm again (`retry`), but not when something set the alarm anew right after the kill, as a delivery does.
+   */
+  private inboxOlder(): boolean {
+    if (!this.inboxMayBeOlder) return false;
+    const due = [this.cfg.auth?.appSync && this.hasInbox() ? inboxNextAt(this.driver) : null, this.cfg.auth?.sessionEvents && this.hasSessions() ? sessionNextAt(this.driver) : null];
+    return (this.inboxMayBeOlder = due.some((at) => at !== null && at < this.startedAt));
+  }
 
   /**
    * The auth inboxes' part of an alarm turn: profile sync's, then session events'. A subscriber that kills the shard (a CPU
@@ -7182,7 +7196,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * Nothing is written while there is no sign.
    */
   private async authEventsTurn(retry: boolean, started = Date.now()): Promise<void> {
-    this.inboxMarking = retry || this.inboxSuspect;
+    this.inboxMarking = retry || this.inboxSuspect || this.inboxOlder();
     this.inboxTurnAt = started;
     const marks = this.inboxMarks;
     this.inboxLast = [];

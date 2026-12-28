@@ -549,7 +549,8 @@ synced a row, set no alarm, was killed, and was retried 6 times.
    drop the alarm. One more, still without a marker, when an action that ran in the shard ended earlier in the first of these turns: the alarm set before
    it ran is durable by then and stands in for the platform's retry, so the next turn sees no sign. It is one however many actions ended, and
    the platform's count starts again with that alarm. An alarm turn whose own boot migrates arms at once too (§2), at the same price, once: 8 starts of
-   a killer in a group instead of 7, and still 8 when an action ended as well.
+   a killer in a group instead of 7, and still 8 when an action ended as well. A request that sets the alarm anew right after a kill hides
+   the sign as well, each time, until the job is 5 s late.
 2. **The marker named several jobs:** nobody is charged. Those still pending become suspects.
 3. **Suspects run alone,** each with its own marker. Halving is not used: it needs up to 6 more kills, each of which restarts the shard, while
    50 markers cost 50 short waits, once.
@@ -637,7 +638,8 @@ A backlog more than 5 s late pays the second line: at most 10 groups a turn, so 
 
 **What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job, and so does another object of the same isolate, which every kill ends too. The rule on the first kill covers one such case per job.
 
-**The auth inboxes' subscribers** (profile sync's `users.sync`, session events; #235) run under markers of the same kind since then: `SubscriberKills` in `killed-jobs.ts`, auth-commands.md §9.3. A turn that finds either kind of marker runs neither jobs nor subscribers, so 11.2's bound of two failed turns in a row holds for both together.
+**The auth inboxes' subscribers** (profile sync's `users.sync`, session events; #235) run under markers of the same kind since then: `SubscriberKills` in `killed-jobs.ts`, auth-commands.md §9.3. A turn that finds either kind of marker runs neither jobs nor subscribers, so 11.2's bound of two failed turns in a row holds for both together, with
+11.2's exceptions when jobs kill the shard. An entry that was due before the instance started is a sign for the inboxes, so theirs has none.
 
 ### 11.7 Tests, and one run on Cloudflare
 

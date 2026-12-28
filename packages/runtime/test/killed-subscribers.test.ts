@@ -198,6 +198,23 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     for (const u of [...users, `job|${shard}`]) deadly.delete(u);
   });
 
+  it("a delivery that sets the alarm anew right after the first kill takes the platform's word away, and still no more than two turns in a row fail", async () => {
+    const shard = "org:kill-delivery";
+    noRetries.add(shard);
+    const [k, l, z] = ["k", "l", "z"].map((u) => `${u}|${shard}`) as [string, string, string];
+    deadly.add(k).add(l);
+    await deliver(shard, [event(1, k)]);
+    await until(async () => died.get(k) ?? 0, (n) => n >= 1);
+    // A profile row goes first, and this one kills the shard too.
+    await until(() => deliver(shard, [event(2, z)], [profile(1, l)]).then(() => true, () => null), Boolean);
+    expect(await until(() => applied(shard), (all) => all.length > 0)).toEqual(["z:1"]);
+    await until(async () => [k, l].map((u) => died.get(u) ?? 0), (d) => d.every((n) => n >= 2));
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    deadly.delete(l);
+    expect((await until(() => applied(shard), (all) => all.length === 3)).slice(1).sort()).toEqual(["k:1", "profile:l"]);
+  });
+
   it("without the platform's word that a turn is a retry, an entry's own lateness is the sign", async () => {
     const shard = "org:kill-late";
     noRetries.add(shard);
@@ -260,6 +277,7 @@ describe("the marker", () => {
   it("is not for rows that waited elsewhere: committed long ago on their Auth shard, or due since this turn began", async () => {
     const shard = "org:kill-backlog";
     const out = await held(shard, ten(), async (i, s) => {
+      (i as unknown as { startedAt: number }).startedAt -= 60_000; // no turn is older than its instance
       const old = [1, 2, 3, 4, 5].map((n) => profile(n, `p${n}`)).map((r) => ({ ...r, args: { ...r.args, at: Date.now() - 60_000 } }));
       await (i as unknown as Shard).authInbox(shard, 0, old as never, lineage("killers:sync"));
       s.storage.sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = "next_at" - 20000`);
@@ -294,6 +312,65 @@ describe("the marker", () => {
     }).finally(() => now.mockRestore());
     // Three of each inbox (0 s, 2 s, 4 s) in a turn, and none is left out.
     expect(out).toEqual({ turns: [6, 6, 6, 2], marked: 0 });
+  });
+
+  /** Every entry of `table` as a kill leaves it, due again. */
+  const killedBefore = (s: DurableObjectState, table: "_ember_auth_sev" | "_ember_auth_inbox") => s.storage.sql.exec(`UPDATE "${table}" SET "error" = 'SubscriberKilled: x', "attempts" = 1`);
+
+  it.each(["sessions", "profiles"] as const)("goes with a limit of its own for the %s that killed the shard: 5 s after the others' turn, and the next turn goes on", async (killers) => {
+    const shard = `org:kill-last-limit-${killers}`;
+    const counts = killers === "sessions" ? [10, 4] : [4, 10];
+    const [healthy, killed] = killers === "sessions" ? ["profile:%", "m%"] : ["m%", "profile:%"];
+    const real = Date.now.bind(Date);
+    let clock = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => real() + clock);
+    const out = await held(shard, ten().slice(0, counts[0]), async (i, s) => {
+      await (i as unknown as Shard).authInbox(shard, 0, Array.from({ length: counts[1]! }, (_, n) => profile(n + 1, `p${n}`)) as never, lineage("killers:sync"));
+      killedBefore(s, killers === "sessions" ? "_ember_auth_sev" : "_ember_auth_inbox");
+      const mark = i.setMeta.bind(i);
+      i.setMeta = (k, v) => (k === "auth_inflight" && (clock += 2_000), mark(k, v)); // each entry takes 2 s
+      const turns: Array<[healthy: number, killers: number]> = [];
+      const count = (like: string) => Number(s.storage.sql.exec(`SELECT COUNT(*) AS n FROM "runs" WHERE "label" LIKE ?`, like).one().n);
+      for (let was = [0, 0]; ran(s) < 14 && turns.length < 20; was = [count(healthy!), count(killed!)]) {
+        await i.authEventsTurn(turns.length === 0);
+        turns.push([count(healthy!) - was[0]!, count(killed!) - was[1]!]);
+      }
+      i.setMeta = mark;
+      return turns;
+    }).finally(() => now.mockRestore());
+    // Three of the healthy (0 s, 2 s, 4 s), and all the same three of the others.
+    expect(out).toEqual([[3, 3], [1, 3], [0, 3], [0, 1]]);
+  });
+
+  it("a user of those whose events are of an older epoch once their marker is durable: the resync is asked for in the same turn", async () => {
+    const shard = "org:kill-last-ask";
+    const asked = vi.spyOn(app.auth!.sessionEvents!, "resync");
+    const out = await held(shard, [event(1, "u")], async (i, s) => {
+      killedBefore(s, "_ember_auth_sev");
+      const sync = s.storage.sync.bind(s.storage);
+      s.storage.sync = async () => {
+        s.storage.sync = sync;
+        await (i as unknown as Shard).authSessionEvents(shard, 0, [event(1, "w")], { epoch: "0".repeat(31) + "2", why: "generation", fn: "killers:onEvent" });
+        await sync();
+      };
+      await i.authEventsTurn(false);
+      return ran(s);
+    });
+    expect(out).toBe(0);
+    expect(asked.mock.calls.filter(([, , to]) => to === shard).map(([, source, , users]) => [source, users])).toEqual([[0, [{ userId: "u", reason: "restore" }]]]);
+    asked.mockRestore();
+  });
+
+  it("is for what was due before this instance started, whatever the platform says of the turn, and for nothing that it wrote itself", async () => {
+    const shard = "org:kill-older";
+    const out = await held(shard, ten(), async (i, s) => {
+      (i as unknown as { startedAt: number }).startedAt = Date.now() + 1; // as if they had come to the instance before
+      const older = await marking(i, () => i.authEventsTurn(false));
+      (i as unknown as { startedAt: number }).startedAt = Date.now();
+      await (i as unknown as Shard).authSessionEvents(shard, 0, ten(10), lineage("killers:onEvent"));
+      return { older, own: await marking(i, () => i.authEventsTurn(false)), ran: ran(s) };
+    });
+    expect(out).toEqual({ older: 10, own: 0, ran: 20 });
   });
 
   it("charges only the entry it names, and only while that is still there", async () => {
