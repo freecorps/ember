@@ -10,10 +10,8 @@ for (const name of MODULE_MOCKS)
   };
 
 // And Vitest's way of writing a stack knows only the source maps of its own runner: a line of a source would be one of what Node made of it.
-const MAPPED = Symbol.for("ember.cli.test.mapped");
-type Prepare = NonNullable<typeof Error.prepareStackTrace> & { [MAPPED]?: true };
-const theirs = Error.prepareStackTrace as Prepare | undefined;
-if (theirs && !theirs[MAPPED]) {
+const theirs = Error.prepareStackTrace;
+if (theirs) {
   const inSource = (site: NodeJS.CallSite): NodeJS.CallSite => {
     const file = site.getFileName();
     const [line, column] = [site.getLineNumber(), site.getColumnNumber()];
@@ -28,7 +26,5 @@ if (theirs && !theirs[MAPPED]) {
       },
     });
   };
-  const mapped: Prepare = (e, sites) => theirs(e, sites.map(inSource)) as unknown;
-  mapped[MAPPED] = true;
-  Error.prepareStackTrace = mapped;
+  Error.prepareStackTrace = (e, sites) => theirs(e, sites.map(inSource)) as unknown;
 }

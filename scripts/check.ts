@@ -239,7 +239,8 @@ export const OWN_PATH_TASKS: Array<CheckTask & { unit: string }> = [
   { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 115, unit: "test_auth_model", slots: 2 },
   { label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 36, unit: "test_auth_directory_model", slots: 2 },
   { label: "test:model:commands (@freecorps/ember-auth, commands model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:commands"], weight: 125, unit: "test_auth_commands_model", slots: 2 },
-  ...["1/2", "2/2"].map((shard) => ({ label: `test (codemod ${shard})`, cmd: "bun", args: ["run", "--cwd", "packages/cli", "test:codemod", `--shard=${shard}`], weight: 500, unit: "test_codemod", slots: 2 })),
+  // (Two files at a time in each, for its two slots: by itself it takes four.)
+  ...["1/2", "2/2"].map((shard) => ({ label: `test (codemod ${shard})`, cmd: "bun", args: ["run", "--cwd", "packages/cli", "test:codemod", `--shard=${shard}`, "--maxWorkers=2"], weight: 500, unit: "test_codemod", slots: 2 })),
 ];
 
 export function staticCheckTasks(extra: { dashboard?: boolean; expo?: boolean } = {}): CheckTask[] {

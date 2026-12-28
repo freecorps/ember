@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
+import { totalmem } from "node:os";
 import { configDefaults, defineConfig } from "vitest/config";
 import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
@@ -204,24 +205,18 @@ const tests = readdirSync(new URL("./test/", import.meta.url), { recursive: true
   .map((f) => ({ name: f, file: `test/${f}`, text: textOf(`./test/${f}`) }));
 /** Only the module runner can put another module in the place of one. */
 const MOCKS = /\bvi\.(mock|doMock|hoisted|importActual|importMock|resetModules)\b/;
-/** What a file does to its process: it runs in one of its own. (One that leaves something else changed fails: test/shared-process.ts.) */
-const OWN_PROCESS = /\bvi\.(stub\w+|spyOn|useFakeTimers)\(|\bprocess\.(env|chdir|on|once|exit\w*)\b|\bglobalThis\.\w+ = |\bMiniflare\b|\bworkerd\b/;
-/** And those that load what does: Better Auth and its zod, a global `fetch` with a time limit, an app that keeps a function on the global object. */
-const LEAVE_SOMETHING = ["codegen-claims", "codegen-operator", "codegen-projections", "migrate-auth-touches", "migrate-better-auth-writes", "migrate-error-classes", "migrate-kept-between", "migrate-tests"].map((f) => `${f}.test.ts`);
-/** The files of the codemod and codegen, and the test of how these are loaded. */
-const native = tests.filter((t) => /^(migrate|codegen|native-sources)\b/.test(t.name) && !MOCKS.test(t.text));
-/** Those that can share a process: most of a small one's time is the load of TypeScript and of the declarations. */
-const shared = native.filter((t) => t.name !== "native-sources.test.ts" && !LEAVE_SOMETHING.includes(t.name) && !OWN_PROCESS.test(t.text)).map((t) => t.file);
-const alone = native.map((t) => t.file).filter((f) => !shared.includes(f));
+/** The files of the codemod and codegen, and the test of how they are loaded. */
+const native = tests.filter((t) => /^(migrate|codegen|native-sources)\b/.test(t.name) && !MOCKS.test(t.text)).map((t) => t.file);
 
 /** `--exclude` of the command line (`test:cli`, `test:codemod`): Vitest applies it to a config without projects, and says nothing of these. */
 const exclude = [...configDefaults.exclude, "test/fixtures/**", ...process.argv.flatMap((a, i, all) => (a === "--exclude" ? all.slice(i + 1, i + 2) : a.startsWith("--exclude=") ? [a.slice("--exclude=".length)] : []))];
 
 /**
- * 2: heavy files run TS programs, esbuild and workerd, some in processes of their own. For `test:codemod` 4, the CPUs of a CI runner: a
- * file of the codemod keeps one busy, and four take 5.4 GB together. (`--maxWorkers` of the command line wins.)
+ * 2: heavy files run TS programs, esbuild and workerd, some in processes of their own. For `test:codemod` 4, the CPUs of a CI runner (a file
+ * of the codemod keeps one busy), where there are its 16 GB: four took 5.5 to 7.4 GB together, and a machine of 8 GB swapped. (`--maxWorkers`
+ * of the command line wins: `bun run check` has two parts of the codemod's tests at once, with 2 for each.)
  */
-const WORKERS = process.argv.includes("test/migrate-") ? 4 : 2;
+const WORKERS = process.argv.includes("test/migrate-") && totalmem() > 12 * 2 ** 30 ? 4 : 2;
 
 export default defineConfig({
   // (Workers: not in the projects, where `--maxWorkers` would not change it.)
@@ -231,9 +226,10 @@ export default defineConfig({
     sequence: { sequencer: weightedShardSequencer(CLI_WEIGHTS, 2) },
     projects: [
       // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
-      { ...sourceResolve, test: { ...OPTIONS, name: "cli", exclude: [...exclude, ...alone, ...shared] } },
-      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "native", include: alone, exclude } },
-      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "codemod", include: shared, exclude, isolate: false, setupFiles: [...NATIVE.setupFiles, "./test/shared-process.ts"] } },
+      { ...sourceResolve, test: { ...OPTIONS, name: "cli", exclude: [...exclude, ...native] } },
+      // (Each file has a process of its own. One for many was measured and left out: docs/design/codemod.md, "The oracles of the tests".)
+      // (120 s: with four files at a time a test of 27 s in CI takes 36 s on 8 GB, `migrate-component-forms`.)
+      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "codemod", include: native, exclude, testTimeout: 120_000 } },
     ],
   },
 });

@@ -33,10 +33,9 @@ it("Node loads the sources for the files of the codemod and codegen, and Vite fo
   const projects = config.test!.projects!.map((p) => (p as { test: { name: string; include?: string[]; exclude: string[]; setupFiles?: string[]; server?: object } }).test);
   expect(projects.map((p) => [p.name, p.server !== undefined, p.setupFiles?.[0]])).toEqual([
     ["cli", false, undefined],
-    ["native", true, "./test/native-sources.ts"],
     ["codemod", true, "./test/native-sources.ts"],
   ]);
-  const [cli, native, codemod] = projects;
+  const [cli, codemod] = projects;
   // Not those that this CI job may not read: it does not run them either, and the config cannot know what is in them.
   const readable = (f: string) => {
     try {
@@ -48,7 +47,7 @@ it("Node loads the sources for the files of the codemod and codegen, and Vite fo
   };
   const files = readdirSync(import.meta.dirname).filter((f) => f.endsWith(".test.ts") && readable(f));
   expect(files).toContain("native-sources.test.ts");
-  const loads = (f: string) => [...(cli!.exclude.includes(`test/${f}`) ? [] : ["Vite"]), ...[native, codemod].flatMap((p) => p!.include!.filter((x) => x === `test/${f}`).map(() => "Node"))];
+  const loads = (f: string) => [...(cli!.exclude.includes(`test/${f}`) ? [] : ["Vite"]), ...codemod!.include!.filter((x) => x === `test/${f}`).map(() => "Node")];
   expect(Object.fromEntries(files.map((f) => [f, loads(f)]))).toEqual(Object.fromEntries(files.map((f) => [f, [BY_NODE.test(f) && !Object.hasOwn(BY_VITE_ALL_THE_SAME, f) ? "Node" : "Vite"]])));
 });
 

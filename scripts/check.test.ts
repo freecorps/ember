@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildTestTasks, defaultSlots } from "./check.ts";
+import { buildTestTasks, defaultSlots, OWN_PATH_TASKS } from "./check.ts";
 import { readWorkspaces } from "./ci-changes.mjs";
 
 const GiB = 2 ** 30;
@@ -26,4 +26,10 @@ test("every workspace with tests has a task, and a suite in parts has each part 
   }
   expect(parts.size).toBeGreaterThan(0);
   for (const shards of parts.values()) expect(shards).toEqual(shards.map((_, i) => `${i + 1}/${shards.length}`));
+});
+
+test("the codemod's parts, which take four files at a time by themselves, take here as many as they have slots", () => {
+  const parts = OWN_PATH_TASKS.filter((t) => t.unit === "test_codemod");
+  expect(parts.length).toBe(2);
+  for (const t of parts) expect(t.args).toContain(`--maxWorkers=${t.slots}`);
 });

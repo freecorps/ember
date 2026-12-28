@@ -1,15 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect } from "vitest";
 import { loadProject, type Project } from "../src/config.ts";
 import { init } from "../src/init.ts";
 
-/**
- * Scratch projects live under packages/cli/.tmp so `@freecorps/ember-*` resolve through the CLI's node_modules. Each test file has a
- * folder of its own there: those that share a process (vitest.config.ts) have its pid in common, and Node and Vite never load a path anew.
- */
-export const TMP = join(fileURLToPath(new URL("../.tmp/", import.meta.url)), basename(expect.getState().testPath ?? "", ".test.ts"), "/");
+/** Scratch projects live under packages/cli/.tmp so `@freecorps/ember-*` resolve through the CLI's node_modules. */
+export const TMP = fileURLToPath(new URL("../.tmp/", import.meta.url));
 
 export function sampleProject(name: string): Project {
   const dir = join(TMP, `${name}-${process.pid}`);
