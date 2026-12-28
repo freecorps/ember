@@ -57,7 +57,7 @@ export interface TaskResult {
 
 const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slots?: number }> = {
   "@freecorps/ember-expo-updates": { weight: 57, workerd: true },
-  "@freecorps/ember-example-files-auth-jobs": { weight: 93, workerd: true },
+  "@freecorps/ember-example-files-auth-jobs": { weight: 93, slots: 2, workerd: true },
   "@freecorps/ember-example-e2ee": { weight: 59, workerd: true },
   "@freecorps/ember-example-tanstack-start": { weight: 40, workerd: true },
   "@freecorps/ember-offline": { weight: 25, workerd: true },

@@ -25,9 +25,9 @@ export default defineConfig({
     ...workerdTest,
     testTimeout: 30_000,
     hookTimeout: 30_000,
-    // Two at a time in CI, each with a workerd and storage of its own. `bun run check` counts this suite as one.
+    // Two at a time, each with a workerd and storage of its own (scripts/check.ts counts two slots).
     fileParallelism: true,
-    maxWorkers: process.env.CI ? 2 : 1,
+    maxWorkers: 2,
     projects: [
       { extends: true, test: { name: "shared", isolate: false, include: ["test/**/*.test.ts"], exclude: ISOLATED } },
       { extends: true, test: { name: "isolated", isolate: true, include: ISOLATED } },
