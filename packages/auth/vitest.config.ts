@@ -25,6 +25,18 @@ const AUTH_WEIGHTS: Record<string, number> = {
   "test/refresh-grant.test.ts": 2.8,
   "test/rate-limit.test.ts": 2,
   "test/refresh-keys.test.ts": 1.5,
+  // The plugin flows: with several files at a time, the longest have to start first.
+  "test/plugins/ended-session.test.ts": 39,
+  "test/plugins/commands-shards.test.ts": 29,
+  "test/plugins/auth-restore.test.ts": 25,
+  "test/plugins/auth-admin.test.ts": 20,
+  "test/plugins/sign-in-methods.test.ts": 17,
+  "test/plugins/commands.test.ts": 16,
+  "test/plugins/commands-tenant.test.ts": 10,
+  "test/plugins/init-hides.test.ts": 6.5,
+  "test/plugins/sso.test.ts": 6.5,
+  "test/plugins/session-events.test.ts": 6,
+  "test/plugins/slow-targets.test.ts": 4.5,
 };
 
 /**
@@ -87,8 +99,7 @@ const ISOLATED_AUTH = [
 // a whole Ember app, Shard + System + an Auth DO with sso, scim, oauthProvider, passkey, apiKey, stripe and expo, and the
 // first-party plugins of `better-auth/plugins` from anonymous to siwe: test/plugins/auth.config.ts).
 // test/node runs in plain Node (vitest.node.config.ts): neither project includes it.
-// `bun run test` runs the two projects one after the other (package.json): two workerd processes at once, next to every
-// other package's suite in `bun run check`, starved the CI runner and timed out unrelated tests.
+// `bun run test` runs the two one after the other (package.json).
 // Exported for the workerd benches (bench/vitest.workerd.config.ts), which run test/worker.ts too.
 export const samlify = bundleSamlify();
 
@@ -98,7 +109,10 @@ export default defineConfig({
     ...workerdTest,
     testTimeout: 60_000,
     hookTimeout: 60_000,
-    fileParallelism: false,
+    // Each worker has a workerd and its storage to itself: files side by side share nothing. (Those that one worker runs one after the
+    // other share both, but in the projects with `isolate`.) `bun run check` gives each project two slots (scripts/check.ts).
+    fileParallelism: true,
+    maxWorkers: process.env.CI ? 4 : 2,
     isolate: false,
     sequence: { sequencer: weightedShardSequencer(AUTH_WEIGHTS, 0.5) },
     projects: [

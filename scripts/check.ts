@@ -197,8 +197,8 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
       tasks.push({ label: "test (@freecorps/ember-cli)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:cli"], weight: 260, unit, slots: 2 });
     } else if (name === "@freecorps/ember-auth") {
       tasks.push(
-        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 310, unit, workerd: true },
-        { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 200, unit, workerd: true },
+        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 310, unit, slots: 2, workerd: true },
+        { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 200, unit, slots: 2, workerd: true },
         { label: "test (@freecorps/ember-auth node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 80, unit, slots: 2 },
         { label: "test (@freecorps/ember-auth repo)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:repo"], weight: 5, unit: "types" },
         { label: "test (@freecorps/ember-auth node walk)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node:walk"], weight: 160, unit },
