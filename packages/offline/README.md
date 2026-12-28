@@ -18,20 +18,32 @@ From [`examples/todo/web`](https://github.com/freecorps/ember/tree/main/examples
 
 ```ts
 import { EmberClient } from "@freecorps/ember-client";
+import { coordinateTabs } from "@freecorps/ember-offline";
 import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";
 import schema from "../../ember/schema";
 import * as lists from "../../ember/lists";
 import * as todos from "../../ember/todos";
 import { optimisticUpdates } from "./optimistic"; // the app's own updates, by mutation name
 
-const storage = indexedDbStorage({
+const storage = coordinateTabs({
   name: "ember-todo",
-  schema,
-  queries: { "lists:list": lists.list, "todos:list": todos.list }, // these run on the device when offline
+  open: () =>
+    indexedDbStorage({
+      name: "ember-todo",
+      schema,
+      queries: { "lists:list": lists.list, "todos:list": todos.list }, // these run on the device when offline
+    }),
 });
 
 export const client = new EmberClient({ url: window.location.origin, defaultShard: "global:main", storage, optimisticUpdates });
 ```
+
+**An app that can be open in more than one tab must use `coordinateTabs`**, as here: a web app nearly always can. One tab
+opens the storage, and the others go through it. Without it each tab writes to the same database and knows only what it
+stored itself. When another user signs in, a tab then does not know that another tab stored something of the user before:
+**the next user can see rows of the one before**, also after a restart. Whoever adds it to a published app keeps the `name`
+of the storage: what is stored, and the mutations that wait, stay. `opfsStorage` does this by itself, and an app on
+React Native has no tabs.
 
 SQLite-Wasm on OPFS runs in a Worker and serves every tab of the origin:
 
@@ -78,23 +90,27 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   `capacity` files open (two per database: the main one plus one per shard).
 - A shard keeps the offline values of one signed-in user. Signing out keeps them on the device for the same user, and no
   local query shows them to anybody else. When another user signs in, the first one's go from each shard that the second
-  one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once: call it at sign-out on a
-  shared device.
+  one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once, also what another tab
+  stored, and keeps the mutations that wait: call it at sign-out on a shared device. Another tab that is open and does
+  not share the storage (`coordinateTabs`) can store more after it.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
-  sign-out.
+  sign-out. That also removes rows that the app itself wrote to those tables.
 - Stored values are kept per person, not per org: at the next start, and without a network, the same person sees the
   pages of the org used last until the shard answers. An app that must keep two orgs apart on one device calls
   `setAuth(undefined)`, `setAuth` with the new org's source, and then `clear()`, in that order, at the switch. The
   `snapshotCache` option is kept per person too, and the first of these calls empties it.
 - With tokens that do not say who the user is (not a JWT with `sub`), two users cannot be told apart: two such tokens in a
   row from one source count as one user's. End each session with `setAuth(undefined)`, and only then set the new source:
-  that takes the user's values off the screen and out of the storage. `clear()` alone leaves the screen as it is, and an
-  app without a storage has nothing to call it on. `setAuth(undefined)` also refuses a write that still waits
+  that takes the user's values off the screen and out of the storage. (A source that answers `null` after such a token does
+  the same, also when it does so only for a moment: that user's pages are then missing offline until they are opened
+  again.) `clear()` alone leaves the screen as it is, and an app without a storage has nothing to call it on.
+  `setAuth(undefined)` also refuses a write that still waits
   (`identity_changed`); where one source just goes over to the next user's token, it is sent as the next user. A token
   that names the user needs none of this. An app that goes from JWTs to such tokens calls `clear()` once: what a JWT's
   user stored stays that user's, and nothing after says who that was.
 - The first start on a store of 0.12.3 or older looks through each shard once, when it is first used, and drops the values
-  whose rows may have somebody else's content by now, and the pages seen signed out where somebody has signed in. On a
+  whose rows may have somebody else's content by now, rows that no value holds (tabs without `coordinateTabs` left them;
+  not in TinyBase, where the app may have written them), and the pages seen signed out where somebody has signed in. On a
   device that one user uses, with a JWT, their own lists stay. On one that several use, some pages are missing offline, or
   a registered query gives a shorter list there, until they are opened online again. The first time a query is opened
   online after the update, the server sends its whole value. Pending mutations are not touched.

@@ -219,6 +219,29 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
     expect(await disk(again)).toEqual({ marked: true, of: ["a", "b", "c"] });
   });
 
+  it("what stays of a query that is not registered (any more) is read whole at the next start, and gets no older by it", async () => {
+    const DAY = 86_400_000;
+    const age = 29 * DAY;
+    const r = stored("a", ownerKey(ana), [p1], { updatedAt: Date.now() - age });
+    const gone = { ...r, fn: "messages:gone", key: recordKey(SHARD, "messages:gone", r.argsJson) };
+    const make = await older([gone], [p1], ana);
+    const whole = async (s: OfflineStore) => (await s.runQueryLocally({ ...request("a", ana), fn: "messages:gone" }))?.value;
+    let s = await make();
+    expect(await whole(s)).toEqual([p1]);
+    await s.close();
+    s = await make();
+    expect(await whole(s)).toEqual([p1]);
+    expect(await disk(s)).toEqual({ marked: true, of: ["a"] });
+    await s.close();
+    // Two days later it is past the 30 days, as it would have been without the sweep.
+    const now = Date.now;
+    Date.now = () => now() + 2 * DAY;
+    cleanups.push(() => (Date.now = now));
+    s = await make();
+    expect(await whole(s)).toBeUndefined();
+    expect((await disk(s)).of).toEqual([]);
+  });
+
   it("one that fails: nothing runs and nothing is marked, the next use tries again, also after a crash", async () => {
     const make = await crossed();
     for (const at of ["commit", "reader"] as const) {

@@ -89,6 +89,8 @@ export interface Commit {
   append?: QueryLogEntry[];
   upsert?: Array<{ table: string; doc: Doc }>;
   delete?: Array<{ table: string; id: string }>;
+  /** Everything of the shard goes, whoever wrote it: records, log and rows, also what is not in `drop` and `delete`. */
+  all?: true;
 }
 
 /**
@@ -127,6 +129,13 @@ export interface OfflineBackend {
    */
   batchPending?(ops: ReadonlyArray<PendingOp>): Promise<void> | void;
   commit(shard: string, c: Commit): Promise<void> | void;
+  /** Optional: every shard with something on the disk by now, whoever wrote it (another tab, too). */
+  storedShards?(): Promise<string[]> | string[];
+  /**
+   * Optional: deletes the rows of a shard that no stored record holds, by what the disk says and not the caller, in one
+   * transaction. Not for a backend whose tables the app writes to as well (TinyBase): such a row may be the app's.
+   */
+  prune?(shard: string): Promise<void> | void;
   reader(shard: string): BackendReader;
   /** Optional: report row changes made by someone else (e.g. the app writing to a shared TinyBase store). */
   onExternalChange?(listener: (c: ExternalChange) => void): () => void;
@@ -145,6 +154,17 @@ export class NeedData extends Error {
 }
 
 export const recordKey = (shard: string, fn: string, argsJson: string): string => `${shard}\u0000${fn}\u0000${argsJson}`;
+
+/** The ids of the rows that stored records hold. `log`: their entries, each record's in order. */
+export function heldIds(queries: readonly QueryRecord[], log: readonly QueryLogEntry[]): Set<string> {
+  const by = new Map(queries.map((r) => [r.key, new Set(r.ids)]));
+  for (const e of log) {
+    const ids = by.get(e.key);
+    for (const id of e.add) ids?.add(id);
+    for (const id of e.remove) ids?.delete(id);
+  }
+  return new Set([...by.values()].flatMap((ids) => [...ids]));
+}
 
 /** The owner of a value whose identity the client could not tell: matches no request. */
 export const UNKNOWN_OWNER = "?";

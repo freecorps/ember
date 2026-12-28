@@ -4,7 +4,7 @@
 import type { PendingMutationRecord } from "@freecorps/ember-client";
 import { compareBytes } from "@freecorps/ember-values";
 import { indexFields, indexKey, isSparseIndex, jsSearch, type Doc, type LocalSchema } from "@freecorps/ember-server";
-import type { BackendReader, Commit, OfflineBackend, PendingOp, QueryLogEntry, QueryRecord } from "./backend.ts";
+import { heldIds, type BackendReader, type Commit, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
 import { scanSorted } from "./sorted.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
@@ -68,6 +68,11 @@ export class MemoryBackend implements OfflineBackend {
   }
 
   commit(shard: string, c: Commit) {
+    if (c.all) {
+      for (const [k, r] of this.queries) if (r.shard === shard) this.queries.delete(k), this.log.delete(k);
+      this.rows.delete(shard);
+      this.sorted.clear();
+    }
     for (const r of c.put ?? []) {
       this.queries.set(r.key, r);
       this.log.delete(r.key);
@@ -86,6 +91,16 @@ export class MemoryBackend implements OfflineBackend {
     for (const { table, doc } of c.upsert ?? []) this.table(shard, table).set(doc._id, doc);
     for (const { table, id } of c.delete ?? []) this.table(shard, table).delete(id);
     if (c.upsert?.length || c.delete?.length) this.sorted.clear();
+  }
+
+  storedShards() {
+    return [...new Set([...this.rows.keys(), ...[...this.queries.values()].map((r) => r.shard)])];
+  }
+  prune(shard: string) {
+    const mine = [...this.queries.values()].filter((r) => r.shard === shard);
+    const held = heldIds(mine, mine.flatMap((r) => this.log.get(r.key) ?? []));
+    for (const rows of this.rows.get(shard)?.values() ?? []) for (const id of [...rows.keys()]) if (!held.has(id)) rows.delete(id);
+    this.sorted.clear();
   }
 
   reader(shard: string): BackendReader {

@@ -10,12 +10,14 @@
 // tokenizer and matching, BM25 over the replica).
 //
 //   import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";
-//   new EmberClient({ url, storage: indexedDbStorage({ name: "my-app", schema, queries: { messages } }) })
+//   new EmberClient({ url, storage: coordinateTabs({ name: "my-app", open: () => indexedDbStorage({ name: "my-app", schema, queries: { messages } }) }) })
+//
+// (`coordinateTabs` from "@freecorps/ember-offline": an app that can be open in several tabs needs it, see the README.)
 
 import type { PendingMutationRecord } from "@freecorps/ember-client";
 import { dbIndexesOf, indexFields, indexKey, jsSearch, type Doc, type LocalSchema } from "@freecorps/ember-server";
 import { bytesToBase64 } from "@freecorps/ember-values";
-import { NeedData, type BackendReader, type Commit, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
+import { heldIds, NeedData, type BackendReader, type Commit, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
 export interface IndexedDbStorageOptions extends OfflineOptions {
@@ -66,6 +68,11 @@ export class IndexedDbBackend implements OfflineBackend {
     if (!f || !r) throw new Error("indexedDbStorage: IndexedDB is not available here");
     this.factory = f;
     this.Range = r;
+  }
+
+  /** The stores of the replicated tables. */
+  private get tables(): string[] {
+    return Object.keys(this.schema.manifest.tables).map(tableStore);
   }
 
   private get conn(): IDBDatabase {
@@ -192,22 +199,76 @@ export class IndexedDbBackend implements OfflineBackend {
   }
 
   async commit(shard: string, c: Commit) {
-    const tables = new Set([...(c.upsert ?? []), ...(c.delete ?? [])].map((x) => tableStore(x.table)));
+    const tables = c.all ? this.tables : new Set([...(c.upsert ?? []), ...(c.delete ?? [])].map((x) => tableStore(x.table)));
     const tx = this.conn.transaction([QUERIES, LOG, ...tables], "readwrite");
     const q = tx.objectStore(QUERIES);
     const log = tx.objectStore(LOG);
     const entriesOf = (key: string) => this.Range.bound([key], [key, []]);
+    if (c.all) {
+      const { records, entries, rows } = this.keysOf(shard);
+      q.delete(records);
+      log.delete(entries);
+      for (const t of tables) tx.objectStore(t).delete(rows);
+    }
     for (const r of c.put ?? []) {
       q.put(r);
       log.delete(entriesOf(r.key));
     }
-    for (const k of c.drop ?? []) {
+    for (const k of (!c.all && c.drop) || []) {
       q.delete(k);
       log.delete(entriesOf(k));
     }
     for (const e of c.append ?? []) log.put(e);
-    for (const { table, id } of c.delete ?? []) tx.objectStore(tableStore(table)).delete([shard, id]);
+    for (const { table, id } of (!c.all && c.delete) || []) tx.objectStore(tableStore(table)).delete([shard, id]);
     for (const { table, doc } of c.upsert ?? []) tx.objectStore(tableStore(table)).put(this.row(shard, table, doc));
+    await done(tx);
+  }
+
+  async storedShards(): Promise<string[]> {
+    const names = [QUERIES, LOG, ...this.tables];
+    const tx = this.conn.transaction(names);
+    const out = new Set<string>();
+    for (const name of names) {
+      const c = tx.objectStore(name).openKeyCursor();
+      // One key of each shard: the next one comes after all of its keys (as text, or as the first part of an array).
+      c.onsuccess = () => {
+        if (!c.result) return;
+        const key = c.result.key as string | [string, unknown];
+        const first = typeof key === "string" ? key : key[0];
+        const shard = name === QUERIES || name === LOG ? first.slice(0, first.indexOf("\u0000")) : first;
+        out.add(shard);
+        c.result.continue(name === QUERIES ? `${shard}\u0001` : name === LOG ? [`${shard}\u0001`] : [shard, []]);
+      };
+    }
+    await done(tx);
+    return [...out];
+  }
+
+  /** The keys of a shard's records, of their log entries, and of its rows in each table. */
+  private keysOf(shard: string) {
+    return {
+      records: this.Range.bound(`${shard}\u0000`, `${shard}\u0001`, false, true),
+      entries: this.Range.bound([`${shard}\u0000`], [`${shard}\u0001`], false, true),
+      rows: this.Range.bound([shard], [shard, []]),
+    };
+  }
+
+  async prune(shard: string) {
+    const { records, entries, rows } = this.keysOf(shard);
+    const tables = this.tables;
+    const tx = this.conn.transaction([QUERIES, LOG, ...tables], "readwrite");
+    const rs = tx.objectStore(QUERIES).getAll(records) as IDBRequest<QueryRecord[]>;
+    const es = tx.objectStore(LOG).getAll(entries) as IDBRequest<QueryLogEntry[]>;
+    // (Asked after the records, so answered after them.)
+    es.onsuccess = () => {
+      const held = heldIds(rs.result, es.result);
+      for (const t of tables) {
+        const keys = tx.objectStore(t).getAllKeys(rows);
+        keys.onsuccess = () => {
+          for (const key of keys.result) if (!held.has((key as [string, string])[1])) tx.objectStore(t).delete(key);
+        };
+      }
+    };
     await done(tx);
   }
 

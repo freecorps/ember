@@ -262,6 +262,8 @@ export class OfflineStore implements StorageAdapter {
   private readonly unloaded = new Set<string>();
   /** Shards with something stored that an older version wrote: `sweep` comes before their first use. */
   private readonly unswept = new Set<string>();
+  /** Those used (or emptied) since the store was opened. */
+  private readonly used = new Set<string>();
   /** Those with the mark of 0.12.3 (`markOf`). */
   private readonly marked = new Set<string>();
   /** `${shard}\0${id}` → number of records owning the row. */
@@ -368,6 +370,11 @@ export class OfflineStore implements StorageAdapter {
   /** Before anything reads or writes a shard: its records in memory (`loadShard`), and none left that `sweep` drops. */
   private async ensureShard(shard: string): Promise<void> {
     await this.loadShard(shard);
+    if (!this.used.has(shard)) {
+      // (Without a record nothing says which version was there: rows may be.)
+      if (![...this.records.values()].some((r) => r.shard === shard)) this.unswept.add(shard);
+      this.used.add(shard);
+    }
     if (this.unswept.has(shard)) await this.sweep(shard);
   }
 
@@ -380,9 +387,11 @@ export class OfflineStore implements StorageAdapter {
    * trace (it may be that one's: clients up to 0.12.2 kept as a visitor's, even with a visitor's tag, what a query that had
    * refused them gave them later), and what does not say whose it is where a user is known (the one before may be meant).
    * What stays of it is written again as looked at (`rules: 0`), in one commit with the drop. One that fails fails the
-   * call, and the next use tries again.
+   * call, and the next use tries again. Before all that go the rows that no record holds (`prune`): two tabs without
+   * `coordinateTabs` could leave such a one, which any query read, whoever was signed in.
    */
   private async sweep(shard: string): Promise<void> {
+    await this.backend.prune?.(shard);
     const all = [...this.records.values()].filter((r) => r.shard === shard);
     const holding = all.filter((r) => r.ids.length);
     const rows = await this.readRows(shard, [...new Set(holding.flatMap((r) => r.ids))]);
@@ -1129,10 +1138,7 @@ export class OfflineStore implements StorageAdapter {
       if (this.marked.has(shard) && (last || put)) c.drop!.push(markOf(shard));
       if (put?.length) c.put = put;
       await this.backend.commit(shard, c);
-      if (last) {
-        this.marked.delete(shard);
-        this.unswept.delete(shard);
-      }
+      if (last) this.marked.delete(shard);
       for (const r of records) this.records.delete(r.key);
       for (const [id, n] of dec) {
         if (this.ref(shard, id, -n) > 0) continue;
@@ -1430,7 +1436,8 @@ export class OfflineStore implements StorageAdapter {
   }
 
   /**
-   * Forget every cached result and replicated row (e.g. on sign-out on a shared device). Pending mutations stay. Without it,
+   * Forget every cached result and replicated row on the device (e.g. on sign-out on a shared device), also what another tab
+   * stored; one that is open and does not share this store (`coordinateTabs`) may store more. Pending mutations stay. Without it,
    * what a user stored stays on the device, in each shard until another one uses it; no local query shows it to anybody
    * else. An app that reads the storage itself (TinyBase tables) must call this at sign-out.
    * An app that starts before its token source has answered, or offline, runs local queries as the last user who was
@@ -1438,10 +1445,33 @@ export class OfflineStore implements StorageAdapter {
    */
   async clear(): Promise<void> {
     await this.enqueue(async () => {
-      // Every shard, read or not yet.
+      // Every shard, read or not yet (what was in one is told: `forget`).
       for (const shard of [...this.unloaded]) await this.loadShard(shard);
-      await this.dropRecords([...this.records.values()]);
+      for (const shard of new Set([...[...this.records.values()].map((r) => r.shard), ...((await this.backend.storedShards?.()) ?? [])])) {
+        const mine = [...this.records.values()].filter((r) => r.shard === shard);
+        // (Told what is there all the same: a backend may know nothing of `all`.)
+        const rows = [...new Set(mine.flatMap((r) => r.ids))].flatMap((id) => {
+          const table = localTableOfId(this.options.schema.manifest, id, this.options.foreignIds);
+          return table ? [{ table, id }] : [];
+        });
+        await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows });
+        this.forget(shard);
+      }
     });
+  }
+
+  /** Nothing is left of a shard on the disk: nor in memory. */
+  private forget(shard: string): void {
+    const prefix = `${shard}\u0000`;
+    const keys = [...this.records.values()].filter((r) => r.shard === shard).map((r) => r.key);
+    for (const k of keys) this.records.delete(k);
+    for (const k of this.refs.keys()) if (k.startsWith(prefix)) this.refs.delete(k);
+    this.rows.forgetPrefix(prefix);
+    this.marked.delete(shard);
+    this.unswept.delete(shard);
+    this.used.add(shard);
+    this.notify(shard, Object.keys(this.options.schema.manifest.tables).map((table) => ({ table, id: "", before: undefined, after: null })), keys);
+    this.emitSaved({ put: [], drop: keys });
   }
 
   async close(): Promise<void> {
