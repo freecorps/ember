@@ -938,6 +938,8 @@ export class EmberClient {
    */
   private serializedOwner: string | null | undefined = undefined;
   private storedIdentity: LocalIdentity | null = null;
+  /** The source has said who is signed in (or nobody is), or it was taken away: what the storage remembers is older. */
+  private identityTold = false;
   private readonly syncOffs: Array<() => void> = [];
   private readonly random: () => number;
   private readonly sessionId: string;
@@ -1177,7 +1179,11 @@ export class EmberClient {
     if (this.offline) {
       try {
         const r = await this.offline.load();
-        this.storedIdentity = (r && r.identity) ?? null;
+        const stored = (r && r.identity) ?? null;
+        // The source answered while this was read (a sign-out, or who is signed in now): that stands, and is stored.
+        const told = this.storedIdentity;
+        if (!this.identityTold) this.storedIdentity = stored;
+        else if (stored && told ? !sameIdentity(stored, told) : stored !== told) this.storeIdentity(told);
       } catch (e) {
         this.offline = null;
         this.report(new EmberError("storage_error", `offline storage unavailable: ${(e as Error).message}`), {});
@@ -1768,7 +1774,16 @@ export class EmberClient {
     for (const sub of all) this.reloadLocal(sub);
   }
 
+  private storeIdentity(id: LocalIdentity | null): void {
+    const offline = this.offline;
+    if (!offline?.setIdentity) return;
+    void Promise.resolve()
+      .then(() => offline.setIdentity!(id))
+      .catch(() => undefined);
+  }
+
   private rememberIdentity(id: LocalIdentity | null): void {
+    this.identityTold = true;
     // Hydrated values are the first identity's the client learns (the one the server rendered for, normally), and
     // nobody else's: a fetcher that now answers for someone else does not hand them over (nor `dehydrate()`).
     const owner = id ? identityCacheKey(id) : "anon";
@@ -1809,12 +1824,7 @@ export class EmberClient {
     this.rereadLocal();
     // (Last: it calls the listeners, and nothing of the user before may be left.)
     if (id) this.dropForeign(id);
-    const offline = this.offline;
-    if (offline?.setIdentity) {
-      void Promise.resolve()
-        .then(() => offline.setIdentity!(id))
-        .catch(() => undefined);
-    }
+    this.storeIdentity(id);
   }
 
   /** What the server computed for the user before is not this one's: off the screen now, not when the next value comes. */
