@@ -90,12 +90,11 @@
     "access": "public"
   },
   "scripts": {
-    "test": "bun run test:auth && bun run test:plugins && bun run test:node && bun run test:node:walk && bun run test:repo",
+    "test": "bun run test:auth && bun run test:plugins && bun run test:node && bun run test:repo",
     "test:auth": "vitest run --project auth --project auth-isolated",
     "test:plugins": "vitest run --project plugins",
-    "test:node": "vitest run -c vitest.node.config.ts --exclude test/node/shard-refs-feed-orders.test.ts --exclude test/node/shard-mirror-orders.test.ts --exclude test/app-sync/orders.test.ts --exclude test/app-sync/alarm-time.test.ts",
+    "test:node": "vitest run -c vitest.node.config.ts --exclude test/app-sync/alarm-time.test.ts",
     "test:repo": "vitest run -c vitest.node.config.ts test/app-sync/alarm-time.test.ts",
-    "test:node:walk": "vitest run -c vitest.node.config.ts test/node/shard-refs-feed-orders.test.ts test/node/shard-mirror-orders.test.ts test/app-sync/orders.test.ts",
     "test:model": "vitest run -c vitest.model.config.ts",
     "test:model:commands": "vitest run -c vitest.commands-model.config.ts",
     "bench:get-session": "vitest run -c bench/vitest.config.ts",

@@ -204,7 +204,7 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
 
 /**
  * Auth commands and Auth triggers' model (#235, docs/design/auth-commands.md §14; `packages/auth/test/commands-model/`,
- * `bun run --cwd packages/auth test:model:commands`), its own CI job (`test (auth commands model 1/2)` and `2/2`): the
+ * `bun run --cwd packages/auth test:model:commands`), its own CI job (`test (auth commands model)`): the
  * models import nothing outside their directory but vitest. The code it describes lands in #235's slices, which add
  * their paths here.
  */

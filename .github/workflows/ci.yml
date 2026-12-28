@@ -315,9 +315,6 @@ jobs:
           - { name: auth, run: "bun run --cwd packages/auth test:auth" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
           - { name: auth node, run: "bun run --cwd packages/auth test:node" }
-          # The order walks (#217): c5a2's (test/node/shard-refs-feed-orders.test.ts, about 75 s alone) and c5b1's mirror
-          # (test/node/shard-mirror-orders.test.ts, about 5 s), out of the node row.
-          - { name: auth node walk, run: "bun run --cwd packages/auth test:node:walk" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -351,26 +348,18 @@ jobs:
             bun run --cwd packages/auth test:model:directory ci
           fi
 
-  # Auth commands and Auth triggers' model check (#235, docs/design/auth-commands.md §14), gated on its own paths. Two
-  # jobs split by file (packages/auth/vitest.commands-model.config.ts): part 1 the two redirect files, part 2 every
-  # other file, each held well under its timeout.
+  # Auth commands and Auth triggers' model check (#235, docs/design/auth-commands.md §14), gated on its own paths.
   test_auth_commands_model:
-    name: test (auth commands model ${{ matrix.part }}/2)
+    name: test (auth commands model)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_auth_commands_model != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: node scripts/ci-passes.mjs lock test_auth_commands_model
       - run: bun run --cwd packages/auth test:model:commands
-        env:
-          EMBER_COMMANDS_MODEL_PART: ${{ matrix.part }}
 
   test_e2ee:
     name: test (${{ matrix.name }})
