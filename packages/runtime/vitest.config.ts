@@ -120,10 +120,11 @@ export default defineConfig({
     ...workerdTest,
     testTimeout: 20_000,
     hookTimeout: 20_000,
-    // Two files at a time, each in a workerd of its own: half the time on four CPUs (15.6 minutes for 29.6, all in one row), with
-    // each file about 5% slower. More only where the machine is free: `--maxWorkers=8` took 4.9 minutes on 12 CPUs.
+    // Each file is in a workerd of its own, so files side by side share nothing. Four at a time on CI's four CPUs (the four shards:
+    // 464 s for 810 s with two); two elsewhere, which is what `bun run check` counts on (scripts/check.ts). For another number, set
+    // VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
     fileParallelism: true,
-    maxWorkers: 2,
+    maxWorkers: process.env.CI ? 4 : 2,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4.5) },
     projects: [
       { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", "test/gidx-model/**", "test/projection-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
