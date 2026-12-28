@@ -843,11 +843,14 @@ describe("#597: an answer that comes after the pass went on without its send (N 
 
   it("a late answer to a send of the epoch before confirms nothing: its rows stay, for the newer one", async () => {
     let first = true;
+    // (Held until the epoch has changed: a machine that is slow for a moment would get it within the epoch, which confirms.)
+    let answer!: () => void;
+    const changed = new Promise<void>((done) => (answer = done));
     const w = await start(async (c, real) => {
       if (c.to === "x" && c.rows && first) {
         first = false;
         const r = await real();
-        await sleep(1_400);
+        await changed;
         return r;
       }
       return c.to === "z" && c.rows && c.epoch === e1 ? refusal() : real();
@@ -857,7 +860,8 @@ describe("#597: an answer that comes after the pass went on without its send (N 
     await sleep(200);
     await w.write("z");
     await until(w.epoch, (e) => e !== e1);
-    await sleep(1_800); // x answered meanwhile
+    answer();
+    await sleep(1_000); // x's answer is taken meanwhile
     expect(await w.rowsTo("x")).toBe(1);
     expect(await w.rowsTo("z")).toBe(0);
   }, 40_000);
