@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   AEAD_AES_128_GCM,
   AEAD_AES_256_GCM,
+  concat,
   DHKEM_X25519_HKDF_SHA256,
   ed25519PublicKey,
   ed25519Sign,
@@ -28,6 +29,8 @@ import {
   scryptRaw,
   setupBaseR,
   setupBaseS,
+  signedMessage,
+  verify,
   webCryptoProvider,
   xwingDecapsulate,
   xwingEncapsulate,
@@ -219,6 +222,15 @@ describe("Ed25519 (RFC 8032 §7.1 tests 1–3)", () => {
     // R = B and S = 1: with A the identity, [S]B = R + [k]A holds for every message (ZIP-215 accepts these).
     const sig = h("5866666666666666666666666666666666666666666666666666666666666666" + "0100000000000000000000000000000000000000000000000000000000000000");
     for (const msg of ["", "72", "af82"]) expect(ed25519Verify(h(pk), h(msg), sig)).toBe(false);
+    expect(verify("classic", h(pk), "sigchain:user", h("72"), sig)).toBe(false);
+    // The ML-DSA-65 half is valid, so that only the check of the Ed25519 half can refuse the hybrid.
+    const dsa = mlDsa65Keygen(new Uint8Array(32).fill(7));
+    const hybrid = concat(h(pk), dsa.publicKey);
+    const context = utf8("ember-e2ee:sig:v1");
+    const signed = signedMessage("pq-hybrid", "sigchain:user", hybrid, h("72"));
+    const half = mlDsa65Sign(dsa.secretKey, signed, { context, deterministic: true });
+    expect(mlDsa65Verify(dsa.publicKey, signed, half, { context })).toBe(true);
+    expect(verify("pq-hybrid", hybrid, "sigchain:user", h("72"), concat(sig, half))).toBe(false);
   });
 });
 
