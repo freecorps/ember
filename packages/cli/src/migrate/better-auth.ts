@@ -220,6 +220,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   /** What else may change the options, a plugin or the instance (auth-path.ts). */
   readonly path: OptionsPath;
   private readonly edits = new Map<ts.SourceFile, Array<(rw: FileRewriter) => void>>();
+  private readonly lastEdits = new Map<ts.SourceFile, Array<(rw: FileRewriter) => void>>();
   private readonly sources: ts.SourceFile[];
   private readonly components: readonly LocalComponent[];
   private readonly linked: ReadonlySet<string>;
@@ -616,13 +617,18 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const sf = n.getSourceFile();
     this.edits.set(sf, [...(this.edits.get(sf) ?? []), fn]);
   }
+  /** For what may be inside something that another edit takes away: runs after all the others. */
+  private editLast(n: ts.Node, fn: (rw: FileRewriter) => void): void {
+    const sf = n.getSourceFile();
+    this.lastEdits.set(sf, [...(this.lastEdits.get(sf) ?? []), fn]);
+  }
   /** This file's edits (FileRewriter.run calls it after the synchronous ones). */
   apply(rw: FileRewriter): void {
-    for (const fn of this.edits.get(rw.sf) ?? []) fn(rw);
+    for (const fn of [...(this.edits.get(rw.sf) ?? []), ...(this.lastEdits.get(rw.sf) ?? [])]) fn(rw);
   }
   /** Whether this file has edits of Better Auth's. */
   edited(sf: ts.SourceFile): boolean {
-    return this.edits.has(sf);
+    return this.edits.has(sf) || this.lastEdits.has(sf);
   }
   /** Imports a part of authCompat.ts; the local name. */
   private compat(rw: FileRewriter, part: CompatPart, type = false): string {
@@ -678,7 +684,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           this.planComponentType(n);
           const name = ts.isIdentifier(n.typeName) ? n.typeName : undefined;
           if (name && this.isGenericCtx(name)) {
-            this.edit(n, (rw) => {
+            this.editLast(n, (rw) => {
+              // In a statement that went away, as `export const options = createAuthOptions({} as GenericCtx<DataModel>)`.
+              if (rw.e.consumed(n.getStart(sf), n.end)) return;
               const wrap = ts.isArrayTypeNode(n.parent) || ts.isTypeOperatorNode(n.parent) || ts.isIndexedAccessTypeNode(n.parent);
               const names = ["QueryCtx", "MutationCtx", "ActionCtx"].map((x) => rw.importHere("_generated/server", x, true));
               rw.e.replace(n.getStart(sf), n.end, wrap ? `(${names.join(" | ")})` : names.join(" | "));
