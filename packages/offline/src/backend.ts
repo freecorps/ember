@@ -3,7 +3,7 @@
 // reads of one shard's rows to `runLocalQuery`. Backends: memory (memory.ts), SQLite (sqlite.ts, expo-sqlite.ts,
 // sqlite-wasm.ts / opfs), IndexedDB (indexeddb.ts), TinyBase (tinybase.ts).
 
-import type { LocalIdentity, PendingMutationRecord } from "@freecorps/ember-client";
+import type { LocalIdentity, PendingMutationRecord, QueryUpdate } from "@freecorps/ember-client";
 import type { Doc, LocalReader } from "@freecorps/ember-server";
 import { encodeJson, type RowDiff, type ValueDiff } from "@freecorps/ember-values";
 
@@ -44,6 +44,12 @@ export interface QueryRecord {
    * so the next value is written whatever it is.
    */
   fp?: string;
+  /**
+   * Who says whose the value is. 1: a version that keeps the rules of contracts.md "One user at a time". 0: an older one,
+   * and `sweep` has looked at it and kept it: shown, not resumed from. Absent: an older one (it drops the field when it
+   * writes the record again), not looked at yet.
+   */
+  rules?: 0 | 1;
 }
 
 /**
@@ -70,6 +76,8 @@ export interface QueryLogEntry {
   bytes?: number;
   /** `valueFingerprint` of the full value after this entry (absent in entries written before it: unknown). */
   fp?: string;
+  /** As `QueryRecord.rules`, of the value after this entry. */
+  rules?: 0 | 1;
 }
 
 /** One atomic write to a shard: query records, their log, and the rows they own. */
@@ -143,6 +151,9 @@ export const UNKNOWN_OWNER = "?";
 
 /** Who a stored value belongs to (the client's key for it: `"anon"` signed out). */
 export const ownerKey = (id: LocalIdentity | null): string => (id ? `u\u0000${id.issuer ?? ""}\u0000${id.subject}` : "anon");
+
+/** An update as a server (`remote.ts`) hands it over. `older`: from a tab of 0.12.2 or before, whose word on whose it is may be wrong. */
+export type ServedUpdate = QueryUpdate & { older?: true };
 
 /** The owner `OfflineStore.applyPatch` records for an update (undefined: none, as an older client wrote it). */
 export const updateOwner = (u: { identity?: LocalIdentity | null; ownerUnknown?: true }): string | undefined =>

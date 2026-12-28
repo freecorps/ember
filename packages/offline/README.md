@@ -89,10 +89,11 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
 - With tokens that do not say who the user is (not a JWT with `sub`), two users cannot be told apart: two such tokens in a
   row from one source count as one user's. End each session with `setAuth(undefined)`, and only then set the new source:
   that takes the user's values off the screen and out of the storage. `clear()` alone leaves the screen as it is, and an
-  app without a storage has nothing to call it on. A token that names the user needs none of this. An app that goes from
-  JWTs to such tokens calls `clear()` once: what a JWT's user stored stays that user's, and nothing after says who that
-  was.
-- The first start on a store of 0.12.2 or older looks through each shard once, when it is first used, and drops the values
+  app without a storage has nothing to call it on. `setAuth(undefined)` also refuses a write that still waits
+  (`identity_changed`); where one source just goes over to the next user's token, it is sent as the next user. A token
+  that names the user needs none of this. An app that goes from JWTs to such tokens calls `clear()` once: what a JWT's
+  user stored stays that user's, and nothing after says who that was.
+- The first start on a store of 0.12.3 or older looks through each shard once, when it is first used, and drops the values
   whose rows may have somebody else's content by now, and the pages seen signed out where somebody has signed in. On a
   device that one user uses, with a JWT, their own lists stay. On one that several use, some pages are missing offline, or
   a registered query gives a shorter list there, until they are opened online again. The first time a query is opened

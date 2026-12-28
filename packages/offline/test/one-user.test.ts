@@ -516,7 +516,7 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     await s.applyPatch(upd("list", [row(1, "public"), row(2, "page")], { identity: null }));
     const doc = row(1, "ana's draft");
     const { shard, fn, args, argsJson } = upd("latest", [], { args: { channel: "a", n: 9 } });
-    await io(s).commit(SHARD, { upsert: [{ table: "messages", doc }], put: [{ key: recordKey(shard, fn, argsJson), shard, fn, args, argsJson, value: [doc], version: 1, owner: ownerKey(ana), updatedAt: Date.now(), ids: [doc._id] }] });
+    await io(s).commit(SHARD, { upsert: [{ table: "messages", doc }], put: [{ key: recordKey(shard, fn, argsJson), shard, fn, args, argsJson, value: [doc], version: 1, owner: ownerKey(ana), updatedAt: Date.now(), ids: [doc._id], rules: 0 }] });
     await s.close();
     s = make();
     await s.load();
@@ -524,6 +524,27 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     expect(await local(s, "latest", ana, { channel: "a", n: 9 })).toEqual(["page", "ana's draft"]);
     await s.setIdentity(bob);
     expect(await local(s, "list", bob)).toEqual([]);
+  });
+
+  it("a tab of 0.12.2 beside a leader of this version: its values are answered for, and not stored", async () => {
+    const store = storage()();
+    await store.load();
+    const listeners = new Set<(e: { data: unknown }) => void>();
+    const answers: any[] = [];
+    const served = serveStorage(store, { postMessage: (m) => void answers.push(m), addEventListener: (_, l) => void listeners.add(l), removeEventListener: (_, l) => void listeners.delete(l) }, { address: "leader" });
+    cleanups.push(() => served.stop());
+    // (Its calls name no server. What it stores as a visitor's may be ana's, from before she signed out.)
+    const call = async (id: number, from: string, op: string, a: unknown[], more: object = {}) => {
+      for (const l of listeners) l({ data: { ember: "offline/1", k: "req", id, from, to: "leader", op, a, ...more } });
+      await vi.waitFor(() => expect(answers.find((m) => m.k === "res" && m.id === id)?.ok).toBe(true));
+      return answers.find((m) => m.k === "res" && m.id === id).v;
+    };
+    const value = [upd("list", [row(1, "ana's")], { identity: null }), 1];
+    await call(1, "tab-old", "applyPatch", value);
+    expect((await local(store, "list", null)) ?? []).toEqual([]);
+    const { server } = await call(2, "tab-new", "load", [], { l: "" });
+    await call(3, "tab-new", "applyPatch", value, { l: server });
+    expect(await local(store, "list", null)).toEqual(["ana's"]);
   });
 
   it("two tabs, two people, one leader: open watches run again as their own user, and no message carries a row to the other", async () => {
