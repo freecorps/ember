@@ -430,7 +430,7 @@ describe("a subscriber that keeps throwing (§5.2 stuckProfileSync)", () => {
   });
 
   it("seeded: parked after 10 failures (never picked again): the user never applies", () => {
-    const { p } = run({ sql: (q) => q.replace(`SELECT DISTINCT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? LIMIT ?`, `SELECT DISTINCT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? AND "attempts" < 10 LIMIT ?`) });
+    const { p } = run({ sql: (q) => q.replace(`SELECT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? ORDER BY "next_at" LIMIT ?`, `SELECT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? AND "attempts" < 10 ORDER BY "next_at" LIMIT ?`) });
     p.turn();
     expect(p.copy()).toBeNull();
   });

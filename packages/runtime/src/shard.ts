@@ -1249,6 +1249,19 @@ function withoutDeliveries(text: string): string | null {
   return kept.length === parsed.length ? text : JSON.stringify(kept);
 }
 
+/** One pass over due users of the session events (`applySessionUser`). */
+interface SessionPass {
+  now: number;
+  /** When it began (`inboxCut`). */
+  from: number;
+  /** The entries it may still run. */
+  room: number;
+  /** The resyncs to ask for at its end, by Auth object. */
+  asks: Map<number, Array<{ userId: string; reason: ResyncReason }>>;
+  /** Of the entries that waited for the end of the turn. */
+  last: boolean;
+}
+
 export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalIndexRpc, RestoreRpc {
   private readonly cfg: EmberConfig;
   private readonly driver: DoSqlDriver;
@@ -7135,13 +7148,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * The user's newest row, applied, or answered when it is late (to be reconciled first). `before`: in the transaction that
-   * picks it. After a sign of a kill it runs under a marker, picked again once that is durable.
+   * picks it. After a sign of a kill it runs under a marker, picked again once that is durable. One that killed the shard the
+   * last time waits for the end of the turn (`inboxLastTurn`: `last`).
    */
-  private async applyInboxUser(userId: string, before?: () => void): Promise<InboxRow | null> {
+  private async applyInboxUser(userId: string, before?: () => void, last = false): Promise<InboxRow | null> {
     for (let marked: string | null = null; ; before = undefined) {
       const p = this.driver.transaction(() => (before?.(), inboxPick(this.driver, userId, Date.now())));
       if (!p) return null;
       if (p.late) return p.row;
+      if (!last && subscriberKilled(p.row.error)) return this.inboxLast.push({ at: p.row.nextAt, run: () => this.applyInboxUser(userId, undefined, true) }), null;
       const { key } = p.row.args;
       if (key === marked || !this.inboxCareful(p.row.nextAt, p.row.error)) return this.applyInboxRow(p.row), null;
       marked = key;
@@ -7168,17 +7183,40 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.inboxMarking = retry || this.inboxSuspect;
     this.inboxTurnAt = started;
     const marks = this.inboxMarks;
+    this.inboxLast = [];
     if (this.cfg.auth?.appSync) await this.authInboxTurn();
     if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
     else this.forgetSessions();
+    if (this.inboxLast.length) await this.inboxLastTurn();
     this.inboxSuspect = false;
     if (this.inboxMarks === marks) return;
     // A kill in a later task must not bring the last marker back.
     this.subscriberKills.clear();
     await this.ctx.storage.sync();
   }
+  /**
+   * The entries of both inboxes whose subscriber killed the shard the last time, the longest due first. One may be due again
+   * already: before the others it would hold those up in every turn, and in an order of their own the ones of one inbox
+   * those of the other, which may be healthy (a deploy at the wrong moment looks like a kill).
+   */
+  private async inboxLastTurn(): Promise<void> {
+    const pass: SessionPass = { now: Date.now(), from: Date.now(), room: MAX_JOBS_PER_ALARM, asks: new Map(), last: true };
+    try {
+      for (const { run } of this.inboxLast.sort((a, b) => a.at - b.at)) {
+        if (this.inboxCut(pass.from)) break;
+        await run(pass);
+      }
+      await this.askAll(pass);
+    } catch (e) {
+      console.error(`ember: auth inboxes' last turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+    }
+    this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
+  }
   /** Markers written by this instance. */
   private inboxMarks = 0;
+  /** This turn's entries that wait for its end, each due since `at`. */
+  private inboxLast: Array<{ at: number; run: (pass: SessionPass) => Promise<unknown> }> = [];
   /** When this alarm turn began. */
   private inboxTurnAt = 0;
 
@@ -7361,34 +7399,46 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       this.stuckWarned = 0;
-      const asks = new Map<number, Array<{ userId: string; reason: ResyncReason }>>();
-      let room = MAX_JOBS_PER_ALARM;
-      const from = Date.now();
-      for (const { userId, source, at } of due) {
-        if (this.inboxCut(from)) break;
-        // A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due.
-        for (let marked: string | null = null; room > 0; ) {
-          const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, now));
-          if (t && "ask" in t) asks.set(source, [...(asks.get(source) ?? []), { userId, reason: t.ask }]);
-          if (!t || "ask" in t) break;
-          const { key } = t.apply.args;
-          if (key !== marked && this.inboxCut(from)) break;
-          if (key !== marked && this.inboxCareful(at, t.apply.state.error)) {
-            // Picked again after the wait: a delivery, or a skip, may have changed what comes next.
-            marked = key;
-            await this.markSubscriber({ lane: "session", userId, source, key });
-            continue;
-          }
-          room--;
-          if (!this.applySessionEntry(t.apply)) break;
-        }
+      const pass: SessionPass = { now, from: Date.now(), room: MAX_JOBS_PER_ALARM, asks: new Map(), last: false };
+      for (const user of due) {
+        if (this.inboxCut(pass.from)) break;
+        await this.applySessionUser(user, pass);
       }
-      await Promise.all([...asks].map(([source, users]) => this.askSessions(hook, source, users, now)));
+      await this.askAll(pass);
     } catch (e) {
       console.error(`ember: session events turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
     } finally {
       this.nextSessionAt = undefined;
     }
+  }
+
+  /**
+   * A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due. One
+   * that killed the shard the last time waits for the end of the turn (`inboxLastTurn`: `last`).
+   */
+  private async applySessionUser({ userId, source, at }: { userId: string; source: number; at: number }, pass: SessionPass): Promise<void> {
+    for (let marked: string | null = null; pass.room > 0; ) {
+      const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, pass.now));
+      if (t && "ask" in t) pass.asks.set(source, [...(pass.asks.get(source) ?? []), { userId, reason: t.ask }]);
+      if (!t || "ask" in t) return;
+      if (!pass.last && subscriberKilled(t.apply.state.error)) {
+        return void this.inboxLast.push({ at, run: (last) => this.applySessionUser({ userId, source, at }, last) });
+      }
+      const { key } = t.apply.args;
+      if (key !== marked && this.inboxCut(pass.from)) return;
+      if (key !== marked && this.inboxCareful(at, t.apply.state.error)) {
+        // Picked again after the wait: a delivery, or a skip, may have changed what comes next.
+        marked = key;
+        await this.markSubscriber({ lane: "session", userId, source, key });
+        continue;
+      }
+      pass.room--;
+      if (!this.applySessionEntry(t.apply)) return;
+    }
+  }
+
+  private async askAll({ asks, now }: SessionPass): Promise<void> {
+    await Promise.all([...asks].map(([source, users]) => this.askSessions(this.cfg.auth!.sessionEvents!, source, users, now)));
   }
 
   /** The resyncs `users` ask of `source`, a page per call, each bounded; the first that fails backs the source off. */
