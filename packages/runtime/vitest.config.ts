@@ -1,3 +1,4 @@
+import { existsSync, statfsSync } from "node:fs";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { configDefaults, defineConfig } from "vitest/config";
 import { bundleRule, workerdBundle } from "../../vitest.workerd-bundle.mjs";
@@ -101,6 +102,12 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
 // two rows (#493, src/turn-guard.ts).
 const STRICT = { __EMBER_GUARD_TEST__: "true" };
 
+const CI = !!process.env.CI;
+// The objects' databases are in the temporary directory, and the tests wait for each `sync()`: 0.2 to 9 ms on a CI runner's disk, by the
+// runner, and 0.002 ms in memory. On the slowest of 48 the sweeps, thousands of syncs each, reached their 240 s. A shard needs up to 2 GB.
+const MEMORY = "/dev/shm";
+if (CI && existsSync(MEMORY) && ((s) => s.bavail * s.bsize)(statfsSync(MEMORY)) > 4 * 2 ** 30) process.env.TMPDIR = MEMORY;
+
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [
@@ -120,11 +127,10 @@ export default defineConfig({
     ...workerdTest,
     testTimeout: 20_000,
     hookTimeout: 20_000,
-    // Each file is in a workerd of its own, so files side by side share nothing. Two at a time. Four take 464 s for 810 s (the four shards on
-    // machines with 4 CPUs), but on CI's slower runners tests that count on the clock then failed (#983, #988): they come first.
-    // For another number set VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
+    // Each file is in a workerd of its own, so files side by side share nothing. In CI as many at a time as a runner has CPUs. On a laptop
+    // two. For another number set VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
     fileParallelism: true,
-    maxWorkers: 2,
+    maxWorkers: CI ? 4 : 2,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4.5) },
     projects: [
       { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", "test/gidx-model/**", "test/projection-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
