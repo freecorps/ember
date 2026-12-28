@@ -41,8 +41,8 @@ const allResults: TaskResult[] = [];
 if (plan.types) {
   console.log("==> Static checks");
   const statics = staticCheckTasks({
-    dashboard: plan.all || plan.affected.includes("@freecorps/ember-dashboard"),
-    expo: plan.all || plan.affected.includes("@freecorps/ember-example-expo"),
+    dashboard: plan.all || plan.tested.includes("@freecorps/ember-dashboard"),
+    expo: plan.all || plan.tested.includes("@freecorps/ember-example-expo"),
   });
   const res = await runScheduled(statics, { maxSlots: Math.min(statics.length, availableParallelism()), passes });
   allResults.push(...res);

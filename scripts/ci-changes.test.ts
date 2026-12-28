@@ -25,6 +25,31 @@ function importsOf(start: string[], src: string): Set<string> {
 }
 
 describe("ci-changes", () => {
+  test("what only the tests of a package need does not reach the packages that depend on it", () => {
+    // runtime has rate-limit in its devDependencies, and auth depends on runtime.
+    const r = detectChanges(["packages/rate-limit/src/index.ts"], workspaces);
+    expect(r).toMatchObject({ test_runtime: true, test_cli: true, test_auth: false, test_e2ee: false, test_browser: false, types: true, pack: true });
+    expect(r.affected).toEqual(["@freecorps/ember-analytics", "@freecorps/ember-email", "@freecorps/ember-example-e2ee", "@freecorps/ember-example-email-lite", "@freecorps/ember-rate-limit"]);
+    // What its code needs still does.
+    expect(detectChanges(["packages/server/src/schema.ts"], workspaces)).toMatchObject({ test_runtime: true, test_cli: true, test_auth: true, test_e2ee: true, test_e2ee_example: true, test_browser: true });
+    expect(detectChanges(["packages/runtime/src/shard.ts"], workspaces)).toMatchObject({ test_runtime: true, test_cli: true, test_auth: true, test_e2ee: true, test_e2ee_example: true });
+  });
+
+  test("the code of a package imports nothing that its manifest has for the tests alone", () => {
+    const wrong: string[] = [];
+    let read = 0;
+    for (const { name, dir, testDeps } of workspaces) {
+      const src = path.join(ROOT, dir, "src");
+      if (testDeps.length === 0 || !existsSync(src)) continue;
+      for (const file of readdirSync(src, { recursive: true, encoding: "utf8" }).filter((f) => /\.tsx?$/.test(f))) {
+        read++;
+        for (const m of readFileSync(path.join(src, file), "utf8").matchAll(/^(?:import (?:.* from )?|export .* from |\} from |.*\bimport\()["'](@freecorps\/[^"'/]+)/gm)) if (testDeps.includes(m[1]!)) wrong.push(`${name}: ${file} imports ${m[1]}`);
+      }
+    }
+    expect(read).toBeGreaterThan(300);
+    expect(wrong).toEqual([]);
+  });
+
   test("runtime and CLI test edits run their own suites without rebuilding consumers", () => {
     const runtime = "packages/runtime/test/index-sender.test.ts";
     const cli = "packages/cli/test/migrate-roots.test.ts";

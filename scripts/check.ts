@@ -22,6 +22,7 @@ export interface WorkspaceInfo {
   publishable: boolean;
   hasTest: boolean;
   deps: string[];
+  testDeps: string[];
 }
 
 export interface CheckTask {

@@ -20,10 +20,11 @@ const INERT = [
 /** Paths copied into published npm tarballs (`scripts/release.ts`), affecting `pack` only. */
 const PACK_ONLY = [/^LICENSE$/, /^packages\/[^/]+\/README\.md$/];
 
-/** Cross-package code links not declared in package.json (e.g. runtime dynamic imports). Propagate to dependents. */
+/** What the code of a package uses and its `dependencies` do not say (a dynamic import, a bundled copy). Propagates to dependents. */
 const EXTRA_DEPS = {
-  // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project.
-  "@freecorps/ember-cli": ["@freecorps/ember-e2ee"],
+  // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project; the dashboard is a devDependency
+  // because the published CLI has it bundled.
+  "@freecorps/ember-cli": ["@freecorps/ember-e2ee", "@freecorps/ember-dashboard"],
 };
 
 /**
@@ -293,21 +294,19 @@ export function readWorkspaces(root = ROOT) {
     if (!existsSync(manifestPath)) continue;
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     if (!manifest.name) continue;
-    const allDeps = {
-      ...manifest.dependencies,
-      ...manifest.devDependencies,
-      ...manifest.peerDependencies,
-    };
-    const deps = Object.keys(allDeps).filter((dep) => String(allDeps[dep]).startsWith("workspace:"));
-    for (const extra of EXTRA_DEPS[manifest.name] ?? []) {
-      if (!deps.includes(extra)) deps.push(extra);
-    }
+    const local = (all) => Object.keys(all).filter((dep) => String(all[dep]).startsWith("workspace:"));
+    // In packages/, a `devDependency` is for the package's own tests: what depends on the package does not see it (what its code
+    // imports is in EXTRA_DEPS; scripts/ci-changes.test.ts looks). An app or an example has its code's there too.
+    const library = dir.startsWith("packages/");
+    const deps = [...new Set([...local({ ...manifest.dependencies, ...manifest.peerDependencies, ...(library ? {} : manifest.devDependencies) }), ...(EXTRA_DEPS[manifest.name] ?? [])])];
+    const testDeps = local(manifest.devDependencies ?? {}).filter((dep) => !deps.includes(dep));
     packages.push({
       name: manifest.name,
       dir,
       publishable: dir.startsWith("packages/") && !manifest.private,
       hasTest: Boolean(manifest.scripts?.test),
       deps,
+      testDeps,
     });
   }
   return packages;
@@ -450,6 +449,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   }
 
   const tested = new Set([...affected, ...testOnly]);
+  for (const pkg of packages) if (pkg.testDeps.some((name) => affected.has(name))) tested.add(pkg.name);
   for (const [reader, reads] of Object.entries(TEST_READS)) {
     if (reads.some((name) => affected.has(name))) tested.add(reader);
   }
