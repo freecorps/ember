@@ -112,7 +112,7 @@ if (inMemory) {
   const needed = 3;
   const { bavail, bsize } = existsSync(memory) ? statfsSync(memory) : { bavail: 0, bsize: 0 };
   const free = (bavail * bsize) / 2 ** 30;
-  if (free < needed) throw new Error(`The runtime's tests keep their databases in ${memory} in CI, which has ${free.toFixed(1)} GB free: they need ${needed} (packages/runtime/vitest.config.ts)`);
+  if (free < needed) throw new Error(`The runtime's tests keep their databases in ${memory} in CI, which has ${free.toFixed(1)} GB free: they need ${needed}. EMBER_TESTS_ON_DISK=1 keeps them on the disk, as without CI=1 (packages/runtime/vitest.config.ts)`);
   process.env.TMPDIR = memory;
 }
 
