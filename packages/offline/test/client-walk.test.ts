@@ -323,6 +323,7 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
         await settle();
         letGo();
         await settle();
+        present();
       };
       for (const s of srv.open(SHARD)) s.releaseIncoming();
       if (what < 104) {
