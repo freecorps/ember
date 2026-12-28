@@ -1,5 +1,5 @@
 import { createEmberWorker } from "@freecorps/ember-runtime";
-import { defineApp, paginationOptsValidator, query, type QueryCtx } from "@freecorps/ember-server";
+import { defineApp, paginationOptsValidator, query, v, type QueryCtx } from "@freecorps/ember-server";
 import { functionsV1, schemaV1 } from "../../../runtime/test/app.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
@@ -21,6 +21,19 @@ export default createEmberWorker({
   schema: schemaV1,
   functions: {
     ...functionsV1,
+    /** Whose page it is; one whose name (and org) is listed as closed needs a note in the room of that name. */
+    whose: {
+      page: query({
+        args: { closed: v.array(v.string()) },
+        handler: (ctx: QueryCtx, { closed }: { closed: string[] }) => {
+          const id = ctx.auth.getUserIdentity() as { subject: string; claims?: { org?: string } } | null;
+          const who = id ? `${id.subject}${id.claims?.org ? ` in ${id.claims.org}` : ""}` : "nobody";
+          const open = ctx.db.query("notes").withIndex("by_room", (q: any) => q.eq("room", who)).first();
+          if (closed.includes(who) && !open) throw new Error("not now");
+          return `${who}'s page`;
+        },
+      }),
+    },
     lists: {
       page: query({
         args: { paginationOpts: paginationOptsValidator },
@@ -45,9 +58,9 @@ export default createEmberWorker({
       // JWT-shaped, so the client can tell whose it is (it caches nothing for an opaque token): `x.<payload>.good`.
       const jwt = /^x\.(.+)\.good$/.exec(token);
       if (jwt) {
-        const { sub, iat } = JSON.parse(atob(jwt[1]!)) as { sub: string; iat?: number };
+        const { sub, iat, org } = JSON.parse(atob(jwt[1]!)) as { sub: string; iat?: number; org?: string };
         // (`iat`: what a revocation looks at.)
-        return { subject: sub, ...(iat !== undefined ? { iat } : {}) };
+        return { subject: sub, ...(org ? { claims: { org } } : {}), ...(iat !== undefined ? { iat } : {}) };
       }
       const [kind, subject] = token.split(":");
       if (kind === "sess") {
