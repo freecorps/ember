@@ -71,7 +71,7 @@ const client = new EmberClient({
 | `@freecorps/ember-offline/sqlite-wasm` | `sqliteWasmStorage`, `wasmSqliteDriver` (SQLite-Wasm without OPFS) |
 | `@freecorps/ember-offline/sqlite` | `sqliteStorage` over any `SqlDriver` |
 | `@freecorps/ember-offline/expo-sqlite` | `expoSqliteStorage` (React Native / Expo; pass it as `storage` to `createEmberClient`) |
-| `@freecorps/ember-offline/tinybase` | `tinybaseStorage`, for apps already on TinyBase |
+| `@freecorps/ember-offline/tinybase` | `tinybaseStorage`, for apps already on TinyBase. **`clear()` empties the tables of your Ember schema in that store, with the rows that your app itself wrote there** (from 0.12.4 on; only while Ember has stored nothing yet does it leave them): keep rows of your own in tables that the schema does not name |
 
 Common options: `schema`, `queries` (functions that run locally, by name), `sync` (queries to keep replicated),
 `maxQueries`, `retentionMs`.
@@ -94,7 +94,7 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   stored, and keeps the mutations that wait: call it at sign-out on a shared device. Another tab that is open and does
   not share the storage (`coordinateTabs`) can store more after it.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
-  sign-out. That also removes rows that the app itself wrote to those tables.
+  sign-out. That also removes rows that the app itself wrote to those tables (see `tinybaseStorage` above).
 - Stored values are kept per person, not per org: at the next start, and without a network, the same person sees the
   pages of the org used last until the shard answers. An app that must keep two orgs apart on one device calls
   `setAuth(undefined)`, `setAuth` with the new org's source, and then `clear()`, in that order, at the switch. The
@@ -105,8 +105,8 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   the same, also when it does so only for a moment: that user's pages are then missing offline until they are opened
   again.) `clear()` alone leaves the screen as it is, and an app without a storage has nothing to call it on.
   `setAuth(undefined)` also refuses a write that still waits
-  (`identity_changed`); where one source just goes over to the next user's token, it is sent as the next user. A token
-  that names the user needs none of this. An app that goes from JWTs to such tokens calls `clear()` once: what a JWT's
+  (`identity_changed`); where one source just goes over to the next user's token, it is sent as the next user, also when
+  the source answers `null` in between in the same page. A token that names the user needs none of this. An app that goes from JWTs to such tokens calls `clear()` once: what a JWT's
   user stored stays that user's, and nothing after says who that was.
 - The first start on a store of 0.12.3 or older looks through each shard once, when it is first used, and drops the values
   whose rows may have somebody else's content by now, rows that no value holds (tabs without `coordinateTabs` left them;
