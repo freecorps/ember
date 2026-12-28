@@ -381,7 +381,8 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
   return { wrong, seen };
 }
 
-describe("whatever the order: a value is shown and stored as whose it is, or not at all", () => {
+// (Side by side: a walk mostly waits, and shares nothing with another.)
+describe.concurrent("whatever the order: a value is shown and stored as whose it is, or not at all", () => {
   const PEOPLE: Array<[string, Who[]]> = [
     ["people whose tokens say who they are", ["ana one", "ana two", "bob", null]],
     ["and some whose tokens do not", ["ana one", "opaque-carl", null]],
