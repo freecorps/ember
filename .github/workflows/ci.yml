@@ -312,8 +312,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: "auth 1/2", run: "bun run --cwd packages/auth test:auth --shard=1/2" }
-          - { name: "auth 2/2", run: "bun run --cwd packages/auth test:auth --shard=2/2" }
+          - { name: auth, run: "bun run --cwd packages/auth test:auth" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
           - { name: auth node, run: "bun run --cwd packages/auth test:node" }
           # The order walks (#217): c5a2's (test/node/shard-refs-feed-orders.test.ts, about 75 s alone) and c5b1's mirror
