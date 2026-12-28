@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MemoryPendingStorage, unsafeRef, type EmberClientOptions, type PendingMutationRecord, type PendingStorage } from "../src/index.ts";
 import { sha256 } from "../src/sha256.ts";
 import { hashToken } from "../src/token-hash.ts";
-import { makeClient, messagesServer, SHARD, slowSockets, tick, until } from "./helpers.ts";
+import { gate, makeClient, messagesServer, SHARD, slowSockets, tick, until } from "./helpers.ts";
 
 const add = unsafeRef<"mutation">("notes:add");
 const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub, exp: 4e9 })).replace(/=+$/, "")}.s`;
@@ -172,9 +172,11 @@ describe("what an earlier session called goes first", () => {
     t.network(false);
     await t.session(() => "session:ana", "one");
     t.network(true);
-    const c = t.open(() => tick(40).then(() => "session:eve"));
+    const eve = gate();
+    const c = t.open(() => eve.opened.then(() => "session:eve"));
     await tick(20);
     c.setAuth(() => "session:ana");
+    eve.open();
     await c.mutation(add, { body: "two" });
     expect(t.notes()).toEqual(["one:ana", "two:ana"]);
     c.close();
@@ -273,11 +275,13 @@ describe("a source that had not answered", () => {
     const t = setup();
     await t.session(() => jwt("ana"));
     t.network(false);
-    const c = t.open(async () => (await tick(20), null));
+    const nobody = gate();
+    const c = t.open(async () => (await nobody.opened, null));
     c.mutation(add, { body: "one" }).catch(() => {});
     await tick(5);
     expect((await t.storage.load()).map((r) => r.lastUser)).toEqual([{ subject: "ana" }]);
     c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    nobody.open();
     await tick(40);
     c.close();
     expect((await t.storage.load()).map((r) => [r.identity, "lastUser" in r])).toEqual([[null, false]]);

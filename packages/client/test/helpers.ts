@@ -65,3 +65,10 @@ export const until = (cond: () => unknown, timeout = 2000) =>
 
 /** Let queued microtasks and 0 ms timers run. */
 export const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+/** What a test lets go on by itself, where two timers would race on a busy machine: `await opened` until `open()`. */
+export const gate = () => {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => (open = r));
+  return { opened, open };
+};

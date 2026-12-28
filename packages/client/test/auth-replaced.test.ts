@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { KeyValuePendingStorage, unsafeRef, watchAuth, type ClientPlugin, type EmberClientOptions, type EmberError, type PendingMutationRecord } from "../src/index.ts";
 import type { FakeServerOptions, FakeSocket } from "../src/testing.ts";
-import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+import { gate, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 const mine = unsafeRef<"query">("users:mine");
 const send = unsafeRef<"mutation">("messages:send");
@@ -329,13 +329,15 @@ describe("what is asked while the new source is", () => {
         const x = await ana(s, { auth: () => kinds[kind]("ana") });
         const { socket } = x;
         const w = socket();
-        x.c.setAuth(async () => (await tick(10), to && kinds[kind](to)));
+        const answer = gate();
+        x.c.setAuth(async () => (await answer.opened, to && kinds[kind](to)));
         const shown: unknown[] = [];
         x.c.subscribe(mine, { k: 1 }, {}, (v) => void shown.push(whose(v.value)));
         await tick(5);
         expect(x.value(1)).toBe(undefined);
         // The answers to who is there now take their time.
         w.hold();
+        answer.open();
         await tick(15);
         expect(x.value(1)).toBe(undefined);
         w.release();
@@ -354,10 +356,12 @@ describe("what is asked while the new source is", () => {
     const shown: unknown[] = [];
     x.c.subscribe(mine, { k: 1 }, {}, (v) => void shown.push(whose(v.value)));
     await tick(2);
-    x.c.setAuth(async () => (await tick(10), jwt("ana")));
+    const answer = gate();
+    x.c.setAuth(async () => (await answer.opened, jwt("ana")));
     w.release();
     await tick(5);
     expect(shown).toEqual([]);
+    answer.open();
     await until(() => whose(x.value(1)) === "ana");
     // The value already there stayed.
     expect(whose(x.value())).toBe("ana");
