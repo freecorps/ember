@@ -17,15 +17,17 @@ const strings = (inside: string) => part("xl/sharedStrings.xml", `<sst>${inside}
 const styles = (formats: string) => part("xl/styles.xml", `<styleSheet><numFmts>${formats}</numFmts><cellXfs><xf numFmtId="200"/></cellXfs></styleSheet>`);
 const workbook = (attrs: string) => part(BOOK, `<workbook><sheets><sheet name="S1" ${attrs} r:id="s1"/></sheets></workbook>`);
 
-/** The CPU of the fastest of three, in ms. */
+/** The CPU of one read, in ms. */
+async function once(file: Uint8Array): Promise<number> {
+  const from = process.cpuUsage();
+  await all(file).catch((e: { code?: string }) => (e.code?.startsWith("Xlsx") ? undefined : Promise.reject(e)));
+  const { user, system } = process.cpuUsage(from);
+  return (user + system) / 1000;
+}
+/** Of the fastest of three. */
 async function cost(file: Uint8Array): Promise<number> {
   let least = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const from = process.cpuUsage();
-    await all(file).catch((e: { code?: string }) => (e.code?.startsWith("Xlsx") ? undefined : Promise.reject(e)));
-    const { user, system } = process.cpuUsage(from);
-    least = Math.min(least, (user + system) / 1000);
-  }
+  for (let i = 0; i < 3; i++) least = Math.min(least, await once(file));
   return least;
 }
 
@@ -88,9 +90,17 @@ describe("no kind of cell costs many times a number, for what it takes of the li
   ])("%s", async (_, xml, tags) => {
     const [number, other] = ["<c><v>1</v></c>", xml];
     await expect(all(of(other), { limits: { tags: CELLS * tags } })).rejects.toMatchObject({ data: { limit: "tags" } });
-    await cost(of(other));
-    const most = [(await cost(of(other))) / share(other, tags), (await cost(of(number))) / share(number, 2)];
-    expect(most[0]! / most[1]!).toBeLessThan(3.5);
+    const files = [of(other), of(number)] as const;
+    await cost(files[0]);
+    // The middle one of fifteen ratios is under 3.5: eight of them are. (Each of two reads in a row: a machine that is slower for a
+    // while is so for both.)
+    const ratios: number[] = [];
+    const under = () => ratios.filter((r) => r < 3.5).length;
+    while (under() < 8 && ratios.length - under() < 8) {
+      const [most, least] = [await once(files[0]), await once(files[1])];
+      ratios.push(most / share(other, tags) / (least / share(number, 2)));
+    }
+    expect(under(), `times a number: ${ratios.map((r) => r.toFixed(2)).join(", ")}`).toBe(8);
   }, 60_000);
 });
 

@@ -171,6 +171,10 @@ describe("whose passes count", () => {
     const others = Array.from({ length: 39 }, (_, i) => artifact({ created_at: `2026-12-26T1${i % 10}:00:00Z`, archive_download_url: "other" }, { id: 100 + i }));
     expect(await ask([at(27, 1), ...others], { u1: again, other: stored({}, {}, "2026-12-26T08:00:00Z") })).toEqual(new Map());
     expect(await ask([at(27, 1), ...others.slice(1)], { u1: again, other: stored({}, {}, "2026-12-26T08:00:00Z") })).toEqual(new Map([["types t", 1], ["test_cli k", 1]]));
+    // Nor what is only a little newer than its oldest: uploads of the same time are not in order.
+    const minutes = (n: number) => fetchOf(new Date(Date.parse("2026-12-26T10:00:00Z") + n * 60_000).toISOString());
+    const fetchOf = (at: string) => ask([artifact({ created_at: "2026-12-27T09:00:00Z", archive_download_url: "u1" }, { id: 1 }), ...others], { u1: stored({ types: "t" }, {}, at), other: stored({}, {}, "2026-12-26T08:00:00Z") });
+    expect([await minutes(59), await minutes(61)]).toEqual([new Map(), new Map([["types t", 1]])]);
     // A time that is missing, or after the artifact's own, is not believed.
     for (const body of [zip(JSON.stringify({ passes: { types: "t" }, failures: {} })), stored({ types: "t" }, {}, "2026-12-27T10:00:00Z")]) expect(await ask([at(27, 1)], { u1: body })).toEqual(new Map());
   });

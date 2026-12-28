@@ -20,10 +20,11 @@ const INERT = [
 /** Paths copied into published npm tarballs (`scripts/release.ts`), affecting `pack` only. */
 const PACK_ONLY = [/^LICENSE$/, /^packages\/[^/]+\/README\.md$/];
 
-/** Cross-package code links not declared in package.json (e.g. runtime dynamic imports). Propagate to dependents. */
+/** What the code of a package uses and its `dependencies` do not say (a dynamic import, a bundled copy). Propagates to dependents. */
 const EXTRA_DEPS = {
-  // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project.
-  "@freecorps/ember-cli": ["@freecorps/ember-e2ee"],
+  // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project; the dashboard is a devDependency
+  // because the published CLI has it bundled.
+  "@freecorps/ember-cli": ["@freecorps/ember-e2ee", "@freecorps/ember-dashboard"],
 };
 
 /**
@@ -295,24 +296,32 @@ export function readWorkspaces(root = ROOT) {
     if (!existsSync(manifestPath)) continue;
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     if (!manifest.name) continue;
-    const allDeps = {
-      ...manifest.dependencies,
-      ...manifest.devDependencies,
-      ...manifest.peerDependencies,
-    };
-    const deps = Object.keys(allDeps).filter((dep) => String(allDeps[dep]).startsWith("workspace:"));
-    for (const extra of EXTRA_DEPS[manifest.name] ?? []) {
-      if (!deps.includes(extra)) deps.push(extra);
-    }
+    const local = (all) => Object.keys(all).filter((dep) => String(all[dep]).startsWith("workspace:"));
+    // In packages/, a `devDependency` is for the package's own tests: what depends on the package does not see it (what its code
+    // imports is in EXTRA_DEPS; scripts/ci-changes.test.ts looks). An app or an example has its code's there too.
+    const library = dir.startsWith("packages/");
+    const deps = [...new Set([...local({ ...manifest.dependencies, ...manifest.peerDependencies, ...(library ? {} : manifest.devDependencies) }), ...(EXTRA_DEPS[manifest.name] ?? [])])];
+    const testDeps = local(manifest.devDependencies ?? {}).filter((dep) => !deps.includes(dep));
     packages.push({
       name: manifest.name,
       dir,
       publishable: dir.startsWith("packages/") && !manifest.private,
       hasTest: Boolean(manifest.scripts?.test),
       deps,
+      testDeps,
+      // `tsgo -b` checks the packages that a project refers to whole, their tests and what those import too.
+      buildsReferences: /\btsgo -b\b/.test(manifest.scripts?.test ?? ""),
     });
   }
   return packages;
+}
+
+/** `start` and every package that depends on one of them, directly or not. */
+function withDependents(start, packages, depsOf) {
+  const all = new Set(start);
+  // (A package added on the way is met by the same loop.)
+  for (const name of all) for (const pkg of packages) if (depsOf(pkg).includes(name)) all.add(pkg.name);
+  return all;
 }
 
 /**
@@ -430,28 +439,11 @@ export function detectChanges(files, packages = readWorkspaces()) {
     };
   }
 
-  // Build reverse dependency graph: dep -> [dependents]
-  const dependents = new Map(packages.map((p) => [p.name, []]));
-  for (const pkg of packages) {
-    for (const dep of pkg.deps) {
-      dependents.get(dep)?.push(pkg.name);
-    }
-  }
-
-  // BFS transitive closure
-  const affected = new Set(directlyAffected);
-  const queue = [...directlyAffected];
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    for (const next of dependents.get(cur) ?? []) {
-      if (!affected.has(next)) {
-        affected.add(next);
-        queue.push(next);
-      }
-    }
-  }
+  const affected = withDependents(directlyAffected, packages, (p) => p.deps);
 
   const tested = new Set([...affected, ...testOnly]);
+  const inReferences = withDependents(directlyAffected, packages, (p) => [...p.deps, ...p.testDeps]);
+  for (const pkg of packages) if (pkg.testDeps.some((name) => affected.has(name)) || (pkg.buildsReferences && inReferences.has(pkg.name))) tested.add(pkg.name);
   for (const [reader, reads] of Object.entries(TEST_READS)) {
     if (reads.some((name) => affected.has(name))) tested.add(reader);
   }
