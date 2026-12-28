@@ -34,7 +34,7 @@ const ORDER_MS = 3_600_000;
 export const reuses = ({ GITHUB_EVENT_NAME: event, GITHUB_REF: ref }) => event === "pull_request" || (event === "push" && ref === "refs/heads/main");
 
 /** The jobs that run whole or not at all. `test_auth_models`, `test_browser` and `test_rest` run in parts (`parts`). */
-const WHOLE = ["types", "pack", "test_runtime", "test_directory_model", "test_replicated_model", "test_gidx_model", "test_convex_corpus", "test_cli", "test_auth", "test_auth_commands_model", "test_e2ee", "test_e2ee_example"];
+const WHOLE = ["types", "pack", "test_runtime", "test_directory_model", "test_replicated_model", "test_gidx_model", "test_convex_corpus", "test_cli", "test_codemod", "test_auth", "test_auth_commands_model", "test_e2ee", "test_e2ee_example"];
 const AUTH_MODELS = ["test_auth_model", "test_auth_directory_model"];
 
 /** What the plan of a run covers, as units: a whole job, one of the auth models, or one package of `rest` or `browser`. */

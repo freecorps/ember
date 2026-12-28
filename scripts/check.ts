@@ -194,7 +194,7 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
       // Two files at a time in each (its vitest.config.ts), so two slots.
       for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-runtime ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", `--shard=${shard}`], weight: 330, unit, slots: 2, workerd: true });
     } else if (name === "@freecorps/ember-cli") {
-      for (const shard of ["1/2", "2/2"]) tasks.push({ label: `test (@freecorps/ember-cli ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test", `--shard=${shard}`], weight: 630, unit, slots: 2 });
+      tasks.push({ label: "test (@freecorps/ember-cli)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:cli"], weight: 260, unit, slots: 2 });
     } else if (name === "@freecorps/ember-auth") {
       tasks.push(
         { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 310, unit, workerd: true },
@@ -227,8 +227,8 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
   return tasks;
 }
 
-/** The model checks, each on its own files (ci-changes.mjs). */
-export const MODEL_TASKS: Array<CheckTask & { unit: string }> = [
+/** What runs on its own files and not with its workspace's suite (ci-changes.mjs): the model checks, and the codemod's tests. */
+export const OWN_PATH_TASKS: Array<CheckTask & { unit: string }> = [
   { label: "test:model (@freecorps/ember-runtime, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:job", "all"], weight: 60, unit: "test_directory_model", slots: 2 },
   { label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, unit: "test_replicated_model", slots: 2 },
   { label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 50, unit: "test_gidx_model", slots: 2 },
@@ -239,6 +239,7 @@ export const MODEL_TASKS: Array<CheckTask & { unit: string }> = [
   { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 115, unit: "test_auth_model", slots: 2 },
   { label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 36, unit: "test_auth_directory_model", slots: 2 },
   { label: "test:model:commands (@freecorps/ember-auth, commands model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:commands"], weight: 125, unit: "test_auth_commands_model", slots: 2 },
+  ...["1/2", "2/2"].map((shard) => ({ label: `test (codemod ${shard})`, cmd: "bun", args: ["run", "--cwd", "packages/cli", "test:codemod", `--shard=${shard}`], weight: 500, unit: "test_codemod", slots: 2 })),
 ];
 
 export function staticCheckTasks(extra: { dashboard?: boolean; expo?: boolean } = {}): CheckTask[] {
@@ -281,7 +282,7 @@ if (import.meta.main) {
   const workspaces: WorkspaceInfo[] = readWorkspaces();
   const tasks: CheckTask[] = [
     ...buildTestTasks(workspaces.filter((w) => w.hasTest).map((w) => w.name), workspaces),
-    ...MODEL_TASKS,
+    ...OWN_PATH_TASKS,
   ];
   const testResults = await runScheduled(tasks, { passes });
   const ok = printSummary("check summary", [...staticResults, ...testResults], (performance.now() - wall0) / 1000);

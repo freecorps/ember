@@ -45,7 +45,9 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:cli": "vitest run --exclude 'test/migrate-*.test.ts'",
+    "test:codemod": "vitest run test/migrate-"
   },
   "dependencies": {
     "@freecorps/ember-auth": "workspace:*",

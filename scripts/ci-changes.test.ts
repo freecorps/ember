@@ -66,7 +66,7 @@ describe("ci-changes", () => {
 
   test("runtime and CLI test edits run their own suites without rebuilding consumers", () => {
     const runtime = "packages/runtime/test/index-sender.test.ts";
-    const cli = "packages/cli/test/migrate-roots.test.ts";
+    const cli = "packages/cli/test/deploy.test.ts";
     const r = detectChanges([runtime, "docs/PLAN.md"], workspaces);
     expect(r.types).toBe(true);
     expect(r.test_runtime).toBe(true);
@@ -187,6 +187,29 @@ describe("ci-changes", () => {
     }
   });
 
+  test("the codemod's tests are a job of their own, for what they convert with and check against", () => {
+    const run = (file: string) => { const { test_cli, test_codemod } = detectChanges([file], workspaces); return { test_cli, test_codemod }; };
+    // Its tests alone; a helper or what the CLI has too, both; the rest of the CLI, and what only that uses, not the codemod's.
+    expect(run("packages/cli/test/migrate-races.test.ts")).toEqual({ test_cli: false, test_codemod: true });
+    for (const f of ["packages/cli/src/migrate/index.ts", "packages/cli/src/codegen/index.ts", "packages/cli/test/helpers.ts", "packages/cli/test/fixtures/convex-app/convex/notes.ts", "packages/server/src/schema.ts", "packages/convex-compat/src/react.ts", "packages/cli/package.json"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: true });
+    for (const f of ["packages/cli/test/deploy.test.ts", "packages/cli/src/deploy/preflight.ts", "packages/runtime/src/shard.ts"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: false });
+    expect(run("docs/PLAN.md")).toEqual({ test_cli: false, test_codemod: false });
+    // Each test file is in exactly one of the two (`test:cli` and `test:codemod` in packages/cli/package.json).
+    const { scripts } = JSON.parse(readFileSync(path.join(ROOT, "packages/cli/package.json"), "utf8"));
+    expect(scripts).toMatchObject({ "test:cli": "vitest run --exclude 'test/migrate-*.test.ts'", "test:codemod": "vitest run test/migrate-" });
+  });
+
+  test("the codemod's tests run on every packages/cli/src file that they import", () => {
+    const [src, dir] = ["src", "test"].map((d) => path.join(ROOT, "packages/cli", d)) as [string, string];
+    const suites = readdirSync(dir).filter((f) => /^migrate-.*\.test\.ts$/.test(f));
+    const seen = importsOf(suites.map((f) => path.join(dir, f)), path.dirname(src));
+    expect(seen.size).toBeGreaterThan(suites.length);
+    for (const file of seen) {
+      const rel = path.relative(ROOT, file).split(path.sep).join("/");
+      expect(detectChanges([rel], workspaces).test_codemod, rel).toBe(true);
+    }
+  });
+
   test("the runtime suite runs on every packages/cli/src file that its test of the CLI's index commands loads", () => {
     const src = path.join(ROOT, "packages", "cli", "src");
     const suite = readFileSync(path.join(ROOT, "packages/runtime/test/index-build-walk.test.ts"), "utf8");
@@ -202,8 +225,8 @@ describe("ci-changes", () => {
   test("a document or README that a suite reads runs that suite, and only a README the package too", () => {
     const tested = (file: string) => detectChanges([file], workspaces);
     expect(tested("docs/design/contracts.md")).toMatchObject({ test_auth: true, test_cli: false, pack: false });
-    expect(tested("docs/migrate-from-convex.md")).toMatchObject({ test_cli: true, test_auth: false, pack: false });
-    expect(tested("docs/spikes/node-actions/libraries.json").test_cli).toBe(true);
+    expect(tested("docs/migrate-from-convex.md")).toMatchObject({ test_codemod: true, types: true, test_cli: false, test_auth: false, pack: false });
+    expect(tested("docs/spikes/node-actions/libraries.json").test_codemod).toBe(true);
     expect(tested("packages/convex-compat/README.md")).toMatchObject({ rest_packages: "@freecorps/ember-convex-compat", pack: true });
     expect(tested("examples/chat/web/src/main.tsx").rest_packages).toContain("@freecorps/eslint-plugin-ember");
   });

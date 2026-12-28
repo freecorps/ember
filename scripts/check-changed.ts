@@ -7,7 +7,7 @@
 // What already passed with the same files on this machine is not repeated (local-passes.ts); `--fresh` runs it all.
 import { execFileSync } from "node:child_process";
 import { availableParallelism } from "node:os";
-import { buildTestTasks, MODEL_TASKS, printSummary, runScheduled, staticCheckTasks, type CheckTask, type TaskResult, type WorkspaceInfo } from "./check.ts";
+import { buildTestTasks, OWN_PATH_TASKS, printSummary, runScheduled, staticCheckTasks, type CheckTask, type TaskResult, type WorkspaceInfo } from "./check.ts";
 import { detectChanges, readWorkspaces, ROOT } from "./ci-changes.mjs";
 import { localPasses } from "./local-passes.ts";
 
@@ -61,7 +61,7 @@ const testNames = plan.all ? workspaces.filter((w) => w.hasTest).map((w) => w.na
 const testTasks: CheckTask[] = [...buildTestTasks(testNames, workspaces)];
 
 // (A change of the auth package runs all of its models here.)
-testTasks.push(...MODEL_TASKS.filter(({ unit }) => plan[unit as keyof typeof plan] || (plan.test_auth && unit.startsWith("test_auth_"))));
+testTasks.push(...OWN_PATH_TASKS.filter(({ unit }) => plan[unit as keyof typeof plan] || (plan.test_auth && unit.startsWith("test_auth_"))));
 
 if (testTasks.length > 0) {
   console.log(`\n==> Tests and model checks (${testTasks.length} tasks)`);

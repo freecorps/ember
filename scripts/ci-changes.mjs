@@ -80,8 +80,6 @@ const TEST_READS = {
 const FILE_READS = [
   // test/node/command-authority.test.ts: the document's table of the fields that no result carries.
   [/^docs\/design\/contracts\.md$/, ["@freecorps/ember-auth"]],
-  // test/migrate-states-by-hand.test.ts runs the guide's blocks; test/migrate-libraries.test.ts has the spike's list.
-  [/^docs\/(migrate-from-convex\.md|spikes\/node-actions\/libraries\.json)$/, ["@freecorps/ember-cli"]],
   // test/exports.test.ts: the names that its README lists.
   [/^packages\/convex-compat\/README\.md$/, ["@freecorps/ember-convex-compat"]],
   // test/index-build-walk.test.ts runs the CLI's index commands against a shard: these, and all that they import
@@ -250,6 +248,23 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/(?!(cli|runtime)\/)[^/]+\/src\//,
 ];
 
+/** The codemod's own tests, most of the CLI's suite: a job of their own, `test (codemod n/m)`. */
+const CODEMOD_TESTS = /^packages\/cli\/test\/migrate-[^/]+\.test\.ts$/;
+/**
+ * What that job runs for: the ratchet's paths, whose apps are converted and type-checked in the same way, and what the tests read
+ * besides. A test that reads another file fails in CI (`lock` in ci-passes.mjs).
+ */
+export const CODEMOD_PATHS = [
+  ...CONVEX_CORPUS_PATHS,
+  CODEMOD_TESTS,
+  // What the tests import besides (scripts/ci-changes.test.ts walks the imports).
+  /^packages\/cli\/src\/(migrate-client\/|(env|init|local|remote|deploy\/(ai|cf|files|partitions|plan))\.ts$)/,
+  // Helpers and fixtures of the tests.
+  /^packages\/cli\/test\/(?![^/]+\.test\.ts$)/,
+  // test/migrate-states-by-hand.test.ts runs the guide's blocks; test/migrate-libraries.test.ts has the spike's list.
+  /^docs\/(migrate-from-convex\.md|spikes\/node-actions\/libraries\.json)$/,
+];
+
 /** Workspaces that have dedicated CI jobs outside `rest`. */
 export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-runtime",
@@ -341,6 +356,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_gidx_model: true,
     test_convex_corpus: true,
     test_cli: true,
+    test_codemod: true,
     test_auth: true,
     test_auth_model: true,
     test_auth_directory_model: true,
@@ -371,6 +387,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_gidx_model: false,
       test_convex_corpus: false,
       test_cli: false,
+      test_codemod: false,
       test_auth: false,
       test_auth_model: false,
       test_auth_directory_model: false,
@@ -391,11 +408,12 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const byDir = [...packages].sort((a, b) => b.dir.length - a.dir.length);
   const directlyAffected = new Set();
   const testOnly = new Set();
+  const codemod = normalized.some((f) => CODEMOD_PATHS.some((re) => re.test(f)));
   let packOnlyChanged = false;
 
   for (const file of normalized) {
     for (const [paths, readers] of FILE_READS) if (paths.test(file)) for (const reader of readers) testOnly.add(reader);
-    if (INERT.some((re) => re.test(file))) continue;
+    if (INERT.some((re) => re.test(file)) || CODEMOD_TESTS.test(file)) continue;
     if (PACK_ONLY.some((re) => re.test(file))) {
       packOnlyChanged = true;
       continue;
@@ -411,7 +429,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     directlyAffected.add(owner.name);
   }
 
-  if (directlyAffected.size === 0 && testOnly.size === 0) {
+  if (directlyAffected.size === 0 && testOnly.size === 0 && !codemod) {
     return {
       all: false,
       reason: packOnlyChanged ? "packaging metadata only (LICENSE / package README)" : "docs / inert files only",
@@ -423,6 +441,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_gidx_model: false,
       test_convex_corpus: false,
       test_cli: false,
+      test_codemod: false,
       test_auth: false,
       test_auth_model: false,
       test_auth_directory_model: false,
@@ -470,7 +489,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
     .map((p) => p.name);
 
-  const changed = new Set([...directlyAffected, ...testOnly]);
+  const changed = new Set([...directlyAffected, ...testOnly, ...(codemod ? ["the codemod"] : [])]);
   return {
     all: false,
     reason: `${tested.size} workspace(s) in scope from ${[...changed].sort().join(", ")}`,
@@ -482,6 +501,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_gidx_model: gidxModel,
     test_convex_corpus: convexCorpus,
     test_cli: has("@freecorps/ember-cli"),
+    test_codemod: codemod,
     test_auth: has("@freecorps/ember-auth"),
     test_auth_model: authModel,
     test_auth_directory_model: authDirectoryModel,

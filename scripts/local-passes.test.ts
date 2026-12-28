@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildTestTasks, MODEL_TASKS, runScheduled, staticCheckTasks, type CheckTask } from "./check.ts";
+import { buildTestTasks, OWN_PATH_TASKS, runScheduled, staticCheckTasks, type CheckTask } from "./check.ts";
 import { readWorkspaces } from "./ci-changes.mjs";
 import { filesOf, keysOf } from "./ci-passes.mjs";
 import { localPasses, machine, workingTree } from "./local-passes.ts";
@@ -166,7 +166,7 @@ test("the working tree is read without touching the index", () => {
 test("every check of this repository is a unit of CI", () => {
   const workspaces = readWorkspaces();
   const units = new Set(Object.keys(keysOf(filesOf(), workspaces)));
-  const tasks = [...staticCheckTasks({ dashboard: true, expo: true }), ...buildTestTasks(workspaces.filter((w) => w.hasTest).map((w) => w.name), workspaces), ...MODEL_TASKS];
+  const tasks = [...staticCheckTasks({ dashboard: true, expo: true }), ...buildTestTasks(workspaces.filter((w) => w.hasTest).map((w) => w.name), workspaces), ...OWN_PATH_TASKS];
   expect(tasks.filter((t) => t.unit === undefined || !units.has(t.unit)).map((t) => t.label)).toEqual([]);
   // Only the parts of one suite, and what shares a job, share one.
   const suites = tasks.filter((t) => /^test_(browser|rest):/.test(t.unit!));
