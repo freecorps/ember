@@ -465,6 +465,38 @@ describe("what goes wrong", () => {
     expect(await state(org)).toMatchObject({ attempts: 0, error: null });
   });
 
+  it("a `map` that ends the isolate has been counted before it ran, so that it goes last the next time", async () => {
+    const org = fresh();
+    await run(org);
+    await sent(org, 1);
+    await byHand(shardStub(org), async () => {
+      await run(org);
+      await inside(org, async (_i, s) => {
+        await s.storage.deleteAlarm();
+        s.storage.sql.exec("UPDATE _ember_proj_state SET due = ?", Date.now() - 60_000);
+      });
+      await evictDurableObject(shardStub(org));
+      let maps = 0;
+      const dies = inside(org, async (i, s) => {
+        (i as unknown as { proj: { host: { run(p: unknown): unknown } } }).proj.host.run = () => {
+          maps++;
+          s.abort("test: the isolate died in map");
+          throw new Error("test: the isolate died in map");
+        };
+        await turnOf(i, s, { retryCount: 0, isRetry: false });
+      });
+      await expect(dies).rejects.toThrow();
+      expect(maps).toBe(1);
+      expect(await state(org)).toMatchObject({ attempts: 1, error: expect.stringContaining("restarted") });
+      // Its backoff is over.
+      await inside(org, async (i, s) => {
+        s.storage.sql.exec("UPDATE _ember_proj_state SET due = ?", Date.now() - 1);
+        await turnOf(i, s, { retryCount: 0, isRetry: false });
+      });
+    });
+    await sent(org, 2);
+  });
+
   it("a shard that does not know of an open layout keeps the mark, asks, and sends once it does", async () => {
     const org = fresh();
     await run(org);
