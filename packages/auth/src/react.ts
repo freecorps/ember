@@ -9,7 +9,7 @@ import { tokenEnd } from "@freecorps/ember-values/token-end";
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
 export interface BetterAuthReactClient {
   useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; isRefetching?: boolean; error?: unknown; refetch(): unknown };
-  $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false; redirect?: "manual"; onRequest?(request: { url: string | URL; headers: Headers }): void }): Promise<{ data?: unknown; error?: unknown }>;
+  $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false; redirect?: "manual"; onRequest?(request: { url: string | URL; headers: Headers }): void; onResponse?(context: { request: { headers: Headers }; response: Response }): void }): Promise<{ data?: unknown; error?: unknown }>;
   /** Better Auth's own: `$sessionSignal` changes when a call of this client (a sign-out, a sign-in) touched the session. */
   $store?: { notify(signal: string): void; atoms: Record<string, unknown> };
 }
@@ -74,10 +74,12 @@ const signals = new WeakMap<object, number>();
  */
 const renewed = new WeakMap<object, number>();
 /** Only to the page's own origin: another one's CORS may refuse the header, and the call with it. */
-const noGrant = ({ url, headers }: { url: string | URL; headers: Headers }): void => {
+const samePage = (url: string | URL): boolean => {
   const page = (globalThis as { location?: { href: string; origin: string } }).location;
-  if (page && new URL(url, page.href).origin === page.origin) headers.set("x-ember-grant", "none");
+  return !!page && new URL(url, page.href).origin === page.origin;
 };
+/** The longest grant that Ember's Worker puts in its cookie (`MAX_GRANT_COOKIE` of refresh/cookie.ts). */
+const MAX_COOKIE = 3800;
 
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
@@ -172,13 +174,50 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
       if (!fresh && kept?.turn === mine && ours(kept.token) && kept.end !== null && kept.end - MARGIN_MS > Date.now()) return kept.token;
       if (asked.current?.turn === mine && (asked.current.fresh || !fresh)) return asked.current.token;
       const call = ++calls.current;
-      // (`disableCookieCache`: made now, from the session as it is; Ember's Worker answers no such call by itself. It brings no
-      // grant, so the next call still sends `none`.)
-      const renews = !fresh && signaled > (renewed.get(authClient) ?? 0);
-      const token = authClient.$fetch("/token", { method: "GET", throw: false, redirect: "manual", ...(fresh && { query: { disableCookieCache: true } }), ...(renews && { onRequest: noGrant }) }).then(({ data, error }) => {
-        const got = (data as { token?: unknown } | null | undefined)?.token;
-        if (renews && typeof got === "string") renewed.set(authClient, Math.max(signaled, renewed.get(authClient) ?? 0));
+      const renews = signaled > (renewed.get(authClient) ?? 0);
+      let none = false;
+      // Whether the answer ends the `none` of the calls after it.
+      let ends = false;
+      // `now`: made from the session as it is; Ember's Worker answers no such call by itself.
+      const get = (now: boolean) =>
+        authClient.$fetch("/token", {
+          method: "GET",
+          throw: false,
+          redirect: "manual",
+          ...(now && {
+            query: { disableCookieCache: true },
+            // It leaves the Worker's cache as it was: the next call has to bring this answer's grant, which the cookie does.
+            onResponse: ({ request, response }) => {
+              const grant = response.headers.get("set-auth-grant");
+              ends = !!grant && grant.length <= MAX_COOKIE && !request.headers.has("authorization");
+            },
+          }),
+          ...(!now &&
+            renews && {
+              onRequest: ({ url, headers }) => {
+                if ((none = samePage(url))) headers.set("x-ember-grant", "none");
+              },
+            }),
+        });
+      const tokenOf = (data: unknown) => (data as { token?: unknown } | null | undefined)?.token;
+      const reply = async () => {
+        if (fresh) return get(true);
+        try {
+          const first = await get(false);
+          ends = true;
+          if (!none || typeof tokenOf(first.data) === "string" || statusOf(first.error) === 401 || statusOf(first.error) === 429) return first;
+        } catch (e) {
+          if (!none) throw e;
+        }
+        // Something in front of the server may refuse the header: once without it. (Not a bare call, whose answer could be
+        // from before the write.)
+        ends = false;
+        return get(true);
+      };
+      const token = reply().then(({ data, error }) => {
+        const got = tokenOf(data);
         if (typeof got === "string") {
+          if (renews && ends) renewed.set(authClient, Math.max(signaled, renewed.get(authClient) ?? 0));
           if (!ours(got)) {
             // Another session is in the cookie by now (a sign-in in another tab): Better Auth asks which.
             // (No doubt of ours: `/token` has just answered, and would be asked in a circle.)

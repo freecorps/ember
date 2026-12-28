@@ -83,8 +83,8 @@ export interface EmberAuthClientOptions {
   /**
    * When `x-ember-grant` is sent: `"same-origin"` (default) on native and when the page's origin is the deployment's
    * (Expo web), `"always"` (a cross-origin app whose CORS allows `x-ember-grant` and exposes `set-auth-grant`), or
-   * `"never"`. On the web, until a request with the header was answered, a failed one is sent once more without it; if that
-   * is answered and the first carried a grant, CORS or a proxy refuses the header, which then stops.
+   * `"never"`. On the web a request with the header that fails is sent once more without it. If that is answered, and none
+   * with a grant ever was, the header is taken for refused (CORS, a proxy) and stops until the page is loaded again.
    */
   grantHeader?: "same-origin" | "always" | "never";
 }
@@ -140,6 +140,12 @@ const NEW_SESSION_PATH = /^\/(?:sign-in|sign-up)(?:\/|$)|^\/admin\/(?:impersonat
 
 /** How many `/token` answers a run of resets may discard before `fetchToken` takes the last one as is. */
 const MAX_RESET_REMINTS = 3;
+
+/**
+ * How long after a write of this client the Worker's cache may still hold, and use, a grant from before it: the longest
+ * `feedMaxAge` (60 s) and the 1 s between clocks (docs/design/auth-refresh.md §5.1), and some to spare.
+ */
+const LATE_GRANT_MS = 65_000;
 
 export class AuthError extends Error {
   constructor(
@@ -214,8 +220,10 @@ export class EmberAuthClient {
   private resetGen = 0;
   /** `x-ember-grant` is not sent (the option, or refused on the web). */
   private grantHeaderOff: boolean;
-  /** A request with the header was answered: no CORS or proxy refuses it, and a failure is the network's. */
+  /** A request with the header was answered: a later one that fails does not turn the header off. */
   private grantHeaderPasses = false;
+  /** Until then the Worker's cache may hold a grant from before this client's last write (`LATE_GRANT_MS`). */
+  private lateUntil = 0;
   /** The header's failure fallback runs (web only: native fetch has no CORS, and an offline phone must keep its grant). */
   private readonly grantHeaderFallback: boolean;
   /** The `/get-session` in flight, and the session token it was sent with. */
@@ -320,7 +328,10 @@ export class EmberAuthClient {
     this.jwtInFlight = null;
     this.sessionInFlight = null;
     // A grant belongs to its session.
-    if (changed) this.afterReset = false;
+    if (changed) {
+      this.afterReset = false;
+      this.lateUntil = 0;
+    }
     if (changed && this.grant !== null) {
       this.grant = null;
       void this.grants?.clear().catch(() => undefined);
@@ -368,27 +379,33 @@ export class EmberAuthClient {
     if (init.body !== undefined) headers["content-type"] = "application/json";
     if (this.sessionToken) headers.authorization = `Bearer ${this.sessionToken}`;
     if (this.origin && method !== "GET") headers.origin = this.origin;
-    const qs = init.query ? "?" + new URLSearchParams(init.query).toString() : "";
     // The session this request runs as: a JWT in its answer is that session's, never the one signed in meanwhile.
     const sentSession = this.sessionToken;
     // And the reset it was sent under: a grant or JWT in an answer sent before a reset predates the write.
     const sentGen = this.resetGen;
     // The grant goes on `/token` and `/get-session` (G9); `fresh` sends `none` (the DO path), once this server sent a grant.
-    const grantValue = (path !== "/token" && path !== "/get-session") || this.grantHeaderOff ? null : this.afterReset || (init.fresh && this.grantSeen) ? "none" : init.fresh ? null : this.grant;
+    const ofGrant = path === "/token" || path === "/get-session";
+    const grantValue = !ofGrant || this.grantHeaderOff ? null : this.afterReset || (init.fresh && this.grantSeen) ? "none" : init.fresh ? null : this.grant;
     if (grantValue) headers["x-ember-grant"] = grantValue;
-    const url = this.base + path + qs;
-    const send = () => this.fetchImpl(url, { method, headers, redirect: "manual", ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
+    let url = "";
+    const send = () => {
+      // Without the header the Worker may answer from its own cache, where a grant from before this client's write can be:
+      // with this query the Auth object answers, on both paths (docs/design/auth-refresh.md §5.1).
+      const now = ofGrant && !headers["x-ember-grant"] && (grantValue === "none" || this.now() < this.lateUntil);
+      const query = init.query || now ? "?" + new URLSearchParams({ ...init.query, ...(now && { disableCookieCache: "true" }) }).toString() : "";
+      url = this.base + path + query;
+      return this.fetchImpl(url, { method, headers, redirect: "manual", ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
+    };
     let res: Response;
     try {
       res = await send();
     } catch (e) {
-      // A CORS refusal looks like a network failure: once without the header, unless one got through before. (Then the
-      // answer to a bare `/token` after a reset could be from before the write, and be kept until the JWT ends.)
-      if (!grantValue || !this.grantHeaderFallback || this.grantHeaderPasses) throw e;
+      // A CORS refusal looks like a network failure: once more without the header.
+      if (!grantValue || !this.grantHeaderFallback) throw e;
       delete headers["x-ember-grant"];
       res = await send();
-      // Answered without it. After a failed `none` the next grant decides.
-      if (grantValue !== "none") this.grantHeaderOff = true;
+      // Answered without it, and none was ever answered with it: refused. (A failed `none` says nothing: the next grant does.)
+      if (grantValue !== "none" && !this.grantHeaderPasses) this.grantHeaderOff = true;
     }
     if (headers["x-ember-grant"]) this.grantHeaderPasses = true;
     // Before anything of it is read: another address may have answered, with a session of its own.
@@ -422,7 +439,8 @@ export class EmberAuthClient {
     const stored = reissued ? this.reissue(issued, current ? jwt : null, seq) : null;
     if (!reissued) {
       if (jwt && current) this.cacheJwt(jwt, seq);
-      if (res.ok && current && !resetHere && (path === "/token" || path === "/get-session")) this.afterReset = false;
+      // (Answered without the header, only a `/token` whose grant goes on the next one: the Worker's cache was left as it was.)
+      if (res.ok && current && !resetHere && ofGrant && (headers["x-ember-grant"] || (path === "/token" && grant))) this.afterReset = false;
       if (grant && res.ok && current && this.grants && (path === "/token" || path === "/get-session")) {
         this.grant = grant;
         this.grantSeen = true;
@@ -457,6 +475,7 @@ export class EmberAuthClient {
     this.jwtInFlight = null;
     this.sessionInFlight = null;
     this.afterReset = false; // (What the Worker keeps is by session token too.)
+    this.lateUntil = 0;
     if (this.grant !== null) {
       this.grant = null;
       void this.grants?.clear().catch(() => undefined);
@@ -493,6 +512,7 @@ export class EmberAuthClient {
   private dropGrant(): void {
     this.resetGen++;
     this.afterReset = true;
+    this.lateUntil = this.now() + LATE_GRANT_MS;
     // A mint in flight stays: it sees the new generation and mints again, so whoever waits on it gets the new claims.
     this.jwt = null;
     if (this.grant !== null) {

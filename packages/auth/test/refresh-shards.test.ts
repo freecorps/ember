@@ -393,6 +393,29 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
       expect(claims(JSON.parse((await deliver(H, "/token", { cookie: `${cookie}; ${grant}`, method: "GET", isolate: other })).text).token).name).toBe(name);
     });
 
+    it("`disableCookieCache`, for a client whose `none` failed: the Auth object answers, and its grant is for the next call", async () => {
+      const browser = new Client();
+      const email = await keyAt("email", H, () => `${rnd()}@refresh-shards.test`);
+      expect((await browser.req("/api/auth/sign-up/email", { headers: { "x-auth": "shards-refresh" }, body: { email, password: PASSWORD, name: "Old" } })).status).toBe(200);
+      const cookie = [...browser.jar].filter(([k]) => k.endsWith("session_token")).map(([k, v]) => `${k}=${v}`).join("; ");
+      const other = isolateOf("other");
+      await busy();
+      await busy(other);
+      late = [];
+      expect((await deliver(H, "/token", { cookie, method: "GET" })).status).toBe(200);
+      expect((await deliver(H, "/update-user", { cookie, body: { name: "New" } })).status).toBe(200);
+      await land();
+      const nameIn = (text: string) => claims(JSON.parse(text).token).name;
+      const now = await deliver(H, "/token?disableCookieCache=true", { cookie, method: "GET", isolate: other });
+      expect([nameIn(now.text), now.grant]).toEqual(["New", expect.stringMatching(/^eg1\./)]);
+      expect(JSON.parse((await deliver(H, "/get-session?disableCookieCache=true", { cookie, method: "GET", isolate: other })).text).user.name).toBe("New");
+      // The late one is still in the Worker's cache, which that did not touch: a call that brings no grant finds it.
+      const grant = now.cookies.find((c) => c.includes("session_grant="))!.split(";")[0]!;
+      expect(nameIn((await deliver(H, "/token", { cookie: `${cookie}; ${grant}`, method: "GET", isolate: other })).text)).toBe("New");
+      expect(nameIn((await deliver(H, "/token", { cookie, method: "GET", isolate: other })).text)).toBe("Old");
+      expect(JSON.parse((await deliver(H, "/get-session", { cookie, method: "GET", isolate: other })).text).user.name).toBe("Old");
+    });
+
     for (const [name, end] of [
       ["a sign-out", (token: string) => deliver(H, "/sign-out", { bearer: token })],
       ["a revocation from another device", async (token: string) => {

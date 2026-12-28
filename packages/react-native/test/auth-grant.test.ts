@@ -1,5 +1,6 @@
 // #217 b4: the RN client's grant handling (auth-refresh.md §2.4, §5.1, §11 row 11).
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EmberClient, mutateOverHttp, unsafeRef } from "@freecorps/ember-client";
 import { asyncGrantStore, createEmberAuthClient, memoryGrantStore, type EmberAuthClientOptions, type GrantStore } from "../src/index.ts";
 
 const b64url = (o: unknown) => btoa(JSON.stringify(o)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -425,26 +426,6 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     });
   }
 
-  it("on the web, a failure that is the network's leaves the header on: no answer without it either, or one got through before", async () => {
-    (globalThis as { location?: unknown }).location = { origin: "https://app.example.com" };
-    const s = server({ grants: true });
-    const auth = client(s, { jwtRefreshMarginMs: 400_000 }); // (every call asks)
-    await auth.ready();
-    await settle();
-    s.down(2);
-    await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
-    await auth.fetchToken();
-    // It got through: a failure is not tried without it, whose answer after a reset could be from before the write.
-    s.down(1);
-    await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
-    await auth.request("/update-user", { body: { name: "New" } });
-    s.down(1);
-    await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
-    await auth.fetchToken();
-    await auth.fetchToken();
-    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined, "g1", "g2", "none", "none", "g3"]);
-  });
-
   it("on native, a network failure with the header throws and keeps the grant", async () => {
     const s = server({ grants: true, failWithGrant: true });
     const auth = client(s);
@@ -452,5 +433,197 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     await settle();
     await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
     expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1"]);
+  });
+});
+
+/**
+ * An Ember Worker in refresh mode at its worst for a client that has just written: a bare `/token` or `/get-session` finds
+ * the grant from before the write in the Worker's cache, however often it asks. A grant sent, `none` and
+ * `disableCookieCache` do as in packages/auth (test/refresh-shards.test.ts has the real one).
+ */
+function lateWorker() {
+  const now = { name: "Old", down: 0, refused: false, grants: true, hold: undefined as Promise<void> | undefined };
+  const refused = { upTo: 0 };
+  const sent: Array<[path: string, how: string]> = [];
+  const json = (data: unknown, headers: Record<string, string> = {}, status = 200) => new Response(JSON.stringify(data), { status, headers });
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const path = url.pathname.replace("/api/auth", "");
+    if (path === "/api/mutation") {
+      const token = new Headers(init?.headers).get("authorization")!.slice(7);
+      return claims(token).n <= refused.upTo ? json({ ok: false, error: { code: "unauthenticated", message: "access revoked", revoked: true } }, {}, 400) : json({ ok: true, value: claims(token).name });
+    }
+    if (path === "/update-user") {
+      now.name = (JSON.parse(String(init!.body)) as { name: string }).name;
+      return json({ status: true }, { "set-auth-grant": "" });
+    }
+    const header = (init!.headers as Record<string, string>)["x-ember-grant"];
+    const how = header === "none" ? "none" : header ? "grant" : url.searchParams.get("disableCookieCache") === "true" ? "query" : "bare";
+    sent.push([path, how]);
+    if (now.down > 0 && now.down--) throw new TypeError("Failed to fetch");
+    if (now.refused && header) throw new TypeError("Failed to fetch");
+    const name = how === "grant" ? header!.slice(2) : how === "bare" ? "Old" : now.name;
+    const wait = how === "grant" ? undefined : now.hold;
+    if (wait) now.hold = undefined;
+    await wait;
+    const token = `${b64url({})}.${b64url({ sub: "u1", name, n: ++minted, exp: Math.floor(NOW / 1000) + 300 })}.sig`;
+    const grant: Record<string, string> = now.grants ? { "set-auth-grant": `g:${name}` } : {};
+    return path === "/token" ? json({ token }, grant) : json({ user: { id: "u1", name }, session: { userId: "u1" } }, { ...grant, "set-auth-jwt": token });
+  }) as typeof globalThis.fetch;
+  return { now, sent, fetch, refuse: (token: string) => void (refused.upTo = claims(token).n), how: (path = "/token") => sent.filter(([p]) => p === path).map(([, h]) => h) };
+}
+const claims = (token: string | null) => JSON.parse(atob(token!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { name: string; n: number };
+
+describe("EmberAuthClient on the web, when requests with the grant header fail", () => {
+  /** A page signed in. `ask`: every `fetchToken()` asks the server. */
+  async function page(o: Partial<EmberAuthClientOptions> & { ask?: boolean; launched?: boolean } = {}) {
+    (globalThis as { location?: unknown }).location = { origin: "https://app.example.com" };
+    const w = lateWorker();
+    const clock = { now: NOW };
+    const { ask = true, launched = true, ...opts } = o;
+    const auth = createEmberAuthClient({ url: "https://app.example.com", fetch: w.fetch, tokenStore: { get: async () => "sess-1", set: async () => {}, clear: async () => {} }, now: () => clock.now, ...(ask && { jwtRefreshMarginMs: 400_000 }), ...opts });
+    if (launched) await auth.getSession();
+    w.sent.length = 0;
+    const client = new EmberClient({ url: "https://app.example.com", WebSocket: null, connectivity: null, defaultShard: "org:a", fetch: w.fetch, auth: auth.fetchToken });
+    const write = (name = "New") => auth.request("/update-user", { body: { name } });
+    return { ...w, clock, auth, client, write };
+  }
+  type Page = Awaited<ReturnType<typeof page>>;
+  const save = unsafeRef<"mutation">("notes:save");
+
+  describe("one failure never reaches the caller", () => {
+    it.each<[string, (p: Page) => Promise<unknown>, string[]]>([
+      ["a renewal", async (p) => (await p.auth.fetchToken(), (p.now.down = 1), p.auth.fetchToken()), ["grant", "grant", "bare"]],
+      ["a fresh token", async (p) => ((p.now.down = 1), p.auth.fetchToken({ fresh: true })), ["none", "query"]],
+      ["the app's own getSession()", async (p) => ((p.now.down = 1), p.auth.getSession()), []],
+      ["a write over HTTP whose token has ended", async (p) => ((p.now.down = 1), mutateOverHttp(p.client, save, {})), ["grant", "bare"]],
+      ["the first token after a write", async (p) => (await p.write(), (p.now.down = 1), p.auth.fetchToken()), ["none", "query"]],
+      ["getSession() after a write", async (p) => (await p.write(), (p.now.down = 1), p.auth.getSession()), []],
+    ])("%s", async (_, run, token) => {
+      const p = await page();
+      await run(p);
+      expect(p.how()).toEqual(token);
+      p.client.close();
+    });
+
+    it("a write over HTTP refused as revoked: the fresh token it asks for", async () => {
+      const p = await page({ ask: false });
+      p.refuse((await p.auth.fetchToken())!);
+      p.now.down = 1;
+      await mutateOverHttp(p.client, save, {});
+      expect(p.how()).toEqual(["none", "query"]);
+      p.client.close();
+    });
+
+    it("a page loaded with a stored grant", async () => {
+      const grantStore = memoryGrantStore();
+      await grantStore.set("g:Old");
+      const p = await page({ grantStore, launched: false, validateOnLoad: false });
+      p.now.down = 1;
+      await mutateOverHttp(p.client, save, {});
+      expect(p.how()).toEqual(["grant", "bare"]);
+      p.client.close();
+    });
+  });
+
+  describe("after its own write, no failures bring back what was before it", () => {
+    for (const failures of [1, 2, 3, 4])
+      it(`${failures} of them: the token`, async () => {
+        const p = await page();
+        await p.write();
+        p.now.down = failures;
+        let token: string | null = null;
+        for (let i = 0; !token; i++) token = await p.auth.fetchToken().catch((e: Error) => (expect(e.message).toBe("Failed to fetch"), expect(i).toBeLessThan(4), null));
+        expect(claims(token).name).toBe("New");
+        expect(claims(await p.auth.fetchToken()).name).toBe("New");
+        expect(p.how()).not.toContain("bare");
+      });
+
+    it("nor a failure after the first answer: the session, a token, while the Worker may hold the old grant", async () => {
+      const p = await page();
+      await p.write();
+      await p.auth.fetchToken();
+      p.now.down = 1;
+      expect((await p.auth.getSession())!.user).toMatchObject({ name: "New" });
+      p.now.down = 1;
+      expect(claims(await p.auth.fetchToken()).name).toBe("New");
+      expect(p.how()).toEqual(["none", "grant", "query"]);
+      expect(p.how("/get-session")).toEqual(["grant", "query"]);
+      // `feedMaxAge` is 60 s at most: then the Worker refuses that grant, and answers a bare call itself.
+      p.clock.now += 65_000;
+      p.now.down = 1;
+      await p.auth.fetchToken();
+      expect(p.how().slice(3)).toEqual(["grant", "bare"]);
+    });
+
+    it("a `/get-session` answered without the header does not end the `none`; a `/token` that brought no grant neither", async () => {
+      const p = await page();
+      await p.write();
+      p.now.down = 1;
+      expect((await p.auth.getSession())!.user).toMatchObject({ name: "New" });
+      p.now.grants = false;
+      p.now.down = 1;
+      await p.auth.fetchToken();
+      p.now.grants = true;
+      await p.auth.fetchToken();
+      await p.auth.fetchToken();
+      expect(p.how("/get-session")).toEqual(["none", "query"]);
+      expect(p.how()).toEqual(["none", "query", "none", "grant"]);
+    });
+
+    it("where the header is off (an option, another origin, refused), the Auth object is asked by the query", async () => {
+      const off = await page({ grantHeader: "never" });
+      const refused = await page();
+      refused.now.refused = true;
+      await refused.auth.fetchToken();
+      for (const p of [off, refused]) {
+        p.sent.length = 0;
+        await p.write();
+        expect(claims(await p.auth.fetchToken()).name).toBe("New");
+        expect((await p.auth.getSession())!.user).toMatchObject({ name: "New" });
+        p.clock.now += 65_000;
+        await p.auth.fetchToken();
+        expect(p.sent).toEqual([["/token", "query"], ["/get-session", "query"], ["/token", "bare"]]);
+      }
+    });
+
+    it("the query of the caller stays, and is not given twice", async () => {
+      const p = await page({ grantHeader: "never" });
+      const asked: string[] = [];
+      const auth = createEmberAuthClient({ url: "https://app.example.com", grantHeader: "never", validateOnLoad: false, tokenStore: { get: async () => "sess-1", set: async () => {}, clear: async () => {} }, fetch: ((url: string, init: RequestInit) => (asked.push(new URL(url).search), p.fetch(url, init))) as typeof fetch });
+      await auth.request("/get-session", { query: { disableRefresh: "true" } });
+      await auth.request("/update-user", { body: { name: "New" } });
+      await auth.request("/get-session", { query: { disableRefresh: "true", disableCookieCache: "true" } });
+      await auth.request("/get-session", { query: { disableRefresh: "true" } });
+      expect(asked).toEqual(["?disableRefresh=true", "", "?disableRefresh=true&disableCookieCache=true", "?disableRefresh=true&disableCookieCache=true"]);
+    });
+  });
+
+  it("a header refused from some time on: every call is answered, without a reload, also after a write", async () => {
+    const p = await page();
+    await p.auth.fetchToken();
+    p.now.refused = true;
+    for (let i = 0; i < 3; i++) await p.auth.fetchToken();
+    await p.write();
+    for (let i = 0; i < 3; i++) expect(claims(await p.auth.fetchToken()).name).toBe("New");
+    // And it is sent again as soon as it is let through.
+    p.now.refused = false;
+    p.sent.length = 0;
+    await p.auth.fetchToken();
+    expect(p.how()).toEqual(["grant"]);
+  });
+
+  it("a header that got through while another request was tried without it stays on", async () => {
+    const p = await page();
+    let release!: () => void;
+    p.now.hold = new Promise<void>((r) => (release = r));
+    p.now.down = 1;
+    const session = p.auth.request("/get-session"); // fails with its grant, and waits without it
+    await vi.waitFor(() => expect(p.how("/get-session")).toEqual(["grant", "bare"]));
+    await p.auth.request("/token"); // answered with the header
+    release();
+    await session;
+    await p.auth.request("/token");
+    expect(p.how()).toEqual(["grant", "grant"]);
   });
 });
