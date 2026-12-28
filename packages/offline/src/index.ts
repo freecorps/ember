@@ -26,6 +26,7 @@ export {
   type BackendReader,
   type Commit,
   type ExternalChange,
+  type HolderEntry,
   type OfflineBackend,
   type PendingOp,
   type QueryLogEntry,

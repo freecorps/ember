@@ -67,7 +67,7 @@
 // failed with an error it got while closing.
 
 import { applyAnyDiff, type RowDiff, type ValueDiff } from "@freecorps/ember-values";
-import { hasFingerprint, recordKey, UNKNOWN_OWNER, updateOwner, type SavedNotice, type ServedUpdate } from "./backend.ts";
+import { hasFingerprint, randomId, recordKey, UNKNOWN_OWNER, updateOwner, type SavedNotice, type ServedUpdate } from "./backend.ts";
 import { identityDiff } from "./diff.ts";
 import {
   getFunctionName,
@@ -157,9 +157,6 @@ const toErr = (e: unknown): ErrJson => {
   return { name: String(x?.name ?? "Error"), message: String(x?.message ?? e), ...(typeof x?.code === "string" ? { code: x.code } : {}) };
 };
 const fromErr = (e: ErrJson): Error => Object.assign(new Error(e.message), { name: e.name, ...(e.code ? { code: e.code } : {}) });
-
-export const randomId = (): string =>
-  typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 
 /** `sync` specs as plain data (function references are proxies: not cloneable). */
 const plainSync = (s: readonly SyncSpec[] | undefined): SyncSpec[] =>

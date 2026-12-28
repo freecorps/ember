@@ -37,7 +37,8 @@
 
 import type { SavedNotice } from "./backend.ts";
 import type { LocalIdentity, LocalQueryRequest, LocalQueryResult, PendingStorage, QueryUpdate, StorageAdapter, SyncSpec } from "@freecorps/ember-client";
-import { randomId, RemoteStorage, serveStorage, type Endpoint, type Served, type ServableStorage } from "./remote.ts";
+import { randomId } from "./backend.ts";
+import { RemoteStorage, serveStorage, type Endpoint, type Served, type ServableStorage } from "./remote.ts";
 
 /** The part of `navigator.locks` (Web Locks API) used here. */
 export interface LockManagerLike {

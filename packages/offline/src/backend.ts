@@ -91,6 +91,17 @@ export interface Commit {
   delete?: Array<{ table: string; id: string }>;
   /** Everything of the shard goes, whoever wrote it: records, log and rows, also what is not in `drop` and `delete`. */
   all?: true;
+  /**
+   * For a backend with `holder`: only if the tag of the shard's entry is still this one (null: it has no entry). Else nothing
+   * is written, and `commit` answers `false`: another tab has the shard now.
+   */
+  was?: string | null;
+  /** With `was`: and only if nobody has committed since the entry had this `n`. */
+  at?: number;
+  /** The tag of the shard's entry from now on. */
+  now?: string;
+  /** With the rest, last: the rows that no stored record holds go (`OfflineBackend.prune`). */
+  prune?: true;
 }
 
 /**
@@ -102,6 +113,15 @@ export interface BackendReader extends LocalReader {
   fetch?(): Promise<void>;
 }
 
+/**
+ * What a shard says of whose rows it holds. `tag`: opaque to the backend; another one when they are somebody else's. `n`: one
+ * more with every commit that has `was` or `now`.
+ */
+export type HolderEntry = { tag: string; n: number };
+
+/** What a shard has on the disk, all of one moment. */
+export type StoredShard = { queries: QueryRecord[]; log?: QueryLogEntry[]; holder?: HolderEntry | null };
+
 /** Rows a backend saw change outside `commit` (another writer of a shared store): tables per shard. */
 export type ExternalChange = { shard: string; tables: string[] };
 
@@ -111,9 +131,14 @@ export interface OfflineBackend {
    * records were left out (read with `openShard` when the store first needs one of them), so opening — what the
    * client's `hello` waits for — does not read every shard.
    */
-  open(): Promise<{ meta: Record<string, string>; queries: QueryRecord[]; log?: QueryLogEntry[]; lazy?: string[] }>;
-  /** With `lazy` from `open()`: the records and log of one of those shards. */
-  openShard?(shard: string): Promise<{ queries: QueryRecord[]; log?: QueryLogEntry[] }> | { queries: QueryRecord[]; log?: QueryLogEntry[] };
+  open(): Promise<{ meta: Record<string, string>; queries: QueryRecord[]; log?: QueryLogEntry[]; lazy?: string[]; holders?: Record<string, HolderEntry> }>;
+  /** With `lazy` from `open()`, or `holder`: the records and log of one shard, as they are on the disk by now, and its entry. */
+  openShard?(shard: string): Promise<StoredShard> | StoredShard;
+  /**
+   * Optional, for a storage that several tabs may open without `coordinateTabs`: a shard's entry, as it is on the disk by
+   * now. Needs `openShard`, and a `commit` that compares (`Commit.was`), writes it (`now`) and prunes, all in its transaction.
+   */
+  holder?(shard: string): Promise<HolderEntry | null> | HolderEntry | null;
   setMeta(key: string, value: string | null): Promise<void> | void;
   loadPending(): Promise<PendingMutationRecord[]> | PendingMutationRecord[];
   putPending(record: PendingMutationRecord): Promise<void> | void;
@@ -128,7 +153,8 @@ export interface OfflineBackend {
    * one transaction — all of them or none. Without it the store calls `putPending`/`removePending` one by one.
    */
   batchPending?(ops: ReadonlyArray<PendingOp>): Promise<void> | void;
-  commit(shard: string, c: Commit): Promise<void> | void;
+  /** With `holder`: the shard's entry after it, or `false` if it was not as the commit says (`Commit.was`). (Nothing: `holder` is asked.) */
+  commit(shard: string, c: Commit): Promise<HolderEntry | null | false | void> | HolderEntry | null | false | void;
   /** Optional: at least every shard with something on the disk by now, whoever wrote it (another tab, too). */
   storedShards?(): Promise<string[]> | string[];
   /**
@@ -165,6 +191,17 @@ export function heldIds(queries: readonly QueryRecord[], log: readonly QueryLogE
   }
   return new Set([...by.values()].flatMap((ids) => [...ids]));
 }
+
+/** Whether a commit may be written over the entry that the shard has. */
+export const inStep = (entry: HolderEntry | null, c: Commit): boolean =>
+  c.was === undefined || ((entry?.tag ?? null) === c.was && (c.at === undefined || c.at === (entry?.n ?? 0)));
+
+/** The entry of a shard after a commit. */
+export const entryAfter = (entry: HolderEntry | null, c: Commit): HolderEntry | null =>
+  c.now !== undefined || (entry && c.was !== undefined) ? { tag: c.now ?? entry!.tag, n: (entry?.n ?? 0) + 1 } : entry;
+
+export const randomId = (): string =>
+  typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 
 /** The owner of a value whose identity the client could not tell: matches no request. */
 export const UNKNOWN_OWNER = "?";

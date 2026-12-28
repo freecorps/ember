@@ -4,7 +4,7 @@
 import type { PendingMutationRecord } from "@freecorps/ember-client";
 import { compareBytes } from "@freecorps/ember-values";
 import { indexFields, indexKey, isSparseIndex, jsSearch, type Doc, type LocalSchema } from "@freecorps/ember-server";
-import { heldIds, type BackendReader, type Commit, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
+import { entryAfter, heldIds, inStep, type BackendReader, type Commit, type HolderEntry, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
 import { scanSorted } from "./sorted.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
@@ -17,6 +17,7 @@ export class MemoryBackend implements OfflineBackend {
   readonly log = new Map<string, QueryLogEntry[]>();
   /** shard → table → id → doc */
   readonly rows = new Map<string, Map<string, Map<string, Doc>>>();
+  readonly holders = new Map<string, HolderEntry>();
   /** Sorted rows per `shard\0table\0index`, rebuilt after writes. */
   private sorted = new Map<string, Row[]>();
   schema: LocalSchema | null = null;
@@ -34,10 +35,11 @@ export class MemoryBackend implements OfflineBackend {
       this.rows.clear();
       this.queries.clear();
       this.log.clear();
+      this.holders.clear();
       this.sorted.clear();
     }
     this.version = v;
-    return { meta: Object.fromEntries(this.meta), queries: [...this.queries.values()], log: [...this.log.values()].flat() };
+    return { meta: Object.fromEntries(this.meta), queries: [...this.queries.values()], log: [...this.log.values()].flat(), holders: Object.fromEntries(this.holders) };
   }
   setMeta(key: string, value: string | null) {
     if (value === null) this.meta.delete(key);
@@ -67,7 +69,8 @@ export class MemoryBackend implements OfflineBackend {
     return t;
   }
 
-  commit(shard: string, c: Commit) {
+  commit(shard: string, c: Commit): ReturnType<OfflineBackend["commit"]> {
+    if (!inStep(this.holder(shard), c)) return false;
     if (c.all) {
       for (const m of [this.queries, this.log]) for (const k of m.keys()) if (k.startsWith(`${shard}\u0000`)) m.delete(k);
       this.rows.delete(shard);
@@ -91,6 +94,18 @@ export class MemoryBackend implements OfflineBackend {
     for (const { table, doc } of c.upsert ?? []) this.table(shard, table).set(doc._id, doc);
     for (const { table, id } of c.delete ?? []) this.table(shard, table).delete(id);
     if (c.upsert?.length || c.delete?.length) this.sorted.clear();
+    if (c.prune) this.prune(shard);
+    const entry = entryAfter(this.holder(shard), c);
+    if (entry) this.holders.set(shard, entry);
+    return entry;
+  }
+
+  holder(shard: string) {
+    return this.holders.get(shard) ?? null;
+  }
+  openShard(shard: string) {
+    const queries = [...this.queries.values()].filter((r) => r.shard === shard);
+    return { queries, log: queries.flatMap((r) => this.log.get(r.key) ?? []), holder: this.holder(shard) };
   }
 
   storedShards() {
