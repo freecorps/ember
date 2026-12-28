@@ -1,10 +1,12 @@
 // TinyBase specifics: the app's own Store holds the replica in plain tables (readable and reactive in TinyBase),
 // app writes to those tables re-run local queries, and values JSON cannot carry survive the round trip.
 import { describe, expect, it } from "vitest";
-import { createStore } from "tinybase";
+import { createMergeableStore, createStore } from "tinybase";
 import { stableStringify, type LocalQueryResult } from "@freecorps/ember-client";
 import { defineSchema, defineTable, makeId, query, v, type Doc } from "@freecorps/ember-server";
 import { engineServer, offlineQueries, schema } from "./app.ts";
+import type { OfflineBackend } from "../src/backend.ts";
+import type { OfflineStore } from "../src/index.ts";
 import { tinybaseStorage, type TinyStore } from "../src/tinybase.ts";
 
 const SHARD = "org:acme";
@@ -157,5 +159,113 @@ describe("tinybase storage", () => {
     store.setCell("messages", list[0]!._id, "body", "app");
     expect(bodies((await s.runQueryLocally(req("messages:list", { channel: "a" })))!.value)[0]).toBe("app");
     await s.close();
+  });
+});
+
+describe("tinybase: a row without `_shard` belongs to the shard whose record holds it, whatever the list of shards says", () => {
+  const ana = { subject: "ana" };
+  const A = { channel: "a" };
+  const row = (i: number, body: string) => ({ _id: `messages_01HZY3Q8W5ABCDEFGHJKMNPQ${String(i).padStart(2, "0")}`, _creationTime: i, channel: "a", body });
+  const open = async (store: unknown) => {
+    const s = tinybaseStorage({ store: store as TinyStore, schema, queries: offlineQueries });
+    await s.load();
+    return s;
+  };
+  const put = (s: OfflineStore, shard: string, rows: Doc[], version = 1) => s.applyPatch({ ...upd("messages:list", A, rows, version, shard), identity: ana });
+  /** (By another query than the stored one: it reads the rows, not the record.) */
+  const latest = (shard: string) => ({ ...req("messages:latest", { channel: "a", n: 9 }, shard), identity: ana });
+  const reads = async (s: OfflineStore, shard: string) => ((await s.runQueryLocally(latest(shard)))!.value as Doc[]).map((d) => d.body).sort();
+  const be = (s: OfflineStore) => (s as unknown as { backend: OfflineBackend }).backend;
+
+  it("a list that was lost, and begun again with another shard", async () => {
+    const store = createStore();
+    let s = await open(store);
+    const rows = Array.from({ length: 40 }, (_, i) => row(i + 10, `a${i + 10}`));
+    await put(s, "org:a", rows.slice(1));
+    // (The first row is held by the log of the record only.)
+    await put(s, "org:a", rows, 2);
+    expect(Object.keys(store.getTable("_ember_log"))).toHaveLength(1);
+    await s.close();
+    store.delValue("_ember_shards");
+    s = await open(store);
+    await put(s, "org:b", [row(3, "b")]);
+    expect(store.getValue("_ember_shards")).toBe('["org:b"]');
+    expect([await reads(s, "org:b"), await reads(s, "org:a")]).toEqual([["b"], rows.slice(-9).map((d) => d.body)]);
+    // A row that somebody else writes is told of as its shard's.
+    const seen: unknown[] = [];
+    const stop = s.watchQueryLocally(latest("org:a"), (r) => seen.push((r!.value as Doc[]).some((d) => d.body === "edited")));
+    await s.flush();
+    store.setCell("messages", rows.at(-1)!._id, "body", "edited");
+    await s.flush();
+    await s.flush();
+    expect(seen).toEqual([false, true]);
+    store.setCell("messages", rows.at(-1)!._id, "body", rows.at(-1)!.body);
+    stop();
+    // One shard is emptied, and the other keeps its rows.
+    await be(s).commit("org:b", { all: true });
+    expect([await reads(s, "org:b"), await reads(s, "org:a")]).toEqual([[], rows.slice(-9).map((d) => d.body)]);
+    expect(Object.keys(store.getTable("messages"))).toHaveLength(40);
+    // (As the first thing after a start, too.)
+    for (const first of [true, false]) {
+      await s.close();
+      s = await open(store);
+      if (first) await put(s, "org:b", [row(3, "b")], 2);
+    }
+    await be(s).commit("org:a", { all: true });
+    expect(Object.keys(store.getTable("messages"))).toEqual([row(3, "")._id]);
+    await s.close();
+  });
+
+  it("two tabs that began with a shard each, whose copies the app keeps in step", async () => {
+    const [x, y] = [createMergeableStore("x"), createMergeableStore("y")];
+    let [s, t] = [await open(x), await open(y)];
+    await put(s, "org:a", [row(1, "a")]);
+    await put(t, "org:b", [row(2, "b")]);
+    // Tab 1 watches the other shard: it hears of the row there, and nothing appears in its own.
+    const seen: Record<string, unknown[]> = { "org:a": [], "org:b": [] };
+    for (const shard of ["org:a", "org:b"]) s.watchQueryLocally(latest(shard), (r) => seen[shard]!.push((r!.value as Doc[]).map((d) => d.body)));
+    await s.flush();
+    x.merge(y);
+    await s.flush();
+    await s.flush();
+    expect([seen["org:a"]!.at(-1), seen["org:b"]!.at(-1)]).toEqual([["a"], ["b"]]);
+    expect(x.getContent()).toEqual(y.getContent());
+    for (const restart of [false, true]) {
+      if (restart) {
+        await Promise.all([s.close(), t.close()]);
+        [s, t] = [await open(x), await open(y)];
+      }
+      for (const tab of [s, t]) expect([await reads(tab, "org:a"), await reads(tab, "org:b")]).toEqual([["a"], ["b"]]);
+    }
+    await Promise.all([s.close(), t.close()]);
+  });
+
+  it("one that records of two shards hold is the first one's, as before; one that none holds too (the app's own)", async () => {
+    const store = createStore();
+    const s = await open(store);
+    await put(s, "org:b", [row(3, "b")]);
+    await put(s, "org:a", [row(1, "both")]);
+    expect([await reads(s, "org:b"), await reads(s, "org:a")]).toEqual([["b"], ["both"]]);
+    await put(s, "org:b", [row(1, "both, by b")], 2);
+    store.setRow("messages", row(2, "")._id, row(2, "the app's"));
+    expect([await reads(s, "org:b"), await reads(s, "org:a")]).toEqual([["both, by b", "the app's"], []]);
+    await s.close();
+  });
+  it("a row that comes before the record that holds it changes its shard with the record", async () => {
+    const [from, store] = [createStore(), createStore()];
+    const [s, t] = [await open(from), await open(store)];
+    await put(s, "org:a", [row(1, "a")]);
+    await put(t, "org:b", [row(2, "b")]);
+    const seen: unknown[] = [];
+    t.watchQueryLocally(latest("org:b"), (r) => seen.push((r!.value as Doc[]).map((d) => d.body).sort()));
+    await t.flush();
+    for (const table of ["messages", "_ember_queries"]) {
+      for (const [id, r] of Object.entries(from.getTable(table))) store.setRow(table, id, r);
+      await t.flush();
+      await t.flush();
+    }
+    expect(seen).toEqual([["b"], ["a", "b"], ["b"]]);
+    expect(await reads(t, "org:a")).toEqual(["a"]);
+    await Promise.all([s.close(), t.close()]);
   });
 });

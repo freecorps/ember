@@ -40,10 +40,20 @@ export const client = new EmberClient({ url: window.location.origin, defaultShar
 
 **An app that can be open in more than one tab must use `coordinateTabs`**, as here: a web app nearly always can. One tab
 opens the storage, and the others go through it. Without it each tab writes to the same database and knows only what it
-stored itself. When another user signs in, a tab then does not know that another tab stored something of the user before:
-**the next user can see rows of the one before**, also after a restart. Whoever adds it to a published app keeps the `name`
-of the storage: what is stored, and the mutations that wait, stay. `opfsStorage` does this by itself, and an app on
-React Native has no tabs.
+stored itself. In IndexedDB and SQLite each shard then says on the disk whose rows it holds. A tab compares that with
+every write and every local query that reads the disk, and never adds a change to a value that another tab has replaced. So
+the next user does not see rows of the one before. What still goes wrong:
+
+- Two tabs of the same user lose offline values: one drops a row that the other still needs, and a list is shorter or
+  missing offline until it is opened online again.
+- Two users at once, each in a tab, drop each other's values. A write or a local query that finds the shard taken six
+  times in a row fails with an error ("another tab keeps writing to shard ...").
+- In TinyBase, or with a backend of your own without `holder`, nothing on the disk tells: **the next user can see rows of
+  the one before**, also after a restart. So it is while a tab with 0.12.3 or older is still open beside a new one, and with
+  tokens that do not say who the user is.
+
+Whoever adds it to a published app keeps the `name` of the storage: what is stored, and the mutations that wait, stay.
+`opfsStorage` does this by itself, and an app on React Native has no tabs.
 
 SQLite-Wasm on OPFS runs in a Worker and serves every tab of the origin:
 

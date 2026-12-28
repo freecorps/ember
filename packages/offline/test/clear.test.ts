@@ -8,7 +8,6 @@ import { gunzipSync } from "node:zlib";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, describe, expect, it } from "vitest";
 import { decodeJson, stableStringify, type LocalIdentity, type PendingMutationRecord } from "@freecorps/ember-client";
-import type { SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { recordKey, type OfflineBackend } from "../src/backend.ts";
 import { MemoryBackend, memoryStorage, type OfflineStore } from "../src/index.ts";
@@ -16,6 +15,7 @@ import { indexedDbStorage } from "../src/indexeddb.ts";
 import { sqliteStorage } from "../src/sqlite.ts";
 import { offlineQueries, schema } from "./app.ts";
 import { backend, type BackendKind } from "./backends.ts";
+import { cutDriver, cutIndexedDb, type Break } from "./cut.ts";
 
 const SHARD = "org:acme";
 const [ana, bob, dan] = [{ subject: "ana" }, { subject: "bob" }, { subject: "dan" }];
@@ -52,7 +52,6 @@ const queued = { mid: "m1", shard: SHARD, fn: "messages:send", args: { body: "qu
 // query for her, empty. `replaced`: and one more list of hers; `alone`: then tab 2 called `clear()`. A mutation of hers waits.
 type Dump = Record<string, string> & Record<string, Array<Record<string, unknown>>>;
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/store-two-tabs.json", import.meta.url), "utf8")) as Record<string, Record<"sqlite" | "indexeddb", Record<"replaced" | "alone", Dump>>>;
-type Break = { at: number };
 /** A device with such a store. `cut`: from the `at`-th write on, the disk is gone (whatever is not committed by then is lost). */
 async function device(version: string, kind: "sqlite" | "indexeddb", left: "replaced" | "alone") {
   const dump = fixture[version]![kind][left];
@@ -77,45 +76,6 @@ async function device(version: string, kind: "sqlite" | "indexeddb", left: "repl
     cleanups.push(() => s.close().catch(() => undefined));
     await s.load();
     return s;
-  };
-}
-
-function cutDriver<D extends SqlDriver>(driver: D, cut: Break): D {
-  const exec = driver.exec.bind(driver);
-  driver.exec = ((sql: string, ...params: never[]) => {
-    if (/^\s*(INSERT|UPDATE|DELETE)/i.test(sql) && --cut.at < 0) throw new Error("the disk is gone");
-    return exec(sql, ...params);
-  }) as D["exec"];
-  return driver;
-}
-
-function cutIndexedDb(s: OfflineStore, cut: Break) {
-  const be = io(s) as unknown as { db: IDBDatabase | null; open(): Promise<unknown> };
-  const open = be.open.bind(be);
-  be.open = async () => {
-    const out = await open();
-    const db = be.db!;
-    const transaction = db.transaction.bind(db);
-    db.transaction = ((names: string[], mode?: IDBTransactionMode) => {
-      const tx = transaction(names, mode);
-      const objectStore = tx.objectStore.bind(tx);
-      tx.objectStore = (name) => {
-        const store = objectStore(name);
-        return new Proxy(store, {
-          get: (_, k) => {
-            const v = (store as unknown as Record<PropertyKey, unknown>)[k];
-            if (typeof v !== "function") return v;
-            return (...a: unknown[]) => {
-              if ((k !== "put" && k !== "add" && k !== "delete") || --cut.at >= 0) return v.apply(store, a);
-              if (cut.at === -1) tx.abort();
-              return {};
-            };
-          },
-        });
-      };
-      return tx;
-    }) as IDBDatabase["transaction"];
-    return out;
   };
 }
 

@@ -17,7 +17,7 @@
 import type { PendingMutationRecord } from "@freecorps/ember-client";
 import { dbIndexesOf, indexFields, indexKey, jsSearch, type Doc, type LocalSchema } from "@freecorps/ember-server";
 import { bytesToBase64 } from "@freecorps/ember-values";
-import { heldIds, NeedData, type BackendReader, type Commit, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
+import { entriesByKey, entryAfter, follows, heldIds, inStep, isBehind, NeedData, type BackendReader, type Commit, type HolderEntry, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord, type Stamp } from "./backend.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
 export interface IndexedDbStorageOptions extends OfflineOptions {
@@ -33,6 +33,8 @@ const META = "meta";
 const PENDING = "pending";
 const QUERIES = "queries";
 const LOG = "log";
+/** The key in `meta` of a shard's entry (`OfflineBackend.holder`). An object: older versions take only strings from there. */
+const HOLDER = "holder:";
 const tableStore = (table: string) => `t:${table}`;
 const keyProp = (index: string) => `_k_${index}`;
 const buf = (u: Uint8Array): ArrayBuffer => u.slice().buffer as ArrayBuffer;
@@ -95,6 +97,7 @@ export class IndexedDbBackend implements OfflineBackend {
           for (const n of Array.from(db.objectStoreNames)) if (n.startsWith("t:")) db.deleteObjectStore(n);
           tx.objectStore(QUERIES).clear();
           tx.objectStore(LOG).clear();
+          tx.objectStore(META).delete(this.Range.bound(HOLDER, `${HOLDER}\uffff`));
           for (const [table, t] of Object.entries(this.schema.manifest.tables)) {
             const s = db.createObjectStore(tableStore(table), { keyPath: ["s", "id"] });
             for (const i of dbIndexesOf(t)) s.createIndex(i.name, ["s", keyProp(i.name)]);
@@ -131,10 +134,28 @@ export class IndexedDbBackend implements OfflineBackend {
       req(tx.objectStore(LOG).getAll() as IDBRequest<QueryLogEntry[]>),
     ]);
     const meta: Record<string, string> = {};
+    const holders: Record<string, HolderEntry> = {};
     keys.forEach((k, i) => {
-      if (typeof k === "string" && k !== "schema" && typeof values[i] === "string") meta[k] = values[i];
+      if (typeof k !== "string" || k === "schema") return;
+      if (k.startsWith(HOLDER)) holders[k.slice(HOLDER.length)] = values[i];
+      else if (typeof values[i] === "string") meta[k] = values[i];
     });
-    return { meta, queries, log };
+    return { meta, queries, log, holders };
+  }
+
+  async holder(shard: string): Promise<HolderEntry | null> {
+    return ((await req(this.conn.transaction(META).objectStore(META).get(HOLDER + shard))) as HolderEntry | undefined) ?? null;
+  }
+
+  async openShard(shard: string) {
+    const { records, entries } = this.keysOf(shard);
+    const tx = this.conn.transaction([META, QUERIES, LOG]);
+    const [holder, queries, log] = await Promise.all([
+      req(tx.objectStore(META).get(HOLDER + shard) as IDBRequest<HolderEntry | undefined>),
+      req(tx.objectStore(QUERIES).getAll(records) as IDBRequest<QueryRecord[]>),
+      req(tx.objectStore(LOG).getAll(entries) as IDBRequest<QueryLogEntry[]>),
+    ]);
+    return { queries, log, holder: holder ?? null };
   }
 
   async setMeta(key: string, value: string | null) {
@@ -198,9 +219,38 @@ export class IndexedDbBackend implements OfflineBackend {
     return row;
   }
 
-  async commit(shard: string, c: Commit) {
-    const tables = c.all ? this.tables : new Set([...(c.upsert ?? []), ...(c.delete ?? [])].map((x) => tableStore(x.table)));
-    const tx = this.conn.transaction([QUERIES, LOG, ...tables], "readwrite");
+  async commit(shard: string, c: Commit): Promise<HolderEntry | null | false | void> {
+    const tables = c.all || c.prune ? this.tables : new Set([...(c.upsert ?? []), ...(c.delete ?? [])].map((x) => tableStore(x.table)));
+    const tx = this.conn.transaction([QUERIES, LOG, ...tables, META], "readwrite");
+    let after: HolderEntry | null | false = false;
+    let error: unknown;
+    const attempt = (f: () => void) => {
+      try {
+        f();
+      } catch (e) {
+        // (What a value that cannot be cloned throws: none of it is written.)
+        error = e;
+        tx.abort();
+      }
+    };
+    const g = tx.objectStore(META).get(HOLDER + shard) as IDBRequest<HolderEntry | undefined>;
+    g.onsuccess = () => {
+      const entry = g.result ?? null;
+      if (!inStep(entry, c)) return;
+      attempt(() => {
+        this.write(tx, shard, c, isBehind(entry, c) ? attempt : undefined);
+        after = entryAfter(entry, c);
+        if (after && after !== entry) tx.objectStore(META).put(after, HOLDER + shard);
+      });
+    };
+    await done(tx).catch((e) => {
+      throw error ?? e;
+    });
+    return after;
+  }
+
+  /** The writes of a commit, in its transaction. `behind` (what runs a later step of it): `Commit.onto` is looked at. */
+  private write(tx: IDBTransaction, shard: string, c: Commit, behind?: (step: () => void) => void): void {
     const q = tx.objectStore(QUERIES);
     const log = tx.objectStore(LOG);
     const entriesOf = (key: string) => this.Range.bound([key], [key, []]);
@@ -208,20 +258,41 @@ export class IndexedDbBackend implements OfflineBackend {
       const { records, entries, rows } = this.keysOf(shard);
       q.delete(records);
       log.delete(entries);
-      for (const t of tables) tx.objectStore(t).delete(rows);
+      for (const t of this.tables) tx.objectStore(t).delete(rows);
     }
-    for (const r of c.put ?? []) {
+    const put = (r: QueryRecord) => {
       q.put(r);
       log.delete(entriesOf(r.key));
-    }
+    };
+    for (const r of c.put ?? []) put(r);
     for (const k of (!c.all && c.drop) || []) {
       q.delete(k);
       log.delete(entriesOf(k));
     }
-    for (const e of c.append ?? []) log.put(e);
+    for (const [key, entries] of entriesByKey(c)) {
+      const onto = behind && c.onto?.get(key);
+      const append = () => entries.forEach((e) => log.put(e));
+      if (!onto) {
+        append();
+        continue;
+      }
+      const look = (now: Stamp | null, seq: number) =>
+        behind(() => {
+          const what = follows(entries, onto.from, now, seq);
+          if (what === "append") append();
+          else if (what === "whole") put(onto.whole());
+        });
+      const last = log.openCursor(entriesOf(key), "prev");
+      last.onsuccess = () => {
+        const e = last.result?.value as QueryLogEntry | undefined;
+        if (e) return look(e, e.seq);
+        const r = q.get(key) as IDBRequest<QueryRecord | undefined>;
+        r.onsuccess = () => look(r.result ?? null, 0);
+      };
+    }
     for (const { table, id } of (!c.all && c.delete) || []) tx.objectStore(tableStore(table)).delete([shard, id]);
     for (const { table, doc } of c.upsert ?? []) tx.objectStore(tableStore(table)).put(this.row(shard, table, doc));
-    await done(tx);
+    if (c.prune) this.pruneIn(tx, shard);
   }
 
   async storedShards(): Promise<string[]> {
@@ -254,22 +325,25 @@ export class IndexedDbBackend implements OfflineBackend {
   }
 
   async prune(shard: string) {
+    const tx = this.conn.transaction([QUERIES, LOG, ...this.tables], "readwrite");
+    this.pruneIn(tx, shard);
+    await done(tx);
+  }
+
+  private pruneIn(tx: IDBTransaction, shard: string): void {
     const { records, entries, rows } = this.keysOf(shard);
-    const tables = this.tables;
-    const tx = this.conn.transaction([QUERIES, LOG, ...tables], "readwrite");
     const rs = tx.objectStore(QUERIES).getAll(records) as IDBRequest<QueryRecord[]>;
     const es = tx.objectStore(LOG).getAll(entries) as IDBRequest<QueryLogEntry[]>;
     // (Asked after the records, so answered after them.)
     es.onsuccess = () => {
       const held = heldIds(rs.result, es.result);
-      for (const t of tables) {
+      for (const t of this.tables) {
         const keys = tx.objectStore(t).getAllKeys(rows);
         keys.onsuccess = () => {
           for (const key of keys.result) if (!held.has((key as [string, string])[1])) tx.objectStore(t).delete(key);
         };
       }
     };
-    await done(tx);
   }
 
   reader(shard: string): BackendReader {
