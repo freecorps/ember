@@ -34,6 +34,9 @@ async function loadWeak() {
   return new WeakRef(loaded.modules.messages!);
 }
 
+/** A leak of about 50 KiB for each edit is seen in both. With EMBER_TESTS_FULL=1 (nightly and release) also one that starts only after 40 edits. */
+const { edits, limit } = process.env["EMBER_TESTS_FULL"] === "1" ? { edits: 100, limit: 5 } : { edits: 40, limit: 2 };
+
 describe("evaluating the project's code (ember dev rebuilds)", () => {
   it("what an evaluation produced is garbage once dropped (no module stays loaded)", async () => {
     await codegen(project);
@@ -42,7 +45,7 @@ describe("evaluating the project's code (ember dev rebuilds)", () => {
     expect(refs.map((r) => r.deref() === undefined)).toEqual([true, true, true]);
   });
 
-  it("the heap does not grow with the number of rebuilds (100 edits; the import() fallback does)", () => {
+  it(`the heap does not grow with the number of rebuilds (${edits} edits; the import() fallback does)`, () => {
     // In its own process, without V8's cache of compiled scripts: V8 drops from it in the collections it starts itself,
     // not in those of `gc()`, so with the cache the heap also grows in a run where V8 starts none (a large heap, or the
     // timing of a busy machine). Without it only what is still referenced stays: a module Node keeps, and nothing else.
@@ -50,7 +53,7 @@ describe("evaluating the project's code (ember dev rebuilds)", () => {
       const r = spawnSync(
         process.execPath,
         ["--expose-gc", "--no-compilation-cache", "--experimental-transform-types", "--no-warnings", `--conditions=${SOURCE_CONDITION}`, fileURLToPath(new URL("./fixtures/eval-heap.ts", import.meta.url)), TMP, ...flags],
-        { encoding: "utf8", env: { ...process.env, ROUNDS: "5" }, timeout: 120_000 },
+        { encoding: "utf8", env: { ...process.env, ROUNDS: String(edits / 20) }, timeout: 120_000 },
       );
       if (r.status !== 0) throw new Error(`eval-heap exited ${r.status}: ${r.stderr.slice(-2000)}`);
       return JSON.parse(r.stdout.trim().split("\n").pop()!) as { edits: number; growthMiB: number[] };
@@ -58,7 +61,9 @@ describe("evaluating the project's code (ember dev rebuilds)", () => {
     const cjs = run();
     const esm = run("--tla");
     console.log(`eval-gc: heap growth over ${cjs.edits} edits, CommonJS eval ${cjs.growthMiB.join(" / ")} MiB, import() ${esm.growthMiB.join(" / ")} MiB`);
-    expect(Math.max(...cjs.growthMiB)).toBeLessThan(5);
+    expect(cjs.edits).toBe(edits);
+    // (With nothing kept it is 0.25 MiB, after 40 edits as after 100.)
+    expect(Math.max(...cjs.growthMiB)).toBeLessThan(limit);
     // The fallback keeps every module: it grows with each edit (about 0.35 MiB each for the sample).
     expect(esm.growthMiB.at(-1)!).toBeGreaterThan(2 * Math.max(...cjs.growthMiB));
     expect(esm.growthMiB.at(-1)!).toBeGreaterThan(esm.growthMiB[0]!);
