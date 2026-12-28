@@ -23,7 +23,7 @@ async function vitest(args: string[], env: Record<string, string> = {}): Promise
   });
 }
 /** A run of one file of test/workerd-bundle/fails. */
-const run = (file: string) => vitest(["run", "--project", "fails"], { EMBER_BUNDLE_FAILS: file });
+const run = (file: string, env: Record<string, string> = {}) => vitest(["run", "--project", "fails"], { EMBER_BUNDLE_FAILS: file, ...env });
 
 test("an error points to the line of the sources, as they are at each run", { timeout: 60_000 }, async () => {
   const source = readFileSync(THROWS, "utf8");
@@ -56,6 +56,28 @@ test.each([
   const said = await run(file);
   expect(said).toContain(`${call} does not reach the code under test`);
   expect(said).toContain("Test Files  1 failed (1)");
+});
+
+test.each(["parallel", "list"].flatMap((order) => [
+  ["setup-mocks", 'vi.mock("../packages/lib/src/state.ts")', order],
+  ["setup-resets", "vi.resetModules()", order],
+] as const))("%s: the same in a setup file of the project (%s, %s)", { timeout: 60_000 }, async (setup, call, order) => {
+  const said = await run("passes", { EMBER_BUNDLE_SETUP: setup, EMBER_BUNDLE_ORDER: order });
+  expect(said).toContain(`${call} does not reach the code under test`);
+  expect(said).toContain("Test Files  1 failed (1)");
+});
+
+test("a setup file begins when the one in front of it has ended, the first being the build's own, also where `parallel` is asked for", { timeout: 60_000 }, async () => {
+  expect(await run("passes", { EMBER_BUNDLE_SETUP: "setup-slow,setup-after", EMBER_BUNDLE_ORDER: "parallel" })).toContain("Test Files  1 passed (1)");
+});
+
+test("without `isolate`, a refused mock fails its own file, also when the test swallows it, and not the next one", { timeout: 60_000 }, async () => {
+  for (const file of ["mocks", "mocks-last", "mocks-caught"]) {
+    const said = await run(`${file},passes`);
+    expect(said, file).toContain('vi.mock("../packages/lib/src/state.ts") does not reach the code under test');
+    expect(said, file).toContain("Test Files  1 failed | 1 passed (2)");
+    expect(said, file).toMatch(new RegExp(`FAIL .*fails/${file}\\.test\\.ts`));
+  }
 });
 
 test("a run removes its build, and those of runs that were killed, but not another run's", { timeout: 60_000 }, async () => {

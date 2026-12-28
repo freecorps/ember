@@ -80,7 +80,10 @@ export function workerdBundle({ inline, also = [] } = {}) {
     configureVitest({ vitest, project }) {
       if (vitest.config.watch || vitest.config.related || vitest.config.changed) return;
       projects.add(project);
-      project.config.setupFiles.push(SETUP);
+      // Before the project's own, which may mock too. `parallel` promises no order, and what a mock or a reset did before is not seen
+      // afterwards: one after the other is an order that it allows. (Vitest reads it from the root's config, for every project.)
+      project.config.setupFiles.unshift(SETUP);
+      vitest.config.sequence.setupFiles = "list";
       const { onStackTrace } = project.config;
       project.config.onStackTrace = (error, frame) => {
         if (at) Object.assign(frame, at(frame));

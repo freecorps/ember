@@ -62,7 +62,10 @@ test("a spy on a namespace is what the object calls, or it is refused", async ()
 });
 
 test.runIf(inject("bundled"))("a mock that the code would not see is refused, however it is written", async () => {
-  const mocker = (globalThis as unknown as { __vitest_mocker__: { resolveMocks(): Promise<void>; constructor: { pendingIds: unknown[] } } }).__vitest_mocker__;
+  type Mocker = { resolveMocks(): Promise<void>; constructor: { pendingIds: unknown[] } };
+  const mocker = (globalThis as unknown as { __vitest_mocker__: Mocker }).__vitest_mocker__;
+  // Vitest's own: the guard's remembers what it refused, and fails the file.
+  const resolveMocks = () => (Object.getPrototypeOf(mocker) as Mocker).resolveMocks.call(mocker);
   const { doMock, resetModules } = vi;
   const path = "./packages/lib/src/state.ts";
   const mocks: Array<() => unknown> = [
@@ -79,7 +82,7 @@ test.runIf(inject("bundled"))("a mock that the code would not see is refused, ho
   ];
   for (const mock of mocks) {
     mock();
-    await expect(mocker.resolveMocks(), String(mock)).rejects.toThrow("does not reach the code under test");
+    await expect(resolveMocks(), String(mock)).rejects.toThrow("does not reach the code under test");
     mocker.constructor.pendingIds.length = 0;
   }
   const resets = [() => vi.resetModules(), () => vi?.resetModules(), () => vi["resetModules"](), () => vitest.resetModules(), () => resetModules(), () => vi.resetModules.call(vi), () => vi.clearAllMocks().resetModules()];
