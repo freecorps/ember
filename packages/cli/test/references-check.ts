@@ -146,7 +146,7 @@ function nameOf(fn: ts.Node): { of: ts.Node; name: ts.Identifier } | undefined {
 }
 const starts = new WeakMap<ts.SourceFile, Map<number, ts.Node>>();
 /** The innermost node that `pos` is in. */
-function tokenAt(sf: ts.SourceFile, pos: number): ts.Node {
+export function tokenAt(sf: ts.SourceFile, pos: number): ts.Node {
   let at = starts.get(sf);
   if (!at) {
     // (Each file is gone through once: the innermost node that starts at a place is the last one met there.)
@@ -162,7 +162,7 @@ function tokenAt(sf: ts.SourceFile, pos: number): ts.Node {
   return at.get(pos) ?? within(sf, pos);
 }
 /** The same of a place where no node starts: in a text (`o["run"]`). */
-function within(sf: ts.SourceFile, pos: number): ts.Node {
+export function within(sf: ts.SourceFile, pos: number): ts.Node {
   let n: ts.Node = sf;
   for (;;) {
     const next: ts.Node | undefined = ts.forEachChild(n, (c) => (c.getStart(sf) <= pos && pos < c.end ? c : undefined));

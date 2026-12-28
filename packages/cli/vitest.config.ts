@@ -2,8 +2,9 @@ import { configDefaults, defineConfig } from "vitest/config";
 import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
 // Seconds per file, so that the shards of ci.yml stay balanced: those of a whole CI run of 2026-12-28 (its log prints
-// each file's time), each less by what its file gained since, before and after on one machine. Only the proportions count. A file that is not here counts as `weightedShardSequencer`'s
-// default, 1.5 s, and goes wherever there is room: one that takes long has to be added with its time.
+// each file's time), each less by what its file gained since (before and after on one machine). Only the proportions
+// count. A file that is not here counts as `weightedShardSequencer`'s default, 1.5 s, and goes wherever there is room:
+// one that takes long has to be added with its time.
 const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-races-left.test.ts": 138.6,
   "test/migrate-states-registry.test.ts": 101.2,
