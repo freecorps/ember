@@ -68,6 +68,7 @@ fault really shows within it. And do not pause "to settle" right before you begi
 - **Or give the product a clock**: an existing option (`now`, `sleep`, `timeouts`), or `vi.useFakeTimers()` in Node. In workerd fake timers do not move alarms.
   Do not add an option to the public API only for a test.
 - **Leave one test on real time for each wait**, and say in the pull request which. A fault that makes the wait ten times too long must still turn a test red.
+  Moving the alarm hides a product that never armed it: leave one test where it arms it itself, for each place in the code that does.
 - **Tests that have to wait wait side by side**: `describe.concurrent`, when each has a server, a client and a name of its own and none
   replaces a global (#966).
 
