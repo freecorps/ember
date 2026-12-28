@@ -9,6 +9,7 @@ a comment that says more.
 - The models are pure state machines in Node, with CI rows of their own (`test (gidx-model)` runs the one of projections too): `test/directory-model/` (`test:model`), `test/replicated-model/` (`test:model:replicated <job>|all`), `test/gidx-model/` (`test:model:gidx`), `test/projection-model/` (`test:model:projections`). `test/due-model/` runs in the suite.
 - **No upper limit by the wall clock.** Assert the order, a count, or which alarm fired (`scheduledTime`). Where only the length of a wait tells two behaviours apart, count `turns()`; a wait for something that only has to happen takes `SOON` (`test/helpers.ts`).
 - `vitest.workerd-setup.mjs` (root; `workerdTest` in `vitest.shared.mjs`) answers what still reaches an object after a test file ended. Every config with `cloudflareTest` must spread `workerdTest` (testing `test/file-end`).
+- `vitest.workerd-bundle.mjs` (root) builds the sources and their npm dependencies into one file for each run, and `vitest.config.ts` has workerd load it (`workerdBundle`, `bundleRule`). A source that a test imports by a computed path has to be named in `also`; `vi.mock` of a source, `vi.resetModules` and `vi.spyOn` of a namespace fail, since they would not reach the code under test (testing `test/workerd-bundle`).
 
 ## Transactions, and turns that are cut
 

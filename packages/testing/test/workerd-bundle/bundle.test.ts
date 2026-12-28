@@ -6,6 +6,8 @@ import { Counter as Deep } from "./packages/lib/src/counter.ts";
 import { FLAG } from "./packages/lib/src/flag.ts";
 import { bump, count, Counter, later, stateLater } from "./packages/lib/src/index.ts";
 import { ran } from "./packages/lib/src/log.ts";
+import { same as sameA } from "./packages/lib/src/same-a.ts";
+import { same as sameB } from "./packages/lib/src/same-b.ts";
 import * as settings from "./packages/lib/src/settings.ts";
 import * as state from "./packages/lib/src/state.ts";
 import { throws } from "./packages/lib/src/throws.ts";
@@ -50,6 +52,17 @@ test("a spy on a prototype is what the object calls", async () => {
   expect(await COUNTER.getByName("a").add()).toBe(-1);
   spy.mockRestore();
   expect(await COUNTER.getByName("a").add()).toBe(count);
+});
+
+test("a spy on a namespace is what the object calls, or it is refused", async () => {
+  if (inject("bundled")) return expect(() => vi.spyOn(state, "bump")).toThrow('Cannot spy on export "bump"');
+  const spy = vi.spyOn(state, "bump").mockReturnValue(-7);
+  expect(await COUNTER.getByName("a").add()).toBe(-7);
+  spy.mockRestore();
+});
+
+test("two functions of one name in two modules keep it", () => {
+  expect([sameA.name, sameB.name, sameA(), sameB()]).toEqual(["same", "same", "a", "b"]);
 });
 
 test("a flag is on only in the project that defines it", () => {
