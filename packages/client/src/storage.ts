@@ -346,6 +346,7 @@ export interface LocalQueryRequest {
   fn: string;
   args: Record<string, unknown>;
   argsJson: string;
+  /** Who asks (null: signed out, or a token that does not say). What was stored for another user is not for this one. */
   identity: LocalIdentity | null;
 }
 

@@ -322,12 +322,13 @@ describe("resuming from a local run", () => {
     const ana = { subject: "ana" };
     await s.applyPatch(upd("messages:list", { channel: "a" }, list, 5, { epoch: "E", ik: "tag", identity: ana }));
     expect(await s.runQueryLocally(req("messages:list", { channel: "a" }, ana))).toEqual({ value: list, source: "local", version: 5, epoch: "E", ik: "tag" });
-    expect(await s.runQueryLocally(req("messages:list", { channel: "a" }, { subject: "bob" }))).toEqual({ value: list, source: "local" });
     // Another query brings a newer version of one of its rows: the local run is no longer that server value.
     const edited = { ...list[0]!, body: "newer" };
     await s.applyPatch(upd("messages:latest", { channel: "a", n: 1 }, [edited], 6, { epoch: "E", ik: "tag", identity: ana }));
     const r = await s.runQueryLocally(req("messages:list", { channel: "a" }, ana));
     expect(r).toEqual({ value: [edited, ...list.slice(1)], source: "local" });
+    // Another user's run finds none of these rows.
+    expect(await s.runQueryLocally(req("messages:list", { channel: "a" }, { subject: "bob" }))).toEqual({ value: [], source: "local" });
   });
 
   it("a cold record (after a reopen) is compared by its fingerprint: no rows read, and a moved replica is not resumed", async () => {

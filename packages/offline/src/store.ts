@@ -18,6 +18,12 @@
 // together (nothing else in between) are applied in order in memory and committed as one backend transaction per
 // shard. A commit that fails rolls the memory of all of them back (they all reject), as if each had failed alone.
 //
+// One user at a time. A row does not say whose it is, and its content is what its last owner's value held. So a shard
+// holds the values of one signed-in user at most: before a value of another one is stored, and before a query runs for
+// another one, what the first one's values hold there is dropped (`makeWay`, in the write queue, so no order of calls
+// or tabs gets past it). Signed out drops nothing, for the same user may be back; nothing runs over that user's rows
+// meanwhile. Pending mutations are not touched: each has its own identity.
+//
 // Reactive local results. `watchQueryLocally` keeps the read set of each local run (`runLocalQuery`) and re-runs
 // the query when replicated rows change inside it (this store's writes, another tab's through the leader, or a
 // backend's external writer), and re-sends a cached value when the record of its args changes.
@@ -172,6 +178,8 @@ interface Watch {
 }
 
 const DAY = 86_400_000;
+/** A signed-in user's owner key: not signed out, unknown or unsaid. */
+const isUser = (owner: string | undefined): owner is string => owner !== undefined && owner !== ownerKey(null) && owner !== UNKNOWN_OWNER;
 /** Log entries per record before it is rewritten whole. */
 const MAX_LOG = 64;
 const ROW = "$row";
@@ -523,20 +531,34 @@ export class OfflineStore implements StorageAdapter {
   /** Applies a burst of updates in order, then commits once per shard (all of a shard's updates, or none of them). */
   private async applyBurst(items: Pending[]): Promise<void> {
     if (this.burst === items) this.burst = null;
-    try {
-      await this.applyBurstInner(items);
-    } finally {
-      // Whatever the burst staged and did not undo is what storage holds now (or it failed to stage: nothing).
-      this.rows.release();
+    // (Of two users, from two tabs: one after the other, each with the shard to itself.)
+    const parts: Array<{ user: string | undefined; items: Pending[] }> = [];
+    for (const it of items) {
+      const owner = updateOwner(it.u);
+      const user = isUser(owner) ? owner : undefined;
+      const last = parts.at(-1);
+      if (last && (!user || !last.user || last.user === user)) {
+        last.items.push(it);
+        last.user ??= user;
+      } else parts.push({ user, items: [it] });
+    }
+    for (const part of parts) {
+      try {
+        await this.applyBurstInner(part.items, part.user);
+      } finally {
+        // Whatever the burst staged and did not undo is what storage holds now (or it failed to stage: nothing).
+        this.rows.release();
+      }
     }
   }
 
-  private async applyBurstInner(items: Pending[]): Promise<void> {
+  private async applyBurstInner(items: Pending[], user: string | undefined): Promise<void> {
     const txs = new Map<string, { tx: ShardTx; items: Pending[] }>();
     const failed = new Map<string, unknown>();
     for (const shard of new Set(items.map((it) => it.u.shard))) {
       try {
         await this.ensureShard(shard);
+        if (user && items.some((it) => it.u.shard === shard && updateOwner(it.u) === user)) await this.dropOthers(shard, user);
       } catch (e) {
         failed.set(shard, e);
       }
@@ -994,6 +1016,57 @@ export class OfflineStore implements StorageAdapter {
     }
   }
 
+  /** The stored values that hold rows of a shard for a signed-in user other than `me`. (One without rows is only shown to its owner.) */
+  private othersIn(shard: string, me: string): Rec[] {
+    const out: Rec[] = [];
+    for (const r of this.records.values()) if (r.shard === shard && r.ids.length && isUser(r.owner) && r.owner !== me) out.push(r);
+    return out;
+  }
+
+  /**
+   * Drops what values of other users hold in a shard, and with them any value that shares a row with one: that row's
+   * content may be what the other user got.
+   */
+  private async dropOthers(shard: string, me: string): Promise<void> {
+    const others = this.othersIn(shard, me);
+    if (!others.length) return;
+    const ids = new Set(others.flatMap((r) => r.ids));
+    const drop = new Set(others);
+    for (const r of this.records.values()) if (r.shard === shard && r.ids.some((id) => ids.has(id))) drop.add(r);
+    await this.dropRecords([...drop]);
+  }
+
+  /**
+   * Whether a query may run over the rows of `shard` for `me`, once what is not that user's to read is dropped. A drop
+   * that fails throws: nothing runs. Values that do not say whose they are (an opaque token; an older client) are the last
+   * user's who was signed in, as far as the storage knows (`lastUser`); without one, only who is not known either reads them.
+   */
+  private async makeWay(shard: string, me: string): Promise<boolean> {
+    if (!isUser(me)) return !this.othersIn(shard, me).length;
+    await this.dropOthers(shard, me);
+    if (this.lastUser() !== me) await this.dropRecords(this.unnamed().filter((r) => r.shard === shard && r.ids.length));
+    return true;
+  }
+
+  private unnamed(): Rec[] {
+    return [...this.records.values()].filter((r) => r.owner === undefined || r.owner === UNKNOWN_OWNER);
+  }
+
+  /**
+   * The owner key of the user whom values that do not say whose they are count for: the last one signed in here, once
+   * those of the user before were dropped (`setIdentity`). Undefined: nobody that the storage knows of.
+   */
+  private lastUser(): string | undefined {
+    const { identity, lastUser = identity } = this.meta;
+    // (An older version records `identity` only.)
+    if (!lastUser || (identity !== undefined && identity !== lastUser)) return undefined;
+    try {
+      return ownerKey(decodeJson(lastUser) as LocalIdentity);
+    } catch {
+      return undefined;
+    }
+  }
+
   async runQueryLocally(req: LocalQueryRequest): Promise<LocalQueryResult | undefined> {
     // In the write queue, like a watch's re-run: after every write handed over before it, and a run that waits for
     // the backend (async reader) never sees rows of a burst whose commit is still pending (and may fail).
@@ -1007,21 +1080,27 @@ export class OfflineStore implements StorageAdapter {
    */
   private async evaluate(req: LocalQueryRequest, fn: AnyRegisteredFunction | undefined): Promise<{ result: LocalQueryResult | undefined; readSet: ReadSet | null }> {
     await this.ensureShard(req.shard);
+    const me = ownerKey(req.identity);
+    const mayRun = fn !== undefined && (await this.makeWay(req.shard, me));
     const cached = this.records.get(recordKey(req.shard, req.fn, req.argsJson));
     // Only its owner's (an unknown owner is nobody's); one stored before owners were recorded is shown, never resumed.
-    const mine = cached !== undefined && cached.owner !== undefined && cached.owner === ownerKey(req.identity);
+    const mine = cached !== undefined && cached.owner !== undefined && cached.owner === me;
     const resumable = mine && cached.epoch !== undefined && cached.ik !== undefined;
     const fromCache = async (): Promise<{ result: LocalQueryResult | undefined }> => {
       if (!cached) return { result: undefined };
       if (cached.owner !== undefined && !mine) return { result: undefined };
+      const last = this.lastUser();
+      if (cached.owner === undefined && isUser(me) && last !== undefined && last !== me) return { result: undefined };
       try {
         const value = await this.valueOf(cached);
+        // Its rows may have moved to what another user got since: only the value as the server sent it.
+        if (cached.refs && this.othersIn(req.shard, me).length && !(cached.fp !== undefined && hasFingerprint(value, cached.fp))) return { result: undefined };
         return { result: resumable ? { value, source: "cache", version: cached.version, epoch: cached.epoch!, ik: cached.ik! } : { value, source: "cache" } };
       } catch {
         return { result: undefined };
       }
     };
-    if (!fn) return { ...(await fromCache()), readSet: null };
+    if (!fn || !mayRun) return { ...(await fromCache()), readSet: null };
     let local: { value: unknown; readSet: ReadSet };
     try {
       local = await this.runLocal(fn, req);
@@ -1175,14 +1254,34 @@ export class OfflineStore implements StorageAdapter {
   async setIdentity(identity: LocalIdentity | null): Promise<void> {
     await this.enqueue(async () => {
       const v = identity ? encodeJson(identity) : null;
-      // Storage first: a failed write leaves memory as it was.
-      await this.backend.setMeta("identity", v);
-      if (v === null) delete this.meta.identity;
-      else this.meta.identity = v;
+      const same = identity !== null && this.lastUser() === ownerKey(identity);
+      // Who it was so far, before it changes: kept past a sign-out, and past a crash in between.
+      if (this.meta.lastUser === undefined) await this.setMeta("lastUser", this.meta.identity ?? "");
+      await this.setMeta("identity", v);
+      if (v === null) return;
+      if (!same) {
+        // What does not say whose it is was the user's before: only without it does the rest count for this one.
+        for (const shard of [...this.unloaded]) await this.ensureShard(shard);
+        await this.dropRecords(this.unnamed());
+      }
+      await this.setMeta("lastUser", v);
     });
   }
 
-  /** Forget every cached result and replicated row (e.g. on sign-out on a shared device). Pending mutations stay. */
+  private async setMeta(key: string, v: string | null): Promise<void> {
+    if ((this.meta[key] ?? null) === v) return;
+    // Storage first: a failed write leaves memory as it was.
+    await this.backend.setMeta(key, v);
+    if (v === null) delete this.meta[key];
+    else this.meta[key] = v;
+  }
+
+  /**
+   * Forget every cached result and replicated row (e.g. on sign-out on a shared device). Pending mutations stay. Without it,
+   * what a user stored stays on the device until another one signs in and uses the same shard; nobody else is shown it.
+   * An app that starts before its token source has answered, or offline, runs local queries as the last user who was
+   * signed in and did not sign out.
+   */
   async clear(): Promise<void> {
     await this.enqueue(async () => {
       // Every shard, read or not yet.

@@ -1,0 +1,437 @@
+// One storage, more than one person: what a user stored is there for that user, and for nobody else (store.ts, "One user
+// at a time"), whoever signs in or out, in whichever tab, and whatever fails in between.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EmberClient, stableStringify, unsafeRef, type EmberClientOptions, type LocalIdentity, type QuerySnapshot, type QueryUpdate, type StorageAdapter } from "@freecorps/ember-client";
+import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
+import { query, v } from "@freecorps/ember-server";
+import type { OfflineBackend } from "../src/backend.ts";
+import { expoSqliteStorage } from "../src/expo-sqlite.ts";
+import type { OfflineStore } from "../src/index.ts";
+import { RemoteStorage, serveStorage, type Endpoint } from "../src/remote.ts";
+import { engineServer, messages, offlineQueries, schema } from "./app.ts";
+import { backend, BACKENDS, NodeExpoDatabase } from "./backends.ts";
+
+const SHARD = "org:acme";
+const jwt = (sub: string, more: Record<string, unknown> = {}) => `x.${Buffer.from(JSON.stringify({ sub, exp: 4_000_000_000, ...more })).toString("base64url")}.y`;
+const subjectOf = (token: string) => (token.startsWith("x.") ? (JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as { sub: string }).sub : token.split("-")[1]!);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** `list` whose handler takes the reader into account, and one that asks for a signed-in user: what apps do. */
+const queries = {
+  messages: {
+    ...offlineQueries.messages,
+    mine: query({ args: { channel: v.string() }, handler: (ctx: any, { channel }: { channel: string }) => (messages.list as any).handler(ctx, { channel }).filter((d: any) => d.author === ctx.auth.getUserIdentity()?.subject) }),
+    signedIn: query({ args: { channel: v.string() }, handler: (ctx: any, { channel }: { channel: string }) => {
+      if (!ctx.auth.getUserIdentity()) throw new Error("sign in");
+      return (messages.list as any).handler(ctx, { channel });
+    } }),
+  },
+};
+const ana = { subject: "ana" };
+const bob = { subject: "bob" };
+const A = { channel: "a" };
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+/** Only "ana" has messages: anyone else gets none, or (`deny`) is refused. */
+function server(deny = false) {
+  const e = engineServer();
+  for (const body of ["ana's 1", "ana's 2"]) e.m("messages:send", { channel: "a", body });
+  const rows = (e.q("messages:list", A) as Record<string, unknown>[]).map((d) => ({ ...d, author: "ana" }));
+  const answer = (f: (ana: boolean) => unknown) => (_db: unknown, _args: unknown, ctx: { identity: { subject: string } | null }) => {
+    const is = ctx.identity?.subject === "ana";
+    if (deny && !is) throw new FakeFunctionError("forbidden", "not yours");
+    return f(is);
+  };
+  const list = answer((is) => (is ? rows : []));
+  return new FakeEmberServer({
+    ident: true,
+    verify: (t) => ({ subject: subjectOf(t) }),
+    queries: { "messages:list": list, "messages:mine": list, "messages:signedIn": list, "messages:latest": list, "messages:search": answer((is) => (is ? rows.map((d) => (d as any).body) : [])), "messages:count": answer((is) => (is ? 2 : 0)) },
+    mutations: {},
+  });
+}
+type Who = string | null | undefined;
+function client(srv: FakeEmberServer, storage: StorageAdapter, who: Who, online = true, more: Partial<EmberClientOptions> = {}) {
+  const c = new EmberClient({
+    url: "https://ember.test",
+    WebSocket: srv.WebSocket,
+    fetch: srv.fetch,
+    connectivity: { isOnline: () => online, subscribe: () => () => {} },
+    defaultShard: SHARD,
+    heartbeat: false,
+    httpFirst: false,
+    storage,
+    onError: () => {},
+    ...(who ? { auth: async () => (who.includes("-") ? who : jwt(who)) } : {}),
+    ...more,
+  });
+  cleanups.push(() => c.close());
+  if (online) onlineClients.add(c);
+  return c;
+}
+const onlineClients = new WeakSet<EmberClient>();
+const text = (s: QuerySnapshot) => (s.status !== "success" ? s.status : `${s.source ?? "server"}: ${Array.isArray(s.value) ? (s.value as any[]).map((d) => d.body ?? d).join(", ") : String(s.value)}`);
+/** All that a subscription showed: online up to the server's answer, else until the storage had its say. */
+async function seen(c: EmberClient, fn: string, args: Record<string, unknown> = A): Promise<string[]> {
+  const out: string[] = [];
+  const off = c.subscribe(unsafeRef(`messages:${fn}`), args, {}, (s) => out.push(text(s)));
+  await c.ready();
+  if (onlineClients.has(c)) await vi.waitFor(() => expect(out.some((s) => s.startsWith("server: ") || s === "error")).toBe(true), { timeout: 5_000, interval: 1 });
+  // (The token is asked for, the local run is queued, and its result is told: a turn each at most.)
+  for (let i = 0; i < 4; i++) {
+    await sleep(0);
+    await c.flushStorage();
+  }
+  off();
+  return out;
+}
+const READS: Array<[string, Record<string, unknown>]> = [["list", A], ["mine", A], ["signedIn", A], ["latest", { channel: "a", n: 5 }], ["search", { q: "ana" }], ["count", {}]];
+async function all(c: EmberClient) {
+  const out: string[] = [];
+  for (const [fn, args] of READS) out.push(...(await seen(c, fn, args)));
+  return out;
+}
+const HERS = "ana's 1, ana's 2";
+const nothingOfHers = (shown: string[]) => expect(shown.filter((s) => s.includes("ana's") || s === "cache: 2" || s === "local: 2")).toEqual([]);
+const finish = async (c: EmberClient) => {
+  await c.flushStorage();
+  c.close();
+  await sleep(5);
+};
+
+const upd = (fn: string, value: unknown, more: Partial<QueryUpdate> & { args?: Record<string, unknown> } = {}): QueryUpdate => {
+  const args = more.args ?? A;
+  return { shard: SHARD, fn: `messages:${fn}`, value, version: 1, epoch: "E", ...more, args, argsJson: stableStringify(args) };
+};
+const req = (fn: string, identity: LocalIdentity | null, args: Record<string, unknown> = A) => ({ shard: SHARD, fn: `messages:${fn}`, args, argsJson: stableStringify(args), identity });
+const row = (i: number, body: string, more: Record<string, unknown> = {}) => ({ _id: `messages_01HZY3Q8W5ABCDEFGHJKMNPQ${String(i).padStart(2, "0")}`, _creationTime: i, channel: "a", body, ...more });
+const local = async (s: OfflineStore, fn: string, who: LocalIdentity | null, args: Record<string, unknown> = A) => {
+  const r = await s.runQueryLocally(req(fn, who, args));
+  return r && (Array.isArray(r.value) ? (r.value as any[]).map((d) => d.body ?? d) : r.value);
+};
+const io = (s: OfflineStore) => (s as unknown as { backend: OfflineBackend }).backend;
+
+describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
+  const storage = (more: object = {}) => {
+    const b = backend(kind);
+    cleanups.push(b.cleanup);
+    return () => {
+      const s = b.make({ schema, queries, ...more });
+      cleanups.push(() => s.close().catch(() => undefined));
+      return s;
+    };
+  };
+  /** Ana was here, online, and her tab is closed. */
+  const anaWasHere = async (srv = server()) => {
+    const make = storage();
+    const c = client(srv, make(), "ana");
+    await all(c);
+    await finish(c);
+    return { srv, make };
+  };
+
+  it("another user signs in, in the same session: none of it is shown, online or where the server refuses", async () => {
+    for (const deny of [false, true]) {
+      const srv = server(deny);
+      const c = client(srv, storage()(), "ana");
+      expect(await seen(c, "list")).toContain(`server: ${HERS}`);
+      await all(c);
+      c.setAuth(async () => jwt("bob"));
+      const shown = await all(c);
+      nothingOfHers(shown);
+      expect(shown.at(-1)).toBe(deny ? "error" : "server: 0");
+      await finish(c);
+    }
+  });
+
+  it("another user signed in, and starts again without a network: none of it is shown", async () => {
+    const { srv, make } = await anaWasHere();
+    const c = client(srv, make(), "bob");
+    // (Something else than what she looked at.)
+    await seen(c, "list", { channel: "b" });
+    await finish(c);
+    const again = client(srv, make(), "bob", false);
+    nothingOfHers(await all(again));
+  });
+
+  it("signed out: nothing is shown, and all of it when the same user is back, without a network too", async () => {
+    const { srv, make } = await anaWasHere();
+    const c = client(srv, make(), "ana", false);
+    expect(await seen(c, "list")).toEqual([`local: ${HERS}`]);
+    c.setAuth(undefined);
+    nothingOfHers(await all(c));
+    await finish(c);
+    const nobody = client(srv, make(), null, false);
+    nothingOfHers(await all(nobody));
+    nobody.setAuth(async () => jwt("ana"));
+    expect(await seen(nobody, "list")).toContain(`local: ${HERS}`);
+    expect(await seen(nobody, "mine")).toContain(`local: ${HERS}`);
+    expect(await seen(nobody, "count", {})).toContain("cache: 2");
+  });
+
+  it("signed out before the storage was read: this session and the next one know", async () => {
+    const { srv, make } = await anaWasHere();
+    const c = client(srv, make(), "ana", false);
+    c.setAuth(undefined);
+    nothingOfHers(await all(c));
+    await finish(c);
+    const s = make();
+    expect(await s.load()).toEqual({ identity: null });
+    await s.close();
+    nothingOfHers(await all(client(srv, make(), null, false)));
+  });
+
+  it("the same user with a new token, other claims, or after a restart: all of it stays", async () => {
+    const { srv, make } = await anaWasHere();
+    const store = make();
+    const c = client(srv, store, "ana", false);
+    expect(await seen(c, "list")).toEqual([`local: ${HERS}`]);
+    c.setAuth(async () => jwt("ana", { jti: "2", org: "other", role: "admin" }));
+    expect(await seen(c, "list")).toContain(`local: ${HERS}`);
+    expect(await seen(c, "mine")).toContain(`local: ${HERS}`);
+    expect(await seen(c, "count", {})).toContain("cache: 2");
+    await finish(c);
+    expect(await seen(client(srv, make(), "ana", false), "list")).toEqual([`local: ${HERS}`]);
+  });
+
+  it("a token that does not say who the user is: offline as before", async () => {
+    const srv = server();
+    const make = storage();
+    const c = client(srv, make(), "opaque-ana");
+    await seen(c, "list");
+    await finish(c);
+    for (const token of ["opaque-ana", "refreshed-ana"]) {
+      const again = client(srv, make(), token, false);
+      expect(await seen(again, "list")).toEqual([`local: ${HERS}`]);
+      await finish(again);
+    }
+    // Who signs in with one that does say it does not get it.
+    const known = client(srv, make(), "bob");
+    await seen(known, "list", { channel: "b" });
+    nothingOfHers(await all(known));
+    await finish(known);
+    nothingOfHers(await all(client(srv, make(), "bob", false)));
+  });
+
+  it("what is not hers to read is gone from the disk before the next user's query runs; if it cannot go, nothing runs", async () => {
+    const make = storage();
+    const s = make();
+    await s.load();
+    await s.applyPatch(upd("list", [row(1, "ana's")], { identity: ana }));
+    const be = io(s);
+    const commit = be.commit.bind(be);
+    be.commit = () => {
+      throw new Error("disk full");
+    };
+    await expect(s.runQueryLocally(req("list", bob))).rejects.toThrow("disk full");
+    const got: unknown[] = [];
+    const errors: string[] = [];
+    const off = s.watchQueryLocally(req("list", bob), (r) => got.push(r), (e) => errors.push(e.message));
+    await s.flush();
+    expect([got, errors]).toEqual([[], ["disk full"]]);
+    off();
+    // Nor is his value stored beside hers.
+    await expect(s.applyPatch(upd("latest", [row(2, "bob's")], { args: { channel: "a", n: 5 }, identity: bob }))).rejects.toThrow("disk full");
+    expect(await local(s, "list", ana)).toEqual(["ana's"]);
+    // It went, and the tab with it, before his query ran.
+    be.commit = async (shard, c) => {
+      await commit(shard, c);
+      throw new Error("the page is gone");
+    };
+    await expect(s.runQueryLocally(req("list", bob))).rejects.toThrow("the page is gone");
+    await s.close();
+    const s2 = make();
+    await s2.load();
+    expect(await local(s2, "list", bob)).toEqual([]);
+    expect(await local(s2, "list", ana)).toEqual([]);
+  });
+
+  it("two people's values handed over together: each has the shard alone", async () => {
+    const s = storage()();
+    await s.load();
+    await s.applyPatch(upd("count", 2, { args: {}, identity: ana }));
+    await Promise.all([
+      s.applyPatch(upd("list", [row(1, "ana's"), row(2, "shared", { author: "ana" })], { identity: ana })),
+      s.applyPatch(upd("latest", [row(2, "shared"), row(3, "bob's")], { args: { channel: "a", n: 5 }, identity: bob })),
+      s.applyPatch(upd("list", [row(4, "bob's other")], { args: { channel: "b" }, identity: bob })),
+    ]);
+    const mine = (await s.runQueryLocally(req("list", bob)))!.value as any[];
+    expect(mine.map((d) => [d.body, d.author])).toEqual([["shared", undefined], ["bob's", undefined], ["bob's other", undefined]]);
+    expect(await local(s, "list", ana)).toEqual([]);
+    // A value that holds no rows is only ever shown to its owner: it stays.
+    expect([await local(s, "count", ana, {}), await local(s, "count", bob, {})]).toEqual([2, undefined]);
+  });
+
+  it("what a visitor stored stays when a user signs in, but for rows that hold what that user got", async () => {
+    const make = storage();
+    let s = make();
+    await s.load();
+    await s.applyPatch(upd("list", [row(1, "public"), row(2, "page")], { identity: null }));
+    await s.applyPatch(upd("latest", [row(3, "also public")], { args: { channel: "a", n: 1 }, identity: null }));
+    await s.setIdentity(ana);
+    expect(await local(s, "list", ana)).toEqual(["public", "page", "also public"]);
+    // She gets more of the second row than a visitor does.
+    await s.applyPatch(upd("latest", [row(2, "page, with her note")], { args: { channel: "a", n: 9 }, identity: ana }));
+    await s.setIdentity(null);
+    // Not run over her rows, and the stored value only as the server sent it to a visitor.
+    expect(await local(s, "list", null)).toEqual(["public", "page"]);
+    await s.close();
+    s = make();
+    await s.load();
+    expect(await local(s, "list", null)).toBeUndefined();
+    expect(await local(s, "latest", null, { channel: "a", n: 1 })).toEqual(["also public"]);
+    await s.setIdentity(bob);
+    expect(await local(s, "list", bob)).toEqual(["also public"]);
+    await s.setIdentity(null);
+    expect(await local(s, "list", null)).toEqual(["also public"]);
+  });
+
+  it("a value that does not say whose it is belongs to the user who was signed in, and drops nothing", async () => {
+    const make = storage();
+    const s = make();
+    await s.load();
+    await s.setIdentity(ana);
+    await s.applyPatch(upd("list", [row(1, "ana's")], { identity: ana }));
+    // (From a server render; from a client before owners.)
+    await s.applyPatch(upd("latest", [row(2, "rendered")], { args: { channel: "a", n: 1 }, ownerUnknown: true }));
+    await s.applyPatch(upd("latest", [row(3, "older")], { args: { channel: "a", n: 2 } }));
+    await s.applyPatch(upd("count", 3, { args: {} }));
+    await s.applyPatch(upd("list", [row(4, "elsewhere")], { shard: "org:other" }));
+    expect(await local(s, "list", ana)).toEqual(["ana's", "rendered", "older"]);
+    await s.setIdentity(null);
+    await s.setIdentity(ana);
+    expect(await local(s, "list", ana)).toEqual(["ana's", "rendered", "older"]);
+    await s.close();
+    const s2 = make();
+    await s2.load();
+    // Asked before the storage is told who it is, and after.
+    expect(await local(s2, "count", bob, {})).toBeUndefined();
+    expect(await local(s2, "list", bob)).toEqual([]);
+    await s2.setIdentity(bob);
+    expect(await local(s2, "count", bob, {})).toBeUndefined();
+    expect((await s2.runQueryLocally({ ...req("list", bob), shard: "org:other" }))!.value).toEqual([]);
+  });
+
+  it("who signed in is stored also when what the user before left cannot be dropped", async () => {
+    const make = storage();
+    const s = make();
+    await s.load();
+    await s.setIdentity(ana);
+    await s.applyPatch(upd("latest", [row(3, "older")], { args: { channel: "a", n: 2 } }));
+    const be = io(s);
+    const commit = be.commit.bind(be);
+    be.commit = () => {
+      throw new Error("disk full");
+    };
+    await expect(s.setIdentity(bob)).rejects.toThrow("disk full");
+    be.commit = commit;
+    await s.close();
+    const s2 = make();
+    expect(await s2.load()).toEqual({ identity: bob });
+    expect(await local(s2, "list", bob)).toEqual([]);
+  });
+
+  it("two tabs, two people, one leader: open watches run again as their own user, and no message carries a row to the other", async () => {
+    const store = storage()();
+    await store.load();
+    const ends = new Set<{ id: string; got: any[]; fire(m: unknown): void }>();
+    const bus = (id: string): Endpoint & { got: any[] } => {
+      const ls = new Set<(e: { data: unknown }) => void>();
+      const me = { id, got: [] as any[], fire: (data: unknown) => ls.forEach((l) => l({ data })) };
+      ends.add(me);
+      return Object.assign(me, {
+        postMessage: (m: unknown) => {
+          const data = structuredClone(m);
+          for (const e of ends) if (e !== me) queueMicrotask(() => (e.got.push(data), e.fire(data)));
+        },
+        addEventListener: (_: "message", l: (e: { data: unknown }) => void) => void ls.add(l),
+        removeEventListener: (_: "message", l: (e: { data: unknown }) => void) => void ls.delete(l),
+      });
+    };
+    const served = serveStorage(store, bus("leader"), { address: "leader" });
+    cleanups.push(() => served.stop());
+    const tab = async (id: string) => {
+      const end = bus(id);
+      const t = new RemoteStorage(end, { id, to: "leader" });
+      cleanups.push(() => t.close());
+      await t.load();
+      return { t, end };
+    };
+    const [a, b] = [await tab("tab-ana"), await tab("tab-bob")];
+    const showed = { ana: [] as unknown[], bob: [] as unknown[] };
+    const watch = (t: RemoteStorage, who: LocalIdentity, out: unknown[]) => cleanups.push(t.watchQueryLocally(req("list", who), (r) => out.push(r && (r.value as any[]).map((d) => d.body))));
+    await a.t.applyPatch(upd("latest", [row(1, "ana's")], { args: { channel: "a", n: 5 }, identity: ana }));
+    watch(a.t, ana, showed.ana);
+    await a.t.flush();
+    expect(showed.ana).toEqual([["ana's"]]);
+    watch(b.t, bob, showed.bob);
+    await b.t.flush();
+    await b.t.applyPatch(upd("latest", [row(2, "bob's")], { args: { channel: "a", n: 5 }, identity: bob }));
+    await b.t.flush();
+    await sleep(10);
+    expect(showed.bob[0]).toEqual([]);
+    // (Her watch runs over a shard of his now: nothing of hers is left, and what is his goes before it runs.)
+    expect(showed.ana.flat().includes("bob's")).toBe(false);
+    expect(showed.bob.flat().includes("ana's")).toBe(false);
+    const to = (id: string, got: any[]) => got.flatMap((m) => (m.k === "batch" ? m.m : [m])).filter((m) => m.to === undefined || m.to === id);
+    // (Each one's own calls go to the leader, over the channel that every tab hears: `k: "req"`.)
+    const answers = (id: string, end: { got: any[] }) => JSON.stringify(to(id, end.got).filter((m) => m.k !== "req"));
+    expect(answers("tab-bob", b.end)).not.toContain("ana's");
+    expect(answers("tab-ana", a.end)).not.toContain("bob's");
+  });
+});
+
+describe("a store that 0.12.2 wrote (expo-sqlite)", () => {
+  // test/fixtures/store-0.12.2.json: the database files (gzip, base64) of an app with this schema, made with the code of
+  // that version. "ana": she was online, then queued a message without a network. "anaThenBob": and then he signed in online.
+  const files = JSON.parse(readFileSync(new URL("./fixtures/store-0.12.2.json", import.meta.url), "utf8")) as Record<"ana" | "anaThenBob", Record<string, string>>;
+  const device = (of: keyof typeof files) => {
+    const dir = mkdtempSync(join(tmpdir(), "ember-0122-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    for (const [name, data] of Object.entries(files[of])) writeFileSync(join(dir, name), gunzipSync(Buffer.from(data, "base64")));
+    return () => {
+      const s = expoSqliteStorage({ schema, queries: offlineQueries, name: "app", openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)) });
+      cleanups.push(() => s.close().catch(() => undefined));
+      return s;
+    };
+  };
+  const ANAS = "local: ana's 0, ana's 1, ana's 2";
+
+  it("after the update the signed-in user has all of it, from a cold start without a network, before and after the token is known", async () => {
+    const make = device("ana");
+    for (const auth of [async () => jwt("ana"), async () => Promise.reject(new Error("no network")), undefined]) {
+      const c = client(server(), make(), null, false, auth ? { auth } : {});
+      expect(await seen(c, "list")).toEqual([ANAS]);
+      expect(await seen(c, "count", {})).toEqual(["cache: 4"]);
+      expect((await io((c as any).offline as OfflineStore).loadPending()).map((p) => [p.args.body, p.identity])).toEqual([["queued", ana]]);
+      await finish(c);
+    }
+  });
+
+  it("the app clears at sign-out, and another user signs in: as before", async () => {
+    const make = device("ana");
+    const store = make();
+    const c = client(server(), store, "ana");
+    await seen(c, "list", { channel: "b" });
+    c.setAuth(undefined);
+    await store.clear();
+    c.setAuth(async () => jwt("bob"));
+    nothingOfHers(await all(c));
+    await finish(c);
+    nothingOfHers(await all(client(server(), make(), "bob", false)));
+  });
+
+  it("two people had used it, and nothing was cleared: who is signed in reads their own", async () => {
+    const make = device("anaThenBob");
+    const c = client(server(), make(), "bob", false);
+    expect(await seen(c, "list")).toEqual(["local: "]);
+    expect(await seen(c, "list", { channel: "b" })).toEqual(["local: bob's"]);
+  });
+});

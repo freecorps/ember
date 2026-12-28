@@ -78,10 +78,10 @@ describe("tabs: one leader writes, followers go through it", () => {
     const srv = engineServer();
     srv.m("messages:send", { channel: "a", body: "from b" });
     await b.t.load();
+    await b.t.setIdentity({ subject: "ada" });
     await b.t.applyPatch(upd("messages:list", { channel: "a" }, srv.q("messages:list", { channel: "a" })));
     await b.t.persistPending.setClientId("shared-client");
     await b.t.persistPending.put({ mid: "m1", shard: SHARD, fn: "messages:send", args: { big: 2n ** 62n, bytes: new Uint8Array([1, 2]) }, createdAt: 1 });
-    await b.t.setIdentity({ subject: "ada" });
     // the leader sees all of it; so does the follower, through the leader
     expect(bodies((await a.t.runQueryLocally(req("messages:list", { channel: "a" })))!.value)).toEqual(["from b"]);
     expect((await b.t.runQueryLocally(req("messages:search", { q: "from" })))!.value).toEqual(["from b"]);

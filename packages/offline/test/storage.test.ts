@@ -103,9 +103,9 @@ describe.each(BACKENDS)("offline storage: %s", (kind) => {
     await s.applyPatch(at("messages:list", { channel: "a" }, structuredClone(v2)));
     await s.applyPatch(at("messages:count", {}, 7));
     expect(io.commits).toBe(3);
-    // Another identity at the same version is its own value.
+    // Another identity at the same version is its own value (and the rows of the user before go first).
     await s.applyPatch(at("messages:list", { channel: "a" }, [], 4, { subject: "bob" }));
-    expect(io.commits).toBe(4);
+    expect(io.commits).toBe(5);
     expect(await local(s, "messages:list", { channel: "a" }, { subject: "bob" })).toEqual([]);
     await s.applyPatch(at("messages:list", { channel: "a" }, structuredClone(v2)));
     await s.applyPatch(at("messages:count", {}, 7));
