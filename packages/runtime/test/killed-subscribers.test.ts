@@ -422,6 +422,21 @@ describe("the marker", () => {
     expect(out).toEqual({ older: 10, own: 0, ran: 20 });
   });
 
+  it("is for a profile row that was due before this instance started, with no session event there", async () => {
+    const shard = "org:kill-older-profile";
+    const rows = (from: number) => Array.from({ length: 5 }, (_, n) => profile(from + n, `p${from + n}`)) as never;
+    const out = await held(shard, [], async (i, s) => {
+      const deliver = (from: number) => (i as unknown as Shard).authInbox(shard, 0, rows(from), lineage("killers:sync"));
+      await deliver(1);
+      (i as unknown as { startedAt: number }).startedAt = Date.now() + 1; // as if they had come to the instance before
+      const older = await marking(i, () => i.authEventsTurn(false));
+      (i as unknown as { startedAt: number }).startedAt = Date.now();
+      await deliver(6);
+      return { older, own: await marking(i, () => i.authEventsTurn(false)), ran: ran(s) };
+    });
+    expect(out).toEqual({ older: 5, own: 0, ran: 10 });
+  });
+
   it("charges only the entry it names, and only while that is still there", async () => {
     const shard = "org:kill-charge";
     const out = await held(shard, [event(1, "u"), event(2, "w")], async (i, s) => {
