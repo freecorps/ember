@@ -30,6 +30,7 @@
     "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "esbuild": "0.28.2",
     "knip": "^6.49.0",
+    "rolldown": "1.6.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12"
   },

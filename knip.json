@@ -28,7 +28,8 @@
       "entry": [
         "scripts/bench-group-memory.ts",
         "scripts/bench-hot-path.ts",
-        "vitest.shared.mjs"
+        "vitest.shared.mjs",
+        "vitest.workerd-bundle.mjs"
       ]
     },
     "packages/*": {
