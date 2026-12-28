@@ -84,7 +84,12 @@ describe("the CLI as it is published: its launcher and its one file", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "package.json"), '{ "type": "module" }');
     cpSync(resolve(import.meta.dirname, "../bin"), join(dir, "bin"), { recursive: true });
-    await esbuild.build(cliBundle(join(dir, "dist/index.js")));
+    const file = join(dir, "dist/index.js");
+    await esbuild.build(cliBundle(file));
+    // Its one difference from the published file: codegen reads the sources of Ember's packages, which have no dist/ before a build.
+    const [before, after, ...more] = readFileSync(file, "utf8").split("FROM_SOURCE ? [SOURCE_CONDITION] : []");
+    if (after === undefined || more.length) throw new Error("SOURCE_CONDITIONS (src/source.ts) is not once in the bundle as it is looked for here");
+    writeFileSync(file, `${before}[SOURCE_CONDITION]${after}`);
     // Says at the end which of the packages below the process has loaded.
     writeFileSync(
       join(dir, "loads.mjs"),
