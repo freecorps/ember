@@ -4,13 +4,8 @@
 // of `test` each file has anew, and one that leaves something of the process changed fails here.
 import ts from "typescript";
 import { afterAll, expect, vi } from "vitest";
-import { parsed } from "../src/shared-sources.ts";
 
 vi.resetModules();
-// (What a file has parsed is the next one's too, while it is the same on disk (test/shared-sources.test.ts): not its own apps' packages, which are gone.)
-afterAll(() => {
-  for (const key of parsed.keys()) if (key.includes("/packages/cli/.tmp/")) parsed.delete(key);
-});
 
 /** What appears on the global object with no test's doing: Node's own `fetch`, and what copies of Ember's packages share. */
 const SHARED_BY_ALL = /^globalThis\.Symbol\((undici\.globalDispatcher\.\d|ember\.(syncRun|moduleEnv|cli\.authTodos))\)$/;

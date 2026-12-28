@@ -160,9 +160,18 @@ const NATIVE = {
   setupFiles: ["./test/native-sources.ts"],
   server: { deps: { external: [/\/packages\/[\w-]+\/src\/.*\.ts$/, /\/packages\/cli\/test\/(references-check|convex-sim|transpiled)\.ts$/] } },
 };
+/** "" for one that this CI job may not read (scripts/ci-passes.mjs `lock`): it runs in another job. */
+function textOf(file: string): string {
+  try {
+    return readFileSync(new URL(file, import.meta.url), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EACCES") return "";
+    throw e;
+  }
+}
 const tests = readdirSync(new URL("./test/", import.meta.url), { recursive: true, encoding: "utf8" })
   .filter((f) => f.endsWith(".test.ts") && !f.startsWith("fixtures"))
-  .map((f) => ({ name: f, file: `test/${f}`, text: readFileSync(new URL(`./test/${f}`, import.meta.url), "utf8") }));
+  .map((f) => ({ name: f, file: `test/${f}`, text: textOf(`./test/${f}`) }));
 /** Only the module runner can put another module in the place of one. */
 const MOCKS = /\bvi\.(mock|doMock|hoisted|importActual|importMock|resetModules)\b/;
 /** What a file does to its process: it runs in one of its own. (One that leaves something else changed fails: test/shared-process.ts.) */
@@ -173,6 +182,9 @@ const mocking = tests.filter((t) => MOCKS.test(t.text)).map((t) => t.file);
 /** The files of the codemod and codegen that can share a process: most of a small one's time is the load of TypeScript and of the declarations. */
 const shared = tests.filter((t) => /^(migrate|codegen)\b/.test(t.name) && !mocking.includes(t.file) && !LEAVE_SOMETHING.includes(t.name) && !OWN_PROCESS.test(t.text)).map((t) => t.file);
 
+/** `--exclude` of the command line (`test:cli`, `test:codemod`): Vitest applies it to a config without projects, and says nothing of these. */
+const exclude = [...configDefaults.exclude, "test/fixtures/**", ...process.argv.flatMap((a, i, all) => (a === "--exclude" ? all.slice(i + 1, i + 2) : a.startsWith("--exclude=") ? [a.slice("--exclude=".length)] : []))];
+
 export default defineConfig({
   // Bounded to 2 workers: heavy files run TS programs, esbuild, and workerd. (Not in the projects, where `--maxWorkers` would not change it.)
   test: {
@@ -180,10 +192,10 @@ export default defineConfig({
     maxWorkers: 2,
     sequence: { sequencer: weightedShardSequencer(CLI_WEIGHTS, 2) },
     projects: [
-      { ...sourceResolve, test: { ...OPTIONS, name: "mocks", include: mocking } },
+      { ...sourceResolve, test: { ...OPTIONS, name: "mocks", include: mocking, exclude } },
       // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
-      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "cli", exclude: [...configDefaults.exclude, "test/fixtures/**", ...mocking, ...shared] } },
-      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "codemod", include: shared, isolate: false, setupFiles: [...NATIVE.setupFiles, "./test/shared-process.ts"] } },
+      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "cli", exclude: [...exclude, ...mocking, ...shared] } },
+      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "codemod", include: shared, exclude, isolate: false, setupFiles: [...NATIVE.setupFiles, "./test/shared-process.ts"] } },
     ],
   },
 });

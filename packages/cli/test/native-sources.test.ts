@@ -18,7 +18,7 @@ it("the packages are their sources, not a build of them that happens to be there
 });
 
 it("a module that a test imports is the one that the sources import: there is no second copy of its state", () => {
-  expect((require("../src/shared-sources.ts") as typeof sources).parsed).toBe(sources.parsed);
+  expect((require("../src/shared-sources.ts") as typeof sources).shareDeclarations).toBe(sources.shareDeclarations);
   expect((require("@freecorps/ember-server") as typeof server).AppError).toBe(server.AppError);
 });
 
