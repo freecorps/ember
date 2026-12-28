@@ -138,6 +138,21 @@ describe("the CLI as it is published: its launcher and its one file", () => {
     }
   }, 60_000);
 
+  it("codegen loads TypeScript before the app's code, which may change what TypeScript looks at when it loads", async () => {
+    const project = sampleProject("startup-process");
+    try {
+      const messages = join(project.dir, "messages.ts");
+      writeFileSync(messages, `import "./browser";\n${readFileSync(messages, "utf8")}`);
+      writeFileSync(join(project.dir, "browser.ts"), "const { process } = globalThis as unknown as { process: { browser?: boolean; nextTick?: unknown } };\nprocess.browser = true;\ndelete process.nextTick;\n");
+      for (const args of [["codegen"], ["codegen", "--check"]]) {
+        const r = await ember(args, tmp("process"), { cwd: project.root });
+        expect([r.code, r.err], args.join(" ")).toEqual([0, ""]);
+      }
+    } finally {
+      cleanup(project);
+    }
+  }, 60_000);
+
   it("a TypeScript that does not load stops only the commands that use it, which name its file", async () => {
     const at = join(dir, "node_modules/typescript");
     mkdirSync(join(at, "lib"), { recursive: true });
@@ -151,6 +166,7 @@ describe("the CLI as it is published: its launcher and its one file", () => {
       rmSync(join(at, "lib"), { recursive: true });
       const none = await ember(["codegen"], tmp("broken-codegen"), { cwd: project.root });
       expect([none.code, none.err]).toEqual([1, expect.stringContaining("Cannot find package")]); // Node's own words
+      expect([project.generatedDir, project.stateDir].map((d) => existsSync(d))).toEqual([false, false]); // and nothing is written
     } finally {
       rmSync(at, { recursive: true, force: true });
       cleanup(project);

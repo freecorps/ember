@@ -181,6 +181,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const out = project.generatedDir;
   const files = discover(project.dir);
   if (!files.schema) throw new Error(`${project.dir}/schema.ts is missing (it must \`export default defineSchema(...)\`)`);
+  // TypeScript, which is not loaded when the CLI starts: before the app's code runs, which may change what it looks at as it
+  // loads (`process.browser = true`), and before anything is written, if it is not there.
+  const oracle = opts.oracle ?? new (await import("./returnTypes.ts")).TypeOracle();
   const warnings: string[] = [];
   const errors: string[] = [];
   const generated = new Map<string, string>();
@@ -224,8 +227,6 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const joined = [...(auth?.mode === "local" && auth.replicas?.length ? ["ReplicaDataModel"] : []), ...(projectionTablesOf(manifest).length ? ["ProjectionDataModel"] : [])];
   if (joined.length) generated.set("server.d.ts", serverDts(!!files.appConfig, joined));
   // The identity's claims, from ember/auth.config.ts (its own program: Better Auth's types stay out of the modules').
-  // (TypeScript is loaded here and not when the CLI starts: most commands have no use for it.)
-  const oracle = opts.oracle ?? new (await import("./returnTypes.ts")).TypeOracle();
   let claims: string | null = null;
   if (auth?.mode === "local" && files.authConfig) {
     const r = oracle.claims({ authConfig: files.authConfig, generatedDir: out, projectDir: project.dir, cacheFile: join(project.stateDir, "codegen", "claims.json") });
