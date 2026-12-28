@@ -28,8 +28,12 @@ describe("ci-changes", () => {
   test("what only the tests of a package need does not reach the packages that depend on it", () => {
     // runtime has rate-limit in its devDependencies, and auth depends on runtime.
     const r = detectChanges(["packages/rate-limit/src/index.ts"], workspaces);
-    expect(r).toMatchObject({ test_runtime: true, test_cli: true, test_auth: false, test_e2ee: false, test_browser: false, types: true, pack: true });
+    expect(r).toMatchObject({ test_runtime: true, test_cli: true, test_auth: false, test_e2ee: false, browser_packages: "@freecorps/ember-example-tanstack-start", types: true, pack: true });
     expect(r.affected).toEqual(["@freecorps/ember-analytics", "@freecorps/ember-email", "@freecorps/ember-example-e2ee", "@freecorps/ember-example-email-lite", "@freecorps/ember-rate-limit"]);
+    // An example checks the types of the packages it refers to with their tests (`tsgo -b`): examples/e2ee those of runtime.
+    expect(r.tested).toEqual(expect.arrayContaining(["@freecorps/ember-example-e2ee", "@freecorps/ember-example-chat"]));
+    expect(r.tested).not.toContain("@freecorps/ember-workflows");
+    expect(detectChanges(["packages/testing/src/index.ts"], workspaces).test_e2ee_example).toBe(true);
     // What its code needs still does.
     expect(detectChanges(["packages/server/src/schema.ts"], workspaces)).toMatchObject({ test_runtime: true, test_cli: true, test_auth: true, test_e2ee: true, test_e2ee_example: true, test_browser: true });
     expect(detectChanges(["packages/runtime/src/shard.ts"], workspaces)).toMatchObject({ test_runtime: true, test_cli: true, test_auth: true, test_e2ee: true, test_e2ee_example: true });

@@ -23,6 +23,7 @@ export interface WorkspaceInfo {
   hasTest: boolean;
   deps: string[];
   testDeps: string[];
+  buildsReferences: boolean;
 }
 
 export interface CheckTask {

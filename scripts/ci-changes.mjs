@@ -307,9 +307,19 @@ export function readWorkspaces(root = ROOT) {
       hasTest: Boolean(manifest.scripts?.test),
       deps,
       testDeps,
+      // `tsgo -b` checks the packages that a project refers to whole, their tests and what those import too.
+      buildsReferences: /\btsgo -b\b/.test(manifest.scripts?.test ?? ""),
     });
   }
   return packages;
+}
+
+/** `start` and every package that depends on one of them, directly or not. */
+function withDependents(start, packages, depsOf) {
+  const all = new Set(start);
+  // (A package added on the way is met by the same loop.)
+  for (const name of all) for (const pkg of packages) if (depsOf(pkg).includes(name)) all.add(pkg.name);
+  return all;
 }
 
 /**
@@ -427,29 +437,11 @@ export function detectChanges(files, packages = readWorkspaces()) {
     };
   }
 
-  // Build reverse dependency graph: dep -> [dependents]
-  const dependents = new Map(packages.map((p) => [p.name, []]));
-  for (const pkg of packages) {
-    for (const dep of pkg.deps) {
-      dependents.get(dep)?.push(pkg.name);
-    }
-  }
-
-  // BFS transitive closure
-  const affected = new Set(directlyAffected);
-  const queue = [...directlyAffected];
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    for (const next of dependents.get(cur) ?? []) {
-      if (!affected.has(next)) {
-        affected.add(next);
-        queue.push(next);
-      }
-    }
-  }
+  const affected = withDependents(directlyAffected, packages, (p) => p.deps);
 
   const tested = new Set([...affected, ...testOnly]);
-  for (const pkg of packages) if (pkg.testDeps.some((name) => affected.has(name))) tested.add(pkg.name);
+  const inReferences = withDependents(directlyAffected, packages, (p) => [...p.deps, ...p.testDeps]);
+  for (const pkg of packages) if (pkg.testDeps.some((name) => affected.has(name)) || (pkg.buildsReferences && inReferences.has(pkg.name))) tested.add(pkg.name);
   for (const [reader, reads] of Object.entries(TEST_READS)) {
     if (reads.some((name) => affected.has(name))) tested.add(reader);
   }
