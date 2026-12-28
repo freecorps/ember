@@ -30,10 +30,11 @@ export interface TestShards {
   /**
    * Test knob: the Worker refresh paths' waits on a fetch (`RefreshPathOptions.waits`, #217 c4b), so a test drives them
    * instead of its machine's load; `stuckMs`, when set, how long a running fetch is taken as live (production: 10 s),
-   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one. At
-   * every N, N = 1 included (#330): `refreshKnobsOf`.
+   * at least 1 ms: at 0 or below every fetch would be taken as lost at once, so no request would ever join one;
+   * `coloMs`, when set, how long a call of the colo cache may take (production: 250 ms). At every N, N = 1 included
+   * (#330): `refreshKnobsOf`.
    */
-  refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number };
+  refreshWaits?: { tierMs: number; coldMs: number; stuckMs?: number; coloMs?: number };
   /**
    * Test knob: the Worker refresh paths' clock (`RefreshPathOptions.now`), at every N, N = 1 included (#330): a test
    * moves a snapshot's age past A itself instead of sleeping. Production's is `Date.now`.
@@ -88,7 +89,7 @@ export interface ShardLayout {
 }
 
 /** The Worker refresh paths' test knobs (`RefreshPathOptions`' `waits` and `now`). */
-export type RefreshKnobs = { waits?: { tierMs: number; coldMs: number; stuckMs?: number }; now?: () => number };
+export type RefreshKnobs = { waits?: { tierMs: number; coldMs: number; stuckMs?: number; coloMs?: number }; now?: () => number };
 
 /**
  * The flag, read and validated once (each `emberAuth`/`emberAuthLazy` construction reads it here only):
@@ -104,12 +105,12 @@ export function testShardsOf(settings: object): { layout: ShardLayout | null; re
   if (f === undefined) return { layout: null, refreshKnobs: {} };
   const { shards, placeKey, locationHint, observeTransactions, observeRpc, refreshWaits, refreshNow, deadline, observeRoutes, seeded } = (f ?? {}) as Partial<TestShards>;
   if (!isAuthShardCount(shards)) throw new Error(`auth: testShards.shards must be a power of two from 1 to 64 (got ${String(shards)})`);
-  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0 } in ms");
+  if (refreshWaits !== undefined && !(Number.isSafeInteger(refreshWaits?.tierMs) && Number.isSafeInteger(refreshWaits?.coldMs) && (refreshWaits?.stuckMs === undefined || (Number.isSafeInteger(refreshWaits.stuckMs) && refreshWaits.stuckMs > 0)) && (refreshWaits?.coloMs === undefined || Number.isSafeInteger(refreshWaits.coloMs)))) throw new Error("auth: testShards.refreshWaits must be { tierMs, coldMs, stuckMs? > 0, coloMs? } in ms");
   if (refreshNow !== undefined && typeof refreshNow !== "function") throw new Error("auth: testShards.refreshNow must be a clock (() => ms)");
   if (deadline !== undefined && typeof deadline !== "function") throw new Error("auth: testShards.deadline must be a function (() => Promise | undefined)");
   if (observeRoutes !== undefined && typeof observeRoutes !== "function") throw new Error("auth: testShards.observeRoutes must be a function ((shard, trace) => void)");
   const refreshKnobs: RefreshKnobs = {
-    ...(refreshWaits ? { waits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}) } } : {}),
+    ...(refreshWaits ? { waits: { tierMs: refreshWaits.tierMs, coldMs: refreshWaits.coldMs, ...(refreshWaits.stuckMs !== undefined ? { stuckMs: refreshWaits.stuckMs } : {}), ...(refreshWaits.coloMs !== undefined ? { coloMs: refreshWaits.coloMs } : {}) } } : {}),
     ...(refreshNow ? { now: refreshNow } : {}),
   };
   if (shards === 1) return { layout: null, refreshKnobs };

@@ -5,7 +5,8 @@
  * adoption on a fold, the colo grant (put, get, re-put in the older half of retention, delete on reset), poisoning, and
  * pacing against a failing DO. Fake clocks; no wall-clock bound.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ColoTier } from "../../src/refresh/colo.ts";
 import { openGrant } from "../../src/refresh/grant.ts";
 import { b64url, PAGE_SIZE } from "../../src/refresh/wire.ts";
 import { sharedRefreshPath } from "../../src/refresh/worker-path.ts";
@@ -131,6 +132,22 @@ describe("colo feed tier (§3.4)", () => {
     expect(await reasons(b)).toEqual([null, "spilled", "spilled"]);
     expect(doReads()).toBe(reads);
     expect(b.filter).toMatchObject({ from: 0, to: 2 * PAGE_SIZE });
+  });
+
+  it.each([[undefined, 250], [40, 40]])("a cache call that does not answer is skipped after 250 ms, or what a test sets (%s)", async (coloMs, ms) => {
+    vi.useFakeTimers();
+    try {
+      const never = () => new Promise<never>(() => {});
+      const tier = new ColoTier({ match: never, put: never, delete: never }, { issuer: ISSUER, instance: "acme/auth", ...(coloMs !== undefined ? { coloMs } : {}) });
+      const ended: string[] = [];
+      for (const [name, call] of Object.entries({ get: tier.get("k"), text: tier.text("k"), put: tier.put("k", "v", 1_000), delete: tier.delete("k") })) void call.then((v) => ended.push(`${name} ${v}`));
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(ended).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ended).toEqual(["get null", "text null", "put undefined", "delete false"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   for (const mode of ["throws", "times out"] as const) {

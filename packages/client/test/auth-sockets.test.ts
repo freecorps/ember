@@ -347,7 +347,11 @@ describe("a token the server refused", () => {
   });
 });
 
-describe("a source that fails while the token runs out", () => {
+const soon = (s: number) => Math.floor(Date.now() / 1000) + s;
+const http = { url: "https://ember.test", WebSocket: null, connectivity: null, defaultShard: SHARD } as const;
+
+// This group and the next run side by side: each test waits 1 to 4 s, with a server and a client of its own.
+describe("a source that fails while the token runs out", { concurrent: true }, () => {
   it("refused by the server: refused, then authenticated by itself once the source answers", async () => {
     const s = server();
     let fails = false;
@@ -405,6 +409,47 @@ describe("a source that fails while the token runs out", () => {
     await until(() => !w.getSnapshot().refreshing, 6000);
     expect(w.getSnapshot()).toEqual({ status: "authenticated", refreshing: false });
     c.close();
+  }, 10_000);
+});
+
+describe("a source that takes long, or fails", { concurrent: true }, () => {
+  it("a renewal that hangs past `exp`: refreshing, and the listeners hear when it passes", async () => {
+    let n = 0;
+    const exp = soon(2);
+    const c = new EmberClient({ ...http, auth: () => (n++ ? new Promise<string>(() => {}) : jwt("ana", { exp })) });
+    const w = watchAuth(c);
+    const told: unknown[] = [];
+    w.subscribe(() => told.push([w.getSnapshot(), Date.now() >= exp * 1000]));
+    await until(() => told.length === 2, 4000);
+    expect(told).toEqual([
+      [{ status: "authenticated", refreshing: false }, false],
+      [{ status: "authenticated", refreshing: true }, true],
+    ]);
+    c.close();
+  });
+
+  it("a write called while a new source fails waits, runs as who it then says, and is stored as theirs", async () => {
+    const s = server();
+    const put: unknown[] = [];
+    const pendingStorage = new MemoryPendingStorage();
+    const keep = pendingStorage.put.bind(pendingStorage);
+    pendingStorage.put = (r) => (put.push(r.identity?.subject ?? null), keep(r));
+    const x = open(s, jwt("ana"), { storage: pendingStorage });
+    x.watch();
+    await until(() => x.shown.at(-1) === "ana");
+    let down = true;
+    x.c.setAuth(() => {
+      if (down) throw new Error("offline");
+      return jwt("bob");
+    });
+    const sent = x.c.mutation(send, { channel: "a", body: "x" });
+    await tick(20);
+    expect([by(s), put]).toEqual([[], [null]]);
+    down = false;
+    // Nobody asks: the source is tried again for it.
+    await sent;
+    expect([by(s), put]).toEqual([["bob"], [null, "bob"]]);
+    x.c.close();
   }, 10_000);
 });
 
@@ -635,24 +680,6 @@ describe("`retryRefusedAuth` (@freecorps/ember-convex-compat)", () => {
 });
 
 describe("a source that takes long, or fails", () => {
-  const soon = (s: number) => Math.floor(Date.now() / 1000) + s;
-  const http = { url: "https://ember.test", WebSocket: null, connectivity: null, defaultShard: SHARD } as const;
-
-  it("a renewal that hangs past `exp`: refreshing, and the listeners hear when it passes", async () => {
-    let n = 0;
-    const exp = soon(2);
-    const c = new EmberClient({ ...http, auth: () => (n++ ? new Promise<string>(() => {}) : jwt("ana", { exp })) });
-    const w = watchAuth(c);
-    const told: unknown[] = [];
-    w.subscribe(() => told.push([w.getSnapshot(), Date.now() >= exp * 1000]));
-    await until(() => told.length === 2, 4000);
-    expect(told).toEqual([
-      [{ status: "authenticated", refreshing: false }, false],
-      [{ status: "authenticated", refreshing: true }, true],
-    ]);
-    c.close();
-  });
-
   it("no timer is left once nobody listens, or the client is closed", async () => {
     vi.useFakeTimers();
     try {
@@ -733,30 +760,6 @@ describe("a source that takes long, or fails", () => {
     expect(errors).toHaveLength(2);
     c.close();
   });
-
-  it("a write called while a new source fails waits, runs as who it then says, and is stored as theirs", async () => {
-    const s = server();
-    const put: unknown[] = [];
-    const pendingStorage = new MemoryPendingStorage();
-    const keep = pendingStorage.put.bind(pendingStorage);
-    pendingStorage.put = (r) => (put.push(r.identity?.subject ?? null), keep(r));
-    const x = open(s, jwt("ana"), { storage: pendingStorage });
-    x.watch();
-    await until(() => x.shown.at(-1) === "ana");
-    let down = true;
-    x.c.setAuth(() => {
-      if (down) throw new Error("offline");
-      return jwt("bob");
-    });
-    const sent = x.c.mutation(send, { channel: "a", body: "x" });
-    await tick(20);
-    expect([by(s), put]).toEqual([[], [null]]);
-    down = false;
-    // Nobody asks: the source is tried again for it.
-    await sent;
-    expect([by(s), put]).toEqual([["bob"], [null, "bob"]]);
-    x.c.close();
-  }, 10_000);
 
   it("a token that HTTP takes and a socket refuses is not sent to the socket at every call", async () => {
     const s = server();

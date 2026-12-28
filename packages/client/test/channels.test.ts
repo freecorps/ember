@@ -11,8 +11,11 @@ import { unsafeRef, type ChannelMessage, type EmberClient } from "../src/index.t
 import type { MultiTabOptions } from "../src/multitab.ts";
 
 const open: EmberClient[] = [];
+// Closed once no test runs: of those side by side, the first to end would close the others' clients.
+let running = 0;
+beforeEach(() => void running++);
 afterEach(() => {
-  for (const c of open.splice(0)) c.close();
+  if (--running === 0) for (const c of open.splice(0)) c.close();
 });
 
 const server = (opts: Parameters<typeof messagesServer>[0] = {}) =>
@@ -478,7 +481,8 @@ describe("client.channel()", () => {
       expect(out(s.history[0]!)).toEqual(["auth user:bia", "join room:1"]);
     });
 
-    describe("a new source that fails first", () => {
+    // Side by side: each waits out a backoff of 1 to 6 s, with a server and clients of its own.
+    describe("a new source that fails first", { concurrent: true }, () => {
       const failing = (a: EmberClient, times = 1) => {
         const asked = { n: 0 };
         a.setAuth(async () => {

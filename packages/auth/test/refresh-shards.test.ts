@@ -168,15 +168,22 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
     return { owner, org, team, member, inv };
   }
 
+  /** A `/token` with no grant that the Worker answers from H's colo entry; when H's DO was asked instead, the failure says why. */
+  async function servedFromColo(bearer: string) {
+    const before = { ...shardsRefreshAuth.workerStats().refreshFallbacks } as Record<string, number>;
+    SHARDS_REFRESH_RPCS.length = 0;
+    expect((await viaWorker("/token", { bearer })).status).toBe(200);
+    const why = Object.entries(shardsRefreshAuth.workerStats().refreshFallbacks).filter(([reason, n]) => n !== (before[reason] ?? 0));
+    expect(calls("handle", H), `the Worker asked the DO: ${why.map(([reason]) => reason).join()}`).toBe(0);
+  }
+
   for (const isolate of [undefined, "cold"]) {
     it(`accept-invitation on O for a member homed on H: H's colo grant deleted (${isolate ?? "warm"} isolate), read-your-writes, the old grant refused`, async () => {
       const { org, member, inv } = await invited();
       // The member's grant from H's DO path; a /token without it puts it in H's colo entries, the next is served from there.
       const g0 = (await viaWorker("/token", { bearer: member.token })).headers.get("set-auth-grant")!;
       expect(g0).toMatch(/^eg1\./);
-      SHARDS_REFRESH_RPCS.length = 0;
-      expect((await viaWorker("/token", { bearer: member.token })).status).toBe(200);
-      expect(calls("handle", H)).toBe(0);
+      await servedFromColo(member.token);
 
       // The write on O: its session update runs on H (remote), which answers the reset; the Worker answers it.
       SHARDS_REFRESH_RPCS.length = 0;
@@ -242,9 +249,7 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
   it("H's answer lost after its write commits: O answers \"1\", and a warm isolate deletes H's colo grant (review A m2)", async () => {
     const { team, member, inv } = await invited();
     expect((await viaWorker("/token", { bearer: member.token })).headers.get("set-auth-grant")).toMatch(/^eg1\./);
-    SHARDS_REFRESH_RPCS.length = 0;
-    expect((await viaWorker("/token", { bearer: member.token })).status).toBe(200);
-    expect(calls("handle", H)).toBe(0);
+    await servedFromColo(member.token);
     SHARDS_REFRESH_LOSE.add(H);
     const accepted = await deliver(O, "/organization/accept-invitation", { bearer: member.token, body: { invitationId: inv.id } });
     SHARDS_REFRESH_LOSE.clear();

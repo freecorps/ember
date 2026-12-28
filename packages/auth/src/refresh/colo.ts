@@ -12,7 +12,7 @@ export interface ColoCache {
   delete(key: string): Promise<boolean>;
 }
 
-/** A colo read or write that takes longer than this is skipped (§3.6: 250 ms per tier). */
+/** A colo read or write that takes longer than this is skipped (§3.6: 250 ms per tier), unless a test says how long. */
 const TIER_MS = 250;
 
 /** `caches.default` when the runtime has the Cache API, else null. */
@@ -22,10 +22,10 @@ export function defaultColoCache(): ColoCache | null {
 }
 
 /** Runs `p` within the tier's time, or answers `fallback` (a throw included). */
-async function bounded<T>(p: () => Promise<T>, fallback: T): Promise<T> {
+async function bounded<T>(ms: number, p: () => Promise<T>, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([p(), new Promise<T>((r) => (timer = setTimeout(() => r(fallback), TIER_MS)))]);
+    return await Promise.race([p(), new Promise<T>((r) => (timer = setTimeout(() => r(fallback), ms)))]);
   } catch {
     return fallback;
   } finally {
@@ -37,9 +37,11 @@ async function bounded<T>(p: () => Promise<T>, fallback: T): Promise<T> {
 export class ColoTier {
   readonly #cache: ColoCache;
   readonly #base: string;
+  readonly #ms: number;
 
-  constructor(cache: ColoCache, o: { issuer: string; instance: string }) {
+  constructor(cache: ColoCache, o: { issuer: string; instance: string; coloMs?: number }) {
     this.#cache = cache;
+    this.#ms = o.coloMs ?? TIER_MS;
     this.#base = `https://${new URL(o.issuer).host}/__ember/auth`;
     this.#inst = encodeURIComponent(o.instance);
   }
@@ -52,7 +54,7 @@ export class ColoTier {
 
   /** The JSON stored under `key`, or null (a miss, a non-JSON body, an error, a slow cache). */
   get(key: string): Promise<unknown> {
-    return bounded(async () => {
+    return bounded(this.#ms, async () => {
       const r = await this.#cache.match(key);
       return r ? ((await r.json()) as unknown) : null;
     }, null);
@@ -60,17 +62,17 @@ export class ColoTier {
 
   /** The text stored under `key` (a grant), or null. */
   text(key: string): Promise<string | null> {
-    return bounded(async () => (await this.#cache.match(key))?.text() ?? null, null);
+    return bounded(this.#ms, async () => (await this.#cache.match(key))?.text() ?? null, null);
   }
 
   /** Puts `body` under `key` for `maxAgeMs` (whole seconds, at least 1); a failure is ignored. */
   put(key: string, body: string, maxAgeMs: number): Promise<void> {
     const maxAge = Math.max(1, Math.floor(maxAgeMs / 1000));
-    return bounded(() => this.#cache.put(key, new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${maxAge}` } })), undefined);
+    return bounded(this.#ms, () => this.#cache.put(key, new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${maxAge}` } })), undefined);
   }
 
   /** Deletes `key`; false when the cache threw or did not answer within the bound (the entry may remain). */
   delete(key: string): Promise<boolean> {
-    return bounded(async () => (await this.#cache.delete(key), true), false);
+    return bounded(this.#ms, async () => (await this.#cache.delete(key), true), false);
   }
 }

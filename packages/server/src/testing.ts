@@ -18,6 +18,16 @@ export type NodeSqliteDriver = SqlDriver & {
  * such a parameter is bound as `new Uint8Array(0)`, which every version binds as an empty BLOB.
  */
 const EMPTY_BLOB_AS_NULL = (db: DatabaseSync): boolean => (db.prepare("SELECT typeof(?) AS t").get(new Uint8Array(new ArrayBuffer(0))) as { t: string }).t !== "blob";
+/**
+ * A compiled statement and whether it gives rows (it has columns). That much stays true of its text: SQLite compiles the
+ * statement again when the schema changed, which can change its columns but not whether it has any. So it is asked once,
+ * and not the columns: describing them takes longer than reading a row.
+ */
+interface Kept {
+  stmt: StatementSync;
+  givesRows: boolean;
+}
+const kept = (stmt: StatementSync): Kept => ({ stmt, givesRows: stmt.columns().length > 0 });
 type Bind = null | number | string | Uint8Array;
 const bindable = (params: SqlValue[]): Bind[] => {
   let out: Bind[] | undefined;
@@ -33,8 +43,8 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
   const fixEmpty = EMPTY_BLOB_AS_NULL(db);
   // Node 22 reads TEXT back up to its first NUL (the value is stored whole): the engine is told (`truncatesTextAtNul`).
   const truncatesTextAtNul = (db.prepare("SELECT ? AS s").get("a\u0000b") as { s: string }).s !== "a\u0000b";
-  const cache = new Map<string, StatementSync>();
-  const rawCache = new Map<string, StatementSync>();
+  const cache = new Map<string, Kept>();
+  const rawCache = new Map<string, Kept>();
   let depth = 0;
   const undos = new Undos();
   let sp = 0;
@@ -45,14 +55,15 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
     close: () => db.close(),
     exec(sql: string, ...params: SqlValue[]): SqlResult {
       driver.statements++;
-      let stmt = cache.get(sql);
-      if (!stmt) {
-        stmt = db.prepare(sql);
+      let known = cache.get(sql);
+      if (!known) {
+        known = kept(db.prepare(sql));
         if (cache.size > 500) cache.clear();
-        cache.set(sql, stmt);
+        cache.set(sql, known);
       }
+      const { stmt, givesRows } = known;
       const args = fixEmpty ? bindable(params) : (params as Bind[]);
-      if (stmt.columns().length > 0) {
+      if (givesRows) {
         const rows = stmt.all(...args) as SqlRow[];
         const isWrite = /^\s*(INSERT|UPDATE|DELETE|REPLACE)/i.test(sql);
         return { rows, rowsRead: isWrite ? 0 : rows.length, rowsWritten: isWrite ? rows.length : 0 };
@@ -98,14 +109,15 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
         const r = driver.exec(sql, ...params);
         return { rows: r.rows.map((o) => Object.values(o)), rowsRead: r.rowsRead, rowsWritten: r.rowsWritten };
       }
-      let stmt = rawCache.get(sql);
-      if (!stmt) {
-        stmt = db.prepare(sql);
-        if (typeof stmt.setReturnArrays === "function") stmt.setReturnArrays(true);
+      let known = rawCache.get(sql);
+      if (!known) {
+        known = kept(db.prepare(sql));
+        if (typeof known.stmt.setReturnArrays === "function") known.stmt.setReturnArrays(true);
         if (rawCache.size > 500) rawCache.clear();
-        rawCache.set(sql, stmt);
+        rawCache.set(sql, known);
       }
-      if (stmt.columns().length === 0) {
+      const { stmt, givesRows } = known;
+      if (!givesRows) {
         const r = driver.exec(sql, ...params);
         return { rows: [], rowsRead: r.rowsRead, rowsWritten: r.rowsWritten };
       }
