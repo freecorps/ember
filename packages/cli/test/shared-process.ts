@@ -1,17 +1,16 @@
-// Set up of the test files that share a process (vitest.config.ts): one after another in it, so that TypeScript, Convex's packages and
-// the declarations they are checked against are loaded once for all of them, and not for each. Everything else is as in a process of
-// their own: each file has the modules of `src` and `test` anew, and one that leaves something of the process changed fails here.
+// Set up of the test files that share a process (vitest.config.ts): one after another in it, so that TypeScript, the sources of the CLI,
+// Convex's packages and the declarations they are checked against are loaded once for all of them, and not for each. What `src` keeps
+// from one run to the next it keeps from one file to the next: by the conversion or by the text, as a user's process has it. The modules
+// of `test` each file has anew, and one that leaves something of the process changed fails here.
 import ts from "typescript";
 import { afterAll, expect, vi } from "vitest";
-
-const KEPT = Symbol.for("ember.test.parsed-declarations");
-const inProcess = process as { [KEPT]?: typeof import("../src/shared-sources.ts").parsed };
+import { parsed } from "../src/shared-sources.ts";
 
 vi.resetModules();
-// What a file has parsed is the next one's too, while it is the same on disk (test/shared-sources.test.ts): not its own apps' packages.
-const { parsed } = await import("../src/shared-sources.ts");
-for (const [key, file] of inProcess[KEPT] ?? []) if (!key.includes("/packages/cli/.tmp/")) parsed.set(key, file);
-inProcess[KEPT] = parsed;
+// (What a file has parsed is the next one's too, while it is the same on disk (test/shared-sources.test.ts): not its own apps' packages, which are gone.)
+afterAll(() => {
+  for (const key of parsed.keys()) if (key.includes("/packages/cli/.tmp/")) parsed.delete(key);
+});
 
 /** What appears on the global object with no test's doing: Node's own `fetch`, and what copies of Ember's packages share. */
 const SHARED_BY_ALL = /^globalThis\.Symbol\((undici\.globalDispatcher\.\d|ember\.(syncRun|moduleEnv|cli\.authTodos))\)$/;

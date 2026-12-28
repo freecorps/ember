@@ -150,14 +150,28 @@ const CLI_WEIGHTS: Record<string, number> = {
 };
 
 const OPTIONS = { environment: "node", testTimeout: 60_000, hookTimeout: 60_000 } as const;
+/**
+ * Node loads the sources of the packages itself, as `bin/ember.js` does here, and not Vite's module runner: that one calls each function
+ * of another module through an object (`ts.isIdentifier(n)` through a proxy), which the codemod and codegen do millions of times.
+ * What that could change for a test, test/native-sources.test.ts holds.
+ */
+const NATIVE = {
+  execArgv: ["--conditions=@freecorps/ember-source", "--experimental-transform-types", "--no-warnings=ExperimentalWarning"],
+  setupFiles: ["./test/native-sources.ts"],
+  server: { deps: { external: [/\/packages\/[\w-]+\/src\/.*\.ts$/, /\/packages\/cli\/test\/(references-check|convex-sim|transpiled)\.ts$/] } },
+};
+const tests = readdirSync(new URL("./test/", import.meta.url), { recursive: true, encoding: "utf8" })
+  .filter((f) => f.endsWith(".test.ts") && !f.startsWith("fixtures"))
+  .map((f) => ({ name: f, file: `test/${f}`, text: readFileSync(new URL(`./test/${f}`, import.meta.url), "utf8") }));
+/** Only the module runner can put another module in the place of one. */
+const MOCKS = /\bvi\.(mock|doMock|hoisted|importActual|importMock|resetModules)\b/;
 /** What a file does to its process: it runs in one of its own. (One that leaves something else changed fails: test/shared-process.ts.) */
-const OWN_PROCESS = /\bvi\.(mock|doMock|hoisted|stub\w+|spyOn|useFakeTimers)\(|\bprocess\.(env|chdir|on|once|exit\w*)\b|\bglobalThis\.\w+ = |\bMiniflare\b|\bworkerd\b/;
+const OWN_PROCESS = /\bvi\.(stub\w+|spyOn|useFakeTimers)\(|\bprocess\.(env|chdir|on|once|exit\w*)\b|\bglobalThis\.\w+ = |\bMiniflare\b|\bworkerd\b/;
 /** And those that load what does: Better Auth and its zod, a global `fetch` with a time limit, an app that keeps a function on the global object. */
 const LEAVE_SOMETHING = ["codegen-claims", "codegen-operator", "codegen-projections", "migrate-auth-touches", "migrate-better-auth-writes", "migrate-error-classes", "migrate-kept-between", "migrate-tests"].map((f) => `${f}.test.ts`);
+const mocking = tests.filter((t) => MOCKS.test(t.text)).map((t) => t.file);
 /** The files of the codemod and codegen that can share a process: most of a small one's time is the load of TypeScript and of the declarations. */
-const SHARED = readdirSync(new URL("./test/", import.meta.url))
-  .filter((f) => /^(migrate|codegen)\b.*\.test\.ts$/.test(f) && !LEAVE_SOMETHING.includes(f) && !OWN_PROCESS.test(readFileSync(new URL(`./test/${f}`, import.meta.url), "utf8")))
-  .map((f) => `test/${f}`);
+const shared = tests.filter((t) => /^(migrate|codegen)\b/.test(t.name) && !mocking.includes(t.file) && !LEAVE_SOMETHING.includes(t.name) && !OWN_PROCESS.test(t.text)).map((t) => t.file);
 
 export default defineConfig({
   // Bounded to 2 workers: heavy files run TS programs, esbuild, and workerd. (Not in the projects, where `--maxWorkers` would not change it.)
@@ -166,9 +180,10 @@ export default defineConfig({
     maxWorkers: 2,
     sequence: { sequencer: weightedShardSequencer(CLI_WEIGHTS, 2) },
     projects: [
+      { ...sourceResolve, test: { ...OPTIONS, name: "mocks", include: mocking } },
       // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
-      { ...sourceResolve, test: { ...OPTIONS, name: "cli", exclude: [...configDefaults.exclude, "test/fixtures/**", ...SHARED] } },
-      { ...sourceResolve, test: { ...OPTIONS, name: "codemod", include: SHARED, isolate: false, setupFiles: ["./test/shared-process.ts"] } },
+      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "cli", exclude: [...configDefaults.exclude, "test/fixtures/**", ...mocking, ...shared] } },
+      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "codemod", include: shared, isolate: false, setupFiles: [...NATIVE.setupFiles, "./test/shared-process.ts"] } },
     ],
   },
 });
