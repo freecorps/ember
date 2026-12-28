@@ -28,7 +28,7 @@ export default defineConfig({
       { extends: true, plugins: [workerd()], test: { name: "modules", include, provide: { flag: false, bundled: false } } },
       { extends: true, plugins: [workerdBundle(), workerd()], test: { name: "bundle", include, provide: { flag: false, bundled: true } } },
       { extends: true, plugins: [workerdBundle(), workerd()], define: { __EMBER_BUNDLE_TEST__: "true" }, test: { name: "flag", include, provide: { flag: true, bundled: true } } },
-      { extends: true, plugins: [workerdBundle(), workerd()], test: { name: "fails", include: process.env["EMBER_BUNDLE_FAILS"] ? ["test/workerd-bundle/fails/*.test.ts"] : [] } },
+      { extends: true, plugins: [workerdBundle(), workerd()], test: { name: "fails", include: process.env["EMBER_BUNDLE_FAILS"] ? [`test/workerd-bundle/fails/${process.env["EMBER_BUNDLE_FAILS"]}.test.ts`] : [] } },
     ],
   },
 });

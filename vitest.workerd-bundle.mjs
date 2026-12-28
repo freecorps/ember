@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -23,8 +23,17 @@ import { rolldown } from "rolldown";
  * - Which file an import means: Vite resolves each one, with the config's own conditions and aliases.
  * - A project's `define`s: the plugin sets them on `globalThis` in workerd, so the build does not see them.
  *
+ * What does not, and fails the run instead of passing for nothing: `vi.mock` and `vi.doMock` of what the build has or imports,
+ * and `vi.resetModules`, which reach only what Vitest loads (`refuseMocks`); and `vi.spyOn` of a module's namespace, which is
+ * frozen. Spy on a prototype or an object, or run the test in a config without this plugin.
+ *
+ * What differs and changes no result: a namespace has its keys in the order of the alphabet, and not a name that two
+ * `export *` both bring, as the ES specification says (Vitest: the order of the source, and the first of the two). Nothing can
+ * be added to it. An `error.stack` that the code reads itself has places in the build.
+ *
  * Nothing is kept from one run to the next, so nothing can be stale: each run builds into a directory of its own (under
- * a second) and removes it. In watch mode the sources change under a running Vitest, so there is no build there.
+ * a second) and removes it, and those of runs that were killed. There is no build in watch mode, where the sources change
+ * under a running Vitest, nor for `vitest related` and `--changed`, which look for the sources among the modules that Vitest loads.
  */
 
 const CHUNK = "ember-code.mjs";
@@ -45,6 +54,8 @@ const ONCE = `{ const once = Symbol.for("ember-code"); if (globalThis[once]) thr
 const EXTERNAL = /^(?:cloudflare|workerd|node):|^vitest(?:\/|$)|^@vitest\//;
 const RUNNER = /\/node_modules\/(?:\.bun\/[^/]+\/node_modules\/)?(?:vitest|@vitest|@cloudflare\/vitest-plugin)\//;
 const OURS = { ember: "workerd-bundle" };
+/** The directory of a build, with the process that it is of. */
+const DIR = /^ember-code-(\d+)-/;
 
 const fileOf = (id) => id.split("?")[0];
 
@@ -65,7 +76,7 @@ export function workerdBundle({ inline, also = [] } = {}) {
     name: "ember-workerd-bundle",
     enforce: "pre",
     configureVitest({ vitest, project }) {
-      if (vitest.config.watch) return;
+      if (vitest.config.watch || vitest.config.related || vitest.config.changed) return;
       projects.add(project);
       const { onStackTrace } = project.config;
       project.config.onStackTrace = (error, frame) => {
@@ -102,7 +113,9 @@ async function entriesOf(ctx, projects, bundled, also) {
     if (seen.has(file)) return;
     seen.add(file);
     // Also finds what looks like an import in a comment or a type: an entry too many costs nothing.
-    const imports = new Set([...readFileSync(file, "utf8").matchAll(/\b(?:from|import)\s*\(?\s*(["'])([^"'\n]+)\1/g)].map((m) => m[2]));
+    const source = readFileSync(file, "utf8");
+    await refuseMocks(ctx, file, source, bundled);
+    const imports = new Set([...source.matchAll(/\b(?:from|import)\s*\(?\s*(["'])([^"'\n]+)\1/g)].map((m) => m[2]));
     await Promise.all(
       [...imports].map(async (id) => {
         if (EXTERNAL.test(id)) return;
@@ -118,9 +131,40 @@ async function entriesOf(ctx, projects, bundled, also) {
   return new Map([...entries].sort().map((file, i) => [file, `${i}-${path.basename(file).replace(/\W/g, "_")}`]));
 }
 
+/** A mock that would reach the test's own import of a module, and not the code under test, is an error. (Also in a comment: say it in other words.) */
+async function refuseMocks(ctx, file, source, bundled) {
+  for (const { 1: call, 3: id, index } of source.matchAll(/\b(?:vi|vitest)\s*\.\s*(mock|doMock|resetModules)\s*(?:<[^;]*?>\s*)?\(\s*(?:import\s*\(\s*)?(?:(["'`])([^"'`\n]+)\2)?/g)) {
+    // (A path that is computed may be any module's.)
+    const resolved = id === undefined || EXTERNAL.test(id) ? null : await ctx.resolve(id, file, { custom: OURS, skipSelf: true });
+    if (resolved && !resolved.external && !bundled(fileOf(resolved.id))) continue;
+    const line = source.slice(0, index).split("\n").length;
+    throw new Error(
+      `vitest.workerd-bundle.mjs: ${file}:${line}: vi.${call}(${id === undefined ? "" : JSON.stringify(id)}) does not reach the code under test, which workerd loads as one file. ` +
+        (call === "resetModules" ? "Put what needs new modules in a test file of its own." : "Use vi.spyOn on a prototype or an object, or run the test in a config without workerdBundle()."),
+    );
+  }
+}
+
+/** Removes the builds of runs that were killed: their process is gone, or its number is another's by now. */
+function removeLeft() {
+  for (const name of readdirSync(tmpdir())) {
+    const pid = Number(DIR.exec(name)?.[1]);
+    if (!pid) continue;
+    const dir = path.join(tmpdir(), name);
+    try {
+      if (Date.now() - statSync(dir).mtimeMs < 24 * 3_600_000) process.kill(pid, 0);
+      else rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      // (EPERM: the process of another user. ENOENT: another run was faster.)
+      if (e.code === "ESRCH") rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
 async function build(ctx, projects, bundled, also) {
   const entries = await entriesOf(ctx, projects, bundled, also);
-  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "ember-code-")));
+  removeLeft();
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), `ember-code-${process.pid}-`)));
   process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
   const bundle = await rolldown({
     input: Object.fromEntries([...entries].map(([file, name]) => [name, file])),
@@ -152,6 +196,8 @@ async function build(ctx, projects, bundled, also) {
     // A line of its own: Vite's module runner takes 62 columns off a place in the first line of a file, for what old versions
     // of Node put there.
     postBanner: ({ isEntry }) => (isEntry ? "" : `${ONCE}\n`),
+    // In a small file that Vitest loads: `vi.spyOn` of a namespace throws, since the code under test would not see the spy.
+    postFooter: ({ isEntry }) => (isEntry ? 'if (typeof __vite_ssr_exports__ === "object") Object.freeze(__vite_ssr_exports__);' : ""),
     // Spaces and comments only: half of what each workerd would read.
     comments: false,
     minify: { compress: false, mangle: false, codegen: { removeWhitespace: true } },
