@@ -6,7 +6,7 @@
 // agreeing with the shards, the D1 writes per hour, `fields=report`, the `_dir` metrics points, and a `global`
 // environment's paths left alone. Time is driven (`dirTest.now`, a clock years ahead so no alarm fires by itself) and
 // jitter fixed (`dirTest.random`); no test waits on the wall clock.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { alarmTime } from "../src/alarm-time.ts";
@@ -14,6 +14,7 @@ import { AGG_DELAY_MS, dirTest, type DirBucket, type DirBucketStats, type Sentin
 import { REFENCE_BACKOFF_MIN_MS, REFENCE_REFUSED_MS, REPORT_RETRY_MS, REPORT_SIZE_FLOOR, ShardReports, type ReportHost } from "../src/directory-report.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { DIR_ENTRY_POINTS, Shard } from "../src/shard.ts";
+import { runAlarm } from "./alarms.ts";
 import { api } from "./helpers.ts";
 
 const N = 32;
@@ -431,7 +432,7 @@ describe("restores fence the reports (§7.1 rules 2 and 2a, DD13, EE13, FF2)", (
     const m = await until(() => meta(s, "dir_refence", "dir_refence_until", "dir_refence_backoff"), (x) => x.dir_refence_until !== null, "the failed fence");
     expect(m).toMatchObject({ dir_refence: expect.any(String), dir_refence_backoff: String(REFENCE_BACKOFF_MIN_MS), dir_refence_until: String(clock + REFENCE_BACKOFF_MIN_MS) });
     // Not before its time: the alarm leaves it owed.
-    await runDurableObjectAlarm(byName(s));
+    await runAlarm(byName(s));
     expect((await own(s)).dir_refence).not.toBeNull();
     clock += REFENCE_BACKOFF_MIN_MS;
     await runInDurableObject(byName(s), (i: Shard) => i.alarm());
@@ -610,7 +611,7 @@ describe("the counters and their D1 path (§7.1, CR1, DD11)", () => {
     for (let minute = 0; minute < 180; minute++) {
       clock += 60_000;
       expect(await report(b, x, 0, ++seq, { dbSize: 150 + seq })).toMatchObject({ applied: true });
-      await runDurableObjectAlarm(bucket(b));
+      await runAlarm(bucket(b));
     }
     // 180 changes in 3 h: an upsert an hour after the first change (minute 60, creating the dropped table first, §7.4)
     // and an hour after the next change (minute 121); the changes since are owed to minute 182.
@@ -620,12 +621,12 @@ describe("the counters and their D1 path (§7.1, CR1, DD11)", () => {
     expect(blob.kinds[kind]!.shards).toBe(5);
     // The window's last changes are written by the alarm they armed, within the hour.
     clock += HOUR;
-    expect(await runDurableObjectAlarm(bucket(b))).toBe(true);
+    expect(await runAlarm(bucket(b))).toBe(true);
     expect(writes).toHaveLength(3);
     expect(JSON.parse((await stored())[0]!.stats)).toEqual(await runInDurableObject(bucket(b), (i: Shard) => inner(i).dir.stats()));
     // Nothing changes for two hours: no alarm owed, no write.
     clock += 2 * HOUR;
-    expect(await runDurableObjectAlarm(bucket(b))).toBe(false);
+    expect(await runAlarm(bucket(b))).toBe(false);
     expect(writes).toHaveLength(3);
   });
 });

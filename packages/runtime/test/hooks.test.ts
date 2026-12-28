@@ -1,7 +1,8 @@
 // Component hooks (PLAN §12, contracts.md "Components"): crons declared by a component, a queue it owns and
 // consumes, and the Worker's email() handler.
-import { createExecutionContext, createMessageBatch, env, getQueueResult, runDurableObjectAlarm, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, createMessageBatch, env, getQueueResult, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { runAlarm } from "./alarms.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
 import worker from "./worker.ts";
 
@@ -47,7 +48,7 @@ describe("component hooks", () => {
     const day = Math.floor(Date.now() / DAY) * DAY - DAY;
     const r = await system.tick(day + 3 * 3_600_000);
     expect(r.dispatched).toContainEqual({ name: "@hooks/sweep", shard: SHARD, minute: (day + 3 * 3_600_000) / 60_000 });
-    await runDurableObjectAlarm(shardStub(SHARD));
+    await runAlarm(shardStub(SHARD));
     const rows = await until(() => list("cron"), (b) => b.value?.length > 0);
     expect(rows.value).toMatchObject([{ kind: "cron", key: "daily", data: "hooks.test" }]);
   });

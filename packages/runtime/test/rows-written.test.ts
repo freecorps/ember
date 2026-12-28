@@ -5,9 +5,10 @@
  * shard, steady state (after the change log reached its trim window). Prints the table (docs/spikes/rows-written.md)
  * and pins upper bounds.
  */
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
+import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, is, shardStub, type Client } from "./helpers.ts";
 
 type MRes = Extract<ServerMessage, { t: "mres" }> & { value?: any };
@@ -130,7 +131,7 @@ describe("rows written per operation", () => {
     const pendingBefore = (await shardStub(shard).inspect()).jobs.length;
     const sched = await perOp(shard, N, async (i) => {
       await mut(c, "jobs:schedule", { items: [{ delayMs: 0, label: `j${i}` }] });
-      await runDurableObjectAlarm(shardStub(shard));
+      await runAlarm(shardStub(shard));
     });
     expect((await shardStub(shard).inspect()).jobs.length).toBe(pendingBefore);
     row("schedule 1 job + run it (inserts 1 row)", sched);

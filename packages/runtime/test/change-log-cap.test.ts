@@ -7,7 +7,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { CHANGE_LOG_ENTRY_MAX_BYTES } from "../src/shard.ts";
 import { parse } from "../src/wire.ts";
-import { api, shardStub } from "./helpers.ts";
+import { api, catalogued, shardStub } from "./helpers.ts";
 
 type QueryOk = { ok: true; value?: Array<{ body: string }>; unchanged?: true; version: number; epoch: string; ik: string };
 
@@ -31,6 +31,7 @@ describe("change-log entry ceiling", () => {
     const big = "x".repeat(CHANGE_LOG_ENTRY_MAX_BYTES + 10_000);
     await send(shard, "mine", "first");
     const held = await list(shard, "mine");
+    await catalogued(shard);
     // A small write elsewhere: the resume is answered from the change log (no value sent).
     let w0 = await written(shard);
     await send(shard, "elsewhere", "small");

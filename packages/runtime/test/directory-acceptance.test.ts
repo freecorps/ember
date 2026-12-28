@@ -1,10 +1,11 @@
 // #218's acceptance criteria 2 to 4, a bucket's wake and the size argument (docs/design/catalog.md §12's table). Criterion 1:
 // directory-acceptance-boots.test.ts. The environment, the counters and the rules of a window: directory-acceptance-app.ts.
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
 import type { Shard } from "../src/index.ts";
+import { runAlarm } from "./alarms.ts";
 import { apart, awake, boot, bucket, byName, byRpc, d1Writes, DAY, db, evicted, HOUR, INC, type Inner, measure, measured, meta, N, newEnvironment, pool, resetD1Writes, root, settle, shardNames, time, write } from "./directory-acceptance-app.ts";
 
 newEnvironment();
@@ -45,7 +46,7 @@ describe("criterion 2: a registered shard booted daily for 30 simulated days mak
       time.now += DAY;
       await evicted(byName(shard));
       await boot(shard);
-      await runDurableObjectAlarm(byName(shard));
+      await runAlarm(byName(shard));
     };
     // Each window settles what it touched, and its bucket's wake, should it idle out before a call, is set apart
     // (`apart`, D-88): a boot's re-assertion, not the shard's.
@@ -66,7 +67,7 @@ describe("criterion 2: a registered shard booted daily for 30 simulated days mak
       // A short life: evicted before it, then only its alarm runs at the persisted time.
       await evicted(byName(shard));
       time.now = at;
-      await runDurableObjectAlarm(byName(shard));
+      await runAlarm(byName(shard));
       for (let d = 0; d < 30; d++) await day();
       await settle();
     });
@@ -116,8 +117,8 @@ describe("criterion 4: D1 writes per hour ≤ N + kinds, independent of the shar
     await pool(shards, write);
     await pool(shards, (s) => runInDurableObject(byName(s), (i: Shard) => (i as unknown as Inner).maintenance()));
     time.now += HOUR;
-    for (const b of new Set(shards.map((s) => bucketOf(s, N)))) await runDurableObjectAlarm(bucket(b));
-    await runDurableObjectAlarm(root());
+    for (const b of new Set(shards.map((s) => bucketOf(s, N)))) await runAlarm(bucket(b));
+    await runAlarm(root());
     const w = await d1Writes();
     const shardsRows = w.filter((x) => x.tbl === "shards");
     return { perShard: shardsRows.filter((x) => !x.name.includes(" ")).length, sentinels: shardsRows.filter((x) => x.name.includes(" ")).length, aggregates: w.filter((x) => x.tbl === "shard_buckets").length };
@@ -126,7 +127,7 @@ describe("criterion 4: D1 writes per hour ≤ N + kinds, independent of the shar
   it("at 100 and at 2,000 active shards (two new kinds each): 0 per-shard rows, ≤ 1 aggregate per bucket, ≤ 1 sentinel per kind, every hour", { timeout: 600_000 }, async ({ task }) => {
     // Settle what the tests above left dirty (their aggregates), so each hour below counts only its own writes.
     time.now += HOUR;
-    for (let b = 0; b < N; b++) await runDurableObjectAlarm(bucket(b));
+    for (let b = 0; b < N; b++) await runAlarm(bucket(b));
     const out: Record<number, Array<{ perShard: number; aggregates: number; sentinels: number }>> = {};
     for (const [count, kinds] of [[100, ["hca", "hcb"]], [2_000, ["hcc", "hcd"]]] as const) {
       const shards = Array.from({ length: count }, (_, i) => `${kinds[i % 2]}:s${i}`);
@@ -159,7 +160,7 @@ describe("sizes (the 100M argument, D-87): a bucket's bytes per shard past page 
     const statsLen = async () => (await db().prepare("SELECT length(stats) AS n FROM shard_buckets WHERE bucket = ?").bind(b).first<{ n: number }>())?.n ?? null;
     const flush = async () => {
       time.now += HOUR;
-      await runDurableObjectAlarm(bucket(b));
+      await runAlarm(bucket(b));
     };
     await flush();
     const before = { stats: await statsLen(), rows: await runInDurableObject(bucket(b), (_i: Shard, st) => Number(st.storage.sql.exec("SELECT count(*) AS n FROM _ember_dir_shards").one().n)) };

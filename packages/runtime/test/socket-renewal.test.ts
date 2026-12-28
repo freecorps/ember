@@ -1203,9 +1203,11 @@ for (const frame of ["hello", "auth"] as const) {
       return { shard, c, release, again };
     }
 
-    /** The shard has `n` frames of some socket waiting: sent is not arrived. */
-    const arrived = (shard: string, n: number) =>
-      until(() => inside(shard, (i, st) => st.getWebSockets().some((ws) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number }> }).waiting.get(ws)?.frames === n)), `${n} waiting`, MANY);
+    /** The shard has `n` frames of some socket waiting: sent is not arrived. For as long as more of them come. */
+    const arrived = async (shard: string, n: number) => {
+      const now = () => inside(shard, (i, st) => Math.max(0, ...st.getWebSockets().map((ws) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number }> }).waiting.get(ws)?.frames ?? 0)));
+      for (let last = await now(); last !== n; last = await now()) await until(async () => (await now()) !== last, `${n} waiting (${last} are)`, MANY);
+    };
     /** `n` small frames that do nothing. */
     const idle = (c: Client, n: number) => {
       for (let i = 0; i < n; i++) c.send({ t: "unsub", qid: "none" } as ClientMessage);

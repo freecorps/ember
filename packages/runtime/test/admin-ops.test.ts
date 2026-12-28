@@ -1,8 +1,9 @@
 // Dashboard schedules and files (admin-api.ts handleOps): jobs run and cancel through the engine's scheduler, a cron
 // runs now on its shard, files list / content / upload / delete through the shard's file storage (referenced files
 // are refused, bytes always come back as an attachment).
-import { runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { byHand, runAlarm } from "./alarms.ts";
 import { api, shardStub } from "./helpers.ts";
 
 const admin = (path: string, init: { body?: unknown; raw?: BodyInit; method?: string; headers?: Record<string, string> } = {}) =>
@@ -32,7 +33,7 @@ describe("schedules", () => {
     const run = await json(admin("jobs/run", { body: { shard, fn: "jobs:record", args: { label: "now" } } }));
     expect(run.status).toBe(200);
     expect(run.body.value).toBeTypeOf("string");
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     expect((await runs(shard)).map((r) => r.label)).toContain("now");
 
     expect((await json(admin("jobs/run", { body: { shard, fn: "messages:list", args: {} } }))).status).toBe(404);
@@ -43,7 +44,7 @@ describe("schedules", () => {
   it("runs a cron now, on its own shard, with its own args", async () => {
     const r = await json(admin("crons/run", { body: { name: "every-5" } }));
     expect(r.status).toBe(200);
-    await runDurableObjectAlarm(shardStub("org:crons"));
+    await runAlarm(shardStub("org:crons"));
     expect((await runs("org:crons")).map((x) => x.label)).toContain("every-5");
     expect((await json(admin("crons/run", { body: { name: "nope" } }))).status).toBe(404);
     expect((await json(admin("crons/run", { method: "POST", raw: "not json" }))).status).toBe(400);
@@ -54,27 +55,30 @@ describe("schedules", () => {
 describe("files", () => {
   it("upload, content as an attachment with the real type in a header, delete; referenced files refused", async () => {
     const shard = "ops:files";
-    const up = await json(admin(`files/upload?shard=${shard}&contentType=${encodeURIComponent("text/html")}`, { raw: "<script>alert(1)</script>" }));
-    expect(up.status).toBe(200);
-    const id = up.body.value.id as string;
-    const content = await admin(`files/content?shard=${shard}&id=${encodeURIComponent(id)}`);
-    expect(content.headers.get("content-type")).toBe("application/octet-stream");
-    expect(content.headers.get("content-disposition")).toBe("attachment");
-    expect(content.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(content.headers.get("x-ember-content-type")).toBe("text/html");
-    expect(await content.text()).toBe("<script>alert(1)</script>");
-    // The list is the shard's `_files` table (read-only browser).
-    const list = await json(admin(`data?shard=${shard}&table=_files`));
-    expect(list.body.rows.map((r: { id: string }) => r.id)).toContain(id);
+    // By hand: the collector takes a file that nothing points at.
+    await byHand(shardStub(shard), async () => {
+      const up = await json(admin(`files/upload?shard=${shard}&contentType=${encodeURIComponent("text/html")}`, { raw: "<script>alert(1)</script>" }));
+      expect(up.status).toBe(200);
+      const id = up.body.value.id as string;
+      const content = await admin(`files/content?shard=${shard}&id=${encodeURIComponent(id)}`);
+      expect(content.headers.get("content-type")).toBe("application/octet-stream");
+      expect(content.headers.get("content-disposition")).toBe("attachment");
+      expect(content.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(content.headers.get("x-ember-content-type")).toBe("text/html");
+      expect(await content.text()).toBe("<script>alert(1)</script>");
+      // The list is the shard's `_files` table (read-only browser).
+      const list = await json(admin(`data?shard=${shard}&table=_files`));
+      expect(list.body.rows.map((r: { id: string }) => r.id)).toContain(id);
 
-    // A file a document points at cannot be deleted.
-    const photo = await api("mutation", { fn: "files:add", args: { title: "p", file: id }, shard });
-    expect(photo.status).toBe(200);
-    const refused = await json(admin(`files/delete?shard=${shard}&id=${encodeURIComponent(id)}`, { method: "POST", raw: "" }));
-    expect([refused.status, refused.body.error.code]).toEqual([409, "FileInUse"]);
-    const free = await json(admin(`files/upload?shard=${shard}`, { raw: "free" }));
-    const del = await json(admin(`files/delete?shard=${shard}&id=${encodeURIComponent(free.body.value.id)}`, { method: "POST", raw: "" }));
-    expect(del.status).toBe(200);
+      // A file a document points at cannot be deleted.
+      const photo = await api("mutation", { fn: "files:add", args: { title: "p", file: id }, shard });
+      expect(photo.status).toBe(200);
+      const refused = await json(admin(`files/delete?shard=${shard}&id=${encodeURIComponent(id)}`, { method: "POST", raw: "" }));
+      expect([refused.status, refused.body.error.code]).toEqual([409, "FileInUse"]);
+      const free = await json(admin(`files/upload?shard=${shard}`, { raw: "free" }));
+      const del = await json(admin(`files/delete?shard=${shard}&id=${encodeURIComponent(free.body.value.id)}`, { method: "POST", raw: "" }));
+      expect(del.status).toBe(200);
+    });
     expect((await admin(`files/content?shard=${shard}&id=nope`)).status).toBe(404);
     expect((await json(admin(`files/upload?shard=bad`, { raw: "x" }))).status).toBe(400);
     // Over the limit without a content-length (streamed): refused once it passes the limit.

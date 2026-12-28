@@ -5,7 +5,7 @@
 // changed bucket); `open` (refused when `max(rowid)` moved; the W5 marker; the held shard registers on its retry);
 // M2 after `open`; the legacy table's batched deletion, `keepLegacy` and `dropLegacy`; the root's registry sentinels.
 // The steps run in order on one environment (isolated storage per file), as one migration would.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { bucketOf, DIR_PROTOCOL, DocSetHash, type DirLayoutRecord } from "@freecorps/ember-server";
 import { DIR_TEST_FLAG, dirTest, SENTINEL_KEY, type DirRoot, type SentinelSink } from "../src/directory.ts";
@@ -13,7 +13,8 @@ import { GATE_META } from "../src/directory-gate.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { SHARDS_TABLE_DDL } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
-import { alarmUntil, api } from "./helpers.ts";
+import { byHand, runAlarm } from "./alarms.ts";
+import { alarmUntil, api, evicted } from "./helpers.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "mig-1" };
@@ -419,7 +420,7 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
   it("M2: after open, a receiving kind's announcement is still served and a stale-layout shard is forwarded, never held", async () => {
     dirTest.layout = SECRET;
     // Restarted buckets ask the root at once (no `closed` heard within the second), as after the pause's pacing.
-    for (let b = 0; b < N; b++) await evictDurableObject(bucket(b));
+    for (let b = 0; b < N; b++) await evicted(bucket(b));
     const [target] = names("receiver", 1);
     expect(await register(target!)).not.toBeNull();
     const at = Number(await bucketRow(target!));
@@ -445,23 +446,25 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
     dirTest.deleteBatch = 7;
     const before = await legacyCount();
     expect(before).toBeGreaterThan(14);
-    await runDurableObjectAlarm(gm());
+    await runAlarm(gm());
     expect(await legacyCount()).toBe(before);
     expect(await status()).toMatchObject({ keepLegacy: true });
-    // A batch while kept deletes nothing; once dropped, one batch, read around it in one synchronous section (the
-    // alarm also runs on its own).
+    // A batch while kept deletes nothing; once dropped, one batch, read around it in one synchronous section.
     const one = await runInDurableObject(gm(), (i: Shard, state) => {
       const kept = (i as unknown as { legacy: { deleteBatch(): boolean } }).legacy.deleteBatch();
       return { kept, a: Number(state.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_shard_directory").one().n) };
     });
     expect(one).toEqual({ kept: false, a: before });
-    expect((await post({ dropLegacy: true })).status).toBe(200);
-    expect(await status()).toMatchObject({ keepLegacy: false });
-    const batch = await runInDurableObject(gm(), (i: Shard, state) => {
-      const n = () => Number(state.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_shard_directory").one().n);
-      const b = n();
-      const more = (i as unknown as { legacy: { deleteBatch(): boolean } }).legacy.deleteBatch();
-      return { deleted: b - n(), more, left: n() };
+    // The alarm by hand from here: by itself it may have deleted every batch before the look at one.
+    const batch = await byHand(gm(), async () => {
+      expect((await post({ dropLegacy: true })).status).toBe(200);
+      expect(await status()).toMatchObject({ keepLegacy: false });
+      return runInDurableObject(gm(), (i: Shard, state) => {
+        const n = () => Number(state.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_shard_directory").one().n);
+        const b = n();
+        const more = (i as unknown as { legacy: { deleteBatch(): boolean } }).legacy.deleteBatch();
+        return { deleted: b - n(), more, left: n() };
+      });
     });
     expect(batch.deleted).toBe(Math.min(7, before));
     expect(batch.more).toBe(batch.left > 0);

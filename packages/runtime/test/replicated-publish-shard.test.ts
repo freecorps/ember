@@ -315,10 +315,11 @@ describe("global:main publishes under the test flag", () => {
       let state: { rates: number; failed: string[] } = { rates: 0, failed: [] };
       for (let n = 0; n < 600 && state.failed.length === 0; n++) {
         await new Promise((r) => setTimeout(r, 10));
-        state = {
-          rates: Number((await sql("SELECT COUNT(*) AS n FROM rates"))[0]!.n),
-          failed: (await sql("SELECT last_error FROM _jobs WHERE last_error IS NOT NULL")).map((r) => String(r.last_error)),
-        };
+        // Both in one turn: the batch may run between two.
+        state = await runInDurableObject(gm(), (_i: Shard, { storage: { sql } }) => ({
+          rates: Number(sql.exec("SELECT COUNT(*) AS n FROM rates").one().n),
+          failed: sql.exec("SELECT last_error FROM _jobs WHERE last_error IS NOT NULL").toArray().map((r) => String(r.last_error)),
+        }));
       }
       expect(state.rates).toBe(2);
       expect(state.failed).toHaveLength(1);

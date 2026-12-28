@@ -12,6 +12,7 @@ import { recordDeliveryEvent, setMetricsSink } from "../src/metrics.ts";
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
+import { byHand } from "./alarms.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -218,11 +219,25 @@ describe("a bucket that does not answer", () => {
       tries++;
       throw new Error("the bucket is down");
     });
-    await run(org, "put", { addresses: [a, b] });
-    await until(async () => expect(await claims(b)).toEqual([org]));
-    const at = await inside(org, (i) => i.storedAlarm!);
-    // The alarm of the first retry, and no request before it.
-    expect(at - Date.now()).toBeLessThanOrEqual(1100);
+    /** Every alarm that the shard sets, and when it did. */
+    const arms: Array<{ at: number; when: number }> = [];
+    await inside(org, (_i, { storage }) => {
+      const real = storage.setAlarm.bind(storage);
+      storage.setAlarm = (at, o) => (arms.push({ at: Number(at), when: Date.now() }), real(at, o));
+    });
+    // The second call is not made while the test looks at the first.
+    await byHand(shardStub(org), async () => {
+      await run(org, "put", { addresses: [a, b] });
+      await until(async () => expect(await claims(b)).toEqual([org]));
+      await until(async () => expect(await sql(org, `SELECT attempts FROM _ember_gidx_lanes WHERE b = ${down}`)).toEqual([{ attempts: 1 }]));
+      const next = Number((await sql(org, `SELECT next_at FROM _ember_gidx_lanes WHERE b = ${down}`))[0]!.next_at);
+      const failed = (await shardStub(org).inspect()).globalIndexes![0]!.lastFailure!.at;
+      expect(next - failed).toBeGreaterThanOrEqual(800);
+      expect(next - failed).toBeLessThanOrEqual(1000);
+      // The alarm of the first retry, and no request before it. The call's own, which stands for a crash, comes much later: it goes at the end of the run.
+      // (Set when that time is over, it is the soonest there is.)
+      await until(() => expect(arms.some((x) => x.at === Math.max(next, x.when + 1)), JSON.stringify({ next, arms })).toBe(true));
+    });
     await until(() => expect(tries).toBeGreaterThan(2));
     expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down", retried: 0, lastFailure: { at: expect.any(Number), reason: "threw", bucket: down, error: "Unavailable: the bucket is down" } }]);
     up = true;
@@ -367,7 +382,8 @@ describe("a bucket that does not answer", () => {
     first = false;
     await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
     await inside(org, (i) => (i as unknown as { gidx: { kick(): void } }).gidx.kick());
-    await until(() => expect(under).toBeGreaterThan(0));
+    // They have all the slots that they may.
+    await until(() => expect(under).toBeGreaterThanOrEqual(INDEX_SENDER.lanes - INDEX_SENDER.fresh));
     await run(org, "put", { addresses: [other] });
     await until(async () => expect(await claims(other)).toEqual([org]), 3_000);
     expect(most).toBe(INDEX_SENDER.lanes - INDEX_SENDER.fresh);
@@ -441,13 +457,16 @@ describe("a bucket that does not answer", () => {
     });
     await run(org, "put", { addresses: [a] });
     await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1 }));
-    const at = Date.now() + 1400;
-    await sql(org, `UPDATE _ember_gidx_lanes SET next_at = ${at} WHERE attempts > 0`);
-    up = true;
     const same = Array.from({ length: 4000 }, (_, i) => `l${i}-${org}@example.test`).find((x) => bucketOf(x) === bucketOf(a))!;
-    // The job makes the commit arm: before, 30 s from now.
-    await run(org, "putAndLater", { address: same, ms: 60_000 });
-    expect(await inside(org, (i) => i.storedAlarm)).toBeLessThanOrEqual(at + 100);
+    // The job makes the commit arm: before, 30 s from now. All in one turn, or the retry's time comes before the look at the alarm.
+    const [at, alarm] = await inside(org, async (i, s) => {
+      const at = Date.now() + 1400;
+      s.storage.sql.exec("UPDATE _ember_gidx_lanes SET next_at = ? WHERE attempts > 0", at);
+      up = true;
+      expect(await (i as unknown as Shard).mutation(org, "boxes:putAndLater", { address: same, ms: 60_000 }, null)).toMatchObject({ ok: true });
+      return [at, i.storedAlarm];
+    });
+    expect(alarm).toBeLessThanOrEqual(at + 100);
     await until(async () => expect([await claims(a), await claims(same)]).toEqual([[org], [org]]), 5000);
   });
 
@@ -565,9 +584,9 @@ describe("a call that does not come back (#706)", () => {
     // The first calls hold no connection any more by the time of the second ones.
     Object.assign(INDEX_SENDER, { firstMs: 150, timeoutMs: 1500, openMs: 150 });
     let [under, most, first] = [0, 0, true];
+    /** As the shard makes them: two calls to two objects may arrive the other way round. */
     const order: number[] = [];
     network(org, async (a, pass) => {
-      if (!first) order.push(a.b);
       if (down.has(a.b)) {
         if (first) return new Promise(() => {});
         most = Math.max(most, ++under);
@@ -576,24 +595,26 @@ describe("a call that does not come back (#706)", () => {
       if (first && a.b === bucketOf(shed)) return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 60_000 } as unknown as Awaited<ReturnType<Receive>>;
       return pass();
     });
-    await run(org, "put", { addresses: some });
-    // Nobody is tried again before all 17 failed.
-    await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1e15 WHERE attempts > 0");
-    await until(async () => {
-      await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1e15 WHERE attempts > 0");
-      expect((await said(org)).failing).toBe(17);
-    });
-    await sleep(200);
-    INDEX_SENDER.openMs = openMs;
-    first = false;
     // How many of the second calls were over as the commit of `other` was made, and as its call left.
     let over = 0;
     const overAt: number[] = [];
+    around(org, "deliver", async function (real: () => Promise<void>, b: number) {
+      if (!first) order.push(b);
+      if (!first && b === bucketOf(other)) overAt.push(over);
+      await real().finally(() => (over += first ? 0 : 1));
+      // Nobody is tried again before all 17 failed: each is put off in the turn in which it did. One that hung twice is no longer one that was cut off.
+      if (first) this.host.driver.exec("UPDATE _ember_gidx_lanes SET next_at = 1e15 WHERE attempts > 0");
+    });
+    await run(org, "put", { addresses: some });
+    await until(async () => expect((await said(org)).failing).toBe(17));
+    await sleep(200);
+    INDEX_SENDER.openMs = openMs;
+    first = false;
     around(org, "onChanges", (real: () => boolean) => (overAt.push(over), real()));
-    around(org, "deliver", (real: () => Promise<void>, b: number) => (b === bucketOf(other) && overAt.push(over), real().finally(() => over++)));
     await sql(org, `UPDATE _ember_gidx_lanes SET next_at = CASE b WHEN ${bucketOf(shed)} THEN 2 ELSE 1 END WHERE attempts > 0`);
     await again(org);
-    await until(() => expect(under).toBeGreaterThan(0));
+    // They have all the connections that they may.
+    await until(() => expect(under).toBeGreaterThanOrEqual(INDEX_SENDER.connections - 1));
     overAt.length = 0;
     await run(org, "put", { addresses: [other] });
     await until(async () => expect(await claims(other)).toEqual([org]));

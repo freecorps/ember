@@ -8,12 +8,13 @@
 // - "Sign out everywhere" reaches a shard created after the switch, which the registry (and so a dashboard's D1 pick)
 //   never lists; a custom claim is reported `underived`; a derived shard that cannot be reached is reported `failed`;
 //   one that does not exist is not created.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
 import { SHARDS_TABLE_DDL } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
+import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, is, sleep, type Client } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -100,8 +101,8 @@ describe("#218's criterion: D1 writes per hour ≤ N + kinds, 0 per-shard upsert
       expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: "global:main" })).status).toBe(200);
       for (const s of [...names, "global:main"]) await tick(s);
       clock += HOUR;
-      for (const b of buckets) await runDurableObjectAlarm(bucket(b));
-      await runDurableObjectAlarm(root());
+      for (const b of buckets) await runAlarm(bucket(b));
+      await runAlarm(root());
       const w = await writes();
       const shards = w.filter((x) => x.tbl === "shards");
       perHour.push({ shards: shards.filter((x) => !x.name.includes(" ")).map((x) => x.name), sentinels: shards.filter((x) => x.name.includes(" ")).length, aggregates: w.filter((x) => x.tbl === "shard_buckets").length });
@@ -121,7 +122,7 @@ describe("#218's criterion: D1 writes per hour ≤ N + kinds, 0 per-shard upsert
     // Idle for two hours: no D1 write at all.
     await resetWrites();
     clock += 2 * HOUR;
-    for (const b of buckets) await runDurableObjectAlarm(bucket(b));
+    for (const b of buckets) await runAlarm(bucket(b));
     for (const s of [...names, "global:main"]) await tick(s);
     expect(await writes()).toEqual([]);
   });

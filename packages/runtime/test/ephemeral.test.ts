@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { EPHEMERAL_BURST, EPHEMERAL_MAX_PAYLOAD_CHARS, EPHEMERAL_TTL_CLOSE, EPHEMERAL_TTL_MS } from "../src/ephemeral.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
-import { connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { catalogued, connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 
 type Joined = Extract<ServerMessage, { t: "joined" }>;
 type Msg = Extract<ServerMessage, { t: "msg" }>;
@@ -31,6 +31,7 @@ async function join(c: Client, ch: string, state?: unknown): Promise<Joined> {
 /** Rows written and version of the shard, and its `_ember_changes` rows (read in the object). */
 async function writes(shard: string) {
   const stub = shardStub(shard);
+  await catalogued(shard);
   const info = await stub.inspect();
   const changes = await runInDurableObject(stub, (_i, state) => Number(state.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_changes").toArray()[0]?.n ?? 0));
   return { written: info.rows.written, version: info.version, changes };

@@ -3,7 +3,7 @@
 // sides decide is packages/server/test/projection.test.ts and the model (test/projection-model).
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineApp, defineProjection, defineSchema, defineTable, DIR_PROTOCOL, internalAction, makeId, mutation, partitionOf, v, type ActionCtx, type ProjectionCall, type ProjectionDefinition } from "@freecorps/ember-server";
+import { defineApp, defineProjection, defineSchema, defineTable, DIR_PROTOCOL, internalAction, makeId, mutation, partitionOf, v, type ActionCtx, ProjectionSource, type ProjectionCall, type ProjectionDefinition } from "@freecorps/ember-server";
 import { ActionRunner, type ShardApi } from "../src/actions.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
@@ -16,6 +16,7 @@ import { PROJECTION_SENDER, ProjectionSender } from "../src/projection-sender.ts
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
+import { byHand, turnOf } from "./alarms.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -114,6 +115,17 @@ const network = (on: (a: Parameters<Receive>[0], pass: () => ReturnType<Receive>
 };
 const begin = async (org: string) => expect(await shardStub(org).importBegin(org, { tables: ["orders"] })).toMatchObject({ ok: true });
 const batch = async (org: string, amount: number) => expect(await shardStub(org).importBatch(org, { table: "orders", docs: [{ _id: makeId("orders", 5, Math.random), _creationTime: 5, amount }] })).toMatchObject({ ok: true });
+/** Every failure that a shard stores for the test's projection, in order. The next try takes the place of one soon after, before a slow test looks. */
+const failures = () => {
+  const seen: Array<[attempts: number, error: string]> = [];
+  const proto = ProjectionSource.prototype as unknown as { save(id: string, s: { attempts: number; error: string | null }, epoch: string): void };
+  const real = proto.save;
+  vi.spyOn(proto, "save").mockImplementation(function (this: typeof proto, id, s, epoch) {
+    real.call(this, id, s, epoch);
+    if (id === current.manifest.id && s.error !== null && seen.at(-1)?.[0] !== s.attempts) seen.push([s.attempts, s.error]);
+  });
+  return seen;
+};
 const quiet = () => vi.spyOn(console, "error").mockImplementation(() => undefined);
 
 beforeEach(() => {
@@ -183,7 +195,8 @@ describe("from a commit to the list", () => {
     // The commits take a few windows, more on a slow machine.
     const windows = 1 + Math.floor(ms / window);
     expect([runs.length <= windows, calls.mock.calls.length <= windows, runs.at(-1)]).toEqual([true, true, 1_001]);
-  });
+    // A thousand commits one after the other: a slow machine takes more than the 20 s of the other tests.
+  }, 60_000);
 
   it("a page goes on where the last one ended", async () => {
     const shards = Array.from({ length: 7 }, fresh);
@@ -378,8 +391,9 @@ describe("what goes wrong", () => {
     await run(org);
     await sent(org, 1);
     broken = (sum) => sum === 2;
+    const failed = failures();
     await run(org);
-    await until(async () => expect(await state(org)).toMatchObject({ attempts: 2, error: "no sum of 2" }));
+    await until(() => expect(failed.slice(0, 2)).toEqual([[1, "no sum of 2"], [2, "no sum of 2"]]));
     expect(log).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`projection ${current.name}: map failed in ${org}: no sum of 2`)));
     expect(await sumOf(org)).toBe(1);
     await run(org);
@@ -390,15 +404,15 @@ describe("what goes wrong", () => {
   it("a request without an answer, and one that is shed, are tried again", async () => {
     const org = fresh();
     quiet();
+    const failed = failures();
     let n = 0;
     network((a, pass) => {
       if (a.shard !== org || ++n > 2) return pass();
       return n === 1 ? Promise.reject(new Error("the network")) : Promise.resolve({ ok: false, code: "DirectoryBusy", reason: "upserts", message: "above", retryAfterMs: 500 });
     });
     await run(org);
-    await until(async () => expect(await state(org)).toMatchObject({ attempts: 1, error: "Unavailable: the network" }));
-    await until(async () => expect(await state(org)).toMatchObject({ attempts: 2, error: "DirectoryBusy: above" }));
     await sent(org, 1);
+    expect(failed).toEqual([[1, "Unavailable: the network"], [2, "DirectoryBusy: above"]]);
   });
 
   it("a request that hangs holds the alarm turn for a second only, with an alarm behind it, and the commits go on", async () => {
@@ -421,27 +435,30 @@ describe("what goes wrong", () => {
     const org = fresh();
     await run(org);
     await sent(org, 1);
-    await run(org);
-    runs.length = 0;
-    // As the platform leaves it when `map` ended the isolate: the mark is overdue, and no line of it says why.
-    await inside(org, async (_i, s) => {
-      await s.storage.deleteAlarm();
-      s.storage.sql.exec("UPDATE _ember_proj_state SET due = ?", Date.now() - 60_000);
-    });
-    await evictDurableObject(shardStub(org));
-    const alarm = await inside(org, async (i, s) => {
-      await i.alarm({ retryCount: 1, isRetry: true });
-      const at = await s.storage.getAlarm();
-      await s.storage.deleteAlarm();
-      return at;
-    });
-    expect([runs, alarm]).toEqual([[], expect.any(Number)]);
     let seen: Awaited<ReturnType<typeof state>>;
-    await inside(org, async (i, s) => {
-      const { proj } = i as unknown as { proj: { host: { run(p: unknown): unknown } } };
-      const real = proj.host.run;
-      proj.host.run = (p) => ((seen ??= s.storage.sql.exec("SELECT due, attempts, error FROM _ember_proj_state").toArray()[0]), real(p));
-      await i.alarm({ retryCount: 0, isRetry: false });
+    // The commit and the restarted object set its alarm to now: the two turns here, and none before them.
+    await byHand(shardStub(org), async () => {
+      await run(org);
+      runs.length = 0;
+      // As the platform leaves it when `map` ended the isolate: the mark is overdue, and no line of it says why.
+      await inside(org, async (_i, s) => {
+        await s.storage.deleteAlarm();
+        s.storage.sql.exec("UPDATE _ember_proj_state SET due = ?", Date.now() - 60_000);
+      });
+      await evictDurableObject(shardStub(org));
+      const alarm = await inside(org, async (i, s) => {
+        await turnOf(i, s, { retryCount: 1, isRetry: true });
+        const at = await s.storage.getAlarm();
+        await s.storage.deleteAlarm();
+        return at;
+      });
+      expect([runs, alarm]).toEqual([[], expect.any(Number)]);
+      await inside(org, async (i, s) => {
+        const { proj } = i as unknown as { proj: { host: { run(p: unknown): unknown } } };
+        const real = proj.host.run;
+        proj.host.run = (p) => ((seen ??= s.storage.sql.exec("SELECT due, attempts, error FROM _ember_proj_state").toArray()[0]), real(p));
+        await turnOf(i, s, { retryCount: 0, isRetry: false });
+      });
     });
     expect(seen!).toMatchObject({ attempts: 1, error: expect.stringContaining("restarted") });
     expect(Number(seen!.due)).toBeGreaterThan(Date.now() - 1_000);

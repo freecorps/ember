@@ -3,13 +3,14 @@
 // registers straight in its bucket, as when slice 2's dual write (or today's `global` layout) registered it there. The
 // announcement (`global:main.registerShard`, until slice 5b's `announceTarget`) runs after the bucket's ack, in the
 // background, never on the gate's path. Under the test flag (the `catalog` project), with this file's own schema.
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type DirLayoutRecord, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import { BROADCAST_TARGETS } from "../src/replicated.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -123,7 +124,7 @@ describe("a receiving kind's direct bucket registration (catalog §8)", () => {
     }
     // global:main is back: the tick (brought forward) announces the shard, which then gets its snapshot.
     await runInDurableObject(byName(shard), (_i: Shard, s) => void s.storage.sql.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'next_maint'", String(Date.now() - 1)));
-    expect(await runDurableObjectAlarm(byName(shard))).toBe(true);
+    expect(await runAlarm(byName(shard))).toBe(true);
     await until(() => meta(shard, "bcast_announced"), (v) => v === "1", "the announcement");
     expect(await meta(shard, "bcast_pending")).toBeNull();
     await until(() => call("query", "t:rates", {}, shard), (n) => (n as number) >= 1, "the initial snapshot");

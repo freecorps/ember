@@ -3,12 +3,13 @@
 // shard whose storage holds an open one, and what callers are told when the platform refuses a commit. The sweep that
 // stops every write turn at every write is test/turn-guard.test.ts (the `cut` project).
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { seededRandom } from "@freecorps/ember-server";
 import { CUT_TEST_FLAG } from "../src/cut-test.ts";
 import { forgetVerifiedInIsolate, type Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
-import { api, connect, hello, shardStub, sleep } from "./helpers.ts";
+import { byHand } from "./alarms.ts";
+import { api, catalogued, connect, hello, shardStub, sleep, soon } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const OPEN = {
@@ -445,6 +446,7 @@ describe("a stored open guard", () => {
       const stub = shardStub(shard);
       expect((await send(shard)).body.ok).toBe(true);
       await stub.enqueueJob(shard, { fn: "messages:send", args: { channel: "g", body: "job" }, runAt: Date.now() + 86_400_000 });
+      await catalogued(shard);
       await storeOpenGuard(shard, where);
       const before = await dump(shard);
       const id = (await inside(shard, (_i, s) => s.id.toString()));
@@ -484,6 +486,7 @@ describe("a stored open guard", () => {
   it("a connection that does not check foreign keys is refused too (TransactionGuardOff)", async () => {
     const shard = "guard:fk-off";
     expect((await send(shard)).body.ok).toBe(true);
+    await catalogued(shard);
     const before = await dump(shard);
     await inside(shard, async (i, s) => {
       s.storage.sql.exec("PRAGMA foreign_keys = OFF");
@@ -552,6 +555,9 @@ describe("the data of a stopped shard is accepted", () => {
 
   it("file references are counted again: a file a document still names is not collected", async () => {
     const shard = "guard:accept-files";
+    const { gcGraceMs } = config.files!;
+    config.files!.gcGraceMs = 600_000; // the one that no document names is still there to look at, however long this takes
+    onTestFinished(() => void (config.files!.gcGraceMs = gcGraceMs!));
     const ids: string[] = [];
     for (let n = 0; n < 2; n++) {
       const t = (await api("mutation", { fn: "files:generate", args: {}, shard })).body.value as { storageId: string };
@@ -559,13 +565,15 @@ describe("the data of a stopped shard is accepted", () => {
       await inside(shard, (_i, s) => void s.storage.sql.exec("UPDATE _files SET state = 'ready' WHERE id = ?", t.storageId));
     }
     expect((await api("mutation", { fn: "files:add", args: { title: "kept", file: ids[0] }, shard })).body.ok).toBe(true);
-    // As a transaction stopped between a document and its count leaves them.
-    await inside(shard, (_i, s) => {
-      s.storage.sql.exec("UPDATE _files SET refcount = 0, zero_since = 1 WHERE id = ?", ids[0]!);
-      s.storage.sql.exec("UPDATE _files SET refcount = 1, zero_since = NULL WHERE id = ?", ids[1]!);
+    // As a transaction stopped between a document and its count leaves them. No alarm between that and the guard: it would collect the file.
+    await byHand(shardStub(shard), async () => {
+      await inside(shard, (_i, s) => {
+        s.storage.sql.exec("UPDATE _files SET refcount = 0, zero_since = 1 WHERE id = ?", ids[0]!);
+        s.storage.sql.exec("UPDATE _files SET refcount = 1, zero_since = NULL WHERE id = ?", ids[1]!);
+      });
+      await storeOpenGuard(shard, "its own row");
+      await evictDurableObject(shardStub(shard));
     });
-    await storeOpenGuard(shard, "its own row");
-    await evictDurableObject(shardStub(shard));
     expect((await accept(shard)).body).toMatchObject({ ok: true, refcounts: 1 });
     const files = await rowsOf(shard, "SELECT id, refcount, zero_since IS NULL AS held FROM _files");
     expect(files.find((f) => f.id === ids[0])).toMatchObject({ refcount: 1, held: 1 });
@@ -664,7 +672,8 @@ describe("the data of a stopped shard is accepted", () => {
     expect((await send(shard)).body.ok).toBe(true);
     await storeOpenGuard(shard, "its own row");
     await evictDurableObject(shardStub(shard));
-    const [one, two] = [await shardStub(shard).acceptPartialWrite(shard, "ada"), await shardStub(shard).acceptPartialWrite(shard, "bob")];
+    // Both before that alarm, which is due a second after the first.
+    const [one, two] = await byHand(shardStub(shard), async () => [await shardStub(shard).acceptPartialWrite(shard, "ada"), await shardStub(shard).acceptPartialWrite(shard, "bob")]);
     expect(two).toEqual(one);
     for (let n = 0; n < 200 && (await shardStub(shard).status(shard).catch(() => null))?.migrationError !== null; n++) await sleep(50);
     expect(await shardStub(shard).status(shard)).toMatchObject({ migrationError: null, accepted: [{ by: "ada" }] });
@@ -1002,7 +1011,7 @@ describe("a commit and the alarm it needs", () => {
     const left = await inside(shard, async (_i, s) => ({ alarm: await s.storage.getAlarm(), jobs: s.storage.sql.exec("SELECT state FROM _jobs").toArray(), version: s.storage.sql.exec("SELECT MAX(version) AS v FROM _ember_changes").toArray()[0]!.v }));
     expect(left).toEqual({ alarm: null, jobs: [{ state: "pending" }], version: 1 });
     expect(await list(shard)).toEqual(["x"]);
-    for (let i = 0; i < 100 && (await list(shard)).length < 2; i++) await sleep(20);
+    await soon(async () => (await list(shard)).length >= 2);
     expect(await list(shard)).toEqual(["x", "job"]);
     expect(await inside(shard, (_i, s) => s.storage.sql.exec("SELECT state FROM _jobs").toArray())).toEqual([{ state: "success" }]);
   });

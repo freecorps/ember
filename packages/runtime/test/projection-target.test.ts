@@ -86,6 +86,13 @@ const together = (n: number): string[] => {
 const sql = <R = Record<string, unknown>>(stub: DurableObjectStub, q: string, ...p: unknown[]) => runInDurableObject(stub, (_i, s) => s.storage.sql.exec(q, ...(p as never[])).toArray() as R[]);
 const bucket = (b: number) => gidxStub(env as never, b) as unknown as DurableObjectStub;
 const status = async () => (await shardStub(HUB).inspect()).projectionTargets;
+/** The first start of `global:main` has asked every bucket for this projection: from here on only a notice, or the check of a later start, brings it a row. */
+const asked = async () => {
+  await top();
+  await until(async () => expect((await sql(shardStub(HUB), "SELECT full_by FROM _ember_proj_targets WHERE proj = ?", current.manifest.id))[0]?.full_by ?? null).not.toBeNull());
+};
+/** `global:main` has said that it has what bucket `b` gave it: no notice is owed, and nobody asks again. */
+const received = (b: number) => until(async () => expect(await sql(bucket(b), "SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id)).toEqual([{ next_at: null }]));
 const quiet = (m: "warn" | "error") => vi.spyOn(console, m).mockImplementation(() => undefined);
 const notices = (on: (projs: string[], pass: () => ReturnType<Shard["projNotice"]>, b: number) => ReturnType<Shard["projNotice"]>) => {
   const real = Shard.prototype.projNotice;
@@ -206,6 +213,7 @@ describe("what goes wrong", () => {
     const a = fresh();
     let lost = 0;
     const spy = notices((projs, pass) => (projs.includes(current.manifest.id) && lost++ < 1 ? Promise.reject(new Error("the network")) : pass()));
+    await asked();
     await run(a);
     await shows([[a, 1]]);
     expect(lost).toBeGreaterThan(1);
@@ -255,6 +263,7 @@ describe("what goes wrong", () => {
     // `0 * -1`: JSON has no name for it.
     deploy(projection(`neg${names++}`, { times: -1 }));
     await restart();
+    await asked();
     const [a, b, c] = together(3) as [string, string, string];
     await run(a, "put", { amount: 0 });
     await run(b, "put", { amount: 5 });
@@ -266,6 +275,7 @@ describe("what goes wrong", () => {
     await run(c, "put", { amount: 7 });
     await until(async () => expect(await status()).toMatchObject([{ rows: 2, invalid: { n: 1, shards: [a] }, failing: [], complete: false }]));
     expect(await top()).toEqual([[b, -5], [c, -7]]);
+    await received(partitionOf(a, N));
     const pulls = vi.spyOn(Shard.prototype, "projPull");
     const told = notices((_projs, pass) => pass());
     await sleep(2_500);
@@ -311,8 +321,9 @@ describe("what goes wrong", () => {
     await run(a);
     await until(async () => expect(await sql(bucket(b), "SELECT shard FROM _ember_proj_news WHERE proj = ?", current.manifest.id)).toEqual([{ shard: a }]));
     answer();
+    // Before the row: another check may bring that too.
+    await until(() => expect(heard.mock.calls.some(([given]) => given.some((x) => x.proj === current.manifest.id))).toBe(true));
     await shows([[a, 2]]);
-    expect(heard.mock.calls.some(([given]) => given.some((x) => x.proj === current.manifest.id))).toBe(true);
   });
 
   it("a bucket from before the feed's triggers gets them, and what it had written then is read", async () => {
@@ -324,9 +335,14 @@ describe("what goes wrong", () => {
     await evictDurableObject(bucket(b));
     await run(a);
     await shows([[a, 2]]);
+    await received(b);
     // An earlier version writes the row, and no time for the notice. The next boot finds it.
-    await sql(bucket(b), "UPDATE _ember_proj SET value = '{\"sum\":9}' WHERE shard = ?", a);
-    expect(await sql(bucket(b), "SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id)).toEqual([{ next_at: null }]);
+    // Looked at in the turn that writes it: any later turn of the bucket may find it too.
+    const owed = await runInDurableObject(bucket(b), (_i, { storage }) => {
+      storage.sql.exec("UPDATE _ember_proj SET value = '{\"sum\":9}' WHERE shard = ?", a);
+      return storage.sql.exec("SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id).toArray();
+    });
+    expect(owed).toEqual([{ next_at: null }]);
     await evictDurableObject(bucket(b));
     expect(await gidxStub(env as never, b).gidxManage({ ...L, b, ops: [] })).toMatchObject({ ok: true });
     await shows([[a, 9]]);

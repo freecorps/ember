@@ -5,10 +5,11 @@ import { expect } from "vitest";
 import { action, createEngine, defineApp, defineSchema, defineTable, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, seededRandom, unsafeRef, v, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
+import type { AcceptAnswer } from "../src/accept.ts";
 import { cutTest } from "../src/cut-test.ts";
 import { createEmberWorker, REPLICA_APPLY_FN, type EmberConfig, type Shard } from "../src/index.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
-import { shardStub, sleep } from "./helpers.ts";
+import { shardStub, sleep, SOON, soon } from "./helpers.ts";
 import { withoutNewer } from "./older-app.ts";
 import { config } from "./worker.ts";
 
@@ -773,7 +774,10 @@ export async function cutAt(t: Turn, at: number | undefined, unguarded = false, 
   await inside(shard, async (i, s) => {
     // Registered, as far as it knows: the real call writes at a time of its own, which would shift the numbers of the
     // turn's writes, and makes the real `global:main` deliver its copies to this shard in the middle of them.
-    (i as unknown as { setMeta(key: string, value: string): void }).setMeta("catalog_registered", String(Date.now()));
+    // The registry's D1 is told by the first call that names the shard, and the shard writes that it was: the same.
+    const own = i as unknown as { setMeta(key: string, value: string): void; deleteMeta(key: string): void };
+    for (const k of ["catalog_registered", "catalog_at"]) own.setMeta(k, String(Date.now()));
+    own.deleteMeta("catalog_due");
     await t.setup?.(i, s, shard);
     await s.storage.deleteAlarm();
   });
@@ -787,15 +791,20 @@ export async function cutRun(t: Pick<Turn, "run" | "ahead">, at: number | undefi
     Object.assign(cutTest, { storage: s.storage, id: idOf(shard), at, unguarded, writes: 0, cut: false, inside: false, before: "", during: "", booted: undefined, bootOf: undefined, pending: false, atEnd });
     cutTest.abort = () => s.abort("test: the memory limit");
     if (t.ahead) Date.now = () => realNow() + t.ahead!;
-    await t.run(i, s, shard);
-    if (cutTest.cut) await sleep(5_000); // the turn swallowed the signal: the object goes all the same, and this call with it
+    try {
+      await t.run(i, s, shard);
+    } finally {
+      // What the turn did with the signal does not matter: the object goes, and this call with it. No later call meets it then, and
+      // makes it try its boot again.
+      if (cutTest.cut) await sleep(SOON.timeout);
+    }
   }).catch((e: unknown) => {
     if (!cutTest.cut) throw e;
   });
   Date.now = realNow;
   const { writes, cut, inside: within, before, during } = cutTest;
-  // The first calls may still meet the object that is going away.
-  for (let n = 0; cut && cutTest.booted === undefined && n < 200; n++) await inside(shard, () => undefined).catch(() => undefined).then(() => sleep(2));
+  // The first calls may still fail with the object that went away.
+  if (cut) await soon(async () => (await inside(shard, () => undefined).catch(() => undefined), cutTest.booted !== undefined));
   cutTest.storage = undefined;
   if (!cut) return { writes, cut, inside: false, before: "", during: "", found: "", shard };
   return { writes, cut, inside: within, before: before ?? "", during: during ?? "", found: cutTest.booted ?? "never booted", shard };
@@ -837,8 +846,14 @@ export const stop = async (shard: string): Promise<void> => {
 };
 /** Accepts, and waits for the restart when it was accepted. `between`: on what is stored before it. */
 export const accept = async (shard: string, as = shard, between?: (s: DurableObjectState) => void) => {
-  const r = await shardStub(shard).acceptPartialWrite(as, "ada");
-  if (r.ok && between) await inside(shard, (_i, s) => between(s));
+  // In one turn: the shard restarts by itself at its next alarm, which may come at once, also before this call is back.
+  let r!: AcceptAnswer;
+  await inside(shard, async (i, s) => {
+    r = await (i as unknown as Shard).acceptPartialWrite(as, "ada");
+    if (r.ok) between?.(s);
+  }).catch((e: unknown) => {
+    if (!r?.ok || !/ember accept/.test(String(e))) throw e;
+  });
   await shardStub(shard).restoreAbort().catch(() => undefined);
   if (r.ok) await expect.poll(() => codeOf(shard, as).catch((e: unknown) => String(e)), { timeout: 10_000 }).toBeNull();
   return r;

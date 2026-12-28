@@ -2,7 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, recordLineageEvent, recordQueueEvent, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
 import { countedStub, singletonScope } from "../src/singletons.ts";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, catalogued, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 
 type Point = Parameters<AnalyticsEngineDatasetLike["writeDataPoint"]>[0] & {};
 
@@ -300,11 +300,8 @@ describe("shard catalog (registry D1)", () => {
     const shard = "catalog:acme";
     await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard }, "good:ana");
     // The first boot migrated before the shard knew its name; the report happens once it does (waitUntil).
-    let row: Record<string, unknown> | null = null;
-    for (let i = 0; i < 50 && !row; i++) {
-      await sleep(20);
-      row = await env.EMBER_REGISTRY.prepare("SELECT * FROM shards WHERE shard = ?").bind(shard).first();
-    }
+    await catalogued(shard);
+    const row = await env.EMBER_REGISTRY.prepare("SELECT * FROM shards WHERE shard = ?").bind(shard).first<Record<string, unknown>>();
     expect(row).toMatchObject({ project: "test", env: "test", kind: "catalog", key: "acme" });
     const status = await shardStub(shard).status(shard);
     expect(row!.schema_version).toBe(status.schemaVersion);

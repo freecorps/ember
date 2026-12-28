@@ -219,9 +219,10 @@ describe("idle shard cost", () => {
       const i = internals(inst);
       const sync = state.storage.sync.bind(state.storage);
       let syncs = 0;
+      let last: Promise<void> | undefined;
       state.storage.sync = () => {
         syncs++;
-        return sync();
+        return (last = sync());
       };
       const prev = i.env.EMBER_METRICS_SAMPLE;
       i.env.EMBER_METRICS_SAMPLE = "0";
@@ -231,7 +232,8 @@ describe("idle shard cost", () => {
         expect(syncs).toBe(0);
         i.emitAfterCommit("mutation", [ok, { ...ok, error: { code: "Boom" } }]);
         expect(syncs).toBe(1);
-        await sync();
+        // The point is written once this is over.
+        await last;
         await new Promise((r) => setTimeout(r, 0));
       } finally {
         i.env.EMBER_METRICS_SAMPLE = prev;

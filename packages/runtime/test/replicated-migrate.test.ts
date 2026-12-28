@@ -9,7 +9,7 @@
 // (preconditions, record, crash and resume): packages/cli/test/replicas-migrate.test.ts.
 // Also `ember import` into a replicated table (#371): its batches log their rows as a commit does, so push delivers
 // them, the pull layout publishes them as a delta, and the migration's pause refuses them whole.
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineSchema, defineShard, defineTable, makeId, mutation, query, seededRandom, v, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
@@ -17,9 +17,10 @@ import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { HEAD_KEY, Publisher, replicasTest, type Head } from "../src/replicated-publish.ts";
 import { resetPullHeads, STALENESS_MS } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { byHand, runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { type BroadcastStatus } from "../src/replicated.ts";
-import { alarmUntil, sleep } from "./helpers.ts";
+import { alarmUntil, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
@@ -106,7 +107,7 @@ async function deploy(layout: "migrating" | "pull" | null, shards: string[]): Pr
 }
 /**
  * Push delivers until every target holds `want`, driven, never waited on. A step runs global:main's alarm, then awaits
- * any drain turn in flight (Miniflare may have fired the alarm itself, so `runDurableObjectAlarm` found none) and runs
+ * any drain turn in flight (Miniflare may have fired the alarm itself, so `runAlarm` found none) and runs
  * one more drain turn, so each step completes at least one turn that read every committed row. A target applies a
  * delivery inside the source's RPC (`replica:apply` is a mutation), so its own alarm is not on the path.
  * The bound is a count of steps derived from what is left to deliver: a turn serves every due target (50 per turn)
@@ -128,7 +129,7 @@ async function pushed(shards: string[], want: string[]): Promise<void> {
     const now = await status();
     const failed = now.targets.filter((t) => t.attempts > 0 || t.dead);
     if (k === steps || failed.length) throw new Error(`push never delivered ${JSON.stringify(want)} in ${k} of ${steps} driven steps: ${JSON.stringify(seen)}; ${JSON.stringify(now)}`);
-    await runDurableObjectAlarm(gm());
+    await runAlarm(gm());
     await runInDurableObject(gm(), async (i: Shard) => {
       const s = i as unknown as { publisher: Publisher | null; bcastDraining: Promise<void> | null; drainReplicated(): Promise<void> };
       if (s.bcastDraining) await s.bcastDraining;
@@ -176,7 +177,8 @@ async function pushEnvironment(): Promise<string[]> {
   const shards = [target(), target()];
   await deploy(null, shards);
   expect((await write("t:setRate", { base: "EUR", rate: 1 })).ok).toBe(true);
-  for (const s of shards) await q(s, "t:rates"); // the first call registers: push creates its target
+  for (const s of shards) await q(s, "t:rates"); // the first call registers, in the background: push creates its target
+  await vi.waitFor(async () => expect(((await gm().replicaStatus()) as BroadcastStatus).targets.map((t) => t.target)).toEqual(expect.arrayContaining(shards)), SOON);
   await pushed(shards, ["EUR=1"]);
   return shards;
 }
@@ -291,7 +293,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
         { source: "global:main#pull", seq: Object.values(h2.groups)[0]!.seq },
       ]);
     }
-    for (let k = 0; k < 3; k++) await runDurableObjectAlarm(gm());
+    for (let k = 0; k < 3; k++) await runAlarm(gm());
     expect(replicasTest.pushRpcs).toBe(0);
     // Push's rows are gone (paged deletion in the alarm); the status shows no target.
     expect((await admin("migration")).body).toMatchObject({ layout: "pull", paused: null, targets: 0 });
@@ -361,7 +363,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
       expect((await write("t:later", { base: "JOB", rate: 9 })).ok).toBe(true); // not replicated: accepted
       // The pause outlasts the job's retries many times over (this config: 3 attempts, backoff 20–100 ms).
       for (let k = 0; k < 40; k++) {
-        await runDurableObjectAlarm(gm()).catch(() => undefined);
+        await runAlarm(gm()).catch(() => undefined);
         await sleep(30);
       }
       const job = () => runInDurableObject(gm(), (_i: Shard, st) => st.storage.sql.exec("SELECT state, attempts, last_error FROM _jobs WHERE fn = 't:setRate'").toArray());
@@ -370,7 +372,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
       expect(((await admin("migration")).body.paused as { refused: number }).refused).toBeGreaterThan(3);
       expect((await admin("migration", { abort: true })).body.ok).toBe(true);
       for (let k = 0; k < 40 && (await job())[0]?.state !== "success"; k++) {
-        await runDurableObjectAlarm(gm()).catch(() => undefined);
+        await runAlarm(gm()).catch(() => undefined);
         await sleep(30);
       }
       expect(await job()).toEqual([{ state: "success", attempts: 1, last_error: null }]); // ran once, on its first charged attempt
@@ -408,26 +410,29 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
       for (let k = 0; k < 50_000; k++) st.storage.sql.exec("INSERT OR IGNORE INTO _ember_bcast_targets (target, kind, last_seq, scan_seq, snapshot, next_at) VALUES (?, 'team', 1, 1, 0, 0)", `team:x${k}`);
     });
     expect((await admin("migration/verify", {})).body).toMatchObject({ ready: true, match: true, lineage: h0.tl });
-    expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
-    // Whenever a push row is left, the log holds every entry above the lowest push cursor up to the head (a push
-    // deployed again would read them); observed after a publish turn each time, while the alarm deletes the pages.
     let observed = 0;
-    for (let k = 0; k < 40; k++) {
-      expect((await write("t:setRate", { base: `W${k}`, rate: k })).ok).toBe(true);
-      const o = await runInDurableObject(gm(), async (i: Shard, st) => {
-        await (i as unknown as { publisher: Publisher }).publisher.turn();
-        const head = JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text()) as Head;
-        const push = Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n);
-        const need = Number(st.storage.sql.exec("SELECT COALESCE(MIN(last_seq), 0) AS n FROM _ember_bcast_targets").one().n);
-        const held = Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log WHERE seq > ? AND seq <= ?", need, head.seq).one().n);
-        return { push, need, held, seq: head.seq, layout: head.layout };
-      });
-      expect(o.layout).toBe("pull");
-      if (o.push === 0) break;
-      observed++;
-      expect(o.held, JSON.stringify(o)).toBe(o.seq - o.need);
-      await runDurableObjectAlarm(gm()); // one page of the deletion (the alarm also runs on its own)
-    }
+    // The alarms by hand: by themselves they may have deleted every page before the first look.
+    await byHand(gm(), async () => {
+      expect((await admin("migration", { resume: true, lineage: h0.tl })).body).toMatchObject({ ok: true, layout: "pull" });
+      // Whenever a push row is left, the log holds every entry above the lowest push cursor up to the head (a push
+      // deployed again would read them); observed after a publish turn each time, while the alarm deletes the pages.
+      for (let k = 0; k < 40; k++) {
+        expect((await write("t:setRate", { base: `W${k}`, rate: k })).ok).toBe(true);
+        const o = await runInDurableObject(gm(), async (i: Shard, st) => {
+          await (i as unknown as { publisher: Publisher }).publisher.turn();
+          const head = JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text()) as Head;
+          const push = Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n);
+          const need = Number(st.storage.sql.exec("SELECT COALESCE(MIN(last_seq), 0) AS n FROM _ember_bcast_targets").one().n);
+          const held = Number(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log WHERE seq > ? AND seq <= ?", need, head.seq).one().n);
+          return { push, need, held, seq: head.seq, layout: head.layout };
+        });
+        expect(o.layout).toBe("pull");
+        if (o.push === 0) break;
+        observed++;
+        expect(o.held, JSON.stringify(o)).toBe(o.seq - o.need);
+        await runAlarm(gm()); // one page of the deletion
+      }
+    });
     expect(observed).toBeGreaterThan(0);
     await alarmUntil(gm(), async () => Number(await runInDurableObject(gm(), (_i: Shard, st) => st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n)) === 0, 10);
     // No push row left: the next publish collects the log up to the head.
