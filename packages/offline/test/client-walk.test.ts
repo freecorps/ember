@@ -3,7 +3,7 @@
 // tokens expire, sockets drop, tabs close. Each value says whom the server computed it for, and that is held against
 // everything that comes of it, at every step: what is on the screen, and as whose it is stored, with which tag.
 import { describe, expect, it } from "vitest";
-import { EmberClient, memorySnapshotCache, unsafeRef, type QuerySnapshot, type QueryUpdate } from "@freecorps/ember-client";
+import { EmberClient, memorySnapshotCache, unsafeRef, type LocalQueryResult, type QuerySnapshot, type QueryUpdate } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { offlineQueries, schema } from "./app.ts";
 import { backend } from "./backends.ts";
@@ -55,7 +55,8 @@ function server(refused: Set<string>, openDelayMs: number) {
         (db: { all(t: string): unknown[] }, _args: unknown, ctx: { identity: { subject: string } | null }) => {
           const text = `to ${JSON.stringify(ctx.identity?.subject ?? null)} ${db.all("t").length}.${db.all(fn).length}`;
           if (refused.has(`${fn} ${ctx.identity?.subject ?? null}`)) throw new FakeFunctionError("forbidden", "not now");
-          return fn === "count" ? text : [1, 2].map((i) => ({ _id: id(i), _creationTime: i, channel: "a", body: text }));
+          // (Most rows are the same for everybody: the store keeps what changed, not the whole value.)
+          return fn === "count" ? text : [1, 2, 3, 4, 5, 6].map((i) => ({ _id: id(i), _creationTime: i, channel: "a", body: i < 3 ? text : "the same" }));
         },
       ]),
     ),
@@ -111,9 +112,9 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
     for (const t of texts(value)) {
       seen.stored++;
       const who = whose(t);
-      if (!right(who)) say(`${where} stored for ${as}: ${t}`);
+      if (!right(who)) say(`${where}, stored for ${as}: ${t}`);
       // ("-": nobody's, so nothing is resumed from it.)
-      if (ik !== undefined && ik !== "-" && ik !== tags.get(who)) say(`${where} stored with the tag of ${[...tags].find(([, tag]) => tag === ik)?.[0]}: ${t}`);
+      if (ik !== undefined && ik !== "-" && ik !== tags.get(who)) say(`${where}, with the tag of ${[...tags].find(([, tag]) => tag === ik)?.[0]}: ${t}`);
     }
   };
   const cache = memorySnapshotCache();
@@ -137,6 +138,14 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
     store = app && kind === "offline store" ? make({ schema, queries }) : undefined;
     if (store) {
       const applyPatch = store.applyPatch.bind(store);
+      // And the tag that is read with it later: a value that came without one could have that of the one before it.
+      const own = store as unknown as { evaluate(req: { fn: string }, fn: unknown): Promise<{ result?: LocalQueryResult }> };
+      const evaluate = own.evaluate.bind(store);
+      own.evaluate = async (req, fn) => {
+        const r = await evaluate(req, fn);
+        if (r.result?.ik !== undefined) stored(`${req.fn} read from the store`, r.result.value, () => true, "", r.result.ik);
+        return r;
+      };
       store.applyPatch = (u: QueryUpdate) => {
         if (u.ownerUnknown) left = "theirs";
         stored(u.fn, u.value, (who) => (u.ownerUnknown ? isOpaque(who) : !isOpaque(who) && (u.identity?.subject ?? null) === personOf(who)), u.ownerUnknown ? "?" : JSON.stringify(u.identity), u.ik);
@@ -276,7 +285,7 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
   await start();
   watch();
   for (let i = 0; i < 40; i++) {
-    const what = d(100);
+    const what = d(108);
     if (what < 18) trail.push("watch"), watch();
     else if (what < 23 && subs.length) trail.push("stop"), subs.splice(d(subs.length), 1)[0]!.off();
     else if (what < 38) trail.push("write"), bump();
@@ -302,7 +311,39 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
     else if (what < 92) trail.push("drop"), srv.open(SHARD).forEach((s) => s.drop());
     else if (what < 95) trail.push("expire"), srv.expireAuth(SHARD, d(2) === 0);
     else if (what < 97) trail.push("rest"), await rest();
-    else trail.push("reload"), await close(), await start();
+    else if (what < 100) trail.push("reload"), await close(), await start();
+    else if (inside(c).authFetcher) {
+      // Two orders that a walk seldom takes by itself: a query that fails in the shard and recovers while the `auth` of who
+      // signs in is on its way, and one that refuses somebody and then lets them in.
+      const who = pick(people);
+      const says = async (w: Who) => {
+        source.who = w;
+        answer();
+        await inside(c).reauthAll();
+        await settle();
+        letGo();
+        await settle();
+      };
+      for (const s of srv.open(SHARD)) s.releaseIncoming();
+      if (what < 104) {
+        trail.push(`fails as null, recovers while ${who} signs in`);
+        await says(null);
+        breaks(d(3));
+        for (const s of srv.open(SHARD)) s.holdIncoming();
+        await says(who);
+        bump();
+      } else {
+        const fn = pick(QUERIES)[0];
+        trail.push(`${fn} refuses ${who}, and lets them in`);
+        refused.add(`${fn} ${who}`);
+        await says(who);
+        refused.delete(`${fn} ${who}`);
+        srv.mutateDirect(SHARD, "t:bump", { table: fn });
+        await settle();
+        // (What came by a `patch` alone is what the next page finds.)
+        if (d(2)) trail.push("reload"), await close(), await start(), watch();
+      }
+    }
     if (d(5) < 3) await turn();
     if (d(5) === 0) await settle();
     if (http && d(6) === 0) await new Promise((r) => setTimeout(r, 1));
