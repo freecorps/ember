@@ -39,7 +39,7 @@ const serverHead = async (w: MigrationWorld): Promise<Head> => {
   return { chainGen: s.chainGen, seq: s.seq, hash: s.head };
 };
 
-async function memberDoc(w: MigrationWorld, epoch = 1, keyring = w.keyring(), at = Date.now() * 1000) {
+async function memberDoc(w: MigrationWorld, epoch = 1, keyring = w.keyring(), at = Date.now() * 1000 + nextMicro()) {
   const key = { wkm: "scope-aes-gcm" as const, scopeKey: keyring.scopeKey(w.ref(epoch))! };
   const id = makeIdMicros("notes", at + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "notes", docId: id };
@@ -334,7 +334,7 @@ describe("S1: an app upload that starts with `EMBERF1`", () => {
     const secret = "secret pdf";
     const blob = await sealFileBlob(new TextEncoder().encode(secret), { doc: other, field: "cover", ordinal: 0 }, (doc, fields) => sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields }));
     const fileId = (await w.transport().action("mig:writeFile", { bytes: blob, sealed: false })) as string;
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const doc = { shard: "org:acme", table: "notes", docId: id };
     const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields: { title: "t", body: "b", cover: fileId }, files: [fileId] });
     await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);
@@ -427,7 +427,7 @@ describe("CodeRabbit (advisory b): a decrypt batch not committed leaves no plain
   const CLEAR_NOTES = { type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never;
   async function docWithFile(w: MigrationWorld, bytes: Uint8Array) {
     const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const doc = { shard: "org:acme", table: "notes", docId: id };
     const seal = (d: typeof doc, fields: Record<string, unknown>) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: k1.key, fields });
     const blob = await sealFileBlob(bytes, { doc, field: "cover", ordinal: 0 }, seal);

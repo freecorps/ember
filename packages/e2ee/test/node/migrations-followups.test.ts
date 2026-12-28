@@ -671,7 +671,7 @@ async function resetWorld(grants: Array<{ epoch: number; tamper: "flip" | "short
   const g2 = await view();
   expect(g2.state.chainGen).toBe(2);
   // The document, sealed under generation 2's epoch 2.
-  const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+  const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "notes", docId: id };
   const key = { wkm: "scope-aes-gcm" as const, scopeKey: keyring.scopeKey(ref2(2))! };
   const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 2, key, fields: { title: "t", body: "b" } });

@@ -12,7 +12,7 @@ import { fieldsVersion, openFileBlob, runClientMigration, type ClientMigrationOp
 import type { KtResult } from "../../src/kt/verify.ts";
 import { append, makeOrg, makeUser, memberKey, pub, signer } from "../chains.ts";
 import { collectSigchainPages, signingKeyId, signLink, verifyOrgSigchain, verifyUserSigchain, type SigchainPage, type SignedLink } from "../../src/sigchain.ts";
-import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+import { migrationWorld, nextMicro, ORG, type MigrationWorld } from "./migration-app.ts";
 import { E2EE_COMPONENT_LIMITS, MIGRATION_MAX_PASSES } from "../../src/component.ts";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers, sealKeybox } from "../../src/keys.ts";
@@ -188,7 +188,7 @@ describe("client runners (path B)", () => {
     const proofs = (await w.as("ana").query(w.api.mig("legacyProofs"), { ...pair, seqs: imports.map((i) => i.seq) } as never, ORG as never)) as unknown[];
     expect(imports.some((imp, i) => checkLegacyImport(imp.root, pair, proofs[i]) === "included")).toBe(true);
     // ... a member's own write after the migration is ABSENT from every one (member).
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const k = w.keyring().sealKey(org, "org:acme")!;
     const env = await sealEnvelope({ doc: { shard: "org:acme", table: "notes", docId: id }, scope: "org:acme", epoch: k.epoch, key: k.key, fields: { title: "mine", body: "mine" } });
     await insert(w, { _e2ee: env }, id);
@@ -271,7 +271,7 @@ describe("client runners (path B)", () => {
     const w = await migrationWorld();
     const org1 = w.verify();
     const k1 = w.keyring().sealKey(org1, "org:acme")!;
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const doc = { shard: "org:acme", table: "notes", docId: id };
     const env1 = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields: { title: "secret", body: "plan" } });
     await insert(w, { _e2ee: env1 }, id);
@@ -337,7 +337,7 @@ describe("client runners (path B)", () => {
     const w = await migrationWorld();
     const org1 = w.verify();
     const k1 = w.keyring().sealKey(org1, "org:acme")!;
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const doc = { shard: "org:acme", table: "notes", docId: id };
     const env1 = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields: { title: "x", body: "y" } });
     await insert(w, { _e2ee: env1 }, id);

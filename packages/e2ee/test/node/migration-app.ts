@@ -17,6 +17,13 @@ import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
 
 export const ORG = { shard: "org:acme" };
 
+let microSeq = 0;
+/**
+ * Microseconds to add to an id's millisecond: compact storage keeps one document per µs of a table, and two ids that a
+ * test makes in one millisecond are otherwise the same µs (`DocumentExists { slot: true }`).
+ */
+export const nextMicro = () => microSeq++ % 1000;
+
 /** `emberTest`'s calls, by reference built from a name (`makeFunctionReference`): untyped args and results. */
 export type LooseHarness = {
   query(ref: unknown, args?: unknown, o?: unknown): Promise<unknown>;
