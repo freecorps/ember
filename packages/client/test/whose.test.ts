@@ -277,3 +277,90 @@ it.each([["the same token", jwt("ana")], ["a renewed one", `${jwt("ana")}2`]])("
   expect([seen.at(-1), s.subscriptionCount(SHARD)]).toEqual(["server: for ana", 1]);
   c.close();
 });
+
+it("a renewed token with a claim that the server's identity does not have, out and in again in one turn: the shard has nothing new to say, and the query is asked again", async () => {
+  // (The client sees another claim, so it sends an `auth`. The shard sees the same caller, and answers with nothing.)
+  const s = server();
+  const c = makeClient(s, { auth: async () => jwt("ana") });
+  const seen = watch(c);
+  await until(() => seen.at(-1) === "server: for ana");
+  const renewed = `x.${Buffer.from(JSON.stringify({ sub: "ana", theme: "dark", exp: 4_000_000_000 })).toString("base64url")}.y`;
+  c.setAuth(undefined);
+  c.setAuth(async () => renewed);
+  expect(seen.at(-1)).toBe("loading");
+  await until(() => s.open(SHARD)[0]!.sent.some((m) => m !== "ping" && m.t === "auth" && m.token === renewed));
+  await until(() => seen.at(-1) === "server: for ana");
+  c.close();
+});
+
+it.each([["the same source", false], ["setAuth", true]])("a page rendered for a token that does not say who it is, handed over once ana is signed in: not shown to her (%s)", async (_, replaced) => {
+  const s = server();
+  const renderer = makeClient(s, { auth: async () => "carl" });
+  const h = await renderer.fetchForHydration(page, {});
+  renderer.close();
+  let token = "carl";
+  const c = makeClient(s, { auth: async () => token, connectivity: { isOnline: () => false, subscribe: () => () => {} } });
+  await ask(c);
+  token = jwt("ana");
+  if (replaced) c.setAuth(async () => token);
+  await ask(c);
+  c.hydrate(JSON.parse(JSON.stringify(h)) as typeof h);
+  expect(watch(c).at(-1) ?? "loading").toBe("loading");
+  c.close();
+});
+
+it("a token that does not say who it is, renewed by its source: what is on the screen stays there", async () => {
+  const s = server();
+  let token = "carl";
+  const c = makeClient(s, { auth: async () => token });
+  const seen = watch(c);
+  await until(() => seen.at(-1) === "server: for carl");
+  const from = seen.length;
+  // (`whoIs` takes the whole text for the user, so the renewed one is told apart in what the shard sends.)
+  token = "carl again";
+  await ask(c);
+  await until(() => seen.at(-1) === "server: for carl again");
+  expect(seen.slice(from)).toEqual(["server: for carl again"]);
+  c.close();
+});
+
+it("snapshotCache, no network: the source answers null after a token that does not say who it was, and the visitor's page is there again", async () => {
+  const s = server();
+  let token: string | null = null;
+  let online = true;
+  const told = new Set<(state: "online" | "offline") => void>();
+  const c = makeClient(s, { auth: async () => token, snapshotCache: memorySnapshotCache(), connectivity: { isOnline: () => online, subscribe: (f) => (told.add(f as never), () => void told.delete(f as never)) } });
+  const seen = watch(c);
+  await until(() => seen.at(-1) === "server: for a visitor");
+  token = "carl";
+  await ask(c);
+  await until(() => seen.at(-1) === "server: for carl");
+  online = false;
+  for (const f of told) f("offline");
+  await tick(2);
+  token = null;
+  const from = seen.length;
+  await ask(c);
+  await until(() => seen.at(-1) === "cache: for a visitor");
+  expect(seen.slice(from)).toEqual(["loading", "cache: for a visitor"]);
+  c.close();
+});
+
+it.each([["ana, then bob", jwt("ana"), jwt("bob")], ["a token that does not say who it is, then ana", "carl", jwt("ana")], ["ana, then such a token", jwt("ana"), "carl"]])("a visitor's page stays on the screen until the shard answers, also when the source goes on to a second user meanwhile (%s)", async (_, one, two) => {
+  const s = server();
+  let token: string | null = null;
+  const c = makeClient(s, { auth: async () => token });
+  const seen = watch(c);
+  await until(() => seen.at(-1) === "server: for a visitor");
+  const [ws] = s.open(SHARD) as [FakeSocket];
+  ws.holdIncoming();
+  for (const next of [one, two]) {
+    token = next;
+    await ask(c);
+    await tick(5);
+  }
+  expect(seen).toEqual(["server: for a visitor"]);
+  ws.releaseIncoming();
+  await until(() => seen.at(-1) === `server: for ${whoIs(two)}`);
+  c.close();
+});

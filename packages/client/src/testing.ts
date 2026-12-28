@@ -693,8 +693,11 @@ export class FakeEmberServer {
           id = this.verifyFresh(msg.token);
           if (!id) return this.send(ws, this.refusal(msg.token));
         }
+        // As the runtime (`takeIdentity`): the same caller with the same claims has every value already, so nothing is sent.
+        const renewal = sameClaims(ws.identity, id) && !ws.toldExpired && !this.expired(ws.identity);
         ws.identity = id;
         ws.toldExpired = ws.revoked = false;
+        if (renewal) return this.chanReauth(ws);
         // Identity changed: every subscription of this socket is re-evaluated (new snap, or err for failing ones).
         for (const sub of ws.subs.values()) {
           this.evaluate(shard, ws, sub);
@@ -911,6 +914,13 @@ export class FakeEmberServer {
 function touch(writes: Set<string>, t: string, row: Record<string, unknown> | undefined): void {
   writes.add(t);
   if (row) for (const [f, v] of Object.entries(row)) writes.add(`${t}#${f}=${stableStringify(v)}`);
+}
+
+/** The same caller with the same claims, apart from what every new token has of its own (the runtime's `sameIdentityClaims`). */
+function sameClaims(a: FakeIdentity | null, b: FakeIdentity | null): boolean {
+  const lasting = (o: object | undefined) => Object.entries(o ?? {}).filter(([k, v]) => v !== undefined && !["exp", "iat", "nbf", "jti"].includes(k));
+  const text = (id: FakeIdentity | null) => id && stableStringify([lasting({ ...id, claims: undefined }), lasting(id.claims)].map((x) => Object.fromEntries(x)));
+  return text(a) === text(b);
 }
 
 const identityKey = (identity: FakeIdentity | null): string => (identity ? `user:${identity.subject}` : "anon");

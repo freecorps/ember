@@ -758,6 +758,19 @@ describe("whose a value is, before the client knows it", () => {
     await finish(c);
   });
 
+  it("signed out and the storage closed in the same turn: the sign-out is stored, and the next start is nobody's", async () => {
+    const { srv, make, stored } = setup();
+    const store = make();
+    const c = client(srv, store, "ana");
+    c.subscribe(LIST, A, {}, () => {});
+    await vi.waitFor(() => expect(stored).toEqual(["ana: ana's"]));
+    await c.flushStorage();
+    c.setAuth(undefined);
+    c.close();
+    await store.close();
+    expect(await make().load()).toEqual({ identity: null });
+  });
+
   it("one person in two orgs, and a query that let them in later in the second: its value is not taken for the first one's at the next start", async () => {
     const org = (name: string) => jwt("ana", { org: name });
     let open = false;

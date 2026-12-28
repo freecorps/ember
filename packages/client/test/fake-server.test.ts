@@ -1,7 +1,7 @@
 // FakeEmberServer (`@freecorps/ember-client/testing`) itself.
 import { describe, expect, it } from "vitest";
 import { unsafeRef } from "../src/index.ts";
-import { FakeEmberServer } from "../src/testing.ts";
+import { FakeEmberServer, type FakeSocket } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, until } from "./helpers.ts";
 
 describe("FakeEmberServer", () => {
@@ -54,6 +54,34 @@ describe("FakeEmberServer: held mutations (catalog §5)", () => {
       expect(server.rows(SHARD, "dup")).toHaveLength(1);
     } finally {
       await client.close();
+    }
+  });
+});
+
+describe("FakeEmberServer: an `auth` for the same caller with the same claims", () => {
+  it("sends nothing, as the shard; another claim, or a token that had ended, brings every value again", async () => {
+    type Id = { subject: string; exp?: number; claims?: Record<string, unknown> };
+    const server = messagesServer({ verify: (t) => JSON.parse(t) as Id });
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const client = makeClient(server, { auth: async () => JSON.stringify({ subject: "ana", exp }) });
+    const seen: unknown[] = [];
+    client.subscribe(unsafeRef<"query">("users:me"), {}, {}, (s) => s.status === "success" && seen.push(s.value));
+    try {
+      await until(() => seen.length === 1);
+      const [ws] = server.open(SHARD) as [FakeSocket];
+      const snaps = (id: Id) => {
+        const from = ws.received.length;
+        server.receive(ws, JSON.stringify({ t: "auth", token: JSON.stringify(id) }));
+        return ws.received.slice(from).filter((m) => m !== "pong" && m.t === "snap").length;
+      };
+      expect(snaps({ subject: "ana", exp: exp + 60, claims: { iat: 2 } })).toBe(0);
+      expect(snaps({ subject: "ana", exp: exp + 60, claims: { org: "one" } })).toBe(1);
+      expect(snaps({ subject: "ana", exp: exp + 90, claims: { org: "one", jti: "x" } })).toBe(0);
+      server.expireAuth(SHARD);
+      expect(snaps({ subject: "ana", exp: exp + 99, claims: { org: "one" } })).toBe(1);
+      expect(snaps({ subject: "bob" })).toBe(1);
+    } finally {
+      client.close();
     }
   });
 });
