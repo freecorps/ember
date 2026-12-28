@@ -178,13 +178,14 @@ describe("the checker", () => {
 
   test("a graph past every array's first size: a livelock among its last states, and none without it", () => {
     // A tree: the states are numbered as they are found, so a state's number is itself. Half of them are leaves.
+    // Two labels for all of them: the checker keeps a set over the labels for each transition.
     const n = 70_000;
     const [a, b] = [n - 7, n - 4];
     const tree = (cycle: boolean): Model<number> => ({
       name: "tree",
       initial: () => [0],
       steps: (s) => [
-        ...[2 * s + 1, 2 * s + 2].filter((x) => x < n).map((next) => ({ label: `to ${next}`, actor: "a", chans: [], kind: "progress" as const, next })),
+        ...[2 * s + 1, 2 * s + 2].filter((x) => x < n).map((next) => ({ label: next % 2 ? "left" : "right", actor: "a", chans: [], kind: "progress" as const, next })),
         ...(s === a || s === b ? [{ label: "swap", actor: "a", chans: [], kind: cycle || s === a ? ("progress" as const) : ("fault" as const), next: s === a ? b : a }] : []),
         { label: "crash", actor: "a", chans: [], kind: "fault" as const, next: 0 },
       ],
