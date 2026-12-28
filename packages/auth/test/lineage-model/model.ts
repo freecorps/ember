@@ -106,6 +106,8 @@ export interface ModelOptions {
   quiescent?: boolean;
   /** Check I-mono (default true). */
   mono?: boolean;
+  /** The completions start from the whole state, without the resets: what `reference.test.ts` holds those to. */
+  whole?: boolean;
 }
 
 export type Why = "first" | "rebuilt" | "generation" | "unreadable" | "self-check" | "refused";
@@ -561,17 +563,21 @@ function finisher(o: ModelOptions, seed: Seed, probe: boolean): (st0: State) => 
     if (got !== exp && !(probe === false && st.s.tip === 0)) return [`${name}: T holds ${got}, the homes have ${exp}`];
     return [];
   };
-  const settle = completion({ enabled: (st: State) => enabled(st, done, seed) }, ORDER, end, { budget: 200, late: end, by: `${name}'s completion` });
-  return (st0) => {
-    const st = clone(st0);
-    // Only the faults read these, and `sends` has no bound here: states that differ in them alone complete alike.
-    st.bookmark = null;
-    st.tBookmark = null;
-    st.done = [];
-    st.sends = 0;
-    if (probe) write(st, "W+");
-    return settle(st);
-  };
+  return completion({ enabled: (st: State) => enabled(st, done, seed) }, ORDER, end, {
+    budget: 200,
+    late: end,
+    by: `${name}'s completion`,
+    begin: (st) => {
+      // Only the faults read these, and `sends` has no bound here: states that differ in them alone complete alike.
+      if (!o.whole) {
+        st.bookmark = null;
+        st.tBookmark = null;
+        st.done = [];
+        st.sends = 0;
+      }
+      if (probe) write(st, "W+");
+    },
+  });
 }
 
 /** I-mono: T's epoch for S never goes back, nor its mark within one epoch and switch count. */

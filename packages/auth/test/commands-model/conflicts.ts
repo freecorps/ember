@@ -28,7 +28,7 @@
  * `conflict`. So a
  * conflict always names a real holder, and a crashed try never makes its own command report one.
  */
-import { clone, completion, type Counts, type Model, type Step, type Violation } from "./checker.ts";
+import { completion, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
 export type ConflictsSeed = {
   /** The command reports `conflict` on a pending entry too. */
@@ -218,5 +218,5 @@ export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): M
     for (const h of homes) if (st.homes[h].binding === null && st.homes[h].result !== "conflict") return [`U-final: ${h} ends with ${st.homes[h].result}`];
     return [];
   });
-  return { initial, enabled: (st) => enabled(st), check, finish: (st) => settle(clone(st)), records: { homes: { A: {}, B: {} } } };
+  return { initial, enabled: (st) => enabled(st), check, finish: settle, records: { homes: { A: {}, B: {} } } };
 }

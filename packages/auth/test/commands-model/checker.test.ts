@@ -3,7 +3,7 @@
  * the kept completions answer what a completion run in full does.
  */
 import { describe, expect, it } from "vitest";
-import { clone, complete, completion, explore, peek, replay, type Model, type Step, type Violation } from "./checker.ts";
+import { clone, completion, explore, peek, replay, type Found, type Model, type Step, type Violation } from "./checker.ts";
 
 /** Two counters up to `max`, in a record, and a list of what was done; `down` is the completion's own step. */
 interface State {
@@ -66,6 +66,38 @@ describe("the shared checker: states", () => {
     expect(run((x) => void ((x as State & { more?: number }).more = 1))).toThrow(TypeError);
     expect(run((x) => void (x.at = { a: 0, b: 0, c: 0 } as State["at"]), { at: {} })).toThrow("at has no field c");
   });
+
+  it("a state's fields are fixed, and those of its records at any depth: none is added or deleted, all are listed", () => {
+    type Deep = { of: { in: { n: number }; m: number }; k?: number };
+    const start = (): Deep => ({ of: { in: { n: 1 }, m: 2 }, k: 3 });
+    const run = (f: (x: Deep) => void) => () => explore<Deep>({ initial: start, enabled: () => [{ name: "s", run: f }], finish: () => [], records: { of: { in: {} } } });
+    for (const [what, at] of Object.entries<(x: Deep) => object>({ state: (x) => x, record: (x) => x.of, "record in it": (x) => x.of.in }))
+      for (const [how, read] of [["draft", (x: Deep) => x], ["peek", peek]] as const) {
+        expect(run((x) => void ((at(read(x)) as { more: number }).more = 1)), `${what}, ${how}`).toThrow(TypeError);
+        for (const k of Object.keys(at(start()))) expect(run((x) => void delete (at(read(x)) as Record<string, unknown>)[k]), `${what}, ${how}, ${k}`).toThrow(TypeError);
+        run((x) => expect(JSON.stringify(at(read(x)))).toBe(JSON.stringify(at(start()))))();
+      }
+  });
+
+  it("the invariants hold the initial state too", () => {
+    const m = counters(1, { check: (s, out) => void (s.at.a + s.at.b === 0 && out.push("zero")) });
+    expect(explore(m)).toEqual({ states: 1, failing: { path: [], violations: ["zero"] }, counts: {} });
+    expect(replay(m, ["up a"])).toEqual(["zero"]);
+  });
+
+  it("told each violation, it goes on: every state, and each one's own", () => {
+    const found: Found[] = [];
+    const m = counters(2, { check: (s, out) => void (s.at.a === 1 && out.push("one")), finish: (s) => (s.at.b === 2 ? ["two"] : []) });
+    const r = explore(m, undefined, (f) => found.push(f));
+    expect(r).toEqual({ states: 9, failing: { path: ["up a"], violations: ["one"] }, counts: { ups: 8 } });
+    // The states in the order they are found: 00 10 01 20 11 02 21 12 22.
+    expect(found).toEqual([
+      { state: 0, step: "up a", violations: ["one"] },
+      { state: 1, step: "up b", violations: ["one"] },
+      { state: 4, step: "up b", violations: ["one"] },
+      ...[5, 7, 8].map((state) => ({ state, step: null, violations: ["two"] })),
+    ].sort((x, y) => x.state - y.state));
+  });
 });
 
 describe("the shared checker: completions", () => {
@@ -95,6 +127,62 @@ describe("the shared checker: completions", () => {
     expect(bad.sort()).toEqual(["02", "12", "22", "32"]);
   });
 
+  it("answers what the simplest completion does: the order, the budget, and the violations of steps, invariants and ends", () => {
+    const simple = (m: Pick<Model<State>, "enabled" | "check">, order: string[], end: (s: State) => Violation[], budget: number, skip: (name: string) => boolean) => (of: State): Violation[] => {
+      const s = JSON.parse(JSON.stringify(of)) as State;
+      s.log = [];
+      for (let ran = 0; ; ran++) {
+        const out: Violation[] = [];
+        if (ran > 0) m.check!(s, out);
+        if (out.length) return [`${out[0]} (c)`];
+        const steps = m.enabled(s).filter((x) => !x.fault && !skip(x.name));
+        if (!steps.length) return end(s);
+        if (ran === budget) return ["late"];
+        const rank = (x: Step<State>) => (order.findIndex((k) => x.name.startsWith(k)) + order.length + 1) % (order.length + 1);
+        const next = steps.reduce((a, b) => (rank(b) < rank(a) ? b : a));
+        next.run(s, out, {});
+        if (out.length) return [`${out[0]} (c)`];
+      }
+    };
+    const kinds = { good: 0, step: 0, check: 0, end: 0, late: 0 };
+    for (let n = 1; n <= 150; n++) {
+      let seed = n;
+      const rand = (to: number): number => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 16) % to;
+      // Rules on a pair of numbers: from one place to another, some of them faults, some raising a violation.
+      const rules = Array.from({ length: 14 + rand(20) }, (_, i) => ({ from: [rand(5), rand(5)], to: [rand(5), rand(5)], name: `${"xyz"[rand(3)]}${i}`, fault: i % 3 === 0, bad: rand(12) === 0 }));
+      const [invariant, ends] = [rand(25), rand(5)];
+      const m: Pick<Model<State>, "enabled" | "check"> = {
+        enabled: (s) => rules.filter((r) => r.from[0] === s.at.a && r.from[1] === s.at.b).map((r) => ({
+          name: r.name,
+          fault: r.fault,
+          run: (x, out) => (([x.at.a, x.at.b] = r.to as [number, number]), void (r.bad && out.push("step"))),
+        })),
+        check: (s, out) => void (s.at.a * 5 + s.at.b === invariant && out.push("check")),
+      };
+      const end = (s: State): Violation[] => (s.at.b === ends ? [`end ${s.at.a} ${s.log.length}`] : []);
+      const order = ["z", "x"].slice(rand(3));
+      const [budget, skip] = [2 + rand(12), (name: string) => name.endsWith("7")];
+      const kept = completion(m, order, end, { budget, skip, by: "c", late: () => ["late"], begin: (s) => void (s.log = []) });
+      const want = simple(m, order, end, budget, skip);
+      let a = 0;
+      // Every place, whatever leads there, in an order of its own.
+      explore<State>({
+        initial: () => ({ ...initial(), log: ["begun"] }),
+        enabled: () => (a < 25 ? [0, 1, 2].map((k) => ({ name: `go ${k}`, run: (x: State) => void (x.at = { a: rand(5), b: rand(5) }) })) : []),
+        finish: (s) => {
+          a++;
+          const v = want(s);
+          expect(kept(s), `model ${n}`).toEqual(v);
+          expect(s.log).toEqual(["begun"]);
+          kinds[(v[0]?.split(" ")[0] ?? "good") as keyof typeof kinds]++;
+          return [];
+        },
+        records: { at: {} },
+      });
+    }
+    for (const [kind, times] of Object.entries(kinds)) expect(times, kind).toBeGreaterThan(50);
+  });
+
   it("each completed state is run once; another exploration of the model starts with none kept", () => {
     let ends = 0;
     const kept = completion(model(3), ["down"], () => (ends++, []));
@@ -109,7 +197,7 @@ describe("the shared checker: completions", () => {
   it("the invariants are checked after every step of a completion", () => {
     const check = (s: State, out: Violation[]) => void (s.at.a === 1 && out.push("one"));
     const s: State = { ...initial(), at: { a: 2, b: 0 } };
-    expect(complete({ enabled: enabled(3), check }, clone(s), ["down"])).toEqual(["one (completion)"]);
+    expect(completion({ enabled: enabled(3), check }, ["down"], () => [], { memo: false })(s)).toEqual(["one (completion)"]);
     const kept = completion({ enabled: enabled(3), check }, ["down"], () => []);
     expect(explore(counters(3, { finish: (x) => kept(clone(x)) })).failing).toEqual({ path: ["up a", "up a"], violations: ["one (completion)"] });
   });

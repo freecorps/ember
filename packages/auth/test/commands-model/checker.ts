@@ -10,7 +10,7 @@
  * and a state is the tuple of its columns' numbers: two states are equal exactly when their JSON is, with no hash to
  * collide. A step runs on a *draft*, which copies a column when it is first read, so only the columns a step uses are
  * copied and written out again. `peek` reads a draft without copying (for the invariants, which change nothing: a write
- * through it throws).
+ * through it throws). The fields are fixed: to add one or to delete one throws, in a draft, a peek and their records.
  *
  * **The completions.** A completion is a function of the state it starts from, and those of neighbouring states run into
  * each other. `completion` keeps the states from which one ended well, and stops at the first of them it meets.
@@ -42,8 +42,7 @@ export interface Model<S> {
   canonical?(s: S): void;
   /**
    * The state's records whose keys never change (`{ homes: { A: {}, B: {} } }`: `homes`, and each home in it), so that a
-   * step copies only the field of them it uses. In a state such a record is read and written by key only: it has no own
-   * keys for `Object.keys` or a spread to list. Nothing a model finds depends on it, only the time.
+   * step copies only the field of them it uses. Nothing a model finds depends on it, only the time.
    */
   records?: Records;
 }
@@ -159,6 +158,8 @@ const SPACE = Symbol("space");
 const IDS = Symbol("ids");
 const OWN = Symbol("own");
 const READ = Symbol("read");
+const PARTS = Symbol("parts");
+const PEEK = Symbol("peek");
 const OF = Symbol("of");
 
 /** A state to write to: the numbers of its columns, and the copies of those read or written since. */
@@ -168,49 +169,63 @@ interface Draft {
   [OWN]: Array<Json | typeof UNREAD>;
   /** The columns with a copy in `OWN`. */
   [READ]: number[];
+  /** Its records, whose keys are columns of their own. */
+  [PARTS]: Part[];
+  [PEEK]: Peek;
 }
 /** What `peek` answers for a draft: it has no setter, so a write to a field throws, as one inside a frozen value does. */
 interface Peek {
   [OF]: Draft;
+  [PARTS]: Part[];
 }
-/** A record of a draft (its keys are columns of their own), or of a peek. */
+/** A record of a draft, or of a peek. */
 interface Part {
   [OF]: Draft;
 }
 const isDraft = (v: unknown): v is Draft => typeof v === "object" && v !== null && SPACE in v;
 
+/** The accessors of a state, or of one of its records: `[to write, to read only]`. */
+type Fields = [PropertyDescriptorMap, PropertyDescriptorMap];
+
+/**
+ * An object with these accessors as its own, listed as a plain record's fields are, and never another: neither added nor
+ * deleted. `inside`: what the accessors go by.
+ */
+function sealed<T extends object>(fields: PropertyDescriptorMap, inside: T): T {
+  const o = {} as T;
+  for (const k of Object.getOwnPropertySymbols(inside)) Object.defineProperty(o, k, { value: inside[k as keyof T], writable: true });
+  return Object.seal(Object.defineProperties(o, fields)) as T;
+}
+
 /** One exploration's values, and the drafts over them. */
 class Space {
   readonly columns: Values[] = [];
-  private readonly draftProto: object;
-  private readonly peekProto: object;
+  /** Of the records, each under its number. */
+  private readonly parts: Fields[] = [];
+  private readonly top: Fields;
   constructor(initial: object, records: Records) {
-    [this.draftProto, this.peekProto] = this.protos(initial, records, true);
+    this.top = this.fields(initial, records, true);
   }
-  /** The accessors of a record of the state: `[to write, to read only]`. */
-  private protos(record: object, records: Records, top: boolean): [object, object] {
+  private fields(record: object, records: Records, top: boolean): Fields {
     const draft: PropertyDescriptorMap = {};
     const peeked: PropertyDescriptorMap = {};
     for (const [name, value] of Object.entries(record)) {
       const inner = records[name];
       if (inner) {
-        const [d, p] = this.protos(value as object, inner, false);
         const names = Object.keys(value as object);
-        const part = (proto: object, of: Draft): Part => {
-          const x = Object.create(proto) as Part;
-          x[OF] = of;
-          return x;
+        const n = this.parts.push(this.fields(value as object, inner, false)) - 1;
+        const part = (of: Draft): Part => of[PARTS][n]!;
+        const set = (of: Draft, v: Record<string, Json>): void => {
+          for (const k in v) if (!names.includes(k)) throw new Error(`${name} has no field ${k}: its keys are ${names.join(", ")}`);
+          const to = part(of) as unknown as Record<string, Json>;
+          for (const k of names) to[k] = v[k]!;
         };
         draft[name] = {
           enumerable: true,
-          get: top ? function (this: Draft) { return part(d, this); } : function (this: Part) { return part(d, this[OF]); },
-          set(this: Draft | Part, v: Record<string, Json>) {
-            const to = part(d, isDraft(this) ? this : this[OF]) as unknown as Record<string, Json>;
-            for (const k in v) if (!names.includes(k)) throw new Error(`${name} has no field ${k}: its keys are ${names.join(", ")}`);
-            for (const k of names) to[k] = v[k]!;
-          },
+          get: top ? function (this: Draft) { return part(this); } : function (this: Part) { return part(this[OF]); },
+          set: top ? function (this: Draft, v: Record<string, Json>) { set(this, v); } : function (this: Part, v: Record<string, Json>) { set(this[OF], v); },
         };
-        peeked[name] = { enumerable: true, get(this: Peek) { return part(p, this[OF]); } };
+        peeked[name] = { enumerable: true, get(this: Peek | Part) { return this[OF][PEEK][PARTS][n]!; } };
         continue;
       }
       const i = this.columns.length;
@@ -234,27 +249,31 @@ class Space {
       };
       peeked[name] = {
         enumerable: true,
-        get(this: Peek) {
+        get(this: Peek | Part) {
           const own = this[OF][OWN][i]!;
           return own === UNREAD ? values[this[OF][IDS][i]!]! : own;
         },
       };
     }
-    return [Object.create(null, draft) as object, Object.create(null, peeked) as object];
+    return [draft, peeked];
   }
+  /** Costs some microseconds: what runs for every state goes over one draft again (`reset`). */
   draft(ids: Int32Array): Draft {
-    const d = Object.create(this.draftProto) as Draft;
-    d[SPACE] = this;
-    d[IDS] = ids;
-    d[OWN] = new Array<Json | typeof UNREAD>(this.columns.length).fill(UNREAD);
-    d[READ] = [];
-    // A field added to a state would be in no column.
-    return Object.preventExtensions(d);
+    const own = new Array<Json | typeof UNREAD>(this.columns.length).fill(UNREAD);
+    const d = sealed<Draft>(this.top[0], { [SPACE]: this, [IDS]: ids, [OWN]: own, [READ]: [], [PARTS]: [], [PEEK]: undefined as unknown as Peek });
+    d[PEEK] = sealed<Peek>(this.top[1], { [OF]: d, [PARTS]: [] });
+    for (const [to, only] of this.parts) {
+      d[PARTS].push(sealed<Part>(to, { [OF]: d }));
+      d[PEEK][PARTS].push(sealed<Part>(only, { [OF]: d }));
+    }
+    return d;
   }
-  peek(d: Draft): Peek {
-    const p = Object.create(this.peekProto) as Peek;
-    p[OF] = d;
-    return p;
+  /** Makes `d` the state of these numbers, whatever was written to it. */
+  reset(d: Draft, ids: Int32Array): Draft {
+    for (const i of d[READ]) d[OWN][i] = UNREAD;
+    d[READ].length = 0;
+    d[IDS] = ids;
+    return d;
   }
   /** Numbers the columns `d` read (they may have changed), and starts it afresh from them. */
   settle(d: Draft): Int32Array {
@@ -279,7 +298,7 @@ class Space {
 
 /** `s` to read only: its fields as they are now, without the copy a draft makes for a step that may write to them. */
 export function peek<S>(s: S): S {
-  return isDraft(s) ? (s[SPACE].peek(s) as S) : s;
+  return isDraft(s) ? (s[PEEK] as S) : s;
 }
 
 /** A copy of a state (or of a part of one) to write to. */
@@ -290,20 +309,32 @@ export function clone<T>(v: T): T {
 
 const sorted = (c: Counts): Counts => Object.fromEntries(Object.entries(c).sort(([a], [b]) => a.localeCompare(b)));
 
-/** Every reachable state, breadth first; stops at the first violation. */
-export function explore<S>(m: Model<S>, limit = 3_000_000): Result {
+/** What was wrong at a state (its number, in the order they were found): with it, at its end, or with a step from it. */
+export interface Found {
+  state: number;
+  step: string | null;
+  violations: Violation[];
+}
+
+/**
+ * Every reachable state, breadth first; stops at the first violation, or with `found`, tells it every one and goes on (a
+ * state's invariants are told with the first step that led to it).
+ */
+export function explore<S>(m: Model<S>, limit = 3_000_000, found?: (f: Found) => void): Result {
   const start = m.initial() as object;
   const space = new Space(start, m.records ?? {});
   /** The states, and what tells them apart: themselves, or their canonical forms. */
   const states = new Tuples(space.columns.length);
   const seen = m.canonical ? new Tuples(space.columns.length) : states;
+  states.add(space.intern(start));
+  // Every state is read on the first of these drafts, every step runs on the second, set back to the state it starts
+  // from, and the last is for the canonical forms.
+  const [at, x, y] = [0, 0, 0].map(() => space.draft(states.get(0))) as [Draft, Draft, Draft];
   const form = (ids: Int32Array): Int32Array => {
     if (!m.canonical) return ids;
-    const d = space.draft(ids);
-    m.canonical(d as S);
-    return space.settle(d);
+    m.canonical(space.reset(y, ids) as S);
+    return space.settle(y);
   };
-  states.add(space.intern(start));
   if (seen !== states) seen.add(form(states.get(0)));
   /** For each state but the first, the state it was found from and the step taken. */
   const from: number[] = [-1];
@@ -314,16 +345,24 @@ export function explore<S>(m: Model<S>, limit = 3_000_000): Result {
     return path.reverse();
   };
   const counts: Counts = {};
-  // Every step runs on this one draft, set back to the state it starts from.
-  const x = space.draft(states.get(0));
+  let failing: Result["failing"] = null;
+  /** Whether to stop. */
+  const wrong = (state: number, step: string | null, violations: Violation[]): boolean => {
+    if (!violations.length) return false;
+    failing ??= { path: step === null ? pathTo(state) : [...pathTo(state), step], violations };
+    found?.({ state, step, violations });
+    return !found;
+  };
+  const answer = (): Result => ({ states: seen.size, failing, counts: sorted(counts) });
+  const first: Violation[] = [];
+  m.check?.(peek(at) as S, first);
+  if (wrong(0, null, first)) return answer();
   // The states' numbers are in the order they were found, which is breadth first.
   for (let n = 0; n < seen.size; n++) {
     const ids = states.get(n);
-    const at = space.draft(ids);
-    const fin = m.finish(at as S);
-    if (fin.length) return { states: seen.size, failing: { path: pathTo(n), violations: fin }, counts: sorted(counts) };
-    for (const step of m.enabled(space.peek(at) as S)) {
-      x[IDS] = ids;
+    if (wrong(n, null, m.finish(space.reset(at, ids) as S))) return answer();
+    for (const step of m.enabled(peek(space.reset(at, ids)) as S)) {
+      space.reset(x, ids);
       const out: Violation[] = [];
       const c: Counts = {};
       step.run(x as S, out, c);
@@ -332,8 +371,8 @@ export function explore<S>(m: Model<S>, limit = 3_000_000): Result {
       let known = states.find(to) >= 0;
       const key = known ? to : form(to);
       if (!known && seen !== states) known = seen.find(key) >= 0;
-      if (!known) m.check?.(space.peek(x) as S, out);
-      if (out.length) return { states: seen.size, failing: { path: [...pathTo(n), step.name], violations: out }, counts: sorted(counts) };
+      if (!known) m.check?.(peek(x) as S, out);
+      if (wrong(n, step.name, out)) return answer();
       if (known) continue;
       seen.add(key);
       if (seen !== states) states.add(to);
@@ -343,15 +382,7 @@ export function explore<S>(m: Model<S>, limit = 3_000_000): Result {
       by.push(step.name);
     }
   }
-  return { states: seen.size, failing: null, counts: sorted(counts) };
-}
-
-/**
- * The completion `finish` runs: the enabled non-fault steps, the first one by `order` (a step name's prefix) each
- * time, until none is enabled or `budget` steps ran. Answers the violations the steps raised, or a non-convergence.
- */
-export function complete<S>(m: Pick<Model<S>, "enabled" | "check">, st: S, order: readonly string[], budget = 300, skip?: (name: string) => boolean): Violation[] {
-  return completion(m, order, () => [], { budget, memo: false, ...(skip ? { skip } : {}) })(st);
+  return answer();
 }
 
 interface CompletionOptions<S> {
@@ -359,15 +390,21 @@ interface CompletionOptions<S> {
   skip?: (name: string) => boolean;
   /** What to answer when `budget` steps were not enough. */
   late?: (st: S) => Violation[];
+  /** What the copy is changed in before it is completed. */
+  begin?: (st: S) => void;
   /** Named after a violation that a step raised. */
   by?: string;
   memo?: boolean;
 }
 
 /**
- * `complete`, and then the check `end` of the state it ends in, as a function to call with many states: it keeps the
- * states of the completions with no violation, with the steps each had left, and answers at the first one it meets
- * again. So `m.enabled`, `m.check`, `skip` and `end` must read nothing but the state (`end` may go on writing to it).
+ * The completion a model's `finish` runs on a copy of the state: the enabled non-fault steps, the first one by `order` (a
+ * step name's prefix) each time, until none is enabled, and then the check `end` of the state it ends in. It answers the
+ * violations of the steps, of the invariants or of `end`, or that `budget` steps were not enough.
+ *
+ * It keeps the states of the completions with no violation, with the steps each had left, and answers at the first one
+ * it meets again. So `m.enabled`, `m.check`, `skip` and `end` must read nothing but the state (`end` may go on writing to
+ * it); a model where they do says `memo: false`.
  */
 export function completion<S>(m: Pick<Model<S>, "enabled" | "check">, order: readonly string[], end: (st: S) => Violation[], o: CompletionOptions<S> = {}): (st: S) => Violation[] {
   const { budget = 300, skip, by = "completion" } = o;
@@ -375,13 +412,19 @@ export function completion<S>(m: Pick<Model<S>, "enabled" | "check">, order: rea
   let space: Space | undefined;
   let good: Tuples;
   let left: number[];
-  return (st) => {
-    const memo = o.memo !== false && isDraft(st);
-    if (memo && st[SPACE] !== space) {
-      space = st[SPACE];
+  /** The copy that every completion runs on. */
+  let own: Draft;
+  return (of) => {
+    const draft = isDraft(of);
+    const memo = draft && o.memo !== false;
+    if (draft && of[SPACE] !== space) {
+      space = of[SPACE];
       good = new Tuples(space.columns.length);
       left = [];
+      own = space.draft(space.settle(of));
     }
+    const st = draft ? (space!.reset(own, space!.settle(of)) as S & Draft) : clone(of);
+    o.begin?.(st);
     const met: Int32Array[] = [];
     const passed = (rest: number): Violation[] => {
       for (let i = met.length - 1; i >= 0; i--) if (good.find(met[i]!) < 0) left[good.add(met[i]!)] = ++rest;
@@ -389,7 +432,7 @@ export function completion<S>(m: Pick<Model<S>, "enabled" | "check">, order: rea
     };
     for (let i = 0; ; i++) {
       if (memo) {
-        const ids = space!.settle(st);
+        const ids = space!.settle(own);
         const known = good.find(ids);
         // One known to end well, but past the budget from here, goes on to fail as it would have.
         if (known >= 0 && i + left[known]! <= budget) return passed(left[known]!);
@@ -420,6 +463,9 @@ export function completion<S>(m: Pick<Model<S>, "enabled" | "check">, order: rea
 /** Runs one trace by its steps' names (each must be enabled), then the end checks. */
 export function replay<S>(m: Model<S>, path: readonly string[]): Violation[] {
   const st = m.initial();
+  const first: Violation[] = [];
+  m.check?.(st, first);
+  if (first.length) return first;
   for (const name of path) {
     const step = m.enabled(st).find((s) => s.name === name);
     if (!step) throw new Error(`replay: "${name}" is not enabled (enabled: ${m.enabled(st).map((s) => s.name).join(" | ")})`);

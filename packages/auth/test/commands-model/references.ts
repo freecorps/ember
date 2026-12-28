@@ -21,7 +21,7 @@
  * Invariants: **R-fail** (every step): the member fails only if the user's create did. **R-final** (from every state,
  * completed with every fault off): both commands are answered, and the member's result is the create's.
  */
-import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
+import { clone, completion, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
 export type ReferencesSeed = {
   /** An outage's retry starts the wait too. */
@@ -163,15 +163,13 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
   };
 
   const ORDER = ["H up", "record", "create", "lost", "send create", "member", "send member", "tick"];
-  const finish = (st0: State): Violation[] => {
-    const st = clone(st0);
-    // The clock moves between two tries: the member's backoff.
-    let tried = -1;
-    const model = { check, enabled: (x: State) => enabled(x, true).filter((s) => s.name !== "send member" || tried !== x.t).map((s) => (s.name === "send member" ? { ...s, run: (y: State, out: Violation[], c: Counts) => ((tried = y.t), s.run(y, out, c)) } : s)) };
-    const out = complete(model, st, ORDER);
-    if (out.length) return out;
+  // The clock moves between two tries: the member's backoff.
+  let tried = -1;
+  const tries = (x: State) => enabled(x, true).filter((s) => s.name !== "send member" || tried !== x.t).map((s) => (s.name === "send member" ? { ...s, run: (y: State, out: Violation[], c: Counts) => ((tried = y.t), s.run(y, out, c)) } : s));
+  // None is kept: `tried` is not in the state.
+  const finish = completion({ check, enabled: tries }, ORDER, (st): Violation[] => {
     if (st.s.create === null || st.s.member === null) return [`R-final: a command has no answer (create ${st.s.create}, member ${st.s.member})`];
     return o.behind || st.s.create === st.s.member ? [] : [`R-final: the create ends ${st.s.create}, the member ${st.s.member}`];
-  };
+  }, { memo: false, begin: () => void (tried = -1) });
   return { initial, enabled: (st) => enabled(st), check, finish, records: { s: {}, h: {} } };
 }

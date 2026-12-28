@@ -360,8 +360,9 @@ export function sessionsModel(o: SessionsOptions, seed: SessionsSeed = {}): Mode
    */
   const settled = (probe: boolean, end: (st: State) => Violation[], skipUser?: User): ((st0: State) => Violation[]) => {
     const model = { enabled: (x: State) => enabled(x, skipUser) };
-    const last = completion(model, ORDER, end);
-    const first = !probe ? last : completion(model, ORDER, (st) => {
+    const begin = (st: State) => void (st.script = o.script.length);
+    const last = completion(model, ORDER, end, { begin });
+    return !probe ? last : completion(model, ORDER, (st) => {
       for (const u of USERS) {
         const cur = st.h.live[u];
         if (cur === undefined) continue;
@@ -370,12 +371,7 @@ export function sessionsModel(o: SessionsOptions, seed: SessionsSeed = {}): Mode
         push(st.h, { user: u, k: "ev", sev: st.h.sev[u]!, view: st.h.live[u]!, ch: { op: "+", s: "p" } });
       }
       return last(st);
-    });
-    return (st0) => {
-      const st = clone(st0);
-      st.script = o.script.length;
-      return first(st);
-    };
+    }, { begin });
   };
   // The residual of #396 (1): H restored, outside Ember, to before its first row to T names T nowhere.
   const hResidual = (x: State) => x.hRestored && !Object.keys(x.h.userPseq).length;

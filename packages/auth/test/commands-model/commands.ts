@@ -620,5 +620,5 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     return [];
   });
 
-  return { initial, enabled: (st) => enabled(st), check, finish: (st) => settle(clone(st)), records: { s: {}, auth: { A: {}, D: {}, H: {}, G: {} }, log: {} } };
+  return { initial, enabled: (st) => enabled(st), check, finish: settle, records: { s: {}, auth: { A: {}, D: {}, H: {}, G: {} }, log: {} } };
 }
