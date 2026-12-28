@@ -53,6 +53,9 @@ timer (`timersIn`) or set its alarm for no later than it could (`alarmLate`) (#9
 there, the first one had its turn. If there is none, keep the wait short, say in a comment what would show in that time, and make sure that the
 fault really shows within it.
 
+`bun run lint:test-waits` holds the line: a new pause of 100 ms or more fails, unless a comment on its line or the one above says why it has to be there
+(`// real time: <reason>`). Budgets for the old ones are in `scripts/test-waits.json`; after removing some, run it with `--update`.
+
 ## 3. When time is the subject
 
 - **Move the time.** Where the product keeps a time in a row (a window, a backoff, a lease), the test sets that row to now and lets the
@@ -112,6 +115,6 @@ A test that never failed proves nothing. Before the pull request:
 
 ## When the suite is slow again
 
-Look first at three things, in this order: which **job** is the longest (`gh run view <id>`), which **file** in it (the reporter prints each one's time), and whether that file
+CI warns when a job takes more than 6 minutes, and each run's summary lists its longest jobs. Look first at three things, in this order: which **job** is the longest (`gh run view <id>`), which **file** in it (the reporter prints each one's time), and whether that file
 **computes or waits**: compare its wall time with its CPU time (`time bunx vitest run …`). A file that waits needs section 2 or 3, one that computes section 4.
 More workers help only the ones that wait or whose machine has CPUs to spare, and they bring out every race of section 2 (#983, #988, #996).

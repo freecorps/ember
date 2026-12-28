@@ -6,7 +6,7 @@
 #              releases (`workflow_call`), and global/root changes fail open and run everything;
 #              Then it leaves out what an earlier run passed with the very same files (scripts/ci-passes.mjs): not in the
 #              nightly run, one started by hand, or a release;
-#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, lint:turn-guard, test:scripts;
+#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, lint:turn-guard, lint:test-waits, test:scripts;
 #   - pack:    parallel DAG `bun run build` + `verify-pack` with cached npm store;
 #   - test_*:  parallel sharded suites tuned to finish in ~45-70s each on GitHub's 20-runner public quota.
 #              `test_rest` automatically discovers every other workspace with a `test` script;
@@ -122,11 +122,11 @@ jobs:
         with:
           save-bun-cache: "true"
       - run: node scripts/ci-passes.mjs lock types
-      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, lint:turn-guard, and script tests
+      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, lint:turn-guard, lint:test-waits, and script tests
         run: |
           set -euo pipefail
           # tsgo runs cold in ~2-3s, so run all static checks in parallel without .tsbuild cache overhead.
-          (bun run lint:any && bun run lint:singletons && bun run lint:turn-guard && bun run test:scripts) &
+          (bun run lint:any && bun run lint:singletons && bun run lint:turn-guard && bun run lint:test-waits && bun run test:scripts) &
           p_scripts=$!
           bun run knip &
           p_knip=$!
@@ -478,6 +478,9 @@ jobs:
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
       # (Without a plan there is nothing to say, and a first attempt's result stays.)
       - name: Collect what passed
@@ -498,6 +501,24 @@ jobs:
           path: ci-passes.json
           retention-days: 7
           overwrite: true
+      # A suite grows by a test at a time, and nobody looks until every pull request waits for it (docs/TESTING.md).
+      - name: Warn about jobs that take long
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LONG: "360"
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.completed_at != null and .started_at != null and .conclusion != "skipped") | [(.completed_at | fromdate) - (.started_at | fromdate), .name] | @tsv' | sort -rn > times.tsv
+          awk -F'\t' -v long="$LONG" '$1 > long { printf "::warning title=A slow CI job::%s took %d s, more than the %d s a job should take. See \"When the suite is slow again\" in docs/TESTING.md\n", $2, $1, long }' times.tsv
+          {
+            echo "### The longest jobs"
+            echo ""
+            echo "| Job | Seconds |"
+            echo "| --- | ---: |"
+            head -8 times.tsv | awk -F'\t' '{ printf "| %s | %d |\n", $2, $1 }'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify all required gates and write summary
         env:
           RESULTS: ${{ toJSON(needs) }}
