@@ -98,6 +98,39 @@ it.each([["bob", "bob"], [null, null]])("a source that goes from ana to %s with 
   }
 });
 
+it.each(["a member already", "a member later"])("a query refused until ana signs in (%s): what she gets is kept as hers, and nobody signed out sees it", async (when) => {
+  const [put, join] = [unsafeRef<"mutation">("shared:put"), unsafeRef<"mutation">("shared:join")];
+  const gated = unsafeRef<"query">("shared:gated");
+  const cache = memorySnapshotCache();
+  const set = vi.spyOn(cache, "set");
+  const admin = make(() => jwt("admin")).c;
+  await admin.mutation(put, { room: "r", body: "for members" });
+  if (when === "a member already") await admin.mutation(join, { room: "r", user: "ana" });
+  const open = (source: () => string | null) => {
+    const { c } = make(source, { snapshotCache: cache });
+    const seen: unknown[] = [];
+    c.subscribe(gated, { room: "r" }, {}, (s: QuerySnapshot<unknown>) => void seen.push(s.status === "success" ? (s.value as Array<{ body: string }>).map((n) => n.body) : s.status));
+    return { c, seen };
+  };
+  const a = open(() => null);
+  await expect.poll(() => a.seen.at(-1)).toBe("error");
+  a.c.setAuth(() => jwt("ana"));
+  if (when === "a member later") {
+    // (Refused as herself too, and then let in by a commit.)
+    await expect.poll(() => SelfWebSocket.log.some((l) => l.sent.flat().some((m) => m.t === "auth"))).toBe(true);
+    await a.c.query(whoami, {});
+    await admin.mutation(join, { room: "r", user: "ana" });
+  }
+  await expect.poll(() => a.seen.at(-1)).toEqual(["for members"]);
+  a.c.close();
+  expect(set.mock.calls.map(([id]) => id.includes("ana"))).not.toContain(false);
+  // (By a `patch` alone it has no identity tag to resume with: not kept.)
+  expect(set.mock.calls.length > 0).toBe(when === "a member already");
+  const next = open(() => null);
+  await expect.poll(() => next.seen.at(-1)).toBe("error");
+  expect(next.seen.filter((x) => Array.isArray(x))).toEqual([]);
+});
+
 it("the same before the shard answered the hello of ana: one socket, and ana is never shown", async () => {
   let token = jwt("ana");
   const x = make(() => token);

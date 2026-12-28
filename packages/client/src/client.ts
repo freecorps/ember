@@ -4771,12 +4771,16 @@ export class EmberClient {
       }
       case "patch": {
         const changed: Sub[] = [];
+        // While an `auth` over nobody has no answer, this is one side's or the other's: not stored. The `snap` that answers
+        // it follows.
+        const unsure = !!conn.next && !conn.as;
         for (const c of m.changes) {
           const sub = conn.qids.get(String(c.qid));
           if (!sub) continue;
           // (What is on the screen stays until the new source answers, and is kept up to date.)
           // (A diff after an error is from a value that this client never got: the whole one, again.)
-          if (sub.error ? c.diff || c.vdiff || this.foreign(conn) : !sub.confirmed && this.foreign(conn)) {
+          // (Nor is it known whose the first value after an error is while an `auth` has no answer: its `snap` was that error.)
+          if (sub.error ? c.diff || c.vdiff || conn.next || this.foreign(conn) : !sub.confirmed && this.foreign(conn)) {
             this.subAgain(conn, sub);
             continue;
           }
@@ -4799,6 +4803,8 @@ export class EmberClient {
           if (sub.error) this.rumFirst(conn, sub);
           sub.error = null;
           sub.awaitingReply = false;
+          // Not always the last `snap`'s: that may have been the error of who signed in since.
+          sub.owner = unsure ? undefined : tokenOwner(conn.as ?? null);
           changed.push(sub);
         }
         // Every confirmed value on this socket is current as of this version — except one whose `sub` the shard has
@@ -4806,7 +4812,7 @@ export class EmberClient {
         for (const sub of conn.qids.values()) if (sub.confirmed && !sub.awaitingReply && sub.version < m.version) sub.version = m.version;
         // A busy shard: waiting acks go before their outcomes could leave its ring unacknowledged (a dedup row each).
         if (conn.ackVersion !== undefined && m.version - conn.ackVersion >= ACK_VERSION_SPAN) this.flushAcks(conn);
-        this.persist(changed);
+        if (!unsure) this.persist(changed);
         // The confirmed values now include these mutations: drop their optimistic layers in the same recompute, so
         // the confirmed row and the optimistic row of one mutation are never shown together. Their mres follows.
         for (const mid of m.mids ?? []) {
@@ -4918,6 +4924,8 @@ export class EmberClient {
           }
           // The server keeps a failing subscription registered and sends a `patch` once it succeeds again.
           sub.error = err;
+          // (Answered: the next `snap` is not this `sub`'s, it is for who signed in since.)
+          sub.awaitingReply = false;
           return this.recompute([sub]);
         }
         if (m.code === "unauthenticated" && conn.ready) return this.authRefusal(conn, m, err);

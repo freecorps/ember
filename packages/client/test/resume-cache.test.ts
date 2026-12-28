@@ -3,7 +3,7 @@
 // identity is never shown or resumed under another, nor with an expired or revoked token, nor after a restore (epoch).
 import { describe, expect, it } from "vitest";
 import { keyValueSnapshotCache, MemoryPendingStorage, unsafeRef, type LocalQueryResult, type QuerySnapshot, type QueryUpdate, type StorageAdapter } from "../src/index.ts";
-import type { FakeIdentity, FakeSocket } from "../src/testing.ts";
+import { FakeFunctionError, type FakeIdentity, type FakeSocket } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -169,6 +169,35 @@ describe("snapshot cache", () => {
     // the value itself is gone too, not only its index row (its key emptied, or reused by another identity's value)
     expect(m.get(aliceSlot) ?? "").not.toContain("alice");
     expect([...m].filter(([k]) => k.startsWith("ember:snap:")).some(([, v]) => v.includes("alice"))).toBe(false);
+  });
+
+  it.each([["until they sign in", (who: string | null) => who !== null], ["once they sign in, and allowed later", (who: string | null, open: boolean) => who === null || open]])("a query refused %s: what they get then is kept as theirs, never as a visitor's", async (_, allowed) => {
+    const s = messagesServer({
+      ident: true,
+      verify,
+      queries: {
+        "users:feed": (db, _a, ctx) => {
+          const who = ctx.identity?.subject ?? null;
+          if (!allowed(who, db.all("messages").length > 0)) throw new FakeFunctionError("forbidden", "no");
+          return `for ${who ?? "a visitor"}`;
+        },
+      },
+    });
+    const { store, m } = kv();
+    const feed = unsafeRef<"query">("users:feed");
+    const a = await session(s, store, { ref: feed, args: {} });
+    await until(() => a.seen.at(-1)?.status !== "loading" && a.seen.length > 0);
+    a.client.setAuth(() => jwt("ana"));
+    await until(() => a.seen.at(-1)!.value === "for ana" || (allowed(null, false) && a.seen.at(-1)!.status === "error"));
+    s.mutateDirect(SHARD, "messages:send", { channel: "c", body: "allowed from now on" });
+    await until(() => a.seen.at(-1)!.value === "for ana");
+    // The page goes; whoever opens the next one is signed out.
+    a.client.close();
+    expect(indexed(m).filter(([identity]) => identity.includes("ana"))).toHaveLength(1);
+    const b = await session(s, store, { ref: feed, args: {} });
+    await until(() => b.seen.some((x) => x.status === "error" || (x.status === "success" && !x.source)));
+    expect(b.seen.map((x) => x.value).filter((v) => v !== undefined && v !== "for a visitor")).toEqual([]);
+    b.client.close();
   });
 
   it("sign-out clears the cache; errors are never cached; the size limit evicts the oldest", async () => {

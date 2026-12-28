@@ -676,6 +676,64 @@ describe("whose a value is, before the client knows it", () => {
     expect(other.stored).toEqual(["?: dora's"]);
   });
 
+  it("what comes while a sign-in has no answer yet is not stored: its answer is", async () => {
+    let body = "public";
+    const { srv, make, stored } = setup(undefined, () => body);
+    const c = client(srv, make(), null);
+    const shown: string[] = [];
+    c.subscribe(LIST, A, {}, (s) => shown.push(text(s)));
+    await vi.waitFor(() => expect(shown.at(-1)).toBe("server: public"));
+    const socket = srv.open(SHARD).at(-1)!;
+    // The `auth` is on its way.
+    socket.holdIncoming();
+    c.setAuth(async () => jwt("ana"));
+    await sleep(5);
+    body = "public, edited";
+    srv.mutateDirect(SHARD, "t:bump");
+    await sleep(5);
+    expect(stored).toEqual(["visitor: public"]);
+    socket.releaseIncoming();
+    await vi.waitFor(() => expect(shown.at(-1)).toBe("server: ana's"));
+    await finish(c);
+    expect(stored).toEqual(["visitor: public", "ana: ana's"]);
+  });
+
+  it("a query refused until its user signed in: the first value is that user's, not a visitor's", async () => {
+    // By `setAuth`, and by a source that answered null before.
+    for (const same of [false, true]) {
+      const { srv, make, stored, next } = setup((who) => who !== null);
+      let token: string | null = null;
+      const c = client(srv, make(), null, true, same ? { auth: async () => token } : {});
+      const shown: string[] = [];
+      c.subscribe(LIST, A, {}, (s) => shown.push(text(s)));
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("error"));
+      token = jwt("ana");
+      if (same) await (c as any).reauthAll();
+      else c.setAuth(async () => token);
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("server: ana's"));
+      await finish(c);
+      expect(stored).toEqual(["ana: ana's"]);
+      nothingOfHers(await next(null));
+    }
+  });
+
+  it("a public query that refuses who signed in, and allows it later: that value is theirs", async () => {
+    let member = false;
+    const { srv, make, stored, next } = setup((who) => who === null || member);
+    const c = client(srv, make(), null);
+    const shown: string[] = [];
+    c.subscribe(LIST, A, {}, (s) => shown.push(text(s)));
+    await vi.waitFor(() => expect(shown.at(-1)).toBe("server: public"));
+    c.setAuth(async () => jwt("ana"));
+    await vi.waitFor(() => expect(shown.at(-1)).toBe("error"));
+    member = true;
+    srv.mutateDirect(SHARD, "t:bump");
+    await vi.waitFor(() => expect(shown.at(-1)).toBe("server: ana's"));
+    await finish(c);
+    expect(stored).toEqual(["visitor: public", "ana: ana's"]);
+    nothingOfHers(await next(null));
+  });
+
   it("a token that does not say who it is, before the storage was read: nothing runs as the user in it, and it is told", async () => {
     const { srv, make } = setup();
     const before = make();
