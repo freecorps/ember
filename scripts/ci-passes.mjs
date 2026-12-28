@@ -27,6 +27,8 @@ export const ARTIFACT = "ci-passes";
 const MAX_AGE_MS = 7 * 24 * 3_600_000;
 /** How many of the latest runs are asked for theirs. */
 const RUNS = 40;
+/** How far the order of that list may be from the order of time. */
+const ORDER_MS = 3_600_000;
 
 /** Whether a run may leave out what passed. (A release calls ci.yml with the event of its tag, a push too.) */
 export const reuses = ({ GITHUB_EVENT_NAME: event, GITHUB_REF: ref }) => event === "pull_request" || (event === "push" && ref === "refs/heads/main");
@@ -50,7 +52,7 @@ const jobOf = (unit) => (AUTH_MODELS.includes(unit) ? "test_auth_models" : unit.
 
 /** What each file runs, by its path alone: worked out once for the packages of a commit. */
 const unitsByFile = new WeakMap();
-function unitsFor(file, packages) {
+export function unitsFor(file, packages) {
   if (!unitsByFile.has(packages)) unitsByFile.set(packages, new Map());
   const known = unitsByFile.get(packages);
   if (!known.has(file)) known.set(file, unitsOf(detectChanges([file], packages), packages));
@@ -68,9 +70,9 @@ export function keysOf(files, packages, salt = "") {
   return Object.fromEntries([...hashes].map(([unit, hash]) => [unit, hash.digest("hex")]));
 }
 
-/** Every file of a commit (its trees are enough: no file has to be checked out). */
-export function filesOf(commit = "HEAD") {
-  const out = execFileSync("git", ["ls-tree", "-r", "-z", "--format=%(path)%x09%(objectmode) %(objectname)", commit], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
+/** Every file of a commit or a tree (its trees are enough: no file has to be checked out). */
+export function filesOf(commit = "HEAD", root = ROOT) {
+  const out = execFileSync("git", ["ls-tree", "-r", "-z", "--format=%(path)%x09%(objectmode) %(objectname)", commit], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
   return out.split("\0").filter(Boolean).map((line) => {
     const tab = line.lastIndexOf("\t");
     return [line.slice(0, tab), line.slice(tab + 1)];
@@ -146,8 +148,9 @@ export async function fetchPassed({ api, repository, token, now = Date.now(), fe
       }
     }),
   );
-  // (In a full list, what is older than its oldest is not known, a failure neither.)
-  const known = Math.max(now - MAX_AGE_MS, artifacts.length < RUNS ? 0 : Math.min(...artifacts.map((a) => Date.parse(a.created_at))));
+  // (In a full list, what is older than its oldest is not known, a failure neither. It is in the order of the ids, which is that
+  // of the times but for uploads at the same moment.)
+  const known = Math.max(now - MAX_AGE_MS, artifacts.length < RUNS ? 0 : Math.min(...artifacts.map((a) => Date.parse(a.created_at))) + ORDER_MS);
   const passed = new Map();
   for (const result of results.flat().sort((a, b) => a.time - b.time)) {
     if (result.unread) passed.clear();
