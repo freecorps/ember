@@ -79,7 +79,7 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
   const check = (x: State, out: Violation[]) => {
     if (!o.behind && x.o === "fail" && x.h.create !== "fail") out.push(`R-fail: the member failed with the user's create ${x.h.create === "ok" ? "applied" : "not applied yet"}`);
   };
-  const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({ name, fault, run: (x, out, c) => (run(x, c), check(x, out)) });
+  const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({ name, fault, run: (x, _out, c) => run(x, c) });
 
   const drop = (x: State, of: Call["of"]) => {
     for (const c of x.calls) if (c.of === of) c.live = false;
@@ -167,11 +167,11 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
     const st = clone(st0);
     // The clock moves between two tries: the member's backoff.
     let tried = -1;
-    const model = { enabled: (x: State) => enabled(x, true).filter((s) => s.name !== "send member" || tried !== x.t).map((s) => (s.name === "send member" ? { ...s, run: (y: State, out: Violation[], c: Counts) => ((tried = y.t), s.run(y, out, c)) } : s)) };
+    const model = { check, enabled: (x: State) => enabled(x, true).filter((s) => s.name !== "send member" || tried !== x.t).map((s) => (s.name === "send member" ? { ...s, run: (y: State, out: Violation[], c: Counts) => ((tried = y.t), s.run(y, out, c)) } : s)) };
     const out = complete(model, st, ORDER);
     if (out.length) return out;
     if (st.s.create === null || st.s.member === null) return [`R-final: a command has no answer (create ${st.s.create}, member ${st.s.member})`];
     return o.behind || st.s.create === st.s.member ? [] : [`R-final: the create ends ${st.s.create}, the member ${st.s.member}`];
   };
-  return { initial, enabled: (st) => enabled(st), finish };
+  return { initial, enabled: (st) => enabled(st), check, finish, records: { s: {}, h: {} } };
 }

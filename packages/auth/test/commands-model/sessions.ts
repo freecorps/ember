@@ -39,7 +39,7 @@
  * - **E-head** (from every state, completed with U's subscriber failing for ever): V's view is H's. One user's
  *   failing subscriber, gap or resync holds up no other user's events.
  */
-import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
+import { clone, completion, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
 export type SessionsSeed = {
   /** No gap timer: a gap waits for an operator (`gap-waits-for-operator`). */
@@ -354,43 +354,41 @@ export function sessionsModel(o: SessionsOptions, seed: SessionsSeed = {}): Mode
     }
     return out;
   };
-  /** Completes `st` (no fault, no script write), then, with `probe`, writes one more event for each live user and completes again. */
-  const settle = (st: State, probe: boolean, skipUser?: User): Violation[] => {
-    st.script = o.script.length;
-    const go = () => complete({ enabled: (x: State) => enabled(x, skipUser) }, st, ORDER);
-    const a = go();
-    if (a.length || !probe) return a;
-    for (const u of USERS) {
-      const cur = st.h.live[u];
-      if (cur === undefined) continue;
-      st.h.live[u] = [...cur, "p"].sort();
-      st.h.sev[u] = (st.h.sev[u] ?? 0) + 1;
-      push(st.h, { user: u, k: "ev", sev: st.h.sev[u]!, view: st.h.live[u]!, ch: { op: "+", s: "p" } });
-    }
-    return go();
+  /**
+   * Completes a copy of a state (no fault, no script write), then, with `probe`, writes one more event for each live user
+   * and completes again; then `end`.
+   */
+  const settled = (probe: boolean, end: (st: State) => Violation[], skipUser?: User): ((st0: State) => Violation[]) => {
+    const model = { enabled: (x: State) => enabled(x, skipUser) };
+    const last = completion(model, ORDER, end);
+    const first = !probe ? last : completion(model, ORDER, (st) => {
+      for (const u of USERS) {
+        const cur = st.h.live[u];
+        if (cur === undefined) continue;
+        st.h.live[u] = [...cur, "p"].sort();
+        st.h.sev[u] = (st.h.sev[u] ?? 0) + 1;
+        push(st.h, { user: u, k: "ev", sev: st.h.sev[u]!, view: st.h.live[u]!, ch: { op: "+", s: "p" } });
+      }
+      return last(st);
+    });
+    return (st0) => {
+      const st = clone(st0);
+      st.script = o.script.length;
+      return first(st);
+    };
   };
-  const finish = (st0: State): Violation[] => {
-    // The residual of #396 (1): H restored, outside Ember, to before its first row to T names T nowhere.
-    const hResidual = (x: State) => x.hRestored && !Object.keys(x.h.userPseq).length;
-    const fin = clone(st0);
-    const a = settle(fin, true);
-    if (a.length) return a.map((v) => `E-final: ${v}`);
-    if (!hResidual(fin)) {
-      const f = converged(fin, USERS);
-      if (f.length) return f.map((v) => `E-final: ${v}`);
+  // The residual of #396 (1): H restored, outside Ember, to before its first row to T names T nowhere.
+  const hResidual = (x: State) => x.hRestored && !Object.keys(x.h.userPseq).length;
+  const final = settled(true, (st) => (hResidual(st) ? [] : converged(st, USERS)));
+  // With no later write: the residual §9.6 names, a lost inbox row seen only at its user's next event, is exempt.
+  const quiescent = settled(false, (st) => (!hResidual(st) && st.budget.loseEntry === (o.loseEntry ? 1 : 0) ? converged(st, USERS) : []));
+  const head = settled(true, (st) => (hResidual(st) ? [] : converged(st, ["V"])), "U");
+  const finish = (st: State): Violation[] => {
+    for (const [name, check] of [["E-final", final], ["E-quiescent", quiescent], ["E-head", head]] as const) {
+      const out = check(st);
+      if (out.length) return out.map((v) => `${name}: ${v}`);
     }
-    // With no later write: the residual §9.6 names, a lost inbox row seen only at its user's next event, is exempt.
-    const q = clone(st0);
-    const b = settle(q, false);
-    if (b.length) return b.map((v) => `E-quiescent: ${v}`);
-    if (!hResidual(q) && q.budget.loseEntry === (o.loseEntry ? 1 : 0)) {
-      const f = converged(q, USERS);
-      if (f.length) return f.map((v) => `E-quiescent: ${v}`);
-    }
-    const head = clone(st0);
-    const h = settle(head, true, "U");
-    if (h.length) return h.map((v) => `E-head: ${v}`);
-    return hResidual(head) ? [] : converged(head, ["V"]).map((v) => `E-head: ${v}`);
+    return [];
   };
-  return { initial, enabled: (st) => enabled(st), finish };
+  return { initial, enabled: (st) => enabled(st), finish, records: { h: {}, t: {} } };
 }

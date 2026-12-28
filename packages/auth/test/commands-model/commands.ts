@@ -63,7 +63,7 @@
  *   timeline of S: no other failure counts, and an app shard's restore does not start the count over.
  * `CommandExpired` is exempt from C-result: it claims only that this delivery applied nothing.
  */
-import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
+import { clone, completion, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
 export type CommandsSeed = {
   /** The seen entry (with the result) is written in its own transaction after the effect's. */
@@ -264,10 +264,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
   const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({
     name,
     fault,
-    run: (x, out, c) => {
-      run(x, c);
-      check(x, out);
-    },
+    run: (x, _out, c) => run(x, c),
   });
 
   /** `completing`: the end check's completion, which sends past the bound (the bound only limits the exploration). */
@@ -611,10 +608,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
   };
 
   const ORDER = ["bind", "released", "expire", "seen", "reply", "count", "commit", "prepare", "deliver", "recv", "later", "job", "insert", "send", "timeout"];
-  const finish = (st0: State): Violation[] => {
-    const st = clone(st0);
-    const out = complete({ enabled: (x: State) => enabled(x, true) }, st, ORDER);
-    if (out.length) return out;
+  const settle = completion({ enabled: (x: State) => enabled(x, true), check }, ORDER, (st): Violation[] => {
     if (st.s.rows.length || st.s.jobs.length) return [`C-final: S still holds ${st.s.rows.length} rows and ${st.s.jobs.length} jobs`];
     for (const origin of st.s.ins) {
       const r = st.s.done[origin]?.[0];
@@ -624,7 +618,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
       if ((st.s.done[origin]?.length ?? 0) !== 1) return [`C-final: onComplete of command ${origin} ran ${st.s.done[origin]?.length ?? 0} times`];
     }
     return [];
-  };
+  });
 
-  return { initial, enabled: (st) => enabled(st), finish };
+  return { initial, enabled: (st) => enabled(st), check, finish: (st) => settle(clone(st)), records: { s: {}, auth: { A: {}, D: {}, H: {}, G: {} }, log: {} } };
 }
