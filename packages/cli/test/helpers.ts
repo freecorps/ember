@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProject, type Project } from "../src/config.ts";
@@ -17,4 +17,15 @@ export function sampleProject(name: string): Project {
 
 export function cleanup(project: Project) {
   rmSync(project.root, { recursive: true, force: true });
+}
+
+/**
+ * The project's `.ember` in memory where the system has a folder for that (Linux), through a link: an import's state file waits for
+ * the disk at each commit (fsync), which is not what the tests look at. Returns what removes it.
+ */
+export function stateInMemory(root: string): () => void {
+  if (!existsSync("/dev/shm")) return () => {};
+  const dir = mkdtempSync("/dev/shm/ember-state-");
+  symlinkSync(dir, join(root, ".ember"));
+  return () => rmSync(dir, { recursive: true, force: true });
 }
