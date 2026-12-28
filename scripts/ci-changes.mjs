@@ -190,10 +190,12 @@ export const AUTH_MOVE_MODEL_PATHS = [
 
 /**
  * The outbox lineage's model (#396, docs/design/auth-sharding.md §5.2; `packages/auth/test/lineage-model/`), which
- * `test:model` runs too: the model, and the outbox and inbox rules it describes.
+ * `test:model` runs too: the model, the checker and the reference that it shares with the commands' model, and the
+ * outbox and inbox rules it describes.
  */
 export const AUTH_LINEAGE_MODEL_PATHS = [
   /^packages\/auth\/test\/lineage-model\//,
+  /^packages\/auth\/test\/commands-model\/(checker|reference)\.ts$/,
   /^packages\/runtime\/src\/auth-outbox\.ts$/,
   /^packages\/runtime\/src\/auth-sync-out\.ts$/,
   /^packages\/runtime\/src\/auth-inbox\.ts$/,
