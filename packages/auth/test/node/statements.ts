@@ -5,7 +5,8 @@
  * - **The key** is the text, in a map of one `DatabaseSync`. At most `MOST` are kept: then all are forgotten.
  * - **What makes one stale** is the schema, and SQLite sees to that: it compiles a statement again when the schema changed
  *   since, a rollback included, and what does not compile then is an error of that call. Only statements on rows are
- *   kept: some pragmas act when they are compiled.
+ *   kept: some pragmas act when they are compiled. (On Node 22 and 23 the first call of a kept `SELECT *` after the
+ *   change still gives the columns from before it. The repository needs Node 24.)
  * - Whether a text gives rows is asked once per compiled statement: no schema changes that.
  * - A compiled statement is one cursor. It never leaves this file, and its answer is read whole before the next one runs.
  * - `EMBER_TESTS_FULL=1`: nothing is kept.

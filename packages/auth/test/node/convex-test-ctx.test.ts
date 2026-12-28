@@ -224,7 +224,8 @@ describe.each([1, 4])("a hook that takes long, %i Auth shards", (authShards) => 
     void (w.admin(id, "member", "create", member(id, bia)) as Promise<{ role: string }>).then((m) => (answered = m.role), (e: { code: string }) => (answered = e.code));
     for (; answered === undefined; await turn()) vi.advanceTimersByTime(100);
     expect(answered).toBe(admin);
-    vi.runAllTimers();
+    // As above, the Auth shard goes on after `Unavailable`: past its own limit it ends in real time, and must not in the next test.
+    await w.finish();
   });
 
   it("a call of ctx.authAdmin has 2 s: then it is Unavailable", async () => {
