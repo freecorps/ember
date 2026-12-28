@@ -6,6 +6,7 @@
 import { createRequire } from "node:module";
 import { AppError, deepFreeze, defineErrors, keep, notMigrated, runAll, syncRun, syncValue, syncValues, v } from "@freecorps/ember-server";
 import type tsTypes from "typescript";
+import { transpiled } from "./transpiled.ts";
 
 const ts = createRequire(import.meta.url)("typescript") as typeof tsTypes;
 
@@ -71,7 +72,7 @@ export function load(source: string, name: string, modules: Record<string, unkno
 }
 /** All that a module exports: the `errors.ts` that the codemod writes. */
 export function loadModule(source: string, modules: Record<string, unknown> = {}): Record<string, unknown> {
-  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const js = transpiled(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 });
   const exports: Record<string, unknown> = {};
   const builder = (def: unknown) => def;
   const require = (id: string) => modules[id] ?? (id === "@freecorps/ember-server" ? { AppError, deepFreeze, defineErrors, keep, notMigrated, runAll, syncValue, syncValues, v } : undefined) ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };

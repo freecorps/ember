@@ -146,7 +146,7 @@ describe("deploy: component queues and send_email", () => {
   });
 
   it("ember destroy deletes the component queues (and nothing of another environment)", async () => {
-    const r = await destroy(project, { env: "prod", yes: true, fetch: cf.fetchImpl, token: "t", log: () => {} });
+    const r = await destroy(project, { env: "prod", yes: true, fetch: cf.fetchImpl, sleep: async () => {}, token: "t", log: () => {} });
     expect(r.deleted).toEqual(expect.arrayContaining(["worker ember-mail-prod", "queue ember-mail-prod-email-events"]));
     expect([...cf.state.queues.keys()]).toEqual(["ember-mail-prod2-email-events"]);
   });
