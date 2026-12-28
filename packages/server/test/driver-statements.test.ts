@@ -1,7 +1,7 @@
 // The test driver keeps its compiled statements and asks each once whether it gives rows. It must answer as a statement
 // compiled for the call does, whatever happened to the schema since: here each call is made on a second database too,
 // by a new statement.
-import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { DatabaseSync, StatementSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import type { SqlValue } from "../src/index.ts";
@@ -167,4 +167,15 @@ test("no PRAGMA changes whether it gives rows when the schema does", () => {
     }
   }
   expect(checked).toBeGreaterThan(800);
+});
+
+test("a Node whose node:sqlite does not tell a statement's columns is refused when the driver is made", () => {
+  const columns = Object.getOwnPropertyDescriptor(StatementSync.prototype, "columns")!;
+  delete (StatementSync.prototype as Partial<StatementSync>).columns;
+  try {
+    expect(() => createNodeSqliteDriver()).toThrow(/needs Node 22\.16 or later/);
+  } finally {
+    Object.defineProperty(StatementSync.prototype, "columns", columns);
+  }
+  expect(createNodeSqliteDriver().exec("SELECT 1 AS x").rows).toEqual([{ x: 1 }]);
 });

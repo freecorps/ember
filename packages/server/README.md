@@ -78,7 +78,7 @@ export const send = mutation({
 - **Local execution**: `runLocalQuery`, `runLocalMutation` and friends, used by `@freecorps/ember-offline` to run the
   same `query()` definitions on the device.
 - **`@freecorps/ember-server/testing`**: `createNodeSqliteDriver()`, a `node:sqlite` `SqlDriver` for tests in Node
-  (Node >= 22.5; kept out of the main entry so it stays free of Node-only APIs). For app tests, prefer
+  (Node >= 22.16; kept out of the main entry so it stays free of Node-only APIs). For app tests, prefer
   `@freecorps/ember-testing`.
 
 ## Context
