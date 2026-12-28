@@ -380,6 +380,39 @@ describe("what goes wrong", () => {
     expect(await top()).toEqual([[a, 1]]);
   });
 
+  it("a restore whose last commit the platform refuses is not over: the next start in this isolate empties the table again", async () => {
+    const [a, gone] = [fresh(), fresh()];
+    await run(a);
+    await run(gone, "put", { amount: 7 });
+    await shows([[gone, 7], [a, 1]]);
+    const old = await sql(shardStub(HUB), `SELECT * FROM "${table()}" WHERE shard = ?`, gone);
+    await run(gone, "clear", {});
+    await shows([[a, 1]]);
+    await runInDurableObject(shardStub(HUB), (_i, s) => void ((s.storage as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => "undo"));
+    const mark = (await shardStub(HUB).bookmarks(HUB))[0]!.bookmark;
+    const p = await shardStub(HUB).restorePrepare(HUB, mark, "t");
+    await sql(shardStub(HUB), "DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'");
+    await restart();
+    // What a restore to before the erase leaves.
+    const cols = Object.keys(old[0]!);
+    await sql(shardStub(HUB), `INSERT OR REPLACE INTO "${table()}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...Object.values(old[0]!));
+    const finish = { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" };
+    const refused = runInDurableObject(shardStub(HUB), async (i: Shard, s) => {
+      await s.storage.sync();
+      // Best effort in `restoreFinish`. Waiting for one lets the emptied tables become durable first, and here they are what is refused.
+      (s.storage as { getCurrentBookmark: () => Promise<string> }).getCurrentBookmark = () => Promise.reject(new Error("test: no bookmark"));
+      const x = i as unknown as { kickOutbox(): void; driver: { guard: { beforeCommit: () => void } } };
+      const kick = x.kickOutbox.bind(i);
+      // The emptied tables, and then the transaction that says that the restore is done, which stays open: all of it is undone.
+      x.kickOutbox = () => (kick(), void (x.driver.guard.beforeCommit = () => undefined));
+      await i.restoreFinish(HUB, finish);
+    });
+    await expect(refused).rejects.toThrow();
+    expect((await top()).map(([s]) => s)).not.toContain(gone);
+    await shardStub(HUB).restoreFinish(HUB, finish);
+    await shows([[a, 1]]);
+  });
+
   it("the accepted data of a transaction that left only one of the tables of what is known of the buckets: all are there again, and the rows", async () => {
     const a = fresh();
     await run(a);

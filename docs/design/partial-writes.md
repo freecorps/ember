@@ -639,7 +639,8 @@ A backlog more than 5 s late pays the second line: at most 10 groups a turn, so 
 **What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job, and so does another object of the same isolate, which every kill ends too. The rule on the first kill covers one such case per job.
 
 **The auth inboxes' subscribers** (profile sync's `users.sync`, session events; #235) run under markers of the same kind since then: `SubscriberKills` in `killed-jobs.ts`, auth-commands.md §9.3. A turn that finds either kind of marker runs neither jobs nor subscribers, so 11.2's bound of two failed turns in a row holds for both together, with
-11.2's exceptions when jobs kill the shard. An entry that was due before the instance started is a sign for the inboxes, so theirs has none.
+11.2's exceptions when jobs kill the shard. An entry that was due before the instance started is a sign for the inboxes, so theirs has none,
+unless the clock was behind at the start and passed the due time before the turn.
 
 ### 11.7 Tests, and one run on Cloudflare
 

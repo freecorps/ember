@@ -1720,7 +1720,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async trialEnded(): Promise<void> {
     if (this.refused?.code === "MigrationFailed") throw new EmberError("MigrationFailed", this.refused.message);
     this.statusNow(this.shardName ?? "");
-    if (this.refused) return this.setMeta(ACCEPT_TRIAL, TRIAL_DUE);
+    if (this.refused) {
+      this.setMeta(ACCEPT_TRIAL, TRIAL_DUE);
+      // As below: `running` would stop the shard, for a migration that the next deploy may fix.
+      return this.ctx.storage.sync();
+    }
     this.alarmCandidates(Date.now());
     this.resetAlarmCache();
     this.deleteMeta(ACCEPT_TRIAL);
@@ -10193,7 +10197,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const value: AcceptResult = { accepted, ...rebuilt };
       this.accepting = value;
       verifiedInIsolate.delete(this.ctx.id.toString());
-      // The restart drops what is not durable yet.
+      // The restart drops what is not durable yet. No test sees this one missing: the output gate holds the answer back until the
+      // write is durable, and the caller restarts the shard only after it. Kept all the same: it runs once per acceptance.
       await this.ctx.storage.sync();
       for (const ws of this.ctx.getWebSockets()) this.closeNow(ws, 1012, "ember accept");
       console.warn(`ember: ${shard}: the data of a half-saved transaction was accepted by ${by}; undo ${undo ?? "none"}`);

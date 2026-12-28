@@ -219,6 +219,18 @@ describe("the first start with accepted data", () => {
       await again(shard);
     });
 
+    it("also when the object is killed as the refused start ends", async () => {
+      const shard = await refused("refused-ends");
+      await inside(shard, async (i, s) => {
+        await bootAs(failing(v2, "injected: the documents do not match", "MigrationRefused"))(i, s, shard);
+        s.abort("test: the memory limit"); // what is not durable by now is lost
+      }).catch(() => undefined);
+      expect(await trialOf(shard)).toBe("due");
+      await next(shard, v2);
+      expect(await codeOf(shard)).toBeNull();
+      expect(await docsOf(shard)).toBe(1);
+    });
+
     it.each([["once", 1], ["at every start", Infinity]] as const)("also one killed while it migrates, %s", async (_how, times) => {
       const shard = await refused("refused-killed");
       let kills = 0;
