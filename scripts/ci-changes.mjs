@@ -248,8 +248,11 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/(?!(cli|runtime)\/)[^/]+\/src\//,
 ];
 
-/** The codemod's own tests, most of the CLI's suite: a job of their own, `test (codemod n/m)`. */
-const CODEMOD_TESTS = /^packages\/cli\/test\/migrate-[^/]+\.test\.ts$/;
+/**
+ * The codemod's own tests, most of the CLI's suite: a job of their own, `test (codemod n/m)`. But for three that run the converted
+ * app on the runtime (`test:cli` in packages/cli/package.json has them): a change of the runtime would run all the others too.
+ */
+const CODEMOD_TESTS = /^packages\/cli\/test\/migrate-(?!(better-auth-closed|client-app|tests)\.)[^/]+\.test\.ts$/;
 /**
  * What that job runs for: the ratchet's paths, whose apps are converted and type-checked in the same way, and what the tests read
  * besides. A test that reads another file fails in CI (`lock` in ci-passes.mjs).
@@ -259,7 +262,7 @@ export const CODEMOD_PATHS = [
   CODEMOD_TESTS,
   /^packages\/cli\/vitest\.config\.ts$/,
   // What the tests import besides (scripts/ci-changes.test.ts walks the imports).
-  /^packages\/cli\/src\/(migrate-client\/|(env|init|local|remote|deploy\/(ai|cf|files|partitions|plan))\.ts$)/,
+  /^packages\/cli\/src\/(migrate-client\/|(env|init|deploy\/cf)\.ts$)/,
   // Helpers and fixtures of the tests.
   /^packages\/cli\/test\/(?![^/]+\.test\.ts$)/,
   // test/migrate-states-by-hand.test.ts runs the guide's blocks; test/migrate-libraries.test.ts has the spike's list.

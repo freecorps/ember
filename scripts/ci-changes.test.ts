@@ -194,14 +194,19 @@ describe("ci-changes", () => {
     for (const f of ["packages/cli/src/migrate/index.ts", "packages/cli/src/codegen/index.ts", "packages/cli/test/helpers.ts", "packages/cli/test/fixtures/convex-app/convex/notes.ts", "packages/server/src/schema.ts", "packages/convex-compat/src/react.ts", "packages/cli/vitest.config.ts", "packages/cli/package.json"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: true });
     for (const f of ["packages/cli/test/deploy.test.ts", "packages/cli/src/deploy/preflight.ts", "packages/runtime/src/shard.ts"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: false });
     expect(run("docs/PLAN.md")).toEqual({ test_cli: false, test_codemod: false });
-    // Each test file is in exactly one of the two (`test:cli` and `test:codemod` in packages/cli/package.json).
-    const { scripts } = JSON.parse(readFileSync(path.join(ROOT, "packages/cli/package.json"), "utf8"));
-    expect(scripts).toMatchObject({ "test:cli": "vitest run --exclude 'test/migrate-*.test.ts'", "test:codemod": "vitest run test/migrate-" });
+    // But for three of its tests, which `test:cli` runs: the scripts leave out each other's, by the names that the paths do.
+    const names = readdirSync(path.join(ROOT, "packages/cli/test")).filter((f) => /^migrate-.*\.test\.ts$/.test(f) && !run(`packages/cli/test/${f}`).test_codemod).map((f) => f.slice("migrate-".length, -".test.ts".length));
+    expect(names.sort()).toEqual(["better-auth-closed", "client-app", "tests"]);
+    for (const name of names) expect(run(`packages/cli/test/migrate-${name}.test.ts`), name).toEqual({ test_cli: true, test_codemod: false });
+    expect(JSON.parse(readFileSync(path.join(ROOT, "packages/cli/package.json"), "utf8")).scripts).toMatchObject({
+      "test:cli": `vitest run --exclude 'test/migrate-!(${names.join("|")}).test.ts'`,
+      "test:codemod": `vitest run test/migrate- --exclude 'test/migrate-@(${names.join("|")}).test.ts'`,
+    });
   });
 
   test("the codemod's tests run on every packages/cli/src file that they import", () => {
     const [src, dir] = ["src", "test"].map((d) => path.join(ROOT, "packages/cli", d)) as [string, string];
-    const suites = readdirSync(dir).filter((f) => /^migrate-.*\.test\.ts$/.test(f));
+    const suites = readdirSync(dir).filter((f) => detectChanges([`packages/cli/test/${f}`], workspaces).test_codemod && f.endsWith(".test.ts"));
     const seen = importsOf(suites.map((f) => path.join(dir, f)), path.dirname(src));
     expect(seen.size).toBeGreaterThan(suites.length);
     for (const file of seen) {
