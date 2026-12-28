@@ -86,8 +86,8 @@ const sql = <R = Record<string, unknown>>(stub: DurableObjectStub, q: string, ..
 const bucket = (b: number) => gidxStub(env as never, b) as unknown as DurableObjectStub;
 /**
  * What a tenant of this test, or its bucket, has to send after a window (`debounceMs`, `HOP_NOTICE_MS`) or a wait after a failure is due now: the stored time is
- * moved, and the platform runs the alarm. On real time: the windows in the first test, and the
- * wait for a second notice in "a notice that is lost comes again …".
+ * moved, and the alarm set, which hides a product that never set it. So the product's own alarm fires, on real time, in the first test (the windows), in "a notice
+ * that is lost comes again …" (the second notice) and in "a bucket that heard late …" (the first notice of a feed).
  */
 const windowsOver = async () => {
   const now = Date.now();
@@ -334,7 +334,8 @@ describe("what goes wrong", () => {
     });
     const heard = vi.spyOn(IndexBucket.prototype, "unfollowed");
     await run(a);
-    await soon(() => expect(went).toBe(1));
+    // On real time: a feed that begins sets the bucket's alarm itself.
+    await until(() => expect(went).toBe(1));
     // The next one starts meanwhile, and reads the bucket by itself.
     await shows([[a, 1]]);
     await run(a);

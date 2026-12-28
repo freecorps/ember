@@ -10198,7 +10198,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.accepting = value;
       verifiedInIsolate.delete(this.ctx.id.toString());
       // The restart drops what is not durable yet. No test sees this one missing: the output gate holds the answer back until the
-      // write is durable, and the caller restarts the shard only after it. Kept all the same: it runs once per acceptance.
+      // write is durable, and the caller restarts the shard only after it. The other way to a restart is the alarm, which is set in
+      // that same write. Kept all the same: it runs once per acceptance.
       await this.ctx.storage.sync();
       for (const ws of this.ctx.getWebSockets()) this.closeNow(ws, 1012, "ember accept");
       console.warn(`ember: ${shard}: the data of a half-saved transaction was accepted by ${by}; undo ${undo ?? "none"}`);
