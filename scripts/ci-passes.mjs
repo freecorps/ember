@@ -47,11 +47,20 @@ export function unitsOf(plan, packages) {
 /** The job of ci.yml that a unit is of. */
 const jobOf = (unit) => (AUTH_MODELS.includes(unit) ? "test_auth_models" : unit.split(":")[0]);
 
+/** What each file runs, by its path alone: worked out once for the packages of a commit. */
+const unitsByFile = new WeakMap();
+function unitsFor(file, packages) {
+  if (!unitsByFile.has(packages)) unitsByFile.set(packages, new Map());
+  const known = unitsByFile.get(packages);
+  if (!known.has(file)) known.set(file, unitsOf(detectChanges([file], packages), packages));
+  return known.get(file);
+}
+
 /** The key of each unit. `files`: every file of the commit, as [path, mode and blob]. */
 export function keysOf(files, packages, salt = "") {
   const hashes = new Map();
   for (const [file, blob] of [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-    for (const unit of unitsOf(detectChanges([file], packages), packages)) {
+    for (const unit of unitsFor(file, packages)) {
       if (!hashes.has(unit)) hashes.set(unit, createHash("sha256").update(`${salt}\n${unit}\n`));
       hashes.get(unit).update(`${file}\0${blob}\n`);
     }
@@ -144,7 +153,7 @@ export async function fetchPassed({ api, repository, token, now = Date.now(), fe
 
 /** The files of a commit that run none of `units`: what these units may not read. */
 export function undeclared(files, packages, units) {
-  return files.map(([file]) => file).filter((file) => !unitsOf(detectChanges([file], packages), packages).some((unit) => units.has(unit)));
+  return files.map(([file]) => file).filter((file) => !unitsFor(file, packages).some((unit) => units.has(unit)));
 }
 
 /** Takes away the right to read the files that run none of `units`. Returns what gives it back. */

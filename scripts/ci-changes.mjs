@@ -86,6 +86,7 @@ const FILE_READS = [
   // test/index-build-walk.test.ts runs the CLI's index commands against a shard: these, and all that they import
   // (scripts/ci-changes.test.ts walks the imports).
   [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
+  [/^(packages\/cli\/tsconfig\.json|apps\/dashboard\/(tsconfig\.json|src\/(audit|auth|http)\.ts))$/, ["@freecorps/ember-runtime"]],
 ];
 
 /** Vite reads the tsconfig.json of what it transforms, with the projects that one refers to. */
