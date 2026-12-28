@@ -100,7 +100,17 @@ const read = async <R = Page>(op: string, a: unknown): Promise<R> => {
 };
 const sumOf = async (name: string) => (await read<{ row: { value: { sum: number } } | null }>("get", name)).row?.value.sum ?? null;
 const until = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 12_000, interval: 25 });
-const sent = (name: string, sum: number | null) => until(async () => expect([await sumOf(name), (await state(name))!.due]).toEqual([sum, null]));
+/**
+ * What the shard has to send after its window, or after the backoff of a try that failed, is due now: the stored time is moved, and the platform runs the alarm.
+ * On real time: the window in the first two tests here, the backoff in "a request without an answer …".
+ */
+const waitOver = (name: string) =>
+  inside(name, async (_i, { storage }) => {
+    const now = Date.now();
+    if (storage.sql.exec("UPDATE _ember_proj_state SET due = ? WHERE due > ? RETURNING 1", now, now).toArray().length) await storage.setAlarm(now);
+  });
+const sentByItself = (name: string, sum: number | null) => until(async () => expect([await sumOf(name), (await state(name))!.due]).toEqual([sum, null]));
+const sent = (name: string, sum: number | null) => until(async () => (await waitOver(name), expect([await sumOf(name), (await state(name))!.due]).toEqual([sum, null])));
 const fresh = () => `org:${crypto.randomUUID().slice(0, 12)}`;
 let names = 0;
 const own = () => `p${names++}`;
@@ -163,7 +173,7 @@ describe("from a commit to the list", () => {
       return new Set(alarms).size;
     });
     expect(at).toBe(1);
-    await sent(a, 41);
+    await sentByItself(a, 41);
     expect([runs, calls.mock.calls, singletonCallsBetween(before, singletonTotals())]).toEqual([[41], [[1]], []]);
     expect(await read("list", { orderBy: "sum", order: "desc" })).toMatchObject({ rows: [{ shard: b, value: { sum: 50 } }, { shard: a, value: { sum: 41 } }], cursor: null, complete: true });
     expect(await read("getMany", [a, b, fresh()])).toMatchObject({ rows: expect.arrayContaining([expect.objectContaining({ shard: a })]), complete: true });
@@ -190,7 +200,7 @@ describe("from a commit to the list", () => {
       for (let n = 0; n < 1_000; n++) expect(await shard.mutation(org, "t:put", { amount: 1 }, null)).toMatchObject({ ok: true });
       return [shard.version - version, Date.now() - from];
     });
-    await sent(org, 1_001);
+    await sentByItself(org, 1_001);
     expect(commits).toBe(1_000);
     // The commits take a few windows, more on a slow machine.
     const windows = 1 + Math.floor(ms / window);
@@ -308,7 +318,7 @@ describe("from a commit to the list", () => {
     });
     runs.length = 0;
     await run(org);
-    await until(() => expect(began).toBe(true));
+    await until(async () => (await waitOver(org), expect(began).toBe(true)));
     await sleep(300);
     expect([runs, await sumOf(org)]).toEqual([[], 1]);
     expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
@@ -360,7 +370,7 @@ describe("what goes wrong", () => {
     await run(org, "put", { amount: 7 });
     await run(other);
     await sent(other, 1);
-    await until(async () => expect(await read("list", {})).toMatchObject({ rows: [{ shard: other }], complete: false, failing: 1 }));
+    await until(async () => (await waitOver(org), expect(await read("list", {})).toMatchObject({ rows: [{ shard: other }], complete: false, failing: 1 })));
     expect(await read("get", org)).toEqual({ row: null, complete: false, failing: true });
     expect(await read("get", other)).toMatchObject({ complete: true, failing: false });
     broken = () => false;
@@ -392,7 +402,7 @@ describe("what goes wrong", () => {
     broken = (sum) => sum === 2;
     const failed = failures();
     await run(org);
-    await until(() => expect(failed.slice(0, 2)).toEqual([[1, "no sum of 2"], [2, "no sum of 2"]]));
+    await until(async () => (await waitOver(org), expect(failed.slice(0, 2)).toEqual([[1, "no sum of 2"], [2, "no sum of 2"]])));
     expect(log).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`projection ${current.name}: map failed in ${org}: no sum of 2`)));
     expect(await sumOf(org)).toBe(1);
     await run(org);
@@ -410,7 +420,7 @@ describe("what goes wrong", () => {
       return n === 1 ? Promise.reject(new Error("the network")) : Promise.resolve({ ok: false, code: "DirectoryBusy", reason: "upserts", message: "above", retryAfterMs: 500 });
     });
     await run(org);
-    await sent(org, 1);
+    await sentByItself(org, 1);
     expect(failed).toEqual([[1, "Unavailable: the network"], [2, "DirectoryBusy: above"]]);
   });
 
@@ -421,7 +431,7 @@ describe("what goes wrong", () => {
     let n = 0;
     network(async (a, pass) => (a.shard === org && ++n === 1 && (await hangs), pass()));
     await run(org);
-    await until(() => expect(n).toBe(1));
+    await until(async () => (await waitOver(org), expect(n).toBe(1)));
     const t0 = Date.now();
     await until(async () => expect(await inside(org, (i) => (i.storedAlarm ?? 0) - Date.now())).toBeGreaterThan(PROJECTION_SENDER.fallbackMs - 8_000));
     expect(Date.now() - t0).toBeLessThan(PROJECTION_SENDER.waitMs + 2_000);
@@ -557,14 +567,14 @@ describe("what the CLI asks (admin API)", () => {
     const b = partitionOf(org, N);
     const ask = async (op: object) => (await post("buckets", { from: b, limit: 1, ops: [op] })).buckets[0]!.answers[0];
     const [known, look] = [{ op: "known", shard: org }, { op: "inspect", index: current.manifest.id }];
-    await until(async () => expect(await ask(look)).toMatchObject({ build: 1, ready: 1, check: "", without: [org], failing: [] }));
+    await until(async () => (await waitOver(org), expect(await ask(look)).toMatchObject({ build: 1, ready: 1, check: "", without: [org], failing: [] })));
     expect(await inspect(org)).toMatchObject([{ failing: true, attempts: expect.any(Number), lastError: "no sum of 1", rows: true }]);
     // Done with the build all the same: one tenant cannot keep it from its end.
     expect(await arm(org)).toBe(1);
     expect(await ask(known)).toBe(true);
     broken = () => false;
     await run(org, "clear", {});
-    await until(async () => expect(await ask(known)).toBe(false));
+    await until(async () => (await waitOver(org), expect(await ask(known)).toBe(false)));
     await run(org);
     await sent(org, 1);
     expect([await ask({ op: "forget", shard: org }), await ask(known), await ask({ op: "forget", shard: org })]).toEqual([true, false, false]);
