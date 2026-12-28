@@ -4,7 +4,7 @@ Status: **Accepted**, with the decisions of §16. **All of it is built**, in the
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
-The protocol is checked by an exhaustive model in `packages/auth/test/commands-model/` (§14), which runs in CI's own `test (auth commands model 1/2)` and `2/2` jobs.
+The protocol is checked by an exhaustive model in `packages/auth/test/commands-model/` (§14), which runs in CI's own `test (auth commands model)` job.
 
 ## 1. Summary
 
@@ -609,7 +609,7 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 
 ## 14. The model (`packages/auth/test/commands-model/`)
 
-Five models over one BFS checker (`checker.ts`). They run through `bun run --cwd packages/auth test:model:commands` (`vitest.commands-model.config.ts`), in CI jobs of their own, gated on the model's paths (`AUTH_COMMANDS_MODEL_PATHS` in `scripts/ci-changes.mjs`) and split by file with `EMBER_COMMANDS_MODEL_PART`: part 1 is the two redirect files, part 2 every other file. Every state of each job is explored. Invariants are checked after each step. The final invariants are checked from every state by a deterministic completion with every fault off. Every seeded bug is caught.
+Five models over one BFS checker (`checker.ts`). They run through `bun run --cwd packages/auth test:model:commands` (`vitest.commands-model.config.ts`), in a CI job of their own, gated on the model's paths (`AUTH_COMMANDS_MODEL_PATHS` in `scripts/ci-changes.mjs`). Every state of each job is explored. Invariants are checked after each step. The final invariants are checked from every state by a deterministic completion with every fault off. Every seeded bug is caught.
 
 The seven test files took about 77 s of wall time on the dev laptop, and about 255 s of CPU time in total, before the two `hook` jobs, which add about 20 s of CPU time to `commands.test.ts`. A CI runner is about three times slower: there `commands-redirect.test.ts` alone took 175 s, which is why the model is not in the `test (auth models)` job, and why it is split in two.
 

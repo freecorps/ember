@@ -367,9 +367,14 @@ describe("ctx.authCommands", () => {
     await leave(w, bia);
     failures = Infinity;
     await w.send([["member", "create", member(id, bia)]], id);
-    // The waits double. One that takes thousands of turns is said, and the turns are counted, not the time.
+    // Its first wait, a second as above, at once.
+    vi.advanceTimersByTime(0);
+    await w.t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(1_000);
+    // The waits double: two seconds are waited for. One that takes thousands of turns is said, and the turns are counted, not the time.
     await expect(w.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1), 50)).rejects.toThrow(/a command of ctx\.authCommands in gym:.* waits until .* in 2000 turns .*vi\.runAllTimers does/);
-  });
+    // (About 5,000 turns of the event loop, a millisecond or more each: 6 s on a fast machine.)
+  }, 30_000);
 
   it("the hooks that a plugin adds as it starts run", async () => {
     const w = start({ "../ember/auth.config.ts": { default: config({}, { plugins: [organization(), lowerCase] }) } });
