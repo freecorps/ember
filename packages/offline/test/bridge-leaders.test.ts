@@ -161,6 +161,7 @@ function world(o: Options = {}) {
         notice({ put: [], drop: keys });
         return answer(undefined);
       },
+      close: () => (w.closes.push([...w.ran]), answer(undefined)),
       onSaved: (l) => (listeners.add(l), () => listeners.delete(l)),
       persistPending: Object.assign(new MemoryPendingStorage(), {
         setClientId: (id: string) => (applied(`setClientId ${JSON.stringify(id)}`), (store.clientId = id), answer(undefined)),
@@ -182,6 +183,8 @@ function world(o: Options = {}) {
     settled,
     /** What the leader ran since the caller sent all again, in order. */
     ran: [] as string[],
+    /** What of that had run when a leader was told to close the storage, each time. */
+    closes: [] as string[][],
     follower,
     remote,
     store,
@@ -440,6 +443,29 @@ describe("a changed value that crosses the next leader's announcement", () => {
     allIsWell(w);
   });
 
+  it("the answer to a stored value was lost, and a clear after it was answered: the next leader does not get the value", async () => {
+    const w = await following();
+    w.call("patch");
+    await turn();
+    while (w.leader().inbox.length) w.read(w.leader());
+    await turn();
+    w.miss();
+    expect([w.seen.answersMissed, w.open().length]).toEqual([1, 1]);
+    w.call("clear");
+    await turn();
+    while (w.leader().inbox.length) w.read(w.leader());
+    await turn();
+    // Called after the clear, and not answered yet: it stays.
+    w.call("patch", 1);
+    w.read(w.follower);
+    await turn();
+    expect(w.open().length).toBe(1);
+    w.change();
+    await w.quiet();
+    allIsWell(w);
+    expect([...w.store.values.keys()]).toEqual([stableStringify({ q: 1 })]);
+  });
+
   it("the page comes back from a cache and never hears of the new leader: that one runs its calls", async () => {
     const w = await following();
     w.call("patch");
@@ -552,6 +578,46 @@ describe("a caller that does not know who leads", () => {
     expect(w.ran).toEqual(["put", "patch", "hasPending", "clear", "patch", "runQueryLocally", "removePending", "setClientId"]);
     // The mutation went after it came, and the second value came after the clear.
     expect([w.store.pending.size, w.store.values.size]).toEqual([0, 1]);
+  });
+
+  it("missed six announcements, with answers in between: it still says whom its calls are for", async () => {
+    const w = await following();
+    for (let i = 1; i <= 6; i++) {
+      w.change();
+      w.miss("announcements");
+      w.call("put");
+      await w.quiet();
+      // (Without a name, the call would have run at once.)
+      expect(w.seen.misdirected).toBe(i);
+    }
+    allIsWell(w);
+  });
+
+  it("closes the storage before `load` was answered: not before what it called earlier ran", async () => {
+    const w = await following({ early: true });
+    w.call("put");
+    const closed = w.remote.shutdown();
+    await w.quiet();
+    await closed;
+    expect(w.closes).toEqual([["put"]]);
+    allIsWell(w);
+  });
+
+  it("a read for the leader before does not run at the next one: it would not see the write before it", async () => {
+    const w = await following();
+    w.change();
+    w.call("put");
+    w.call("read");
+    w.call("has");
+    await turn();
+    w.ran = [];
+    // The leader reads all of it, and this tab nothing yet.
+    while (w.leader().inbox.length) w.read(w.leader());
+    await turn();
+    expect([w.ran, w.seen.misdirected]).toEqual([[], 3]);
+    await w.quiet();
+    expect(w.ran).toEqual(["put", "runQueryLocally", "hasPending"]);
+    allIsWell(w);
   });
 
   it("two servers at once, which the lock rules out: refused more than four times in a row it names none, and nobody sends for ever", async () => {

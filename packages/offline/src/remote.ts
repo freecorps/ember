@@ -56,9 +56,10 @@
 // identity with the same value fingerprint, still fresh, or a newer version), nor resend such a call to the next
 // leader — except while its own `clear()` is on its way (the notices describe what that clear is about to drop).
 //
-// Every operation is idempotent (results are keyed by query, the pending queue by `mid`, metadata by key), so a
-// client resends whatever is still in flight when a new server announces itself — each call under a new `id`, so
-// only the server it was last sent to can settle it. A stopped server (a leader leaving) answers nothing more: what
+// An operation may run twice (results are keyed by query, the pending queue by `mid`, metadata by key), so a client
+// resends whatever is still in flight when a new server announces itself — in its order, for a call that runs again
+// after a later one undoes that (a value stored before a `clear`); each call under a new `id`, so only the server it
+// was last sent to can settle it. A stopped server (a leader leaving) answers nothing more: what
 // it was still running is resent to the next one rather than failed with an error it got while closing.
 
 import { applyAnyDiff, type RowDiff, type ValueDiff } from "@freecorps/ember-values";
@@ -215,7 +216,7 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
   /** This server, and no other one of the same tab before or after it. */
   const name = Math.random().toString(36).slice(2, 10);
   // Once stopped (a leader leaving), calls still running here are not answered: their callers resend them to the
-  // next server (every op is idempotent), instead of settling with an error this server got while closing.
+  // next server (in order: a call may run twice), instead of settling with an error this server got while closing.
   let stopped = false;
   const peers = new Set<string>();
   const watches = new Map<string, Map<number, () => void>>();
@@ -753,6 +754,18 @@ export class RemoteStorage implements StorageAdapter {
     for (const wid of this.watches.keys()) this.establish(wid);
   }
 
+  /**
+   * A `clear` ran, and so every call before it: a value whose answer was lost is not sent again (it would be back on
+   * the disk). Done, as far as its caller can tell.
+   */
+  private cleared(order: number): void {
+    for (const [id, c] of [...this.inflight]) {
+      if (c.op !== "applyPatch" || c.order > order) continue;
+      this.inflight.delete(id);
+      c.resolve(undefined);
+    }
+  }
+
   private onMessage(m: unknown): void {
     if (!isMsg(m) || this.closed) return;
     if (m.k === "batch") {
@@ -790,6 +803,7 @@ export class RemoteStorage implements StorageAdapter {
       }
       this.misdirected = 0;
       this.inflight.delete(m.id);
+      if (m.ok && c.op === "clear") this.cleared(c.order);
       if (m.ok) c.resolve(m.v);
       else if (c.diffed && (m.e?.code === NO_BASE || /unknown operation/.test(m.e?.message ?? ""))) {
         // The server does not hold our base (or does not speak diffs): the whole value, under a new id. A server
