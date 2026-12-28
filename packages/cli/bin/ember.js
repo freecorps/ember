@@ -6,7 +6,9 @@
 // launcher re-executes itself with both when they are missing (e.g. through `npx ember`). Bun only needs the condition.
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import nodeModule from "node:module";
 import { fileURLToPath } from "node:url";
+import { compileCacheFolder } from "./compile-cache.js";
 
 const SOURCE = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const CONDITION = "--conditions=@freecorps/ember-source";
@@ -21,6 +23,20 @@ if (fromSource) {
       stdio: "inherit",
     });
     process.exit(r.status ?? (r.signal ? 1 : 0));
+  }
+}
+
+// Node keeps the compiled code of the CLI and of the packages it loads (TypeScript's 9 MB) for the next command, in a folder
+// of the user's own. NODE_COMPILE_CACHE is Node's variable for another folder: then it is on already. Not in CI, where the
+// folder is empty each time and writing it is the only effect; not from the sources, which change all the time.
+// Node before 22.8 has no such function, hence no import by name.
+const { CI, NODE_COMPILE_CACHE, NODE_DISABLE_COMPILE_CACHE } = process.env;
+if (!fromSource && nodeModule.enableCompileCache && !CI && !NODE_COMPILE_CACHE && !NODE_DISABLE_COMPILE_CACHE) {
+  try {
+    const folder = compileCacheFolder();
+    if (folder) nodeModule.enableCompileCache(folder);
+  } catch {
+    // A command never fails for this.
   }
 }
 

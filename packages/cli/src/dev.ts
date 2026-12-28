@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, type WorkerBuild } from "./build.ts";
 import { codegen, type CodegenResult } from "./codegen/index.ts";
 import { authTodosLeftWarning } from "./auth-todo.ts";
-import { TypeOracle } from "./codegen/returnTypes.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
 import { DevIndexes } from "./dev-indexes.ts";
@@ -84,6 +83,8 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
 type TypeErrors = { of(gen: CodegenResult): void; tell(): void };
 
 async function devSession(project: Project, opts: DevOptions, log: (line: string) => void, typeErrors: TypeErrors): Promise<DevSession> {
+  // One TypeScript program for the whole session: each save re-checks incrementally.
+  const oracle = new (await import("./codegen/returnTypes.ts")).TypeOracle();
   const outDir = join(project.stateDir, "build", "dev");
   // One incremental esbuild context for the session's Worker bundles (disposed in close()).
   const buildContext = createWorkerBuildContext();
@@ -91,8 +92,6 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   let schema: SchemaManifestLike = { tables: {} };
   let projections: ProjectionManifest[] = [];
   let declaredEnv: Array<{ name: string; optional: boolean }> = [];
-  // One TypeScript program for the whole session: each save re-checks incrementally.
-  const oracle = new TypeOracle();
   /** A build of `p` and what the session takes from it once it is running (`adopt`). */
   type Built = { build: WorkerBuild; schema: SchemaManifestLike; projections: ProjectionManifest[]; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"]; origins: AppOrigins | undefined };
   const rebuild = async (p: Project): Promise<Built> => {

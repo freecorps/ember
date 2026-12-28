@@ -13,7 +13,12 @@ npx ember deploy                       # to your Cloudflare account (wrangler lo
 ```
 
 Node >= 22. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs it, and without
-`CLOUDFLARE_API_TOKEN` the CLI asks `npx wrangler auth token` for credentials.
+`CLOUDFLARE_API_TOKEN` the CLI asks `npx wrangler auth token` for credentials. So that the next command starts faster,
+Node (>= 22.8) keeps the CLI's compiled code, about 6 MB for each project that installs the CLI, in
+`freecorps-ember/compile-cache` in `$XDG_CACHE_HOME` or `~/.cache` (Windows: `%LOCALAPPDATA%`). You can delete it at any
+time. It is not kept in CI (`CI` is set), nor when another user could write to that folder or to one above it: with a
+`~/.cache` that its group may write to (umask 002, the default for users on Ubuntu) there is none.
+`NODE_COMPILE_CACHE` names another folder, also in CI; `NODE_DISABLE_COMPILE_CACHE=1` turns this off.
 
 ## Commands
 

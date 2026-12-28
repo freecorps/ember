@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import ts from "typescript";
 import type { Project } from "../config.ts";
 import type { EmberManifest } from "./index.ts";
 
@@ -117,34 +116,4 @@ export function currentManifest(project: Project): { manifest: EmberManifest; ap
   if (!Array.isArray(files) || !files.every((f) => typeof f === "string" && isSourcePath(f))) return null;
   if (sourcesHash(project, files) !== stamp.hash) return null;
   return { manifest, api: readFileSync(apiFile, "utf8") };
-}
-
-/**
- * Each function's contract as `ember codegen` printed it in api.d.ts (`Query<Args, Returns, Errors>`, the same text as
- * `CodegenResult.contracts`), read back from the file.
- */
-export function contractsFromApiDts(text: string): Map<string, string> {
-  const sf = ts.createSourceFile("api.d.ts", text, ts.ScriptTarget.Latest, true);
-  const out = new Map<string, string>();
-  const name = (n: ts.PropertyName) => (ts.isIdentifier(n) || ts.isStringLiteral(n) ? n.text : n.getText(sf));
-  const walk = (members: ts.NodeArray<ts.TypeElement>, path: string[]) => {
-    for (const m of members) {
-      if (!ts.isPropertySignature(m) || !m.type) continue;
-      const key = name(m.name);
-      if (ts.isTypeLiteralNode(m.type)) {
-        walk(m.type.members, [...path, key]);
-        continue;
-      }
-      if (!path.length) continue;
-      const indent = " ".repeat(sf.getLineAndCharacterOfPosition(m.getStart(sf)).character);
-      out.set(`${path.join("/")}:${key}`, m.type.getText(sf).split(`\n${indent}`).join("\n"));
-    }
-  };
-  for (const st of sf.statements) {
-    if (!ts.isVariableStatement(st)) continue;
-    for (const d of st.declarationList.declarations) {
-      if (ts.isIdentifier(d.name) && (d.name.text === "api" || d.name.text === "internal") && d.type && ts.isTypeLiteralNode(d.type)) walk(d.type.members, []);
-    }
-  }
-  return out;
 }

@@ -775,9 +775,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!name) throw new Error("usage: ember types <module:fn>");
       const project = loadProject();
       // From a current manifest.json + api.d.ts when there is one; else codegen (in memory) works it out.
-      const { contractsFromApiDts, currentManifest } = await import("./codegen/current.ts");
+      const { currentManifest } = await import("./codegen/current.ts");
       const cur = currentManifest(project);
-      const r = cur ? { manifest: cur.manifest, contracts: contractsFromApiDts(cur.api) } : await codegen(project, { check: true });
+      const r = cur ? { manifest: cur.manifest, contracts: (await import("./codegen/contracts.ts")).contractsFromApiDts(cur.api) } : await codegen(project, { check: true });
       const fn = r.manifest.functions.find((f) => f.name === name || f.name === name.replace(/\.(?=[^.]*$)/, ":").replace(/\./g, "/"));
       const contract = fn && r.contracts.get(fn.name);
       if (!fn || !contract) throw new Error(`no function ${name} (known: ${r.manifest.functions.map((f) => f.name).join(", ")})`);
