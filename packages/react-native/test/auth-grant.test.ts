@@ -17,6 +17,7 @@ interface Call {
  * (`g<n>`); `/update-user` is the caller's own write (an empty `set-auth-grant`). `hold` parks the next `/token`.
  */
 function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => Promise<unknown>) | undefined; resetJwt?: boolean; tokenResets?: boolean }) {
+  let down = 0;
   const calls: Call[] = [];
   let n = 0;
   let held: { release: () => void } | null = null;
@@ -25,6 +26,10 @@ function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => 
     const path = new URL(String(input)).pathname.replace("/api/auth", "");
     const headers = (init?.headers ?? {}) as Record<string, string>;
     calls.push({ path, grant: headers["x-ember-grant"] });
+    if (down > 0) {
+      down--;
+      throw new TypeError("Failed to fetch");
+    }
     if (o.failWithGrant && headers["x-ember-grant"]) throw new TypeError("Failed to fetch");
     const grant = (): Record<string, string> => (o.grants ? { "set-auth-grant": `g${++n}` } : {});
     const json = (data: unknown, extra: Record<string, string> = {}) => new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json", ...extra } });
@@ -55,6 +60,8 @@ function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => 
     tokenCalls: () => calls.filter((c) => c.path === "/token"),
     hold: () => void (holdNext = true),
     release: () => held?.release(),
+    /** The network fails the next `n` requests. */
+    down: (n: number) => void (down = n),
   };
 }
 
@@ -193,7 +200,39 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     expect(await store.get()).toBeNull();
     const b = await auth.fetchToken();
     expect(b).not.toBe(a); // the cache went with it
-    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined]); // the next /token takes `no-grant` to the DO
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", "none"]); // the next /token is the DO's, whatever the Worker has
+  });
+
+  it("after a reset, `none` goes on /token and /get-session until one of them has answered, and not to another session", async () => {
+    const s = server({ grants: true });
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    s.calls.length = 0;
+    const write = () => auth.request("/update-user", { body: { name: "n" } });
+    await write();
+    await auth.request("/get-session");
+    await auth.fetchToken();
+    await write();
+    await auth.request("/sign-in/email", { body: {} }); // (another path carries nothing, and changes nothing)
+    await auth.fetchToken();
+    await auth.request("/get-session");
+    const sent = s.calls.filter((c) => c.path !== "/update-user").map((c) => [c.path, c.grant]);
+    expect(sent).toEqual([["/get-session", "none"], ["/token", "g2"], ["/sign-in/email", undefined], ["/token", "none"], ["/get-session", "g4"]]);
+    await write();
+    s.calls.length = 0;
+    await auth.signInEmail({ email: "x@y.z", password: "p" });
+    await auth.fetchToken();
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual([undefined]);
+  });
+
+  it("where the header is not sent, a reset does not send it either", async () => {
+    const s = server({ grants: true });
+    const auth = client(s, { grantHeader: "never" });
+    await auth.ready();
+    await auth.request("/update-user", { body: { name: "n" } });
+    await auth.fetchToken();
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual([undefined]);
   });
 
   it("keeps the reset answer's own set-auth-jwt (minted after the write): the next fetchToken mints nothing", async () => {
@@ -233,8 +272,8 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     s.release();
     const t = await p;
     expect(await joined).toBe(t);
-    // Two /token: the held one (its answer predates the write) and the re-mint, which carries no grant (reset).
-    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined]);
+    // Two /token: the held one (its answer predates the write) and the re-mint, which the DO makes (after a reset).
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", "none"]);
     expect(t).toContain(b64url({ alg: "EdDSA" }));
     expect(JSON.parse(atob(t!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))).n).toBe(minted);
     expect(await auth.fetchToken()).toBe(t);
@@ -368,6 +407,23 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     await auth.fetchToken({ fresh: true });
     expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined, undefined]);
   });
+
+  for (const [what, n] of [["the retry too", 2], ["not the retry", 1]] as const) {
+    it(`on the web, a network failure of the first /token after a reset (${what}) does not turn the header off`, async () => {
+      (globalThis as { location?: unknown }).location = { origin: "https://app.example.com" };
+      const s = server({ grants: true });
+      const auth = client(s);
+      await auth.ready();
+      await settle();
+      await auth.request("/update-user", { body: { name: "New" } });
+      s.down(n);
+      if (n === 2) await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
+      await auth.fetchToken();
+      await auth.fetchToken({ fresh: true });
+      const sent = s.tokenCalls().map((c) => c.grant);
+      expect(sent).toEqual(n === 2 ? ["none", undefined, "none", "none"] : ["none", undefined, "none"]);
+    });
+  }
 
   it("on native, a network failure with the header throws and keeps the grant", async () => {
     const s = server({ grants: true, failWithGrant: true });

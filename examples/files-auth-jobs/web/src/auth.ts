@@ -9,9 +9,10 @@
 // With Worker refresh (auth-refresh.md §2.4, §5.1), /token and /get-session also answer a grant in `set-auth-grant`:
 // we keep it in `storage` beside the session token and send it back on /token and /get-session as `x-ember-grant`, so
 // the Worker answers both without the Auth DO, a reload included (get-session-worker.md G9). An empty
-// `set-auth-grant` (our own write: /update-user, /organization/set-active...) drops the grant and the cached JWT, and a
-// /token answer sent before it is discarded. `fetchToken({ fresh: true })`, which `EmberClient` asks after a `revoked`
-// refusal, skips the cache and sends `x-ember-grant: none` (the Auth DO mints it), once a grant was received.
+// `set-auth-grant` (our own write: /update-user, /organization/set-active...) drops the grant and the cached JWT, a
+// /token answer sent before it is discarded, and the next one sends `x-ember-grant: none` (the Auth DO mints it, whatever
+// the Worker has). So does `fetchToken({ fresh: true })`, which `EmberClient` asks after a `revoked` refusal and which
+// skips the cache, once a grant was received.
 
 type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
@@ -39,6 +40,11 @@ export function createAuth(opts: AuthOptions) {
   let grantSeen = grant !== null;
   /** Bumped by every reset (an empty `set-auth-grant`). */
   let resets = 0;
+  /**
+   * From a reset until an answer to a request sent after it, /token and /get-session send `none`: a grant from before our
+   * write may be in the Worker's cache, put there by the answer of a /token that was on its way.
+   */
+  let afterReset = false;
   /** `/token` calls numbered as sent, and the number of the one whose JWT is cached (an older one never replaces it). */
   let mints = 0;
   let cached = 0;
@@ -53,13 +59,16 @@ export function createAuth(opts: AuthOptions) {
     const changed = token !== session;
     session = token;
     jwt = null;
-    if (changed) keep(null); // a grant belongs to its session
+    if (changed) {
+      keep(null); // a grant belongs to its session
+      afterReset = false;
+    }
     if (token) opts.storage.setItem(KEY, token);
     else opts.storage.removeItem(KEY);
     if (changed) for (const l of [...listeners]) l();
   };
 
-  async function call(path: string, body?: unknown, grantHeader: string | null = path === "/get-session" && body === undefined ? grant : null) {
+  async function call(path: string, body?: unknown, grantHeader: string | null = path === "/get-session" && body === undefined ? (afterReset ? "none" : grant) : null) {
     const sent = { session, resets };
     const res = await doFetch(`${opts.baseUrl}/api/auth${path}`, {
       method: body === undefined ? "GET" : "POST",
@@ -75,6 +84,7 @@ export function createAuth(opts: AuthOptions) {
     const g = res.headers.get("set-auth-grant");
     if (g === "" && sent.session === session) {
       resets++;
+      afterReset = true;
       keep(null);
       jwt = null;
     } else if (g && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) {
@@ -83,6 +93,7 @@ export function createAuth(opts: AuthOptions) {
     } else if (g === null && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) {
       keep(null); // a /token or /get-session that issued none: the held grant is not the latest
     }
+    if (g !== "" && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) afterReset = false;
     if (!res.ok) throw Object.assign(new Error(data?.message ?? `Request failed (${res.status})`), { status: res.status });
     return { data, token: res.headers.get("set-auth-token") };
   }
@@ -123,7 +134,7 @@ export function createAuth(opts: AuthOptions) {
         for (let tries = 0; ; tries++) {
           const before = resets;
           const mine = ++mints;
-          const { data } = await call("/token", undefined, o?.fresh ? (grantSeen ? "none" : null) : grant);
+          const { data } = await call("/token", undefined, afterReset || (o?.fresh && grantSeen) ? "none" : o?.fresh ? null : grant);
           const token = data?.token;
           if (!token) return null;
           // A reset arrived while it was in flight: its claims may predate our write, so it is minted again; past the

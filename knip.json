@@ -44,6 +44,17 @@
       ],
       "project": ["src/**/*.{ts,tsx}", "test/**/*.{ts,tsx}", "scripts/**/*.{ts,mjs}", "bench/**/*.{ts,mjs}"]
     },
+    "packages/auth": {
+      "entry": [
+        "bench/*.ts",
+        "test/*.typecheck.ts",
+        "test/no-device.ts"
+      ],
+      "project": ["src/**/*.{ts,tsx}", "test/**/*.{ts,tsx}", "bench/**/*.{ts,mjs}"],
+      "ignoreDependencies": [
+        "@freecorps/ember-react-native"
+      ]
+    },
     "packages/cli": {
       "ignoreDependencies": [
         "@freecorps/ember-client",

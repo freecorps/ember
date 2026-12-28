@@ -11,6 +11,9 @@
  * - the token travels only with writes and only to its session's shard: a request on O that reads on H and writes on H
  *   and on X sends it with H's writes alone (review A m5);
  * - H's answer lost after its write commits: O answers `"1"`, and a warm isolate deletes H's colo grant (review A m2);
+ * - an answer from before the caller's own write whose colo put lands after the reset's delete (b6-22): the real
+ *   `EmberAuthClient`, its write answered by another isolate, and a client that sends no grant, by the same isolate; a
+ *   sign-out and a revocation in that order;
  * - no oracle: H answers a reset only for a live session of its own whose rows the write produced; an unknown token,
  *   another session's write, an expired session, a read answer exactly as no token does.
  */
@@ -23,6 +26,11 @@ import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
 import { SHARDS_REFRESH_LOSE, SHARDS_REFRESH_PLACE_KEY, SHARDS_REFRESH_SEED, SHARDS_REFRESH_REMOTES, SHARDS_REFRESH_RPCS, shardsRefreshAuth, shardsRefreshLazy } from "./worker.ts";
+
+/** The app's client. (Its types are for a device, and do not go with those of Workers that this file has.) */
+const { EmberAuthClient } = (await import("@freecorps/ember-react-native" as string)) as {
+  EmberAuthClient: new (o: object) => { fetchToken(): Promise<string | null>; request(path: string, init?: { body: object }): Promise<unknown> };
+};
 
 const N = 4;
 const PASSWORD = "password-123456";
@@ -40,6 +48,33 @@ async function keyAt(kind: string, d: number, make: () => string): Promise<strin
 const eventually = (check: () => Promise<void>) => vi.waitFor(check, { timeout: 5000, interval: 50 });
 const calls = (method: string, k?: number) => SHARDS_REFRESH_RPCS.filter(([s, m]) => m === method && (k === undefined || s === k)).length;
 const shardsReached = () => [...new Set(SHARDS_REFRESH_RPCS.map(([s]) => s))].sort();
+
+/**
+ * `caches.default` for the Worker's paths, which read it at their first request. While `late` is a list, a grant's put is
+ * answered at once and waits there: `land()` makes it, as one that was on its way.
+ */
+const colo = caches.default;
+let late: Array<() => Promise<void>> | null = null;
+Object.defineProperty(globalThis, "caches", {
+  configurable: true,
+  value: {
+    default: {
+      match: (key: string) => colo.match(key),
+      delete: (key: string) => colo.delete(key),
+      async put(key: string, answer: Response) {
+        if (!late || !key.includes("/grant/")) return await colo.put(key, answer);
+        const [body, headers] = [await answer.text(), [...answer.headers] as Array<[string, string]>];
+        late.push(() => colo.put(key, new Response(body, { headers })));
+      },
+    },
+  },
+});
+async function land() {
+  const puts = late!;
+  late = null;
+  expect(puts).toHaveLength(1);
+  await puts[0]!();
+}
 
 /** A request straight to shard `k`'s DO (setup; as the router delivers it), with its answer and cookies. */
 async function direct(k: number, path: string, o: { body?: unknown; bearer?: string; cookie?: string } = {}) {
@@ -94,6 +129,7 @@ beforeEach(() => {
   SHARDS_REFRESH_REMOTES.length = 0;
   SHARDS_REFRESH_LOSE.clear();
   delete SHARDS_REFRESH_SEED.of;
+  late = null;
 });
 
 describe("mode \"worker\" at N = 4 (c1-9 lifted)", () => {
@@ -264,6 +300,106 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
     const after = await viaWorker("/token", { bearer: member.token });
     expect(after.status).toBe(200);
     expect(calls("handle", H)).toBe(1);
+  });
+
+  describe("an answer from before the caller's own write is put after the reset (b6-22)", () => {
+    const claims = (jwt: string | null) => JSON.parse(atob(jwt!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { name: string; org?: string };
+    const isolateOf = (name: string) => `${name}-${rnd()}`;
+    /** The Worker answers others: its snapshot of H is from now, so from before the write that follows. */
+    async function busy(isolate?: string) {
+      const other = await userOn(H);
+      for (let i = 0; i < 2; i++) await deliver(H, "/token", { bearer: other.token, method: "GET", ...(isolate ? { isolate } : {}) });
+    }
+    const writes = {
+      "/update-user": async () => {
+        const member = await userOn(H);
+        const name = `New ${rnd()}`;
+        return { member, on: H, body: { name }, now: (c: { name: string; org?: string }) => expect(c.name).toBe(name) };
+      },
+      "/organization/accept-invitation": async () => {
+        const { org, member, inv } = await invited();
+        return { member, on: O, body: { invitationId: inv.id }, now: (c: { name: string; org?: string }) => expect(c.org).toBe(org.id) };
+      },
+    };
+    for (const [path, prepare] of Object.entries(writes)) {
+      it(`${path}, answered by another isolate: the client's next token has the new claims, for one DO call`, async () => {
+        const { member, on, body, now } = await prepare();
+        await busy();
+        let answered!: () => void;
+        const write = new Promise<void>((r) => (answered = r));
+        const client = new EmberAuthClient({
+          url: ORIGIN,
+          tokenStore: { get: async () => member.token, set: async () => {}, clear: async () => {} },
+          validateOnLoad: false,
+          fetch: async (url: string, init: RequestInit) => {
+            const headers = new Headers(init.headers);
+            const to = new URL(url).pathname.slice("/api/auth".length);
+            if (to !== "/token") {
+              for (const [k, v] of [["x-deliver-path", `/api/auth${to}`], ["x-deliver-method", init.method!]] as const) headers.set(k, v);
+              return await worker.fetch(`${ORIGIN}/__test/shards-refresh-deliver?shard=${on}&isolate=${isolateOf("writes")}`, { ...init, method: "POST", headers } as never);
+            }
+            headers.set("x-auth", "shards-refresh");
+            const first = late;
+            const answer = await worker.fetch(url, { ...init, headers } as never);
+            if (first) await write; // on its way until the write has been answered
+            return answer;
+          },
+        });
+        late = [];
+        const token = client.fetchToken();
+        await eventually(async () => expect(late).toHaveLength(1));
+        await client.request(path, { body });
+        await land();
+        SHARDS_REFRESH_RPCS.length = 0;
+        answered();
+        now(claims(await token));
+        expect(calls("handle")).toBe(1);
+        now(claims(await client.fetchToken())); // (the one it has)
+        expect(calls("handle")).toBe(1);
+      });
+
+      it(`${path}, for a client that sends no grant: the isolate that answered it gives the new claims`, async () => {
+        const { member, on, body, now } = await prepare();
+        await busy();
+        late = [];
+        await viaWorker("/token", { bearer: member.token });
+        expect((await deliver(on, path, { bearer: member.token, body })).status).toBe(200);
+        await land();
+        SHARDS_REFRESH_RPCS.length = 0;
+        for (let i = 0; i < 3; i++) now(claims((await viaWorker("/token", { bearer: member.token })).json.token));
+        expect(calls("handle")).toBe(1);
+      });
+    }
+
+    for (const [name, end] of [
+      ["a sign-out", (token: string) => deliver(H, "/sign-out", { bearer: token })],
+      ["a revocation from another device", async (token: string) => {
+        const [{ email }] = await sql<{ email: string }>(H, `SELECT u."email" AS "email" FROM "user" u JOIN "session" s ON s."userId" = u."id" WHERE s."token" = ?`, token) as [{ email: string }];
+        const second = (await direct(H, "/sign-in/email", { body: { email, password: PASSWORD } })).json.token as string;
+        return await deliver(H, "/revoke-other-sessions", { bearer: second });
+      }],
+    ] as const) {
+      it(`${name}: a put that lands after it gives no session back`, async () => {
+        const member = await userOn(H);
+        const other = isolateOf("other");
+        await busy();
+        await busy(other);
+        late = [];
+        await viaWorker("/token", { bearer: member.token });
+        const res = await end(member.token);
+        expect(res.status, res.text).toBe(200);
+        const ended = Date.now();
+        await land();
+        // The isolate that answered the sign-out is told by it; what an isolate mints from a snapshot from before the end
+        // is dated before it, and stops within B = 3 s, as for a grant that a client holds.
+        if (name === "a sign-out") expect((await viaWorker("/token", { bearer: member.token })).status).toBe(401);
+        await new Promise((r) => setTimeout(r, Math.max(0, ended + 3_050 - Date.now())));
+        for (const isolate of [undefined, other, isolateOf("new")]) {
+          const r = await deliver(H, "/token", { bearer: member.token, method: "GET", ...(isolate ? { isolate } : {}) });
+          expect(r.status, isolate).toBe(401);
+        }
+      });
+    }
   });
 
   it("O's answer names H's Kc(token), the value H answers for an own write; \"1\" while H's grant key is unreadable", async () => {

@@ -144,6 +144,7 @@
     "@better-auth/test-utils": "~1.7.28",
     "@cloudflare/vitest-plugin": "^1.5.1",
     "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-react-native": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
     "@tanstack/react-start": "1.170.3",

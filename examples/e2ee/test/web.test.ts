@@ -85,7 +85,7 @@ describe("auth.fetchToken grants (#217 b4)", () => {
     await reloaded.request("/get-session");
     await reloaded.signOut();
     expect(storage.getItem("ember.grant")).toBeNull();
-    expect(s.sent).toEqual([undefined, "g1", "g2", undefined, undefined]);
+    expect(s.sent).toEqual([undefined, "g1", "g2", "none", undefined]);
   });
 
   it("against a server without grants: no x-ember-grant, `fresh` skips the cache but sends no `none`", async () => {
@@ -104,7 +104,12 @@ describe("auth.fetchToken grants (#217 b4)", () => {
     await auth.fetchToken({ fresh: true });
     await auth.request("/update-user", { name: "n" });
     expect(await auth.fetchToken()).not.toBe(a); // the reset dropped the cached JWT
-    expect(s.sent).toEqual([undefined, "none", undefined]);
+    expect(s.sent).toEqual([undefined, "none", "none"]); // (after our own write, the Auth DO is asked)
+    await auth.request("/get-session");
+    await auth.request("/update-user", { name: "n2" });
+    await auth.request("/get-session");
+    await auth.request("/get-session");
+    expect(s.sent.slice(3)).toEqual(["g3", "none", "g5"]);
   });
 
   it("a plain mint overtaken by a fresh one never replaces its JWT, and answers the fresh one", async () => {
