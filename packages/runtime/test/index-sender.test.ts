@@ -70,6 +70,14 @@ const lookup = async (address: string, build = 1): Promise<{ claimants: GlobalIn
 const claims = async (address: string) => (await lookup(address)).claimants.map((c) => c.shard);
 const until = <T>(fn: () => T | Promise<T>, timeout = 15_000): Promise<T> => vi.waitFor(fn, { timeout, interval: 25 });
 const delivered = (name: string) => until(async () => expect(await waiting(name)).toBe(0));
+/**
+ * The lanes of the shard that wait after a failure are due now: the stored time is moved, and the sender told. For a test that is not about that wait, which
+ * "its lane waits, longer after each failure …" and "is sent again after 2 s and one backoff …" see on real time.
+ */
+const backoffOver = (name: string) =>
+  inside(name, (i, s) => {
+    if (s.storage.sql.exec("UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0 AND next_at > ? RETURNING 1", Date.now()).toArray().length) (i as unknown as { gidx: { kick(): void } }).gidx.kick();
+  });
 /** What the walk of a build does with one shard: until it is done. */
 const walked = (name: string, build: number) => until(async () => expect(await shardStub(name).gidxArm(name)).toEqual({ done: { [IX]: build }, refused: null }));
 
@@ -241,6 +249,7 @@ describe("a bucket that does not answer", () => {
     await until(() => expect(tries).toBeGreaterThan(2));
     expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down", retried: 0, lastFailure: { at: expect.any(Number), reason: "threw", bucket: down, error: "Unavailable: the bucket is down" } }]);
     up = true;
+    await backoffOver(org);
     await until(async () => expect(await claims(a)).toEqual([org]));
     await delivered(org);
     expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null, retried: 1, lastFailure: { at: expect.any(Number), reason: "threw", bucket: down, error: "Unavailable: the bucket is down" } }]);
@@ -398,6 +407,7 @@ describe("a bucket that does not answer", () => {
     await run(org, "put", { addresses: [a] });
     await until(async () => expect(await sql(org, "SELECT hung, last_error FROM _ember_gidx_lanes WHERE attempts > 0")).toEqual([{ hung: 0, last_error: expect.stringContaining(`${why}: `) }]));
     up = true;
+    await backoffOver(org);
     await until(async () => expect(await claims(a)).toEqual([org]));
   });
 
@@ -481,6 +491,7 @@ describe("a bucket that does not answer", () => {
       await run(org, "put", { addresses: [a] });
       await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1, lastError: "Unavailable: no answer in 0.3 s" }), 5000);
       spy.mockRestore();
+      await backoffOver(org);
       await delivered(org);
     } finally {
       INDEX_SENDER.timeoutMs = timeoutMs;
@@ -541,6 +552,8 @@ describe("a call that does not come back (#706)", () => {
     let calls = 0;
     network(org, async (x, pass) => (calls++ ? pass() : ({ ok: true, replies: x.calls.map(() => ({ ok: false, why: "old" })) } as unknown as Awaited<ReturnType<Receive>>)));
     await run(org, "put", { addresses: [a] });
+    await until(async () => expect((await said(org)).failing).toBe(1));
+    await backoffOver(org);
     await delivered(org);
     expect(await said(org)).toMatchObject({ failing: 0, retried: 1, lastFailure: { reason: "refused", bucket: bucketOf(a), error: expect.stringContaining("old: ") } });
     expect(seen.map((p) => p.blobs.slice(5, 7))).toEqual([["refused", "old"]]);
@@ -1102,7 +1115,7 @@ describe("killed at a step (§5)", () => {
     await until(() => expect(died).toBe(1));
     expect(await runInDurableObject(gidxStub(env as never, bucketOf(a)), has)).toBe(0);
     next();
-    await until(async () => expect(await claims(a)).toEqual([org]));
+    await until(async () => (await backoffOver(org), expect(await claims(a)).toEqual([org])));
     expect(died).toBe(1);
   });
 
