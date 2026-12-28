@@ -3217,6 +3217,7 @@ export class EmberClient {
       }
       // Whose it is comes with the shard's answer, which hands it over (a server render, or HTTP under such a token). Only
       // what the shard sent to a token that does not say who it is, while that is the token, is stored without an owner.
+      // (That token's condition is only a safeguard: no way is known to get here without an owner under another one.)
       if (!sub.owner && (sub.fromHttp || !opaque(this.token))) continue;
       try {
         const r = offline.applyPatch({
