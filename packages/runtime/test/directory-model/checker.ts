@@ -3,7 +3,7 @@
 // liveness pass (the progress subgraph has no cycle outside goal states, and every state without an enabled progress
 // step is a goal state). Every run returns its statistics (state vector, product, reachable states, transitions,
 // transitions per second, depth, memory, collision probability) and fails when its state budget is exceeded: it never
-// cuts silently.
+// cuts silently. It fails too when the reduction skips a step to a state that was not met before.
 //
 // Memory (catalog §12.1 "Memory", D-24). A state is stored only as what the search needs, never as an object or JSON:
 //   - the visited set: hash compaction (as in SPIN's and TLC's fingerprint sets): the 64-bit fingerprint of the
@@ -573,12 +573,13 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
       for (let i = 0; i < steps.length; i++) {
         const st = steps[i]!;
         if (por && (has(sleep, ids[i]!) || (only !== null && !has(only, ids[i]!)))) {
-          if (record) {
-            // It is skipped since another order of the steps leads there: that one was taken before, and numbered it.
+          if (only === null) {
+            // It is skipped since another order of the steps leads there: that one was taken before, and numbered it. With
+            // this held for each state's steps, no state is lost, whatever is wrong with the sleep sets.
             hash64(model.canonical(st.next).bytes);
             const to = visited.find();
             if (to < 0) throw new Error(`${model.name}: the reduction skipped ${st.label}, which leads to a state not met before`);
-            record.step(to, st.kind === "progress");
+            record?.step(to, st.kind === "progress");
           }
           continue;
         }
