@@ -4,7 +4,7 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
 // Seconds per file, so that the shards of ci.yml stay balanced: those of a whole CI run of 2026-12-28 (its log prints
 // each file's time), each less by what its file gained since (before and after on one machine). Only the proportions
-// count. A file that is not here counts as `weightedShardSequencer`'s default, 1.5 s, and goes wherever there is room:
+// count. A file that is not here counts as 2 s (below, `sequencer`) and goes wherever there is room:
 // one that takes long has to be added with its time.
 const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-states-registry.test.ts": 103,
@@ -200,12 +200,17 @@ const shared = tests.filter((t) => /^(migrate|codegen)\b/.test(t.name) && !mocki
 /** `--exclude` of the command line (`test:cli`, `test:codemod`): Vitest applies it to a config without projects, and says nothing of these. */
 const exclude = [...configDefaults.exclude, "test/fixtures/**", ...process.argv.flatMap((a, i, all) => (a === "--exclude" ? all.slice(i + 1, i + 2) : a.startsWith("--exclude=") ? [a.slice("--exclude=".length)] : []))];
 
+/**
+ * 2: heavy files run TS programs, esbuild and workerd, some in processes of their own. For `test:codemod` 4, the CPUs of a CI runner: a
+ * file of the codemod keeps one busy, and four take 5.4 GB together. (`--maxWorkers` of the command line wins.)
+ */
+const WORKERS = process.argv.includes("test/migrate-") ? 4 : 2;
+
 export default defineConfig({
-  // Bounded to 2 workers: heavy files run TS programs, esbuild, and workerd. (`test:codemod` asks for 4: a file there keeps one CPU busy, and no other process.)
-  // (Not in the projects, where `--maxWorkers` would not change it.)
+  // (Workers: not in the projects, where `--maxWorkers` would not change it.)
   test: {
     fileParallelism: true,
-    maxWorkers: 2,
+    maxWorkers: WORKERS,
     sequence: { sequencer: weightedShardSequencer(CLI_WEIGHTS, 2) },
     projects: [
       { ...sourceResolve, test: { ...OPTIONS, name: "mocks", include: mocking, exclude } },
