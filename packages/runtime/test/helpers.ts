@@ -12,6 +12,23 @@ export async function soon(ok: () => boolean | Promise<boolean>): Promise<void> 
 }
 
 /**
+ * The timers of 100 ms and more, by their ms, that the runtime asks for while `f` lasts (the tests and Vitest look every few ms).
+ * For a test that waits as long as `SOON` for what the runtime does at once: that the runtime added no wait of its own is what the
+ * test can say on a computer that stands still.
+ */
+export async function timersIn(f: () => Promise<unknown>): Promise<number[]> {
+  const asked: number[] = [];
+  const timer = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0, ...args: []) => (ms >= 100 && asked.push(ms), timer(fn, ms, ...args))) as typeof setTimeout);
+  try {
+    await f();
+  } finally {
+    spy.mockRestore();
+  }
+  return asked;
+}
+
+/**
  * Runs an object's alarm until `done` holds, at most `max` times. An alarm that is running by itself just then counts as none
  * (`runDurableObjectAlarm` answers false at once): that one is waited for, as long as `SOON`. The caller asserts what it waited for.
  */

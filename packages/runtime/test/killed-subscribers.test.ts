@@ -20,6 +20,8 @@ const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 const turns = new Map<string, boolean[]>();
 /** Shards whose alarm is never told that it is a retry: something set it again after each kill. */
 const noRetries = new Set<string>();
+/** Shards where what failed is due again after 1 ms, which is before any next turn. */
+const dueAtOnce = new Set<string>();
 
 function run(ctx: MutationCtx, user: string, label: string) {
   ctx.db.insert("runs" as never, { label, at: ctx.now } as never);
@@ -32,12 +34,13 @@ const killers = {
   job: internalMutation({ args: { user: v.string() }, handler: ((ctx: MutationCtx, a: { user: string }) => run(ctx, a.user, a.user)) as never }),
   sync: internalMutation({ args: { event: v.string(), user: v.unsafeAny(), key: v.string() }, handler: ((ctx: MutationCtx, a: { user: { id: string } }) => run(ctx, a.user.id, `profile:${a.user.id}`)) as never }),
 };
+const RETRY_MS = 500;
 const none = { audit: async () => ({ sent: 0, next: null }), targets: async () => [] };
 const app: EmberConfig = {
   ...config,
   // A killer that failed is due again after this. With the 20 to 100 ms of worker.ts that is before an alarm that comes a little late, and
   // then it goes first again, before those that it held up.
-  scheduler: { ...config.scheduler, backoffBaseMs: 500, backoffMaxMs: 500 },
+  scheduler: { ...config.scheduler, backoffBaseMs: RETRY_MS, backoffMaxMs: RETRY_MS },
   functions: { ...(config.functions as Record<string, unknown>), killers },
   auth: { ...config.auth!, sessionEvents: { shards: 1, resync: async () => {}, ...none }, appSync: { shards: 2, row: async (_e: unknown, id: string) => ({ user: { id }, uver: 1 }), ...none } },
 };
@@ -67,6 +70,9 @@ async function until<T>(f: () => Promise<T | null>, ok: (v: T) => boolean, ms = 
   }
 }
 const sev = (shard: string, user: string) => read(shard, (s) => s.storage.sql.exec<{ last: number; attempts: number; error: string | null }>(`SELECT "last", "attempts", "error" FROM "_ember_auth_sev" WHERE "userId" = ?`, user).toArray()[0] ?? null);
+/** When what a user of the shard has waiting is due at the latest: a failure puts it off by `RETRY_MS`, and never by more. The waits here are too long to say so. */
+const retriesSoon = async (shard: string, table: "_ember_auth_sev" | "_ember_auth_inbox") =>
+  expect(await until(() => read(shard, (s) => Number(s.storage.sql.exec(`SELECT MAX("next_at") AS at FROM "${table}"`).one().at) - Date.now()), () => true)).toBeLessThanOrEqual(RETRY_MS);
 /** The most turns in a row that did not end: the platform drops an alarm after 7. */
 const worst = (shard: string) => (turns.get(idOf(shard)) ?? []).reduce(([now, most], ended) => (ended ? [0, most] : [now + 1, Math.max(most, now + 1)]) as [number, number], [0, 0] as [number, number])[1];
 
@@ -78,6 +84,7 @@ beforeAll(() => {
     const { ctx } = this as unknown as { ctx: DurableObjectState };
     const id = ctx.id.toString();
     instances.set(id, ctx);
+    if ([...dueAtOnce].some((s) => idOf(s) === id)) (this as unknown as { backoff(attempts: number): number }).backoff = () => 1;
     const mine = turns.get(id) ?? [];
     turns.set(id, mine);
     const n = mine.push(false) - 1;
@@ -100,6 +107,7 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     expect((await until(() => applied(shard), (l) => l.length >= 3)).sort()).toEqual(["a:1", "profile:p", "z:1"]);
     await read(shard, (s) => s.storage.sql.exec(`INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES ('next_maint', '1')`));
     const held = await until(() => sev(shard, k), (r) => r.attempts >= 3);
+    await retriesSoon(shard, "_ember_auth_sev");
     expect(held).toMatchObject({ last: 0, error: "SubscriberKilled: the shard stopped while this subscriber was running (its CPU or memory limit, or a restart)" });
     await until(() => read(shard, (s) => s.storage.sql.exec(`SELECT v FROM _ember_rt_meta WHERE k = 'next_maint'`).toArray()[0]?.v ?? "gone"), (m) => m !== "1");
     // The first kill met a turn with no sign of one; each after it is an attempt.
@@ -123,9 +131,59 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     expect((await until(() => applied(shard), (l) => l.length >= 3)).sort()).toEqual(["profile:a", "profile:z", "s:1"]);
     const row = () => read(shard, (st) => st.storage.sql.exec<{ attempts: number; error: string }>(`SELECT "attempts", "error" FROM "_ember_auth_inbox"`).toArray()[0] ?? { attempts: 0, error: "" });
     expect((await until(row, (r) => r.attempts >= 2)).error).toMatch(/^SubscriberKilled: /);
+    await retriesSoon(shard, "_ember_auth_inbox");
     expect(worst(shard)).toBeLessThanOrEqual(2);
     deadly.delete(k);
     expect((await until(() => applied(shard), (l) => l.length === 4)).at(-1)).toBe("profile:k");
+  });
+
+  it("profile rows that kill it and are due again before the next turn hold up neither the other users, the session events nor each other", async () => {
+    const shard = "org:kill-profile-soon";
+    dueAtOnce.add(shard);
+    const [a, k, l, z, s] = ["a", "k", "l", "z", "s"].map((u) => `${u}|${shard}`) as [string, string, string, string, string];
+    deadly.add(k).add(l);
+    await deliver(shard, [event(1, s)], [profile(1, a), profile(2, k), profile(3, l), profile(4, z)]);
+    expect((await until(() => applied(shard), (all) => all.length >= 3)).sort()).toEqual(["profile:a", "profile:z", "s:1"]);
+    await until(async () => [k, l].map((u) => died.get(u) ?? 0), (d) => d.every((n) => n >= 2));
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    deadly.delete(l);
+    expect((await until(() => applied(shard), (all) => all.length === 5)).slice(3).sort()).toEqual(["profile:k", "profile:l"]);
+  });
+
+  it("a session event that kills it and is due again before the next turn does not hold up a profile row that was blamed once", async () => {
+    const shard = "org:kill-session-soon";
+    dueAtOnce.add(shard);
+    const [k, z] = ["k", "z"].map((u) => `${u}|${shard}`) as [string, string];
+    deadly.add(k).add(z);
+    await deliver(shard, [event(1, k)], [profile(1, z)]);
+    await until(async () => died.get(z) ?? 0, (n) => n >= 2); // the first met a turn with no marker
+    deadly.delete(z); // as after a deploy at the wrong moment
+    const kills = died.get(k) ?? 0;
+    expect(await until(() => applied(shard), (l) => l.length > 0)).toEqual(["profile:z"]);
+    // It had its turn after those that had been due for longer: not many of the other's kills later.
+    expect((died.get(k) ?? 0) - kills).toBeLessThanOrEqual(3);
+    await until(async () => died.get(k) ?? 0, (n) => n >= 2);
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    expect(await until(() => applied(shard), (l) => l.length === 2)).toEqual(["profile:z", "k:1"]);
+  });
+
+  it("a killer of each kind, due again before the next turn, holds up nothing healthy of either kind, nor the other killer", async () => {
+    const shard = "org:kill-each-soon";
+    dueAtOnce.add(shard);
+    const [k, l, y, z] = ["k", "l", "y", "z"].map((u) => `${u}|${shard}`) as [string, string, string, string];
+    deadly.add(k).add(l);
+    await deliver(shard, [event(1, k), event(2, y)], [profile(1, l), profile(2, z)]);
+    expect((await until(() => applied(shard), (all) => all.length >= 2)).sort()).toEqual(["profile:z", "y:1"]);
+    await until(async () => [k, l].map((u) => died.get(u) ?? 0), (d) => d.every((n) => n >= 3));
+    // What comes while both go on is applied too.
+    await until(() => deliver(shard, [event(3, y, 2)], [profile(3, y)]).then(() => true, () => null), Boolean);
+    expect((await until(() => applied(shard), (all) => all.length >= 4)).slice(2).sort()).toEqual(["profile:y", "y:2"]);
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    deadly.delete(l);
+    expect((await until(() => applied(shard), (all) => all.length === 6)).slice(4).sort()).toEqual(["k:1", "profile:l"]);
   });
 
   it("with jobs that kill it too, no more than two turns in a row fail, however many there are of both", async () => {
@@ -138,6 +196,23 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     await until(async () => users.map((u) => died.get(u) ?? 0), (d) => d.every((x) => x >= 1));
     expect(worst(shard)).toBeLessThanOrEqual(2);
     for (const u of [...users, `job|${shard}`]) deadly.delete(u);
+  });
+
+  it("a delivery that sets the alarm anew right after the first kill takes the platform's word away, and still no more than two turns in a row fail", async () => {
+    const shard = "org:kill-delivery";
+    noRetries.add(shard);
+    const [k, l, z] = ["k", "l", "z"].map((u) => `${u}|${shard}`) as [string, string, string];
+    deadly.add(k).add(l);
+    await deliver(shard, [event(1, k)]);
+    await until(async () => died.get(k) ?? 0, (n) => n >= 1);
+    // A profile row goes first, and this one kills the shard too.
+    await until(() => deliver(shard, [event(2, z)], [profile(1, l)]).then(() => true, () => null), Boolean);
+    expect(await until(() => applied(shard), (all) => all.length > 0)).toEqual(["z:1"]);
+    await until(async () => [k, l].map((u) => died.get(u) ?? 0), (d) => d.every((n) => n >= 2));
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    deadly.delete(l);
+    expect((await until(() => applied(shard), (all) => all.length === 3)).slice(1).sort()).toEqual(["k:1", "profile:l"]);
   });
 
   it("without the platform's word that a turn is a retry, an entry's own lateness is the sign", async () => {
@@ -202,6 +277,7 @@ describe("the marker", () => {
   it("is not for rows that waited elsewhere: committed long ago on their Auth shard, or due since this turn began", async () => {
     const shard = "org:kill-backlog";
     const out = await held(shard, ten(), async (i, s) => {
+      (i as unknown as { startedAt: number }).startedAt -= 60_000; // no turn is older than its instance
       const old = [1, 2, 3, 4, 5].map((n) => profile(n, `p${n}`)).map((r) => ({ ...r, args: { ...r.args, at: Date.now() - 60_000 } }));
       await (i as unknown as Shard).authInbox(shard, 0, old as never, lineage("killers:sync"));
       s.storage.sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = "next_at" - 20000`);
@@ -236,6 +312,65 @@ describe("the marker", () => {
     }).finally(() => now.mockRestore());
     // Three of each inbox (0 s, 2 s, 4 s) in a turn, and none is left out.
     expect(out).toEqual({ turns: [6, 6, 6, 2], marked: 0 });
+  });
+
+  /** Every entry of `table` as a kill leaves it, due again. */
+  const killedBefore = (s: DurableObjectState, table: "_ember_auth_sev" | "_ember_auth_inbox") => s.storage.sql.exec(`UPDATE "${table}" SET "error" = 'SubscriberKilled: x', "attempts" = 1`);
+
+  it.each(["sessions", "profiles"] as const)("goes with a limit of its own for the %s that killed the shard: 5 s after the others' turn, and the next turn goes on", async (killers) => {
+    const shard = `org:kill-last-limit-${killers}`;
+    const counts = killers === "sessions" ? [10, 4] : [4, 10];
+    const [healthy, killed] = killers === "sessions" ? ["profile:%", "m%"] : ["m%", "profile:%"];
+    const real = Date.now.bind(Date);
+    let clock = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => real() + clock);
+    const out = await held(shard, ten().slice(0, counts[0]), async (i, s) => {
+      await (i as unknown as Shard).authInbox(shard, 0, Array.from({ length: counts[1]! }, (_, n) => profile(n + 1, `p${n}`)) as never, lineage("killers:sync"));
+      killedBefore(s, killers === "sessions" ? "_ember_auth_sev" : "_ember_auth_inbox");
+      const mark = i.setMeta.bind(i);
+      i.setMeta = (k, v) => (k === "auth_inflight" && (clock += 2_000), mark(k, v)); // each entry takes 2 s
+      const turns: Array<[healthy: number, killers: number]> = [];
+      const count = (like: string) => Number(s.storage.sql.exec(`SELECT COUNT(*) AS n FROM "runs" WHERE "label" LIKE ?`, like).one().n);
+      for (let was = [0, 0]; ran(s) < 14 && turns.length < 20; was = [count(healthy!), count(killed!)]) {
+        await i.authEventsTurn(turns.length === 0);
+        turns.push([count(healthy!) - was[0]!, count(killed!) - was[1]!]);
+      }
+      i.setMeta = mark;
+      return turns;
+    }).finally(() => now.mockRestore());
+    // Three of the healthy (0 s, 2 s, 4 s), and all the same three of the others.
+    expect(out).toEqual([[3, 3], [1, 3], [0, 3], [0, 1]]);
+  });
+
+  it("a user of those whose events are of an older epoch once their marker is durable: the resync is asked for in the same turn", async () => {
+    const shard = "org:kill-last-ask";
+    const asked = vi.spyOn(app.auth!.sessionEvents!, "resync");
+    const out = await held(shard, [event(1, "u")], async (i, s) => {
+      killedBefore(s, "_ember_auth_sev");
+      const sync = s.storage.sync.bind(s.storage);
+      s.storage.sync = async () => {
+        s.storage.sync = sync;
+        await (i as unknown as Shard).authSessionEvents(shard, 0, [event(1, "w")], { epoch: "0".repeat(31) + "2", why: "generation", fn: "killers:onEvent" });
+        await sync();
+      };
+      await i.authEventsTurn(false);
+      return ran(s);
+    });
+    expect(out).toBe(0);
+    expect(asked.mock.calls.filter(([, , to]) => to === shard).map(([, source, , users]) => [source, users])).toEqual([[0, [{ userId: "u", reason: "restore" }]]]);
+    asked.mockRestore();
+  });
+
+  it("is for what was due before this instance started, whatever the platform says of the turn, and for nothing that it wrote itself", async () => {
+    const shard = "org:kill-older";
+    const out = await held(shard, ten(), async (i, s) => {
+      (i as unknown as { startedAt: number }).startedAt = Date.now() + 1; // as if they had come to the instance before
+      const older = await marking(i, () => i.authEventsTurn(false));
+      (i as unknown as { startedAt: number }).startedAt = Date.now();
+      await (i as unknown as Shard).authSessionEvents(shard, 0, ten(10), lineage("killers:onEvent"));
+      return { older, own: await marking(i, () => i.authEventsTurn(false)), ran: ran(s) };
+    });
+    expect(out).toEqual({ older: 10, own: 0, ran: 20 });
   });
 
   it("charges only the entry it names, and only while that is still there", async () => {

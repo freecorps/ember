@@ -549,9 +549,12 @@ export function inboxDefer(sql: Sql, now: number, at: number): void {
   sql.exec(`UPDATE "_ember_auth_inbox" SET "next_at" = ? WHERE "next_at" <= ?`, at, now);
 }
 
-/** Users with a row due now, at most `limit`. */
+/**
+ * The users of the `limit` rows that have been due the longest, in that order: one whose subscriber killed the shard is due
+ * again later than those it held up. Not `DISTINCT`: workerd's SQLite then goes by the user's id.
+ */
 export function inboxDueUsers(sql: Sql, now: number, limit: number): string[] {
-  return sql.exec(`SELECT DISTINCT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? LIMIT ?`, now, limit).rows.map((r) => String(r.userId));
+  return [...new Set(sql.exec(`SELECT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? ORDER BY "next_at" LIMIT ?`, now, limit).rows.map((r) => String(r.userId)))];
 }
 
 const rowOf = (r: Record<string, unknown>): InboxRow => ({ source: Number(r.source), pseq: Number(r.pseq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs, attempts: Number(r.attempts), nextAt: Number(r.next_at), error: typeof r.error === "string" ? r.error : null });

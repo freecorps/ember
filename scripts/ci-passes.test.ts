@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
-import { detectChanges, readWorkspaces, ROOT } from "./ci-changes.mjs";
+import { BROWSER_PACKAGES, detectChanges, readWorkspaces, ROOT } from "./ci-changes.mjs";
 import { fetchPassed, filesOf, keysByJob, keysOf, reuses, undeclared, unitsOf, unzipOne, withoutPassed } from "./ci-passes.mjs";
 
 const packages = readWorkspaces();
@@ -205,11 +205,58 @@ describe("what a job may read", () => {
     expect(hidden("test_cli", "test_auth")).toEqual(a.filter((file) => b.has(file)));
   });
 
+  test("a command that runs `locked` reads what runs its unit alone, ends as the command ends, and gives the rest back", () => {
+    // In a repository of its own: a lock takes files away from whatever else runs in this one.
+    const root = mkdtempSync(path.join(tmpdir(), "ci-locked-"));
+    try {
+      for (const script of ["ci-passes.mjs", "ci-changes.mjs"]) cpSync(path.join(ROOT, "scripts", script), path.join(root, "scripts", script));
+      writeFileSync(path.join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+      for (const name of ["offline", "values"]) {
+        mkdirSync(path.join(root, "packages", name, "test"), { recursive: true });
+        writeFileSync(path.join(root, "packages", name, "package.json"), JSON.stringify({ name: `@freecorps/ember-${name}`, scripts: { test: "true" } }));
+        writeFileSync(path.join(root, "packages", name, "test/a.test.ts"), "");
+      }
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: root });
+      git("init", "-q");
+      git("add", ".");
+      git("commit", "-qm", "all", "--no-gpg-sign");
+      const run = (...args: string[]) => spawnSync("node", ["scripts/ci-passes.mjs", "locked", ...args], { cwd: root, encoding: "utf8" });
+      const read = (name: string) => ["node", "-e", `require("node:fs").readFileSync("packages/${name}/test/a.test.ts")`];
+      const offline = "test_browser:@freecorps/ember-offline";
+      expect(run(offline, ...read("offline")).status).toBe(0);
+      const refused = run(offline, ...read("values"));
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain("EACCES");
+      expect(run("test_rest:@freecorps/ember-values", ...read("values")).status).toBe(0);
+      expect(run(offline, "node", "-e", "process.exit(7)").status).toBe(7);
+      // A program that is not there, or that a signal ends, is no pass.
+      expect(run(offline, "no-such-program").status).toBe(1);
+      expect(run(offline, "node", "-e", 'process.kill(process.pid, "SIGKILL")').status).toBe(1);
+      for (const name of ["offline", "values"]) expect(readFileSync(path.join(root, "packages", name, "test/a.test.ts"), "utf8")).toBe("");
+      // A name that is no unit would take everything away.
+      for (const wrong of [["test_browser", "true"], ["test_browser:@freecorps/ember-values", "true"], ["test_cli"]]) {
+        const { status, stderr } = run(...wrong);
+        expect(status).toBe(1);
+        expect(stderr).toContain("not a unit and a command");
+      }
+    } finally {
+      rmSync(root, { recursive: true });
+    }
+  });
+
   test("every job of ci.yml that has a key takes away the rest", () => {
     const yml = readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
     const jobs = [...yml.matchAll(/\n {2}([a-z_0-9]+):\n([\s\S]*?)(?=\n {2}[a-z_0-9]+:\n|$)/g)].filter(([, , body]) => body!.includes("./.github/actions/setup"));
     expect(jobs.map(([, name]) => name).sort()).toEqual(Object.keys(keysByJob(full, keys, packages)).sort());
     for (const [, name, body] of jobs) {
+      if (name === "test_browser") {
+        // Each suite of it alone, and it runs nothing else.
+        const suites = [...body!.matchAll(/^ {10}suite (\S+) bun run --cwd /gm)].map((m) => m[1]!);
+        expect(suites.sort()).toEqual([...BROWSER_PACKAGES].sort());
+        expect(body).toContain('node scripts/ci-passes.mjs locked "test_browser:$1" "${@:2}"');
+        expect([...body!.matchAll(/\bbun run\b/g)].length).toBe(suites.length);
+        continue;
+      }
       const locks = [...body!.matchAll(/run: node scripts\/ci-passes\.mjs lock ([a-z_0-9 ]+)/g)];
       expect(locks.length, name).toBe(1);
       expect(locks[0]![1]!.split(" "), name).toEqual(name === "test_auth_models" ? ["test_auth_model", "test_auth_directory_model"] : [name!]);

@@ -3,7 +3,7 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { AHEAD_MARKER_KEY, aheadFinishDecision } from "../src/restore.ts";
-import type { Shard } from "../src/shard.ts";
+import { Shard } from "../src/shard.ts";
 import type { System } from "../src/system.ts";
 import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, shardStub, SOON, soon } from "./helpers.ts";
@@ -109,9 +109,18 @@ describe("PITR bookmarks", () => {
       };
     });
     const bookmark = (await shardStub(shard).bookmarks(shard))[0]!.bookmark;
+    const reserved: boolean[] = [];
+    const real = Shard.prototype.restorePrepare;
+    const spy = vi.spyOn(Shard.prototype, "restorePrepare").mockImplementation(function (this: Shard, ...a) {
+      const answer = real.apply(this, a);
+      reserved.push(!!(this as unknown as { restoring: string | null }).restoring);
+      return answer;
+    });
     const first = shardStub(shard).restorePrepare(shard, bookmark, "c1");
     // The first one is now parked in its scheduling call: the second is answered without waiting for it.
     await soon(async () => !!(await runInDurableObject(shardStub(shard), (i: Shard) => (i as unknown as { restoring: string | null }).restoring)));
+    spy.mockRestore();
+    expect(reserved).toEqual([true]); // before its first await
     expect(await failure(shardStub(shard).restorePrepare(shard, bookmark, "c2"))).toMatch(/restore_in_progress/);
     await runInDurableObject(shardStub(shard), (_i: Shard, state) => void ((state.storage as unknown as Parked).released = true));
     expect(await first).toMatchObject({ undo: UNDO });

@@ -2,7 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, recordLineageEvent, recordQueueEvent, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
 import { countedStub, singletonScope } from "../src/singletons.ts";
-import { api, catalogued, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, catalogued, connect, hello, is, shardStub, sleep, timersIn } from "./helpers.ts";
 
 type Point = Parameters<AnalyticsEngineDatasetLike["writeDataPoint"]>[0] & {};
 
@@ -298,9 +298,12 @@ describe("shard catalog (registry D1)", () => {
 
   it("a shard reports kind/key/schemaVersion/dbSize/lastWrite after its migration", async () => {
     const shard = "catalog:acme";
-    await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard }, "good:ana");
-    // The first boot migrated before the shard knew its name; the report happens once it does (waitUntil).
-    await catalogued(shard);
+    const timers = await timersIn(async () => {
+      await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard }, "good:ana");
+      // The first boot migrated before the shard knew its name; the report happens once it does (waitUntil).
+      await catalogued(shard);
+    });
+    expect(timers).toEqual([]); // and not later
     const row = await env.EMBER_REGISTRY.prepare("SELECT * FROM shards WHERE shard = ?").bind(shard).first<Record<string, unknown>>();
     expect(row).toMatchObject({ project: "test", env: "test", kind: "catalog", key: "acme" });
     const status = await shardStub(shard).status(shard);

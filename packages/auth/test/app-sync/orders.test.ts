@@ -104,7 +104,7 @@ describe("seeded bugs, each walked to its first failing order", () => {
     ["the inbox has no due time (the alarm candidate reads nothing)", { sql: (q) => q.replace(`SELECT MIN("next_at") AS m FROM "_ember_auth_inbox"`, `SELECT NULL AS m`) }, A, /inbox has rows and no due time/],
     [
       "the inbox waits while any user backs off (a failing user holds another)",
-      { sql: (q) => q.replace(`SELECT DISTINCT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? LIMIT ?`, `SELECT DISTINCT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ?1 AND NOT EXISTS (SELECT 1 FROM "_ember_auth_inbox" WHERE "next_at" > ?1) LIMIT ?2`) },
+      { sql: (q) => q.replace(`SELECT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ? ORDER BY "next_at" LIMIT ?`, `SELECT "userId" FROM "_ember_auth_inbox" WHERE "next_at" <= ?1 AND NOT EXISTS (SELECT 1 FROM "_ember_auth_inbox" WHERE "next_at" > ?1) ORDER BY "next_at" LIMIT ?2`) },
       { home: 1, script: ["name"], v: true, throws: 1 },
       /^I6' /,
     ],

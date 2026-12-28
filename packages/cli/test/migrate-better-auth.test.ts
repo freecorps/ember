@@ -946,3 +946,16 @@ describe("an import whose module changes, in the file of the setup", () => {
       expect(r.outputs["auth.config.ts"]).toContain("defineAuth");
     });
 });
+
+describe("a file's instance for Better Auth's CLI, with a ctx of its own (`{} as GenericCtx<DataModel>`)", () => {
+  it.each([
+    ["the instance", "export const auth = createAuth({} as GenericCtx<DataModel>);\n"],
+    ["a list of them", "export const all = [createAuth({} as GenericCtx<DataModel>), createAuth({} as GenericCtx<DataModel>)];\n"],
+    ["an expression", "createAuth({} as GenericCtx<DataModel>);\n"],
+  ])("%s goes away with its ctx, and the other types convert", (_, more) => {
+    const kept = "export const idOf = (ctx: GenericCtx<DataModel>) => ctx.auth;\n";
+    const r = snippet({ "convex.config.ts": CONFIG, "auth.ts": setup({ more: more + kept }) });
+    expect(r.outputs["auth.ts"]).toContain("ctx: QueryCtx | MutationCtx | ActionCtx) => ctx.auth");
+    expect(r.outputs["auth.ts"]).not.toMatch(/GenericCtx|createAuth\(/);
+  });
+});

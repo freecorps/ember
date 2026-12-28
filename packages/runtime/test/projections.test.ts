@@ -195,8 +195,7 @@ describe("from a commit to the list", () => {
     // The commits take a few windows, more on a slow machine.
     const windows = 1 + Math.floor(ms / window);
     expect([runs.length <= windows, calls.mock.calls.length <= windows, runs.at(-1)]).toEqual([true, true, 1_001]);
-    // A thousand commits one after the other: a slow machine takes more than the 20 s of the other tests.
-  }, 60_000);
+  });
 
   it("a page goes on where the last one ended", async () => {
     const shards = Array.from({ length: 7 }, fresh);
