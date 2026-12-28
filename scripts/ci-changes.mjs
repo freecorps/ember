@@ -257,6 +257,7 @@ const CODEMOD_TESTS = /^packages\/cli\/test\/migrate-[^/]+\.test\.ts$/;
 export const CODEMOD_PATHS = [
   ...CONVEX_CORPUS_PATHS,
   CODEMOD_TESTS,
+  /^packages\/cli\/vitest\.config\.ts$/,
   // What the tests import besides (scripts/ci-changes.test.ts walks the imports).
   /^packages\/cli\/src\/(migrate-client\/|(env|init|local|remote|deploy\/(ai|cf|files|partitions|plan))\.ts$)/,
   // Helpers and fixtures of the tests.

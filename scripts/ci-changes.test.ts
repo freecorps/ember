@@ -191,7 +191,7 @@ describe("ci-changes", () => {
     const run = (file: string) => { const { test_cli, test_codemod } = detectChanges([file], workspaces); return { test_cli, test_codemod }; };
     // Its tests alone; a helper or what the CLI has too, both; the rest of the CLI, and what only that uses, not the codemod's.
     expect(run("packages/cli/test/migrate-races.test.ts")).toEqual({ test_cli: false, test_codemod: true });
-    for (const f of ["packages/cli/src/migrate/index.ts", "packages/cli/src/codegen/index.ts", "packages/cli/test/helpers.ts", "packages/cli/test/fixtures/convex-app/convex/notes.ts", "packages/server/src/schema.ts", "packages/convex-compat/src/react.ts", "packages/cli/package.json"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: true });
+    for (const f of ["packages/cli/src/migrate/index.ts", "packages/cli/src/codegen/index.ts", "packages/cli/test/helpers.ts", "packages/cli/test/fixtures/convex-app/convex/notes.ts", "packages/server/src/schema.ts", "packages/convex-compat/src/react.ts", "packages/cli/vitest.config.ts", "packages/cli/package.json"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: true });
     for (const f of ["packages/cli/test/deploy.test.ts", "packages/cli/src/deploy/preflight.ts", "packages/runtime/src/shard.ts"]) expect(run(f), f).toEqual({ test_cli: true, test_codemod: false });
     expect(run("docs/PLAN.md")).toEqual({ test_cli: false, test_codemod: false });
     // Each test file is in exactly one of the two (`test:cli` and `test:codemod` in packages/cli/package.json).
