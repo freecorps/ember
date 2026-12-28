@@ -258,7 +258,7 @@ describe("deploy: external index resources", () => {
     await run(cf, s3);
     const log: string[] = [];
     await expect(destroy(project, { env: "prod", fetch: cf.fetchImpl, token: "t", log: (l) => log.push(l) })).rejects.toThrow(/--yes/);
-    const r = await destroy(project, { env: "prod", yes: true, fetch: cf.fetchImpl, token: "t", log: (l) => log.push(l) });
+    const r = await destroy(project, { env: "prod", yes: true, fetch: cf.fetchImpl, sleep: async () => {}, token: "t", log: (l) => log.push(l) });
     expect(r.deleted).toEqual(expect.arrayContaining(["worker ember-kb-prod", `ai-search ${aisName}`, "queue ember-kb-prod-indexing"]));
     expect(cf.state.workerExists).toBe(false);
     expect([...cf.state.vectorize.keys()]).toEqual(["ember-kb-prod-x-other-12345678"]);
