@@ -86,11 +86,14 @@ const FILE_READS = [
   // test/index-build-walk.test.ts runs the CLI's index commands against a shard: these, and all that they import
   // (scripts/ci-changes.test.ts walks the imports).
   [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
-  [/^(packages\/cli\/tsconfig\.json|apps\/dashboard\/(tsconfig\.json|src\/(audit|auth|http)\.ts))$/, ["@freecorps/ember-runtime"]],
+  [/^apps\/dashboard\/src\/(audit|auth|http)\.ts$/, ["@freecorps/ember-runtime"]],
 ];
 
-/** Vite reads the tsconfig.json of what it transforms, with the projects that one refers to. */
-const TSCONFIGS = /^packages\/([^/]+\/)+tsconfig\.json$/;
+/**
+ * Vite reads the tsconfig.json of each file that it transforms, and of all the projects that one refers to, those of other
+ * packages too. A change of one runs everything, as a global file.
+ */
+const TSCONFIGS = /(^|\/)tsconfig[^/]*\.json$/;
 
 /**
  * The shard catalog's model check (#218, docs/design/catalog.md §12.1; `bun run --cwd packages/runtime test:model`)
@@ -125,7 +128,6 @@ export const MODEL_PATHS = [
   // e.test.ts runs the merge itself.
   /^packages\/runtime\/src\/directory-merge\.ts$/,
   /^packages\/(server|values)\/src\//,
-  TSCONFIGS,
 ];
 
 /**
@@ -143,7 +145,6 @@ export const REPLICATED_MODEL_PATHS = [
   /^packages\/runtime\/src\/replicated\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/server\/src\/replica\.ts$/,
-  TSCONFIGS,
 ];
 
 /**
@@ -157,7 +158,6 @@ export const GIDX_MODEL_PATHS = [
   /^packages\/runtime\/package\.json$/,
   /^packages\/runtime\/src\/index-sender\.ts$/,
   /^packages\/server\/src\/(gidx|projection-rules|projection-hop)\.ts$/,
-  TSCONFIGS,
 ];
 
 /**
@@ -172,7 +172,6 @@ export const AUTH_REFRESH_MODEL_PATHS = [
   /^packages\/auth\/src\/worker\.ts$/,
   /^packages\/auth\/src\/settings\.ts$/,
   /^packages\/auth\/src\/keys\.ts$/,
-  TSCONFIGS,
 ];
 
 /**
@@ -184,7 +183,6 @@ export const AUTH_MOVE_MODEL_PATHS = [
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/auth\/src\/shards\/refs\.ts$/,
   /^packages\/auth\/package\.json$/,
-  TSCONFIGS,
   /^packages\/auth\/vitest\.model\.config\.ts$/,
 ];
 
@@ -198,7 +196,6 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
   /^packages\/runtime\/src\/auth-sync-out\.ts$/,
   /^packages\/runtime\/src\/auth-inbox\.ts$/,
   /^packages\/auth\/package\.json$/,
-  TSCONFIGS,
   /^packages\/auth\/vitest\.model\.config\.ts$/,
 ];
 
@@ -212,7 +209,6 @@ export const AUTH_COMMANDS_MODEL_PATHS = [
   /^packages\/auth\/test\/commands-model\//,
   /^packages\/auth\/vitest\.commands-model\.config\.ts$/,
   /^packages\/auth\/package\.json$/,
-  TSCONFIGS,
 ];
 
 /**
@@ -227,7 +223,6 @@ export const AUTH_DIRECTORY_MODEL_PATHS = [
   /^packages\/auth\/src\/directory\.ts$/,
   /^packages\/auth\/src\/worker\.ts$/,
   /^packages\/auth\/src\/adapter\.ts$/,
-  TSCONFIGS,
 ];
 
 /**
@@ -248,7 +243,6 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/cli\/test\/fixtures\/convex-app\//,
   // The converted apps are type-checked against the packages that they import, each linked from here.
   /^packages\/(?!(cli|runtime)\/)[^/]+\/src\//,
-  TSCONFIGS,
 ];
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */
@@ -394,7 +388,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       continue;
     }
     const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
-    if (!owner) return allOn(`global file changed: ${file}`);
+    if (!owner || (TSCONFIGS.test(file) && !file.includes("/test/fixtures/"))) return allOn(`global file changed: ${file}`);
     // Keep top-level test entry points private to these suites. Move shared code into a
     // helper so it propagates to dependents and TEST_READS, just like models and fixtures.
     if (/^packages\/(?:runtime|cli)\/test\/[^/]+\.test\.ts$/.test(file)) {

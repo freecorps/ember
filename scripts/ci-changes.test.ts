@@ -385,7 +385,7 @@ describe("ci-changes", () => {
   });
 
   test("root / workflow / script files fail open and run everything", () => {
-    for (const file of ["package.json", "bun.lock", "vitest.shared.mjs", "vitest.workerd-setup.mjs", ".github/workflows/ci.yml", "scripts/build.ts"]) {
+    for (const file of ["package.json", "bun.lock", "packages/expo-updates/tsconfig.json", "packages/auth/test/move-model/tsconfig.json", "vitest.shared.mjs", "vitest.workerd-setup.mjs", ".github/workflows/ci.yml", "scripts/build.ts"]) {
       const r = detectChanges([file], workspaces);
       expect(r.all).toBe(true);
       expect(r.types).toBe(true);
