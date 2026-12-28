@@ -86,7 +86,17 @@ const FILE_READS = [
   // (scripts/ci-changes.test.ts walks the imports).
   [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
   [/^apps\/dashboard\/src\/(audit|auth|http)\.ts$/, ["@freecorps/ember-runtime"]],
+  // Helpers in a package's test/ that another package's tests load, with what they import (scripts/ci-changes.test.ts walks it).
+  [/^packages\/runtime\/test\/(cut-objects|directory-model\/checker)\.ts$/, ["@freecorps/ember-auth"]],
+  [/^packages\/runtime\/test\/(?![^/]+\.test\.ts$)[^/]+\.ts$/, ["@freecorps/ember-client", "@freecorps/ember-offline"]],
+  [/^packages\/(server\/test\/fixtures|agent\/test\/harness)\.ts$/, ["@freecorps/ember-cli"]],
+  [/^packages\/server\/test\/(search-filter-values|token-vectors)\.ts$/, ["@freecorps/ember-runtime"]],
 ];
+
+/** A package's tests and benchmarks: nobody gets them with the package, so they run its own suite, and those that FILE_READS names. */
+const OWN_TESTS = /^packages\/[^/]+\/(test|bench)\//;
+/** What only the job `types` reads: knip, the lints, the scripts' own tests and what is for a developer's machine. */
+const TYPES_ONLY = [/^knip\.json$/, /^scripts\/(any-allowlist\.json|(check|local-passes)[^/]*\.ts|[^/]+\.test\.ts)$/];
 
 /**
  * Vite reads the tsconfig.json of each file that it transforms, and of all the projects that one refers to, those of other
@@ -412,8 +422,11 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const byDir = [...packages].sort((a, b) => b.dir.length - a.dir.length);
   const directlyAffected = new Set();
   const testOnly = new Set();
+  // Of the packages in `testOnly`, those whose helpers changed: a project that refers to one builds them too (`buildsReferences`).
+  const inProject = new Set();
   const codemod = normalized.some((f) => CODEMOD_PATHS.some((re) => re.test(f)));
   let packOnlyChanged = false;
+  let typesOnlyChanged = false;
 
   for (const file of normalized) {
     for (const [paths, readers] of FILE_READS) if (paths.test(file)) for (const reader of readers) testOnly.add(reader);
@@ -422,12 +435,16 @@ export function detectChanges(files, packages = readWorkspaces()) {
       packOnlyChanged = true;
       continue;
     }
+    if (TYPES_ONLY.some((re) => re.test(file))) {
+      typesOnlyChanged = true;
+      continue;
+    }
     const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
     if (!owner || MANIFESTS.test(file) || (TSCONFIGS.test(file) && !file.includes("/test/fixtures/"))) return allOn(`global file changed: ${file}`);
-    // Keep top-level test entry points private to these suites. Move shared code into a
-    // helper so it propagates to dependents and TEST_READS, just like models and fixtures.
-    if (/^packages\/(?:runtime|cli)\/test\/[^/]+\.test\.ts$/.test(file)) {
+    if (OWN_TESTS.test(file)) {
       testOnly.add(owner.name);
+      // Nobody imports a test itself, and a project goes on without it (`lock` in ci-passes.mjs): the job `types` checks it.
+      if (!/\.test\.tsx?$/.test(file)) inProject.add(owner.name);
       continue;
     }
     directlyAffected.add(owner.name);
@@ -436,8 +453,8 @@ export function detectChanges(files, packages = readWorkspaces()) {
   if (directlyAffected.size === 0 && testOnly.size === 0 && !codemod) {
     return {
       all: false,
-      reason: packOnlyChanged ? "packaging metadata only (LICENSE / package README)" : "docs / inert files only",
-      types: false,
+      reason: typesOnlyChanged ? "files that only the static checks read" : packOnlyChanged ? "packaging metadata only (LICENSE / package README)" : "docs / inert files only",
+      types: typesOnlyChanged,
       pack: packOnlyChanged,
       test_runtime: false,
       test_directory_model: false,
@@ -465,7 +482,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const affected = withDependents(directlyAffected, packages, (p) => p.deps);
 
   const tested = new Set([...affected, ...testOnly]);
-  const inReferences = withDependents(directlyAffected, packages, (p) => [...p.deps, ...p.testDeps]);
+  const inReferences = withDependents(new Set([...directlyAffected, ...inProject]), packages, (p) => [...p.deps, ...p.testDeps]);
   for (const pkg of packages) if (pkg.testDeps.some((name) => affected.has(name)) || (pkg.buildsReferences && inReferences.has(pkg.name))) tested.add(pkg.name);
   for (const [reader, reads] of Object.entries(TEST_READS)) {
     if (reads.some((name) => affected.has(name))) tested.add(reader);
