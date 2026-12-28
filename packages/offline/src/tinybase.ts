@@ -326,6 +326,10 @@ export class TinybaseBackend implements OfflineBackend {
     const tables = new Set<string>();
     await this.writeSaved((tx) => {
       const cell = this.shardCell(tx, shard);
+      if (c.all) {
+        for (const t of [QUERIES, LOG]) for (const id of Object.keys(this.store.getTable(t))) if (id.startsWith(`${shard}\u0000`)) tx.delRow(t, id);
+        for (const t of this.tables) for (const [id, row] of Object.entries(this.store.getTable(t))) if ((row[SHARD_CELL] ?? this.shards[0]) === shard) tx.delRow(t, id);
+      }
       for (const r of c.put ?? []) {
         tx.setRow(QUERIES, r.key, { record: encodeJson(r) });
         clearLog(tx, r.key);
@@ -350,10 +354,18 @@ export class TinybaseBackend implements OfflineBackend {
         tables.add(table);
       }
     });
+    if (c.all) return this.dropCaches();
     // Saved: the decoded rows move with the write (no re-decode of the table), the sorted views are rebuilt on use.
     for (const { table, id } of c.delete ?? []) this.docs.get(table)?.delete(id);
     for (const { table, doc } of c.upsert ?? []) this.docs.get(table)?.set(doc._id, { shard, doc });
     for (const t of tables) this.dropSorted(t);
+  }
+
+  /** (Also one that is not in the list: where the app keeps two tabs' copies in step, one's list replaces the other's.) */
+  storedShards(): string[] {
+    const cells = this.tables.flatMap((t) => Object.values(this.store.getTable(t)).map((row) => row[SHARD_CELL]));
+    const keys = [QUERIES, LOG].flatMap((t) => Object.keys(this.store.getTable(t)).map((k) => k.slice(0, k.indexOf("\u0000"))));
+    return [...new Set([...this.shards, ...cells.filter((c) => typeof c === "string"), ...keys])];
   }
 
   /** `table`'s rows (all shards), decoded once per change of the table. */

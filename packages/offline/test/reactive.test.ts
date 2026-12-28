@@ -20,6 +20,22 @@ const until = (cond: () => unknown, timeout = 3000) =>
     { timeout, interval: 2 },
   );
 
+it("a watch asked for when all is at rest runs, and one closed before its turn does not", async () => {
+  const ran: string[] = [];
+  const note = query({ args: { n: v.string() }, handler: (_ctx, { n }) => (ran.push(n), n) });
+  const s = memoryStorage({ schema, queries: { messages: { note } } });
+  const got: unknown[] = [];
+  const watch = (n: string) => s.watchQueryLocally(req("messages:note", { n }), (r) => got.push(r?.value));
+  for (const n of ["one", "two", "three"]) {
+    watch(n);
+    watch(`${n}, closed`)();
+    // (Nothing else is asked of the store in between: that would begin a new step by itself.)
+    await until(() => got.at(-1) === n);
+  }
+  expect([got, ran]).toEqual([["one", "two", "three"], ["one", "two", "three"]]);
+  await s.close();
+});
+
 describe.each(BACKENDS)("reactive local results: %s", (kind) => {
   const cleanups: Array<() => void> = [];
   const open: OfflineStore[] = [];

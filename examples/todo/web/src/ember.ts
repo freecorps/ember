@@ -1,4 +1,5 @@
 import { EmberClient, type ConnectivityEvent } from "@freecorps/ember-client";
+import { coordinateTabs } from "@freecorps/ember-offline";
 import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";
 import schema from "../../ember/schema";
 import * as lists from "../../ember/lists";
@@ -12,11 +13,18 @@ import { optimisticUpdates } from "./optimistic";
  *   - the last result of every query, and the rows behind it,
  * and the queries registered here run on the device against those rows when there is no network (a cold start
  * offline shows the lists and every filter). They are the same `query()` definitions the server runs.
+ *
+ * The app can be open in several tabs, so they share the storage (`coordinateTabs`): one of them opens it, and the others
+ * go through that one. Without it, a user could see rows of the one who was signed in before.
  */
-const storage = indexedDbStorage({
+const storage = coordinateTabs({
   name: "ember-todo",
-  schema,
-  queries: { "lists:list": lists.list, "todos:list": todos.list },
+  open: () =>
+    indexedDbStorage({
+      name: "ember-todo",
+      schema,
+      queries: { "lists:list": lists.list, "todos:list": todos.list },
+    }),
 });
 
 // "Work offline" in the UI: the browser's own online/offline events work too (DevTools → Network → Offline).

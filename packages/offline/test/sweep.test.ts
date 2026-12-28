@@ -17,7 +17,8 @@ import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 const SHARD = "org:acme";
 const ana = { subject: "ana" };
 const bob = { subject: "bob" };
-const MARK = recordKey(SHARD, "", "");
+/** With which 0.12.3 said that it had looked through a shard. */
+const MARK: QueryRecord = { key: recordKey(SHARD, "", ""), shard: SHARD, fn: "", args: {}, argsJson: "", value: 0, version: 0, updatedAt: 0, ids: [] };
 const VISITOR = ownerKey(null);
 /** What every shard tags a value with for who is signed out. */
 const VISITOR_TAG = "950fm1zb10";
@@ -38,11 +39,11 @@ const stored = (channel: string, owner: string | undefined, sent: Row[], more: {
   return { ...r, key: recordKey(SHARD, r.fn, r.argsJson), value, refs: true, version: 1, epoch: "E", ik: owner === VISITOR ? VISITOR_TAG : "k", ...(owner === undefined ? {} : { owner }), updatedAt: Date.now(), ids: sent.map((d) => d._id), size: encodeJson(value).length, fp: valueFingerprint(sent), ...more } as QueryRecord;
 };
 const io = (s: OfflineStore) => (s as unknown as { backend: OfflineBackend }).backend;
-/** What is on the disk: the keys of the records (by channel), and whether the shard has its mark. */
+/** What is on the disk: the keys of the records (by channel), and whether each says that this version wrote it or looked at it. */
 const disk = async (s: OfflineStore) => {
   const { queries, lazy } = await io(s).open();
   const all = lazy?.includes(SHARD) ? (await io(s).openShard!(SHARD)).queries : queries;
-  return { marked: all.some((r) => r.key === MARK), of: all.filter((r) => r.key !== MARK).map((r) => String(r.args.channel)).sort() };
+  return { marked: all.length > 0 && all.every((r) => r.rules !== undefined), of: all.map((r) => (r.fn ? String(r.args.channel) : "the mark")).sort() };
 };
 const watchCommits = (s: OfflineStore) => {
   const be = io(s);
@@ -209,13 +210,36 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
     const s = await make();
     const made = watchCommits(s);
     expect([await read(s, "a", ana), await read(s, "b", ana)]).toEqual([["public 1"], ["public 2"]]);
-    expect(made.map((c) => [c.put?.map((r) => r.key), c.drop, c.delete])).toEqual([[[MARK], undefined, undefined]]);
+    expect(made.map((c) => [c.put?.map((r) => [r.args.channel, r.rules]), c.drop, c.delete])).toEqual([[[["a", 0], ["b", 0], ["c", 0]], undefined, undefined]]);
     await s.close();
     const again = await make();
     const more = watchCommits(again);
     expect([await read(again, "a", ana), await read(again, "b", ana)]).toEqual([["public 1"], ["public 2"]]);
     expect(more).toEqual([]);
     expect(await disk(again)).toEqual({ marked: true, of: ["a", "b", "c"] });
+  });
+
+  it("what stays of a query that is not registered (any more) is read whole at the next start, and gets no older by it", async () => {
+    const DAY = 86_400_000;
+    const age = 29 * DAY;
+    const r = stored("a", ownerKey(ana), [p1], { updatedAt: Date.now() - age });
+    const gone = { ...r, fn: "messages:gone", key: recordKey(SHARD, "messages:gone", r.argsJson) };
+    const make = await older([gone], [p1], ana);
+    const whole = async (s: OfflineStore) => (await s.runQueryLocally({ ...request("a", ana), fn: "messages:gone" }))?.value;
+    let s = await make();
+    expect(await whole(s)).toEqual([p1]);
+    await s.close();
+    s = await make();
+    expect(await whole(s)).toEqual([p1]);
+    expect(await disk(s)).toEqual({ marked: true, of: ["a"] });
+    await s.close();
+    // Two days later it is past the 30 days, as it would have been without the sweep.
+    const now = Date.now;
+    Date.now = () => now() + 2 * DAY;
+    cleanups.push(() => (Date.now = now));
+    s = await make();
+    expect(await whole(s)).toBeUndefined();
+    expect((await disk(s)).of).toEqual([]);
   });
 
   it("one that fails: nothing runs and nothing is marked, the next use tries again, also after a crash", async () => {
@@ -241,7 +265,7 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
     const made = watchCommits(s);
     await read(s, "b", null);
     expect(made).toHaveLength(1);
-    expect([made[0]!.put!.map((r) => r.key), made[0]!.drop, made[0]!.delete]).toEqual([[MARK], [stored("a", VISITOR, [p1]).key], [{ table: "messages", id: p1._id }]]);
+    expect([made[0]!.put!.map((r) => r.args.channel), made[0]!.drop, made[0]!.delete]).toEqual([["b"], [stored("a", VISITOR, [p1]).key], [{ table: "messages", id: p1._id }]]);
   });
 
   it("clear() needs no sweep, and takes the mark along", async () => {
@@ -280,16 +304,64 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
     const make = await crossed();
     const s = await make();
     await read(s, "a", null);
-    const be = io(s);
-    const { queries, lazy } = await be.open();
-    const mark = [...queries, ...(lazy?.length ? (await be.openShard!(SHARD)).queries : [])].find((r) => r.key === MARK)!;
-    expect([mark.updatedAt, mark.ids]).toEqual([0, []]);
-    // What it does when it reads the shard, and then stores.
-    await be.commit(SHARD, { drop: [MARK] });
-    await be.commit(SHARD, { put: [stored("a", VISITOR, [p1])], upsert: [{ table: "messages", doc: hers }] });
+    // (What it writes has no `rules`.)
+    await io(s).commit(SHARD, { put: [stored("a", VISITOR, [p1])], upsert: [{ table: "messages", doc: hers }] });
     await s.close();
     const again = await make();
     expect([await read(again, "a", null), await read(again, "b", null)]).toEqual([[], ["public 2"]]);
+  });
+
+  it("a tab of an older version that stayed open, whatever its clock says: what it stores later is looked at too, and never resumed from", async () => {
+    const secret = row(3, "ana's page", "b");
+    for (const later of [-86_400_000, 0, 86_400_000]) {
+      const make = await older([], []);
+      let s = await make();
+      await s.setIdentity(ana);
+      await s.applyPatch(update("a", [p1], ana));
+      await s.applyPatch(update("v", [], null));
+      await s.applyPatch(update("w", [row(4, "public 4", "w")], null));
+      await s.applyPatch({ ...update("x", [], null), identity: undefined, ownerUnknown: true } as never);
+      const whole = async (channel: string, who: LocalIdentity | null) => {
+        const r = await s.runQueryLocally(request(channel, who));
+        return r && [(r.value as Row[]).map((d) => d.body), r.ik];
+      };
+      expect(await whole("a", ana)).toEqual([["public 1"], "k"]);
+      const updatedAt = Date.now() + later;
+      const { queries, lazy } = await io(s).open();
+      const mine = (lazy?.includes(SHARD) ? (await io(s).openShard!(SHARD)).queries : queries).find((r) => r.args.channel === "a")!;
+      expect(mine.rules).toBe(1);
+      // Her page as a visitor's; and one more change of her own record, with another one's tag.
+      await io(s).commit(SHARD, {
+        put: [stored("b", VISITOR, [secret], { updatedAt })],
+        // (A row of a visitor's page of this version has what she got by now.)
+        upsert: [secret, row(4, "ana's 4", "w")].map((doc) => ({ table: "messages", doc })),
+        append: [{ key: mine.key, seq: 1, diff: { remove: [], upsert: [] }, version: 2, epoch: "E", ik: "bob's tag", owner: ownerKey(ana), updatedAt, add: [], remove: [], ...(mine.fp ? { fp: mine.fp } : {}) }],
+      });
+      await s.close();
+      s = await make();
+      expect([later, (await read(s, "b", null)) ?? [], (await read(s, "w", null)) ?? []]).toEqual([later, [], []]);
+      // (Of this version's own nothing else goes: neither a visitor's page, nor what does not say whose it is.)
+      expect([later, await disk(s), await whole("a", ana)]).toEqual([later, { marked: true, of: ["a", "v", "x"] }, [["public 1"], undefined]]);
+      await s.close();
+    }
+  });
+
+  it("a store of 0.12.3, whose mark compared times: looked through once more, and the mark goes", async () => {
+    for (const rows of [[hers, p2], [p1, p2]]) {
+      const make = await older([MARK, stored("a", VISITOR, [p1]), stored("b", VISITOR, [p2])], rows);
+      const s = await make();
+      expect(await read(s, "b", null)).toEqual(["public 2"]);
+      expect(await disk(s)).toEqual({ marked: true, of: rows[0] === hers ? ["b"] : ["a", "b"] });
+      await s.close();
+      const again = await make();
+      const made = watchCommits(again);
+      expect(await read(again, "b", null)).toEqual(["public 2"]);
+      expect(made).toEqual([]);
+    }
+    // The mark alone, too.
+    const s = await (await older([MARK], []))();
+    expect(await read(s, "a", null) ?? []).toEqual([]);
+    expect(await disk(s)).toEqual({ marked: false, of: [] });
   });
 });
 

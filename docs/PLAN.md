@@ -333,17 +333,22 @@ Proven in the spike ✅:
   - Per-function offline window: `offline: { window: "90d" }`.
 - ✅ **How it landed (Phase 5a)** — `@freecorps/ember-offline` package, contract in `docs/design/contracts.md` ("Offline"):
   ```ts
-  import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";   // or expoSqliteStorage (expo-sqlite)
+  import { coordinateTabs } from "@freecorps/ember-offline";               // several tabs, one storage: a web app needs it
+  import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";   // or expoSqliteStorage (expo-sqlite; no tabs there)
   import schema from "../ember/schema";
   import { list, search } from "../ember/messages";                       // the same query() definitions
 
   const client = new EmberClient({
     url,
-    storage: indexedDbStorage({
+    storage: coordinateTabs({
       name: "chat",
-      schema,
-      queries: { "messages:list": list, "messages:search": search },     // run on the client
-      sync: [{ query: api.messages.recent, args: { days: 90 } }],         // always subscribed: keep the replica fresh
+      open: () =>
+        indexedDbStorage({
+          name: "chat",
+          schema,
+          queries: { "messages:list": list, "messages:search": search },   // run on the client
+          sync: [{ query: api.messages.recent, args: { days: 90 } }],       // always subscribed: keep the replica fresh
+        }),
     }),
     optimisticUpdates: { "messages:send": addMessage },                  // survive restarts
   });

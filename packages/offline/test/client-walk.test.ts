@@ -190,10 +190,13 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
   /** Who is signed in, as far as the client can know (undefined: no source of this page has said so far). */
   const present = (): Who | undefined => {
     const x = inside(c);
+    const was = me;
     if (!x.authFetcher) me = null;
     else if (x.tokenKnown) me = x.token === null ? null : whoOf(x.token);
     if (me !== undefined && page.first === undefined) page.first = me;
     if (isOpaque(me ?? null)) left = "theirs";
+    // The source took it back: from then on nothing of theirs comes from the device any more, nor at the next start.
+    else if (me === null && isOpaque(was ?? null)) left = "gone";
     return me;
   };
   const look = (sub: (typeof subs)[number], rest = false) => {
@@ -355,28 +358,46 @@ async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>
   if (!wrong.length) trail.push("rest at the end"), await rest();
   await close();
   // The next start as each of them: without a network, and with one.
+  const next = async (who: Who, online: boolean, auth = true) => {
+    trail.push(`next start as ${who}${online ? "" : ", no network"}`);
+    [me, page] = [undefined, {}];
+    source = { who, held: null };
+    c = open(online, true, auth ? fetcher(source) : undefined);
+    if (!inside(c).authFetcher) c.setAuth(undefined), tidy(true);
+    else await inside(c).fetchToken(), tidy();
+    for (const [fn] of QUERIES) {
+      const sub: (typeof subs)[number] = { fn, off: () => {} };
+      subs.push(sub);
+      sub.off = c.subscribe(unsafeRef<"query">(`messages:${fn}`), QUERIES.find(([q]) => q === fn)![1], {}, (s: QuerySnapshot) => {
+        sub.last = s;
+        look(sub);
+      });
+    }
+    await c.ready();
+    if (online) await rest();
+    else await settle();
+  };
   for (const who of [...people].slice(d(people.length))) {
     for (const online of [false, true]) {
       if (wrong.length) break;
-      trail.push(`next start as ${who}${online ? "" : ", no network"}`);
-      [me, page] = [undefined, {}];
-      source = { who, held: null };
-      c = open(online, true, who === null && d(2) ? undefined : fetcher(source));
-      if (!inside(c).authFetcher) c.setAuth(undefined), tidy(true);
-      else await inside(c).fetchToken(), tidy();
-      for (const [fn] of QUERIES) {
-        const sub: (typeof subs)[number] = { fn, off: () => {} };
-        subs.push(sub);
-        sub.off = c.subscribe(unsafeRef<"query">(`messages:${fn}`), QUERIES.find(([q]) => q === fn)![1], {}, (s: QuerySnapshot) => {
-          sub.last = s;
-          look(sub);
-        });
-      }
-      await c.ready();
-      if (online) await rest();
-      else await settle();
+      await next(who, online, !(who === null && d(2)));
       await close();
     }
+  }
+  // One whose token does not say who it is leaves with no more than the source's word (null), and the shard does not answer:
+  // the screen, and the next start.
+  const nameless = people.find(isOpaque);
+  if (nameless && !wrong.length) {
+    refused.clear();
+    await next(nameless, true);
+    for (const s of srv.open(SHARD)) s.holdIncoming();
+    trail.push("the source takes it back, no answer");
+    source.who = null;
+    void inside(c).reauthAll();
+    for (let i = 0; i < 3; i++) await settle(), subs.forEach((sub) => look(sub));
+    await close();
+    await next(null, false);
+    await close();
   }
   cleanup();
   return { wrong, seen };

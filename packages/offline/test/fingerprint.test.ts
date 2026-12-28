@@ -98,11 +98,10 @@ describe("the store coalesces the same value only when it is the same", () => {
       ids: [],
       size: encodeJson(stored).length,
       fp: valueFingerprint(incoming),
+      rules: 1,
     });
     const s = memoryStorage({ schema, queries: {}, backend: be });
     await s.load();
-    // (A record put there by hand: the shard gets its mark first, `sweptMark`.)
-    await s.runQueryLocally({ shard: SHARD, fn: "messages:count", args, argsJson: stableStringify(args), identity: null });
     const commits: unknown[] = [];
     const commit = be.commit.bind(be);
     be.commit = (shard, c) => (commits.push(c), commit(shard, c));

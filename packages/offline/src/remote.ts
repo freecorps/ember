@@ -38,6 +38,9 @@
 // fro for ever. A caller of an older version says nothing either, nor `bye` before it sends again: a changed value of it that
 // crosses the announcement leaves its later calls without an answer until the next announcement, as before.
 //
+// A value of such a caller says so to the storage (`older`), which does not store it: versions up to 0.12.2 could take one
+// person's value for the next one's, and nothing in it tells. That tab has it on its screen; loaded again, it stores.
+//
 // Batches (feature "batch"): what one side posts in the same task goes as one message (a microtask later), so a server
 // frame that changes 20 queries crosses the boundary once each way instead of 20 times. A caller sends its calls in
 // batches once the server says it takes them (`load`, `leader.f`); a caller marks its calls `b: 1` (it takes batches),
@@ -64,7 +67,7 @@
 // failed with an error it got while closing.
 
 import { applyAnyDiff, type RowDiff, type ValueDiff } from "@freecorps/ember-values";
-import { hasFingerprint, recordKey, UNKNOWN_OWNER, updateOwner, type SavedNotice } from "./backend.ts";
+import { hasFingerprint, recordKey, UNKNOWN_OWNER, updateOwner, type SavedNotice, type ServedUpdate } from "./backend.ts";
 import { identityDiff } from "./diff.ts";
 import {
   getFunctionName,
@@ -284,6 +287,8 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
   };
   /** peer → the diff refused for lack of a base, and the calls that came after it (held until its retry). */
   const blocked = new Map<string, { failed: number; held: Req[] }>();
+  /** Callers that have named a server: newer than 0.12.2. (Kept past a `bye`: refused too often, one stops naming them.) */
+  const naming = new Set<string>();
   const dropPeer = (peer: string) => {
     for (const off of watches.get(peer)?.values() ?? []) off();
     watches.delete(peer);
@@ -304,6 +309,7 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
     if (m.l !== undefined && m.l !== name && (m.l || !READS.has(m.op)))
       return post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: { name: "Error", message: "offline storage: a call for another server", code: OTHER_SERVER }, l: name });
     if (m.b === 1) batchPeers.add(m.from);
+    if (m.l !== undefined) naming.add(m.from);
     if (!peers.has(m.from)) {
       peers.add(m.from);
       options.onPeer?.(m.from);
@@ -380,7 +386,7 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
         if ((e as { code?: unknown }).code === NO_BASE) blocked.set(m.from, { failed: m.id, held: [] });
         return post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: toErr(e) });
       }
-      invoke(storage, "applyPatch", [u]).then(
+      invoke(storage, "applyPatch", [naming.has(m.from) ? u : ({ ...u, older: true } satisfies ServedUpdate)]).then(
         () => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: true }),
         (e) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: toErr(e) }),
       );

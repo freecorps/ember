@@ -621,6 +621,8 @@ interface Conn {
 
 /** An HTTP first value: the shard's version, epoch and the caller's identity tag (`resume` of the `sub` after it). */
 type HttpFirstValue = { value: unknown; version: number; epoch: string; ik: string };
+/** And the token that the request went out with. */
+type HttpFirstAnswer = HttpFirstValue & { sentAs: string | null };
 
 /** One `httpFirst` fetch waiting for the end of its turn: the generations it was asked under, and its answer. */
 interface HttpFirstItem {
@@ -628,7 +630,7 @@ interface HttpFirstItem {
   signal: AbortSignal | undefined;
   authGen: number;
   identityGen: number;
-  resolve: (r: HttpFirstValue | null) => void;
+  resolve: (r: HttpFirstAnswer | null) => void;
   reject: (e: unknown) => void;
 }
 
@@ -1558,6 +1560,9 @@ export class EmberClient {
           this.tokenApplied = seq;
           if (fresh) this.freshApplied = seq;
           const changed = !this.tokenKnown || this.token !== t;
+          // Such a user is gone, and to `rememberIdentity` nobody was there: what they stored goes, as with `setAuth(undefined)`.
+          // (Also when another source says so: whom the one before it had named.)
+          const out = !t && opaque((this.tokenKnown ? this.token : this.tokenBefore) ?? null);
           if (!this.tokenKnown) this.sourceAnswered(t);
           // (Another token that does not say who it is: taken for a renewal, as `sendAuth` does.)
           else if (this.token && ownerKey(this.token) !== ownerKey(t) && !(opaque(this.token) && opaque(t))) this.dropOthers(t);
@@ -1574,6 +1579,10 @@ export class EmberClient {
           const id = t ? jwtIdentity(t) : null;
           if (!t || id) this.rememberIdentity(id);
           else this.forgetStored();
+          if (out) {
+            this.storeIdentity(null);
+            this.rereadLocal();
+          }
           this.keepUser(id);
           if (changed) this.recomputeLayers();
           // Sockets that run as someone else since (the source answers for another user, or for nobody), or whose
@@ -2812,8 +2821,6 @@ export class EmberClient {
     const gen = this.authGen;
     // Fetched with the token of this identity: an answer that comes after it changed is someone else's.
     const idGen = this.identityGen;
-    // (Neither of those moves when a source goes from a token that does not say who it is to another one, or to none.)
-    const { token } = this;
     const done = () => {
       // Out of the waiting set whatever happened, so a cancel that could not reach this `conn` never blocks the flush.
       const waited = conn.httpFirstWaiting?.delete(sub) ?? false;
@@ -2830,9 +2837,10 @@ export class EmberClient {
     void this.httpFirstQuery(conn, sub, abort?.signal, gen, idGen).then(
       (r) => {
         if (abort?.signal.aborted) return;
-        if (this.subs.get(sub.key) === sub && !sub.confirmed && !sub.error && gen === this.authGen && idGen === this.identityGen && accessKey(token) === accessKey(this.token) && r) {
-          // (`HttpFirstValue`'s fields but `value`: version, epoch, ik.)
-          const { value, ...rest } = r;
+        if (this.subs.get(sub.key) === sub && !sub.confirmed && !sub.error && gen === this.authGen && idGen === this.identityGen && r && accessKey(r.sentAs) === accessKey(this.token)) {
+          // (Neither generation moves when a source goes from a token that does not say who it is to another one, or to none:
+          // hence the token. The rest: `HttpFirstValue`'s fields but `value`.)
+          const { value, sentAs: _, ...rest } = r;
           Object.assign(sub, rest, { confirmed: { value }, authGen: gen, fromHttp: true });
           this.rumFirst(undefined, sub);
           sub.owner = tokenOwner(this.token);
@@ -2876,23 +2884,25 @@ export class EmberClient {
    * A query over HTTP with the shard's version, epoch and identity tag (null when the server sends none). Only for a
    * subscription with nothing on screen yet (`httpFirst`): one with a cached value resumes over the socket instead.
    */
-  private async httpQuery(fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<HttpFirstValue | null> {
+  private async httpQuery(fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<HttpFirstAnswer | null> {
     const headers: Record<string, string> = { "content-type": "application/json" };
-    if (this.token) headers.authorization = `Bearer ${this.token}`;
+    const { token: sentAs } = this;
+    if (sentAs) headers.authorization = `Bearer ${sentAs}`;
     // `warm`: the `sub` follows, and the shard keeps this run for it (a runtime before it ignores the field).
     const init: RequestInit = { method: "POST", headers, body: stringify({ fn, args, shard, warm: true }), redirect: "manual" };
     if (signal) init.signal = signal;
     const url = `${this.httpBase}/api/query`;
     const res = await this.fetchImpl!(url, init);
     if (redirected(res, url, !this.options.fetch)) return null;
-    return httpFirstValue(parse(await res.text()));
+    const v = httpFirstValue(parse(await res.text()));
+    return v && { ...v, sentAs };
   }
 
   /**
    * `sub`'s HTTP first value, fetched with the others of this turn for the same shard (`flushHttpBatch`). Settles
    * as a lone `httpQuery` would: rejects once `signal` aborts (the batch goes on for the others), null for an error.
    */
-  private httpFirstQuery(conn: Conn, sub: Sub, signal: AbortSignal | undefined, authGen: number, identityGen: number): Promise<HttpFirstValue | null> {
+  private httpFirstQuery(conn: Conn, sub: Sub, signal: AbortSignal | undefined, authGen: number, identityGen: number): Promise<HttpFirstAnswer | null> {
     if (this.queryBatch === false) return this.httpQuery(sub.fn, sub.args, sub.shard, signal);
     return new Promise((resolve, reject) => {
       signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
@@ -2950,9 +2960,10 @@ export class EmberClient {
    * does not serve the batch (an older one answers it as a call of a function "batch": the shard in the query string
    * keeps that call on the shard the fetches go to anyway).
    */
-  private async httpQueryBatch(shard: string, items: HttpFirstItem[], signal?: AbortSignal): Promise<Array<HttpFirstValue | null> | null | "unsupported"> {
+  private async httpQueryBatch(shard: string, items: HttpFirstItem[], signal?: AbortSignal): Promise<Array<HttpFirstAnswer | null> | null | "unsupported"> {
     const headers: Record<string, string> = { "content-type": "application/json" };
-    if (this.token) headers.authorization = `Bearer ${this.token}`;
+    const { token: sentAs } = this;
+    if (sentAs) headers.authorization = `Bearer ${sentAs}`;
     const queries = items.map((i) => ({ fn: i.sub.fn, args: i.sub.args, warm: true }));
     const init: RequestInit = { method: "POST", headers, body: stringify({ shard, queries }), redirect: "manual" };
     if (signal) init.signal = signal;
@@ -2965,7 +2976,7 @@ export class EmberClient {
     } catch {
       b = null;
     }
-    if (b?.ok === true && Array.isArray(b.results) && b.results.length === items.length) return b.results.map(httpFirstValue);
+    if (b?.ok === true && Array.isArray(b.results) && b.results.length === items.length) return b.results.map(httpFirstValue).map((v) => v && { ...v, sentAs });
     if (res.status === 401 || res.status === 429 || res.status >= 500) return null;
     return "unsupported";
   }

@@ -194,6 +194,36 @@ describe("httpFirst batched", () => {
     expect(switched).toMatchObject({ who: "bob", x: ["hello"] });
   });
 
+  it.each([1, 2])("the source goes from nobody to one whose token does not say who it is, and back, around one request: that answer is nobody's (%s queries)", async (queries) => {
+    let theirs = 0;
+    // (How far the source's answer has come when the queries are asked for: the token may change before they are sent.)
+    for (let turns = 0; turns < 8; turns++) {
+      const server = await seeded({ queryBatch: true, verify: (t) => ({ subject: t }) });
+      server.refuseConnections = 1_000_000;
+      const { fetch, held } = heldFetch(server);
+      let token: string | null = null;
+      const client = makeClient(server, { httpFirst: true, fetch, auth: async () => token });
+      const inside = client as unknown as { fetchToken(): Promise<string | null> };
+      await inside.fetchToken();
+      const seen: unknown[] = [];
+      token = "opaque-carl";
+      void inside.fetchToken();
+      for (let i = 0; i < turns; i++) await null;
+      const listen = (s: QuerySnapshot) => s.status === "success" && seen.push(s.value);
+      client.subscribe(me, {}, {}, listen);
+      if (queries > 1) client.subscribe(unsafeRef("messages:count"), {}, {}, listen);
+      await until(() => held.length === 1);
+      if (held[0]!.authorization) theirs++;
+      token = null;
+      await inside.fetchToken();
+      held[0]!.release();
+      await tick(5);
+      expect([turns, seen.filter((v) => v === "opaque-carl")]).toEqual([turns, []]);
+      client.close();
+    }
+    expect(theirs).toBeGreaterThan(0);
+  });
+
   it("a whole-request 401: the subscriptions go over the socket (no per-query retry)", async () => {
     const server = await seeded({ queryBatch: true });
     // The HTTP batch is refused as a whole (401); the socket accepts the same caller.

@@ -691,11 +691,14 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
 ```ts
 import { e2eeOfflineStorage, e2eeRestoredMutations } from "@freecorps/ember-e2ee/offline";
 import { hybridSearch, memoryFtsWorker, queryPages, searchIndexer } from "@freecorps/ember-e2ee/search";
+import { coordinateTabs } from "@freecorps/ember-offline";
 import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";
 
 const fts = memoryFtsWorker(new Worker(new URL("./search.worker.ts", import.meta.url), { type: "module" }));
 const indexer = searchIndexer({ e2ee, fts, table: "messages", searchField: "body", filterFields: ["mailboxId"] });
-const storage = e2eeOfflineStorage(indexedDbStorage({ schema, queries }), { e2ee, search: [{ indexer, fn: "messages:list" }], onRefused });
+// (`coordinateTabs`: one tab at a time opens the database. An app that can be open in several tabs needs it.)
+const device = coordinateTabs({ name: "mail", open: () => indexedDbStorage({ name: "mail", schema, queries }) });
+const storage = e2eeOfflineStorage(device, { e2ee, search: [{ indexer, fn: "messages:list" }], onRefused });
 const client = new EmberClient({ url, storage, plugins: [e2ee.plugin], onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => client, storage, verifyOrg, onRefused }) });
 
 await indexer.backfill(queryPages(client, api.messages.page, { mailboxId }));   // the whole history, newest first

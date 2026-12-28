@@ -30,7 +30,7 @@ import {
   type LocalSchema,
   type SqlDriver,
 } from "@freecorps/ember-server";
-import type { BackendReader, Commit, OfflineBackend, PendingOp, QueryLogEntry, QueryRecord } from "./backend.ts";
+import { heldIds, type BackendReader, type Commit, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
 export type OpenSqlite = (name: string) => SqlDriver & { close?(): void };
@@ -98,19 +98,25 @@ export class SqliteBackend implements OfflineBackend {
     for (const s of MAIN_DDL) main.exec(s);
     const meta: Record<string, string> = {};
     for (const r of main.exec(`SELECT "k", "v" FROM "_ember_local_meta"`).rows) meta[String(r.k)] = String(r.v);
-    for (const r of main.exec(`SELECT "shard", "db" FROM "_ember_local_shards"`).rows) this.known.set(String(r.shard), String(r.db));
-    return { meta, queries: [], log: [], lazy: [...this.known.keys()] };
+    return { meta, queries: [], log: [], lazy: this.storedShards() };
+  }
+
+  /** (Read again: another connection may have added one.) */
+  storedShards(): string[] {
+    for (const r of this.db.exec(`SELECT "shard", "db" FROM "_ember_local_shards"`).rows) this.known.set(String(r.shard), String(r.db));
+    return [...this.known.keys()];
   }
 
   /** A shard's records and log, opening (and migrating) its database. */
   openShard(shard: string): { queries: QueryRecord[]; log: QueryLogEntry[] } {
-    const queries: QueryRecord[] = [];
-    const log: QueryLogEntry[] = [];
-    if (!this.known.has(shard)) return { queries, log };
-    const s = this.shard(shard);
-    for (const q of s.driver.exec(`SELECT "record" FROM "_ember_local_queries"`).rows) queries.push(decodeJson(String(q.record)) as QueryRecord);
-    for (const e of s.driver.exec(`SELECT "entry" FROM "_ember_local_log" ORDER BY "key", "seq"`).rows) log.push(decodeJson(String(e.entry)) as QueryLogEntry);
-    return { queries, log };
+    return this.known.has(shard) ? this.recordsIn(this.shard(shard).driver) : { queries: [], log: [] };
+  }
+
+  private recordsIn(driver: SqlDriver): { queries: QueryRecord[]; log: QueryLogEntry[] } {
+    return {
+      queries: driver.exec(`SELECT "record" FROM "_ember_local_queries"`).rows.map((r) => decodeJson(String(r.record)) as QueryRecord),
+      log: driver.exec(`SELECT "entry" FROM "_ember_local_log" ORDER BY "key", "seq"`).rows.map((r) => decodeJson(String(r.entry)) as QueryLogEntry),
+    };
   }
 
   /** A shard's database, opened (and migrated, once per session) on demand, registered in the main database. */
@@ -265,6 +271,10 @@ export class SqliteBackend implements OfflineBackend {
   commit(shard: string, c: Commit) {
     const s = this.shard(shard);
     s.driver.transaction(() => {
+      if (c.all) {
+        for (const t of ["_ember_local_queries", "_ember_local_log"]) s.driver.exec(`DELETE FROM "${t}"`);
+        this.deleteRows(s, new Set());
+      }
       for (const r of c.put ?? []) {
         s.driver.exec(
           `INSERT INTO "_ember_local_queries" ("key", "record") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "record" = excluded."record"`,
@@ -273,20 +283,44 @@ export class SqliteBackend implements OfflineBackend {
         );
         s.driver.exec(`DELETE FROM "_ember_local_log" WHERE "key" = ?`, r.key);
       }
-      for (const k of c.drop ?? []) {
+      for (const k of (!c.all && c.drop) || []) {
         s.driver.exec(`DELETE FROM "_ember_local_queries" WHERE "key" = ?`, k);
         s.driver.exec(`DELETE FROM "_ember_local_log" WHERE "key" = ?`, k);
       }
       for (const e of c.append ?? []) {
         s.driver.exec(`INSERT OR REPLACE INTO "_ember_local_log" ("key", "seq", "entry") VALUES (?, ?, ?)`, e.key, e.seq, encodeJson(e));
       }
-      for (const { table, id } of c.delete ?? []) s.writer.delete(table, id);
+      for (const { table, id } of (!c.all && c.delete) || []) s.writer.delete(table, id);
       for (const { table, doc } of c.upsert ?? []) s.writer.upsert(table, doc);
     });
-    if (c.drop?.length || c.delete?.length) {
+    if (c.all || c.drop?.length || c.delete?.length) {
       if (!c.put?.length && !c.upsert?.length && this.removeIfEmpty(shard, s)) return;
       this.vacuumSoon(this.known.get(shard) ?? shard, s.driver);
     }
+  }
+
+  prune(shard: string) {
+    if (!this.known.has(shard)) return;
+    const s = this.shard(shard);
+    let gone = false;
+    s.driver.transaction(() => {
+      const { queries, log } = this.recordsIn(s.driver);
+      gone = this.deleteRows(s, heldIds(queries, log));
+    });
+    if (gone && !this.removeIfEmpty(shard, s)) this.vacuumSoon(this.known.get(shard) ?? shard, s.driver);
+  }
+
+  /** Every row but those in `held`. Whether there was one. */
+  private deleteRows(s: ShardDb, held: ReadonlySet<string>): boolean {
+    let gone = false;
+    for (const t of Object.keys(this.schema.manifest.tables)) {
+      for (const r of s.driver.exec(`SELECT "_id" FROM "${t.replace(/"/g, '""')}"`).rows) {
+        if (held.has(String(r._id))) continue;
+        s.writer.delete(t, String(r._id));
+        gone = true;
+      }
+    }
+    return gone;
   }
 
   reader(shard: string): BackendReader {

@@ -516,7 +516,7 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     await s.applyPatch(upd("list", [row(1, "public"), row(2, "page")], { identity: null }));
     const doc = row(1, "ana's draft");
     const { shard, fn, args, argsJson } = upd("latest", [], { args: { channel: "a", n: 9 } });
-    await io(s).commit(SHARD, { upsert: [{ table: "messages", doc }], put: [{ key: recordKey(shard, fn, argsJson), shard, fn, args, argsJson, value: [doc], version: 1, owner: ownerKey(ana), updatedAt: Date.now(), ids: [doc._id] }] });
+    await io(s).commit(SHARD, { upsert: [{ table: "messages", doc }], put: [{ key: recordKey(shard, fn, argsJson), shard, fn, args, argsJson, value: [doc], version: 1, owner: ownerKey(ana), updatedAt: Date.now(), ids: [doc._id], rules: 0 }] });
     await s.close();
     s = make();
     await s.load();
@@ -524,6 +524,42 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     expect(await local(s, "latest", ana, { channel: "a", n: 9 })).toEqual(["page", "ana's draft"]);
     await s.setIdentity(bob);
     expect(await local(s, "list", bob)).toEqual([]);
+  });
+
+  it("a tab of 0.12.2 beside a leader of this version: its values are answered for, and not stored", async () => {
+    const store = storage()();
+    await store.load();
+    const listeners = new Set<(e: { data: unknown }) => void>();
+    const answers: any[] = [];
+    const served = serveStorage(store, { postMessage: (m) => void answers.push(m), addEventListener: (_, l) => void listeners.add(l), removeEventListener: (_, l) => void listeners.delete(l) }, { address: "leader" });
+    cleanups.push(() => served.stop());
+    // (Its calls name no server. What it stores as a visitor's may be ana's, from before she signed out.)
+    const call = async (id: number, from: string, op: string, a: unknown[], more: object = {}) => {
+      for (const l of listeners) l({ data: { ember: "offline/1", k: "req", id, from, to: "leader", op, a, ...more } });
+      await vi.waitFor(() => expect(answers.find((m) => m.k === "res" && m.id === id)?.ok).toBe(true));
+      return answers.find((m) => m.k === "res" && m.id === id).v;
+    };
+    const value = [upd("list", [row(1, "ana's")], { identity: null }), 1];
+    await call(1, "tab-old", "applyPatch", value);
+    expect((await local(store, "list", null)) ?? []).toEqual([]);
+    const { server } = await call(2, "tab-new", "load", [], { l: "" });
+    await call(3, "tab-new", "applyPatch", value, { l: server });
+    expect(await local(store, "list", null)).toEqual(["ana's"]);
+  });
+
+  it("a newer tab that said goodbye and calls on without naming a server is still no tab of 0.12.2: what it stores is kept", async () => {
+    const store = storage()();
+    await store.load();
+    const listeners = new Set<(e: { data: unknown }) => void>();
+    const answers: any[] = [];
+    const served = serveStorage(store, { postMessage: (m) => void answers.push(m), addEventListener: (_, l) => void listeners.add(l), removeEventListener: (_, l) => void listeners.delete(l) }, { address: "leader" });
+    cleanups.push(() => served.stop());
+    const say = (m: object) => listeners.forEach((l) => l({ data: { ember: "offline/1", from: "tab", ...m } }));
+    say({ k: "req", id: 1, to: "leader", op: "load", a: [], l: "" });
+    say({ k: "bye" });
+    say({ k: "req", id: 2, to: "leader", op: "applyPatch", a: [upd("list", [row(1, "ana's")], { identity: ana }), 1] });
+    await vi.waitFor(() => expect(answers.find((m) => m.k === "res" && m.id === 2)?.ok).toBe(true));
+    expect(await local(store, "list", ana)).toEqual(["ana's"]);
   });
 
   it("two tabs, two people, one leader: open watches run again as their own user, and no message carries a row to the other", async () => {
@@ -756,6 +792,123 @@ describe("whose a value is, before the client knows it", () => {
     expect(shown.slice(from).filter((x) => x.includes("carl"))).toEqual([]);
     expect(publicly.at(-1)).toContain("public");
     await finish(c);
+  });
+
+  /** A client whose source and network the test moves, as the page of an app. */
+  const moving = (srv: FakeEmberServer, store: StorageAdapter, first: Who) => {
+    const now = { token: null as string | null, online: true };
+    const told = new Set<(s: "online" | "offline") => void>();
+    const is = (who: Who) => (now.token = who ? (who.includes("-") ? who : jwt(who)) : null);
+    is(first);
+    const c = client(srv, store, null, true, { auth: async () => now.token, backoff: { initialMs: 1, maxMs: 2 }, connectivity: { isOnline: () => now.online, subscribe: (f) => (told.add(f as never), () => void told.delete(f as never)) } });
+    const says = async (who: Who) => {
+      is(who);
+      await (c as any).reauthAll().catch(() => undefined);
+      await sleep(5);
+    };
+    const network = async (online: boolean) => {
+      now.online = online;
+      for (const f of told) f(online ? "online" : "offline");
+      if (!online) for (const s of srv.open(SHARD)) s.drop();
+      await sleep(5);
+    };
+    return { c, says, network };
+  };
+
+  it.each([[null], ["opaque-carl"]])("no network: the source takes back one whose token does not say who it is; the open query, a new one and the next start show nothing of theirs (it began with %s)", async (first) => {
+    const { srv, make, next } = setup();
+    const { c, says, network } = moving(srv, make(), first);
+    const [open, late]: [string[], string[]] = [[], []];
+    c.subscribe(LIST, A, {}, (s) => open.push(text(s)));
+    await vi.waitFor(() => expect(open.at(-1)).toContain("server: "));
+    await says("opaque-carl");
+    await vi.waitFor(() => expect(open.at(-1)).toBe("server: carl's"));
+    await network(false);
+    const from = open.length;
+    await says(null);
+    c.subscribe(LIST, A, {}, (s) => late.push(text(s)));
+    await sleep(5);
+    expect([...open.slice(from), ...late].filter((x) => x.includes("carl"))).toEqual([]);
+    expect(open.at(-1)).toBe("local: ");
+    await finish(c);
+    expect((await next(null)).filter((x) => x.includes("carl"))).toEqual([]);
+  });
+
+  it.each(["the same source", "another source"])("no network: %s says that nobody is signed in any more, without `setAuth(undefined)`, after one whose token does not say who it is", async (which) => {
+    const { srv, make, next } = setup();
+    const { c, says, network } = moving(srv, make(), "opaque-carl");
+    const [open, late]: [string[], string[]] = [[], []];
+    c.subscribe(LIST, A, {}, (s) => open.push(text(s)));
+    await vi.waitFor(() => expect(open.at(-1)).toBe("server: carl's"));
+    await network(false);
+    const from = open.length;
+    if (which === "the same source") await says(null);
+    else {
+      // (Replaced once more before the first one has answered.)
+      c.setAuth(() => new Promise(() => {}));
+      c.setAuth(async () => null);
+      await (c as any).fetchToken();
+    }
+    c.subscribe(LIST, A, {}, (s) => late.push(text(s)));
+    await vi.waitFor(() => expect([open.at(-1), late.at(-1)]).toEqual(["local: ", "local: "]));
+    expect([...open.slice(from), ...late].filter((x) => x.includes("carl"))).toEqual([]);
+    await finish(c);
+    expect((await next(null)).filter((x) => x.includes("carl"))).toEqual([]);
+  });
+
+  it("no network: a component that subscribes right before the sign-out is not shown the page of who signed out, whenever that is", async () => {
+    // (How far the read of the storage has come: turns of the microtask queue.)
+    for (let turns = 0; turns < 20; turns++) {
+      const { srv, make } = setup();
+      const { c, network } = moving(srv, make(), "opaque-carl");
+      c.subscribe(LIST, A, {}, () => {});
+      await vi.waitFor(() => expect(c.localQueryResult(LIST, A)?.value).toBeDefined(), { interval: 1 });
+      await c.flushStorage();
+      await network(false);
+      const shown: string[] = [];
+      // (Another query, over the same rows.)
+      c.subscribe(unsafeRef("messages:latest"), { channel: "a", n: 5 }, {}, (s) => shown.push(text(s)));
+      for (let i = 0; i < turns; i++) await null;
+      const from = shown.length;
+      c.setAuth(undefined);
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("local: "), { interval: 1 });
+      expect([turns, shown.slice(from).filter((x) => x.includes("carl"))]).toEqual([turns, []]);
+      await finish(c);
+    }
+  });
+
+  it.each(["ana", "opaque-carl"])("the source answers null for a moment (%s): a write that waits goes out as theirs, once, and a named user's pages stay on the device", async (who) => {
+    const ran: string[] = [];
+    const s = setup();
+    const srv = new FakeEmberServer({ ident: true, verify: (t) => ({ subject: subjectOf(t) }), mutations: { "messages:send": (_db, _a, ctx) => void ran.push(ctx.identity?.subject ?? "visitor") }, queries: { "messages:list": (_db, _a, ctx) => [row(1, `${ctx.identity?.subject ?? "visitor"}'s`)] } });
+    const store = s.make();
+    const { c, says, network } = moving(srv, store, who);
+    const shown: string[] = [];
+    c.subscribe(LIST, A, {}, (x) => shown.push(text(x)));
+    await vi.waitFor(() => expect(shown.at(-1)).toContain("server: "));
+    await network(false);
+    const sent = c.mutation(unsafeRef<"mutation">("messages:send"), {});
+    await says(null);
+    expect((await store.persistPending.load()).length).toBe(1);
+    await says(who);
+    expect(shown.at(-1)).toBe(who === "ana" ? "local: ana's" : "local: ");
+    await network(true);
+    await sent;
+    expect(ran).toEqual([subjectOf(who.includes("-") ? who : jwt(who))]);
+    await finish(c);
+  });
+
+  it("signed out and the storage closed in the same turn: the sign-out is stored, and the next start is nobody's", async () => {
+    const { srv, make, stored } = setup();
+    const store = make();
+    const c = client(srv, store, "ana");
+    c.subscribe(LIST, A, {}, () => {});
+    await vi.waitFor(() => expect(stored).toEqual(["ana: ana's"]));
+    await c.flushStorage();
+    c.setAuth(undefined);
+    c.close();
+    await store.close();
+    expect(await make().load()).toEqual({ identity: null });
   });
 
   it("one person in two orgs, and a query that let them in later in the second: its value is not taken for the first one's at the next start", async () => {

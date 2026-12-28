@@ -1,7 +1,7 @@
 /**
  * `@freecorps/ember-e2ee/offline` (docs/design/e2ee.md §8.2 item 4, §2.2.3, PR 6): offline storage with E2EE.
  *
- *   const storage = e2eeOfflineStorage(indexedDbStorage({ schema, queries }), { e2ee, search: [{ indexer, fn: "messages:list" }] });
+ *   const storage = e2eeOfflineStorage(coordinateTabs({ name, open: () => indexedDbStorage({ name, schema, queries }) }), { e2ee, search: [{ indexer, fn: "messages:list" }] });
  *   const client = new EmberClient({ url, storage, plugins: [e2ee.plugin],
  *     onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => client }) });
  *

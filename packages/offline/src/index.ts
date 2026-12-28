@@ -8,11 +8,11 @@
  *   import { tinybaseStorage } from "@freecorps/ember-offline/tinybase";        // the replica in a TinyBase Store
  *   import { sqliteStorage } from "@freecorps/ember-offline/sqlite";            // any synchronous SqlDriver
  *   import { sqliteWasmStorage } from "@freecorps/ember-offline/sqlite-wasm";   // any SQLite-Wasm oo1 database
- *   import { coordinateTabs } from "@freecorps/ember-offline";                  // several tabs, one storage
+ *   import { coordinateTabs } from "@freecorps/ember-offline";                  // several tabs, one storage: a web app needs it
  *
  *   new EmberClient({
  *     url,
- *     storage: indexedDbStorage({ name: "my-app", schema, queries: { messages: { list, search } }, sync: [...] }),
+ *     storage: coordinateTabs({ name: "my-app", open: () => indexedDbStorage({ name: "my-app", schema, queries: { messages: { list, search } }, sync: [...] }) }),
  *     optimisticUpdates: { "messages:send": addMessage },
  *   });
  *

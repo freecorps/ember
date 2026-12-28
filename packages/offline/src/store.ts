@@ -78,6 +78,7 @@ import {
   type QueryLogEntry,
   type QueryRecord,
   type SavedNotice,
+  type ServedUpdate,
 } from "./backend.ts";
 
 export { ownerKey } from "./backend.ts";
@@ -149,6 +150,8 @@ interface Rec {
   json?: string | undefined;
   /** `valueFingerprint` of the full value (undefined: unknown, a record or entry written before it). */
   fp: string | undefined;
+  /** `QueryRecord.rules`. */
+  rules: 0 | 1 | undefined;
 }
 
 /** The updates of one burst for one shard: one merged commit, and how to undo their effect on memory. */
@@ -175,7 +178,6 @@ interface Watch {
   readSet: ReadSet | null;
   /** The last result sent (null: none yet). */
   last: LocalQueryResult | undefined | null;
-  dirty: boolean;
   closed: boolean;
   failed: boolean;
   onResult(r: LocalQueryResult | undefined): void;
@@ -192,12 +194,30 @@ const isUser = (owner: string | undefined): owner is string => owner !== undefin
 const GONE = "-";
 /** A value that does not say whose it is: an opaque token, a server render, an older client. */
 const isNameless = (owner: string | undefined): boolean => owner === undefined || owner === UNKNOWN_OWNER;
-/**
- * The record that says that a shard was swept, or never needed it (`sweep`), and what is of an older version there: what
- * was stored until `until`. An older version finds the mark past its retention and drops it when it reads the shard, so
- * what that one writes is swept at the next update.
- */
-const sweptMark = (shard: string, until: number): QueryRecord => ({ key: recordKey(shard, "", ""), shard, fn: "", args: {}, argsJson: "", value: until, version: 0, updatedAt: 0, ids: [] });
+/** The key of a record (without a `fn`) with which 0.12.3 said that it had looked through a shard. It goes in the next sweep. */
+const markOf = (shard: string): string => recordKey(shard, "", "");
+/** A record of an older version as `sweep` keeps it: whole, without its log. */
+function lookedAt(r: Rec): QueryRecord {
+  return {
+    key: r.key,
+    shard: r.shard,
+    fn: r.fn,
+    args: r.args,
+    argsJson: r.argsJson,
+    value: r.skel,
+    version: r.version,
+    ...(r.epoch !== undefined ? { epoch: r.epoch } : {}),
+    ...(r.ik !== undefined ? { ik: r.ik } : {}),
+    ...(r.owner !== undefined ? { owner: r.owner } : {}),
+    updatedAt: r.updatedAt,
+    ids: r.ids,
+    ...(r.refs ? { refs: true as const } : {}),
+    size: encodeJson(r.skel).length,
+    ...(r.fp !== undefined ? { fp: r.fp } : {}),
+    rules: 0,
+  };
+}
+
 /** Log entries per record before it is rewritten whole. */
 const MAX_LOG = 64;
 const ROW = "$row";
@@ -239,14 +259,19 @@ export class OfflineStore implements StorageAdapter {
   private readonly records = new Map<string, Rec>();
   /** Shards whose records the backend has not read yet (`OfflineBackend.openShard`). */
   private readonly unloaded = new Set<string>();
-  /** Shards that have their mark (`sweptMark`), and until when an older version stored there. */
-  private readonly swept = new Map<string, number>();
+  /** Shards with something stored that an older version wrote: `sweep` comes before their first use. */
+  private readonly unswept = new Set<string>();
+  /** Those used (or emptied) since the store was opened. */
+  private readonly used = new Set<string>();
+  /** Those with the mark of 0.12.3 (`markOf`). */
+  private readonly marked = new Set<string>();
   /** `${shard}\0${id}` → number of records owning the row. */
   private readonly refs = new Map<string, number>();
   /** `${shard}\0${id}` → the row as last written / read (unknown after a restart until needed). */
   private readonly rows: RowCache;
   private readonly watches = new Set<Watch>();
-  private rerunQueued = false;
+  /** The queue step of re-runs still accepting more watches (closed as `burst` is). */
+  private rerunStep: Set<Watch> | null = null;
   /** The burst of `applyPatch` calls still accepting more (closed by any other queued operation). */
   private burst: Pending[] | null = null;
   /** The batch of pending-queue writes still accepting more (closed by any queued operation but another one). */
@@ -327,11 +352,13 @@ export class OfflineStore implements StorageAdapter {
     const stale: Rec[] = [];
     for (const r of queries) {
       if (r.fn === "") {
-        this.swept.set(r.shard, r.value as number);
+        this.marked.add(r.shard);
+        this.unswept.add(r.shard);
         continue;
       }
       const rec = this.replay(r, (logs.get(r.key) ?? []).sort((a, b) => a.seq - b.seq));
       this.records.set(rec.key, rec);
+      if (rec.rules === undefined) this.unswept.add(rec.shard);
       added?.add(rec);
       for (const id of rec.ids) this.ref(rec.shard, id, +1);
       // Retention: with the rows only it owned. A log that does not apply: the same.
@@ -343,24 +370,29 @@ export class OfflineStore implements StorageAdapter {
   /** Before anything reads or writes a shard: its records in memory (`loadShard`), and none left that `sweep` drops. */
   private async ensureShard(shard: string): Promise<void> {
     await this.loadShard(shard);
-    if (!this.swept.has(shard)) await this.sweep(shard);
+    if (!this.used.has(shard)) {
+      // (Without a record nothing says which version was there: rows may be.)
+      if (![...this.records.values()].some((r) => r.shard === shard)) this.unswept.add(shard);
+      this.used.add(shard);
+    }
+    if (this.unswept.has(shard)) await this.sweep(shard);
   }
 
   /**
-   * Once per shard of a store that an older version wrote. Another value may have written the rows of one since, maybe
-   * somebody else's that is gone by now: the stored ones whose rows are not what the server sent with them are dropped.
-   * But for a signed-in user's own in a shard without a trace of another one: it was theirs that moved them, and a busy
-   * app would lose most of its lists. Dropped too: every visitor's value where somebody signed in left a trace (it may be
-   * that one's: clients up to 0.12.2 kept as a visitor's, even with a visitor's tag, what a query that had refused them
-   * gave them later), and what does not say whose it is where a user is known (the one before may be meant).
-   * No value that stays is resumed from until the server sent it whole again (`ofOlderVersion`): its tag may be another
-   * one's, and nothing in it says so.
-   * The mark is written with the drop. One that fails fails the call, and the next use tries again. A shard with nothing
-   * stored gets its mark with its first value (`applyBurstInner`).
+   * For a shard where an older version stored something: before this one knew the store, after a downgrade, or in a tab
+   * that stayed open. Another value may have written the rows of one since, maybe somebody else's that is gone by now:
+   * the stored ones whose rows are not what the server sent with them are dropped, whoever stored them. But for a
+   * signed-in user's own in a shard without a trace of another one: it was theirs that moved them, and a busy app would
+   * lose most of its lists. Of the older version's dropped too: every visitor's value where somebody signed in left a
+   * trace (it may be that one's: clients up to 0.12.2 kept as a visitor's, even with a visitor's tag, what a query that had
+   * refused them gave them later), and what does not say whose it is where a user is known (the one before may be meant).
+   * What stays of it is written again as looked at (`rules: 0`), in one commit with the drop. One that fails fails the
+   * call, and the next use tries again. Before all that go the rows that no record holds (`prune`): two tabs without
+   * `coordinateTabs` could leave such a one, which any query read, whoever was signed in.
    */
   private async sweep(shard: string): Promise<void> {
+    await this.backend.prune?.(shard);
     const all = [...this.records.values()].filter((r) => r.shard === shard);
-    if (!all.length) return;
     const holding = all.filter((r) => r.ids.length);
     const rows = await this.readRows(shard, [...new Set(holding.flatMap((r) => r.ids))]);
     const asSent = (r: Rec): boolean => {
@@ -372,23 +404,26 @@ export class OfflineStore implements StorageAdapter {
     const users = new Set([last, ...all.map((r) => r.owner)].filter((o) => isUser(o) && o !== GONE));
     const signedIn = users.size > 0 || all.some((r) => r.ik !== undefined && r.ik !== VISITOR_TAG);
     const drop = all.filter((r) => {
-      if (isNameless(r.owner) && last !== undefined) return true;
-      if (r.owner === VISITOR && signedIn) return true;
+      if (r.rules === undefined && isNameless(r.owner) && last !== undefined) return true;
+      if (r.rules === undefined && r.owner === VISITOR && signedIn) return true;
       return r.ids.length > 0 && !(isUser(r.owner) && users.size === 1) && !asSent(r);
     });
-    const until = all.reduce((t, r) => Math.max(t, r.updatedAt), 0);
-    if (drop.length) await this.dropRecords(drop, until);
-    else await this.backend.commit(shard, { put: [sweptMark(shard, until)] });
-    if (drop.length < all.length) this.swept.set(shard, until);
+    const gone = new Set(drop);
+    const kept = all.filter((r) => r.rules === undefined && !gone.has(r));
+    const put = kept.map(lookedAt);
+    if (drop.length) await this.dropRecords(drop, put);
+    else if (put.length || this.marked.has(shard)) await this.backend.commit(shard, { put, ...(this.marked.has(shard) ? { drop: [markOf(shard)] } : {}) });
+    for (const r of kept) r.rules = 0;
+    this.marked.delete(shard);
+    this.unswept.delete(shard);
   }
 
   /**
-   * Whether an older version may have stored it. Clients up to 0.12.2 kept, for a query that had failed, the tag of whoever
-   * was there before, and the shard would confirm to that one what is somebody else's. (A clock that was set back makes
-   * this true for newer ones too: they are sent whole.)
+   * Whether an older version stored it. Clients up to 0.12.2 kept, for a query that had failed, the tag of whoever was
+   * there before, and the shard would confirm to that one what is somebody else's.
    */
   private ofOlderVersion(r: Rec): boolean {
-    return r.updatedAt <= (this.swept.get(r.shard) ?? 0);
+    return r.rules !== 1;
   }
 
   /**
@@ -418,7 +453,7 @@ export class OfflineStore implements StorageAdapter {
     let skel = r.value;
     let { version, updatedAt } = r;
     let epoch = r.epoch;
-    let { ik, owner, fp } = r;
+    let { ik, owner, fp, rules } = r;
     const ids = new Set(r.ids);
     let seq = 0;
     let logBytes = 0;
@@ -432,6 +467,8 @@ export class OfflineStore implements StorageAdapter {
         owner = e.owner ?? owner;
         // The value changed: an entry without a fingerprint leaves it unknown (not the record's).
         fp = e.fp;
+        // (Nor who wrote it: an older version may append to a record of this one.)
+        rules = e.rules;
         updatedAt = e.updatedAt;
         for (const id of e.add) ids.add(id);
         for (const id of e.remove) ids.delete(id);
@@ -465,6 +502,7 @@ export class OfflineStore implements StorageAdapter {
       logBytes,
       baseBytes: r.size ?? 0,
       fp,
+      rules,
     };
   }
 
@@ -482,7 +520,8 @@ export class OfflineStore implements StorageAdapter {
    */
   private enqueue<T>(f: () => Promise<T>, pending = false): Promise<T> {
     // Anything queued after a burst of updates runs after it: later updates start a new burst.
-    if (!pending) this.burst = null;
+    // (And so does a watch asked for after it: a re-run queued before may be the last one for who was signed in then.)
+    if (!pending) this.burst = this.rerunStep = null;
     // Nothing joins a batch of pending writes once anything else is queued after it: they never run earlier.
     this.pendingOps = null;
     const next = this.chain.then(() => this.open()).then(f);
@@ -495,7 +534,8 @@ export class OfflineStore implements StorageAdapter {
     return this.enqueue(async () => {});
   }
 
-  applyPatch(u: QueryUpdate): Promise<void> {
+  applyPatch(u: ServedUpdate): Promise<void> {
+    if (u.older) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
       const item: Pending = { u, resolve, reject };
       if (this.burst) {
@@ -659,10 +699,8 @@ export class OfflineStore implements StorageAdapter {
       if (!mine.length) continue;
       const c = commitOf(tx);
       if (c) {
-        if (!this.swept.has(shard)) (c.put ??= []).push(sweptMark(shard, 0));
         try {
           await this.backend.commit(shard, c);
-          if (!this.swept.has(shard)) this.swept.set(shard, 0);
         } catch (e) {
           for (let i = tx.undo.length - 1; i >= 0; i--) tx.undo[i]!();
           this.rows.release(`${shard}\u0000`);
@@ -977,6 +1015,7 @@ export class OfflineStore implements StorageAdapter {
               remove: [...prevIds].filter((id) => !newIds.has(id)),
               bytes: entryBytes,
               fp,
+              rules: 1,
             };
           }
         }
@@ -999,6 +1038,7 @@ export class OfflineStore implements StorageAdapter {
           size: 0,
           ...(docSet.size && diffs ? { refs: true as const } : {}),
           fp,
+          rules: 1,
         };
         json = encodeJson(skel);
         record.size = json.length;
@@ -1042,6 +1082,7 @@ export class OfflineStore implements StorageAdapter {
       // The full value's encoding, when that is what went to storage (no row references).
       json: skel === u.value ? json : undefined,
       fp,
+      rules: 1,
     });
   }
 
@@ -1067,10 +1108,10 @@ export class OfflineStore implements StorageAdapter {
 
   /**
    * Per shard: commit the drop first, then forget the records and their refcounts in memory, so a failed commit
-   * leaves memory matching storage (shards committed before the failure stay dropped, as they are in storage). `until`:
-   * with the shard's mark (`sweptMark`). The last record of a shard takes the mark along: nothing is left there.
+   * leaves memory matching storage (shards committed before the failure stay dropped, as they are in storage). `put`:
+   * for `sweep`, what it writes with it in its shard.
    */
-  private async dropRecords(rs: Rec[], until?: number): Promise<void> {
+  private async dropRecords(rs: Rec[], put?: QueryRecord[]): Promise<void> {
     const m = this.options.schema.manifest;
     const byShard = new Map<string, Rec[]>();
     for (const r of rs) {
@@ -1094,10 +1135,11 @@ export class OfflineStore implements StorageAdapter {
       }
       const gone = new Set(records);
       const last = ![...this.records.values()].some((r) => r.shard === shard && !gone.has(r));
-      if (last) c.drop!.push(sweptMark(shard, 0).key);
-      else if (until !== undefined) c.put = [sweptMark(shard, until)];
+      // (The mark goes with the last record: nothing is left there. And in a sweep, which is what `put` is for.)
+      if (this.marked.has(shard) && (last || put)) c.drop!.push(markOf(shard));
+      if (put?.length) c.put = put;
       await this.backend.commit(shard, c);
-      if (last) this.swept.delete(shard);
+      if (last) this.marked.delete(shard);
       for (const r of records) this.records.delete(r.key);
       for (const [id, n] of dec) {
         if (this.ref(shard, id, -n) > 0) continue;
@@ -1281,7 +1323,6 @@ export class OfflineStore implements StorageAdapter {
       fn: this.registry.get(req.fn),
       readSet: null,
       last: null,
-      dirty: false,
       closed: false,
       failed: false,
       onResult,
@@ -1296,25 +1337,21 @@ export class OfflineStore implements StorageAdapter {
   }
 
   private schedule(ws: Iterable<Watch>): void {
-    let any = false;
-    for (const w of ws) {
-      if (w.closed) continue;
-      w.dirty = true;
-      any = true;
+    const open = [...ws].filter((w) => !w.closed);
+    if (!open.length) return;
+    if (!this.rerunStep) {
+      const step = new Set<Watch>();
+      // In the write queue: a re-run sees every write handed to the store before it, and none half-done.
+      void this.enqueue(async () => {
+        if (this.rerunStep === step) this.rerunStep = null;
+        for (const w of step) if (!w.closed) await this.rerun(w);
+      }).catch(() => undefined);
+      this.rerunStep = step;
     }
-    if (!any || this.rerunQueued) return;
-    this.rerunQueued = true;
-    // In the write queue: a re-run sees every write handed to the store before it, and none half-done.
-    void this.enqueue(async () => {
-      this.rerunQueued = false;
-      for (const w of [...this.watches]) if (w.dirty) await this.rerun(w);
-    }).catch(() => {
-      this.rerunQueued = false;
-    });
+    for (const w of open) this.rerunStep.add(w);
   }
 
   private async rerun(w: Watch): Promise<void> {
-    w.dirty = false;
     let result: LocalQueryResult | undefined;
     try {
       const r = await this.evaluate(w.req, w.fn);
@@ -1395,7 +1432,8 @@ export class OfflineStore implements StorageAdapter {
   }
 
   /**
-   * Forget every cached result and replicated row (e.g. on sign-out on a shared device). Pending mutations stay. Without it,
+   * Forget every cached result and replicated row on the device (e.g. on sign-out on a shared device), also what another tab
+   * stored; one that is open and does not share this store (`coordinateTabs`) may store more. Pending mutations stay. Without it,
    * what a user stored stays on the device, in each shard until another one uses it; no local query shows it to anybody
    * else. An app that reads the storage itself (TinyBase tables) must call this at sign-out.
    * An app that starts before its token source has answered, or offline, runs local queries as the last user who was
@@ -1403,10 +1441,52 @@ export class OfflineStore implements StorageAdapter {
    */
   async clear(): Promise<void> {
     await this.enqueue(async () => {
-      // Every shard, read or not yet.
-      for (const shard of [...this.unloaded]) await this.loadShard(shard);
-      await this.dropRecords([...this.records.values()]);
+      // One that cannot be read, or not emptied, does not keep the others: it is told at the end.
+      const errors: unknown[] = [];
+      let stored: string[] = [];
+      try {
+        stored = (await this.backend.storedShards?.()) ?? [];
+      } catch (e) {
+        errors.push(e);
+      }
+      for (const shard of new Set([...this.unloaded, ...[...this.records.values()].map((r) => r.shard), ...stored])) {
+        try {
+          await this.clearShard(shard);
+        } catch (e) {
+          errors.push(e);
+        }
+      }
+      if (errors.length) throw errors[0];
     });
+  }
+
+  private async clearShard(shard: string): Promise<void> {
+    // Read or not yet: what was in it is told (`forget`). Where that fails, a backend that knows `all` empties it all the same.
+    await this.loadShard(shard).catch((e: unknown) => {
+      if (!this.backend.storedShards) throw e;
+    });
+    const mine = [...this.records.values()].filter((r) => r.shard === shard);
+    // (Told what is there all the same: a backend may know nothing of `all`.)
+    const rows = [...new Set(mine.flatMap((r) => r.ids))].flatMap((id) => {
+      const table = localTableOfId(this.options.schema.manifest, id, this.options.foreignIds);
+      return table ? [{ table, id }] : [];
+    });
+    await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows });
+    this.forget(shard);
+  }
+
+  /** Nothing is left of a shard on the disk: nor in memory. */
+  private forget(shard: string): void {
+    const prefix = `${shard}\u0000`;
+    const keys = [...this.records.values()].filter((r) => r.shard === shard).map((r) => r.key);
+    for (const k of keys) this.records.delete(k);
+    for (const k of this.refs.keys()) if (k.startsWith(prefix)) this.refs.delete(k);
+    this.rows.forgetPrefix(prefix);
+    this.marked.delete(shard);
+    this.unswept.delete(shard);
+    this.used.add(shard);
+    this.notify(shard, Object.keys(this.options.schema.manifest.tables).map((table) => ({ table, id: "", before: undefined, after: null })), keys);
+    this.emitSaved({ put: [], drop: keys });
   }
 
   async close(): Promise<void> {

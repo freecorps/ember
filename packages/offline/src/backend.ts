@@ -3,7 +3,7 @@
 // reads of one shard's rows to `runLocalQuery`. Backends: memory (memory.ts), SQLite (sqlite.ts, expo-sqlite.ts,
 // sqlite-wasm.ts / opfs), IndexedDB (indexeddb.ts), TinyBase (tinybase.ts).
 
-import type { LocalIdentity, PendingMutationRecord } from "@freecorps/ember-client";
+import type { LocalIdentity, PendingMutationRecord, QueryUpdate } from "@freecorps/ember-client";
 import type { Doc, LocalReader } from "@freecorps/ember-server";
 import { encodeJson, type RowDiff, type ValueDiff } from "@freecorps/ember-values";
 
@@ -44,6 +44,12 @@ export interface QueryRecord {
    * so the next value is written whatever it is.
    */
   fp?: string;
+  /**
+   * Who says whose the value is. 1: a version that keeps the rules of contracts.md "One user at a time". 0: an older one,
+   * and `sweep` has looked at it and kept it: shown, not resumed from. Absent: an older one (it drops the field when it
+   * writes the record again), not looked at yet.
+   */
+  rules?: 0 | 1;
 }
 
 /**
@@ -70,6 +76,8 @@ export interface QueryLogEntry {
   bytes?: number;
   /** `valueFingerprint` of the full value after this entry (absent in entries written before it: unknown). */
   fp?: string;
+  /** As `QueryRecord.rules`, of the value after this entry. */
+  rules?: 0 | 1;
 }
 
 /** One atomic write to a shard: query records, their log, and the rows they own. */
@@ -81,6 +89,8 @@ export interface Commit {
   append?: QueryLogEntry[];
   upsert?: Array<{ table: string; doc: Doc }>;
   delete?: Array<{ table: string; id: string }>;
+  /** Everything of the shard goes, whoever wrote it: records, log and rows, also what is not in `drop` and `delete`. */
+  all?: true;
 }
 
 /**
@@ -119,6 +129,13 @@ export interface OfflineBackend {
    */
   batchPending?(ops: ReadonlyArray<PendingOp>): Promise<void> | void;
   commit(shard: string, c: Commit): Promise<void> | void;
+  /** Optional: at least every shard with something on the disk by now, whoever wrote it (another tab, too). */
+  storedShards?(): Promise<string[]> | string[];
+  /**
+   * Optional: deletes the rows of a shard that no stored record holds, by what the disk says and not the caller, in one
+   * transaction. Not for a backend whose tables the app writes to as well (TinyBase): such a row may be the app's.
+   */
+  prune?(shard: string): Promise<void> | void;
   reader(shard: string): BackendReader;
   /** Optional: report row changes made by someone else (e.g. the app writing to a shared TinyBase store). */
   onExternalChange?(listener: (c: ExternalChange) => void): () => void;
@@ -138,11 +155,25 @@ export class NeedData extends Error {
 
 export const recordKey = (shard: string, fn: string, argsJson: string): string => `${shard}\u0000${fn}\u0000${argsJson}`;
 
+/** The ids of the rows that stored records hold. `log`: their entries, each record's in order. */
+export function heldIds(queries: readonly QueryRecord[], log: readonly QueryLogEntry[]): Set<string> {
+  const by = new Map(queries.map((r) => [r.key, new Set(r.ids)]));
+  for (const e of log) {
+    const ids = by.get(e.key);
+    for (const id of e.add) ids?.add(id);
+    for (const id of e.remove) ids?.delete(id);
+  }
+  return new Set([...by.values()].flatMap((ids) => [...ids]));
+}
+
 /** The owner of a value whose identity the client could not tell: matches no request. */
 export const UNKNOWN_OWNER = "?";
 
 /** Who a stored value belongs to (the client's key for it: `"anon"` signed out). */
 export const ownerKey = (id: LocalIdentity | null): string => (id ? `u\u0000${id.issuer ?? ""}\u0000${id.subject}` : "anon");
+
+/** An update as a server (`remote.ts`) hands it over. `older`: from a tab of 0.12.2 or before, whose word on whose it is may be wrong. */
+export type ServedUpdate = QueryUpdate & { older?: true };
 
 /** The owner `OfflineStore.applyPatch` records for an update (undefined: none, as an older client wrote it). */
 export const updateOwner = (u: { identity?: LocalIdentity | null; ownerUnknown?: true }): string | undefined =>
