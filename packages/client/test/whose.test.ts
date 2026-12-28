@@ -229,11 +229,34 @@ it("a list's next page that starts from one that came under a token that does no
   stored.length = 0;
   token = null;
   await ask(c);
-  // (Two ways to keep it from being stored: it is off the screen by now, and `persist` stores nothing without an owner then.)
+  // (It is off the screen by now, so no next page starts from it.)
   expect(host.confirmed(from)).toBeUndefined();
   host.listen({ numItems: 3, cursor: null, endCursor: "2" }, () => {}, from);
   await tick(20);
   expect(stored.filter((u) => JSON.stringify(u.value).includes("carl") && !u.ownerUnknown)).toEqual([]);
+  c.close();
+});
+
+it.each([["dan, whose token does not say it either", "dan"], ["nobody", null]])("signed in with a token that does not say who it is, `setAuth(a slow source)` and the storage's `clear()`: a patch before the source answers is not stored (then %s)", async (_, next) => {
+  const s = server();
+  const stored = new Map<string, unknown>();
+  const storage: StorageAdapter = { load: async () => {}, persistPending: new MemoryPendingStorage(), applyPatch: (u) => void stored.set(u.fn, u.value), runQueryLocally: () => undefined };
+  const c = makeClient(s, { auth: async () => "carl", storage });
+  const seen: unknown[] = [];
+  c.subscribe(other, {}, {}, (v) => seen.push(v.status === "success" ? v.value : v.status));
+  await until(() => stored.get("app:other") === "0carl");
+  const { opened, open } = gate();
+  c.setAuth(async () => (await opened, next));
+  stored.clear();
+  write(s);
+  await until(() => seen.at(-1) === "1carl");
+  await tick(10);
+  expect([...stored.values()]).toEqual([]);
+  // What the shard sends for who comes next is.
+  open();
+  await until(() => seen.at(-1) === `1${next ?? ""}`);
+  await tick(10);
+  expect([...stored.values()]).toEqual([`1${next ?? ""}`]);
   c.close();
 });
 

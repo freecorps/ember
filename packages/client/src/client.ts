@@ -3252,8 +3252,8 @@ export class EmberClient {
       }
       // Whose it is comes with the shard's answer, which hands it over (a server render, or HTTP under such a token). Only
       // what the shard sent to a token that does not say who it is, while that is the token, is stored without an owner.
-      // (That token's condition is the second safeguard: `dropOthers` has taken what came under such a token off the screen
-      // when the source answers null, or a list's next page would start from it.)
+      // (While it is: signed in with such a token, the app calls `setAuth(another source)` and the storage's `clear()`. A
+      // patch that comes before that source answers is still of the session that ended: stored, it would outlive the clear.)
       if (!sub.owner && (sub.fromHttp || !opaque(this.token))) continue;
       try {
         const r = offline.applyPatch({

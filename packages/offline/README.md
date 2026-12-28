@@ -82,10 +82,16 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   shared device.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
   sign-out.
-- With tokens that do not say who the user is (not a JWT with `sub`), two users cannot be told apart. `setAuth(undefined)`
-  drops what such a user stored; where a session ends in another way (the source answers `null`, or goes over to another
-  user's token), call `clear()`. An app that goes from JWTs to such tokens calls `clear()` once: what a JWT's user stored
-  stays that user's, and nothing after says who that was.
+- Stored values are kept per person, not per org: at the next start, and without a network, the same person sees the
+  pages of the org used last until the shard answers. An app that must keep two orgs apart on one device calls
+  `setAuth(undefined)`, `setAuth` with the new org's source, and then `clear()`, in that order, at the switch. The
+  `snapshotCache` option is kept per person too, and the first of these calls empties it.
+- With tokens that do not say who the user is (not a JWT with `sub`), two users cannot be told apart: two such tokens in a
+  row from one source count as one user's. End each session with `setAuth(undefined)`, and only then set the new source:
+  that takes the user's values off the screen and out of the storage. `clear()` alone leaves the screen as it is, and an
+  app without a storage has nothing to call it on. A token that names the user needs none of this. An app that goes from
+  JWTs to such tokens calls `clear()` once: what a JWT's user stored stays that user's, and nothing after says who that
+  was.
 - The first start on a store of 0.12.2 or older looks through each shard once, when it is first used, and drops the values
   whose rows may have somebody else's content by now, and the pages seen signed out where somebody has signed in. On a
   device that one user uses, with a JWT, their own lists stay. On one that several use, some pages are missing offline, or
