@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,6 +15,9 @@ import { rolldown } from "rolldown";
  * What stays the same:
  * - One instance of each module. A module that a test file imports is an entry of the build: a small file that exports it
  *   from the one chunk. An import that is not an entry fails the run; it never becomes a second copy.
+ * - What a test file sees of a module. Vitest loads these small files itself, as it loads the test files: of a module that
+ *   workerd loads by itself it adds the properties of the default export to the others, and a test would see exports that
+ *   are not there. The chunk has no default export.
  * - The order in which modules run, and that a dynamic `import()` runs its module only when it is reached
  *   (`strictExecutionOrder`). Nothing is removed from a module (no tree shaking) and no name changes.
  * - Which file an import means: Vite resolves each one, with the config's own conditions and aliases.
@@ -24,10 +27,19 @@ import { rolldown } from "rolldown";
  * a second) and removes it. In watch mode the sources change under a running Vitest, so there is no build there.
  */
 
-const SUFFIX = ".ember-code.mjs";
+const CHUNK = "ember-code.mjs";
+/**
+ * What Vitest has workerd load for the chunk: the plugin adds a query to its name, and workerd takes a file with another query
+ * for another module. So the query is on this file, which only exports the chunk, and the chunk has the one name that its
+ * own `import()`s of the small files lead to.
+ */
+const LOADER = "ember-code-loader.mjs";
 
-/** For `cloudflareTest({ miniflare: { modulesRules: [bundleRule] } })`: workerd loads the build's files by itself. */
-export const bundleRule = { type: "ESModule", include: [`**/*${SUFFIX}`], fallthrough: true };
+/** For `cloudflareTest({ miniflare: { modulesRules: [bundleRule] } })`: workerd loads the build's one chunk by itself. */
+export const bundleRule = { type: "ESModule", include: [`**/${LOADER}`], fallthrough: true };
+
+/** The chunk's first line: whatever leads to it by another name fails the run, and does not get a second copy of every module. */
+const ONCE = `{ const once = Symbol.for("ember-code"); if (globalThis[once]) throw new Error("vitest.workerd-bundle.mjs: the build was loaded twice"); globalThis[once] = true; }`;
 
 /** What workerd has, or Vitest has loaded in it. */
 const EXTERNAL = /^(?:cloudflare|workerd|node):|^vitest(?:\/|$)|^@vitest\//;
@@ -64,7 +76,8 @@ export function workerdBundle({ inline, also = [] } = {}) {
     resolveId: {
       order: "pre",
       async handler(id, importer, options) {
-        // A module of the build is never asked for here, and what Vitest and the plugin import for themselves is theirs.
+        if (id === `./${CHUNK}` && importer) return { id: path.join(path.dirname(fileOf(importer)), LOADER) };
+        // What Vitest and the plugin import for themselves is theirs.
         if (importer?.includes("/node_modules/")) return;
         if (projects.size === 0 || options.custom?.ember || id.startsWith("\0") || EXTERNAL.test(id)) return;
         const resolved = await this.resolve(id, importer, { ...options, custom: { ...options.custom, ...OURS }, skipSelf: true });
@@ -75,7 +88,7 @@ export function workerdBundle({ inline, also = [] } = {}) {
         if (name === undefined) {
           throw new Error(`vitest.workerd-bundle.mjs: ${importer ?? "a test"} imports ${resolved.id}, which is not in the build, and a second copy of it would have a state of its own. Is the import's path computed? Name the file in \`also\`.`);
         }
-        return { id: path.join(dir, name + SUFFIX) };
+        return { id: path.join(dir, `${name}.mjs`) };
       },
     },
   };
@@ -130,20 +143,22 @@ async function build(ctx, projects, bundled, also) {
   await bundle.write({
     dir,
     format: "esm",
-    entryFileNames: `[name]${SUFFIX}`,
-    chunkFileNames: "[name].mjs",
+    entryFileNames: "[name].mjs",
+    chunkFileNames: CHUNK,
     codeSplitting: { groups: [{ name: "code", test: () => true }] },
     strictExecutionOrder: true,
     keepNames: true,
     sourcemap: true,
-    // Vite's module runner takes 62 columns off a place in the first line of a file, for what old versions of Node put there.
-    postBanner: "// The code starts on the second line.\n",
+    // A line of its own: Vite's module runner takes 62 columns off a place in the first line of a file, for what old versions
+    // of Node put there.
+    postBanner: ({ isEntry }) => (isEntry ? "" : `${ONCE}\n`),
     // Spaces and comments only: half of what each workerd would read.
     comments: false,
     minify: { compress: false, mangle: false, codegen: { removeWhitespace: true } },
   });
   await bundle.close();
-  return { dir, entries, at: placeIn(path.join(dir, "code.mjs")) };
+  writeFileSync(path.join(dir, LOADER), `export * from "./${CHUNK}";\n`);
+  return { dir, entries, at: placeIn(path.join(dir, CHUNK)) };
 }
 
 /**
@@ -154,7 +169,7 @@ async function build(ctx, projects, bundled, also) {
 function placeIn(code) {
   let map;
   return ({ file, line, column }) => {
-    if (!file.endsWith(code)) return;
+    if (!fileOf(file).endsWith(code)) return;
     map ??= new SourceMap(JSON.parse(readFileSync(`${code}.map`, "utf8")));
     const { originalSource, originalLine, originalColumn } = map.findEntry(line - 1, column - 1);
     if (originalSource === undefined) return;
