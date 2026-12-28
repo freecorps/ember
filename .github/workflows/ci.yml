@@ -36,6 +36,10 @@ env:
   # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser,
   # examples/e2ee/test/browser, examples/tanstack-start) skip without a browser locally; here a missing browser fails.
   EMBER_REQUIRE_BROWSER: "1"
+  # At night and for a release, nothing is taken for the same as before: every order of the walks runs, and every password hash
+  # and signature is computed at its real cost (packages/auth and packages/e2ee, test/node).
+  EMBER_WALK_FULL: ${{ contains(fromJSON('["nightly", "release"]'), github.workflow) && '1' || '' }}
+  EMBER_TESTS_FULL: ${{ contains(fromJSON('["nightly", "release"]'), github.workflow) && '1' || '' }}
 
 jobs:
   # Sparse checkout + plain Node (~3s): skips unaffected jobs on PRs, fails open on main / releases / root changes.
