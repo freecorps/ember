@@ -4,9 +4,11 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { expect, inject, test, vi } from "vitest";
 import { Counter as Deep } from "./packages/lib/src/counter.ts";
 import { FLAG } from "./packages/lib/src/flag.ts";
-import { bump, count, Counter, later } from "./packages/lib/src/index.ts";
+import { bump, count, Counter, later, stateLater } from "./packages/lib/src/index.ts";
 import { ran } from "./packages/lib/src/log.ts";
+import * as settings from "./packages/lib/src/settings.ts";
 import * as state from "./packages/lib/src/state.ts";
+import { throws } from "./packages/lib/src/throws.ts";
 
 declare module "vitest" {
   interface ProvidedContext {
@@ -36,18 +38,36 @@ test("the state of a module starts anew in each file, and is one for the test an
   expect([count, state.count]).toEqual([2, 2]);
 });
 
+test("a module that the code imports later, and the test at its start, is there once", async () => {
+  const before = count;
+  expect((await stateLater()).bump()).toBe(before + 1);
+  expect([count, state.count]).toEqual([before + 1, before + 1]);
+  expect(ran.filter((name) => name === "index")).toEqual(["index"]);
+});
+
 test("a spy on a prototype is what the object calls", async () => {
   const spy = vi.spyOn(Counter.prototype, "step").mockReturnValue(-1);
   expect(await COUNTER.getByName("a").add()).toBe(-1);
   spy.mockRestore();
-  expect(await COUNTER.getByName("a").add()).toBe(3);
+  expect(await COUNTER.getByName("a").add()).toBe(count);
 });
 
 test("a flag is on only in the project that defines it", () => {
   expect(FLAG).toBe(inject("flag"));
 });
 
+test("a namespace has the module's exports, and not the properties of its default export", () => {
+  expect(Object.keys(settings).sort()).toEqual(["default", "named"]);
+  expect((settings as Record<string, unknown>).onlyInDefault).toBeUndefined();
+  expect("onlyInDefault" in settings).toBe(false);
+});
+
 test("the sources come from where the project says", () => {
-  // The build's namespaces are the platform's own, which nothing can change; those of Vitest's modules are plain objects.
-  expect(Object.isExtensible(state)).toBe(!inject("bundled"));
+  let stack = "";
+  try {
+    throws();
+  } catch (e) {
+    stack = (e as Error).stack!;
+  }
+  expect(stack.includes("/ember-code.mjs")).toBe(inject("bundled"));
 });
