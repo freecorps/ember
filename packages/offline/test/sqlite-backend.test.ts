@@ -153,7 +153,7 @@ describe("cold start reads one shard at a time", () => {
     expect(commits).toBe(1); // no owner: taken
     await s.applyPatch({ ...upd("org:5", structuredClone(list)), epoch: "E", identity: { subject: "a" } });
     await s.applyPatch({ ...upd("org:5", structuredClone(list)), epoch: "E", identity: { subject: "a" } });
-    expect(commits).toBe(2); // the owner's value once, then coalesced
+    expect(commits).toBe(3); // the one without an owner goes, the owner's value once, then coalesced
     await s.close();
   });
 

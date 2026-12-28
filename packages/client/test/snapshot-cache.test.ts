@@ -138,6 +138,65 @@ describe("snapshot cache storage", () => {
     expect(keyValueSnapshotCache(store).get("anon", "q")).toBeUndefined();
   });
 
+  /** What 0.12.2 left (its index has no `o`): public pages, and one of ana's that it kept as a visitor's. */
+  function older() {
+    const r = recording();
+    const now = Date.now();
+    const ANA = "u\u0000i\u0000ana";
+    const kept: Array<[identity: string, key: string]> = [["anon", "public"], ["anon", "hers"], [ANA, "hers"]];
+    r.m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 4, n: kept.map(([i, k], s) => [i, k, s, 1, "E", "t", now, 5, `g${s}`]), k: [] }));
+    // (The last one it stored and never listed.)
+    [...kept, ["anon", "late"] as const].forEach(([i, k], s) => r.m.set(`ember:snap:${s}`, `${JSON.stringify([2, i, k, 1, "E", "t", now, `g${s}`])}\n["${k}"]`));
+    const read = (c: SnapshotCache) => Promise.all([...kept, ["anon", "late"] as const].map(([i, k]) => c.get(i, k)));
+    return { ...r, ANA, read };
+  }
+
+  it.each([["a sync store", false], ["an async store", true]])("what an older version kept (an index without its mark) is dropped whole, once: %s", async (_, async) => {
+    const r = older();
+    const store = async ? { ...r.store, getItem: (k: string) => Promise.resolve(r.store.getItem(k)) } : r.store;
+    const c = keyValueSnapshotCache(store);
+    expect(await r.read(c)).toEqual([undefined, undefined, undefined, undefined]);
+    c.set("anon", "public", snap(["new"]));
+    c.flush!();
+    await until(() => listed(r.m).length === 1);
+    expect([...r.m.keys()].sort()).toEqual(["ember:snap:0", "ember:snapshots:v2"]);
+    // From then on it is a cache like any other.
+    r.log.length = 0;
+    const again = keyValueSnapshotCache(store);
+    expect(await again.get("anon", "public")).toMatchObject({ value: ["new"] });
+    await again.close!();
+    expect(r.log).toEqual(["remove ember:snapshots"]);
+  });
+
+  it("nothing used, it is dropped from the store all the same; a removal that is refused is tried again", async () => {
+    const r = older();
+    // (`t` is wrong too: what the rows reach is removed.)
+    r.m.set("ember:snapshots:v2", r.m.get("ember:snapshots:v2")!.replace('"t":4', '"t":0'));
+    r.m.delete("ember:snap:3");
+    let refused = false;
+    const c = keyValueSnapshotCache({ ...r.store, removeItem: (k: string) => (k === "ember:snap:1" && !refused ? ((refused = true), Promise.reject(new Error("io"))) : r.store.removeItem(k)) });
+    expect(await c.get("anon", "hers")).toBeUndefined();
+    await until(() => refused && !slotKeys(r.m).length);
+    await c.close!();
+    expect(JSON.parse(r.m.get("ember:snapshots:v2")!)).toEqual({ v: 2, o: 1, t: 0, n: [], k: [] });
+  });
+
+  it("beside a tab of the older version that writes: nothing of its is read; and what it stored goes when this one takes over", async () => {
+    const r = older();
+    const locks = fakeLocks();
+    let release = () => {};
+    void locks.request("ember-snapshots:ember", {}, () => new Promise<void>((done) => (release = done)));
+    let writer = false;
+    const c = keyValueSnapshotCache(r.store, { tabs: { locks, channel: channelHub().open() }, onWriterChange: (w) => void (writer = w) });
+    expect(await r.read(c)).toEqual([undefined, undefined, undefined, undefined]);
+    c.set(r.ANA, "mine", snap(["mine"]));
+    release();
+    await until(() => writer);
+    expect(await r.read(c)).toEqual([undefined, undefined, undefined, undefined]);
+    await c.close!();
+    expect([listed(r.m).map((x) => x[1]), slotKeys(r.m).length]).toEqual([["mine"], 1]);
+  });
+
   it("a key holding another query, or unreadable, is a miss — never a wrong value", () => {
     const two = kv();
     const a = keyValueSnapshotCache(two.store);
@@ -256,7 +315,7 @@ describe("snapshot cache storage", () => {
     c.flush!();
     expect(r.log).toEqual(["remove ember:snap:0", "set ember:snapshots:v2"]);
     // (the index logs the delete: a tab that had not heard of it drops that value)
-    expect(JSON.parse(r.m.get("ember:snapshots:v2")!)).toEqual({ v: 2, t: 0, n: [], k: [[expect.any(Number), "anon", "a", expect.any(String)]] });
+    expect(JSON.parse(r.m.get("ember:snapshots:v2")!)).toEqual({ v: 2, o: 1, t: 0, n: [], k: [[expect.any(Number), "anon", "a", expect.any(String)]] });
     // The index that would list a new slot is refused: the value is not written past the stored `t`.
     r.refuse((k) => k === "ember:snapshots:v2");
     r.log.length = 0;
@@ -383,7 +442,7 @@ describe("snapshot cache storage", () => {
     const r = recording();
     const now = Date.now();
     const row = (key: string, slot: unknown) => ["anon", key, slot, 1, "E", "t", now, 3, "g"];
-    r.m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 1e9, n: [row("far", 1e9), row("past", 1 << 16), ["anon", "short", 5000], row("q", 2), row("dup", 2)] }));
+    r.m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 1e9, n: [row("far", 1e9), row("past", 1 << 16), ["anon", "short", 5000], row("q", 2), row("dup", 2)] }));
     r.m.set("ember:snap:2", `${JSON.stringify([2, "anon", "q", 1, "E", "t", now, "g"])}\n["q"]`);
     // Bounded by the work done on the store (every read and remove counted), not by the wall clock: `t` = 1e9 walked
     // slot by slot would be a billion of them.
@@ -406,7 +465,7 @@ describe("snapshot cache storage", () => {
     const { m, store } = kv();
     const far = now + 365 * 24 * 3600 * 1000;
     const near = now + 30_000; // another tab's clock, a bit ahead
-    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 3, n: [["anon", "a", 0, 1, "E", "t", far, 3, "g"], ["anon", "b", 1, 1, "E", "t", now, 3, "g"], ["anon", "c", 2, 1, "E", "t", near, 3, "g"]] }));
+    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 3, n: [["anon", "a", 0, 1, "E", "t", far, 3, "g"], ["anon", "b", 1, 1, "E", "t", now, 3, "g"], ["anon", "c", 2, 1, "E", "t", near, 3, "g"]] }));
     m.set("ember:snap:0", `${JSON.stringify([2, "anon", "a", 1, "E", "t", far, "g"])}\n["a"]`);
     m.set("ember:snap:1", `${JSON.stringify([2, "anon", "b", 1, "E", "t", far, "h"])}\n["b"]`); // header past the index
     m.set("ember:snap:2", `${JSON.stringify([2, "anon", "c", 1, "E", "t", near, "g"])}\n["c"]`);
@@ -775,7 +834,7 @@ describe("snapshot cache: crashes, handover, ordering and format 1", () => {
     const release = outgoing(locks);
     const now = Date.now();
     // It listed q and r at version 1, then stored q at version 3 in place and stopped before its index.
-    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 2, n: [["anon", "q", 0, 1, "E", "t", now - 30, 4, "g1"], ["anon", "r", 1, 1, "E", "t", now - 30, 6, "h1"]] }));
+    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 2, n: [["anon", "q", 0, 1, "E", "t", now - 30, 4, "g1"], ["anon", "r", 1, 1, "E", "t", now - 30, 6, "h1"]] }));
     m.set("ember:snap:0", slotOf("anon", "q", 3, "g3", now - 10, ["q3"]));
     m.set("ember:snap:1", slotOf("anon", "r", 1, "h1", now - 30, ["r1"]));
     let writer = false;
@@ -799,7 +858,7 @@ describe("snapshot cache: crashes, handover, ordering and format 1", () => {
     const release = outgoing(locks);
     const now = Date.now();
     // The index lists q (slot 0) and r (slot 1) at version 1; the outgoing writer stored q v3 in place, then stopped.
-    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 2, n: [["anon", "q", 0, 1, "E", "t", now - 30, 4, "g1"], ["anon", "r", 1, 1, "E", "t", now - 30, 6, "h1"]] }));
+    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 2, n: [["anon", "q", 0, 1, "E", "t", now - 30, 4, "g1"], ["anon", "r", 1, 1, "E", "t", now - 30, 6, "h1"]] }));
     m.set("ember:snap:0", slotOf("anon", "q", 3, "g3", now - 10, ["q3"]));
     m.set("ember:snap:1", slotOf("anon", "r", 1, "h1", now - 30, ["r1"]));
     let writer = false;
@@ -917,7 +976,7 @@ describe("snapshot cache: crashes, handover, ordering and format 1", () => {
     c.set(ANA, "x", snap(["ana's, before"], 1, now));
     now += 100;
     const k = [[now, ANA, null, "z.0"], ...Array.from({ length: 2000 }, (_, i) => [now + 50 + i / 100, "anon", `k${i}`, `z.${i + 1}`])];
-    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 0, n: [], k }));
+    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 0, n: [], k }));
     now += 100;
     release2();
     await until(() => writer2);
@@ -1325,7 +1384,7 @@ describe("snapshot cache: crashes, handover, ordering and format 1", () => {
   it("sign-out removes keys a flush reserved past what its rows list before it stopped", () => {
     const { m, store } = kv();
     // t stored (2000 slots reserved), values written, the index listing them never stored
-    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 2000, n: [] }));
+    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 2000, n: [] }));
     m.set("ember:snap:1500", slotOf(ANA, "x", 1, "g", Date.now(), ["ana's"]));
     const c = keyValueSnapshotCache(store);
     c.clear(ANA);
@@ -1428,7 +1487,7 @@ describe("snapshot cache: acknowledgements", () => {
   it("a sign-out reaching a writer whose store fails to load is acknowledged only once it is stored", async () => {
     const { m, store } = kv();
     const now = Date.now();
-    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, t: 1, n: [["u\u0000i\u0000ana", "x", 0, 1, "E", "t", now, 7, "g"]] }));
+    m.set("ember:snapshots:v2", JSON.stringify({ v: 2, o: 1, t: 1, n: [["u\u0000i\u0000ana", "x", 0, 1, "E", "t", now, 7, "g"]] }));
     m.set("ember:snap:0", `${JSON.stringify([2, "u\u0000i\u0000ana", "x", 1, "E", "t", now, "g"])}\n["ana's"]`);
     let down = true;
     const flaky = {

@@ -212,12 +212,12 @@ export class IndexedDbBackend implements OfflineBackend {
   }
 
   reader(shard: string): BackendReader {
-    type Need = { k: string; run(tx: IDBTransaction): Promise<unknown>; store: string };
+    type Need = { run(tx: IDBTransaction): Promise<unknown>; store: string };
     const cache = new Map<string, unknown>();
-    let needs: Need[] = [];
+    let needs = new Map<string, Need>();
     const lookup = <T>(k: string, store: string, run: (tx: IDBTransaction) => Promise<T>): T => {
       if (cache.has(k)) return cache.get(k) as T;
-      if (!needs.some((n) => n.k === k)) needs.push({ k, store, run });
+      if (!needs.has(k)) needs.set(k, { store, run });
       throw new NeedData();
     };
     const hex = (u: Uint8Array) => bytesToBase64(u, true);
@@ -228,7 +228,7 @@ export class IndexedDbBackend implements OfflineBackend {
       });
     const reader: BackendReader = {
       get misses() {
-        return needs.length;
+        return needs.size;
       },
       scan: (table, index, lo, hi, asc, limit) =>
         lookup(`s\u0000${table}\u0000${index}\u0000${hex(lo)}\u0000${hex(hi)}\u0000${asc}\u0000${limit}`, tableStore(table), (tx) => {
@@ -265,12 +265,12 @@ export class IndexedDbBackend implements OfflineBackend {
         return jsSearch(scanAll(table), spec, arg as (q: unknown) => unknown);
       },
       fetch: async () => {
-        const batch = needs;
-        needs = [];
+        const batch = [...needs];
+        needs = new Map();
         if (!batch.length) return;
-        const tx = this.conn.transaction([...new Set(batch.map((n) => n.store))]);
-        const results = await Promise.all(batch.map((n) => n.run(tx)));
-        batch.forEach((n, i) => cache.set(n.k, results[i]));
+        const tx = this.conn.transaction([...new Set(batch.map(([, n]) => n.store))]);
+        const results = await Promise.all(batch.map(([, n]) => n.run(tx)));
+        batch.forEach(([k], i) => cache.set(k, results[i]));
       },
     };
     return reader;

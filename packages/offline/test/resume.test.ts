@@ -77,8 +77,8 @@ describe("cached values belong to their owner", () => {
     // A caller that does not say (an older client) over an owned record: still nobody's, not public.
     await store.applyPatch({ ...base, args: {}, argsJson: "{}", value: 2, version: 9 });
     expect(await store.runQueryLocally({ ...req(null), args: {}, argsJson: "{}" })).toBeUndefined();
-    // Written before owners were recorded (an older store): shown as before, never resumed; a log entry without an
-    // owner keeps the record's.
+    // Written before owners were recorded (an older store), and nobody is known to have been signed in: shown to who is
+    // not either, never resumed; a log entry without an owner keeps the record's.
     const mb = new MemoryBackend(schema);
     const mem = memoryStorage({ schema, queries: {}, backend: mb });
     await mem.load();
@@ -90,7 +90,9 @@ describe("cached values belong to their owner", () => {
     }
     const again = memoryStorage({ schema, queries: {}, backend: mb });
     await again.load();
-    expect(await again.runQueryLocally({ ...req({ subject: "bob" }), args: { channel: "l" }, argsJson: stableStringify({ channel: "l" }) })).toEqual({ value: 5, source: "cache" });
+    const older = { args: { channel: "l" }, argsJson: stableStringify({ channel: "l" }) };
+    expect(await again.runQueryLocally({ ...req(null), ...older })).toEqual({ value: 5, source: "cache" });
+    expect(await again.runQueryLocally({ ...req({ subject: "bob" }), ...older })).toBeUndefined();
     await again.close();
   });
 });

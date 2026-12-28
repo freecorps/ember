@@ -10,7 +10,7 @@ const whoami = unsafeRef<"query">("auth:whoami");
 const list = unsafeRef<"query">("messages:list");
 const send = unsafeRef<"mutation">("messages:send");
 /** A JWT the client can read; `bad`: refused by the server. */
-const jwt = (sub: string, exp = 4_000_000_000, verdict: "good" | "bad" = "good", more: { iat?: number; jti?: number } = {}) => `x.${btoa(JSON.stringify({ sub, exp, ...more }))}.${verdict}`;
+const jwt = (sub: string, exp = 4_000_000_000, verdict: "good" | "bad" = "good", more: { iat?: number; jti?: number; org?: string } = {}) => `x.${btoa(JSON.stringify({ sub, exp, ...more }))}.${verdict}`;
 
 let shard: string;
 let clients: EmberClient[] = [];
@@ -95,6 +95,77 @@ it.each([["bob", "bob"], [null, null]])("a source that goes from ana to %s with 
   if (to) {
     await x.c.mutation(send, say);
     expect(await authors()).toEqual(["bob"]);
+  }
+});
+
+it.each(["a member already", "a member later"])("a query refused until ana signs in (%s): what she gets is kept as hers, and nobody signed out sees it", async (when) => {
+  const [put, join] = [unsafeRef<"mutation">("shared:put"), unsafeRef<"mutation">("shared:join")];
+  const gated = unsafeRef<"query">("shared:gated");
+  const cache = memorySnapshotCache();
+  const set = vi.spyOn(cache, "set");
+  const admin = make(() => jwt("admin")).c;
+  await admin.mutation(put, { room: "r", body: "for members" });
+  if (when === "a member already") await admin.mutation(join, { room: "r", user: "ana" });
+  const open = (source: () => string | null) => {
+    const { c } = make(source, { snapshotCache: cache });
+    const seen: unknown[] = [];
+    c.subscribe(gated, { room: "r" }, {}, (s: QuerySnapshot<unknown>) => void seen.push(s.status === "success" ? (s.value as Array<{ body: string }>).map((n) => n.body) : s.status));
+    return { c, seen };
+  };
+  const a = open(() => null);
+  await expect.poll(() => a.seen.at(-1)).toBe("error");
+  a.c.setAuth(() => jwt("ana"));
+  if (when === "a member later") {
+    // (Refused as herself too, and then let in by a commit.)
+    await expect.poll(() => SelfWebSocket.log.some((l) => l.sent.flat().some((m) => m.t === "auth"))).toBe(true);
+    await a.c.query(whoami, {});
+    await admin.mutation(join, { room: "r", user: "ana" });
+  }
+  await expect.poll(() => a.seen.at(-1)).toEqual(["for members"]);
+  a.c.close();
+  expect(set.mock.calls.map(([id]) => id.includes("ana"))).not.toContain(false);
+  // (By a `patch` alone it has nothing to resume with: not kept.)
+  expect(set.mock.calls.length > 0).toBe(when === "a member already");
+  const next = open(() => null);
+  await expect.poll(() => next.seen.at(-1)).toBe("error");
+  expect(next.seen.filter((x) => Array.isArray(x))).toEqual([]);
+});
+
+it.each([
+  ["signed out, a session token, signed out", null, "good:carl", "carl", "nobody"],
+  ["one person: an org, another org, back", jwt("ana", undefined, undefined, { org: "one" }), jwt("ana", undefined, undefined, { org: "two" }), "ana in two", "ana in one"],
+])("a query refused them and then let them in (%s): the shard does not confirm theirs for whoever comes next", async (_, before, then, them, next) => {
+  const page = unsafeRef<"query">("whose:page");
+  for (const cached of [false, true]) {
+    for (const drop of [false, true]) {
+      SelfWebSocket.log = [];
+      const at = { shard: `org:whose-${crypto.randomUUID()}` };
+      const options = cached ? { snapshotCache: memorySnapshotCache() } : {};
+      let token = before;
+      const open = () => {
+        const x = make(() => token, options);
+        const seen: string[] = [];
+        x.c.subscribe(page, { closed: [them] }, at, (s: QuerySnapshot<unknown>) => void seen.push(s.status === "success" ? `${s.source ?? "server"}: ${s.value}` : s.status));
+        // (Another query, by which the client hears whom the socket runs as.)
+        x.c.subscribe(whoami, {}, at, () => {});
+        return { ...x, seen };
+      };
+      const x = open();
+      await expect.poll(() => x.seen.at(-1)).toBe(`server: ${next}'s page`);
+      token = then;
+      await (x.c as unknown as { reauthAll(): Promise<void> }).reauthAll();
+      await expect.poll(() => x.seen.at(-1)).toBe("error");
+      await make(() => jwt("admin")).c.mutation(unsafeRef<"mutation">("shared:put"), { room: them, body: "come in" }, at);
+      await expect.poll(() => x.seen.at(-1)).toBe(`server: ${them}'s page`);
+      token = before;
+      if (drop) SelfWebSocket.log[0]!.drop();
+      else await (x.c as unknown as { reauthAll(): Promise<void> }).reauthAll();
+      await expect.poll(() => x.seen.at(-1)).toBe(`server: ${next}'s page`);
+      x.c.close();
+      const y = open();
+      await expect.poll(() => y.seen.at(-1)).toBe(`server: ${next}'s page`);
+      expect(y.seen.filter((s) => s.startsWith("server"))).toEqual([`server: ${next}'s page`]);
+    }
   }
 });
 

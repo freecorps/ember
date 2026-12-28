@@ -346,6 +346,7 @@ export interface LocalQueryRequest {
   fn: string;
   args: Record<string, unknown>;
   argsJson: string;
+  /** Who asks (null: signed out, or a token that does not say). What was stored for another user is not for this one. */
   identity: LocalIdentity | null;
 }
 
@@ -395,7 +396,10 @@ export interface StorageAdapter {
    * watches until the server's first value arrives, then unwatches (the server value wins).
    */
   watchQueryLocally?(request: LocalQueryRequest, onResult: (result: LocalQueryResult | undefined) => void, onError?: (e: Error) => void): () => void;
-  /** Remember who local queries run as (null on sign-out). */
+  /**
+   * Remember who local queries run as (null on sign-out, told at every `setAuth(undefined)`: with nobody remembered, what
+   * was stored without an owner is to go).
+   */
   setIdentity?(identity: LocalIdentity | null): Promise<void> | void;
   readonly sync?: readonly SyncSpec[];
   /** Wait for queued writes. */
