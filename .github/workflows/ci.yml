@@ -40,6 +40,9 @@ env:
   # and signature is computed at its real cost (packages/auth and packages/e2ee, test/node).
   EMBER_WALK_FULL: ${{ contains(fromJSON('["nightly", "release"]'), github.workflow) && '1' || '' }}
   EMBER_TESTS_FULL: ${{ contains(fromJSON('["nightly", "release"]'), github.workflow) && '1' || '' }}
+  # At night the runtime's tests keep their databases on the runner's disk, two files at a time: a slow disk shows faults that memory
+  # hides (packages/runtime/vitest.config.ts).
+  EMBER_TESTS_ON_DISK: ${{ github.workflow == 'nightly' && '1' || '' }}
 
 jobs:
   # Sparse checkout + plain Node (~3s): skips unaffected jobs on PRs, fails open on main / releases / root changes.
