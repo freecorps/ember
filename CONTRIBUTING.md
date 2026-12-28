@@ -19,6 +19,7 @@ Everything runs directly from TypeScript sources via the `@freecorps/ember-sourc
 bun install
 bun run check          # typecheck + lint:any + knip + scripts tests + all package tests
 bun run check:changed  # run checks only for changed workspaces
+#                        both leave out what already passed here with the same files; --fresh runs it all
 ```
 
 Before changing packaging or adding a new package entry point, also run:
