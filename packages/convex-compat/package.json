@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-convex-compat",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "description": "Convex's client names (convex/react, convex/browser, convex/server, convex/values, @convex-dev/react-query, @convex-dev/better-auth) over Ember, for apps on their way from Convex.",
   "keywords": [
     "ember",
