@@ -22,6 +22,8 @@ bun run check:changed  # run checks only for changed workspaces
 #                        both leave out what already passed here with the same files; --fresh runs it all
 ```
 
+While you work, run the test files of what you change (`bunx vitest run test/<file>.test.ts` in the package) and `bun run typecheck`. CI runs every suite that a pull request reaches, so a full `bun run check` before each commit is not needed.
+
 Before changing packaging or adding a new package entry point, also run:
 
 ```sh
