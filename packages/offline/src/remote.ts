@@ -3,10 +3,10 @@
 // `postMessage` + `message` events (Worker, worker global scope, MessagePort, BroadcastChannel); values cross by
 // structured clone (bigint and Uint8Array included).
 //
-//   → { ember: "offline/1", k: "req", id, from, to, op, a, r? }      a call (to: the serving address; r: see below)
+//   → { ember: "offline/1", k: "req", id, from, to, op, a, r?, l? }  a call (to: the serving address; r, l: see below)
 //   ← { ember: "offline/1", k: "res", id, to, ok, v | e }            its answer (to: the caller)
 //   ← { ember: "offline/1", k: "watch", to, wid, r | e }             a watched local result (watchQueryLocally)
-//   ← { ember: "offline/1", k: "leader", from, f? }                  a new server took over: resend in-flight calls
+//   ← { ember: "offline/1", k: "leader", from, f?, l? }              a new server took over: resend in-flight calls
 //   → { ember: "offline/1", k: "bye", from }                         the caller is gone: drop its watches
 //   ← { ember: "offline/1", k: "saved", p, d }                       records the server's storage made durable / dropped
 //   ↔ { ember: "offline/1", k: "batch", m: [msg, ...] }              several of the above, in order (feature "batch")
@@ -24,6 +24,16 @@
 // caller's order holds across that retry: after a refused diff the server holds every later call of that caller
 // until the whole value comes back (`r`: the id of the refused call), runs it, then the held ones in order — so an
 // unawaited `clear()` sent after the diff never runs before the value it followed.
+//
+// Whom a call is for: calls and a new leader's announcement may cross, and a new leader may also find calls in its line
+// that the one before has answered. So every server has a name (`l`, in `load`'s answer and in its announcement), a call
+// says which one its caller knows, and a server leaves alone what is for another one: the caller sends again, in order, all
+// that has no answer when it hears of the new one. (Run here too, a call would run twice; and a diff refused here would be
+// one that nobody sends again, with all the later calls of that caller held behind it.) A caller that has not heard of any
+// name sends none: that call runs, and if it is a diff that is refused, the first call with this server's name ends the
+// wait. That is a caller whose last server was of an older version, or one back from a page cache. A caller of an older
+// version never sends a name, and a server of an older version reads none: between those a changed value that crosses the
+// announcement leaves the caller's later calls without an answer until the next announcement, as before.
 //
 // Batches (feature "batch"): what one side posts in the same task goes as one message (a microtask later), so a server
 // frame that changes 20 queries crosses the boundary once each way instead of 20 times. A caller sends its calls in
@@ -96,15 +106,15 @@ type Op =
 
 const TAG = "offline/1";
 type ErrJson = { name: string; message: string; code?: string };
-/** `b: 1`: the caller takes batches (and watch diffs when it asks for them). */
-type Req = { ember: typeof TAG; k: "req"; id: number; from: string; to: string; op: Op; a: unknown[]; r?: number; b?: 1 };
+/** `b: 1`: the caller takes batches (and watch diffs when it asks for them). `l`: the server it is for, when the caller knows one. */
+type Req = { ember: typeof TAG; k: "req"; id: number; from: string; to: string; op: Op; a: unknown[]; r?: number; b?: 1; l?: string };
 type Res = { ember: typeof TAG; k: "res"; id: number; to: string; ok: boolean; v?: unknown; e?: ErrJson };
 /** `d`: a diff against the last value sent for this watch (`r` then has no value); `g`: the establishment it is for. */
 type WatchMsg = { ember: typeof TAG; k: "watch"; to: string; wid: number; r?: LocalQueryResult | Omit<LocalQueryResult, "value"> | null; e?: ErrJson; d?: RowDiff | ValueDiff; g?: number };
 type Batch = { ember: typeof TAG; k: "batch"; m: Msg[] };
 /** What a caller asks of a watch (third argument of `watch`). */
 type WatchOpts = { g?: number; diff?: boolean };
-type Leader = { ember: typeof TAG; k: "leader"; from: string; f?: string[] };
+type Leader = { ember: typeof TAG; k: "leader"; from: string; f?: string[]; l?: string };
 type Bye = { ember: typeof TAG; k: "bye"; from: string };
 type Saved = { ember: typeof TAG; k: "saved"; p: SavedNotice["put"]; d: string[] };
 type Msg = Req | Res | WatchMsg | Leader | Bye | Saved | Batch;
@@ -192,6 +202,8 @@ export interface Served {
 /** Serves an adapter on an endpoint: answers calls addressed to it, streams watched results. */
 export function serveStorage(storage: ServableStorage, endpoint: Endpoint, options: ServeOptions = {}): Served {
   const address = options.address ?? "*";
+  /** This server, and no other one of the same tab before or after it. */
+  const name = Math.random().toString(36).slice(2, 10);
   // Once stopped (a leader leaving), calls still running here are not answered: their callers resend them to the
   // next server (every op is idempotent), instead of settling with an error this server got while closing.
   let stopped = false;
@@ -258,15 +270,19 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
     if (!w) watches.set(peer, (w = new Map()));
     return w;
   };
-  /** peer → the diff refused for lack of a base, and the calls that came after it (held until its retry). */
-  const blocked = new Map<string, { failed: number; held: Req[] }>();
-  const dropPeer = (peer: string) => {
+  /** peer → the diff refused for lack of a base (`named`: sent to this server by name), and the calls that came after it (held until its retry). */
+  const blocked = new Map<string, { failed: number; held: Req[]; named: boolean }>();
+  /** Forgets what a caller sent: its watches, its bases, and the calls held behind a refused diff. */
+  const startOver = (peer: string) => {
     for (const off of watches.get(peer)?.values() ?? []) off();
-    batchPeers.delete(peer);
     watches.delete(peer);
     bases.delete(peer);
-    peers.delete(peer);
     blocked.delete(peer);
+  };
+  const dropPeer = (peer: string) => {
+    startOver(peer);
+    batchPeers.delete(peer);
+    peers.delete(peer);
   };
   const listener = (ev: { data: unknown }) => {
     const m = ev.data;
@@ -277,11 +293,15 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
     }
     if (m.k === "bye") return dropPeer(m.from);
     if (m.k !== "req" || (address !== "*" && m.to !== address)) return;
+    // For the server before (or a later one): sent again, or answered there.
+    if (m.l !== undefined && m.l !== name) return;
     if (m.b === 1) batchPeers.add(m.from);
     if (!peers.has(m.from)) {
       peers.add(m.from);
       options.onPeer?.(m.from);
     }
+    // Refused before its caller had heard of this server, so no retry comes: all of it is being sent again, from here on.
+    if (m.l !== undefined && blocked.get(m.from)?.named === false) startOver(m.from);
     const b = blocked.get(m.from);
     if (!b) return handle(m);
     // After a refused diff: nothing of that caller runs before the whole value it is resending.
@@ -351,7 +371,7 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
       try {
         u = updateOf(m.from, m.op, m.a);
       } catch (e) {
-        if ((e as { code?: unknown }).code === NO_BASE) blocked.set(m.from, { failed: m.id, held: [] });
+        if ((e as { code?: unknown }).code === NO_BASE) blocked.set(m.from, { failed: m.id, held: [], named: m.l !== undefined });
         return post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: toErr(e) });
       }
       invoke(storage, "applyPatch", [u]).then(
@@ -361,13 +381,13 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
       return;
     }
     invoke(storage, m.op, m.a).then(
-      (v) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: true, v }),
+      (v) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: true, v: m.op === "load" ? { ...(v as object), server: name } : v }),
       (e) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: toErr(e) }),
     );
   };
   endpoint.addEventListener("message", listener);
   return {
-    announce: (from) => post({ ember: TAG, k: "leader", from, f: FEATURES }),
+    announce: (from) => post({ ember: TAG, k: "leader", from, f: FEATURES, l: name }),
     dropPeer,
     stop() {
       if (stopped) return;
@@ -422,6 +442,8 @@ export class RemoteStorage implements StorageAdapter {
   private readonly to: string;
   private readonly onLeader: ((from: string) => void) | undefined;
   private closed = false;
+  /** The current server's name, once it gave it. */
+  private server: string | undefined;
   /** The current server takes `applyDiff` (feature "diff"). */
   private diffs = false;
   /** The current server takes batches (feature "batch"): calls posted in one task go as one message. */
@@ -466,11 +488,12 @@ export class RemoteStorage implements StorageAdapter {
   }
 
   async load(): Promise<{ identity?: LocalIdentity | null }> {
-    const r = (await this.call("load")) as { identity?: LocalIdentity | null; sync?: SyncSpec[]; features?: unknown };
+    const r = (await this.call("load")) as { identity?: LocalIdentity | null; sync?: SyncSpec[]; features?: unknown; server?: unknown };
     this.syncSpecs = r.sync ?? [];
     if (!this.local) {
       this.diffs = Array.isArray(r.features) && r.features.includes("diff");
       this.batching = Array.isArray(r.features) && r.features.includes("batch");
+      this.server = typeof r.server === "string" ? r.server : undefined;
     }
     return { identity: r.identity ?? null };
   }
@@ -587,6 +610,8 @@ export class RemoteStorage implements StorageAdapter {
     this.local = local;
     this.savedRecs.clear();
     this.unavailable = null;
+    // Whoever serves by now may have said so while this page was away.
+    this.server = undefined;
     this.resend();
   }
 
@@ -646,7 +671,7 @@ export class RemoteStorage implements StorageAdapter {
     if (op === "applyPatch") [op, a] = this.wireUpdate(c);
     const retry = c.retryOf;
     c.retryOf = undefined;
-    this.send({ ember: TAG, k: "req", id, from: this.id, to: this.to, op, a, b: 1, ...(retry !== undefined ? { r: retry } : {}) } satisfies Req);
+    this.send({ ember: TAG, k: "req", id, from: this.id, to: this.to, op, a, b: 1, ...(this.server !== undefined ? { l: this.server } : {}), ...(retry !== undefined ? { r: retry } : {}) } satisfies Req);
   }
 
   /** Posts a call: with a server that takes batches, what is posted in one task goes together a microtask later. */
@@ -742,6 +767,7 @@ export class RemoteStorage implements StorageAdapter {
       this.unavailable = null;
       this.diffs = Array.isArray(m.f) && m.f.includes("diff");
       this.batching = Array.isArray(m.f) && m.f.includes("batch");
+      this.server = typeof m.l === "string" ? m.l : undefined;
       this.resend();
       // What the previous server said it held stays true of the storage, but the new one says it from now on.
       this.savedRecs.clear();
