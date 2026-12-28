@@ -14,7 +14,7 @@ import { runClientMigration, type ClientMigrationOptions, type E2eeMigrationStat
 import { collectSigchainPages, signLink, verifyOrgSigchain, verifyUserSigchain, type SigchainPage } from "../../src/sigchain.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
 import { makeUser, signer } from "../chains.ts";
-import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+import { migrationWorld, nextMicro, ORG, type MigrationWorld } from "./migration-app.ts";
 
 type Note = { _id: string; _e2ee?: E2eeEnvelope };
 const kt = (): (() => Promise<KtResult>) => async () => ({ ktStatus: "verified", entry: { chainGen: 1, latestSeq: 1 << 20 }, timestamp: Date.now() }) as unknown as KtResult;
@@ -50,7 +50,7 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
 
 async function memberDoc(w: MigrationWorld, fields: Record<string, unknown> = { title: "t", body: "b" }) {
   const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
-  const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+  const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "notes", docId: id };
   const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields });
   await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);
