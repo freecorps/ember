@@ -14,7 +14,7 @@
 
 ## The tests
 
-The unit tests run in Node and in workerd (`vitest.workerd.config.ts`, no Worker). In Node the signature library answers each public key and signature check once per input (`test/node/noble-once/`, a Vitest plugin of that config alone; none with `EMBER_TESTS_FULL=1`); in workerd it is the library itself. `vitest.app.config.ts` runs an app on real Shard and Auth objects, with a server that edits its own SQLite (`test/workerd/attacks.test.ts`; the shared org is `test/workerd/world.ts`). `vitest.migrations.config.ts` runs the data migrations (`test/workerd-migrations/`). `vitest.browser.config.ts` runs real Chromium, skipped without one unless `EMBER_REQUIRE_BROWSER=1`, as in CI. Official vectors are in `test/vectors/`, adversarial cases in `test/hardening.test.ts`.
+The unit tests run in Node and in workerd (`vitest.workerd.config.ts`, no Worker). In Node the signature library answers each public key and signature check once per input, and Node makes the Ed25519 signatures (`test/node/noble-once/`, a Vitest plugin of that config alone; none with `EMBER_TESTS_FULL=1`); in workerd it is the library itself. `vitest.app.config.ts` runs an app on real Shard and Auth objects, with a server that edits its own SQLite (`test/workerd/attacks.test.ts`; the shared org is `test/workerd/world.ts`). `vitest.migrations.config.ts` runs the data migrations (`test/workerd-migrations/`). `vitest.browser.config.ts` runs real Chromium, skipped without one unless `EMBER_REQUIRE_BROWSER=1`, as in CI. Official vectors are in `test/vectors/`, adversarial cases in `test/hardening.test.ts`.
 
 ## The core
 

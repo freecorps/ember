@@ -21,7 +21,9 @@ function collect<T>() {
   return { seen, cb: (s: QuerySnapshot<T>) => seen.push(s), last: () => seen[seen.length - 1] };
 }
 
-describe.skipIf(!hasBC)("e2eeMultiTab", () => {
+// Side by side: each test has tabs, a server and a channel name of its own, and those that show that nobody answers wait
+// out the request's 2 s.
+describe.skipIf(!hasBC)("e2eeMultiTab", { concurrent: true }, () => {
   it("shares the unlock with a tab of the same identity, never another; lock and sign-out lock every tab", async () => {
     const name = `t${Math.random()}`;
     const w = world();
@@ -205,74 +207,74 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
  * SF2 (security re-check): lock ids instead of a Lamport clock, over a hand-scheduled channel where every message
  * waits in a queue until the test delivers it (any order: BroadcastChannel's ordering is not relied on).
  */
-describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
-  type Ev = { data: unknown };
-  function hub() {
-    const chans: Chan[] = [];
-    const queue: { to: Chan; from: Chan; data: unknown; t: string }[] = [];
-    class Chan {
-      ls = new Set<(e: Ev) => void>();
-      constructor(_name: string) {
-        chans.push(this);
-      }
-      postMessage(m: unknown) {
-        for (const c of chans) if (c !== this) queue.push({ to: c, from: this, data: structuredClone(m), t: (m as { t: string }).t });
-      }
-      addEventListener(_t: "message", l: (e: Ev) => void) {
-        this.ls.add(l);
-      }
-      removeEventListener(_t: "message", l: (e: Ev) => void) {
-        this.ls.delete(l);
-      }
-      close() {
-        const i = chans.indexOf(this);
-        if (i >= 0) chans.splice(i, 1);
-      }
+type Ev = { data: unknown };
+function hub() {
+  const chans: Chan[] = [];
+  const queue: { to: Chan; from: Chan; data: unknown; t: string }[] = [];
+  class Chan {
+    ls = new Set<(e: Ev) => void>();
+    constructor(_name: string) {
+      chans.push(this);
     }
-    const deliver = (pred: (q: (typeof queue)[number]) => boolean) => {
-      const i = queue.findIndex(pred);
-      if (i < 0) throw new Error(`no such message: ${JSON.stringify(queue.map((q) => [chans.indexOf(q.from), chans.indexOf(q.to), q.t]))}`);
-      const [q] = queue.splice(i, 1);
-      for (const l of q!.to.ls) l({ data: q!.data });
-    };
-    /**
-     * Delivers everything left until `done()` holds with the queue empty for a few turns in a row (the HPKE seal and
-     * open are asynchronous: an answer may still be on its way after one empty turn). Fails at the deadline.
-     */
-    const drain = async (done: () => boolean = () => true, ms = 3000) => {
-      const end = Date.now() + ms;
-      for (let quiet = 0; quiet < 4; ) {
-        if (Date.now() > end) throw new Error(`drain: the expected state was not reached in ${ms} ms (queue: ${JSON.stringify(queue.map((q) => [chans.indexOf(q.from), chans.indexOf(q.to), q.t]))})`);
-        while (queue.length) deliver(() => true);
-        await tick(5);
-        quiet = !queue.length && done() ? quiet + 1 : 0;
-      }
-    };
-    return { Chan, queue, deliver, drain, chans };
+    postMessage(m: unknown) {
+      for (const c of chans) if (c !== this) queue.push({ to: c, from: this, data: structuredClone(m), t: (m as { t: string }).t });
+    }
+    addEventListener(_t: "message", l: (e: Ev) => void) {
+      this.ls.add(l);
+    }
+    removeEventListener(_t: "message", l: (e: Ev) => void) {
+      this.ls.delete(l);
+    }
+    close() {
+      const i = chans.indexOf(this);
+      if (i >= 0) chans.splice(i, 1);
+    }
   }
-  function tabs() {
-    const w = world();
-    const h = hub();
-    const all: { e2ee: E2eeClient; mt: E2eeMultiTab; ch: InstanceType<typeof h.Chan> }[] = [];
-    const mk = (unlocked: boolean, autoUnlock = false) => {
-      const e2ee = e2eeClient({ manifest });
-      if (unlocked) {
-        w.fill(e2ee.keyring);
-        e2ee.unlock({ userId: "ana", org: w.verify() });
-      }
-      const before = h.chans.length;
-      const mt = e2eeMultiTab(e2ee, { name: "x", identity: () => ({ userId: "ana", org: w.verify() }), autoUnlock, timeoutMs: 2000, BroadcastChannel: h.Chan as never });
-      const t = { e2ee, mt, ch: h.chans[before]! };
-      all.push(t);
-      return t;
-    };
-    const unlock = (t: { e2ee: E2eeClient }) => {
-      w.fill(t.e2ee.keyring);
-      t.e2ee.unlock({ userId: "ana", org: w.verify() });
-    };
-    return { h, mk, unlock, close: () => all.forEach((t) => t.mt.close()) };
-  }
+  const deliver = (pred: (q: (typeof queue)[number]) => boolean) => {
+    const i = queue.findIndex(pred);
+    if (i < 0) throw new Error(`no such message: ${JSON.stringify(queue.map((q) => [chans.indexOf(q.from), chans.indexOf(q.to), q.t]))}`);
+    const [q] = queue.splice(i, 1);
+    for (const l of q!.to.ls) l({ data: q!.data });
+  };
+  /**
+   * Delivers everything left until `done()` holds with the queue empty for a few turns in a row (the HPKE seal and
+   * open are asynchronous: an answer may still be on its way after one empty turn). Fails at the deadline.
+   */
+  const drain = async (done: () => boolean = () => true, ms = 3000) => {
+    const end = Date.now() + ms;
+    for (let quiet = 0; quiet < 4; ) {
+      if (Date.now() > end) throw new Error(`drain: the expected state was not reached in ${ms} ms (queue: ${JSON.stringify(queue.map((q) => [chans.indexOf(q.from), chans.indexOf(q.to), q.t]))})`);
+      while (queue.length) deliver(() => true);
+      await tick(5);
+      quiet = !queue.length && done() ? quiet + 1 : 0;
+    }
+  };
+  return { Chan, queue, deliver, drain, chans };
+}
+function tabs() {
+  const w = world();
+  const h = hub();
+  const all: { e2ee: E2eeClient; mt: E2eeMultiTab; ch: InstanceType<typeof h.Chan> }[] = [];
+  const mk = (unlocked: boolean, autoUnlock = false) => {
+    const e2ee = e2eeClient({ manifest });
+    if (unlocked) {
+      w.fill(e2ee.keyring);
+      e2ee.unlock({ userId: "ana", org: w.verify() });
+    }
+    const before = h.chans.length;
+    const mt = e2eeMultiTab(e2ee, { name: "x", identity: () => ({ userId: "ana", org: w.verify() }), autoUnlock, timeoutMs: 2000, BroadcastChannel: h.Chan as never });
+    const t = { e2ee, mt, ch: h.chans[before]! };
+    all.push(t);
+    return t;
+  };
+  const unlock = (t: { e2ee: E2eeClient }) => {
+    w.fill(t.e2ee.keyring);
+    t.e2ee.unlock({ userId: "ana", org: w.verify() });
+  };
+  return { h, mk, unlock, close: () => all.forEach((t) => t.mt.close()) };
+}
 
+describe("e2eeMultiTab under out-of-order delivery (SF2)", { concurrent: true }, () => {
   it("a reply to a new tab's hello reaching a tab before the lock it names locks that tab: the asker gets nothing", async () => {
     const { h, mk, close } = tabs();
     const A = mk(true);
@@ -444,7 +446,10 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
     expect(B.e2ee.keyring.size).toBe(0);
     close();
   });
+});
 
+// Not concurrent, and in a `describe` of its own so that no concurrent test runs beside it: it listens to the whole process.
+describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
   it("a malformed want (an all-zero X25519 key) is dropped, never an unhandled rejection (P-SF2b)", async () => {
     const { h, mk, close } = tabs();
     const A = mk(true);

@@ -261,6 +261,7 @@ describe("the testShards flag", () => {
     expect(shardLayoutOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2 }, refreshNow: clock }))).toBeNull();
     expect(refreshKnobsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX }))).toEqual({});
     expect(refreshKnobsOf({ project: "acme" })).toEqual({});
+    expect(refreshKnobsOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, coloMs: 4 } }))).toEqual({ waits: { tierMs: 1, coldMs: 2, coloMs: 4 } });
     // One read of the flag gives both (what `emberAuth` and `emberAuthLazy` construct from).
     expect(testShardsOf(withTestShards({}, { shards: 4, placeKey: KEY_HEX, refreshWaits: { tierMs: 1, coldMs: 2 }, refreshNow: clock }))).toEqual({ layout: { n: 4, placeKey: KEY_HEX }, refreshKnobs: { waits: { tierMs: 1, coldMs: 2 }, now: clock } });
     expect(testShardsOf({ project: "acme" })).toEqual({ layout: null, refreshKnobs: {} });
@@ -276,6 +277,7 @@ describe("the testShards flag", () => {
       expect(() => refreshKnobsOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
       expect(() => shardLayoutOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, stuckMs } }))).toThrow(/refreshWaits/);
     }
+    expect(() => refreshKnobsOf(withTestShards({}, { shards: 1, refreshWaits: { tierMs: 1, coldMs: 2, coloMs: 0.5 } }))).toThrow(/refreshWaits/);
     expect(() => refreshKnobsOf(withTestShards({}, { shards: 1, refreshNow: 42 as unknown as () => number }))).toThrow(/refreshNow/);
   });
 

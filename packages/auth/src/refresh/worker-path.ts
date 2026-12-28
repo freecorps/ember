@@ -104,6 +104,8 @@ export interface RefreshWaits {
    * Absent: 10 s (`STUCK_MS`), as in production.
    */
   stuckMs?: number;
+  /** Tests only: how long a call of the colo cache may take before it is skipped. Absent: 250 ms, as in production (`colo.ts`). */
+  coloMs?: number;
 }
 
 /** What an isolate knows of a session after a reset: `from`: a point after the write, once the DO has issued a grant since. */
@@ -441,7 +443,7 @@ export class RefreshPath {
     if (this.#coloIssuer !== issuer) {
       this.#coloIssuer = issuer;
       const cache = (this.#o.cache ?? defaultColoCache)();
-      this.#colo = cache ? new ColoTier(cache, { issuer, instance: `${this.#o.project}/${this.#o.instance ?? "auth"}` }) : null;
+      this.#colo = cache ? new ColoTier(cache, { issuer, instance: `${this.#o.project}/${this.#o.instance ?? "auth"}`, ...(this.#o.waits?.coloMs !== undefined ? { coloMs: this.#o.waits.coloMs } : {}) }) : null;
     }
     return this.#colo;
   }

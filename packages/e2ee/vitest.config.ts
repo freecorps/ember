@@ -6,7 +6,6 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 const E2EE_NODE_WEIGHTS: Record<string, number> = {
   "test/kt-round2.test.ts": 23.9,
   "test/node/kt-phase2.test.ts": 17.9,
-  "test/multitab.test.ts": 13.6,
   "test/node/offline-orgs.test.ts": 11.5,
   "test/node/review2.test.ts": 11.1,
   "test/pairing.test.ts": 10,
@@ -16,6 +15,7 @@ const E2EE_NODE_WEIGHTS: Record<string, number> = {
   "test/node/migrations.test.ts": 6.1,
   "test/node/kt-component.test.ts": 5.4,
   "test/node/migrations-recheck.test.ts": 5.2,
+  "test/multitab.test.ts": 4.3,
   "test/node/blobs-offline.test.ts": 4.2,
   "test/node/migrations-files.test.ts": 3.8,
   "test/kt-checkpoint.test.ts": 3.4,
@@ -32,7 +32,8 @@ const NOBLE_ONCE: Record<string, string> = {
   "@noble/post-quantum/ml-dsa.js": fileURLToPath(new URL("./test/node/noble-once/ml-dsa.ts", import.meta.url)),
 };
 /**
- * The signature library with its pure functions answered once per input (`test/node/noble-once/once.ts`).
+ * The signature library with its pure functions answered once per input (`test/node/noble-once/once.ts`), and its Ed25519
+ * signatures made by Node.
  * `EMBER_TESTS_FULL=1`: the package gets the library itself.
  */
 const nobleOnce: Plugin = {

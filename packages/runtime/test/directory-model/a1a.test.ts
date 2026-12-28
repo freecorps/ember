@@ -258,10 +258,53 @@ describe("the checker", () => {
       // A set over the labels is made of words of 32, and the first table over them has 64 places: the actors' labels, over
       // 30, start at each place of a word.
       for (let labels = 1; labels <= 40; labels++) expect(run(labels, labels + 1), `round ${round}, after ${labels} labels`).toEqual(alone);
-      // The first array of these sets has 65,536 places: it grows in the middle of the actors' states.
-      if (round < 5) expect(run(1, 65_536 - (alone.states >>> 1)), `round ${round}, after many states`).toEqual(alone);
+      // The first array of these sets has room for 65,536 states: it grows in the middle of the actors' states. With 130 labels
+      // before theirs, a set has 5 words there and up to 6 in the end, and there are more labels than 128, as in the largest
+      // jobs of the weekly runs.
+      if (round < 5) expect(run(130, 65_536 - (alone.states >>> 1)), `round ${round}, after many states`).toEqual(alone);
     }
     expect(skipped).toBeGreaterThan(8);
+  });
+
+  test("a reduction that skips too much fails the run, without the liveness pass too: random actors alike", () => {
+    // Four actors on one graph; a label names the actor and which of its steps it is. The canonical state puts the actors in
+    // order, so where the labels are not renamed with them, the reduction skips another actor's step.
+    const random = randomFrom(1);
+    const found = { lost: 0, whole: 0 };
+    for (let round = 0; round < 200; round++) {
+      const places = 5;
+      const edges = Array.from({ length: places }, () => Array.from({ length: random(3) }, () => random(places)));
+      const model = (renames: boolean): Model<number[]> => ({
+        name: "actors alike",
+        initial: () => [Array.from({ length: 4 }, (_, a) => (a * round) % places)],
+        steps: (s) => s.flatMap((from, a) => edges[from]!.map((to, i) => ({ label: `${a}.${i}`, actor: String(a), chans: [], kind: "progress" as const, next: s.with(a, to) }))),
+        canonical: (s) => {
+          const order = s.map((_, a) => a).sort((a, b) => s[b]! - s[a]! || a - b);
+          return { bytes: Uint8Array.from(order, (a) => s[a]!), rename: (l) => (renames ? l.replace(/^\d/, (a) => String(order.indexOf(Number(a)))) : l) };
+        },
+        decode: (b) => [...b],
+        show: (s) => s.join(","),
+        invariant: () => null,
+        goal: () => true,
+        vector: [["s", places ** 4]],
+      });
+      const states = (renames: boolean, por: boolean, liveness: boolean) => {
+        try {
+          return check(model(renames), { budget: 1_000, por, liveness }).states;
+        } catch (e) {
+          expect((e as Error).message).toMatch(/the reduction skipped .* a state not met before/);
+          return "threw";
+        }
+      };
+      const all = states(true, false, false);
+      expect(states(true, true, false), `round ${round}`).toBe(all);
+      // A run that ends has met every state.
+      const wrong = states(false, true, false);
+      if (wrong !== "threw") expect(wrong, `round ${round}`).toBe(all);
+      expect(states(false, true, true), `round ${round}`).toBe(wrong);
+      found[wrong === "threw" ? "lost" : "whole"]++;
+    }
+    for (const [kind, times] of Object.entries(found)) expect(times, kind).toBeGreaterThan(20);
   });
 
   test("a long livelock's trace reads each of its states once", () => {
