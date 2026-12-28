@@ -39,7 +39,7 @@ const serverHead = async (w: MigrationWorld): Promise<Head> => {
   return { chainGen: s.chainGen, seq: s.seq, hash: s.head };
 };
 
-async function memberDoc(w: MigrationWorld, epoch = 1, keyring = w.keyring(), at = Date.now() * 1000 + nextMicro()) {
+async function memberDoc(w: MigrationWorld, epoch = 1, keyring = w.keyring(), at = Date.now() * 1000) {
   const key = { wkm: "scope-aes-gcm" as const, scopeKey: keyring.scopeKey(w.ref(epoch))! };
   const id = makeIdMicros("notes", at + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "notes", docId: id };
