@@ -119,6 +119,43 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
     }
   });
 
+  it("a start that says that nobody is signed in is no trace of anybody", async () => {
+    // (What `setAuth(undefined)` does at the start of an app.) Nobody ever signed in; then ana alone, signed out before the update.
+    for (const [name, values, rows] of [
+      ["a visitor's", [stored("a", VISITOR, [p1]), stored("b", VISITOR, [p2])], [p1, p2]],
+      ["ana's", [stored("a", ownerKey(ana), [p1]), stored("b", ownerKey(ana), [p2])], [hers, p2]],
+    ] as const) {
+      const s = await (await older([...values], [...rows]))();
+      await s.setIdentity(null);
+      await read(s, "z", null);
+      expect([name, (await disk(s)).of]).toEqual([name, ["a", "b"]]);
+    }
+  });
+
+  it("a value that stays is shown, and resumed from only once the server has sent it again: its tag may be another one's", async () => {
+    const make = await older([stored("a", ownerKey(ana), [p1], { ik: "bob's tag" })], [p1], ana);
+    let s = await make();
+    const got = async () => {
+      const { value, ik, version } = (await s.runQueryLocally(request("a", ana)))!;
+      return [(value as Row[])[0]!.body, version, ik];
+    };
+    expect(await got()).toEqual(["public 1", undefined, undefined]);
+    await s.close();
+    // (Also at the next start, which has nothing to sweep.)
+    s = await make();
+    expect(await got()).toEqual(["public 1", undefined, undefined]);
+    await new Promise((r) => setTimeout(r, 2));
+    const made = watchCommits(s);
+    // The same value at the same version: written, for its tag. Once.
+    await s.applyPatch(update("a", [p1], ana));
+    expect([made.length, await got()]).toEqual([1, ["public 1", 1, "k"]]);
+    await s.applyPatch(update("a", [p1], ana));
+    expect(made.length).toBe(1);
+    await s.close();
+    s = await make();
+    expect(await got()).toEqual(["public 1", 1, "k"]);
+  });
+
   it("nothing is known of it: no fingerprint, a row that is not there, a value stored whole whose row moved", async () => {
     const values = [
       stored("a", VISITOR, [p1], { fp: undefined }),

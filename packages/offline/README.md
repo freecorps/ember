@@ -89,7 +89,8 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
 - The first start on a store of 0.12.2 or older looks through each shard once, when it is first used, and drops the values
   whose rows may have somebody else's content by now, and the pages seen signed out where somebody has signed in. On a
   device that one user uses, with a JWT, their own lists stay. On one that several use, some pages are missing offline, or
-  a registered query gives a shorter list there, until they are opened online again. Pending mutations are not touched.
+  a registered query gives a shorter list there, until they are opened online again. The first time a query is opened
+  online after the update, the server sends its whole value. Pending mutations are not touched.
 - An app that starts before its token source has answered, or without a network, runs local queries as the last user
   who was signed in and did not sign out. `setAuth(undefined)` is a sign-out: do not call it while your session is still
   loading, or a start without a network shows nothing.
