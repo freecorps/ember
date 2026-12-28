@@ -183,7 +183,10 @@ describe("patches over the bridge", () => {
     remote.close();
   });
 
-  it("a new leader gets whole values (also for calls in flight); a server without the base makes the caller resend whole", async () => {
+  it.each([
+    ["a new leader gets whole values (also for calls in flight); a server without the base makes the caller resend whole", true],
+    ["the same when the value crosses the new leader's announcement", false],
+  ])("%s", async (_, heard) => {
     const endpoint = bus();
     const first = recording();
     const s1 = serveStorage(first.s, endpoint(), { address: "leader" });
@@ -196,8 +199,9 @@ describe("patches over the bridge", () => {
     // The next leader announces itself: it never saw v1, so v2 cannot be a diff for it.
     const second = recording();
     const s2 = serveStorage(second.s, endpoint(), { address: "leader" });
+    const announced = new Promise<unknown>((r) => end.addEventListener("message", r));
     s2.announce("tab-2");
-    await new Promise((r) => setTimeout(r, 5));
+    if (heard) await announced;
     const v2 = [{ ...v1[0]!, body: "e" }, ...v1.slice(1)];
     await remote.applyPatch(update(v2, 2));
     expect(second.got.map((u) => u.value)).toEqual([v2]);

@@ -3,11 +3,11 @@
 // `postMessage` + `message` events (Worker, worker global scope, MessagePort, BroadcastChannel); values cross by
 // structured clone (bigint and Uint8Array included).
 //
-//   → { ember: "offline/1", k: "req", id, from, to, op, a, r? }      a call (to: the serving address; r: see below)
+//   → { ember: "offline/1", k: "req", id, from, to, op, a, r?, l? }  a call (to: the serving address; r, l: see below)
 //   ← { ember: "offline/1", k: "res", id, to, ok, v | e }            its answer (to: the caller)
 //   ← { ember: "offline/1", k: "watch", to, wid, r | e }             a watched local result (watchQueryLocally)
-//   ← { ember: "offline/1", k: "leader", from, f? }                  a new server took over: resend in-flight calls
-//   → { ember: "offline/1", k: "bye", from }                         the caller is gone: drop its watches
+//   ← { ember: "offline/1", k: "leader", from, f?, l? }              a new server took over: resend in-flight calls
+//   → { ember: "offline/1", k: "bye", from }                         the caller is gone, or sends all again: drop its watches
 //   ← { ember: "offline/1", k: "saved", p, d }                       records the server's storage made durable / dropped
 //   ↔ { ember: "offline/1", k: "batch", m: [msg, ...] }              several of the above, in order (feature "batch")
 //
@@ -24,6 +24,19 @@
 // caller's order holds across that retry: after a refused diff the server holds every later call of that caller
 // until the whole value comes back (`r`: the id of the refused call), runs it, then the held ones in order — so an
 // unawaited `clear()` sent after the diff never runs before the value it followed.
+//
+// Whom a call is for: calls and a new leader's announcement may cross, and a new leader may also find calls in its line
+// that the one before has answered. So every server has a name (`l`, in `load`'s answer and in its announcement), a call
+// says which one its caller knows (`""`: none), and a server refuses what is for another one, with its own name
+// (`ember_offline_server`). A caller that hears of a new server says `bye`, which drops what the server held for it, and
+// sends again, in order, all that has no answer: the refusals then name ids that it gave up. (Run here too, a call would run
+// twice, or after what undid it; and a diff refused here would be one that nobody sends again, with all the later calls of
+// that caller held behind it.) A caller that missed the announcement, or knows no server yet, still waits for the id: it
+// takes the name from the refusal and does the same. Without a name only what changes nothing runs (`load` first of all).
+// Refused more than four times with no answer in between, a caller says nothing of servers until the next one it hears of,
+// and a call that says nothing runs: two servers at once, which the leader's lock rules out, cannot send a caller to and
+// fro for ever. A caller of an older version says nothing either, nor `bye` before it sends again: a changed value of it that
+// crosses the announcement leaves its later calls without an answer until the next announcement, as before.
 //
 // Batches (feature "batch"): what one side posts in the same task goes as one message (a microtask later), so a server
 // frame that changes 20 queries crosses the boundary once each way instead of 20 times. A caller sends its calls in
@@ -96,15 +109,16 @@ type Op =
 
 const TAG = "offline/1";
 type ErrJson = { name: string; message: string; code?: string };
-/** `b: 1`: the caller takes batches (and watch diffs when it asks for them). */
-type Req = { ember: typeof TAG; k: "req"; id: number; from: string; to: string; op: Op; a: unknown[]; r?: number; b?: 1 };
-type Res = { ember: typeof TAG; k: "res"; id: number; to: string; ok: boolean; v?: unknown; e?: ErrJson };
+/** `b: 1`: the caller takes batches (and watch diffs when it asks for them). `l`: the server it is for (`""`: its caller knows none; absent: any). */
+type Req = { ember: typeof TAG; k: "req"; id: number; from: string; to: string; op: Op; a: unknown[]; r?: number; b?: 1; l?: string };
+/** `l`: the server that refused the call (`ember_offline_server`). */
+type Res = { ember: typeof TAG; k: "res"; id: number; to: string; ok: boolean; v?: unknown; e?: ErrJson; l?: string };
 /** `d`: a diff against the last value sent for this watch (`r` then has no value); `g`: the establishment it is for. */
 type WatchMsg = { ember: typeof TAG; k: "watch"; to: string; wid: number; r?: LocalQueryResult | Omit<LocalQueryResult, "value"> | null; e?: ErrJson; d?: RowDiff | ValueDiff; g?: number };
 type Batch = { ember: typeof TAG; k: "batch"; m: Msg[] };
 /** What a caller asks of a watch (third argument of `watch`). */
 type WatchOpts = { g?: number; diff?: boolean };
-type Leader = { ember: typeof TAG; k: "leader"; from: string; f?: string[] };
+type Leader = { ember: typeof TAG; k: "leader"; from: string; f?: string[]; l?: string };
 type Bye = { ember: typeof TAG; k: "bye"; from: string };
 type Saved = { ember: typeof TAG; k: "saved"; p: SavedNotice["put"]; d: string[] };
 type Msg = Req | Res | WatchMsg | Leader | Bye | Saved | Batch;
@@ -114,6 +128,12 @@ const FEATURES = ["diff", "batch"];
 const NONE: unique symbol = Symbol("none");
 /** The error a server answers to `applyDiff` when it does not hold the caller's base: resend the whole value. */
 const NO_BASE = "ember_offline_base";
+/** The error a server answers to a call that is for another one. */
+const OTHER_SERVER = "ember_offline_server";
+/** What a server runs for a caller that knows no server yet: it changes nothing, so it may run twice, or late. */
+const READS: ReadonlySet<Op> = new Set<Op>(["load", "getClientId", "loadPending", "hasPending", "runQueryLocally", "watch", "unwatch", "flush"]);
+/** Refused more often in a row, a caller says nothing of servers any more: its calls run at whoever reads them. */
+const MAX_MISDIRECTED = 4;
 /** Bases kept per caller (and per peer on the server): the queries patched most recently. */
 const MAX_BASES = 256;
 const MAX_SAVED = 4000;
@@ -192,6 +212,8 @@ export interface Served {
 /** Serves an adapter on an endpoint: answers calls addressed to it, streams watched results. */
 export function serveStorage(storage: ServableStorage, endpoint: Endpoint, options: ServeOptions = {}): Served {
   const address = options.address ?? "*";
+  /** This server, and no other one of the same tab before or after it. */
+  const name = Math.random().toString(36).slice(2, 10);
   // Once stopped (a leader leaving), calls still running here are not answered: their callers resend them to the
   // next server (every op is idempotent), instead of settling with an error this server got while closing.
   let stopped = false;
@@ -262,11 +284,11 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
   const blocked = new Map<string, { failed: number; held: Req[] }>();
   const dropPeer = (peer: string) => {
     for (const off of watches.get(peer)?.values() ?? []) off();
-    batchPeers.delete(peer);
     watches.delete(peer);
     bases.delete(peer);
-    peers.delete(peer);
     blocked.delete(peer);
+    batchPeers.delete(peer);
+    peers.delete(peer);
   };
   const listener = (ev: { data: unknown }) => {
     const m = ev.data;
@@ -277,6 +299,8 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
     }
     if (m.k === "bye") return dropPeer(m.from);
     if (m.k !== "req" || (address !== "*" && m.to !== address)) return;
+    if (m.l !== undefined && m.l !== name && (m.l || !READS.has(m.op)))
+      return post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: { name: "Error", message: "offline storage: a call for another server", code: OTHER_SERVER }, l: name });
     if (m.b === 1) batchPeers.add(m.from);
     if (!peers.has(m.from)) {
       peers.add(m.from);
@@ -361,13 +385,13 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
       return;
     }
     invoke(storage, m.op, m.a).then(
-      (v) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: true, v }),
+      (v) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: true, v: m.op === "load" ? { ...(v as object), server: name } : v }),
       (e) => post({ ember: TAG, k: "res", id: m.id, to: m.from, ok: false, e: toErr(e) }),
     );
   };
   endpoint.addEventListener("message", listener);
   return {
-    announce: (from) => post({ ember: TAG, k: "leader", from, f: FEATURES }),
+    announce: (from) => post({ ember: TAG, k: "leader", from, f: FEATURES, l: name }),
     dropPeer,
     stop() {
       if (stopped) return;
@@ -422,6 +446,10 @@ export class RemoteStorage implements StorageAdapter {
   private readonly to: string;
   private readonly onLeader: ((from: string) => void) | undefined;
   private closed = false;
+  /** The current server's name (`""`: not known; undefined: calls say nothing of it, see `onMessage`). */
+  private server: string | undefined = "";
+  /** How often in a row, with no answer in between, a call was refused as one for another server. */
+  private misdirected = 0;
   /** The current server takes `applyDiff` (feature "diff"). */
   private diffs = false;
   /** The current server takes batches (feature "batch"): calls posted in one task go as one message. */
@@ -466,11 +494,12 @@ export class RemoteStorage implements StorageAdapter {
   }
 
   async load(): Promise<{ identity?: LocalIdentity | null }> {
-    const r = (await this.call("load")) as { identity?: LocalIdentity | null; sync?: SyncSpec[]; features?: unknown };
+    const r = (await this.call("load")) as { identity?: LocalIdentity | null; sync?: SyncSpec[]; features?: unknown; server?: unknown };
     this.syncSpecs = r.sync ?? [];
     if (!this.local) {
       this.diffs = Array.isArray(r.features) && r.features.includes("diff");
       this.batching = Array.isArray(r.features) && r.features.includes("batch");
+      this.server = typeof r.server === "string" ? r.server : "";
     }
     return { identity: r.identity ?? null };
   }
@@ -646,7 +675,7 @@ export class RemoteStorage implements StorageAdapter {
     if (op === "applyPatch") [op, a] = this.wireUpdate(c);
     const retry = c.retryOf;
     c.retryOf = undefined;
-    this.send({ ember: TAG, k: "req", id, from: this.id, to: this.to, op, a, b: 1, ...(retry !== undefined ? { r: retry } : {}) } satisfies Req);
+    this.send({ ember: TAG, k: "req", id, from: this.id, to: this.to, op, a, b: 1, ...(this.server !== undefined ? { l: this.server } : {}), ...(retry !== undefined ? { r: retry } : {}) } satisfies Req);
   }
 
   /** Posts a call: with a server that takes batches, what is posted in one task goes together a microtask later. */
@@ -708,6 +737,8 @@ export class RemoteStorage implements StorageAdapter {
     this.outbox = [];
     // The new server holds none of the values sent to the old one: whole values again.
     this.bases.clear();
+    // It may be the same one, or have read some of these calls: what it holds for this caller comes again too.
+    if (!this.local) this.endpoint.postMessage({ ember: TAG, k: "bye", from: this.id } satisfies Bye);
     for (const [, c] of calls) {
       // (Un)watch calls addressed the old server: every live watch is established afresh below.
       if (c.op === "watch" || c.op === "unwatch") c.resolve(undefined);
@@ -742,6 +773,7 @@ export class RemoteStorage implements StorageAdapter {
       this.unavailable = null;
       this.diffs = Array.isArray(m.f) && m.f.includes("diff");
       this.batching = Array.isArray(m.f) && m.f.includes("batch");
+      this.server = typeof m.l === "string" ? m.l : "";
       this.resend();
       // What the previous server said it held stays true of the storage, but the new one says it from now on.
       this.savedRecs.clear();
@@ -751,6 +783,12 @@ export class RemoteStorage implements StorageAdapter {
     if (m.k === "res" && m.to === this.id) {
       const c = this.inflight.get(m.id);
       if (!c) return;
+      if (m.e?.code === OTHER_SERVER) {
+        // This caller knew of none, missed the announcement, or read it before an older one.
+        this.server = ++this.misdirected > MAX_MISDIRECTED ? undefined : (m.l ?? "");
+        return this.resend();
+      }
+      this.misdirected = 0;
       this.inflight.delete(m.id);
       if (m.ok) c.resolve(m.v);
       else if (c.diffed && (m.e?.code === NO_BASE || /unknown operation/.test(m.e?.message ?? ""))) {
