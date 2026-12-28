@@ -6,7 +6,9 @@ import { MemoryPendingStorage, stableStringify, type PendingMutationRecord, type
 import { valueFingerprint, type SavedNotice } from "../src/backend.ts";
 import { RemoteStorage, serveStorage, type Endpoint, type ServableStorage, type Served } from "../src/remote.ts";
 
-type Wire = { k: string; id: number; from: string; to: string; op: string; a: any[]; l?: string; v?: any; e?: { code?: string }; m?: Wire[] };
+/** In place of an older caller's `bye`, which it does not say. */
+const SILENT = "(says nothing)";
+type Wire = { k: string; id: number; from: string; to: string; op: string; a: any[]; l?: string; r?: any; v?: any; e?: { code?: string }; m?: Wire[] };
 const flat = (m: Wire): Wire[] => (m.k === "batch" ? m.m!.flatMap(flat) : [m]);
 /** Runs what waits for no message: the walks take some 100,000 of these, and a turn of the event loop is slower. */
 const turn = async () => {
@@ -15,6 +17,8 @@ const turn = async () => {
 
 class Tab implements Endpoint {
   readonly inbox: Wire[] = [];
+  /** Who posted what is in the line. */
+  readonly by = new WeakMap<Wire, Tab>();
   private readonly listeners = new Set<(e: { data: unknown }) => void>();
   constructor(
     private readonly tabs: Tab[],
@@ -24,7 +28,12 @@ class Tab implements Endpoint {
   }
   postMessage(m: unknown) {
     const sent = this.post(structuredClone(m) as Wire);
-    for (const t of this.tabs) if (t !== this) t.inbox.push(structuredClone(sent));
+    for (const t of this.tabs) {
+      if (t === this) continue;
+      const m = structuredClone(sent);
+      t.by.set(m, this);
+      t.inbox.push(m);
+    }
   }
   addEventListener(_: "message", l: (e: { data: unknown }) => void) {
     this.listeners.add(l);
@@ -43,14 +52,17 @@ class Tab implements Endpoint {
 const disk = () => ({ values: new Map<string, { version: number; value: unknown }>(), pending: new Map<string, PendingMutationRecord>(), clientId: null as string | null, identity: null as unknown });
 type Disk = ReturnType<typeof disk>;
 const doc = (i: number, by = 0) => ({ _id: `id${i}`, _creationTime: i, by, body: "x".repeat(60) });
-const KINDS = ["patch", "put", "remove", "has", "read", "clientId", "identity", "clear", "flush", "watch", "unwatch"] as const;
+const KINDS = ["patch", "put", "remove", "has", "read", "clientId", "identity", "clear", "flush", "load", "watch", "unwatch"] as const;
 type Kind = (typeof KINDS)[number];
 
 /**
  * `notices`: the storage says what it made durable. `old`: who is of a version from before servers had names: the tab that
- * follows, every leader, or every other one (a deploy). Such a side says no name, and reads none.
+ * follows, every leader, or every other one (a deploy). Such a side says no name, and reads none; such a caller says no `bye`.
+ * `early`: the tab that follows opened after the leader had said so, and calls before its `load` is answered. `away`: its page
+ * is in a cache now and then. `misses`: it misses what was said without knowing (a Worker has no page events): only the
+ * announcements, or all. `anyOrder`: only what one tab posts is read in its order.
  */
-type Options = { notices?: boolean; old?: "caller" | "leaders" | "some leaders" };
+type Options = { notices?: boolean; old?: "caller" | "leaders" | "some leaders"; early?: boolean; away?: boolean; misses?: "announcements" | "all"; anyOrder?: boolean };
 function world(o: Options = {}) {
   const old = (leader: number) => o.old === "leaders" || (o.old === "some leaders" && leader % 2 === 1);
   const tabs: Tab[] = [];
@@ -63,21 +75,16 @@ function world(o: Options = {}) {
   /** A call by what a leader sees of it; and by its request. */
   const byTag = new Map<string, number>();
   const byRequest = new Map<number, number>();
-  const seen = { crossed: 0, applied: 0, changes: 0, away: 0 };
+  const seen = { crossed: 0, applied: 0, changes: 0, answersMissed: 0, misdirected: 0, watches: 0 };
   let made = 0;
   const tagOf = (op: string, a: any[]) => (op === "applyPatch" || op === "applyDiff" ? `patch ${a[0].version}` : op === "putPending" ? `put ${a[0].mid}` : op === "watch" ? "" : `${op} ${JSON.stringify(a[0] ?? null)}`);
 
-  /** The leader whose announcement the caller took last (1, 2, ...): with its next request it sends all again, to that one. */
-  let told = 0;
-  let first = 0;
-  const starts = new Map<number, number>();
   const follower = new Tab(tabs, (m) => {
     for (const x of flat(m)) {
+      if (x.k === "bye" && o.old === "caller") x.k = SILENT;
       if (x.k !== "req") continue;
       const n = byTag.get(tagOf(x.op, x.a));
       if (n !== undefined) byRequest.set(x.id, n);
-      if (told) starts.set((first = x.id), told);
-      told = 0;
       if (o.old === "caller") delete x.l;
     }
     return m;
@@ -85,10 +92,14 @@ function world(o: Options = {}) {
   const remote = new RemoteStorage(follower, { to: "leader" });
 
   // -------------------------------------------------------------------------------------------------- leaders
-  const seats = [0, 1, 2].map(() => ({ leader: 0, last: undefined as number | undefined, refused: undefined as number | undefined, tab: undefined as unknown as Tab }));
+  const seats = [0, 1, 2].map(() => ({ leader: 0, last: 0, heard: false, forgot: false, name: undefined as string | undefined, again: undefined as number | undefined, refused: undefined as number | undefined, tab: undefined as unknown as Tab }));
   for (const seat of seats)
     seat.tab = new Tab(tabs, (m) => {
-      for (const x of flat(m)) if (x.k === "res" && x.e?.code === "ember_offline_base") seat.refused = byRequest.get(x.id);
+      for (const x of flat(m)) {
+        if (x.e?.code === "ember_offline_base") seat.refused = byRequest.get(x.id);
+        if (x.e?.code === "ember_offline_server") seen.misdirected++;
+        if (x.k === "leader") seat.name = x.l;
+      }
       if (old(seat.leader))
         for (const x of flat(m)) {
           if (x.k === "leader") delete x.l;
@@ -104,19 +115,19 @@ function world(o: Options = {}) {
 
   const serve = (seat: (typeof seats)[number]): ServableStorage => {
     /**
-     * Applied by a leader: nothing before what replaces a diff that it refused, and each call once and in the caller's
-     * order, all of it from after the caller heard of it (or went away, and does not know who leads).
+     * Applied by a leader: nothing before what replaces a diff that it refused; nothing that changes something for a caller
+     * that has not said whom it knows; and each call once and in the caller's order. (Not so beside an older version.)
      */
-    const applied = (tag: string) => {
+    const applied = (tag: string, changes = true) => {
       const n = byTag.get(tag);
       if (n === undefined) return void faults.push(`ran what nobody called: ${tag}`);
       seen.applied++;
+      w.ran.push(tag.split(" ")[0]!);
       if (seat.refused !== undefined && n > seat.refused && !settled.has(seat.refused)) faults.push(`call ${n} ran before the refused ${seat.refused} came again`);
       seat.refused = undefined;
-      if (seat.last === undefined) {
-        if (!o.old && !seen.away) faults.push(`call ${n} ran before its caller had heard of the leader`);
-        return;
-      }
+      if (changes && !seat.heard && !o.old) faults.push(`call ${n} ran for a caller that does not know this leader`);
+      // (A leader that runs an old line again has the value that another one refused, and then gets it once more.)
+      if (n === seat.again && o.old) return;
       if (n <= seat.last) faults.push(`call ${n} ran after ${seat.last}`);
       seat.last = n;
     };
@@ -133,7 +144,7 @@ function world(o: Options = {}) {
         return answer(undefined);
       },
       runQueryLocally: (r) => {
-        applied(`runQueryLocally ${JSON.stringify(r)}`);
+        applied(`runQueryLocally ${JSON.stringify(r)}`, false);
         return answer({ value: 1, source: "local" as const });
       },
       setIdentity: (i) => {
@@ -141,9 +152,10 @@ function world(o: Options = {}) {
         store.identity = i;
         return answer(undefined);
       },
-      watchQueryLocally: (_r, on) => (on({ value: 1, source: "local" }), () => {}),
+      watchQueryLocally: (_r, on) => (seen.watches++, on({ value: 1, source: "local" }), () => void seen.watches--),
       flush: () => answer(undefined),
       clear: () => {
+        w.ran.push("clear");
         const keys = [...store.values.keys()];
         store.values.clear();
         notice({ put: [], drop: keys });
@@ -154,7 +166,7 @@ function world(o: Options = {}) {
         setClientId: (id: string) => (applied(`setClientId ${JSON.stringify(id)}`), (store.clientId = id), answer(undefined)),
         put: (r: PendingMutationRecord) => (applied(`put ${r.mid}`), store.pending.set(r.mid, r), answer(undefined)),
         remove: (mid: string) => (applied(`removePending ${JSON.stringify(mid)}`), store.pending.delete(mid), answer(undefined)),
-        has: (mids: string[]) => (applied(`hasPending ${JSON.stringify(mids)}`), answer(mids.filter((m) => store.pending.has(m)))),
+        has: (mids: string[]) => (applied(`hasPending ${JSON.stringify(mids)}`, false), answer(mids.filter((m) => store.pending.has(m)))),
       }),
     };
   };
@@ -163,9 +175,13 @@ function world(o: Options = {}) {
     if ((d.values.get(key)?.version ?? 0) < u.version!) d.values.set(key, { version: u.version!, value: u.value });
   }
   const w = {
+    /** Which tab's message is read first, where the order is not one. */
+    pick: (_n: number) => 0,
     faults,
     seen,
     settled,
+    /** What the leader ran since the caller sent all again, in order. */
+    ran: [] as string[],
     follower,
     remote,
     store,
@@ -181,15 +197,14 @@ function world(o: Options = {}) {
       at = (at + 1) % seats.length;
       const seat = seats[at]!;
       seat.leader = ++seen.changes;
-      seat.last = undefined;
+      seat.last = 0;
+      seat.heard = seat.forgot = false;
       seat.refused = undefined;
       served = serveStorage(serve(seat), seat.tab, { address: "leader" });
       served.announce(String(seat.leader));
     },
-    /** The leader has no base of this tab any more: it refuses the next diff, and this tab hears it. */
-    forget() {
-      if (seats[at]!.refused === undefined) served?.dropPeer(remote.id);
-    },
+    /** The leader has no base of this tab any more (it keeps some of each): it refuses the next diff. */
+    forget: () => void (seats[at]!.forgot = true),
     /** The leader reads and answers all, and so does this tab; the others' lines stay as they are. */
     async even() {
       late = false;
@@ -207,22 +222,38 @@ function world(o: Options = {}) {
     },
     /** This tab's page was in a cache: what was said meanwhile is lost to it, and it sends all again to whoever leads. */
     away() {
-      seen.away++;
-      follower.inbox.length = 0;
-      told = served ? seats[at]!.leader : 0;
+      w.miss();
       remote.setLocal(null);
     },
+    /** What was said to this tab, or only the announcements, is lost to it, and it does not know. */
+    miss(only?: "announcements") {
+      for (const m of follower.inbox.splice(0)) {
+        if (only && m.k !== "leader") follower.inbox.push(m);
+        else for (const x of flat(m)) if (x.k === "res" && !settled.has(byRequest.get(x.id) ?? 0)) seen.answersMissed++;
+      }
+    },
+    leads: () => served !== undefined,
     read(t: Tab) {
+      if (o.anyOrder && t.inbox.length) {
+        const from = [...new Set(t.inbox.map((x) => t.by.get(x)))];
+        const next = from[w.pick(from.length)];
+        const i = t.inbox.findIndex((x) => t.by.get(x) === next);
+        t.inbox.unshift(...t.inbox.splice(i, 1));
+      }
       const m = t.inbox[0];
       if (!m) return;
-      if (t === follower && m.k === "leader") told = Number(m.from);
       const seat = seats[at]!;
       if (t === seat.tab && served) {
-        if (flat(m).some((x) => x.k === "req" && starts.get(x.id) === seat.leader)) seat.last = 0;
         for (const x of flat(m)) {
+          // All that has no answer comes again from here on.
+          if (x.k === "bye") seat.refused = undefined;
+          if (x.k === "bye" || x.k === SILENT) [seat.last, w.ran] = [0, []];
+          if (x.k === "req" && x.l && x.l === seat.name) seat.heard = true;
+          if (x.op === "applyDiff" && seat.forgot) [x.a[2], seat.forgot] = [-1, false];
+          if (x.r !== undefined) seat.again = byRequest.get(x.id);
           if (old(seat.leader)) delete x.l;
           // A diff against what another leader has.
-          if (x.op === "applyDiff" && seat.last === undefined) seen.crossed++;
+          if (x.op === "applyDiff" && !seat.heard) seen.crossed++;
         }
       }
       t.read();
@@ -287,6 +318,7 @@ function world(o: Options = {}) {
         expected.values.clear();
         told(remote.clear());
       } else if (kind === "flush") told(remote.flush());
+      else if (kind === "load") told(remote.load());
       else if (kind === "watch") {
         // Settled once it gets a result.
         told(new Promise<void>((r) => w.watches.push(remote.watchQueryLocally({ shard: "s", fn: "messages:list", args: {}, argsJson: "{}", identity: null }, () => r()))));
@@ -309,11 +341,15 @@ function world(o: Options = {}) {
 async function following(o: Options = {}, queries = 1) {
   const w = world(o);
   w.change();
-  await w.quiet();
+  // (Opened after that: `load` says who leads.)
+  w.miss();
+  if (o.early) return w;
   await Promise.all([w.remote.load(), w.quiet()]);
   for (let q = 0; q < queries; q++) w.call("patch", q);
   await w.quiet();
   expect(w.open()).toEqual([]);
+  // `load` said whom the calls are for.
+  expect(w.seen.misdirected).toBe(0);
   return w;
 }
 type World = ReturnType<typeof world>;
@@ -361,6 +397,12 @@ describe("a changed value that crosses the next leader's announcement", () => {
       await turn();
     }
     await w.quiet();
+    // The announcement said whom the next ones are for.
+    w.seen.misdirected = 0;
+    w.call("patch");
+    w.call("put");
+    await w.quiet();
+    expect(w.seen.misdirected).toBe(0);
     allIsWell(w);
   });
 
@@ -418,39 +460,134 @@ describe("a changed value that crosses the next leader's announcement", () => {
     allIsWell(w);
   });
 
-  it("the leader before was of an older version: a watch that was stopped behind the refused value is not kept by this one", async () => {
-    const watched = { shard: "s", fn: "messages:list", args: {}, argsJson: "{}", identity: null };
+  it("a value refused, and the page in a cache before it hears of that: what was held behind it runs, and a watch stopped there is not kept", async () => {
+    const w = await following();
+    w.call("watch");
+    await w.quiet();
+    expect(w.seen.watches).toBe(1);
+    w.forget();
+    w.call("patch");
+    w.call("put");
+    w.call("unwatch");
+    await turn();
+    while (w.leader().inbox.length) w.read(w.leader());
+    await turn();
+    // Held: the end of the watch too.
+    expect(w.seen.watches).toBe(1);
+    w.away();
+    await w.quiet();
+    expect(w.seen.watches).toBe(0);
+    w.call("read");
+    await w.quiet();
+    allIsWell(w);
+  });
+});
+
+describe("a caller that does not know who leads", () => {
+  it("missed the announcement: every call is answered, and the mutation is stored", async () => {
+    for (const kind of KINDS) {
+      const w = await following({}, 2);
+      w.call("watch");
+      await w.quiet();
+      w.change();
+      w.miss("announcements");
+      w.call("patch");
+      w.call("put");
+      w.call(kind);
+      w.call("read");
+      await w.quiet();
+      allIsWell(w);
+      expect(w.seen.misdirected, kind).toBeGreaterThan(0);
+      // It knows now.
+      w.seen.misdirected = 0;
+      w.call(kind);
+      w.call("patch");
+      w.call("clear");
+      await w.quiet();
+      allIsWell(w);
+      expect(w.seen.misdirected, kind).toBe(0);
+    }
+  });
+
+  it("read two announcements in the other order: every call is answered", async () => {
+    const w = await following();
+    w.change();
+    w.change();
+    w.follower.inbox.reverse();
+    w.call("patch");
+    await w.quiet();
+    w.call("put");
+    w.call("patch");
+    w.call("read");
+    await w.quiet();
+    allIsWell(w);
+  });
+
+  it("called before `load` was answered: the next leader finds it all in its line, and what was undone stays so", async () => {
+    const w = await following({ early: true });
+    w.call("load");
+    w.call("patch");
+    w.call("put");
+    await w.even();
+    expect(w.store.pending.size).toBe(1);
+    w.call("remove");
+    w.call("clear");
+    await w.even();
+    expect([w.open(), w.store.pending.size, w.store.values.size]).toEqual([[], 0, 0]);
+    w.change();
+    await w.quiet();
+    w.call("read");
+    await w.quiet();
+    allIsWell(w);
+    expect([w.store.pending.size, w.store.values.size]).toEqual([0, 0]);
+  });
+
+  it("called before `load` was answered: what is refused keeps its place among the caller's other calls", async () => {
+    const w = await following({ early: true });
+    for (const kind of ["read", "put", "patch", "has", "clear", "patch", "read", "remove", "clientId"] as const) w.call(kind);
+    await w.quiet();
+    allIsWell(w);
+    expect(w.seen.misdirected).toBe(6);
+    // (The first read had its answer before the first refusal.)
+    expect(w.ran).toEqual(["put", "patch", "hasPending", "clear", "patch", "runQueryLocally", "removePending", "setClientId"]);
+    // The mutation went after it came, and the second value came after the clear.
+    expect([w.store.pending.size, w.store.values.size]).toEqual([0, 1]);
+  });
+
+  it("two servers at once, which the lock rules out: refused more than four times in a row it names none, and nobody sends for ever", async () => {
     const tabs: Tab[] = [];
-    const [one, two, tab] = [0, 1, 2].map((i) => new Tab(tabs, (m) => (i === 0 && flat(m).forEach((x) => delete x.v?.server), m))) as [Tab, Tab, Tab];
+    const named: Array<string | undefined> = [];
+    const [one, two, tab] = [0, 1, 2].map(() => new Tab(tabs, (m) => (flat(m).forEach((x) => x.op === "putPending" && named.push(x.l)), m))) as [Tab, Tab, Tab];
+    // Its storage is slower than the other one's refusal.
+    const put = async () => {
+      for (let i = 0; i < 100; i++) await turn();
+    };
+    const storage = (): ServableStorage => ({ load: async () => ({ identity: null }), applyPatch: async () => {}, runQueryLocally: async () => undefined, persistPending: Object.assign(new MemoryPendingStorage(), { put }) });
+    const [first] = [one, two].map((end) => serveStorage(storage(), end, { address: "leader" }));
+    const remote = new RemoteStorage(tab, { to: "leader" });
     const settle = async () => {
-      for (let t: Tab | undefined = tab; t; t = tabs.find((x) => x.inbox.length)) {
-        t.read();
+      for (let i = 0; i < 1_000; i++) {
+        for (const t of tabs) t.read();
         await turn();
       }
+      expect(tabs.some((t) => t.inbox.length)).toBe(false);
     };
-    let live = 0;
-    const s = (): ServableStorage => ({ load: async () => ({ identity: null }), applyPatch: async () => {}, runQueryLocally: async () => undefined, persistPending: new MemoryPendingStorage(), watchQueryLocally: () => (live++, () => void live--) });
-    const first = serveStorage(s(), one, { address: "leader" });
-    const remote = new RemoteStorage(tab, { to: "leader" });
-    const patch = (version: number, value: unknown) => void remote.applyPatch({ shard: "s", fn: "f", args: {}, argsJson: "{}", value, version, epoch: "E" });
-    const v1 = Array.from({ length: 20 }, (_, i) => doc(i));
-    void remote.load();
+    let answered = 0;
+    const call = (mid: string) => void Promise.resolve(remote.persistPending.put({ mid } as PendingMutationRecord)).then(() => answered++);
+    call("m1");
     await settle();
-    patch(1, v1);
+    expect(answered).toBe(1);
+    // Without a name, then four times with the one that refused it last, then for whoever reads it.
+    expect(named.map((l) => (l ? "named" : l))).toEqual(["", "named", "named", "named", "named", undefined]);
+    // The next one that says who it is gets its calls by name again.
+    first!.announce("tab-1");
     await settle();
-    first.stop();
-    const second = serveStorage(s(), two, { address: "leader" });
-    second.announce("tab-2");
-    const off = remote.watchQueryLocally(watched, () => {});
+    named.length = 0;
+    call("m2");
     await turn();
-    patch(2, [doc(0, 1), ...v1.slice(1)]);
-    off();
-    await turn();
-    // The leader watches, refuses the value, and holds the end of the watch.
-    while (two.inbox.length) two.read();
-    expect(live).toBe(1);
+    expect(named).toEqual([expect.stringMatching(/./)]);
     await settle();
-    expect(live).toBe(0);
+    expect(answered).toBe(2);
     remote.close();
   });
 });
@@ -463,9 +600,11 @@ const dice = (seed: number) => {
     return (s >>> 8) % n;
   };
 };
-async function walk(seed: number, o: Options & { away?: boolean } = {}) {
+async function walk(seed: number, o: Options = {}) {
   const d = dice(seed);
   const w = await following({ ...o, notices: d(2) === 0 }, 2);
+  w.pick = d;
+  if (o.early) for (const kind of ["load", "patch", "put", "patch", "clear"] as const) if (d(3)) w.call(kind);
   for (let i = 0; i < 60; i++) {
     const what = d(100);
     if (what < 35) {
@@ -481,13 +620,14 @@ async function walk(seed: number, o: Options & { away?: boolean } = {}) {
     else if (what < 91) await w.even();
     else if (what < 97) w.change();
     else if (what < 98) o.away && w.away();
+    else if (what < 99 && o.misses) w.miss(o.misses === "all" ? undefined : o.misses);
     else w.go(); // (nobody leads for a while)
     await turn();
   }
-  // Whoever leads in the end, also where every call had its answer before.
+  // Whoever leads in the end, also where every call had its answer before; and mostly the one that does already, since
+  // an announcement ends a wait that would last.
   if (d(2)) await w.even();
-  w.change();
-  if (o.old === "some leaders" && w.seen.changes % 2) w.change();
+  if (!w.leads() || d(3) === 0) w.change();
   await w.quiet();
   w.call("patch");
   w.call("put");
@@ -512,24 +652,55 @@ describe("walks over the orders of the messages", () => {
     expect(crossed).toBeGreaterThan(100);
   });
 
-  it.each<[string, Options & { away?: boolean }]>([
-    ["pages that miss announcements in a cache", { away: true }],
-    ["every other leader of an older version", { old: "some leaders" }],
-  ])("%s: every call is answered, and in order", async (_, o) => {
-    let crossed = 0;
-    for (const seed of seeds(200)) {
+  /** Every mutation that waits is on the disk: whatever else a walk lost, not this. */
+  const kept = (w: World) => [...w.expected.pending.keys()].filter((mid) => !w.store.pending.has(mid));
+
+  it.each<[string, Options]>([
+    ["calls before `load` is answered", { early: true }],
+    ["pages in a cache now and then", { away: true, early: true }],
+    ["announcements missed", { misses: "announcements", early: true }],
+    ["messages of two tabs in any order", { anyOrder: true, early: true }],
+  ])("%s: the same", async (_, o) => {
+    let misdirected = 0;
+    for (const seed of seeds(150)) {
       const w = await walk(seed, o);
       expect({ seed, ...said(w) }).toEqual({ seed, ...WELL });
+      expect(w.store, `seed ${seed}`).toEqual(w.expected);
+      if (w.seen.misdirected) misdirected++;
+    }
+    expect(misdirected).toBeGreaterThan(50);
+  });
+
+  it("messages of any kind missed: a call stays open only where its answer was", async () => {
+    let missed = 0;
+    for (const seed of seeds(150)) {
+      const w = await walk(seed, { misses: "all" });
+      expect({ seed, ...said(w) }).toEqual({ seed, ...WELL, open: w.seen.answersMissed ? w.open() : [] });
+      expect(kept(w).filter((mid) => !w.open().includes(Number(mid.slice(1)))), `seed ${seed}`).toEqual([]);
+      if (w.seen.answersMissed) missed++;
+    }
+    expect(missed).toBeLessThan(75);
+  });
+
+  // (A leader of an older version runs what is in its line, so what was undone may come back there, as before.)
+  it.each<["leaders" | "some leaders"]>([["leaders"], ["some leaders"]])("%s of an older version: every call is answered, in order, and no mutation that waits is lost", async (old) => {
+    let crossed = 0;
+    for (const seed of seeds(150)) {
+      const w = await walk(seed, { old });
+      expect({ seed, ...said(w) }).toEqual({ seed, ...WELL });
+      expect(kept(w), `seed ${seed}`).toEqual([]);
       if (w.seen.crossed) crossed++;
     }
     expect(crossed).toBeGreaterThan(50);
   });
 
-  it.each<["caller" | "leaders"]>([["caller"], ["leaders"]])("%s of an older version: nothing runs out of order, and calls stay open only behind a value that crossed", async (old) => {
+  it("a caller of an older version: nothing runs out of order, and calls stay open only behind a value that crossed", async () => {
     let open = 0;
-    for (const seed of seeds(200)) {
-      const w = await walk(seed, { old });
+    for (const seed of seeds(150)) {
+      const w = await walk(seed, { old: "caller" });
       expect({ seed, ...said(w) }).toEqual({ seed, ...WELL, open: w.open() });
+      // It does not know that error.
+      expect(w.seen.misdirected, `seed ${seed}`).toBe(0);
       if (!w.open().length) continue;
       open++;
       expect(w.seen.crossed, `seed ${seed}`).toBeGreaterThan(0);

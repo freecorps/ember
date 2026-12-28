@@ -75,18 +75,20 @@ describe("remote storage across a leader handover", () => {
     const endpoint = bus();
     const old = storage("old");
     const oldEnd = endpoint();
-    serveStorage(old.s, oldEnd, { address: "leader" });
+    const oldServer = serveStorage(old.s, oldEnd, { address: "leader" });
     const followerEnd = endpoint();
     const follower = new RemoteStorage(followerEnd, { to: "leader" });
     const result = follower.runQueryLocally(req);
     await until(() => old.calls.length === 1);
     const first = followerEnd.sent.find((m) => (m as { op?: string }).op === "runQueryLocally") as { id: number };
 
+    // (One serves at a time: the lock is the next one's once this one is gone.)
+    oldServer.stop();
     const next = storage("new");
     const nextServer = serveStorage(next.s, endpoint(), { address: "leader" });
     nextServer.announce("tab-2");
     await until(() => next.calls.length === 1);
-    // The previous server (it never saw the handover) answers the old request id late, with an error.
+    // What the previous server answered to the old request id comes late, an error.
     oldEnd.postMessage({ ember: "offline/1", k: "res", id: first.id, to: follower.id, ok: false, e: { name: "Error", message: "stale" } });
     await new Promise((r) => setTimeout(r, 10));
     next.calls[0]!.resolve();
