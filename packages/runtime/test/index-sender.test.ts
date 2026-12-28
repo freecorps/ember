@@ -1016,6 +1016,30 @@ describe("an import", () => {
     await run(org, "put", { addresses: [a] });
     await until(async () => expect(await claims(a)).toEqual([org]));
   });
+
+  it("a later step has an alarm behind its delivery, as a commit has", async () => {
+    const [org, a, b] = [fresh(), addr("a"), addr("b")];
+    const step = async (at: number, address: string) =>
+      expect(await shardStub(org).importBatch(org, { table: "boxes", docs: [{ _id: makeId("boxes", at, Math.random), _creationTime: at, address }] })).toMatchObject({ ok: true });
+    expect(await shardStub(org).importBegin(org, { tables: ["boxes"] })).toMatchObject({ ok: true });
+    await step(5, a);
+    await delivered(org);
+    // The alarm behind that delivery has fired: if another is left, it is far away.
+    const left = await inside(org, (i) => {
+      (i as unknown as { gidx: { fallback: number } }).gidx.fallback = 0;
+      i.armAlarm();
+      return (i.storedAlarm ?? Infinity) - Date.now();
+    });
+    expect(left).toBeGreaterThan(2 * INDEX_SENDER.fallbackMs);
+    let answer = () => {};
+    const hangs = new Promise<void>((r) => (answer = r));
+    network(org, async (_a, pass) => (await hangs, pass()));
+    await step(6, b);
+    expect(((await inside(org, (_i, s) => s.storage.getAlarm())) ?? Infinity) - Date.now()).toBeLessThanOrEqual(INDEX_SENDER.fallbackMs);
+    answer();
+    await delivered(org);
+    expect(await claims(b)).toEqual([org]);
+  });
 });
 
 describe("a table that a backfill's last step converts to another storage format", () => {
