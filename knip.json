@@ -38,7 +38,7 @@
         "scripts/*.ts",
         "test/*.typecheck.ts",
         "test/workerd*/worker.ts",
-        "test/workerd-bundle/fails/setup-*.ts",
+        "test/workerd-bundle/fails/{setup,serializer}-*.ts",
         "test/browser/*page.ts",
         "test/browser/*worker.ts"
       ],

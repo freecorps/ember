@@ -80,6 +80,35 @@ test("without `isolate`, a refused mock fails its own file, also when the test s
   }
 });
 
+const STATE = 'vi.mock("../packages/lib/src/state.ts")';
+test.each([
+  ["a snapshot serializer", { EMBER_BUNDLE_SERIALIZER: "serializer-mocks" }, STATE, ["passes"], "1 failed (1)"],
+  // Vitest loads it once for all the files of a worker.
+  ["a snapshot serializer, without `isolate`", { EMBER_BUNDLE_SERIALIZER: "serializer-mocks" }, STATE, ["passes", "passes-too"], "1 failed | 1 passed (2)"],
+  ["a `diff`", { EMBER_BUNDLE_DIFF: "serializer-mocks" }, STATE, ["passes"], "1 failed (1)"],
+  ["a setup file that a later plugin puts in front", { EMBER_BUNDLE_IN_FRONT: "setup-mocks" }, STATE, ["passes"], "1 failed (1)"],
+  ["the same without `isolate`", { EMBER_BUNDLE_IN_FRONT: "setup-mocks" }, STATE, ["passes", "passes-too"], "2 failed (2)"],
+  ["the same with one behind it", { EMBER_BUNDLE_IN_FRONT: "setup-mocks,setup-slow" }, STATE, ["passes"], "1 failed (1)"],
+  ["the same with a module of the platform", { EMBER_BUNDLE_IN_FRONT: "setup-mocks-platform" }, 'vi.mock("cloudflare:workers")', ["passes"], "1 failed (1)"],
+] as const)("%s: a mock from before the build's own setup file fails the run", { timeout: 60_000 }, async (_what, env, call, files, failed) => {
+  const said = await run(files.join(","), env);
+  expect(said).toContain(`${call} does not reach the code under test`);
+  expect(said).toContain(`Test Files  ${failed}`);
+});
+
+test("a mock from before of what Vitest loads itself stays", { timeout: 60_000 }, async () => {
+  expect(await run("sees-mock", { EMBER_BUNDLE_IN_FRONT: "setup-mocks-helper" })).toContain("Test Files  1 passed (1)");
+});
+
+test("without `isolate`, a mock of a file that never came to its end is not held against the next one", { timeout: 60_000 }, async () => {
+  const said = await run("mocks-skipped,passes,mocks-throws,passes-too,mocks");
+  expect(said).toContain("Test Files  2 failed | 2 passed | 1 skipped (5)");
+  expect(said).toContain("Error: while it loads");
+  // The last one's own is still refused.
+  expect(said).toContain(`${STATE} does not reach the code under test`);
+  expect([...said.matchAll(/FAIL .*fails\/([\w-]+)\.test\.ts \[/g)].map((m) => m[1]).sort()).toEqual(["mocks", "mocks-throws"]);
+});
+
 test("a run removes its build, and those of runs that were killed, but not another run's", { timeout: 60_000 }, async () => {
   const gone = spawnSync(process.execPath, ["-e", ""]).pid;
   const old = `ember-code-${process.pid}-old`;
