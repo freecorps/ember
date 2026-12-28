@@ -28,7 +28,7 @@
  * `conflict`. So a
  * conflict always names a real holder, and a crashed try never makes its own command report one.
  */
-import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
+import { completion, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
 export type ConflictsSeed = {
   /** The command reports `conflict` on a pending entry too. */
@@ -80,7 +80,7 @@ export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): M
     const holders = homes.filter((h) => st.homes[h].binding !== null);
     if (holders.length > 1) out.push(`U1: ${holders.join(" and ")} both hold K`);
   };
-  const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({ name, fault, run: (x, out, c) => (run(x, c), check(x, out)) });
+  const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({ name, fault, run: (x, _out, c) => run(x, c) });
   const endTry = (x: State, h: Home, r: number) => {
     const hs = x.homes[h];
     if (hs.grants[r] === "g") {
@@ -211,15 +211,12 @@ export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): M
 
   // D's check before a new try: a crashed try's pending entry is cleared by the check (≤ 30 s), which a retry waits for.
   const ORDER = ["queue", "grant", "conflict", "reserve", "held", "free", "query", "commit", "refused", "check", "try"];
-  const finish = (st0: State): Violation[] => {
-    const st = clone(st0);
-    const out = complete({ enabled: (x: State) => enabled(x, true) }, st, ORDER);
-    if (out.length) return out;
+  const settle = completion({ enabled: (x: State) => enabled(x, true), check }, ORDER, (st): Violation[] => {
     const holders = homes.filter((h) => st.homes[h].binding !== null);
     if (holders.length !== 1) return [`U-final: ${holders.length} homes hold K (results ${homes.map((h) => `${h} ${st.homes[h].result}`).join(", ")})`];
     if (st.homes[holders[0]!].result !== "ok") return [`U-final: ${holders[0]} holds K with the result ${st.homes[holders[0]!].result}`];
     for (const h of homes) if (st.homes[h].binding === null && st.homes[h].result !== "conflict") return [`U-final: ${h} ends with ${st.homes[h].result}`];
     return [];
-  };
-  return { initial, enabled: (st) => enabled(st), finish };
+  });
+  return { initial, enabled: (st) => enabled(st), check, finish: settle, records: { homes: { A: {}, B: {} } } };
 }

@@ -15,8 +15,8 @@
 //   - the BFS frontier: the current and the next layer, each entry its state number, its sleep sets as bitsets and
 //     the model's canonical bytes (the model's compact encoding), in 1 MiB chunks;
 //   - sleep sets: a bitset over interned step labels per state (empty: all zero words);
-//   - the liveness pass: two color bits per state and one "seen" bit, a frontier of the same encoding, and a DFS stack
-//     of (state number, canonical bytes, successors).
+//   - the liveness pass: the graph the safety pass met (4 B per step, its target and its kind; 5 B per state), one goal
+//     bit, two color bits and one "seen" bit per state, a frontier of state numbers and a DFS stack of them.
 // `bytesPerState` in the stats is the sum of those structures' peak sizes over the states.
 
 /** One step from a state (catalog §12.1 "Steps"). */
@@ -378,6 +378,72 @@ class Layer {
   }
 }
 
+// ------------------------------------------------------------------------------------------------ the graph
+
+const PROGRESS = 0x80000000;
+
+/**
+ * Every step of every state, the ones that the reduction skips included, and each state's goal bit: what the liveness
+ * pass is about. The safety pass has each of these states and steps at hand once, so it is recorded there, and the model
+ * is not asked again. A step is its target's number and a bit for its kind.
+ */
+class Graph {
+  private steps = new Uint32Array(1 << 16);
+  /** Where each state's steps start, and how many they are (at most 255). */
+  private from = new Uint32Array(1 << 14);
+  private count = new Uint8Array(1 << 14);
+  private goals = new Uint32Array(1 << 9);
+  private used = 0;
+
+  goal(no: number): void {
+    const w = no >>> 5;
+    if (w >= this.goals.length) this.goals = grown(this.goals, w + 1);
+    this.goals[w]! |= 1 << (no & 31);
+  }
+  isGoal(no: number): boolean {
+    const w = no >>> 5;
+    return w < this.goals.length && (this.goals[w]! & (1 << (no & 31))) !== 0;
+  }
+  /** The next steps recorded are `no`'s, `count` of them. */
+  start(no: number, count: number): void {
+    if (no >= this.from.length) {
+      this.from = grown(this.from, no + 1);
+      const c = new Uint8Array(this.from.length);
+      c.set(this.count);
+      this.count = c;
+    }
+    this.from[no] = this.used;
+    this.count[no] = count;
+  }
+  /** A step to the state numbered `to`. */
+  step(to: number, progress: boolean): void {
+    if (this.used === this.steps.length) this.steps = grown(this.steps, this.used + 1);
+    this.steps[this.used++] = to + (progress ? PROGRESS : 0);
+  }
+  /** The steps of `no` are those from `begin(no)` to before `end(no)`. */
+  begin(no: number): number {
+    return this.from[no]!;
+  }
+  end(no: number): number {
+    return this.from[no]! + this.count[no]!;
+  }
+  to(step: number): number {
+    return this.steps[step]! & 0x7fffffff;
+  }
+  progress(step: number): boolean {
+    return this.steps[step]! >= PROGRESS;
+  }
+  get bytes(): number {
+    return this.steps.byteLength + this.from.byteLength + this.count.byteLength + this.goals.byteLength;
+  }
+}
+
+function grown(a: Uint32Array<ArrayBuffer>, need: number): Uint32Array<ArrayBuffer> {
+  const b = new Uint32Array(Math.max(a.length * 2, need));
+  b.set(a);
+  return b;
+}
+
 // ------------------------------------------------------------------------------------------------ the search
 
 function independent(a: { actor: string; chans: readonly string[] }, b: { actor: string; chans: readonly string[] }): boolean {
@@ -385,8 +451,6 @@ function independent(a: { actor: string; chans: readonly string[] }, b: { actor:
   for (const c of a.chans) if (c === "*" || b.chans.includes(c) || b.chans.includes("*")) return false;
   return !b.chans.includes("*");
 }
-
-const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** Node's memory usage (this package's types are workerd's, which have no `process`). */
 const memoryUsage = (): { rss: number; heapUsed: number } => (globalThis as unknown as { process: { memoryUsage(): { rss: number; heapUsed: number } } }).process.memoryUsage();
@@ -400,6 +464,7 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
   const parents = new Parents();
   const labels = new Labels();
   const sleeps = new SleepStore();
+  const graph = liveness ? new Graph() : null;
   let transitions = 0;
   let livenessTransitions = 0;
   let depth = 0;
@@ -441,7 +506,8 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
     };
   };
   const initial = model.initial();
-  const traceTo = (no: number, last?: string): string[] => {
+  /** The steps from an initial state to `no`, and the state they end in. */
+  const walkTo = (no: number): { at: S; trace: string[] } => {
     const path: number[] = [];
     for (let n = no; parents.parent[n] !== ROOT; n = parents.parent[n]!) path.push(parents.step[n]!);
     let root = no;
@@ -453,8 +519,13 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
       s = model.decode(model.canonical(st.next).bytes);
       out.push(`  ${st.kind === "fault" ? "FAULT" : "step "} ${st.label}\n        ${model.show(s)}`);
     }
-    if (last) out.push(`  ${last}`);
-    return out;
+    return { at: s, trace: out };
+  };
+  const traceTo = (no: number, last?: string): string[] => [...walkTo(no).trace, ...(last ? [`  ${last}`] : [])];
+  /** The states from `no` on, by these steps (their indexes): each read once, however long the way is. */
+  const along = (no: number, by: readonly number[]): string[] => {
+    let { at } = walkTo(no);
+    return [model.show(at), ...by.map((i) => model.show((at = model.decode(model.canonical(model.steps(at)[i]!.next).bytes))))];
   };
   const guard = () => {
     if (visited.size > opts.budget) throw new BudgetExceeded(`${model.name}: more than ${opts.budget} states (budget exceeded; reduce the job's bounds in a stated way)`);
@@ -465,15 +536,18 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
     if (bad) throw new Violation(bad, traceTo(no), stats());
     const out = model.outside?.(s);
     if (out) throw new Error(`${model.name}: a state leaves its state vector (${out}); the vector must bound every component`);
+    if (graph && model.goal(s)) graph.goal(no);
   };
 
   let frontier = new Layer();
+  const roots: number[] = [];
   initial.forEach((s, i) => {
     const { bytes } = model.canonical(s);
     hash64(bytes);
     const no = visited.add();
     if (!visited.fresh) return;
     parents.set(no, ROOT, i);
+    roots.push(no);
     admit(s, no);
     frontier.push(no, NO_BITS, null, bytes);
   });
@@ -493,14 +567,27 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
         ids.forEach((id, i) => (slot[id] = i + 1));
       }
       const done: number[] = [];
+      // A state comes back with `only` some of its steps to take: all of them were recorded the first time.
+      const record = only === null ? graph : null;
+      record?.start(no, steps.length);
       for (let i = 0; i < steps.length; i++) {
         const st = steps[i]!;
-        if (por && (has(sleep, ids[i]!) || (only !== null && !has(only, ids[i]!)))) continue;
+        if (por && (has(sleep, ids[i]!) || (only !== null && !has(only, ids[i]!)))) {
+          if (record) {
+            // It is skipped since another order of the steps leads there: that one was taken before, and numbered it.
+            hash64(model.canonical(st.next).bytes);
+            const to = visited.find();
+            if (to < 0) throw new Error(`${model.name}: the reduction skipped ${st.label}, which leads to a state not met before`);
+            record.step(to, st.kind === "progress");
+          }
+          continue;
+        }
         transitions++;
         const c = model.canonical(st.next);
         hash64(c.bytes);
         const to = visited.add();
         const fresh = visited.fresh;
+        record?.step(to, st.kind === "progress");
         let z: Bits | null = null;
         if (por) {
           z = new Uint32Array(labels.words);
@@ -537,9 +624,9 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
   sample();
   safetyMs = performance.now() - t0;
 
-  if (liveness) {
+  if (graph) {
     const t1 = performance.now();
-    const r = checkLiveness(model, initial, visited, traceTo, stats, () => sample(), guard);
+    const r = checkLiveness(graph, visited.size, roots, traceTo, along, stats, sample, guard);
     livenessTransitions = r.transitions;
     livenessBytes = r.bytes;
     livenessMs = performance.now() - t1;
@@ -557,10 +644,9 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
  * enabled non-stuttering progress step is a goal state. Without the reduction (sleep sets do not preserve cycles).
  * A BFS over every step visits each state once (a "seen" bit); from each non-goal state not yet colored it runs a DFS
  * over progress steps into non-goal states (two color bits: white, on the stack, done), so a cycle is found when it
- * closes on the stack.
+ * closes on the stack. Both read the graph alone.
  */
-function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, traceTo: (no: number, last?: string) => string[], stats: () => CheckStats, sample: () => void, guard: () => void): { transitions: number; bytes: number } {
-  const n = visited.size;
+function checkLiveness(graph: Graph, n: number, roots: readonly number[], traceTo: (no: number, last?: string) => string[], along: (no: number, by: readonly number[]) => string[], stats: () => CheckStats, sample: () => void, guard: () => void): { transitions: number; bytes: number } {
   const seen = new Uint32Array((n + 31) >>> 5);
   const color = new Uint8Array((n + 3) >>> 2);
   const colorOf = (i: number) => (color[i >>> 2]! >>> ((i & 3) * 2)) & 3;
@@ -568,85 +654,71 @@ function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, trace
   let transitions = 0;
   let peakLayers = 0;
   let peakStack = 0;
-  const idOf = (bytes: Uint8Array): number => {
-    hash64(bytes);
-    const to = visited.find();
-    if (to < 0) throw new Error(`${model.name}: the liveness pass reached a state the safety pass did not`);
-    return to;
-  };
 
-  const dfs = (start: number, startBytes: Uint8Array) => {
-    type Frame = { no: number; bytes: Uint8Array; out: Array<[number, Uint8Array]>; i: number };
-    const stack: Frame[] = [];
-    let stackBytes = 0;
-    const push = (no: number, bytes: Uint8Array) => {
-      const out: Array<[number, Uint8Array]> = [];
-      let any = false;
-      for (const st of model.steps(model.decode(bytes))) {
-        if (st.kind !== "progress") continue;
-        transitions++;
-        const c = model.canonical(st.next);
-        if (sameBytes(c.bytes, bytes)) continue; // stuttering
-        any = true;
-        if (!model.goal(st.next)) out.push([idOf(c.bytes), c.bytes]);
-      }
-      if (!any) throw new Violation("liveness: a non-goal state with no progress step enabled (deadlock)", traceTo(no), stats());
-      setColor(no, 1);
-      guard();
-      stack.push({ no, bytes, out, i: 0 });
-      stackBytes += 16 + bytes.length + out.reduce((x, [, b]) => x + 24 + b.length, 0);
-      peakStack = Math.max(peakStack, stackBytes);
-    };
-    push(start, startBytes);
+  /** The DFS's stack: each state, and the next of its steps to look at. */
+  const stack: number[] = [];
+  const next: number[] = [];
+  const push = (no: number) => {
+    let any = false;
+    for (let e = graph.begin(no), end = graph.end(no); e < end; e++) {
+      if (!graph.progress(e)) continue;
+      transitions++;
+      if (graph.to(e) !== no) any = true; // else stuttering
+    }
+    if (!any) throw new Violation("liveness: a non-goal state with no progress step enabled (deadlock)", traceTo(no), stats());
+    setColor(no, 1);
+    guard();
+    stack.push(no);
+    next.push(graph.begin(no));
+    peakStack = Math.max(peakStack, stack.length);
+  };
+  const dfs = (start: number) => {
+    push(start);
     while (stack.length) {
-      const top = stack[stack.length - 1]!;
-      if (top.i === top.out.length) {
-        setColor(top.no, 2);
+      const no = stack[stack.length - 1]!;
+      const e = next[next.length - 1]!++;
+      if (e >= graph.end(no)) {
+        setColor(no, 2);
         stack.pop();
-        stackBytes -= 16 + top.bytes.length + top.out.reduce((x, [, b]) => x + 24 + b.length, 0);
+        next.pop();
         continue;
       }
-      const [to, bytes] = top.out[top.i++]!;
+      const to = graph.to(e);
+      if (!graph.progress(e) || to === no || graph.isGoal(to)) continue;
       const c = colorOf(to);
       if (c === 1) {
-        const cycle = stack.slice(stack.findIndex((f) => f.no === to)).map((f) => `        ${model.show(model.decode(f.bytes))}`);
+        // `next` is past the step taken from each state of the stack; the last one's closes the cycle.
+        const at = stack.indexOf(to);
+        const cycle = along(to, stack.slice(at, -1).map((x, k) => next[at + k]! - 1 - graph.begin(x))).map((x) => `        ${x}`);
         throw new Violation("liveness: a cycle of progress steps outside the goal states (livelock)", traceTo(to, `cycle back to it through:\n${cycle.join("\n")}`), stats());
       }
-      if (c === 0) push(to, bytes);
+      if (c === 0) push(to);
     }
   };
 
-  let layer = new Layer();
   const mark = (no: number): boolean => {
     if (seen[no >>> 5]! & (1 << (no & 31))) return false;
     seen[no >>> 5]! |= 1 << (no & 31);
     return true;
   };
-  for (const s of initial) {
-    const { bytes } = model.canonical(s);
-    const no = idOf(bytes);
-    if (mark(no)) layer.push(no, NO_BITS, null, bytes);
-  }
-  while (layer.count) {
+  let layer = roots.filter(mark);
+  while (layer.length) {
     sample();
-    const current = layer.bytes;
-    const next = new Layer();
-    for (const { no, bytes } of layer.entries()) {
+    const following: number[] = [];
+    for (const no of layer) {
       guard();
-      const s = model.decode(bytes);
-      if (colorOf(no) === 0 && !model.goal(s)) dfs(no, bytes.slice());
-      for (const st of model.steps(s)) {
+      if (colorOf(no) === 0 && !graph.isGoal(no)) dfs(no);
+      for (let e = graph.begin(no), end = graph.end(no); e < end; e++) {
         transitions++;
-        const c = model.canonical(st.next);
-        const to = idOf(c.bytes);
-        if (mark(to)) next.push(to, NO_BITS, null, c.bytes);
+        const to = graph.to(e);
+        if (mark(to)) following.push(to);
       }
     }
-    peakLayers = Math.max(peakLayers, current + next.bytes);
-    layer = next;
+    peakLayers = Math.max(peakLayers, layer.length + following.length);
+    layer = following;
   }
   guard();
-  return { transitions, bytes: seen.byteLength + color.byteLength + peakLayers + peakStack };
+  return { transitions, bytes: graph.bytes + seen.byteLength + color.byteLength + 8 * peakLayers + 16 * peakStack };
 }
 
 /** The run's report (catalog §12.1: each run prints its vector, product, reachable states, rate, depth, memory). */
