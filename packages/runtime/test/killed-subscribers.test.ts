@@ -20,6 +20,8 @@ const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 const turns = new Map<string, boolean[]>();
 /** Shards whose alarm is never told that it is a retry: something set it again after each kill. */
 const noRetries = new Set<string>();
+/** Shards where what failed is due again after 1 ms, which is before any next turn. */
+const dueAtOnce = new Set<string>();
 
 function run(ctx: MutationCtx, user: string, label: string) {
   ctx.db.insert("runs" as never, { label, at: ctx.now } as never);
@@ -78,6 +80,7 @@ beforeAll(() => {
     const { ctx } = this as unknown as { ctx: DurableObjectState };
     const id = ctx.id.toString();
     instances.set(id, ctx);
+    if ([...dueAtOnce].some((s) => idOf(s) === id)) (this as unknown as { backoff(attempts: number): number }).backoff = () => 1;
     const mine = turns.get(id) ?? [];
     turns.set(id, mine);
     const n = mine.push(false) - 1;
@@ -126,6 +129,55 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     expect(worst(shard)).toBeLessThanOrEqual(2);
     deadly.delete(k);
     expect((await until(() => applied(shard), (l) => l.length === 4)).at(-1)).toBe("profile:k");
+  });
+
+  it("profile rows that kill it and are due again before the next turn hold up neither the other users, the session events nor each other", async () => {
+    const shard = "org:kill-profile-soon";
+    dueAtOnce.add(shard);
+    const [a, k, l, z, s] = ["a", "k", "l", "z", "s"].map((u) => `${u}|${shard}`) as [string, string, string, string, string];
+    deadly.add(k).add(l);
+    await deliver(shard, [event(1, s)], [profile(1, a), profile(2, k), profile(3, l), profile(4, z)]);
+    expect((await until(() => applied(shard), (all) => all.length >= 3)).sort()).toEqual(["profile:a", "profile:z", "s:1"]);
+    await until(async () => [k, l].map((u) => died.get(u) ?? 0), (d) => d.every((n) => n >= 2));
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    deadly.delete(l);
+    expect((await until(() => applied(shard), (all) => all.length === 5)).slice(3).sort()).toEqual(["profile:k", "profile:l"]);
+  });
+
+  it("a session event that kills it and is due again before the next turn does not hold up a profile row that was blamed once", async () => {
+    const shard = "org:kill-session-soon";
+    dueAtOnce.add(shard);
+    const [k, z] = ["k", "z"].map((u) => `${u}|${shard}`) as [string, string];
+    deadly.add(k).add(z);
+    await deliver(shard, [event(1, k)], [profile(1, z)]);
+    await until(async () => died.get(z) ?? 0, (n) => n >= 2); // the first met a turn with no marker
+    deadly.delete(z); // as after a deploy at the wrong moment
+    const kills = died.get(k) ?? 0;
+    expect(await until(() => applied(shard), (l) => l.length > 0)).toEqual(["profile:z"]);
+    // It had its turn after those that had been due for longer: not many of the other's kills later.
+    expect((died.get(k) ?? 0) - kills).toBeLessThanOrEqual(3);
+    await until(async () => died.get(k) ?? 0, (n) => n >= 2);
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    expect(await until(() => applied(shard), (l) => l.length === 2)).toEqual(["profile:z", "k:1"]);
+  });
+
+  it("a killer of each kind, due again before the next turn, holds up nothing healthy of either kind, nor the other killer", async () => {
+    const shard = "org:kill-each-soon";
+    dueAtOnce.add(shard);
+    const [k, l, y, z] = ["k", "l", "y", "z"].map((u) => `${u}|${shard}`) as [string, string, string, string];
+    deadly.add(k).add(l);
+    await deliver(shard, [event(1, k), event(2, y)], [profile(1, l), profile(2, z)]);
+    expect((await until(() => applied(shard), (all) => all.length >= 2)).sort()).toEqual(["profile:z", "y:1"]);
+    await until(async () => [k, l].map((u) => died.get(u) ?? 0), (d) => d.every((n) => n >= 3));
+    // What comes while both go on is applied too.
+    await until(() => deliver(shard, [event(3, y, 2)], [profile(3, y)]).then(() => true, () => null), Boolean);
+    expect((await until(() => applied(shard), (all) => all.length >= 4)).slice(2).sort()).toEqual(["profile:y", "y:2"]);
+    expect(worst(shard)).toBeLessThanOrEqual(2);
+    deadly.delete(k);
+    deadly.delete(l);
+    expect((await until(() => applied(shard), (all) => all.length === 6)).slice(4).sort()).toEqual(["k:1", "profile:l"]);
   });
 
   it("with jobs that kill it too, no more than two turns in a row fail, however many there are of both", async () => {
