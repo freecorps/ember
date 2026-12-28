@@ -83,9 +83,10 @@ export const PublicFlagAuth = publicFlagAuth.Auth;
 
 /**
  * The Worker's refresh paths in these tests wait on their fetches until those settle, and never take a running one as
- * lost: a cold read never races the machine's load, and a slow feed read never makes a second one start (#330).
+ * lost: a cold read never races the machine's load, and a slow feed read never makes a second one start (#330). Nor is a
+ * slow call of the colo cache a miss.
  */
-const SETTLED_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1, stuckMs: 2 ** 31 - 1 };
+const SETTLED_REFRESH_WAITS = { tierMs: 2 ** 31 - 1, coldMs: 2 ** 31 - 1, stuckMs: 2 ** 31 - 1, coloMs: 2 ** 31 - 1 };
 
 /**
  * The feed (#217 b2), in its own Auth DO (`AUTH_FEED`, requests with `x-auth: feed` and the object's name in
