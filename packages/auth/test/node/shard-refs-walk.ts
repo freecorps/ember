@@ -11,7 +11,7 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 import type { SqlLike, TableSpec } from "../../src/ddl.ts";
 import { shardOf, tag } from "../../src/routing.ts";
 import { QUEUE_DDL, QUEUE_TABLE } from "../../src/shards/queues.ts";
-import { contents, noted, walkOrders, type Known, type OrderRun } from "../order-walk.ts";
+import { contents, noted, WALK_FULL, walkOrders, type Known, type OrderRun, type Running } from "../order-walk.ts";
 import { createRefs, refsDDL, REGISTRATION_MS, type RefAddAnswer, type RefAddMsg, type Refs } from "../../src/shards/refs.ts";
 
 export const O = 0;
@@ -107,7 +107,9 @@ export interface WalkOptions {
  */
 export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) {
   const pool = pools.get(seed) ?? pools.set(seed, []).get(seed)!;
-  const [o, h] = pool.pop() ?? [shard(O, seed), shard(H, seed)];
+  const pair = pool.pop() ?? [shard(O, seed), shard(H, seed)];
+  const run: Running = { given: null, over: false };
+  const [o, h] = pair.map((s) => ({ ...s, sql: noted(s.sql, run) })) as typeof pair;
   const born = Date.now();
   // The user's home: H, or O itself with `local`.
   const home = opts.local ? o : h;
@@ -126,7 +128,6 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     throw new Error("H calls no refAdd here");
   });
   const procs: Proc[] = [];
-  let released = false;
   const spawn = async (name: string, body: (step: (label: string) => Promise<void>, refs: Refs) => Promise<string>) => {
     let attempt = 0;
     const p: Proc = { name, at: null, resume: () => undefined, signal: () => undefined, out: "", given: [] };
@@ -137,14 +138,7 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
         p.signal();
       });
     // Each request's own view of the module on O, so a `refAdd` is the step of the request that sent it.
-    const seen = noted(o.sql, p.given);
-    const sql: SqlLike = {
-      exec(q, ...params) {
-        if (released) throw new Error(`${name} went on after its run was released`);
-        return seen.exec(q, ...params);
-      },
-    };
-    const refs = host({ ...o, sql }, O, () => ({
+    const refs = host(o, O, () => ({
       async refAdd(m) {
         const n = ++attempt;
         await step(`refAdd#${n} at H`);
@@ -156,11 +150,13 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     }));
     procs.push(p);
     const reached = new Promise<void>((r) => (p.signal = r));
+    run.given = p.given;
     void body(step, refs).then(
       (out) => ((p.out = out), (p.at = null), p.signal()),
       (e: unknown) => ((p.out = `refused (${e instanceof Error ? e.message : String(e)})`), (p.at = null), p.signal()),
     );
     await reached;
+    run.given = null;
   };
   /** A request on O: registered unless O already references U (the router's `ensureRef`), then the row's commit. */
   const add = async (step: (l: string) => Promise<void>, refs: Refs, insert: string) => {
@@ -228,9 +224,9 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     state: () => (stepViolations.length ? null : JSON.stringify([o.dump(born), h.dump(born), procs.map((p) => (p.at ? [p.at, p.given] : p.name)), newest])),
     /** Back to the pool, within half the trigger's window. A process that still waits can touch its shards no more. */
     release() {
-      released = true;
+      run.over = true;
       if (Date.now() - born >= REGISTRATION_MS / 2) throw new Error("a run outlasted half the registration window: the trigger's clock could have decided an order");
-      pool.push([o, h]);
+      pool.push(pair);
     },
     enabled(): string[] {
       return [...procs.flatMap((p) => (p.at ? [p.at] : [])), ...(queued(o, H) ? ["O→H"] : []), ...(queued(h, O) ? ["H→O"] : [])];
@@ -242,8 +238,10 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
         const p = procs.find((x) => x.at === event);
         if (!p) throw new Error(`${event} is not enabled`);
         const reached = new Promise<void>((r) => (p.signal = r));
+        run.given = p.given;
         p.resume();
         await reached;
+        run.given = null;
       }
       checkStep(event);
     },
@@ -321,7 +319,7 @@ export async function explore(seed: Seed, o: { prior?: boolean; from?: readonly 
     open: runs(seed, prior, o.opts),
     from: o.from,
     first: o.first,
-    known: o.merge === false ? null : knownOf(seed, JSON.stringify([prior, o.opts])),
+    known: o.merge === false || WALK_FULL ? null : knownOf(seed, JSON.stringify([prior, o.opts])),
   });
   return { orders, failing };
 }

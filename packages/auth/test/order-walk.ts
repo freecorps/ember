@@ -10,8 +10,18 @@
  * It rests on `state()` being the whole state: all that the steps to come, or their checks, can read. A walk writes the
  * full contents of its databases, what its own checks remember, and for each process that waits at a step everything it
  * was given since it began (its position alone says nothing of its locals). Two orders that differ in any of these are
- * two states. `node/order-walk.test.ts` and `node/shard-mirror-orders.test.ts` hold the walks against ones that merge
- * nothing (`sameFutures`).
+ * two states.
+ *
+ * **What it cannot hold is the product's own memory** outside its databases: a variable of a module, a field of an object
+ * that several requests share, a map keyed by the shard's `sql`. There is none that a step reads today. For the day there
+ * is:
+ *
+ * - A run that comes to a known state goes on along one order (drawn from the state, so always the same one). It has to
+ *   hold, and to come only to states that are known after that one: another state, or a failure, throws.
+ * - `sameFutures` walks everything and wants equal states to have equal futures. `node/order-walk.test.ts` and
+ *   `node/shard-mirror-orders.test.ts` run it on small walks and on parts of the large ones.
+ * - Both see such memory only where one of their orders shows it. **`EMBER_WALK_FULL=1` merges nothing**: every order is
+ *   run, with the same counts and the same tests.
  *
  * Only a state whose orders all held is remembered. One with a failing order after it is walked again each time, so
  * the failing orders, their number and which comes first are also those of a walk that merges nothing.
@@ -35,6 +45,9 @@ export interface OrderRun<F> {
   /** The run is over, complete or not: no step of it runs again. */
   release(): Promise<void> | void;
 }
+
+/** Whether to run every order (`EMBER_WALK_FULL=1`): then the walks keep no states. */
+export const WALK_FULL = process.env["EMBER_WALK_FULL"] === "1";
 
 /** What is known of a state whose orders all held: how many follow, and what they add to the tally from there. */
 export type Known = Map<string, { orders: number; rest: Tally }>;
@@ -65,6 +78,21 @@ export async function walkOrders<F>(o: { open: () => Promise<OrderRun<F>>; from?
     for (const e of prefix) await w.run(e);
     return w;
   };
+  /** One order after a state that is known, whose orders all held: so must this one, through states that are known too. */
+  const goOn = async (prefix: string[], w: OrderRun<F>, state: string): Promise<void> => {
+    const draw = createHash("sha256").update(state).digest();
+    const order = [...prefix];
+    for (let next = w.enabled(), i = 0; next.length; next = w.enabled(), i++) {
+      const e = next[draw.readUInt16LE((2 * i) % draw.length) % next.length]!;
+      await w.run(e);
+      order.push(e);
+      const to = w.state();
+      // A complete order's last state is not kept.
+      if (to === null || o.known!.has(to) !== w.enabled().length > 0) throw new Error(`equal states went on differently, so a walk's state() misses something: after ${order.join(", ")}, merged at ${prefix.join(", ")}`);
+    }
+    const failed = await w.end(order);
+    if (failed !== null) throw new Error(`equal states ended differently, so a walk's state() misses something: ${JSON.stringify(failed)}, merged at ${prefix.join(", ")}`);
+  };
   const walk = async (prefix: string[], w: OrderRun<F>): Promise<void> => {
     const next = w.enabled();
     if (!next.length) {
@@ -85,6 +113,7 @@ export async function walkOrders<F>(o: { open: () => Promise<OrderRun<F>>; from?
       orders += met.orders;
       add(total, met.rest);
       add(total, here, met.orders);
+      await goOn(prefix, w, state!);
       await w.release();
       return;
     }
@@ -182,11 +211,24 @@ export function contents(read: (table: string) => Row[], tables: readonly string
 /** What a statement answers: Cloudflare's cursor, or the server package's driver. */
 type Result = { toArray(): Row[] } | { rows: unknown[] };
 
-/** `sql`, with the rows of each statement also written to `given`: what a process that waits may still hold of them. */
-export function noted<S extends { exec(q: string, ...params: never[]): Result }>(sql: S, given: unknown[]): S {
+/** What a run's shards share: which process runs now, and whether the run is over. */
+export interface Running {
+  /** Everything the process that runs now was given since it began, or null when what runs holds nothing between steps. */
+  given: unknown[] | null;
+  over: boolean;
+}
+
+/**
+ * `sql` for one run, with the rows of each statement also written to what the running process was given: what it may
+ * still hold of them when it waits. **One object for all of a shard's processes**, as a Durable Object has one: the
+ * product may keep memory by it. No statement runs once the run is over: a process left waiting in it cannot write to a
+ * database that another run has.
+ */
+export function noted<S extends { exec(q: string, ...params: never[]): Result }>(sql: S, run: Running): S {
   const exec = (q: string, ...params: never[]) => {
+    if (run.over) throw new Error(`a statement of a run that is over: ${q}`);
     const r = sql.exec(q, ...params);
-    given.push("rows" in r ? r.rows : r.toArray());
+    run.given?.push("rows" in r ? r.rows : r.toArray());
     return r;
   };
   return { ...sql, exec };

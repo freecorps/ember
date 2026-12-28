@@ -5,7 +5,7 @@ to `packages/auth`; another package's are written with its name. Each file start
 
 The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plain Node (`vitest.node.config.ts`), and models with CI rows of their own
 (`test/refresh-model`, `test/move-model`, `test/lineage-model`: `test:model`; `test/commands-model`: `test:model:commands`; `test/directory-model`: `test:model:directory`).
-The walks over every order of a protocol's steps (`test/node/shard-refs-*orders.test.ts`, `shard-mirror-orders.test.ts`, `test/app-sync/orders.test.ts`; the long ones are `test:node:walk`) share `test/order-walk.ts`: a run that comes to a state met before ends there, and the orders after it are counted, not run. So a walk's `state()` has to hold all that a later step or check reads (what a waiting process was given too); `sameFutures` checks it (`test/node/order-walk.test.ts`).
+The walks over every order of a protocol's steps (`test/node/shard-refs-*orders.test.ts`, `shard-mirror-orders.test.ts`, `test/app-sync/orders.test.ts`; the long ones are `test:node:walk`) share `test/order-walk.ts`: a run that comes to a state met before ends there, and the orders after it are counted, not run. So a walk's `state()` has to hold all that a later step or check reads (what a waiting process was given too); `sameFutures` checks it on some walks (`test/node/order-walk.test.ts`), and each merged run goes on along one order. Neither sees memory of the product's outside its databases (a module's variable, a field that requests share, a map keyed by `sql`) that only other orders show: `EMBER_WALK_FULL=1` merges nothing and runs every order, with the same tests and counts.
 
 ## Loading
 

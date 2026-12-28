@@ -27,7 +27,7 @@ import { describe, expect, it } from "vitest";
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { tag } from "../../src/routing.ts";
 import { createMirror, mirrorDDL } from "../../src/shards/mirror.ts";
-import { contents, noted, sameFutures, walkOrders, type Known, type OrderRun } from "../order-walk.ts";
+import { contents, noted, sameFutures, WALK_FULL, walkOrders, type Known, type OrderRun, type Running } from "../order-walk.ts";
 import { drainQueues, QUEUE_DDL, receive, type QueuedMsg, type QueueMsg } from "../../src/shards/queues.ts";
 import { refsDDL } from "../../src/shards/refs.ts";
 import { tableSpecs } from "../../src/ddl.ts";
@@ -90,9 +90,10 @@ function shard(self: number, seed: Seed) {
   };
   /** All it holds, for the walk's states: the real times in it are the triggers' (`born` or later). */
   const dump = (born: number) => contents((t) => peek(`SELECT * FROM "${t}"`), [...tables, "sqlite_sequence"], { from: born - 1 });
-  return { sql, tx, peek, reset, dump, mirror: createMirror({ sql, options: OPTIONS }) };
+  return { sql, tx, peek, reset, dump };
 }
-type Shard = ReturnType<typeof shard>;
+type Db = ReturnType<typeof shard>;
+type Shard = Db & { mirror: ReturnType<typeof createMirror> };
 
 /** O's state as H should mirror it: U's and V's rows, each with its parent as Better Auth outputs it (§6.4). */
 function projection(o: Shard) {
@@ -142,6 +143,9 @@ interface Sender {
 }
 
 interface World {
+  /** The databases, for the next run. */
+  pair: [Db, Db];
+  run: Running;
   o: Shard;
   h: Shard;
   writes: number;
@@ -159,15 +163,22 @@ interface World {
   seen: number;
 }
 
-const pools = new Map<Seed, Array<[Shard, Shard]>>();
-const release = (seed: Seed, w: World) => (pools.get(seed) ?? pools.set(seed, []).get(seed)!).push([w.o, w.h]);
+const pools = new Map<Seed, Array<[Db, Db]>>();
+const release = (seed: Seed, w: World) => {
+  w.run.over = true;
+  (pools.get(seed) ?? pools.set(seed, []).get(seed)!).push(w.pair);
+};
 /** A fresh world with V's row delivered: the state every order starts from. */
 async function world(seed: Seed, separate: boolean): Promise<World> {
-  const pair = pools.get(seed)?.pop() ?? [shard(O, seed), shard(H, seed)];
-  const [o, h] = pair;
+  const pair: [Db, Db] = pools.get(seed)?.pop() ?? [shard(O, seed), shard(H, seed)];
+  const run: Running = { given: null, over: false };
+  const [o, h] = pair.map((d): Shard => {
+    const sql = noted(d.sql, run);
+    return { ...d, sql, mirror: createMirror({ sql, options: OPTIONS }) };
+  }) as [Shard, Shard];
   o.reset();
   h.reset();
-  const w: World = { o, h, writes: 0, senders: { F: idle(), A: idle() }, snaps: new Map(), now: () => (w.time += 600_000), time: 0, born: Date.now(), separate, seen: 0 };
+  const w: World = { pair, run, o, h, writes: 0, senders: { F: idle(), A: idle() }, snaps: new Map(), now: () => (w.time += 600_000), time: 0, born: Date.now(), separate, seen: 0 };
   // H holds both users; O holds the org, its team, and the copies naming the users' home (§6.2).
   for (const u of [U, V]) {
     h.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, ?, ?, 0, ?, ?)`, u, u.slice(-1), `${u.slice(-1)}@example.com`, T0, T0);
@@ -225,6 +236,7 @@ async function step(w: World, st: string): Promise<void> {
   }
   const [name, what] = st.split(":") as ["F" | "A", string];
   const s = w.senders[name];
+  w.run.given = s.given;
   if (what === "start") {
     const now = () => {
       const t = w.now();
@@ -232,7 +244,7 @@ async function step(w: World, st: string): Promise<void> {
       return t;
     };
     s.run = drainQueues({
-      sql: noted(w.o.sql, s.given),
+      sql: w.o.sql,
       tx: w.o.tx,
       now,
       targets: [H],
@@ -258,6 +270,7 @@ async function step(w: World, st: string): Promise<void> {
     await s.run;
     s.phase = "done";
   }
+  w.run.given = null;
 }
 
 /**
@@ -350,7 +363,7 @@ const runs = (seed: Seed, separate: boolean, mark: boolean) => async (): Promise
  * other error (the harness's) is thrown. `merge: false` walks each order in full.
  */
 async function explore(start: string[], seed: Seed = none, separate = false, mark = true, merge = true): Promise<{ orders: number; failed: string[] | null; error?: string }> {
-  const { orders, failing } = await walkOrders({ open: runs(seed, separate, mark), from: start, first: true, known: merge ? knownOf(seed, JSON.stringify([separate, mark])) : null });
+  const { orders, failing } = await walkOrders({ open: runs(seed, separate, mark), from: start, first: true, known: merge && !WALK_FULL ? knownOf(seed, JSON.stringify([separate, mark])) : null });
   const failed = failing[0];
   return { orders, failed: failed?.order ?? null, ...(failed ? { error: failed.error } : {}) };
 }

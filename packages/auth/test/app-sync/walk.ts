@@ -35,7 +35,7 @@ import { createAppSync, type AppSyncShard, type SyncRead } from "../../src/shard
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { refsDDL } from "../../src/shards/refs.ts";
 import { INBOX_DDL, inboxApplied, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxReconciled, inboxRecord, type InboxDelivery, type InboxRow } from "../../../runtime/src/auth-inbox.ts";
-import { contents, noted, walkOrders, type Known, type OrderRun } from "../order-walk.ts";
+import { contents, noted, WALK_FULL, walkOrders, type Known, type OrderRun, type Running } from "../order-walk.ts";
 import { drainTargets, outboxDDL, recordSync, SYNC_OUT_DDL } from "../../../runtime/src/auth-sync-out.ts";
 
 export const N = 2;
@@ -149,7 +149,10 @@ export async function world(seed: Seed, o: WalkOptions) {
     apps: { [X]: open(seed, [...INBOX_DDL, ...APP_TABLES]), [Y]: open(seed, [...INBOX_DDL, ...APP_TABLES]) },
   };
   for (const d of [...dbs.auth, ...Object.values(dbs.apps)]) d.reset();
-  const { auth, apps } = dbs;
+  const run: Running = { given: null, over: false };
+  const seen = (d: Db): Db => ({ ...d, sql: noted(d.sql, run), driver: noted(d.driver, run) });
+  const auth = dbs.auth.map(seen);
+  const apps = Object.fromEntries(Object.entries(dbs.apps).map(([t, d]) => [t, seen(d)]));
   const U = userId(o.home, "u");
   const V = userId(1 - o.home, "v");
   if (shardOf(U, N) !== o.home || shardOf(V, N) !== 1 - o.home) throw new Error("the walk's ids are not homed as meant");
@@ -178,7 +181,10 @@ export async function world(seed: Seed, o: WalkOptions) {
     const row = auth[k]!.peek(`SELECT ${FIELDS.map((f) => `"${f}"`).join(", ")} FROM "user" WHERE "id" = ?`, id)[0] ?? null;
     (history.get(id) ?? history.set(id, new Map()).get(id)!).set(Number(m.uver), row ? { ...row } : null);
   };
-  /** Per target, per user: the last row recorded for it (its `uver`, and whether it is the delete). */
+  /**
+   * Per target, per user: the last row recorded for it (its `uver`, and whether it is the delete). (Today the rows of the
+   * databases and `history` imply it wherever two runs meet; it is in `state()` since `finish` reads it.)
+   */
   const lastSent = new Map<string, Map<string, { uver: number; deleted: boolean }>>();
   const noteSent = (k: number) => {
     const r = auth[k]!.peek(`SELECT "shard", "args" FROM "_ember_outbox" ORDER BY "seq" DESC LIMIT 1`)[0]!;
@@ -201,8 +207,8 @@ export async function world(seed: Seed, o: WalkOptions) {
 
   // ---- processes: each step is a waiter, resumed by its event (with the choice for `!`). `held`: what its process read
   // or was given before the step and may still use after it (part of the run's state).
-  const waiting = new Map<string, { resume: (choice: string) => void; held: unknown }>();
-  const wait = (label: string, held: unknown = null) => new Promise<string>((resume) => waiting.set(label, { resume, held }));
+  const waiting = new Map<string, { resume: (choice: string) => void; held: unknown; given: unknown[] | null }>();
+  const wait = (label: string, held: unknown = null) => new Promise<string>((resume) => waiting.set(label, { resume, held, given: run.given }));
   const errors: string[] = [];
   const spawn = (body: () => Promise<void>) => void body().catch((e: unknown) => errors.push(e instanceof Error ? e.stack ?? e.message : String(e)));
 
@@ -264,8 +270,8 @@ export async function world(seed: Seed, o: WalkOptions) {
   const applying = new Set<string>();
   const applyPass = async (t: string, yielding: () => void) => {
     const a = apps[t]!;
-    const given: unknown[] = [];
-    const driver = noted(a.driver, given);
+    const { driver } = a;
+    const given: unknown[] = (run.given = []);
     for (const id of inboxDueUsers(driver, now, 100)) {
       let p = a.tx(() => inboxPick(driver, id, now));
       if (p?.late) {
@@ -300,10 +306,10 @@ export async function world(seed: Seed, o: WalkOptions) {
     const due = headsDue(k);
     const sent: string[] = [];
     // All the pass reads (rows, clock, answers), in order: whatever it holds while a delivery waits comes from these.
-    const given: unknown[] = [];
+    const given: unknown[] = (run.given = []);
     spawn(async () => {
       await drainTargets({
-        sql: noted(auth[k]!.sql, given),
+        sql: auth[k]!.sql,
         tx: (f) => auth[k]!.tx(f),
         now: () => (given.push(now), now),
         batch: 10,
@@ -337,6 +343,7 @@ export async function world(seed: Seed, o: WalkOptions) {
   }
   await applyPass(X, () => undefined);
   await settle();
+  run.given = null;
   throwsLeft = o.throws ?? 0;
   for (const k of Object.keys(counts) as Array<keyof typeof counts>) counts[k] = 0;
 
@@ -434,9 +441,11 @@ export async function world(seed: Seed, o: WalkOptions) {
         if (!waiter) throw new Error(`${event} is not enabled`);
         if (lost) lostLeft--;
         waiting.delete(label);
+        run.given = waiter.given;
         waiter.resume(lost ? "!" : "");
         await settle();
       }
+      run.given = null;
       check(event);
     },
     /** Every process ended: deliveries acknowledged and the clock moved on until nothing is left (I9 on what remains). */
@@ -468,6 +477,7 @@ export async function world(seed: Seed, o: WalkOptions) {
       return out;
     },
     release() {
+      run.over = true;
       pool.push(dbs);
     },
   };
@@ -504,7 +514,7 @@ export async function explore(seed: Seed, opts: WalkOptions, o: { from?: readonl
     open: runs(seed, opts),
     from: o.from,
     first: o.first,
-    known: o.merge === false ? null : (known.get(walk) ?? known.set(walk, new Map()).get(walk)!),
+    known: o.merge === false || WALK_FULL ? null : (known.get(walk) ?? known.set(walk, new Map()).get(walk)!),
   });
   return { orders, failing, counts: tally };
 }

@@ -2,7 +2,8 @@
  * `order-walk.ts`: the walk that ends a run at a state met before says what a walk of every order in full says, on small
  * parts of the walks that use it (`shard-mirror-orders.test.ts` holds the same for its own). `sameFutures` is what the
  * merging rests on: two orders that meet in one state go on alike, so a state that misses something a later step reads
- * fails here.
+ * fails here, when one of these orders shows it. Memory of the product's outside its databases that only other orders
+ * show is not seen here: `EMBER_WALK_FULL=1` runs them all.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as sync from "../app-sync/walk.ts";
@@ -10,15 +11,15 @@ import { sameFutures, walkOrders, type Known, type OrderRun } from "../order-wal
 import * as refs from "./shard-refs-walk.ts";
 
 /**
- * A toy: `a`, `b` and `c` in every order. A `b` right before a `c` is remembered (its state `forgets` that), and fails
- * the order if `bad`.
+ * A toy: `a`, `b` and `c` (or `steps`) in every order. A `b` right before a `c` is remembered (its state `forgets` that),
+ * and fails the order if `bad`, or enables one more step if `more`.
  */
-function toy(o: { bad?: boolean; forgets?: boolean; ran?: string[][] | undefined } = {}) {
+function toy(o: { steps?: string; bad?: boolean; more?: boolean; forgets?: boolean; ran?: string[][] | undefined } = {}) {
   return async (): Promise<OrderRun<string>> => {
     const done: string[] = [];
     let bc = false;
     return {
-      enabled: () => ["a", "b", "c"].filter((s) => !done.includes(s)),
+      enabled: () => [...(o.steps ?? "abc"), ...(o.more && bc ? ["d"] : [])].filter((s) => !done.includes(s)),
       async run(step) {
         bc ||= step === "c" && done.at(-1) === "b";
         done.push(step);
@@ -34,16 +35,31 @@ function toy(o: { bad?: boolean; forgets?: boolean; ran?: string[][] | undefined
 describe("the walk of every order (order-walk.ts)", () => {
   it("counts each order once and sums its tally, whether its run was merged or not", async () => {
     const [full, merged]: string[][][] = [[], []];
-    const plain = await walkOrders({ open: toy({ ran: full }), known: null });
-    expect(plain).toEqual({ orders: 6, failing: [], tally: { steps: 18, bc: 2 } });
+    const steps = "abcde";
+    const plain = await walkOrders({ open: toy({ steps, ran: full }), known: null });
+    expect(plain).toEqual({ orders: 120, failing: [], tally: { steps: 600, bc: 24 } });
     const known: Known = new Map();
-    expect(await walkOrders({ open: toy({ ran: merged }), known })).toEqual(plain);
-    expect(full).toHaveLength(6);
-    expect(merged!.length).toBeLessThan(6);
-    // Again with the states of the first walk: nothing is left to run, the answer is the same.
+    expect(await walkOrders({ open: toy({ steps, ran: merged }), known })).toEqual(plain);
+    expect(full).toHaveLength(120);
+    expect(merged!.length).toBeLessThan(80);
+    // Again with the states of the first walk: the first one is known, so one order runs. The answer is the same.
     const again: string[][] = [];
-    expect(await walkOrders({ open: toy({ ran: again }), known })).toEqual(plain);
-    expect(again).toEqual([]);
+    expect(await walkOrders({ open: toy({ steps, ran: again }), known })).toEqual(plain);
+    expect(again).toHaveLength(1);
+    // The same one each time.
+    await walkOrders({ open: toy({ steps, ran: again }), known });
+    expect(again[1]).toEqual(again[0]);
+  });
+
+  it("a merged run goes on along one order, and throws when that fails or comes to a state not met after the known one", async () => {
+    // `b` then `c` first, or last: the state is the same, what was remembered is not.
+    const walk = (o: Parameters<typeof toy>[0]) => {
+      const known: Known = new Map();
+      return walkOrders({ open: toy({ ...o, steps: "acbe" }), known });
+    };
+    expect(await walk({ bad: true })).toMatchObject({ orders: 24 });
+    await expect(walk({ bad: true, forgets: true })).rejects.toThrow("equal states ended differently");
+    await expect(walk({ more: true, forgets: true })).rejects.toThrow("equal states went on differently");
   });
 
   it("names every failing order and the first one's number, however often its states were met", async () => {
@@ -78,6 +94,27 @@ describe("the reference walks (shard-refs-walk.ts)", () => {
     expect(r).toMatchObject({ orders, differs: null });
     expect(r.met).toBeGreaterThan(0);
   });
+
+  it("orders that meet in one state go on alike: every order with an update, U alive at the end", async () => {
+    // By parts, since a run has to end within half the registration window: the walk's own first run is open throughout.
+    const open = refs.runs(none, false, { update: true, noDelete: true });
+    const after = async (path: string[]) => {
+      const w = await open();
+      for (const e of path) await w.run(e);
+      const next = w.enabled().map((e) => [...path, e]);
+      await w.release();
+      return next;
+    };
+    const futures = new Map<string, string>();
+    let orders = 0;
+    for (const first of await after([]))
+      for (const from of await after(first)) {
+        const r = await sameFutures(open, from, futures);
+        expect(r.differs).toBeNull();
+        orders += r.orders;
+      }
+    expect(orders).toBe(9829);
+  }, 60_000);
 
   // The first: a run that broke an invariant on its way comes to the state of one that did not, and is not merged into it.
   it.each([
