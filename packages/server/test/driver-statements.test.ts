@@ -173,7 +173,7 @@ test("a Node whose node:sqlite does not tell a statement's columns is refused wh
   const columns = Object.getOwnPropertyDescriptor(StatementSync.prototype, "columns")!;
   delete (StatementSync.prototype as Partial<StatementSync>).columns;
   try {
-    expect(() => createNodeSqliteDriver()).toThrow(/needs Node 22\.16 or later/);
+    expect(() => createNodeSqliteDriver()).toThrow(/use Node 24\./);
   } finally {
     Object.defineProperty(StatementSync.prototype, "columns", columns);
   }

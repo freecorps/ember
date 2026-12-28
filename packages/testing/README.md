@@ -19,6 +19,17 @@ await t.advance(60_000);      // runs the jobs due in the next minute
 await t.finishScheduled();     // or every job left
 ```
 
+**Use Node 24**: it is what is supported and tested. The package installs and opens on Node 22.16 and later too, with these
+known gaps before Node 24:
+
+- Global indexes (`ctx.directory`), external indexes and staged index backfills fail with "column index out of range":
+  `node:sqlite` cannot bind their numbered parameters there.
+- After a schema change on a database that is open, the first read by a statement from before it can give the old columns.
+- A new shard is migrated, not copied from one that is migrated already, since `node:sqlite` has no `serialize` there.
+- The official build of Node 23.11.1 has no FTS5, so search indexes fail.
+
+How it works:
+
 - One shard per name (`<kind>:<key>`). Calls route like the client does: the function's routing argument, then the
   `shard` option, then `defaultShard` (`global:main`). `WrongShard` is enforced.
 - Actions run in-process with `ctx.runQuery` / `runMutation` / `runAction`, the scheduler, `ctx.env` and
