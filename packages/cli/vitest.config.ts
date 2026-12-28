@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { configDefaults, defineConfig } from "vitest/config";
 import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
@@ -148,17 +149,26 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/import-convex-delta-stops.test.ts": 5,
 };
 
+const OPTIONS = { environment: "node", testTimeout: 60_000, hookTimeout: 60_000 } as const;
+/** What a file does to its process: it runs in one of its own. (One that leaves something else changed fails: test/shared-process.ts.) */
+const OWN_PROCESS = /\bvi\.(mock|doMock|hoisted|stub\w+|spyOn|useFakeTimers)\(|\bprocess\.(env|chdir|on|once|exit\w*)\b|\bglobalThis\.\w+ = |\bMiniflare\b|\bworkerd\b/;
+/** And those that load what does: Better Auth and its zod, a global `fetch` with a time limit, an app that keeps a function on the global object. */
+const LEAVE_SOMETHING = ["codegen-claims", "codegen-operator", "codegen-projections", "migrate-auth-touches", "migrate-better-auth-writes", "migrate-error-classes", "migrate-kept-between", "migrate-tests"].map((f) => `${f}.test.ts`);
+/** The files of the codemod and codegen that can share a process: most of a small one's time is the load of TypeScript and of the declarations. */
+const SHARED = readdirSync(new URL("./test/", import.meta.url))
+  .filter((f) => /^(migrate|codegen)\b.*\.test\.ts$/.test(f) && !LEAVE_SOMETHING.includes(f) && !OWN_PROCESS.test(readFileSync(new URL(`./test/${f}`, import.meta.url), "utf8")))
+  .map((f) => `test/${f}`);
+
 export default defineConfig({
-  ...sourceResolve,
-  // Bounded to 2 workers: heavy files run TS programs, esbuild, and workerd.
+  // Bounded to 2 workers: heavy files run TS programs, esbuild, and workerd. (Not in the projects, where `--maxWorkers` would not change it.)
   test: {
-    environment: "node",
-    // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
-    exclude: [...configDefaults.exclude, "test/fixtures/**"],
-    testTimeout: 60_000,
-    hookTimeout: 60_000,
     fileParallelism: true,
     maxWorkers: 2,
     sequence: { sequencer: weightedShardSequencer(CLI_WEIGHTS, 2) },
+    projects: [
+      // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
+      { ...sourceResolve, test: { ...OPTIONS, name: "cli", exclude: [...configDefaults.exclude, "test/fixtures/**", ...SHARED] } },
+      { ...sourceResolve, test: { ...OPTIONS, name: "codemod", include: SHARED, isolate: false, setupFiles: ["./test/shared-process.ts"] } },
+    ],
   },
 });
