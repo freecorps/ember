@@ -78,19 +78,25 @@ describe("tabs: one leader writes, followers go through it", () => {
     const srv = engineServer();
     srv.m("messages:send", { channel: "a", body: "from b" });
     await b.t.load();
-    await b.t.setIdentity({ subject: "ada" });
+    const ada = { subject: "ada" };
+    await b.t.applyPatch(upd("messages:list", { channel: "b" }, srv.q("messages:list", { channel: "a" })));
+    await b.t.setIdentity(ada);
+    // (What does not say whose it is, from before she signed in, is not hers.)
+    expect((await a.t.runQueryLocally({ ...req("messages:list", { channel: "a" }), identity: ada }))!.value).toEqual([]);
     await b.t.applyPatch(upd("messages:list", { channel: "a" }, srv.q("messages:list", { channel: "a" })));
     await b.t.persistPending.setClientId("shared-client");
     await b.t.persistPending.put({ mid: "m1", shard: SHARD, fn: "messages:send", args: { big: 2n ** 62n, bytes: new Uint8Array([1, 2]) }, createdAt: 1 });
     // the leader sees all of it; so does the follower, through the leader
-    expect(bodies((await a.t.runQueryLocally(req("messages:list", { channel: "a" })))!.value)).toEqual(["from b"]);
-    expect((await b.t.runQueryLocally(req("messages:search", { q: "from" })))!.value).toEqual(["from b"]);
+    expect(bodies((await a.t.runQueryLocally({ ...req("messages:list", { channel: "a" }), identity: ada }))!.value)).toEqual(["from b"]);
+    expect((await b.t.runQueryLocally({ ...req("messages:search", { q: "from" }), identity: ada }))!.value).toEqual(["from b"]);
+    // (Signed out, nobody reads what is hers.)
+    expect(await a.t.runQueryLocally(req("messages:search", { q: "from" }))).toBeUndefined();
     expect(await a.t.persistPending.getClientId()).toBe("shared-client");
     const [pending] = await a.t.persistPending.load();
     expect(pending!.args).toEqual({ big: 2n ** 62n, bytes: new Uint8Array([1, 2]) });
     expect(await a.t.load()).toEqual({ identity: { subject: "ada" } });
     // errors cross too
-    await expect(b.t.runQueryLocally(req("messages:list", { channel: 1 }))).rejects.toThrow(/channel/);
+    await expect(b.t.runQueryLocally({ ...req("messages:list", { channel: 1 }), identity: ada })).rejects.toThrow(/channel/);
   });
 
   it("asked which queued mutations are still there, a follower hears the leader's storage", async () => {

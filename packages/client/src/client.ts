@@ -1411,7 +1411,8 @@ export class EmberClient {
   /**
    * Replace the token source (sign in / out / switch user). Open sockets re-auth (`{t:"auth"}`) in place. For another
    * user, the values of the one before leave the screen at once, and mutations wait until the shard has taken the new
-   * token. One called before the new source has answered runs as whom it answers for.
+   * token. One called before the new source has answered runs as whom it answers for. `undefined` is a sign-out, for offline
+   * storage too: not for a session that is still loading.
    */
   setAuth(fetcher: AuthTokenFetcher | undefined): void {
     // A source replacing one in use may answer for someone else: until its token says who, the stored identity is not
@@ -1454,7 +1455,10 @@ export class EmberClient {
       }
       this.settingAuth = true;
       try {
+        const named = this.storedIdentity !== null;
         this.rememberIdentity(null);
+        // Told also when the storage remembers nobody: what a token did not say whose it was goes there.
+        if (!named) this.storeIdentity(null);
         this.keepUser(null);
       } finally {
         this.settingAuth = false;
@@ -1560,6 +1564,7 @@ export class EmberClient {
           this.armRefresh(t);
           const id = t ? jwtIdentity(t) : null;
           if (!t || id) this.rememberIdentity(id);
+          else this.forgetStored();
           this.keepUser(id);
           if (changed) this.recomputeLayers();
           // Sockets that run as someone else since (the source answers for another user, or for nobody), or whose
@@ -1780,6 +1785,15 @@ export class EmberClient {
     void Promise.resolve()
       .then(() => offline.setIdentity!(id))
       .catch(() => undefined);
+  }
+
+  /** The source answered with a token that does not say who it is: nothing runs as the user stored before any more. */
+  private forgetStored(): void {
+    this.identityTold = true;
+    if (!this.storedIdentity) return;
+    this.storedIdentity = null;
+    this.rereadLocal();
+    this.storeIdentity(null);
   }
 
   private rememberIdentity(id: LocalIdentity | null): void {

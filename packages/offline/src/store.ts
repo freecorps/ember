@@ -18,11 +18,14 @@
 // together (nothing else in between) are applied in order in memory and committed as one backend transaction per
 // shard. A commit that fails rolls the memory of all of them back (they all reject), as if each had failed alone.
 //
-// One user at a time. A row does not say whose it is, and its content is what its last owner's value held. So a shard
-// holds the values of one signed-in user at most: before a value of another one is stored, and before a query runs for
-// another one, what the first one's values hold there is dropped (`makeWay`, in the write queue, so no order of calls
-// or tabs gets past it). Signed out drops nothing, for the same user may be back; nothing runs over that user's rows
-// meanwhile. Pending mutations are not touched: each has its own identity.
+// One user at a time. A row does not say whose it is, and its content is what the value stored last held. So every
+// value counts for somebody (`holder`: its user, a visitor, or nobody known), and two rules keep them apart, in the
+// write queue, so no order of calls or tabs gets past them:
+//   - a query runs for a signed-in user once the values that hold rows for anybody else signed in are dropped from the
+//     shard (`makeWay`); signed out it drops nothing, for that user may be back, and does not run while there are any;
+//   - a value shares no row with one of somebody else: before it is stored, those that do are dropped (`makeRoom`). Only
+//     a visitor's drops nothing: what it holds anyone may read, and it is what the row holds from then on.
+// Pending mutations are not touched: each has its own identity.
 //
 // Reactive local results. `watchQueryLocally` keeps the read set of each local run (`runLocalQuery`) and re-runs
 // the query when replicated rows change inside it (this store's writes, another tab's through the leader, or a
@@ -179,7 +182,12 @@ interface Watch {
 
 const DAY = 86_400_000;
 /** A signed-in user's owner key: not signed out, unknown or unsaid. */
-const isUser = (owner: string | undefined): owner is string => owner !== undefined && owner !== ownerKey(null) && owner !== UNKNOWN_OWNER;
+const VISITOR = ownerKey(null);
+const isUser = (owner: string | undefined): owner is string => owner !== undefined && owner !== VISITOR && owner !== UNKNOWN_OWNER;
+/** Whom such values count for (`meta.lastUser`) once the one who stored them signed out, and nobody knows who it was: no one. */
+const GONE = "-";
+/** A value that does not say whose it is: an opaque token, a server render, an older client. */
+const isNameless = (owner: string | undefined): boolean => owner === undefined || owner === UNKNOWN_OWNER;
 /** Log entries per record before it is rewritten whole. */
 const MAX_LOG = 64;
 const ROW = "$row";
@@ -531,20 +539,18 @@ export class OfflineStore implements StorageAdapter {
   /** Applies a burst of updates in order, then commits once per shard (all of a shard's updates, or none of them). */
   private async applyBurst(items: Pending[]): Promise<void> {
     if (this.burst === items) this.burst = null;
-    // (Of two users, from two tabs: one after the other, each with the shard to itself.)
-    const parts: Array<{ user: string | undefined; items: Pending[] }> = [];
+    // (What counts for two people, from two tabs or around a sign-out: one after the other.)
+    const parts: Array<{ holder: string | undefined; items: Pending[] }> = [];
     for (const it of items) {
       const owner = updateOwner(it.u);
-      const user = isUser(owner) ? owner : undefined;
+      const holder = isNameless(owner) ? this.userOf(this.meta.identity) : owner;
       const last = parts.at(-1);
-      if (last && (!user || !last.user || last.user === user)) {
-        last.items.push(it);
-        last.user ??= user;
-      } else parts.push({ user, items: [it] });
+      if (last && last.holder === holder) last.items.push(it);
+      else parts.push({ holder, items: [it] });
     }
     for (const part of parts) {
       try {
-        await this.applyBurstInner(part.items, part.user);
+        await this.applyBurstInner(part.items, part.holder);
       } finally {
         // Whatever the burst staged and did not undo is what storage holds now (or it failed to stage: nothing).
         this.rows.release();
@@ -552,13 +558,15 @@ export class OfflineStore implements StorageAdapter {
     }
   }
 
-  private async applyBurstInner(items: Pending[], user: string | undefined): Promise<void> {
+  private async applyBurstInner(items: Pending[], holder: string | undefined): Promise<void> {
     const txs = new Map<string, { tx: ShardTx; items: Pending[] }>();
     const failed = new Map<string, unknown>();
     for (const shard of new Set(items.map((it) => it.u.shard))) {
       try {
         await this.ensureShard(shard);
-        if (user && items.some((it) => it.u.shard === shard && updateOwner(it.u) === user)) await this.dropOthers(shard, user);
+        const mine = items.filter((it) => it.u.shard === shard).map((it) => it.u);
+        if (mine.some((u) => isNameless(updateOwner(u)))) await this.settleNameless();
+        if (holder !== VISITOR) await this.makeRoom(shard, holder, mine);
       } catch (e) {
         failed.set(shard, e);
       }
@@ -1016,55 +1024,82 @@ export class OfflineStore implements StorageAdapter {
     }
   }
 
-  /** The stored values that hold rows of a shard for a signed-in user other than `me`. (One without rows is only shown to its owner.) */
+  /** Whom a stored value counts for: its user, a visitor, or (undefined) nobody that the storage knows of. */
+  private holder(r: Rec): string | undefined {
+    return isNameless(r.owner) ? this.lastUser() : r.owner;
+  }
+
+  /**
+   * The stored values that hold rows of a shard for somebody else than `me`: not a visitor's, and for who is signed out
+   * not what nobody is known to have stored. (A value without rows is only shown to its owner.)
+   */
   private othersIn(shard: string, me: string): Rec[] {
+    const last = this.lastUser();
     const out: Rec[] = [];
-    for (const r of this.records.values()) if (r.shard === shard && r.ids.length && isUser(r.owner) && r.owner !== me) out.push(r);
+    for (const r of this.records.values()) {
+      if (r.shard !== shard || !r.ids.length || r.owner === VISITOR) continue;
+      const holder = isNameless(r.owner) ? last : r.owner;
+      if (holder !== me && (holder !== undefined || isUser(me))) out.push(r);
+    }
     return out;
   }
 
   /**
-   * Drops what values of other users hold in a shard, and with them any value that shares a row with one: that row's
-   * content may be what the other user got.
-   */
-  private async dropOthers(shard: string, me: string): Promise<void> {
-    const others = this.othersIn(shard, me);
-    if (!others.length) return;
-    const ids = new Set(others.flatMap((r) => r.ids));
-    const drop = new Set(others);
-    for (const r of this.records.values()) if (r.shard === shard && r.ids.some((id) => ids.has(id))) drop.add(r);
-    await this.dropRecords([...drop]);
-  }
-
-  /**
-   * Whether a query may run over the rows of `shard` for `me`, once what is not that user's to read is dropped. A drop
-   * that fails throws: nothing runs. Values that do not say whose they are (an opaque token; an older client) are the last
-   * user's who was signed in, as far as the storage knows (`lastUser`); without one, only who is not known either reads them.
+   * Whether a query may run over the rows of `shard` for `me`, once what others' values hold there is dropped, and with
+   * them any value that shares a row with one (stored by an older version: that row's content may be what the other
+   * user got). A drop that fails throws: nothing runs.
    */
   private async makeWay(shard: string, me: string): Promise<boolean> {
-    if (!isUser(me)) return !this.othersIn(shard, me).length;
-    await this.dropOthers(shard, me);
-    if (this.lastUser() !== me) await this.dropRecords(this.unnamed().filter((r) => r.shard === shard && r.ids.length));
+    const others = this.othersIn(shard, me);
+    if (!others.length) return true;
+    if (!isUser(me) && others.some((r) => this.holder(r) !== GONE)) return false;
+    await this.dropSharing(shard, new Set(others.flatMap((r) => r.ids)), () => true);
     return true;
   }
 
-  private unnamed(): Rec[] {
-    return [...this.records.values()].filter((r) => r.owner === undefined || r.owner === UNKNOWN_OWNER);
+  /** Before values that count for `holder` (not a visitor) are stored: no value of somebody else shares a row with them. */
+  private async makeRoom(shard: string, holder: string | undefined, updates: QueryUpdate[]): Promise<void> {
+    if (holder) await this.makeWay(shard, holder);
+    const theirs = (r: Rec) => this.holder(r) !== holder;
+    if (![...this.records.values()].some((r) => r.shard === shard && r.ids.length && theirs(r))) return;
+    const { manifest } = this.options.schema;
+    const ids = updates.filter((u) => this.replicated.has(u.fn)).flatMap((u) => documentsIn(manifest, u.value, undefined, this.options.foreignIds).map((f) => f.doc._id));
+    await this.dropSharing(shard, new Set(ids), theirs);
   }
 
-  /**
-   * The owner key of the user whom values that do not say whose they are count for: the last one signed in here, once
-   * those of the user before were dropped (`setIdentity`). Undefined: nobody that the storage knows of.
-   */
-  private lastUser(): string | undefined {
-    const { identity, lastUser = identity } = this.meta;
-    // (An older version records `identity` only.)
-    if (!lastUser || (identity !== undefined && identity !== lastUser)) return undefined;
+  private async dropSharing(shard: string, ids: ReadonlySet<string>, which: (r: Rec) => boolean): Promise<void> {
+    const drop = [...this.records.values()].filter((r) => r.shard === shard && r.ids.some((id) => ids.has(id)) && which(r));
+    if (drop.length) await this.dropRecords(drop);
+  }
+
+  private userOf(identity: string | undefined): string | undefined {
+    if (!identity) return undefined;
     try {
-      return ownerKey(decodeJson(lastUser) as LocalIdentity);
+      return ownerKey(decodeJson(identity) as LocalIdentity);
     } catch {
       return undefined;
     }
+  }
+
+  /** Whom the values that do not say whose they are count for. Undefined: nobody that the storage knows of. */
+  private lastUser(): string | undefined {
+    // (An older version records `identity` only.)
+    const last = this.meta.lastUser ?? this.meta.identity;
+    return last === GONE ? GONE : this.userOf(last);
+  }
+
+  /** Such a value counts for who is signed in when it is stored: those of whoever was before go first, in every shard. */
+  private async settleNameless(): Promise<void> {
+    const now = this.meta.identity ?? "";
+    if ((this.meta.lastUser ?? now) === now) return;
+    for (const shard of [...this.unloaded]) await this.ensureShard(shard);
+    await this.dropNameless();
+    await this.setMeta("lastUser", now);
+  }
+
+  private async dropNameless(): Promise<void> {
+    const rs = [...this.records.values()].filter((r) => isNameless(r.owner));
+    if (rs.length) await this.dropRecords(rs);
   }
 
   async runQueryLocally(req: LocalQueryRequest): Promise<LocalQueryResult | undefined> {
@@ -1089,8 +1124,7 @@ export class OfflineStore implements StorageAdapter {
     const fromCache = async (): Promise<{ result: LocalQueryResult | undefined }> => {
       if (!cached) return { result: undefined };
       if (cached.owner !== undefined && !mine) return { result: undefined };
-      const last = this.lastUser();
-      if (cached.owner === undefined && isUser(me) && last !== undefined && last !== me) return { result: undefined };
+      if (cached.owner === undefined && this.lastUser() !== (isUser(me) ? me : undefined)) return { result: undefined };
       try {
         const value = await this.valueOf(cached);
         // Its rows may have moved to what another user got since: only the value as the server sent it.
@@ -1253,18 +1287,16 @@ export class OfflineStore implements StorageAdapter {
 
   async setIdentity(identity: LocalIdentity | null): Promise<void> {
     await this.enqueue(async () => {
-      const v = identity ? encodeJson(identity) : null;
-      const same = identity !== null && this.lastUser() === ownerKey(identity);
       // Who it was so far, before it changes: kept past a sign-out, and past a crash in between.
       if (this.meta.lastUser === undefined) await this.setMeta("lastUser", this.meta.identity ?? "");
-      await this.setMeta("identity", v);
-      if (v === null) return;
-      if (!same) {
-        // What does not say whose it is was the user's before: only without it does the rest count for this one.
-        for (const shard of [...this.unloaded]) await this.ensureShard(shard);
-        await this.dropRecords(this.unnamed());
+      await this.setMeta("identity", identity ? encodeJson(identity) : null);
+      if (identity) await this.settleNameless();
+      else if (!this.userOf(this.meta.lastUser)) {
+        // Nobody knows who signed out, nor could tell the next one apart: what does not say whose it is goes (from a shard
+        // that is not read yet, when it is).
+        await this.setMeta("lastUser", GONE);
+        await this.dropNameless();
       }
-      await this.setMeta("lastUser", v);
     });
   }
 
@@ -1278,7 +1310,8 @@ export class OfflineStore implements StorageAdapter {
 
   /**
    * Forget every cached result and replicated row (e.g. on sign-out on a shared device). Pending mutations stay. Without it,
-   * what a user stored stays on the device until another one signs in and uses the same shard; nobody else is shown it.
+   * what a user stored stays on the device, in each shard until another one uses it; no local query shows it to anybody
+   * else. An app that reads the storage itself (TinyBase tables) must call this at sign-out.
    * An app that starts before its token source has answered, or offline, runs local queries as the last user who was
    * signed in and did not sign out.
    */

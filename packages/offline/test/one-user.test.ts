@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, stableStringify, unsafeRef, type EmberClientOptions, type LocalIdentity, type QuerySnapshot, type QueryUpdate, type StorageAdapter } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { query, v } from "@freecorps/ember-server";
-import type { OfflineBackend } from "../src/backend.ts";
+import { ownerKey, recordKey, type OfflineBackend } from "../src/backend.ts";
 import { expoSqliteStorage } from "../src/expo-sqlite.ts";
 import type { OfflineStore } from "../src/index.ts";
 import { RemoteStorage, serveStorage, type Endpoint } from "../src/remote.ts";
@@ -277,11 +277,12 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     await s.applyPatch(upd("latest", [row(3, "also public")], { args: { channel: "a", n: 1 }, identity: null }));
     await s.setIdentity(ana);
     expect(await local(s, "list", ana)).toEqual(["public", "page", "also public"]);
-    // She gets more of the second row than a visitor does.
+    // She gets more of the second row than a visitor does: what holds it for a visitor goes.
     await s.applyPatch(upd("latest", [row(2, "page, with her note")], { args: { channel: "a", n: 9 }, identity: ana }));
+    expect(await local(s, "list", ana)).toEqual(["page, with her note", "also public"]);
     await s.setIdentity(null);
-    // Not run over her rows, and the stored value only as the server sent it to a visitor.
-    expect(await local(s, "list", null)).toEqual(["public", "page"]);
+    // Not run over her rows: the stored value.
+    expect(await local(s, "latest", null, { channel: "a", n: 1 })).toEqual(["also public"]);
     await s.close();
     s = make();
     await s.load();
@@ -306,6 +307,8 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     await s.applyPatch(upd("list", [row(4, "elsewhere")], { shard: "org:other" }));
     expect(await local(s, "list", ana)).toEqual(["ana's", "rendered", "older"]);
     await s.setIdentity(null);
+    // Signed out: hers too.
+    expect([await local(s, "count", null, {}), (await s.runQueryLocally({ ...req("list", null), shard: "org:other" }))?.value]).toEqual([undefined, undefined]);
     await s.setIdentity(ana);
     expect(await local(s, "list", ana)).toEqual(["ana's", "rendered", "older"]);
     await s.close();
@@ -325,6 +328,7 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     await s.load();
     await s.setIdentity(ana);
     await s.applyPatch(upd("latest", [row(3, "older")], { args: { channel: "a", n: 2 } }));
+    await s.applyPatch(upd("count", 3, { args: {} }));
     const be = io(s);
     const commit = be.commit.bind(be);
     be.commit = () => {
@@ -332,10 +336,194 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     };
     await expect(s.setIdentity(bob)).rejects.toThrow("disk full");
     be.commit = commit;
+    expect(await local(s, "count", bob, {})).toBeUndefined();
     await s.close();
     const s2 = make();
     expect(await s2.load()).toEqual({ identity: bob });
+    expect(await local(s2, "count", bob, {})).toBeUndefined();
     expect(await local(s2, "list", bob)).toEqual([]);
+  });
+
+  it("a visitor's stored page, a user's draft of a document on it, and a sign-out online: the draft is nobody else's", async () => {
+    const post = (body: string) => row(1, body, { author: "ana" });
+    const srv = new FakeEmberServer({
+      ident: true,
+      verify: (t) => ({ subject: subjectOf(t) }),
+      mutations: {},
+      queries: { "messages:list": () => [post("published")], "messages:mine": (_db: unknown, _args: unknown, ctx: { identity: { subject: string } | null }) => (ctx.identity?.subject === "ana" ? [post("ana's draft")] : []) },
+    });
+    const make = storage();
+    const c = client(srv, make(), null);
+    await seen(c, "list");
+    c.setAuth(async () => jwt("ana"));
+    const mine: string[] = [];
+    c.subscribe(unsafeRef("messages:mine"), A, {}, (s) => mine.push(text(s)));
+    await vi.waitFor(() => expect(mine.at(-1)).toBe("server: ana's draft"));
+    await c.flushStorage();
+    // Signed out with it on the screen: a visitor's value takes the place of hers.
+    c.setAuth(undefined);
+    await vi.waitFor(() => expect(mine.at(-1)).toBe("server: "));
+    await finish(c);
+    for (const who of [null, "bob"]) {
+      const next = client(srv, make(), who, false);
+      nothingOfHers(await all(next));
+      await finish(next);
+    }
+  });
+
+  it("a value of hers that no longer holds a row leaves nothing of it in a visitor's", async () => {
+    // Handed over together with a visitor's from another tab: whose value came last says what the row holds.
+    for (const [order, left] of [["visitor, ana, visitor", ["public 2"]], ["visitor, ana, visitor, ana", []]] as const) {
+      const s = storage()();
+      await s.load();
+      await s.applyPatch(upd("list", [row(1, "public"), row(2, "page")], { identity: null }));
+      await s.setIdentity(ana);
+      const each = order.split(", ").map((who, i) => ({ who, args: { channel: "a", n: i + 7 }, i }));
+      await Promise.all(each.map(({ who, args, i }) => s.applyPatch(upd("latest", [row(1, who === "ana" ? "her note" : `public ${i}`)], { args, identity: who === "ana" ? ana : null }))));
+      for (const { who, args } of each) if (who === "ana") await s.applyPatch(upd("latest", [], { args, identity: ana, version: 2 }));
+      await s.setIdentity(null);
+      expect(await local(s, "list", null)).toEqual(left);
+      await s.setIdentity(bob);
+      expect(await local(s, "list", bob)).toEqual(left);
+    }
+  });
+
+  it("somebody else is another issuer's user of the same name too, and takes nothing in a shard that they do not use", async () => {
+    const s = storage()();
+    await s.load();
+    const elsewhere = { subject: "ana", issuer: "https://elsewhere" };
+    await s.setIdentity(ana);
+    await s.applyPatch(upd("list", [row(1, "ana's")], { identity: ana }));
+    await s.applyPatch(upd("list", [row(2, "ana's")], { identity: ana, shard: "org:other" }));
+    await s.applyPatch(upd("latest", [row(3, "older")], { args: { channel: "a", n: 2 } }));
+    await s.setIdentity(elsewhere);
+    expect(await local(s, "list", elsewhere)).toEqual([]);
+    await s.setIdentity(ana);
+    expect(await local(s, "list", ana)).toEqual([]);
+    expect((await s.runQueryLocally({ ...req("list", ana), shard: "org:other" }))!.value).toEqual([row(2, "ana's")]);
+  });
+
+  it("a store of an older version, signed out since: what does not say whose it is stays the user's before", async () => {
+    const make = storage();
+    let s = make();
+    await s.load();
+    await io(s).setMeta("identity", JSON.stringify(ana));
+    await s.applyPatch(upd("count", 7, { args: {} }));
+    await s.close();
+    s = make();
+    await s.load();
+    await s.setIdentity(null);
+    expect([await local(s, "count", null, {}), await local(s, "count", bob, {})]).toEqual([undefined, undefined]);
+    await s.setIdentity(ana);
+    expect(await local(s, "count", ana, {})).toBe(7);
+  });
+
+  it("a token that does not say who the user is, after one that did: nothing runs as the user stored before", async () => {
+    const { srv, make } = await anaWasHere();
+    const store = make();
+    const c = client(srv, store, "opaque-guest", false);
+    const { fetchToken } = c as unknown as { fetchToken(): Promise<unknown> };
+    const screen: string[] = [];
+    c.subscribe(unsafeRef("messages:list"), A, {}, (s) => screen.push(text(s)));
+    await vi.waitFor(() => expect(screen.at(-1)).toBe(`local: ${HERS}`));
+    // The source answers.
+    await fetchToken.call(c);
+    await vi.waitFor(() => expect(screen.at(-1)).not.toContain(HERS));
+    nothingOfHers(await all(c));
+    await finish(c);
+    // Nor at the next start, before the source has answered.
+    nothingOfHers(await all(client(srv, make(), "opaque-guest", false)));
+    const back = client(srv, make(), "ana", false);
+    await back.ready();
+    await fetchToken.call(back);
+    expect(await seen(back, "list")).toContain(`local: ${HERS}`);
+  });
+
+  it("a user whose token does not say who it is signs out: what they stored is gone, though the disk is full; another source alone changes nothing", async () => {
+    for (const full of [false, true]) {
+      const srv = server();
+      const make = storage();
+      const c = client(srv, make(), "opaque-ana");
+      await seen(c, "list");
+      await seen(c, "list", { channel: "b" });
+      c.setAuth(async () => "refreshed-ana");
+      await finish(c);
+      const store = make();
+      const d = client(srv, store, "opaque-ana", false);
+      expect(await seen(d, "list")).toEqual([`local: ${HERS}`]);
+      const be = io(store);
+      const commit = be.commit.bind(be);
+      if (full)
+        be.commit = () => {
+          throw new Error("disk full");
+        };
+      d.setAuth(undefined);
+      await sleep(0);
+      await d.flushStorage();
+      // Before anything reads it.
+      if (!full) expect([...(store as unknown as { records: Map<string, unknown> }).records.keys()]).toEqual([]);
+      nothingOfHers(await all(d));
+      be.commit = commit;
+      await finish(d);
+      for (const who of [null, "opaque-other", "bob"]) {
+        const next = client(srv, make(), who, false);
+        nothingOfHers(await all(next));
+        await finish(next);
+      }
+    }
+  });
+
+  it("another source that has not answered yet does not end who is stored", async () => {
+    const { srv, make } = await anaWasHere();
+    const store = make();
+    const c = client(srv, store, "ana", false);
+    c.setAuth(() => new Promise<string>(() => {}));
+    await c.ready();
+    await finish(c);
+    const s = make();
+    expect(await s.load()).toEqual({ identity: ana });
+  });
+
+  it("the source said that nobody is signed in before the storage was read: the next start knows", async () => {
+    const { srv, make } = await anaWasHere();
+    const store = make();
+    const load = store.load.bind(store);
+    store.load = () => sleep(10).then(load);
+    const c = client(srv, store, null, false, { auth: async () => null });
+    await (c as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+    await c.ready();
+    await finish(c);
+    nothingOfHers(await all(client(srv, make(), "ana", false)));
+  });
+
+  it("what a visitor stores drops nothing of a user's, also where they share a row", async () => {
+    const s = storage()();
+    await s.load();
+    await s.setIdentity(ana);
+    await s.applyPatch(upd("list", [row(1, "hers"), row(2, "hers")], { identity: ana }));
+    await s.setIdentity(null);
+    await s.applyPatch(upd("latest", [row(1, "public")], { args: { channel: "a", n: 1 }, identity: null }));
+    expect(await local(s, "latest", null, { channel: "a", n: 1 })).toEqual(["public"]);
+    await s.setIdentity(ana);
+    expect(await local(s, "list", ana)).toEqual(["public", "hers"]);
+  });
+
+  it("a store where an older version left one row to a visitor's value and to a user's: neither the visitor nor the next user reads it", async () => {
+    const make = storage();
+    let s = make();
+    await s.load();
+    await s.setIdentity(null);
+    await s.applyPatch(upd("list", [row(1, "public"), row(2, "page")], { identity: null }));
+    const doc = row(1, "ana's draft");
+    const { shard, fn, args, argsJson } = upd("latest", [], { args: { channel: "a", n: 9 } });
+    await io(s).commit(SHARD, { upsert: [{ table: "messages", doc }], put: [{ key: recordKey(shard, fn, argsJson), shard, fn, args, argsJson, value: [doc], version: 1, owner: ownerKey(ana), updatedAt: Date.now(), ids: [doc._id] }] });
+    await s.close();
+    s = make();
+    await s.load();
+    expect(await local(s, "list", null)).toBeUndefined();
+    expect(await local(s, "latest", ana, { channel: "a", n: 9 })).toEqual(["page", "ana's draft"]);
+    await s.setIdentity(bob);
+    expect(await local(s, "list", bob)).toEqual([]);
   });
 
   it("two tabs, two people, one leader: open watches run again as their own user, and no message carries a row to the other", async () => {

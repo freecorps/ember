@@ -76,11 +76,18 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
 - IndexedDB, memory and TinyBase reset the replica on any schema change (SQLite only when the migration planner
   refuses). OPFS needs a module Worker and `createSyncAccessHandle`; only Chromium is tested here. The OPFS pool keeps
   `capacity` files open (two per database: the main one plus one per shard).
-- The device keeps the offline values of one signed-in user. When another one signs in, the first one's go; signing
-  out keeps them for the same user, and shows them to nobody else. `clear()` on the storage removes them at once: call
-  it at sign-out on a shared device, and always when your tokens do not say who the user is (not a JWT with `sub`).
+- A shard keeps the offline values of one signed-in user. Signing out keeps them on the device for the same user, and no
+  local query shows them to anybody else. When another user signs in, the first one's go from each shard that the second
+  one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once: call it at sign-out on a
+  shared device.
+- An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
+  sign-out.
+- With tokens that do not say who the user is (not a JWT with `sub`), two users cannot be told apart. `setAuth(undefined)`
+  drops what such a user stored; where a session ends in another way (the source answers `null`, or goes over to another
+  user's token), call `clear()`.
 - An app that starts before its token source has answered, or without a network, runs local queries as the last user
-  who was signed in and did not sign out.
+  who was signed in and did not sign out. `setAuth(undefined)` is a sign-out: do not call it while your session is still
+  loading, or a start without a network shows nothing.
 - Local identity comes from the JWT's `sub` / `iss`, unverified. A queued mutation only goes out under the identity
   that issued it.
 
