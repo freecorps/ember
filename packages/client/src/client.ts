@@ -2000,7 +2000,17 @@ export class EmberClient {
       conn.authGen = this.authGen;
       this.chans.onAuth(conn.shard);
       this.sendRefused(conn);
+      this.askAgain(conn);
     }
+  }
+
+  /**
+   * The socket goes on as the same user, whose values were taken away meanwhile (signed out and in again in one turn, as
+   * a provider that mounts again does): the shard sent them already, and would only send what changes.
+   */
+  private askAgain(conn: Conn): void {
+    const lost = (s: Sub) => !s.confirmed && !s.error && s.awaitingReply === false;
+    if ([...conn.qids.values()].some(lost)) for (const sub of this.takeSubs(conn, lost)) this.sendSub(conn, sub);
   }
 
   /** The tag of the frames that arrive: who the socket was last told to run as. */
@@ -2067,14 +2077,15 @@ export class EmberClient {
     // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused).
     this.chans.onAuth(conn.shard, other);
     for (const sub of subs) this.sendSub(conn, sub);
+    if (kept) this.askAgain(conn);
     // Subscriptions refused as expired while no fresh token was available: they run under this `auth` (a fresh token,
     // or signed out: no token never expires; a later sign-in re-evaluates them like every registered subscription).
     this.sendRefused(conn);
   }
 
   /** The socket's subscriptions, ended on it and under new qids. */
-  private takeSubs(conn: Conn): Sub[] {
-    const subs = [...conn.qids.values()];
+  private takeSubs(conn: Conn, which: (sub: Sub) => boolean = () => true): Sub[] {
+    const subs = [...conn.qids.values()].filter(which);
     for (const sub of subs) {
       this.send(conn, { t: "unsub", qid: sub.qid });
       conn.qids.delete(sub.qid);

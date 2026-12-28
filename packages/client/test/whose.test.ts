@@ -236,3 +236,21 @@ it("a list's next page that starts from one that came under a token that does no
   expect(stored.filter((u) => JSON.stringify(u.value).includes("carl") && !u.ownerUnknown)).toEqual([]);
   c.close();
 });
+
+it.each([["the same token", jwt("ana")], ["a renewed one", `${jwt("ana")}2`]])("signed out and in again as the same user in one turn, as a provider that mounts again does (%s): asked again, not left loading", async (_, token) => {
+  const s = server();
+  const c = makeClient(s, { auth: async () => jwt("ana") });
+  const seen = watch(c);
+  await until(() => seen.at(-1) === "server: for ana");
+  c.setAuth(undefined);
+  c.setAuth(async () => token);
+  expect(seen.at(-1)).toBe("loading");
+  await until(() => seen.at(-1) === "server: for ana");
+  // Once: nothing else is asked again.
+  const [ws] = s.open(SHARD) as [FakeSocket];
+  expect(ws.sent.filter((m) => m !== "ping" && m.t === "sub")).toHaveLength(2);
+  write(s);
+  await tick(10);
+  expect([seen.at(-1), s.subscriptionCount(SHARD)]).toEqual(["server: for ana", 1]);
+  c.close();
+});
