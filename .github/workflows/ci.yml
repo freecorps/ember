@@ -13,7 +13,7 @@
 #   - check:   single required status check (`Check`) for branch protection — passes only when every job passed or
 #              was legitimately skipped by `changes`, and posts a run summary table to `$GITHUB_STEP_SUMMARY`.
 #
-# release.yml calls this workflow before publishing.
+# release.yml calls this workflow before publishing, and nightly.yml every night.
 name: ci
 
 on:
@@ -21,16 +21,12 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
-  # Everything, whatever passed before (scripts/ci-passes.mjs).
-  schedule:
-    - cron: "23 7 * * *"
-  workflow_dispatch:
 
 # A new push to a pull request cancels the run of the previous one. On main one run goes at a time and always finishes, and
 # the next one is of the latest commit: what several merges in a row put there is tested together (each was tested in its
-# pull request), and does not hold the runners of the pull requests. A release gets its own run.
+# pull request), and does not hold the runners of the pull requests. A release and a nightly run each get their own.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.sha }}
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -112,6 +108,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           save-bun-cache: "true"
+      - run: node scripts/ci-passes.mjs lock types
       - name: Typecheck (tsgo), knip, lint:any, lint:singletons, lint:turn-guard, and script tests
         run: |
           set -euo pipefail
@@ -124,9 +121,12 @@ jobs:
           p_dash=$!
           bun run --cwd apps/example-expo typecheck &
           p_expo=$!
+          # A test that reads the source of every package.
+          bun run --cwd packages/auth test:repo &
+          p_repo=$!
           rc=0
           bun run typecheck || rc=1
-          for pid in "$p_scripts" "$p_knip" "$p_dash" "$p_expo"; do
+          for pid in "$p_scripts" "$p_knip" "$p_dash" "$p_expo" "$p_repo"; do
             wait "$pid" || rc=1
           done
           exit "$rc"
@@ -140,6 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock pack
       - name: Restore verify-pack npm cache
         id: npm-cache
         uses: actions/cache/restore@v6
@@ -152,7 +153,7 @@ jobs:
       # Packs every package, installs the tarballs in a temp project, runs the CLI and `ember dev`.
       - run: bun scripts/verify-pack.ts --no-build --npm-cache ~/.cache/ember-verify-pack-npm
       - name: Save verify-pack npm cache
-        if: github.event_name == 'push' && steps.npm-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/ember-verify-pack-npm
@@ -171,7 +172,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_runtime
       - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/4
+      # The shard's index sender in a simulation (seconds): it runs the runtime's own code, unlike the models.
+      - if: matrix.shard == 1
+        run: bun run --cwd packages/runtime test:model:gidx-sender
 
   # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, `a1`, `b`, `a2`, `a2-bugs`,
   # `a2-facets` and `g` run in parallel via packages/runtime/test/directory-model/job.ts (each held under 2 minutes). Gated on its own paths
@@ -186,6 +191,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_directory_model
       - run: bun run --cwd packages/runtime test:model:job all
 
   # The replicated tables' model check (docs/design/replicated-snapshots.md §12, #220): Node, all jobs of
@@ -201,11 +207,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_replicated_model
       - run: bun run --cwd packages/runtime test:model:replicated all
 
   # The global indexes' model check (docs/design/routing.md §4, #248): Node, every job and every seeded bug of
-  # packages/runtime/test/gidx-model/job.ts, on all of the runner's cores (held under 2 minutes). Then the
-  # shard's sender in a simulation (sender.ts, seconds), and the projections'
+  # packages/runtime/test/gidx-model/job.ts, on all of the runner's cores (held under 2 minutes). Then the projections'
   # (docs/design/projections.md §2, #249), which share their builds with it, in four parts. Gated on their own paths
   # (the models, the checker and the protocols' files); required through `Check` when it runs.
   test_gidx_model:
@@ -217,8 +223,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_gidx_model
       - run: bun run --cwd packages/runtime test:model:gidx
-      - run: bun run --cwd packages/runtime test:model:gidx-sender
       - run: bun run --cwd packages/runtime test:model:projections 1/4
       - run: bun run --cwd packages/runtime test:model:projections 2/4
       - run: bun run --cwd packages/runtime test:model:projections 3/4
@@ -238,6 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_convex_corpus
       - name: Restore the corpus package caches
         uses: actions/cache@v6
         with:
@@ -269,6 +276,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_cli
       - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/8
 
   test_auth:
@@ -291,6 +299,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_auth
       - run: ${{ matrix.run }}
 
   # Auth model checks: Worker-side refresh (docs/design/auth-refresh.md §8) with model R's no-move part
@@ -306,6 +315,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_auth_model test_auth_directory_model
       - name: Run affected auth model checks
         env:
           RUN_REFRESH: ${{ needs.changes.outputs.test_auth_model }}
@@ -335,6 +345,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_auth_commands_model
       - run: bun run --cwd packages/auth test:model:commands
         env:
           EMBER_COMMANDS_MODEL_PART: ${{ matrix.part }}
@@ -356,6 +367,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_e2ee
       - run: ${{ matrix.run }}
 
   test_e2ee_example:
@@ -368,6 +380,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/setup-chromium
+      - run: node scripts/ci-passes.mjs lock test_e2ee_example
       - run: bun run --cwd examples/e2ee test
 
   # Real-Chromium suites for offline, dashboard, and packages/e2ee (shared Chromium cache, zero apt when libs exist).
@@ -381,6 +394,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/setup-chromium
+      - run: node scripts/ci-passes.mjs lock test_browser
+        env:
+          BROWSER_PACKAGES: ${{ needs.changes.outputs.browser_packages }}
       - name: Run affected browser suites
         env:
           BROWSER_PACKAGES: ${{ needs.changes.outputs.browser_packages }}
@@ -406,7 +422,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_rest != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -414,10 +430,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+      - if: github.event_name != 'schedule'
+        run: node scripts/ci-passes.mjs lock test_rest
+        env:
+          REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
       - name: Run rest workspace tests
         env:
           REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
-        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=3 --packages "$REST_PACKAGES"
+        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=3 --packages "$REST_PACKAGES" ${{ github.event_name == 'schedule' && '--locked' || '' }}
 
   # Single required check for branch protection (`Check`). Passes only when every job succeeded or was
   # legitimately skipped by `changes`, so adding or resharding jobs never requires updating rulesets.
@@ -451,8 +471,9 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS" | jq '. as $jobs | {passes: ([(.changes.outputs.keys // "{}") | (if . == "" then "{}" else . end) | fromjson | to_entries[]
-            | select($jobs[.key].result == "success") | .value] | add // {})}' > ci-passes.json
+          echo "$RESULTS" | jq '. as $jobs | (.changes.outputs.keys // "{}" | if . == "" then {} else fromjson end) as $keys
+            | def of($result): [$keys | to_entries[] | select($jobs[.key].result == $result) | .value] | add // {};
+            {passes: of("success"), failures: of("failure")}' > ci-passes.json
       - name: Store it for the next runs (scripts/ci-passes.mjs)
         continue-on-error: true
         uses: actions/upload-artifact@v7

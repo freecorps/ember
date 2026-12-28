@@ -6,6 +6,24 @@ import { sharedReferences, shardWorkspaces } from "./run-rest-tests.mjs";
 
 const workspaces = readWorkspaces();
 
+/** The files under `src` that `start` imports, directly or not, and `start`. */
+function importsOf(start: string[], src: string): Set<string> {
+  const seen = new Set<string>();
+  const queue = [...start];
+  while (queue.length) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const m of readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+      let target = path.resolve(path.dirname(file), m[1]!);
+      if (target.endsWith(".js")) target = `${target.slice(0, -3)}.ts`;
+      if (!target.endsWith(".ts")) target = existsSync(`${target}.ts`) ? `${target}.ts` : path.join(target, "index.ts");
+      if (target.startsWith(src + path.sep) && existsSync(target)) queue.push(target);
+    }
+  }
+  return seen;
+}
+
 describe("ci-changes", () => {
   test("runtime and CLI test edits run their own suites without rebuilding consumers", () => {
     const runtime = "packages/runtime/test/index-sender.test.ts";
@@ -122,19 +140,7 @@ describe("ci-changes", () => {
       ...["migrate", "codegen"].flatMap((d) => readdirSync(path.join(src, d)).filter((f) => f.endsWith(".ts")).map((f) => path.join(src, d, f))),
       path.join(src, "build.ts"),
     ];
-    const seen = new Set<string>();
-    const queue = [...start];
-    while (queue.length) {
-      const file = queue.pop()!;
-      if (seen.has(file)) continue;
-      seen.add(file);
-      for (const m of readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
-        let target = path.resolve(path.dirname(file), m[1]!);
-        if (target.endsWith(".js")) target = `${target.slice(0, -3)}.ts`;
-        if (!target.endsWith(".ts")) target = existsSync(`${target}.ts`) ? `${target}.ts` : path.join(target, "index.ts");
-        if (target.startsWith(src + path.sep) && existsSync(target)) queue.push(target);
-      }
-    }
+    const seen = importsOf(start, src);
     expect(seen.size).toBeGreaterThan(start.length);
     for (const file of seen) {
       const rel = path.relative(ROOT, file).split(path.sep).join("/");
@@ -142,9 +148,32 @@ describe("ci-changes", () => {
     }
   });
 
+  test("the runtime suite runs on every packages/cli/src file that its test of the CLI's index commands loads", () => {
+    const src = path.join(ROOT, "packages", "cli", "src");
+    const suite = readFileSync(path.join(ROOT, "packages/runtime/test/index-build-walk.test.ts"), "utf8");
+    const names = JSON.parse(/\[("[^\]]+")\]\.map\(\(m\) => import\(new URL\(`\.\.\/\.\.\/cli/.exec(suite)![0].replace(/\.map[\s\S]*/, "")) as string[];
+    expect(names).toContain("index-commands");
+    for (const file of importsOf(names.map((n) => path.join(src, `${n}.ts`)), src)) {
+      const rel = path.relative(ROOT, file).split(path.sep).join("/");
+      expect(detectChanges([rel], workspaces).test_runtime, rel).toBe(true);
+    }
+    expect(detectChanges(["packages/cli/src/migrate/index.ts"], workspaces).test_runtime).toBe(false);
+  });
+
+  test("a document or README that a suite reads runs that suite, and only a README the package too", () => {
+    const tested = (file: string) => detectChanges([file], workspaces);
+    expect(tested("docs/design/contracts.md")).toMatchObject({ test_auth: true, test_cli: false, pack: false });
+    expect(tested("docs/migrate-from-convex.md")).toMatchObject({ test_cli: true, test_auth: false, pack: false });
+    expect(tested("docs/spikes/node-actions/libraries.json").test_cli).toBe(true);
+    expect(tested("packages/convex-compat/README.md")).toMatchObject({ rest_packages: "@freecorps/ember-convex-compat", pack: true });
+    expect(tested("examples/chat/web/src/main.tsx").rest_packages).toContain("@freecorps/eslint-plugin-ember");
+  });
+
   test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {
-    // Runtime code the models do not describe, or a runtime dependency: the runtime suites, not the model.
-    for (const files of [["packages/runtime/src/stubs.ts"], ["packages/server/src/limits.ts"], ["packages/runtime/test/directory.test.ts"]]) {
+    // What e.test.ts runs: the merge, and the server that it imports.
+    for (const file of ["packages/runtime/src/directory-merge.ts", "packages/server/src/limits.ts", "packages/values/src/index.ts"]) expect(detectChanges([file], workspaces).test_directory_model, file).toBe(true);
+    // Runtime code the models neither describe nor run: the runtime suites, not the model.
+    for (const files of [["packages/runtime/src/stubs.ts"], ["packages/runtime/test/directory.test.ts"]]) {
       const r = detectChanges(files, workspaces);
       expect(r.test_runtime).toBe(true);
       expect(r.test_directory_model).toBe(false);
@@ -325,7 +354,7 @@ describe("ci-changes", () => {
   });
 
   test("a cli-only change runs the e2ee suite (its migration tests run the CLI's deploy guard)", () => {
-    const r = detectChanges(["packages/cli/src/deploy/preflight.ts"], workspaces);
+    const r = detectChanges(["packages/cli/src/deploy/ai.ts"], workspaces);
     expect(r.all).toBe(false);
     expect(r.test_cli).toBe(true);
     expect(r.test_e2ee).toBe(true);
@@ -347,7 +376,8 @@ describe("ci-changes", () => {
     expect(r.types).toBe(true);
     expect(r.pack).toBe(false);
     expect(r.test_rest).toBe(true);
-    expect(r.rest_packages).toBe("@freecorps/ember-example-chat");
+    // (The ESLint plugin's tests lint the examples.)
+    expect(r.rest_packages).toBe("@freecorps/ember-example-chat @freecorps/eslint-plugin-ember");
     expect(r.test_cli).toBe(true);
     expect(r.test_e2ee_example).toBe(false);
     expect(r.test_runtime).toBe(false);

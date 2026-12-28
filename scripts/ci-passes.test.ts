@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import { detectChanges, readWorkspaces, ROOT } from "./ci-changes.mjs";
-import { fetchPassed, filesOf, keysByJob, keysOf, reuses, unitsOf, unzipOne, withoutPassed } from "./ci-passes.mjs";
+import { fetchPassed, filesOf, keysByJob, keysOf, reuses, undeclared, unitsOf, unzipOne, withoutPassed } from "./ci-passes.mjs";
 
 const packages = readWorkspaces();
 const files = filesOf() as Array<[string, string]>;
@@ -58,6 +58,8 @@ describe("the key of a job", () => {
       "packages/runtime/src/shard.ts",
       "packages/email/README.md",
       "docs/PLAN.md",
+      "docs/design/contracts.md",
+      "packages/convex-compat/README.md",
     ]) {
       expect(files.some(([f]) => f === file), file).toBe(true);
       const ran = [...unitsOf(detectChanges([file], packages), packages)].sort();
@@ -66,6 +68,7 @@ describe("the key of a job", () => {
     }
     expect(changed(edited("packages/server/src/new-file.ts"))).toContain("test_runtime");
     expect(changed(edited("docs/PLAN.md"))).toEqual([]);
+    expect(changed(edited("docs/design/contracts.md"))).toContain("test_auth");
   });
 
   test("changes when a file moves, and with the mode of a file", () => {
@@ -116,13 +119,13 @@ describe("what is left of a run", () => {
 describe("whose passes count", () => {
   const now = Date.parse("2026-12-28T12:00:00Z");
   const artifact = (over: object = {}, run: object = {}) => ({ name: "ci-passes", expired: false, created_at: "2026-12-28T10:00:00Z", archive_download_url: "https://api.test/zip", workflow_run: { id: RUN, repository_id: 1, head_repository_id: 1, ...run }, ...over });
-  const ask = (artifacts: object[], body: Buffer | number = zip(JSON.stringify({ passes: { test_cli: "k" } }))) =>
+  const ask = (artifacts: object[], body: Buffer | number | Record<string, Buffer> = zip(JSON.stringify({ passes: { test_cli: "k" }, failures: {} }))) =>
     fetchPassed({
       api: "https://api.test",
       repository: "o/r",
       token: "t",
       now,
-      fetch: (async (url: string) => (url.includes("/actions/artifacts?") ? Response.json({ artifacts }) : typeof body === "number" ? new Response(null, { status: body }) : new Response(new Uint8Array(body)))) as unknown as typeof fetch,
+      fetch: (async (url: string) => (url.includes("/actions/artifacts?") ? Response.json({ artifacts }) : typeof body === "number" ? new Response(null, { status: body }) : new Response(new Uint8Array(Buffer.isBuffer(body) ? body : body[url]!)))) as unknown as typeof fetch,
     });
 
   test("this repository's, of the last week", async () => {
@@ -138,6 +141,21 @@ describe("whose passes count", () => {
     for (const body of [404, zip("{"), zip("{}"), Buffer.from("no archive")]) expect(await ask([artifact()], body)).toEqual(new Map());
   });
 
+  test("the latest result of a key counts: a failure takes back an older pass, and a newer pass the failure", async () => {
+    const stored = (passes: object, failures: object) => zip(JSON.stringify({ passes, failures }));
+    const at = (hour: number) => artifact({ created_at: `2026-12-28T0${hour}:00:00Z`, archive_download_url: `u${hour}` }, { id: hour });
+    const [pass, fail] = [stored({ test_cli: "k", types: "t" }, {}), stored({}, { test_cli: "k" })];
+    // (GitHub lists the newest first; the order of the list does not matter.)
+    for (const list of [[at(2), at(1)], [at(1), at(2)]]) {
+      expect(await ask(list, { u1: pass, u2: fail })).toEqual(new Map([["types t", 1]]));
+      expect(await ask(list, { u1: fail, u2: pass })).toEqual(new Map([["types t", 2], ["test_cli k", 2]]));
+      // Another key's failure says nothing of this one.
+      expect(await ask(list, { u1: pass, u2: stored({}, { test_cli: "other" }) })).toEqual(new Map([["types t", 1], ["test_cli k", 1]]));
+      // One that cannot be read may have been a failure.
+      expect(await ask(list, { u1: pass, u2: Buffer.from("no archive") })).toEqual(new Map());
+    }
+  });
+
   test("only runs of a pull request and of main reuse them: not a release's tag, the nightly run, or one by hand", () => {
     expect(reuses({ GITHUB_EVENT_NAME: "pull_request", GITHUB_REF: "refs/pull/1/merge" })).toBe(true);
     expect(reuses({ GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" })).toBe(true);
@@ -150,7 +168,34 @@ describe("whose passes count", () => {
   });
 });
 
-test("`Check` stores the keys of the jobs that passed, and of no other (the script of ci.yml)", () => {
+describe("what a job may read", () => {
+  test("the files that run it, and no other", () => {
+    const hidden = (...units: string[]) => undeclared(files, packages, new Set(units)) as string[];
+    expect(hidden("test_cli")).toContain("docs/design/contracts.md");
+    expect(hidden("test_cli")).not.toContain("docs/migrate-from-convex.md");
+    expect(hidden("test_auth")).toContain("packages/cli/src/index.ts");
+    expect(hidden("test_auth")).not.toContain("docs/design/contracts.md");
+    for (const unit of ["test_cli", "test_auth_model", "test_rest:@freecorps/ember-values"]) expect(hidden(unit)).not.toContain("bun.lock");
+    // A union of two is what either may read.
+    const [a, b] = [hidden("test_cli"), new Set(hidden("test_auth"))];
+    expect(hidden("test_cli", "test_auth")).toEqual(a.filter((file) => b.has(file)));
+  });
+
+  test("every job of ci.yml that has a key takes away the rest", () => {
+    const yml = readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
+    const jobs = [...yml.matchAll(/\n {2}([a-z_0-9]+):\n([\s\S]*?)(?=\n {2}[a-z_0-9]+:\n|$)/g)].filter(([, , body]) => body!.includes("./.github/actions/setup"));
+    expect(jobs.map(([, name]) => name).sort()).toEqual(Object.keys(keysByJob(full, keys, packages)).sort());
+    for (const [, name, body] of jobs) {
+      const locks = [...body!.matchAll(/run: node scripts\/ci-passes\.mjs lock ([a-z_0-9 ]+)/g)];
+      expect(locks.length, name).toBe(1);
+      expect(locks[0]![1]!.split(" "), name).toEqual(name === "test_auth_models" ? ["test_auth_model", "test_auth_directory_model"] : [name!]);
+      // Before the first thing that the job tests.
+      expect(body!.indexOf("ci-passes.mjs lock"), name).toBeLessThan(body!.search(/run: (bun|\$\{\{ matrix\.run|node scripts\/run-rest)|run: \|/));
+    }
+  });
+});
+
+test("`Check` stores the keys of the jobs that passed, and of those that failed (the script of ci.yml)", () => {
   const yml = readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
   const script = /- name: Collect what passed[\s\S]*?run: \|\n([\s\S]*?)\n {6}- name:/.exec(yml)![1]!;
   const dir = mkdtempSync(path.join(tmpdir(), "ci-passes-"));
@@ -165,8 +210,9 @@ test("`Check` stores the keys of the jobs that passed, and of no other (the scri
     const { test_cli, "test_rest:@freecorps/ember-email": email, "test_rest:@freecorps/ember-flags": flags } = keys;
     expect(store({ changes: { result: "success", outputs: { keys: byJob } }, test_cli: { result: "success" }, test_rest: { result: "success" }, types: { result: "failure" }, pack: { result: "cancelled" }, test_auth: { result: "skipped" } })).toEqual({
       passes: { test_cli, "test_rest:@freecorps/ember-email": email, "test_rest:@freecorps/ember-flags": flags },
+      failures: { types: keys.types },
     });
-    expect(store({ changes: { result: "failure", outputs: {} } })).toEqual({ passes: {} });
+    expect(store({ changes: { result: "failure", outputs: {} } })).toEqual({ passes: {}, failures: {} });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

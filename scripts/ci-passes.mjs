@@ -2,17 +2,20 @@
 //
 // A job is a function of its inputs: the files of the commit that `detectChanges` runs it for, one by one, among them every
 // global file (bun.lock, ci.yml, scripts/, ...). Their paths and blob hashes make the job's key. `Check` stores the keys of the
-// jobs that passed in the artifact `ci-passes` of the run, and `changes` turns off a job whose key a run of the last days has.
+// jobs that passed or failed in the artifact `ci-passes` of the run, and `changes` turns off a job that passed the last time
+// it ran with its key. Every job first takes away its own right to read the other files (`lock`), so a file that a suite reads
+// and ci-changes.mjs does not know about fails it, and does not leave it out one day.
 // So a push that fixes one package runs that package again and not the rest, and a merge whose tree its pull request tested
 // runs nothing twice.
 //
 // What always runs everything: the nightly run, one started by hand, and a release (`reuses`). What depends on more than the
-// files (the runner's image, a clock, luck, a file that ci-changes.mjs does not know a suite reads) shows there. A pass of a
-// fork's run is never used, and none is after a week. Any doubt runs the job.
+// files (the runner's image, a clock, luck) shows there, and nightly.yml opens an issue when it fails. A pass of a fork's run is
+// never used, and none is after a week. Any doubt runs the job.
 //
 // Pure Node ESM with zero dependencies, as ci-changes.mjs.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { chmodSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
@@ -111,29 +114,65 @@ export function trusted(artifacts, now) {
   return artifacts.filter((a) => a.name === ARTIFACT && !a.expired && a.workflow_run && a.workflow_run.head_repository_id === a.workflow_run.repository_id && now - Date.parse(a.created_at) < MAX_AGE_MS);
 }
 
-/** `unit key` → the run it passed in, from the latest runs. A run whose artifact cannot be read says nothing. */
+/** `unit key` → the run it passed in, of those whose latest result is a pass. A run whose artifact cannot be read says nothing. */
 export async function fetchPassed({ api, repository, token, now = Date.now(), fetch = globalThis.fetch }) {
   const get = (url) => fetch(url, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "ember-ci" }, signal: AbortSignal.timeout(15_000) });
   const res = await get(`${api}/repos/${repository}/actions/artifacts?name=${ARTIFACT}&per_page=${RUNS}`);
   if (!res.ok) throw new Error(`the artifacts could not be listed: HTTP ${res.status}`);
   const { artifacts } = await res.json();
-  const passed = new Map();
-  await Promise.all(
-    trusted(artifacts, now).map(async (a) => {
+  const oldestFirst = trusted(artifacts, now).sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+  const results = await Promise.all(
+    oldestFirst.map(async (a) => {
       try {
         const zip = await get(a.archive_download_url);
-        if (!zip.ok) return;
-        for (const [unit, key] of Object.entries(JSON.parse(unzipOne(Buffer.from(await zip.arrayBuffer())).toString("utf8")).passes)) passed.set(`${unit} ${key}`, a.workflow_run.id);
+        const { passes, failures } = JSON.parse(unzipOne(Buffer.from(await zip.arrayBuffer())).toString("utf8"));
+        return { run: a.workflow_run.id, passes: Object.entries(passes), failures: Object.entries(failures) };
       } catch {
-        // Its jobs run again.
+        return undefined;
       }
     }),
   );
+  // (One that cannot be read may have been a failure: nothing older than it counts.)
+  const passed = new Map();
+  for (const result of results) {
+    if (!result) passed.clear();
+    for (const [unit, key] of result?.passes ?? []) passed.set(`${unit} ${key}`, result.run);
+    for (const [unit, key] of result?.failures ?? []) passed.delete(`${unit} ${key}`);
+  }
   return passed;
+}
+
+/** The files of a commit that run none of `units`: what these units may not read. */
+export function undeclared(files, packages, units) {
+  return files.map(([file]) => file).filter((file) => !unitsOf(detectChanges([file], packages), packages).some((unit) => units.has(unit)));
+}
+
+/** Takes away the right to read the files that run none of `units`. Returns what gives it back. */
+export function lock(units, packages = readWorkspaces(), root = ROOT) {
+  const locked = [];
+  for (const file of undeclared(filesOf(), packages, units)) {
+    const at = path.join(root, file);
+    const stat = lstatSync(at, { throwIfNoEntry: false });
+    // (Read before there is a test, by whoever installs and starts it.)
+    if (!stat?.isFile() || path.basename(file) === "package.json") continue;
+    chmodSync(at, 0);
+    locked.push([at, stat.mode]);
+  }
+  console.log(`${locked.length} files that do not run ${[...units].join(", ")} cannot be read now (scripts/ci-passes.mjs)`);
+  return () => locked.forEach(([at, mode]) => chmodSync(at, mode));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const packages = readWorkspaces();
+  const [command, ...gates] = process.argv.slice(2);
+  if (command === "lock") {
+    // node scripts/ci-passes.mjs lock <job...>, with REST_PACKAGES and BROWSER_PACKAGES as the job has them.
+    const plan = { ...Object.fromEntries(gates.map((gate) => [gate, true])), rest_packages: process.env.REST_PACKAGES ?? "", browser_packages: process.env.BROWSER_PACKAGES ?? "" };
+    const units = new Set(unitsOf(plan, packages));
+    if (gates.length === 0 || gates.some((gate) => ![...units].some((unit) => unit.split(":")[0] === gate))) throw new Error(`not a job: ${gates.join(" ")}`);
+    lock(units, packages);
+    process.exit(0);
+  }
   let plan = detectChanges(resolveCiFiles(), packages);
   let [keys, reused] = [{}, {}];
   try {

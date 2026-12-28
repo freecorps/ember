@@ -1,0 +1,35 @@
+# Everything that ci.yml has, every night, whatever passed before (scripts/ci-passes.mjs): what depends on more than the files of
+# the commit (the runner's image, a clock, luck) shows here. And each package of `rest` runs alone, able to read only the files
+# that run it. A failure opens an issue, or adds to the one that is open.
+name: nightly
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+
+  report:
+    needs: ci
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: The nightly CI run fails
+      BODY: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} failed on ${{ github.sha }}. A pull request does not see this when its files are the same as in a run that passed."
+    steps:
+      - run: |
+          open="$(gh issue list --state open --search "in:title \"$TITLE\"" --json number,title --jq "[.[] | select(.title == env.TITLE)][0].number // empty")"
+          if [[ -n "$open" ]]; then gh issue comment "$open" --body "$BODY"; else gh issue create --title "$TITLE" --label bug --body "$BODY"; fi

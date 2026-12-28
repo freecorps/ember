@@ -58,13 +58,41 @@ const TEST_READS = {
   "@freecorps/ember-dashboard": ["@freecorps/ember-server"],
   // packages/e2ee/test/workerd-migrations runs the CLI's deploy guard (packages/cli/src/deploy/preflight.ts) against a shard.
   "@freecorps/ember-e2ee": ["@freecorps/ember-cli"],
+  // packages/eslint-plugin/test/examples.test.ts lints the examples.
+  "@freecorps/eslint-plugin-ember": [
+    "@freecorps/ember-example-chat",
+    "@freecorps/ember-example-convex-parity",
+    "@freecorps/ember-example-e2ee",
+    "@freecorps/ember-example-email-lite",
+    "@freecorps/ember-example-files-auth-jobs",
+    "@freecorps/ember-example-tanstack-start",
+    "@freecorps/ember-example-todo",
+    "@freecorps/ember-example-webhooks",
+  ],
   // packages/testing/test/synthetic.test.ts reads its synthetic ZIP back with the CLI's reader (packages/cli/src/zip.ts).
   "@freecorps/ember-testing": ["@freecorps/ember-cli"],
 };
 
 /**
+ * Files that a suite reads and that would otherwise run nothing, or not that suite: they run the suites of these workspaces. In CI a
+ * suite cannot read a file that does not run it (`lock` in ci-passes.mjs), so one that is missing here fails there.
+ */
+const FILE_READS = [
+  // test/node/command-authority.test.ts: the document's table of the fields that no result carries.
+  [/^docs\/design\/contracts\.md$/, ["@freecorps/ember-auth"]],
+  // test/migrate-states-by-hand.test.ts runs the guide's blocks; test/migrate-libraries.test.ts has the spike's list.
+  [/^docs\/(migrate-from-convex\.md|spikes\/node-actions\/libraries\.json)$/, ["@freecorps/ember-cli"]],
+  // test/exports.test.ts: the names that its README lists.
+  [/^packages\/convex-compat\/README\.md$/, ["@freecorps/ember-convex-compat"]],
+  // test/index-build-walk.test.ts runs the CLI's index commands against a shard: these, and all that they import
+  // (scripts/ci-changes.test.ts walks the imports).
+  [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
+];
+
+/**
  * The shard catalog's model check (#218, docs/design/catalog.md §12.1; `bun run --cwd packages/runtime test:model`)
- * runs on its own paths only, not on the runtime's gate: the models import none of the runtime's code, so they need
+ * runs on its own paths only, not on the runtime's gate: the models import none of the runtime's code but the merge that
+ * e.test.ts runs (with what it takes of the server), so they need
  * re-checking when the checker or a model changes, or a file whose protocol a model describes (§12.1's per-PR rule).
  * Each later slice adds the protocol files of the sub-model it extends. The seeded bugs run with the model, since they
  * test only the model (a stated deviation from §12.1, which lists them per PR unconditionally, D-25). The workflows
@@ -91,6 +119,9 @@ export const MODEL_PATHS = [
   /^packages\/runtime\/src\/replicated\.ts$/,
   // Slice 7a′1: G describes the shard's side of the reports (the bucket's is directory.ts, the calls shard.ts).
   /^packages\/runtime\/src\/directory-report\.ts$/,
+  // e.test.ts runs the merge itself.
+  /^packages\/runtime\/src\/directory-merge\.ts$/,
+  /^packages\/(server|values)\/src\//,
 ];
 
 /**
@@ -340,6 +371,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   let packOnlyChanged = false;
 
   for (const file of normalized) {
+    for (const [paths, readers] of FILE_READS) if (paths.test(file)) for (const reader of readers) testOnly.add(reader);
     if (INERT.some((re) => re.test(file))) continue;
     if (PACK_ONLY.some((re) => re.test(file))) {
       packOnlyChanged = true;
