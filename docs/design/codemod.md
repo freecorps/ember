@@ -218,6 +218,10 @@ It shares only the conversion of tests and `migrate/id-patterns.ts` with the abo
 | `test/transpiled.ts`, `test/references-check.ts` | What these keep: a text transpiled once, the innermost node at each place of a file (`test/kept-by-tests.test.ts`) |
 | `test/migrate-registry-app.ts`, `test/migrate-states-app.ts`, `test/component-app.ts` | Shared apps: triggers, states, components |
 
+Each test file has a process of its own. One process for many files (`isolate: false`) was measured in #962 and left out. On the same machine, in turn, it saved
+11% of the codemod's jobs, and it hides bugs: a file sees what an earlier one left, which a guard finds only in part, and a fault that only the first conversion of
+a process has turns fewer files red. Not to be tried again without a new reason.
+
 Several suites also make programs at random. `EMBER_BUILDERS_SEED` and `EMBER_TEST_SEED` choose the seed, `EMBER_PROPERTY=1000-1160` a range for the Better Auth
 apps. A failure prints its seed: keep that program as a row.
 
