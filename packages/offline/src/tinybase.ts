@@ -12,7 +12,7 @@
 //
 // Cells are JSON values: strings, numbers and booleans as they are; objects, arrays and null as JSON; values JSON
 // cannot carry (bigint, bytes, NaN/±Infinity/-0) in Ember's tagged form (`{"$int64": "…"}`, `{"$bytes": "…"}`).
-// Rows of other shards than the first one carry a `_shard` cell. Writes the app makes to these tables are seen
+// Rows of other shards than the first one carry a `_shard` cell (`shardOf`). Writes the app makes to these tables are seen
 // (local queries re-run) but are overwritten by the next server value: the server stays the source of truth.
 //
 //   import { createStore } from "tinybase";
@@ -23,7 +23,7 @@
 import { decodeJson, encodeJson, type PendingMutationRecord } from "@freecorps/ember-client";
 import { compareBytes } from "@freecorps/ember-values";
 import { indexFields, indexKey, isSparseIndex, jsSearch, type Doc, type LocalSchema } from "@freecorps/ember-server";
-import type { BackendReader, Commit, ExternalChange, OfflineBackend, PendingOp, QueryLogEntry, QueryRecord } from "./backend.ts";
+import { heldIds, type BackendReader, type Commit, type ExternalChange, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
 import { scanSorted } from "./sorted.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
@@ -92,7 +92,7 @@ const toDoc = (row: Row): Doc => {
 };
 
 export class TinybaseBackend implements OfflineBackend {
-  /** Shards in first-seen order; the first one's rows carry no `_shard` cell. */
+  /** Shards in first-seen order; the first one's rows carry no `_shard` cell (`shardOf` reads them). */
   private shards: string[] = [];
   /**
    * `table` → id → doc, decoded once. Our own commits update it in place; another writer's change of the table (or a
@@ -104,6 +104,8 @@ export class TinybaseBackend implements OfflineBackend {
   private byShard = new Map<string, Doc[]>();
   /** Query key → its log row ids (no scan of the whole log per record). */
   private logIds: Map<string, Set<string>> | null = null;
+  /** Row id → its shard, for the rows without a `_shard` cell that a record of another shard than the first holds (null: not built). */
+  private elsewhere: Map<string, string> | null = null;
   /** Highest `seq` in the pending table (null: not read yet). */
   private pendingSeq: number | null = null;
   private writing = false;
@@ -168,7 +170,37 @@ export class TinybaseBackend implements OfflineBackend {
     this.sorted.clear();
     this.byShard.clear();
     this.logIds = null;
+    this.elsewhere = null;
     this.pendingSeq = null;
+  }
+
+  /**
+   * The shard of a row. Without a `_shard` cell it is the first one's, unless only records of another shard hold it: where
+   * the app keeps the copies of two tabs in step, each may have begun with another shard, and one list replaces the other.
+   */
+  private shardOf(id: string, row: Row | null | undefined): string {
+    const cell = row?.[SHARD_CELL];
+    if (typeof cell === "string") return cell;
+    const first = this.shards[0] ?? "";
+    if (!this.elsewhere) {
+      const by = new Map<string, { queries: QueryRecord[]; log: QueryLogEntry[] }>();
+      const of = (key: string) => {
+        const shard = key.slice(0, key.indexOf("\u0000"));
+        let at = by.get(shard);
+        if (!at) by.set(shard, (at = { queries: [], log: [] }));
+        return at;
+      };
+      const queries = Object.entries(this.store.getTable(QUERIES));
+      this.elsewhere = new Map();
+      if (queries.some(([key]) => !key.startsWith(`${first}\u0000`))) {
+        for (const [key, r] of queries) of(key).queries.push(decodeJson(String(r.record)) as QueryRecord);
+        for (const [key, r] of Object.entries(this.store.getTable(LOG)).sort(([a], [b]) => (a < b ? -1 : 1))) of(key).log.push(decodeJson(String(r.entry)) as QueryLogEntry);
+        const ids = (shard: string) => heldIds(by.get(shard)?.queries ?? [], by.get(shard)?.log ?? []);
+        for (const shard of by.keys()) if (shard !== first) for (const held of ids(shard)) this.elsewhere.set(held, shard);
+        for (const held of ids(first)) this.elsewhere.delete(held);
+      }
+    }
+    return this.elsewhere.get(id) ?? first;
   }
 
   /** `table`'s sorted and per-shard caches go; the decoded docs stay (updated in place by our commits). */
@@ -247,6 +279,16 @@ export class TinybaseBackend implements OfflineBackend {
     if (this.writing) return;
     if (table === LOG) this.logIds = null;
     if (table === PENDING) this.pendingSeq = null;
+    if (table === QUERIES || table === LOG) {
+      // Which shard a row belongs to may have changed with it (`shardOf`).
+      this.elsewhere = null;
+      this.docs.clear();
+      this.sorted.clear();
+      this.byShard.clear();
+      const shards = new Set([rowId.slice(0, rowId.indexOf("\u0000")), this.shards[0] ?? ""]);
+      for (const shard of shards) for (const l of this.external) l({ shard, tables: this.tables });
+      return;
+    }
     if (!(table in this.schema.manifest.tables)) return;
     this.docs.delete(table);
     this.dropSorted(table);
@@ -254,7 +296,7 @@ export class TinybaseBackend implements OfflineBackend {
     const row = this.store.hasRow(table, rowId) ? this.store.getRow(table, rowId) : null;
     const before = change?.(table, rowId, SHARD_CELL)?.[1];
     const shards = new Set<string>();
-    for (const s of [row?.[SHARD_CELL], before]) shards.add(typeof s === "string" ? s : (this.shards[0] ?? ""));
+    for (const cell of [row?.[SHARD_CELL], before]) shards.add(this.shardOf(rowId, { [SHARD_CELL]: cell as Cell }));
     for (const shard of shards) for (const l of this.external) l({ shard, tables: [table] });
   }
 
@@ -324,11 +366,13 @@ export class TinybaseBackend implements OfflineBackend {
       logs.delete(key);
     };
     const tables = new Set<string>();
+    if (c.put || c.append || c.drop) this.elsewhere = null;
     await this.writeSaved((tx) => {
       const cell = this.shardCell(tx, shard);
       if (c.all) {
+        // The rows first: whose they are is in the records.
+        for (const t of this.tables) for (const [id, row] of Object.entries(this.store.getTable(t))) if (this.shardOf(id, row) === shard) tx.delRow(t, id);
         for (const t of [QUERIES, LOG]) for (const id of Object.keys(this.store.getTable(t))) if (id.startsWith(`${shard}\u0000`)) tx.delRow(t, id);
-        for (const t of this.tables) for (const [id, row] of Object.entries(this.store.getTable(t))) if ((row[SHARD_CELL] ?? this.shards[0]) === shard) tx.delRow(t, id);
       }
       for (const r of c.put ?? []) {
         tx.setRow(QUERIES, r.key, { record: encodeJson(r) });
@@ -373,9 +417,8 @@ export class TinybaseBackend implements OfflineBackend {
     let m = this.docs.get(table);
     if (!m) {
       m = new Map();
-      const first = this.shards[0] ?? "";
       for (const [id, row] of Object.entries(this.store.getTable(table))) {
-        const shard = typeof row[SHARD_CELL] === "string" ? (row[SHARD_CELL] as string) : first;
+        const shard = this.shardOf(id, row);
         try {
           m.set(id, { shard, doc: toDoc(row) });
         } catch {
