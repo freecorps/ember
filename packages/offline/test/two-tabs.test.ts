@@ -394,7 +394,10 @@ describe.each(SHARED)("a value that is stored as a diff, on what another tab has
     const last = [...shared, ...docs("bob", 30, 1)];
     await put(one, "unregistered", PAGE, last, bob);
     expect(await shown(await open(bob), bob)).toEqual(expected(last));
-    // The same before the shard goes to somebody else: what the other tab stored goes with it.
+    // The same before the shard goes to somebody else: what the other tab stored goes with it. (The shard is his already, and
+    // this tab knows it: only `n` tells.)
+    await put(two, "latest", { channel: "a", n: 1 }, [row(2, "of bob 2")], bob);
+    await put(one, "count", {}, "of bob 2", bob);
     await put(two, "list", list, [row(1, "of bob 1")], bob);
     await put(one, "count", {}, "of bob 1", bob);
     await one.setIdentity(ana);
