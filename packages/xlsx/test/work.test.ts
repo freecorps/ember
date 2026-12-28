@@ -88,9 +88,12 @@ describe("no kind of cell costs many times a number, for what it takes of the li
   ])("%s", async (_, xml, tags) => {
     const [number, other] = ["<c><v>1</v></c>", xml];
     await expect(all(of(other), { limits: { tags: CELLS * tags } })).rejects.toMatchObject({ data: { limit: "tags" } });
-    await cost(of(other));
-    const most = [(await cost(of(other))) / share(other, tags), (await cost(of(number))) / share(number, 2)];
-    expect(most[0]! / most[1]!).toBeLessThan(3.5);
+    const files = [of(other), of(number)] as const;
+    await cost(files[0]);
+    // (In turns: a machine that is slower for a while is so for both.)
+    const least = [Infinity, Infinity] as [number, number];
+    for (let i = 0; i < 3; i++) for (const k of [0, 1] as const) least[k] = Math.min(least[k], await cost(files[k]));
+    expect(least[0] / share(other, tags) / (least[1] / share(number, 2))).toBeLessThan(3.5);
   }, 60_000);
 });
 
