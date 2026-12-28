@@ -8,7 +8,7 @@ import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts
 import { setEmberConfig, type EmberAuthHook } from "../src/config.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { singletonTotals } from "../src/singletons.ts";
-import { shardStub, SOON } from "./helpers.ts";
+import { shardStub, SOON, timersIn } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 type Claims = Record<string, unknown>;
@@ -133,11 +133,15 @@ describe("pre-warm at a JWT handed out (#243)", () => {
 
   it("the wake is the request's own (`ctx.waitUntil`), which lasts until it is over; the answer does not", async () => {
     let end!: () => void;
-    const r = await ask(isolate(), { org: "slow" }, ORG, { warm: () => new Promise<void>((ok) => (end = ok)) });
+    let r!: Awaited<ReturnType<typeof ask>>;
+    const timers = await timersIn(async () => {
+      r = await ask(isolate(), { org: "slow" }, ORG, { warm: () => new Promise<void>((ok) => (end = ok)) });
+      await vi.waitFor(() => expect(r.woken).toEqual(["org:slow"]), SOON);
+    });
+    expect(timers).toEqual([10_000]); // the wake's own limit: nothing waits before it
     expect(r).toMatchObject({ status: 200, body: { token: "jwt" } });
     let over = false;
     const settled = r.settled().then(() => (over = true));
-    await vi.waitFor(() => expect(r.woken).toEqual(["org:slow"]), SOON);
     for (let i = 0; i < 20; i++) await new Promise((ok) => setTimeout(ok, 0));
     expect([r.woken, over]).toEqual([["org:slow"], false]);
     end();
