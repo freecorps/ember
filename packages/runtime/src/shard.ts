@@ -1720,7 +1720,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async trialEnded(): Promise<void> {
     if (this.refused?.code === "MigrationFailed") throw new EmberError("MigrationFailed", this.refused.message);
     this.statusNow(this.shardName ?? "");
-    if (this.refused) return this.setMeta(ACCEPT_TRIAL, TRIAL_DUE);
+    if (this.refused) {
+      this.setMeta(ACCEPT_TRIAL, TRIAL_DUE);
+      // As below: `running` would stop the shard, for a migration that the next deploy may fix.
+      return this.ctx.storage.sync();
+    }
     this.alarmCandidates(Date.now());
     this.resetAlarmCache();
     this.deleteMeta(ACCEPT_TRIAL);
