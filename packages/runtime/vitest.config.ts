@@ -1,5 +1,6 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { configDefaults, defineConfig } from "vitest/config";
+import { bundleRule, workerdBundle } from "../../vitest.workerd-bundle.mjs";
 import { weightedShardSequencer, workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
 
 // The bucketed catalog's slice-2 test flag (catalog §13, W24) is a build-time constant of the `catalog` project only:
@@ -103,9 +104,12 @@ const STRICT = { __EMBER_GUARD_TEST__: "true" };
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [
+    // test/index-build-walk.test.ts runs these of the CLI, whose own sources stay out of the build.
+    workerdBundle({ inline: /\/packages\/cli\//, also: ["global-indexes", "deploy-lease", "registry", "directory-registry", "index-commands"].map((name) => `../cli/src/${name}.ts`) }),
     cloudflareTest({
       wrangler: { configPath: "./wrangler.test.jsonc" },
       miniflare: {
+        modulesRules: [bundleRule],
         bindings: { RUN_LONG: process.env.RUN_LONG ?? "0", EMBER_ADMIN_TOKEN: "admin-secret", EMBER_TOKEN_SECRET: "runtime-tests-token-secret-of-32-bytes-or-more", EMBER_STORAGE_SECRET: "runtime-tests-storage-secret-of-32-bytes-or-more", EMBER_PROJECT: "test", EMBER_ENV: "test", EMBER_VERSION: { id: "test-version-1" }, EMBER_COLO: "TST" },
         d1Databases: ["EMBER_REGISTRY"],
       },
