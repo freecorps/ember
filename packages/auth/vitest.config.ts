@@ -6,6 +6,7 @@ import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { buildSync } from "esbuild";
 import { defineConfig } from "vitest/config";
 import { weightedShardSequencer, workerdSourceResolve, workerdTest } from "../../vitest.shared.mjs";
+import { bundleRule, workerdBundle } from "../../vitest.workerd-bundle.mjs";
 
 // Recorded durations (seconds, including cold-import cost for isolated files) so `--shard=1/2` / `2/2` stay balanced.
 const AUTH_WEIGHTS: Record<string, number> = {
@@ -103,7 +104,7 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: authTestBindings } })],
+        plugins: [workerdBundle(), cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { modulesRules: [bundleRule], bindings: authTestBindings } })],
         // samlify for the sso plugin of `AUTH_RERUN` (#217 c3b's SAML sign-in across shards, test/rerun.test.ts).
         // Start's request helpers without its server, which loads only in an app's own build (examples/tanstack-start does).
         resolve: { alias: { samlify, "@tanstack/react-start/server": "@tanstack/start-server-core/request-response" } },
@@ -116,7 +117,7 @@ export default defineConfig({
       },
       {
         extends: true,
-        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: authTestBindings } })],
+        plugins: [workerdBundle(), cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { modulesRules: [bundleRule], bindings: authTestBindings } })],
         resolve: { alias: { samlify } },
         test: {
           name: "auth-isolated",
@@ -127,7 +128,7 @@ export default defineConfig({
       },
       {
         extends: true,
-        plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.plugins.jsonc" } })],
+        plugins: [workerdBundle(), cloudflareTest({ wrangler: { configPath: "./wrangler.plugins.jsonc" }, miniflare: { modulesRules: [bundleRule] } })],
         resolve: { alias: { samlify } },
         test: { name: "plugins", include: ["test/plugins/*.test.ts"], server: { deps: { inline: ["@better-auth/sso"] } } },
       },
