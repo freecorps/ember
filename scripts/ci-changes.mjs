@@ -15,7 +15,6 @@ const INERT = [
   /^(apps|examples)\/[^/]+\/README\.md$/,
   /^\.(vscode|cursor|agents|devcontainer|gitar)\//,
   /^\.github\/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)\//,
-  /^\.github\/workflows\/pr-size\.yml$/,
 ];
 
 /** Paths copied into published npm tarballs (`scripts/release.ts`), affecting `pack` only. */
@@ -58,13 +57,50 @@ const TEST_READS = {
   "@freecorps/ember-dashboard": ["@freecorps/ember-server"],
   // packages/e2ee/test/workerd-migrations runs the CLI's deploy guard (packages/cli/src/deploy/preflight.ts) against a shard.
   "@freecorps/ember-e2ee": ["@freecorps/ember-cli"],
+  // packages/eslint-plugin/test/examples.test.ts lints the examples.
+  "@freecorps/eslint-plugin-ember": [
+    "@freecorps/ember-example-chat",
+    "@freecorps/ember-example-convex-parity",
+    "@freecorps/ember-example-e2ee",
+    "@freecorps/ember-example-email-lite",
+    "@freecorps/ember-example-files-auth-jobs",
+    "@freecorps/ember-example-tanstack-start",
+    "@freecorps/ember-example-todo",
+    "@freecorps/ember-example-webhooks",
+  ],
   // packages/testing/test/synthetic.test.ts reads its synthetic ZIP back with the CLI's reader (packages/cli/src/zip.ts).
   "@freecorps/ember-testing": ["@freecorps/ember-cli"],
 };
 
 /**
+ * Files that a suite reads and that would otherwise run nothing, or not that suite: they run the suites of these workspaces. In CI a
+ * suite cannot read a file that does not run it (`lock` in ci-passes.mjs), so one that is missing here fails there.
+ */
+const FILE_READS = [
+  // test/node/command-authority.test.ts: the document's table of the fields that no result carries.
+  [/^docs\/design\/contracts\.md$/, ["@freecorps/ember-auth"]],
+  // test/migrate-states-by-hand.test.ts runs the guide's blocks; test/migrate-libraries.test.ts has the spike's list.
+  [/^docs\/(migrate-from-convex\.md|spikes\/node-actions\/libraries\.json)$/, ["@freecorps/ember-cli"]],
+  // test/exports.test.ts: the names that its README lists.
+  [/^packages\/convex-compat\/README\.md$/, ["@freecorps/ember-convex-compat"]],
+  // test/index-build-walk.test.ts runs the CLI's index commands against a shard: these, and all that they import
+  // (scripts/ci-changes.test.ts walks the imports).
+  [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
+  [/^apps\/dashboard\/src\/(audit|auth|http)\.ts$/, ["@freecorps/ember-runtime"]],
+];
+
+/**
+ * Vite reads the tsconfig.json of each file that it transforms, and of all the projects that one refers to, those of other
+ * packages too. A change of one runs everything, as a global file.
+ */
+const TSCONFIGS = /(^|\/)tsconfig[^/]*\.json$/;
+/** What a package exports decides what every importer gets, and `lock` in ci-passes.mjs cannot take manifests away. */
+const MANIFESTS = /^(packages|apps)\/[^/]+\/package\.json$/;
+
+/**
  * The shard catalog's model check (#218, docs/design/catalog.md §12.1; `bun run --cwd packages/runtime test:model`)
- * runs on its own paths only, not on the runtime's gate: the models import none of the runtime's code, so they need
+ * runs on its own paths only, not on the runtime's gate: the models import none of the runtime's code but the merge that
+ * e.test.ts runs (with what it takes of the server), so they need
  * re-checking when the checker or a model changes, or a file whose protocol a model describes (§12.1's per-PR rule).
  * Each later slice adds the protocol files of the sub-model it extends. The seeded bugs run with the model, since they
  * test only the model (a stated deviation from §12.1, which lists them per PR unconditionally, D-25). The workflows
@@ -91,6 +127,9 @@ export const MODEL_PATHS = [
   /^packages\/runtime\/src\/replicated\.ts$/,
   // Slice 7a′1: G describes the shard's side of the reports (the bucket's is directory.ts, the calls shard.ts).
   /^packages\/runtime\/src\/directory-report\.ts$/,
+  // e.test.ts runs the merge itself.
+  /^packages\/runtime\/src\/directory-merge\.ts$/,
+  /^packages\/(server|values)\/src\//,
 ];
 
 /**
@@ -145,6 +184,8 @@ export const AUTH_MOVE_MODEL_PATHS = [
   /^packages\/auth\/test\/move-model\//,
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/auth\/src\/shards\/refs\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  /^packages\/auth\/vitest\.model\.config\.ts$/,
 ];
 
 /**
@@ -156,6 +197,8 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
   /^packages\/runtime\/src\/auth-outbox\.ts$/,
   /^packages\/runtime\/src\/auth-sync-out\.ts$/,
   /^packages\/runtime\/src\/auth-inbox\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  /^packages\/auth\/vitest\.model\.config\.ts$/,
 ];
 
 /**
@@ -200,8 +243,8 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/cli\/src\/deploy\/claims\.ts$/,
   /^packages\/cli\/test\/corpus\//,
   /^packages\/cli\/test\/fixtures\/convex-app\//,
-  /^packages\/server\/src\//,
-  /^packages\/values\/src\//,
+  // The converted apps are type-checked against the packages that they import, each linked from here.
+  /^packages\/(?!(cli|runtime)\/)[^/]+\/src\//,
 ];
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */
@@ -340,13 +383,14 @@ export function detectChanges(files, packages = readWorkspaces()) {
   let packOnlyChanged = false;
 
   for (const file of normalized) {
+    for (const [paths, readers] of FILE_READS) if (paths.test(file)) for (const reader of readers) testOnly.add(reader);
     if (INERT.some((re) => re.test(file))) continue;
     if (PACK_ONLY.some((re) => re.test(file))) {
       packOnlyChanged = true;
       continue;
     }
     const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
-    if (!owner) return allOn(`global file changed: ${file}`);
+    if (!owner || MANIFESTS.test(file) || (TSCONFIGS.test(file) && !file.includes("/test/fixtures/"))) return allOn(`global file changed: ${file}`);
     // Keep top-level test entry points private to these suites. Move shared code into a
     // helper so it propagates to dependents and TEST_READS, just like models and fixtures.
     if (/^packages\/(?:runtime|cli)\/test\/[^/]+\.test\.ts$/.test(file)) {
@@ -461,7 +505,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
 }
 
 /** Resolves changed files for a GitHub Actions PR event (or returns null to fail open). */
-function resolveCiFiles() {
+export function resolveCiFiles() {
   const event = process.env.GITHUB_EVENT_NAME;
   if (event !== "pull_request") return null;
 
@@ -493,40 +537,10 @@ function resolveCiFiles() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = detectChanges(resolveCiFiles());
-  const outputs = {
-    all: String(result.all),
-    reason: result.reason,
-    types: String(result.types),
-    pack: String(result.pack),
-    test_runtime: String(result.test_runtime),
-    test_directory_model: String(result.test_directory_model),
-    test_replicated_model: String(result.test_replicated_model),
-    test_gidx_model: String(result.test_gidx_model),
-    test_convex_corpus: String(result.test_convex_corpus),
-    test_cli: String(result.test_cli),
-    test_auth: String(result.test_auth),
-    test_auth_model: String(result.test_auth_model),
-    test_auth_directory_model: String(result.test_auth_directory_model),
-    test_auth_models: String(result.test_auth_models),
-    test_auth_commands_model: String(result.test_auth_commands_model),
-    test_e2ee: String(result.test_e2ee),
-    test_e2ee_example: String(result.test_e2ee_example),
-    test_browser: String(result.test_browser),
-    test_rest: String(result.test_rest),
-    browser_packages: result.browser_packages,
-    rest_packages: result.rest_packages,
-  };
-
+/** The plan as the outputs of the `changes` job (strings), printed and handed to GitHub. */
+export function writeOutputs({ affected: _affected, tested: _tested, ...result }, more = {}) {
+  const outputs = Object.entries({ ...result, ...more }).map(([k, v]) => [k, String(v).replace(/\r?\n/g, " ")]);
   console.log(`ci-changes: ${result.reason}`);
-  for (const [k, v] of Object.entries(outputs)) {
-    console.log(`  ${k}=${v}`);
-  }
-
-  const outFile = process.env.GITHUB_OUTPUT;
-  if (outFile) {
-    const lines = Object.entries(outputs).map(([k, v]) => `${k}=${v.replace(/\r?\n/g, " ")}`).join("\n") + "\n";
-    appendFileSync(outFile, lines);
-  }
+  for (const [k, v] of outputs) console.log(`  ${k}=${v}`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, outputs.map(([k, v]) => `${k}=${v}\n`).join(""));
 }

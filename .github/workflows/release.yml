@@ -34,8 +34,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The whole of ci.yml (types, every test suite, build + verify-pack on Node 24), in parallel jobs.
+  # The whole of ci.yml (types, every test suite, build + verify-pack on Node 24), in parallel jobs. Nothing is left out here
+  # because it passed before (scripts/ci-passes.mjs).
   ci:
+    permissions:
+      contents: read
+      actions: read # what ci.yml's `changes` job asks for: a called workflow cannot have more than its caller
     uses: ./.github/workflows/ci.yml
 
   # The published CLI must also run on the oldest Node it supports (`engines`: >= 22).

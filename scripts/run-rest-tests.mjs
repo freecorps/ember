@@ -2,12 +2,15 @@
 // Automatically discovers any new workspace added to packages/*, apps/*, examples/*, or bench/* that defines scripts.test.
 //
 // Usage:
-//   node scripts/run-rest-tests.mjs [--shard=1/2] [--concurrency=2] [--packages "pkgA pkgB"]
+//   node scripts/run-rest-tests.mjs [--shard=1/2] [--concurrency=2] [--packages "pkgA pkgB"] [--locked]
+//
+// --locked (the nightly run): one workspace at a time, and each can read only the files that run it (scripts/ci-passes.mjs).
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEDICATED_TEST_PACKAGES, readWorkspaces, ROOT } from "./ci-changes.mjs";
+import { lock } from "./ci-passes.mjs";
 
 // Measured CI durations (seconds) used for greedy LPT bin-packing across `--shard=i/n`.
 // Unknown / new packages get DEFAULT_WEIGHT_S and are automatically included.
@@ -87,16 +90,18 @@ function parseArgs(argv) {
   let shard = null;
   let concurrency = 2;
   let packages = [];
+  let locked = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith("--shard=")) shard = arg.slice("--shard=".length);
     else if (arg === "--shard") shard = argv[++i];
     else if (arg.startsWith("--concurrency=")) concurrency = Number(arg.slice("--concurrency=".length));
     else if (arg === "--concurrency") concurrency = Number(argv[++i]);
+    else if (arg === "--locked") locked = true;
     else if (arg.startsWith("--packages=")) packages = arg.slice("--packages=".length).split(/\s+/).filter(Boolean);
     else if (arg === "--packages") packages = (argv[++i] ?? "").split(/\s+/).filter(Boolean);
   }
-  return { shard, concurrency: Math.max(1, concurrency || 2), packages };
+  return { shard, concurrency: locked ? 1 : Math.max(1, concurrency || 2), packages, locked };
 }
 
 function runWorkspaceTest(ws) {
@@ -131,7 +136,7 @@ function runWorkspaceTest(ws) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { shard, concurrency, packages: filterNames } = parseArgs(process.argv.slice(2));
+  const { shard, concurrency, packages: filterNames, locked } = parseArgs(process.argv.slice(2));
   const allRest = readWorkspaces().filter((w) => w.hasTest && !DEDICATED_TEST_PACKAGES.has(w.name));
   const selected = filterNames.length > 0 ? allRest.filter((w) => filterNames.includes(w.name)) : allRest;
 
@@ -174,7 +179,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   async function worker() {
     while (next < assigned.length) {
       const ws = assigned[next++];
+      const unlock = locked ? lock(new Set([`test_rest:${ws.name}`])) : undefined;
       const res = await runWorkspaceTest(ws);
+      unlock?.();
       results.push(res);
       const status = res.ok ? "PASS" : "FAIL";
       console.log(`\n[${status}] ${res.name} (${res.seconds.toFixed(1)}s)`);
