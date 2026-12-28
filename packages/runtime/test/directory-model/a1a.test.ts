@@ -89,6 +89,102 @@ describe("the checker", () => {
     }
   });
 
+  test("the time limit covers the liveness pass itself, which asks the model for nothing", () => {
+    // The clock stands still for as many readings as a run without the liveness pass takes, then jumps past the limit.
+    let calls = 0;
+    let still = Infinity;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (calls++ < still ? 0 : 1_000));
+    try {
+      check(toy({ max: 50 }), { budget: 100, liveness: false, timeLimitMs: 200 });
+      still = calls;
+      calls = 0;
+      let goals = 0;
+      const model = toy({ max: 50, onGoal: () => void goals++ });
+      expect(() => check(model, { budget: 100, timeLimitMs: 200 })).toThrow(/over 200 ms/);
+      // Every state's goal was asked before, in the safety pass.
+      expect(goals).toBe(51);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the liveness pass sees the steps the reduction skips: the same verdict and count with it and without", () => {
+    // Two independent actors, x and y, each counting to 2: the reduction takes one order of their steps. With `stuck`,
+    // y never gets to 2, and x alone does not reach the goal.
+    const grid = (stuck: boolean): Model<[number, number]> => ({
+      name: "grid",
+      initial: () => [[0, 0]],
+      steps: ([x, y]) => [
+        ...(x < 2 ? [{ label: "x", actor: "x", chans: [], kind: "progress" as const, next: [x + 1, y] as [number, number] }] : []),
+        ...(y < (stuck ? 1 : 2) ? [{ label: "y", actor: "y", chans: [], kind: "progress" as const, next: [x, y + 1] as [number, number] }] : []),
+      ],
+      canonical: ([x, y]) => ({ bytes: Uint8Array.of(x, y), rename: (l) => l }),
+      decode: (b) => [b[0]!, b[1]!],
+      show: (s) => s.join(","),
+      invariant: () => null,
+      goal: ([x, y]) => x === 2 && y === 2,
+      vector: [["x", 3], ["y", 3]],
+    });
+    const on = check(grid(false), { budget: 100 });
+    const off = check(grid(false), { budget: 100, por: false });
+    expect(on.transitions).toBeLessThan(off.transitions);
+    expect([on.states, on.livenessTransitions]).toEqual([9, off.livenessTransitions]);
+    for (const por of [true, false]) expect(() => check(grid(true), { budget: 100, por })).toThrow(/deadlock/);
+  });
+
+  test("liveness by its definition, on random graphs: the same verdict, and a trace that ends where it says", () => {
+    let seed = 1;
+    const random = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) % n;
+    const found = { none: 0, deadlock: 0, livelock: 0 };
+    for (let round = 0; round < 2_000; round++) {
+      const n = 2 + random(6);
+      const goals = new Set(Array.from({ length: 1 + random(2) }, () => random(n)));
+      const edges = Array.from({ length: n }, () => Array.from({ length: random(4) }, () => ({ to: random(n), kind: random(4) ? ("progress" as const) : ("fault" as const) })));
+      const model: Model<number> = {
+        name: "graph",
+        initial: () => [0],
+        steps: (s) => edges[s]!.map(({ to, kind }, i) => ({ label: `${s}.${i}`, actor: "a", chans: [], kind, next: to })),
+        canonical: (s) => ({ bytes: Uint8Array.of(s), rename: (l) => l }),
+        decode: (b) => b[0]!,
+        show: String,
+        invariant: () => null,
+        goal: (s) => goals.has(s),
+        vector: [["s", n]],
+      };
+      // Reached: from 0 by any step. Then, by progress steps that leave the state: one with none is stuck, and one that
+      // comes back to itself through states that are no goals is in a cycle.
+      const reached = new Set([0]);
+      for (const s of reached) for (const e of edges[s]!) reached.add(e.to);
+      const progress = (s: number) => edges[s]!.filter((e) => e.kind === "progress" && e.to !== s).map((e) => e.to);
+      const waiting = [...reached].filter((s) => !goals.has(s));
+      const stuck = new Set(waiting.filter((s) => !progress(s).length));
+      const cyclic = new Set(waiting.filter((s) => {
+        const on = new Set(progress(s).filter((x) => !goals.has(x)));
+        for (const x of on) for (const y of progress(x)) if (!goals.has(y)) on.add(y);
+        return on.has(s);
+      }));
+      let error: unknown;
+      try {
+        expect(check(model, { budget: 100, por: false }).states).toBe(reached.size);
+      } catch (e) {
+        error = e;
+      }
+      if (!stuck.size && !cyclic.size) {
+        expect(error, `round ${round}`).toBeUndefined();
+        found.none++;
+        continue;
+      }
+      expect(error, `round ${round}`).toBeInstanceOf(Violation);
+      const { property, trace } = error as Violation;
+      const kind = /deadlock/.test(property) ? "deadlock" : "livelock";
+      const states = trace.join("\n").split("\n").flatMap((l) => /^(?:  init  | {8})(\d+)$/.exec(l)?.[1] ?? []).map(Number);
+      // A deadlock's trace ends in the state that is stuck; a livelock's with the cycle.
+      expect((kind === "deadlock" ? stuck : cyclic).has(states.at(-1)!), `round ${round}: ${kind} at ${states.at(-1)}`).toBe(true);
+      found[kind]++;
+    }
+    for (const [kind, times] of Object.entries(found)) expect(times, kind).toBeGreaterThan(100);
+  });
+
   test("a state too large for the frontier's encoding fails the run instead of corrupting it", () => {
     expect(check(toy({ max: 3, bytes: 0xffff }), { budget: 100 }).states).toBe(4);
     expect(() => check(toy({ max: 3, bytes: 0x10000 }), { budget: 100 })).toThrow(/does not fit the frontier's encoding/);
