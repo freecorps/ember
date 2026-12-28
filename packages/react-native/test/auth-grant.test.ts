@@ -614,6 +614,35 @@ describe("EmberAuthClient on the web, when requests with the grant header fail",
       expect(p.how()).toEqual(["query", "bare"]);
     });
 
+    it("where the header is on and no grant was seen yet, a fresh token is asked by the query too", async () => {
+      const p = await page({ launched: false, validateOnLoad: false });
+      await p.auth.fetchToken({ fresh: true });
+      await p.auth.fetchToken();
+      expect(p.how()).toEqual(["query", "grant"]);
+    });
+
+    it.each<[string, () => void]>([
+      ["is not declared", () => void Reflect.deleteProperty(globalThis, "performance")],
+      ["is undefined", () => vi.stubGlobal("performance", undefined)],
+      ["has no now()", () => vi.stubGlobal("performance", {})],
+    ])("where `performance` %s, the time is the device's", async (_, without) => {
+      const own = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
+      const p = await page({ grantHeader: "never" });
+      const at = Date.now();
+      const date = vi.spyOn(Date, "now").mockReturnValue(at);
+      try {
+        without();
+        await p.write();
+        date.mockReturnValue(at + 61_000);
+        await p.auth.fetchToken();
+        date.mockReturnValue(at + 65_000);
+        await p.auth.fetchToken();
+      } finally {
+        Object.defineProperty(globalThis, "performance", own);
+      }
+      expect(p.how()).toEqual(["query", "bare"]);
+    });
+
     it("the query of the caller stays, and is not given twice", async () => {
       const p = await page({ grantHeader: "never" });
       const asked: string[] = [];

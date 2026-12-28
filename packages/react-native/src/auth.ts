@@ -147,7 +147,7 @@ const MAX_RESET_REMINTS = 3;
  */
 const LATE_GRANT_MS = 65_000;
 /** Not the device's clock, which may be set meanwhile. */
-const upFor = () => (typeof performance === "undefined" ? Date.now() : performance.now());
+const upFor = () => (typeof globalThis.performance?.now === "function" ? performance.now() : Date.now());
 
 export class AuthError extends Error {
   constructor(

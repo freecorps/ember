@@ -73,6 +73,8 @@ const signals = new WeakMap<object, number>();
  * from before this page's own write may be in the Worker's cache (docs/design/auth-refresh.md §5.1).
  */
 const renewed = new WeakMap<object, number>();
+/** Those whose last `none` was answered with a 5xx: the next question goes without the header, as a second try does. */
+const failed = new WeakSet<object>();
 /** Only to the page's own origin: another one's CORS may refuse the header, and the call with it. */
 const samePage = (url: string | URL): boolean => {
   const page = (globalThis as { location?: { href: string; origin: string } }).location;
@@ -201,12 +203,14 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         });
       const tokenOf = (data: unknown) => (data as { token?: unknown } | null | undefined)?.token;
       const reply = async () => {
-        if (fresh) return get(true);
+        if (fresh || (renews && failed.delete(authClient))) return get(true);
         try {
           const first = await get(false);
           ends = true;
           const status = Number(statusOf(first.error));
-          // (401: no session. 429 and a 5xx: the server's own, which a second call would only load more.)
+          // (401: no session. 429 and a 5xx: the server's own, which a second call would only load more. But a 5xx may be
+          // what refuses the header, too: the next question goes without it.)
+          if (none && status >= 500) failed.add(authClient);
           if (!none || typeof tokenOf(first.data) === "string" || status === 401 || status === 429 || status >= 500) return first;
         } catch (e) {
           if (!none) throw e;
