@@ -47,7 +47,7 @@
   "scripts": {
     "test": "vitest run",
     "test:cli": "vitest run --exclude 'test/migrate-!(better-auth-closed|client-app|tests).test.ts'",
-    "test:codemod": "vitest run test/migrate- --exclude 'test/migrate-@(better-auth-closed|client-app|tests).test.ts'"
+    "test:codemod": "vitest run test/migrate- --maxWorkers=4 --exclude 'test/migrate-@(better-auth-closed|client-app|tests).test.ts'"
   },
   "dependencies": {
     "@freecorps/ember-auth": "workspace:*",
