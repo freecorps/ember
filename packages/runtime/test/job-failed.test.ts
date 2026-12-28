@@ -549,6 +549,9 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
     await lapse(s, 0);
     expect((await until(s, told, { flows })).flows).toMatchObject([{ status: "running", current: { attempts: 1 } }]);
     await inside(s, async (_i, st) => {
+      // The shard's own alarm is there for the retry, before the test brings both forward.
+      const [retry] = st.storage.sql.exec<{ run_at: number }>("SELECT run_at FROM _jobs WHERE fn = '@workflows/lib:runAction' AND state = 'pending'").toArray();
+      expect((await st.storage.getAlarm()) ?? Infinity).toBeLessThanOrEqual(retry!.run_at);
       const waits = st.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE fn = '@workflows/lib:runAction' AND state = 'pending' AND run_at > ? RETURNING id", Date.now(), Date.now() + 60_000).toArray();
       expect(waits).toHaveLength(1);
       await st.storage.setAlarm(Date.now());

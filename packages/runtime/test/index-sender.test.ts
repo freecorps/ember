@@ -219,13 +219,24 @@ describe("a bucket that does not answer", () => {
       tries++;
       throw new Error("the bucket is down");
     });
+    /** Every alarm that the shard sets, and when it did. */
+    const arms: Array<{ at: number; when: number }> = [];
+    await inside(org, (_i, { storage }) => {
+      const real = storage.setAlarm.bind(storage);
+      storage.setAlarm = (at, o) => (arms.push({ at: Number(at), when: Date.now() }), real(at, o));
+    });
     // The second call is not made while the test looks at the first.
     await byHand(shardStub(org), async () => {
       await run(org, "put", { addresses: [a, b] });
       await until(async () => expect(await claims(b)).toEqual([org]));
       await until(async () => expect(await sql(org, `SELECT attempts FROM _ember_gidx_lanes WHERE b = ${down}`)).toEqual([{ attempts: 1 }]));
+      const next = Number((await sql(org, `SELECT next_at FROM _ember_gidx_lanes WHERE b = ${down}`))[0]!.next_at);
+      const failed = (await shardStub(org).inspect()).globalIndexes![0]!.lastFailure!.at;
+      expect(next - failed).toBeGreaterThanOrEqual(800);
+      expect(next - failed).toBeLessThanOrEqual(1000);
       // The alarm of the first retry, and no request before it. The call's own, which stands for a crash, comes much later: it goes at the end of the run.
-      await until(async () => expect((await inside(org, (i) => i.storedAlarm!)) - Date.now()).toBeLessThanOrEqual(1100));
+      // (Set when that time is over, it is the soonest there is.)
+      await until(() => expect(arms.some((x) => x.at === Math.max(next, x.when + 1)), JSON.stringify({ next, arms })).toBe(true));
     });
     await until(() => expect(tries).toBeGreaterThan(2));
     expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down", retried: 0, lastFailure: { at: expect.any(Number), reason: "threw", bucket: down, error: "Unavailable: the bucket is down" } }]);

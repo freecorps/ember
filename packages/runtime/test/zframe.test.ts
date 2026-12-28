@@ -117,11 +117,15 @@ describe("zframe: compressed server frames", () => {
     // In one event of the shard: a large frame starts compressing for each socket, then the user's access is revoked
     // with close. Without the revocation the frame goes out compressed (as it does to `plain`, of another session).
     const big = JSON.stringify({ t: "err", code: "before_revoke", message: "x".repeat(20_000) });
-    await runInDurableObject(shardStub(shard), (instance) => {
+    const states = await runInDurableObject(shardStub(shard), async (instance) => {
       const self = instance as unknown as { ctx: DurableObjectState; sendFrame(ws: WebSocket, f: string): void; revokeSockets(s: string, m: unknown, o: unknown): Promise<unknown> };
-      for (const ws of self.ctx.getWebSockets()) self.sendFrame(ws, big);
-      return self.revokeSockets(shard, { claim: "sid", value: "s1" }, { close: true, forMs: 0 });
+      const sockets = self.ctx.getWebSockets();
+      for (const ws of sockets) self.sendFrame(ws, big);
+      await self.revokeSockets(shard, { claim: "sid", value: "s1" }, { close: true, forMs: 0 });
+      return sockets.map((ws) => ws.readyState);
     });
+    // At once: the shard has closed it before it answers.
+    expect(states.sort()).toEqual([WebSocket.OPEN, WebSocket.CLOSING]);
     await soon(() => closed.length >= 1);
     expect(closed).toEqual([4401]);
     await sleep(100);

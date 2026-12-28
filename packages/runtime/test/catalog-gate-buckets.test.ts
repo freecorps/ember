@@ -195,19 +195,25 @@ const HELD_MS = 600_000;
 /**
  * From here on a failed period of `name` ends when the test says (`endPeriod`), and not a second after it began, which a
  * slow machine spends between two steps: in the turn that records a period, before its alarm can run, its end is moved on.
- * Answers what the shard had written then. Called before the shard knows its name, so that the boot's run is held too; an
- * eviction takes it away, and the period in the meta stays.
+ * Answers what the shard had written then, and the alarm that it had set for it: that one is seen here only, since the end
+ * that was moved needs another, which this sets. Called before the shard knows its name, so that the boot's run is held too;
+ * an eviction takes it away, and the period in the meta stays.
  */
-async function heldPeriods(name: string): Promise<() => { backoff: string | null; until: number; due: number }> {
-  const recorded: Array<{ backoff: string | null; until: number; due: number }> = [];
-  await step(name, (i) => {
+async function heldPeriods(name: string): Promise<() => Promise<Period>> {
+  const recorded: Array<Promise<Period>> = [];
+  let last: number | undefined;
+  periods.push(recorded);
+  await runInDurableObject(byName(name), (i: Shard, { storage }) => {
     const s = inner(i);
     const run = s.regGate.run.bind(s.regGate);
     s.regGate.run = async () => {
       const o = await run();
       // Every trigger shares the run: the first one to go on moves it.
-      if (!o.ok && o.kind !== "inside" && recorded.at(-1)?.until !== o.until) {
-        recorded.push({ backoff: s.getMeta("dir_reg_backoff"), until: Number(s.getMeta("dir_reg_until")), due: Number(s.getMeta("dir_reg_due")) });
+      if (!o.ok && o.kind !== "inside" && last !== o.until) {
+        last = o.until;
+        const wrote = { backoff: s.getMeta("dir_reg_backoff"), until: Number(s.getMeta("dir_reg_until")), due: Number(s.getMeta("dir_reg_due")), holding: s.holders.size > 0 };
+        // Asked before the line that sets another, so it is the shard's own.
+        recorded.push(storage.getAlarm().then((alarm) => ({ ...wrote, alarm })));
         s.setMeta("dir_reg_until", String(o.until + HELD_MS));
         s.armAlarm();
       }
@@ -219,6 +225,10 @@ async function heldPeriods(name: string): Promise<() => { backoff: string | null
     return recorded.at(-1)!;
   };
 }
+/** What a shard had written of a failed period, whether it held a mutation of a socket, and its alarm. */
+type Period = { backoff: string | null; until: number; due: number; holding: boolean; alarm: number | null };
+/** Those of the test that runs. */
+const periods: Array<Array<Promise<Period>>> = [];
 /** The period is over (time moved, not waited): its end in the past. */
 const endPeriod = (name: string) => runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_reg_until", String(Date.now() - 1)));
 const send = (c: Client, mid: number, body: string, channel = "g") => c.send({ t: "mut", mid, fn: "messages:send", args: { channel, body } });
@@ -238,7 +248,9 @@ beforeAll(async () => {
 beforeEach(() => {
   dirTest.layout = SECRET;
 });
-afterEach(() => {
+afterEach(async () => {
+  // The shard set an alarm of its own for each: at the period's end when it holds a mutation, else for the idle retry.
+  for (const p of await Promise.all(periods.splice(0).flat())) expect(p.alarm ?? Infinity, JSON.stringify(p)).toBeLessThanOrEqual(p.holding ? p.until : p.due);
   delete dirTest.layout;
   delete dirTest.failRegister;
   delete dirTest.registerAttempts;
@@ -306,7 +318,7 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     expect(Object.keys(body)).toEqual(["ok", "error"]);
     expect(body.error.data.retryAfterMs).toBeLessThanOrEqual(1500);
     expect(dirTest.registerAttempts).toBe(3);
-    const { backoff, until, due } = period();
+    const { backoff, until, due } = await period();
     expect(backoff).toBe("1000");
     expect(until).toBeGreaterThanOrEqual(before + 1000);
     expect(until).toBeLessThanOrEqual(Date.now() + 1500);
@@ -777,8 +789,10 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
   it("inside the period a due job is deferred 30 s and an import refused, with no attempt; the idle alarm then registers", async () => {
     const name = fresh();
     dirTest.failRegister = 1000;
-    await heldPeriods(name);
+    const period = await heldPeriods(name);
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(503);
+    const own = await period();
+    expect(own.alarm).toBe(own.due);
     // Idle (nothing held, no job yet: no other alarm source): the alarm is the idle retry at dir_reg_due, past the period.
     const idle = await runInDurableObject(byName(name), async (i: Shard, s) => ({ alarm: await s.storage.getAlarm(), due: Number(inner(i).getMeta("dir_reg_due")), until: Number(inner(i).getMeta("dir_reg_until")) }));
     expect(idle.alarm).toBe(idle.due);
