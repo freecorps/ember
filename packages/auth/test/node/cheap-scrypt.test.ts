@@ -2,14 +2,15 @@
 import * as crypto from "node:crypto";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { describe, expect, inject, it } from "vitest";
+import { defaultHasher } from "../../src/password.ts";
 import { asked } from "./cheap-scrypt.ts";
 
 const cheap = inject("cheapScrypt");
 
 describe("the Node suite's password hash", () => {
-  it("Better Auth asks for the cost that production has", async () => {
+  it.each([["Better Auth", hashPassword], ["the Worker's own hasher", defaultHasher.hash]] as const)("%s asks for the cost that production has", async (_, hashOf) => {
     asked.length = 0;
-    const hash = await hashPassword("correct horse battery staple");
+    const hash = await hashOf("correct horse battery staple");
     if (cheap) expect(asked).toEqual([{ length: 64, N: 16384, r: 16, p: 1, maxmem: 128 * 16384 * 16 * 2 }]);
     const [salt, key] = hash.split(":") as [string, string];
     expect(salt).toMatch(/^[0-9a-f]{32}$/);
@@ -19,11 +20,13 @@ describe("the Node suite's password hash", () => {
   });
 
   it("a hash verifies its own password and no other, and two of one password differ", async () => {
-    const [a, b] = await Promise.all([hashPassword("one"), hashPassword("one")]);
+    const [a, b] = await Promise.all([defaultHasher.hash("one"), defaultHasher.hash("one")]);
     expect(a).not.toBe(b);
     for (const hash of [a, b]) {
       expect(await verifyPassword({ hash, password: "one" })).toBe(true);
       expect(await verifyPassword({ hash, password: "two" })).toBe(false);
+      expect(await defaultHasher.verify({ hash, password: "one" })).toBe(true);
+      expect(await defaultHasher.verify({ hash, password: "two" })).toBe(false);
     }
   });
 

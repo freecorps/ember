@@ -165,10 +165,11 @@ describe("session lookup: deadline and cache", () => {
     const s = createSessionCheck({ url: "https://origin.test/s", secret: "k", cacheMs: 60_000 }, { fetch, env: () => ({}), now: () => t });
     const exp = Math.floor(t / 1000) + 3600;
     const n = MAX_CACHED_SESSIONS + 50;
-    const started = performance.now();
+    const started = process.cpuUsage();
     for (let i = 0; i < n; i++) await s.check({ sub: "u1", sid: `s${i}`, exp });
-    // O(1) per insert: no scan of the full cache on each one past the bound.
-    expect(performance.now() - started).toBeLessThan(5_000);
+    // O(1) per insert: no scan of the full cache on each one past the bound. (CPU, which a busy machine does not stretch.)
+    const { user, system } = process.cpuUsage(started);
+    expect((user + system) / 1_000).toBeLessThan(5_000);
     expect(fetch).toHaveBeenCalledTimes(n);
     // The newest are cached (no new lookup), the 50 oldest were evicted (looked up again).
     await s.check({ sub: "u1", sid: `s${n - 1}`, exp });
