@@ -16,7 +16,7 @@ import { lock } from "./ci-passes.mjs";
 // Unknown / new packages get DEFAULT_WEIGHT_S and are automatically included.
 const REST_WEIGHTS = {
   "@freecorps/ember-expo-updates": 80,
-  "@freecorps/ember-example-files-auth-jobs": 74,
+  "@freecorps/ember-example-files-auth-jobs": 35,
   "@freecorps/ember-bench-megatenant": 35,
   "@freecorps/ember-agent": 31,
   "@freecorps/ember-client": 30,
