@@ -4,7 +4,7 @@
 //
 // Storage layout (key-value store, format 2): one key per stored query, and a small index.
 //
-//   <prefix>:snapshots:v2   {"v":2,"t":top,"n":[[identity, key, slot, version, epoch, ik, at, size, gen], ...],
+//   <prefix>:snapshots:v2   {"v":2,"o":1,"t":top,"n":[[identity, key, slot, version, epoch, ik, at, size, gen], ...],
 //                            "k":[[at, identity | null, key | null, id], ...]}   (the latest deletes and sign-outs)
 //   <prefix>:snap:<slot>    [2, identity, key, version, epoch, ik, at, gen] + "\n" + the value's JSON (tagged)
 //
@@ -49,6 +49,10 @@
 // kill does not cover and that is not written yet: a miss until it is).
 // A writer taking over that drops a value it held by the log drops the index's older value of that query too (a miss,
 // never an older version).
+//
+// An index without `"o":1` was written by a version that could keep a value under somebody else's identity: none of what
+// it lists is read, and the writer removes it all (up to `t`) and starts over with the mark. An older version reads a
+// marked index as its own and writes one without it, so what it stored goes the next time too.
 //
 // Format 1 (`<prefix>:snapshots`, one blob of every query, before format 2) is never read: the writer removes it once
 // it has loaded the index, and every sign-out removes it again (an older client in another tab may have written it).
@@ -1094,7 +1098,7 @@ class SplitCache implements SnapshotCache {
     // one older than `maxAgeMs` covers only values that have expired anyway
     const now = this.now();
     this.killLog = this.killLog.filter((k) => now - k.at <= this.maxAgeMs);
-    return JSON.stringify({ v: 2, t, n: rows, k: this.killLog.map((k) => [k.at, k.i ?? null, k.key ?? null, k.id]) });
+    return JSON.stringify({ v: 2, o: 1, t, n: rows, k: this.killLog.map((k) => [k.at, k.i ?? null, k.key ?? null, k.id]) });
   }
 
   /** The least recently stored entry other than `not` that the store holds. */
@@ -1277,14 +1281,15 @@ class SplitCache implements SnapshotCache {
     }
   }
 
-  /** The stored index, row by row checked (one row per query and per slot); `t` at least what the rows reach, at most `MAX_SLOTS`. */
+  /** The stored index, row by row checked (one row per query and per slot); `t` at least what the rows reach, at most `MAX_SLOTS`. Without its mark: no row, and `t` as it is (the writer removes every key below it). */
   private parseIndex(raw: string | null): { rows: Map<string, IndexRow>; top: number; kills: Kill[] } {
     const rows = new Map<string, IndexRow>();
+    let listed = 0;
     const kills: Kill[] = [];
     let t: unknown = 0;
     if (raw) {
       try {
-        const x = JSON.parse(raw) as { v?: unknown; t?: unknown; n?: unknown; k?: unknown };
+        const x = JSON.parse(raw) as { v?: unknown; o?: unknown; t?: unknown; n?: unknown; k?: unknown };
         if (x && x.v === 2 && Array.isArray(x.n)) {
           t = x.t;
           const slots = new Set<number>();
@@ -1312,17 +1317,16 @@ class SplitCache implements SnapshotCache {
             const a = at as number;
             if (now - a > this.maxAgeMs || a > now + FUTURE_SLACK) continue;
             slots.add(slot);
-            rows.set(q, [identity, key, slot, version, epoch, ik, a, size as number, gen]);
+            listed = Math.max(listed, slot + 1);
+            if (x.o === 1) rows.set(q, [identity, key, slot, version, epoch, ik, a, size as number, gen]);
           }
         }
       } catch {
         // unreadable: empty
       }
     }
-    let reach = 0;
-    for (const r of rows.values()) reach = Math.max(reach, r[2] + 1);
     // trusted as stored (a flush that stopped after reserving slots past what its rows list still left keys there)
-    const top = Number.isInteger(t) ? Math.min(Math.max(t as number, reach), MAX_SLOTS) : reach;
+    const top = Number.isInteger(t) ? Math.min(Math.max(t as number, listed), MAX_SLOTS) : listed;
     return { rows, top, kills };
   }
 }
