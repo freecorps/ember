@@ -522,6 +522,11 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
     return { at: s, trace: out };
   };
   const traceTo = (no: number, last?: string): string[] => [...walkTo(no).trace, ...(last ? [`  ${last}`] : [])];
+  /** The states from `no` on, by these steps (their indexes): each read once, however long the way is. */
+  const along = (no: number, by: readonly number[]): string[] => {
+    let { at } = walkTo(no);
+    return [model.show(at), ...by.map((i) => model.show((at = model.decode(model.canonical(model.steps(at)[i]!.next).bytes))))];
+  };
   const guard = () => {
     if (visited.size > opts.budget) throw new BudgetExceeded(`${model.name}: more than ${opts.budget} states (budget exceeded; reduce the job's bounds in a stated way)`);
     if (opts.timeLimitMs !== undefined && performance.now() - t0 > opts.timeLimitMs) throw new BudgetExceeded(`${model.name}: over ${opts.timeLimitMs} ms`);
@@ -621,7 +626,7 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
 
   if (graph) {
     const t1 = performance.now();
-    const r = checkLiveness(graph, visited.size, roots, traceTo, (no) => model.show(walkTo(no).at), stats, sample, guard);
+    const r = checkLiveness(graph, visited.size, roots, traceTo, along, stats, sample, guard);
     livenessTransitions = r.transitions;
     livenessBytes = r.bytes;
     livenessMs = performance.now() - t1;
@@ -641,7 +646,7 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
  * over progress steps into non-goal states (two color bits: white, on the stack, done), so a cycle is found when it
  * closes on the stack. Both read the graph alone.
  */
-function checkLiveness(graph: Graph, n: number, roots: readonly number[], traceTo: (no: number, last?: string) => string[], show: (no: number) => string, stats: () => CheckStats, sample: () => void, guard: () => void): { transitions: number; bytes: number } {
+function checkLiveness(graph: Graph, n: number, roots: readonly number[], traceTo: (no: number, last?: string) => string[], along: (no: number, by: readonly number[]) => string[], stats: () => CheckStats, sample: () => void, guard: () => void): { transitions: number; bytes: number } {
   const seen = new Uint32Array((n + 31) >>> 5);
   const color = new Uint8Array((n + 3) >>> 2);
   const colorOf = (i: number) => (color[i >>> 2]! >>> ((i & 3) * 2)) & 3;
@@ -682,7 +687,9 @@ function checkLiveness(graph: Graph, n: number, roots: readonly number[], traceT
       if (!graph.progress(e) || to === no || graph.isGoal(to)) continue;
       const c = colorOf(to);
       if (c === 1) {
-        const cycle = stack.slice(stack.indexOf(to)).map((x) => `        ${show(x)}`);
+        // `next` is past the step taken from each state of the stack; the last one's closes the cycle.
+        const at = stack.indexOf(to);
+        const cycle = along(to, stack.slice(at, -1).map((x, k) => next[at + k]! - 1 - graph.begin(x))).map((x) => `        ${x}`);
         throw new Violation("liveness: a cycle of progress steps outside the goal states (livelock)", traceTo(to, `cycle back to it through:\n${cycle.join("\n")}`), stats());
       }
       if (c === 0) push(to);

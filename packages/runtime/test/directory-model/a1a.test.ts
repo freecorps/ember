@@ -38,6 +38,11 @@ function toy(o: { max: number; badAt?: number; loop?: boolean; stuck?: number; f
   };
 }
 
+const randomFrom = (seed: number) => (n: number): number => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) % n;
+/** For each of `n` states, fewer than `most` steps to any of them, about a quarter of them faults. */
+const randomEdges = (random: (n: number) => number, n: number, most: number) =>
+  Array.from({ length: n }, () => Array.from({ length: random(most) }, () => ({ to: random(n), kind: random(4) ? ("progress" as const) : ("fault" as const) })));
+
 describe("the checker", () => {
   test("finds a safety violation with its trace", () => {
     const err = (() => {
@@ -132,17 +137,115 @@ describe("the checker", () => {
     for (const por of [true, false]) expect(() => check(grid(true), { budget: 100, por })).toThrow(/deadlock/);
   });
 
-  test("liveness by its definition, on random graphs: the same verdict, and a trace that ends where it says", () => {
-    let seed = 1;
-    const random = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) % n;
+  test("the reduction changes no verdict of the liveness pass: random actors side by side, with faults", () => {
+    const random = randomFrom(1);
+    const found = { none: 0, deadlock: 0, livelock: 0 };
+    let skipped = 0;
+    for (let round = 0; round < 1_000; round++) {
+      // Each actor walks a graph of its own; the goals are places of all of them together.
+      const actors = Array.from({ length: 2 + random(2) }, () => randomEdges(random, 2 + random(3), 3));
+      const sizes = actors.map((a) => a.length);
+      const all = sizes.reduce((n, d) => n * d, 1);
+      const goals = new Set(Array.from({ length: Math.ceil(all / (1 + random(3))) }, () => random(all)));
+      const number = (s: number[]) => s.reduce((n, x, i) => n * sizes[i]! + x, 0);
+      const model: Model<number[]> = {
+        name: "actors",
+        initial: () => [sizes.map(() => 0), sizes.map((d) => d - 1)],
+        steps: (s) => actors.flatMap((edges, a) => edges[s[a]!]!.map(({ to, kind }, i) => ({ label: `${a}:${s[a]}.${i}`, actor: String(a), chans: [], kind, next: s.with(a, to) }))),
+        canonical: (s) => ({ bytes: Uint8Array.from(s), rename: (l) => l }),
+        decode: (b) => [...b],
+        show: (s) => s.join(","),
+        invariant: () => null,
+        goal: (s) => goals.has(number(s)),
+        vector: sizes.map((d, a) => [String(a), d] as const),
+      };
+      const run = (por: boolean) => {
+        try {
+          const { states, livenessTransitions, transitions } = check(model, { budget: 1_000, por });
+          return { transitions, verdict: { states, livenessTransitions } };
+        } catch (e) {
+          if (!(e instanceof Violation)) throw e;
+          return { transitions: e.stats.transitions!, verdict: e.message };
+        }
+      };
+      const [on, off] = [run(true), run(false)];
+      expect(on.verdict, `round ${round}`).toEqual(off.verdict);
+      if (on.transitions < off.transitions) skipped++;
+      found[typeof on.verdict !== "string" ? "none" : /deadlock/.test(on.verdict) ? "deadlock" : "livelock"]++;
+    }
+    for (const [kind, times] of Object.entries({ ...found, skipped })) expect(times, kind).toBeGreaterThan(50);
+  });
+
+  test("a graph past every array's first size: a livelock among its last states, and none without it", () => {
+    // A tree: the states are numbered as they are found, so a state's number is itself. Half of them are leaves.
+    const n = 70_000;
+    const [a, b] = [n - 7, n - 4];
+    const tree = (cycle: boolean): Model<number> => ({
+      name: "tree",
+      initial: () => [0],
+      steps: (s) => [
+        ...[2 * s + 1, 2 * s + 2].filter((x) => x < n).map((next) => ({ label: `to ${next}`, actor: "a", chans: [], kind: "progress" as const, next })),
+        ...(s === a || s === b ? [{ label: "swap", actor: "a", chans: [], kind: cycle || s === a ? ("progress" as const) : ("fault" as const), next: s === a ? b : a }] : []),
+        { label: "crash", actor: "a", chans: [], kind: "fault" as const, next: 0 },
+      ],
+      canonical: (s) => ({ bytes: Uint8Array.of(s & 0xff, (s >>> 8) & 0xff, s >>> 16), rename: (l) => l }),
+      decode: (x) => x[0]! | (x[1]! << 8) | (x[2]! << 16),
+      show: String,
+      invariant: () => null,
+      // Without the cycle, `b` is where `a` ends.
+      goal: (s) => 2 * s + 1 >= n && s !== a && (s !== b || !cycle),
+      vector: [["s", n]],
+    });
+    const stats = check(tree(false), { budget: n });
+    // Every step is read once, and those of progress from the states that are no goals once more (all but the crashes, of
+    // which each state has one, and the fault from `b`).
+    const steps = n - 1 + n + 2;
+    expect([stats.states, stats.livenessTransitions]).toEqual([n, steps + (steps - n - 1)]);
+    let error: unknown;
+    try {
+      check(tree(true), { budget: n });
+    } catch (e) {
+      error = e;
+    }
+    expect((error as Violation).property).toMatch(/livelock/);
+    expect((error as Violation).trace.at(-1)).toBe(`  cycle back to it through:\n        ${a}\n        ${b}`);
+  });
+
+  test("a long livelock's trace reads each of its states once", () => {
+    const n = 3_000;
+    let asked = 0;
+    const ring: Model<number> = {
+      ...toy({ max: n }),
+      steps: (s) => (asked++, [{ label: "on", actor: "a", chans: [], kind: "progress", next: s === n ? 5 : s + 1 }]),
+      canonical: (s) => ({ bytes: Uint8Array.of(s & 0xff, s >>> 8), rename: (l) => l }),
+      decode: (x) => x[0]! | (x[1]! << 8),
+      goal: () => false,
+    };
+    let error: unknown;
+    try {
+      check(ring, { budget: n + 1 });
+    } catch (e) {
+      error = e;
+    }
+    const cycle = (error as Violation).trace.at(-1)!.split("\n").slice(1).map(Number);
+    expect(cycle).toEqual(Array.from({ length: n - 4 }, (_, i) => i + 5));
+    expect(asked).toBeLessThan(3 * n);
+  });
+
+  test.each([
+    ["liveness by its definition, on random graphs: the same verdict, and a trace that ends where it says", false],
+    ["liveness by its definition, on random graphs with several initial states and up to 8 steps a state", true],
+  ])("%s", (_, several) => {
+    const random = randomFrom(1);
     const found = { none: 0, deadlock: 0, livelock: 0 };
     for (let round = 0; round < 2_000; round++) {
       const n = 2 + random(6);
-      const goals = new Set(Array.from({ length: 1 + random(2) }, () => random(n)));
-      const edges = Array.from({ length: n }, () => Array.from({ length: random(4) }, () => ({ to: random(n), kind: random(4) ? ("progress" as const) : ("fault" as const) })));
+      const goals = new Set(Array.from({ length: 1 + random(several ? n : 2) }, () => random(n)));
+      const edges = randomEdges(random, n, several ? 9 : 4);
+      const starts = several ? [...new Set(Array.from({ length: 1 + random(3) }, () => random(n)))] : [0];
       const model: Model<number> = {
         name: "graph",
-        initial: () => [0],
+        initial: () => starts,
         steps: (s) => edges[s]!.map(({ to, kind }, i) => ({ label: `${s}.${i}`, actor: "a", chans: [], kind, next: to })),
         canonical: (s) => ({ bytes: Uint8Array.of(s), rename: (l) => l }),
         decode: (b) => b[0]!,
@@ -151,9 +254,9 @@ describe("the checker", () => {
         goal: (s) => goals.has(s),
         vector: [["s", n]],
       };
-      // Reached: from 0 by any step. Then, by progress steps that leave the state: one with none is stuck, and one that
+      // Reached: from an initial state by any step. Then, by progress steps that leave the state: one with none is stuck, and one that
       // comes back to itself through states that are no goals is in a cycle.
-      const reached = new Set([0]);
+      const reached = new Set(starts);
       for (const s of reached) for (const e of edges[s]!) reached.add(e.to);
       const progress = (s: number) => edges[s]!.filter((e) => e.kind === "progress" && e.to !== s).map((e) => e.to);
       const waiting = [...reached].filter((s) => !goals.has(s));
@@ -178,7 +281,16 @@ describe("the checker", () => {
       const { property, trace } = error as Violation;
       const kind = /deadlock/.test(property) ? "deadlock" : "livelock";
       const states = trace.join("\n").split("\n").flatMap((l) => /^(?:  init  | {8})(\d+)$/.exec(l)?.[1] ?? []).map(Number);
-      // A deadlock's trace ends in the state that is stuck; a livelock's with the cycle.
+      // The trace is a way there from an initial state. A deadlock's ends in the state that is stuck; a livelock's with the
+      // cycle, by progress alone, through no goal.
+      const way = states.slice(0, trace.filter((l) => /^  (init|step|FAULT) /.test(l)).length);
+      expect(starts, `round ${round}`).toContain(way[0]);
+      way.slice(1).forEach((to, i) => expect(edges[way[i]!]!.some((e) => e.to === to), `round ${round}`).toBe(true));
+      if (kind === "livelock") {
+        const cycle = states.slice(way.length);
+        expect(cycle[0], `round ${round}`).toBe(way.at(-1));
+        cycle.forEach((s, i) => expect(!goals.has(s) && progress(s).includes(cycle[(i + 1) % cycle.length]!), `round ${round}`).toBe(true));
+      }
       expect((kind === "deadlock" ? stuck : cyclic).has(states.at(-1)!), `round ${round}: ${kind} at ${states.at(-1)}`).toBe(true);
       found[kind]++;
     }

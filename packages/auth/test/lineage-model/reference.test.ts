@@ -16,7 +16,30 @@ const JOBS = {
   "an unreadable generation": { script: ["U+"], unreadable: true, sends: 1, batch: 1, inflight: 1 },
 } satisfies Record<string, ModelOptions>;
 
-same("the outbox lineage (#396)", Object.fromEntries(Object.entries(JOBS).map(([name, o]) => [name, (seed: LineageSeed, whole: boolean) => lineageModel({ ...o, whole }, seed)])), seeds<LineageSeed>({
+/**
+ * A restore that the generation misses, of a Shard that sent an update of U after its bookmark, with the generation still
+ * to become unreadable: only then does S mint an epoch and T learn that U went back. So a completion may not forget that
+ * the generation is unreadable. It starts there: from the beginning, that state is tens of thousands of states in.
+ */
+const STUCK: ModelOptions = { script: ["U+", "U~"], restore: "stuck", unreadable: true, sends: 2, batch: 2 };
+const stuck = (seed: LineageSeed, whole: boolean) => {
+  const m = lineageModel({ ...STUCK, whole }, seed);
+  const without = lineageModel(STUCK);
+  return {
+    ...m,
+    initial: () => {
+      const s = without.initial();
+      for (const name of ["w U+", "send", "deliver", "ack", "pass", "deliver", "ack", "bookmark", "w U~", "send", "deliver", "ack", "apply U"]) {
+        const step = without.enabled(s).find((x) => x.name.split(/ \d/)[0] === name);
+        if (!step) throw new Error(`no step ${name} among ${without.enabled(s).map((x) => x.name).join(", ")}`);
+        step.run(s, [], {});
+      }
+      return s;
+    },
+  };
+};
+
+same("the outbox lineage (#396)", Object.fromEntries(Object.entries(JOBS).map(([name, o]) => [name, (seed: LineageSeed, whole: boolean) => lineageModel({ ...o, whole }, seed)]).concat([["a restore the generation misses, or cannot be read after", stuck]])), seeds<LineageSeed>({
   noEpochInMark: true, noReconcile: true, noUverReset: true, noCas: true, anyEpoch: true, noChain: true, noNullSweep: true, noAuditEpoch: true, noAnnounce: true, nullKeyTrusted: true,
   auditTrustsFirst: true, noUnknownLineage: true,
 }));
