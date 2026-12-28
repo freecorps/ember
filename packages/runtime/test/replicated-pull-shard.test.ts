@@ -186,7 +186,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   // An alarm turn is a request too, which checks the head: one that the test before left would fill the memo that this test empties.
   await Promise.all(targets.splice(0).map((name) => retire(stub(name))));
-  // `global:main` may be gone after a test of 10 s. Its boot check is made here: by itself it would come at a test's first call, find the
+  // `global:main` may be gone after a long test. Its boot check is made here: by itself it would come at a test's first call, find the
   // head that the test put in the place of its own, and start a new lineage.
   await published();
   resetPullHeads();
@@ -445,6 +445,7 @@ describe("targets pull under the test flag", () => {
     const g = Object.keys(h.groups)[0]!;
     const t = target();
     const at = groupSeq(h);
+    replicasTest.waitMs = 0; // a request that waited for the check would have it wait for itself: the delivery below is one
     replicasTest.beforePullApply = async (shard) => {
       if (shard !== t) return;
       // A second delivery path moves the mark past the fetched snapshot (the applier, in its own transaction).
