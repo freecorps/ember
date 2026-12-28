@@ -180,7 +180,8 @@ describe("the checker", () => {
     // A tree: the states are numbered as they are found, so a state's number is itself. Half of them are leaves.
     // Two labels for all of them: the checker keeps a set over the labels for each transition.
     const n = 70_000;
-    const [a, b] = [n - 7, n - 4];
+    // `a` is among the states that the arrays held before they last grew, `b` among those after.
+    const [a, b] = [n - 30_000, n - 4];
     const tree = (cycle: boolean): Model<number> => ({
       name: "tree",
       initial: () => [0],
@@ -209,7 +210,58 @@ describe("the checker", () => {
       error = e;
     }
     expect((error as Violation).property).toMatch(/livelock/);
-    expect((error as Violation).trace.at(-1)).toBe(`  cycle back to it through:\n        ${a}\n        ${b}`);
+    expect((error as Violation).trace.at(-1)).toBe(`  cycle back to it through:\n        ${b}\n        ${a}`);
+  });
+
+  test("the reduction skips the same steps whatever came before them: many labels, many states", () => {
+    const random = randomFrom(1);
+    let skipped = 0;
+    for (let round = 0; round < 15; round++) {
+      // Four actors alike, each on its own walk of the same graph (a state is how many are at each place, so a step's label is
+      // renamed); two steps that share a channel stay in order, so a state is come back to with other steps to skip.
+      const places = 6;
+      const edges = Array.from({ length: places }, () => Array.from({ length: 1 + random(2) }, () => ({ to: random(places), chans: ["p", "q"].filter(() => random(4) === 0) })));
+      // First a tree of `states`, by steps of `labels` labels. The actors start from its last state, so their states and
+      // labels are numbered after all of the tree's.
+      type S = { at: number; actors: number[] };
+      const model = (labels: number, states: number): Model<S> => ({
+        name: "actors after others",
+        initial: () => [{ at: 0, actors: [] }],
+        steps: ({ at, actors }) => {
+          const step = (label: string, next: S, actor = "first", chans: string[] = []): Step<S> => ({ label, actor, chans, kind: "progress", next });
+          if (actors.length) return actors.flatMap((from, a) => edges[from]!.map(({ to, chans }, i) => step(`${a}:${from}.${i}`, { at, actors: actors.with(a, to) }, String(a), chans)));
+          if (at === states - 1) return [step("start", { at, actors: [0, 0, 0, 0] })];
+          return Array.from({ length: 8 }, (_, i) => 8 * at + 1 + i).filter((x) => x < states).map((x) => step(`before ${x % labels}`, { at: x, actors }));
+        },
+        canonical: ({ at, actors }) => {
+          const order = actors.map((_, a) => a).sort((a, b) => actors[b]! - actors[a]! || a - b);
+          return {
+            bytes: Uint8Array.of(at & 0xff, (at >>> 8) & 0xff, at >>> 16, ...order.map((a) => actors[a]!)),
+            rename: (l) => l.replace(/^\d/, (a) => String(order.indexOf(Number(a)))),
+          };
+        },
+        decode: (b) => ({ at: b[0]! | (b[1]! << 8) | (b[2]! << 16), actors: [...b.subarray(3)] }),
+        show: (s) => JSON.stringify(s),
+        invariant: () => null,
+        goal: () => true,
+        vector: [["s", 1e6]],
+      });
+      /** The states and the transitions of the actors alone. */
+      const run = (labels: number, states: number, por = true) => {
+        const r = check(model(labels, states), { budget: 100_000, por });
+        return { states: r.states - states, transitions: r.transitions - states };
+      };
+      const alone = run(1, 1);
+      const all = run(1, 1, false);
+      expect(alone.states, `round ${round}`).toBe(all.states);
+      if (alone.transitions < all.transitions) skipped++;
+      // A set over the labels is made of words of 32, and the first table over them has 64 places: the actors' labels, over
+      // 30, start at each place of a word.
+      for (let labels = 1; labels <= 40; labels++) expect(run(labels, labels + 1), `round ${round}, after ${labels} labels`).toEqual(alone);
+      // The first array of these sets has 65,536 places: it grows in the middle of the actors' states.
+      if (round < 5) expect(run(1, 65_536 - (alone.states >>> 1)), `round ${round}, after many states`).toEqual(alone);
+    }
+    expect(skipped).toBeGreaterThan(8);
   });
 
   test("a long livelock's trace reads each of its states once", () => {
