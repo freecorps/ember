@@ -1,5 +1,6 @@
 /** `noble-once/`: the library's own answers, each computed once, whatever a caller does with its bytes afterwards. */
 import { ed25519 as curve } from "@noble/curves/ed25519.js";
+import { ml_dsa65 as dsa } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
 import { ed25519Keygen, ed25519PublicKey, ed25519Sign, ed25519Verify, generateSigningKeyPair, sign, signingPublicKey, verify } from "../../src/crypto/index.ts";
 import { mlDsa65Keygen, mlDsa65Sign, mlDsa65Verify } from "../../src/crypto/pq.ts";
@@ -75,13 +76,13 @@ describe("once", () => {
 });
 
 describe("the package's signatures over it", () => {
-  it("the Node suite's library is the one that answers once", () => {
+  it("the Node suite's library is the one that answers once, or with EMBER_TESTS_FULL=1 the library itself", () => {
+    const full = process.env["EMBER_TESTS_FULL"] === "1";
     const { secretKey } = ed25519Keygen();
     const key = ed25519PublicKey(secretKey);
     expect(key).toEqual(curve.getPublicKey(secretKey));
-    // The library's own object, with the two functions that answer once in the place of its own.
-    expect(curve.getPublicKey.toString()).toContain("answers.get(key)");
-    expect(curve.verify.toString()).toContain("answers.get(key)");
+    // The library's own object, with the functions that answer once in the place of its own.
+    for (const fn of [curve.getPublicKey, curve.verify, dsa.verify]) expect(fn.toString().includes("answers.get(key)")).toBe(!full);
   });
 
   it("a check that failed fails again, a good one after it is good, and each again", () => {

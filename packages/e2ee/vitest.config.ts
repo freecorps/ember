@@ -31,7 +31,10 @@ const NOBLE_ONCE: Record<string, string> = {
   "@noble/curves/ed25519.js": fileURLToPath(new URL("./test/node/noble-once/ed25519.ts", import.meta.url)),
   "@noble/post-quantum/ml-dsa.js": fileURLToPath(new URL("./test/node/noble-once/ml-dsa.ts", import.meta.url)),
 };
-/** The signature library with its pure functions answered once per input (`test/node/noble-once/once.ts`). */
+/**
+ * The signature library with its pure functions answered once per input (`test/node/noble-once/once.ts`).
+ * `EMBER_TESTS_FULL=1`: the package gets the library itself.
+ */
 const nobleOnce: Plugin = {
   name: "ember-noble-once",
   enforce: "pre",
@@ -44,7 +47,7 @@ const nobleOnce: Plugin = {
  */
 export default defineConfig({
   ...sourceResolve,
-  plugins: [nobleOnce],
+  plugins: process.env.EMBER_TESTS_FULL === "1" ? [] : [nobleOnce],
   esbuild: { jsx: "automatic" },
   test: {
     include: ["test/*.test.ts", "test/node/*.test.ts", "test/node/*.test.tsx"],
