@@ -83,8 +83,8 @@ export interface EmberAuthClientOptions {
   /**
    * When `x-ember-grant` is sent: `"same-origin"` (default) on native and when the page's origin is the deployment's
    * (Expo web), `"always"` (a cross-origin app whose CORS allows `x-ember-grant` and exposes `set-auth-grant`), or
-   * `"never"`. On the web a network or CORS failure with the header is retried once without it; if it carried a grant, the
-   * header then stops.
+   * `"never"`. On the web, until a request with the header was answered, a failed one is sent once more without it; if that
+   * is answered and the first carried a grant, CORS or a proxy refuses the header, which then stops.
    */
   grantHeader?: "same-origin" | "always" | "never";
 }
@@ -212,8 +212,10 @@ export class EmberAuthClient {
   private afterReset = false;
   /** Bumped by every reset (`set-auth-grant` empty): a `/token` answer sent under an older one is discarded. */
   private resetGen = 0;
-  /** `x-ember-grant` is not sent (the option, or after a failure on the web). */
+  /** `x-ember-grant` is not sent (the option, or refused on the web). */
   private grantHeaderOff: boolean;
+  /** A request with the header was answered: no CORS or proxy refuses it, and a failure is the network's. */
+  private grantHeaderPasses = false;
   /** The header's failure fallback runs (web only: native fetch has no CORS, and an offline phone must keep its grant). */
   private readonly grantHeaderFallback: boolean;
   /** The `/get-session` in flight, and the session token it was sent with. */
@@ -380,13 +382,15 @@ export class EmberAuthClient {
     try {
       res = await send();
     } catch (e) {
-      // A CORS refusal looks like a network failure: once without the header, which stays off when it carried a grant.
-      // After a failed `none` the next grant decides: the first `/token` after a reset turns nothing off.
-      if (!grantValue || !this.grantHeaderFallback) throw e;
-      if (grantValue !== "none") this.grantHeaderOff = true;
+      // A CORS refusal looks like a network failure: once without the header, unless one got through before. (Then the
+      // answer to a bare `/token` after a reset could be from before the write, and be kept until the JWT ends.)
+      if (!grantValue || !this.grantHeaderFallback || this.grantHeaderPasses) throw e;
       delete headers["x-ember-grant"];
       res = await send();
+      // Answered without it. After a failed `none` the next grant decides.
+      if (grantValue !== "none") this.grantHeaderOff = true;
     }
+    if (headers["x-ember-grant"]) this.grantHeaderPasses = true;
     // Before anything of it is read: another address may have answered, with a session of its own.
     const redirect = redirected(res, url, !this.opts.fetch);
     if (redirect) throw new AuthError(0, "REDIRECTED", `auth: ${path} answered ${redirect}`);

@@ -98,13 +98,14 @@ async function viaWorker(path: string, o: { bearer: string; grant?: string; whic
 }
 
 /** Through the Worker's per-shard paths to shard `k`, past the routing table (`/__test/shards-refresh-deliver`). */
-async function deliver(k: number, path: string, o: { bearer: string; body?: unknown; isolate?: string; grant?: string; method?: "GET" }) {
+async function deliver(k: number, path: string, o: { bearer?: string; cookie?: string; body?: unknown; isolate?: string; grant?: string; method?: "GET" }) {
   const res = await worker.fetch(`${ORIGIN}/__test/shards-refresh-deliver?shard=${k}${o.isolate ? `&isolate=${o.isolate}` : ""}`, {
     method: "POST",
     headers: {
       origin: ORIGIN,
       "content-type": "application/json",
-      authorization: `Bearer ${o.bearer}`,
+      ...(o.bearer ? { authorization: `Bearer ${o.bearer}` } : {}),
+      ...(o.cookie ? { cookie: o.cookie } : {}),
       "x-deliver-path": `/api/auth${path}`,
       ...(o.method ? { "x-deliver-method": o.method } : {}),
       ...(o.grant ? { "x-ember-grant": o.grant } : {}),
@@ -112,7 +113,7 @@ async function deliver(k: number, path: string, o: { bearer: string; body?: unkn
     body: JSON.stringify(o.body ?? {}),
   });
   const stats = JSON.parse(res.headers.get("x-test-stats") ?? "{}") as { refreshes: number; refreshFallbacks: Record<string, number> };
-  return { status: res.status, text: await res.text(), grant: res.headers.get("set-auth-grant"), reset: res.headers.get("x-ember-grant-reset"), stats };
+  return { status: res.status, text: await res.text(), grant: res.headers.get("set-auth-grant"), reset: res.headers.get("x-ember-grant-reset"), cookies: res.headers.getSetCookie(), stats };
 }
 
 /** A user signed up through the Worker whose email's directory shard is `k`, which makes it its home. */
@@ -370,6 +371,27 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
         expect(calls("handle")).toBe(1);
       });
     }
+
+    it("/update-user, for a browser with Better Auth's own client: the token it asks for with `none` has the new claims, in another isolate too", async () => {
+      const browser = new Client();
+      const email = await keyAt("email", H, () => `${rnd()}@refresh-shards.test`);
+      expect((await browser.req("/api/auth/sign-up/email", { headers: { "x-auth": "shards-refresh" }, body: { email, password: PASSWORD, name: "R" } })).status).toBe(200);
+      // Its `session_data` has ended, and it has no grant cookie yet: what the Worker keeps decides.
+      const cookie = [...browser.jar].filter(([k]) => k.endsWith("session_token")).map(([k, v]) => `${k}=${v}`).join("; ");
+      const other = isolateOf("other");
+      await busy();
+      await busy(other);
+      late = [];
+      expect((await deliver(H, "/token", { cookie, method: "GET" })).status).toBe(200);
+      const name = `New ${rnd()}`;
+      expect((await deliver(H, "/update-user", { cookie, body: { name } })).status).toBe(200);
+      await land();
+      const r = await deliver(H, "/token", { cookie, method: "GET", isolate: other, grant: "none" });
+      expect(claims(JSON.parse(r.text).token).name).toBe(name);
+      // And the grant cookie is of that answer: the next one needs no `none`.
+      const grant = r.cookies.find((c) => c.includes("session_grant="))!.split(";")[0]!;
+      expect(claims(JSON.parse((await deliver(H, "/token", { cookie: `${cookie}; ${grant}`, method: "GET", isolate: other })).text).token).name).toBe(name);
+    });
 
     for (const [name, end] of [
       ["a sign-out", (token: string) => deliver(H, "/sign-out", { bearer: token })],

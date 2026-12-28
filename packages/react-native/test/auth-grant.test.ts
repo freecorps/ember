@@ -425,6 +425,26 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     });
   }
 
+  it("on the web, a failure that is the network's leaves the header on: no answer without it either, or one got through before", async () => {
+    (globalThis as { location?: unknown }).location = { origin: "https://app.example.com" };
+    const s = server({ grants: true });
+    const auth = client(s, { jwtRefreshMarginMs: 400_000 }); // (every call asks)
+    await auth.ready();
+    await settle();
+    s.down(2);
+    await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
+    await auth.fetchToken();
+    // It got through: a failure is not tried without it, whose answer after a reset could be from before the write.
+    s.down(1);
+    await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
+    await auth.request("/update-user", { body: { name: "New" } });
+    s.down(1);
+    await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
+    await auth.fetchToken();
+    await auth.fetchToken();
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined, "g1", "g2", "none", "none", "g3"]);
+  });
+
   it("on native, a network failure with the header throws and keeps the grant", async () => {
     const s = server({ grants: true, failWithGrant: true });
     const auth = client(s);

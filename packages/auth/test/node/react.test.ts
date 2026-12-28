@@ -13,6 +13,7 @@ const NONE: Session = { data: null, isPending: false };
 const PENDING: Session = { data: null, isPending: true };
 /** The server could not say; `status` undefined: no network. */
 const failed = (status?: number): Session => ({ data: null, isPending: false, error: status === undefined ? {} : { status } });
+const PAGE = (globalThis as unknown as { location: { origin: string } }).location.origin;
 let made = 0;
 const jwt = (sid: string, seconds = 300) => `h.${btoa(JSON.stringify({ sid, n: ++made, exp: Math.floor(Date.now() / 1000) + seconds })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")}.s`;
 
@@ -707,6 +708,68 @@ describe("EmberAuthProvider", () => {
     expect(await (client.setAuth.mock.calls[0]![0] as BetterAuthToken["fetchToken"])()).toMatch(/^h\./);
     expect([asks, client.setAuth.mock.calls.length, client.clearAuth.mock.calls.length]).toEqual([3, 1, 0]);
     expect(seen.some((s) => !s.isLoading && !s.isAuthenticated)).toBe(false);
+  });
+
+  describe("the first `/token` after a session signal, with Better Auth's own client (auth-refresh.md §5.1)", () => {
+    async function signedIn(baseURL: string) {
+      const sent: Array<string | null> = [];
+      const hook = vi.fn();
+      const answers: Array<() => Response | Promise<never>> = [];
+      const customFetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.pathname.endsWith("/get-session")) return Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u" } });
+        if (!url.pathname.endsWith("/token")) return Response.json({ status: true });
+        sent.push(url.searchParams.has("disableCookieCache") ? "fresh" : new Headers(init?.headers).get("x-ember-grant"));
+        return (answers.shift() ?? (() => Response.json({ token: jwt("s1", 20) })))(); // (so near its end that each call asks)
+      };
+      const authClient = createAuthClient({ baseURL, fetchOptions: { customFetchImpl, retry: 0, onRequest: hook } });
+      render(createElement(Probe, { auth: authClient }));
+      await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
+      const write = async () => {
+        await act(() => authClient.updateUser({ name: "B" }));
+        await act(() => new Promise((r) => setTimeout(r, 20)));
+      };
+      return { sent, hook, answers, write, token: (o?: { fresh: boolean }) => last().fetchToken(o) };
+    }
+
+    it("asks the Auth object, until one was answered; the app's own hooks run too", async () => {
+      const { sent, hook, answers, write, token } = await signedIn(PAGE);
+      await token();
+      await write();
+      answers.push(() => Promise.reject(new TypeError("Failed to fetch")), () => new Response(null, { status: 503 }));
+      await expect(token()).rejects.toThrow();
+      await expect(token()).rejects.toThrow("answered 503");
+      await token({ fresh: true }); // (brings no grant)
+      hook.mockClear();
+      await token();
+      expect(hook).toHaveBeenCalledTimes(1);
+      await token();
+      await write();
+      await token();
+      expect(sent).toEqual([null, "none", "none", "fresh", "none", null, "none"]);
+    });
+
+    it("an answer to a call from before the signal does not count", async () => {
+      const { sent, answers, write, token } = await signedIn(PAGE);
+      await write();
+      let go!: () => void;
+      const held = new Promise<void>((r) => (go = r));
+      answers.push((async () => (await held, Response.json({ token: jwt("s1", 20) }))) as never);
+      const before = token();
+      await write();
+      go();
+      await before;
+      await token();
+      await token();
+      expect(sent).toEqual(["none", "none", null]);
+    });
+
+    it("not to another origin, whose CORS may refuse the header", async () => {
+      const { sent, write, token } = await signedIn("https://auth.elsewhere.test");
+      await write();
+      await token();
+      expect(sent).toEqual([null]);
+    });
   });
 
   describe("a signal whose question ends in a 5xx, with Better Auth's own client", () => {
