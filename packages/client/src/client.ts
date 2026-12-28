@@ -1558,7 +1558,7 @@ export class EmberClient {
           this.tokenApplied = seq;
           if (fresh) this.freshApplied = seq;
           const changed = !this.tokenKnown || this.token !== t;
-          // (Of such a user nobody was told: to `rememberIdentity`, nobody was signed in and nobody is now.)
+          // Such a user is gone, and to `rememberIdentity` nobody was there: what they stored goes, as with `setAuth(undefined)`.
           const out = this.tokenKnown && !t && opaque(this.token);
           if (!this.tokenKnown) this.sourceAnswered(t);
           // (Another token that does not say who it is: taken for a renewal, as `sendAuth` does.)
@@ -1576,7 +1576,10 @@ export class EmberClient {
           const id = t ? jwtIdentity(t) : null;
           if (!t || id) this.rememberIdentity(id);
           else this.forgetStored();
-          if (out) this.rereadLocal();
+          if (out) {
+            this.storeIdentity(null);
+            this.rereadLocal();
+          }
           this.keepUser(id);
           if (changed) this.recomputeLayers();
           // Sockets that run as someone else since (the source answers for another user, or for nobody), or whose

@@ -547,6 +547,21 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
     expect(await local(store, "list", null)).toEqual(["ana's"]);
   });
 
+  it("a newer tab that said goodbye and calls on without naming a server is still no tab of 0.12.2: what it stores is kept", async () => {
+    const store = storage()();
+    await store.load();
+    const listeners = new Set<(e: { data: unknown }) => void>();
+    const answers: any[] = [];
+    const served = serveStorage(store, { postMessage: (m) => void answers.push(m), addEventListener: (_, l) => void listeners.add(l), removeEventListener: (_, l) => void listeners.delete(l) }, { address: "leader" });
+    cleanups.push(() => served.stop());
+    const say = (m: object) => listeners.forEach((l) => l({ data: { ember: "offline/1", from: "tab", ...m } }));
+    say({ k: "req", id: 1, to: "leader", op: "load", a: [], l: "" });
+    say({ k: "bye" });
+    say({ k: "req", id: 2, to: "leader", op: "applyPatch", a: [upd("list", [row(1, "ana's")], { identity: ana }), 1] });
+    await vi.waitFor(() => expect(answers.find((m) => m.k === "res" && m.id === 2)?.ok).toBe(true));
+    expect(await local(store, "list", ana)).toEqual(["ana's"]);
+  });
+
   it("two tabs, two people, one leader: open watches run again as their own user, and no message carries a row to the other", async () => {
     const store = storage()();
     await store.load();
@@ -776,6 +791,67 @@ describe("whose a value is, before the client knows it", () => {
     await sleep(5);
     expect(shown.slice(from).filter((x) => x.includes("carl"))).toEqual([]);
     expect(publicly.at(-1)).toContain("public");
+    await finish(c);
+  });
+
+  /** A client whose source and network the test moves, as the page of an app. */
+  const moving = (srv: FakeEmberServer, store: StorageAdapter, first: Who) => {
+    const now = { token: null as string | null, online: true };
+    const told = new Set<(s: "online" | "offline") => void>();
+    const is = (who: Who) => (now.token = who ? (who.includes("-") ? who : jwt(who)) : null);
+    is(first);
+    const c = client(srv, store, null, true, { auth: async () => now.token, backoff: { initialMs: 1, maxMs: 2 }, connectivity: { isOnline: () => now.online, subscribe: (f) => (told.add(f as never), () => void told.delete(f as never)) } });
+    const says = async (who: Who) => {
+      is(who);
+      await (c as any).reauthAll().catch(() => undefined);
+      await sleep(5);
+    };
+    const network = async (online: boolean) => {
+      now.online = online;
+      for (const f of told) f(online ? "online" : "offline");
+      if (!online) for (const s of srv.open(SHARD)) s.drop();
+      await sleep(5);
+    };
+    return { c, says, network };
+  };
+
+  it.each([[null], ["opaque-carl"]])("no network: the source takes back one whose token does not say who it is; the open query, a new one and the next start show nothing of theirs (it began with %s)", async (first) => {
+    const { srv, make, next } = setup();
+    const { c, says, network } = moving(srv, make(), first);
+    const [open, late]: [string[], string[]] = [[], []];
+    c.subscribe(LIST, A, {}, (s) => open.push(text(s)));
+    await vi.waitFor(() => expect(open.at(-1)).toContain("server: "));
+    await says("opaque-carl");
+    await vi.waitFor(() => expect(open.at(-1)).toBe("server: carl's"));
+    await network(false);
+    const from = open.length;
+    await says(null);
+    c.subscribe(LIST, A, {}, (s) => late.push(text(s)));
+    await sleep(5);
+    expect([...open.slice(from), ...late].filter((x) => x.includes("carl"))).toEqual([]);
+    expect(open.at(-1)).toBe("local: ");
+    await finish(c);
+    expect((await next(null)).filter((x) => x.includes("carl"))).toEqual([]);
+  });
+
+  it.each(["ana", "opaque-carl"])("the source answers null for a moment (%s): a write that waits goes out as theirs, once, and a named user's pages stay on the device", async (who) => {
+    const ran: string[] = [];
+    const s = setup();
+    const srv = new FakeEmberServer({ ident: true, verify: (t) => ({ subject: subjectOf(t) }), mutations: { "messages:send": (_db, _a, ctx) => void ran.push(ctx.identity?.subject ?? "visitor") }, queries: { "messages:list": (_db, _a, ctx) => [row(1, `${ctx.identity?.subject ?? "visitor"}'s`)] } });
+    const store = s.make();
+    const { c, says, network } = moving(srv, store, who);
+    const shown: string[] = [];
+    c.subscribe(LIST, A, {}, (x) => shown.push(text(x)));
+    await vi.waitFor(() => expect(shown.at(-1)).toContain("server: "));
+    await network(false);
+    const sent = c.mutation(unsafeRef<"mutation">("messages:send"), {});
+    await says(null);
+    expect((await store.persistPending.load()).length).toBe(1);
+    await says(who);
+    expect(shown.at(-1)).toBe(who === "ana" ? "local: ana's" : "local: ");
+    await network(true);
+    await sent;
+    expect(ran).toEqual([subjectOf(who.includes("-") ? who : jwt(who))]);
     await finish(c);
   });
 

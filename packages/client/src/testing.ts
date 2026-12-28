@@ -694,6 +694,8 @@ export class FakeEmberServer {
           if (!id) return this.send(ws, this.refusal(msg.token));
         }
         // As the runtime (`takeIdentity`): the same caller with the same claims has every value already, so nothing is sent.
+        // (But there a query that read a field that every token has anew, such as `iat`, runs again, and is sent if its
+        // result changed: `renewedInPlace`. Not here.)
         const renewal = sameClaims(ws.identity, id) && !ws.toldExpired && !this.expired(ws.identity);
         ws.identity = id;
         ws.toldExpired = ws.revoked = false;
