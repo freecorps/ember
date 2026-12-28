@@ -64,6 +64,8 @@ export function workerdBundle({ inline, also = [] } = {}) {
     resolveId: {
       order: "pre",
       async handler(id, importer, options) {
+        // A module of the build is never asked for here, and what Vitest and the plugin import for themselves is theirs.
+        if (importer?.includes("/node_modules/")) return;
         if (projects.size === 0 || options.custom?.ember || id.startsWith("\0") || EXTERNAL.test(id)) return;
         const resolved = await this.resolve(id, importer, { ...options, custom: { ...options.custom, ...OURS }, skipSelf: true });
         if (!resolved || resolved.external || resolved.id !== fileOf(resolved.id)) return resolved;
