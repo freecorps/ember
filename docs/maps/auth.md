@@ -3,7 +3,7 @@
 Better Auth in the `Auth` Durable Object, and the Auth commands that cross three packages. Which file decides what, and where its tests are. Paths are relative
 to `packages/auth`; another package's are written with its name. Each file starts with a comment that says more.
 
-The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plain Node (`vitest.node.config.ts`), and models with CI rows of their own
+The tests: `test/*.test.ts` and `test/plugins/` in workerd, `test/node/` in plain Node (`vitest.node.config.ts`; password hashes at scrypt's N = 16 by `test/node/cheap-scrypt.ts`, at production's cost with `EMBER_TESTS_FULL=1`), and models with CI rows of their own
 (`test/refresh-model`, `test/move-model`, `test/lineage-model`: `test:model`; `test/commands-model`: `test:model:commands`; `test/directory-model`: `test:model:directory`).
 
 ## Loading

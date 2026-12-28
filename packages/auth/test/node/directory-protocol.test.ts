@@ -139,7 +139,8 @@ function holder(c: Cluster, kind: string, key: string) {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe("two racers per key, every kind (U1 and U2 after each step)", () => {
+// Side by side: each has a cluster of its own, and nearly all of its time is the loser's waits of 200 and 800 ms.
+describe.concurrent("two racers per key, every kind (U1 and U2 after each step)", () => {
   for (const cr of CREATORS) {
     it(`${cr.kind} (${cr.create.toString().includes("call(i, \"") ? cr.create.toString().match(/call\(i, "(\w+)"/)![1] : "adapter"})`, async () => {
       const c = await cluster(4);
