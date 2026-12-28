@@ -67,6 +67,8 @@ class Bucket {
   driver!: NodeSqliteDriver;
   registry!: GidxBucket;
   rows!: ProjectionBucket;
+  /** The object's alarm: `owed` brings it to the feed's next time, and never puts it off (the runtime's `IndexBucket`). */
+  alarm: number | null = null;
   constructor(readonly w: World) {
     this.wipe();
     this.ready();
@@ -79,9 +81,9 @@ class Bucket {
   }
   open(): void {
     this.registry = new GidxBucket(this.driver, () => `i${this.w.nonces++}`, undefined, () => this.w.now);
-    this.rows = new ProjectionBucket(this.driver, this.registry, undefined, () => `f${this.w.nonces++}`);
+    this.rows = new ProjectionBucket(this.driver, this.registry, () => (this.alarm = Math.min(this.alarm ?? Infinity, this.rows.feed.nextAt() ?? Infinity)), () => `f${this.w.nonces++}`);
     // The version before this one writes the same rows, and knows no feed.
-    if (this.earlier) Object.assign(this.rows, { feed: { follow() {}, owe() {} } });
+    if (this.earlier) Object.assign(this.rows, { feed: { follow() {}, owe() {}, nextAt: () => null } });
   }
   /** Runs the version before this one, or this one again. */
   earlier = false;
@@ -93,6 +95,12 @@ class Bucket {
     this.registry.ready(ID, build, this.registry.announce(ID, build, "").inc, "");
   }
   tx = <T>(fn: () => T): T => this.driver.transaction(fn);
+  /** The alarm fires, at its time: the projections of the notice that goes out. */
+  fires(): string[] {
+    this.w.now = this.alarm!;
+    this.alarm = null;
+    return this.tx(() => this.rows.feed.notice(this.w.now)).map((x) => x.proj);
+  }
   news = () => this.driver.exec("SELECT shard FROM _ember_proj_news ORDER BY shard").rows.map((r) => r.shard);
   feed = () => this.driver.exec("SELECT * FROM _ember_proj_feed").rows[0];
 }
@@ -682,6 +690,38 @@ describe("the notice", () => {
     w.pull(0);
     expect(feed.nextAt()).toBeNull();
     expect(w.target.status()[0]).toMatchObject({ rows: 1, failing: [], complete: true });
+    w.close();
+  });
+
+  it("has its alarm once `global:main` asked with a token that the bucket does not know, and then died: a row that comes later goes out with it", () => {
+    const w = new World();
+    const [a] = w.names(0, 1) as [string];
+    w.say(a, { n: 1 });
+    w.pull(0);
+    const bucket = w.buckets[0]!;
+    bucket.wipe();
+    bucket.ready();
+    bucket.alarm = null;
+    expect(w.answer(0).answer).toMatchObject({ over: true });
+    expect(bucket.alarm).toBe(w.now + HOP_NOTICE_MS);
+    // The time of the notice stands already, so the row sets none.
+    w.say(a, { n: 2 });
+    expect(bucket.fires()).toEqual([ID]);
+    w.close();
+  });
+
+  it("comes a second after an answer again, however many were lost before it: the alarm is brought back to it", () => {
+    const w = new World();
+    const [a] = w.names(0, 1) as [string];
+    w.pull(0);
+    const bucket = w.buckets[0]!;
+    w.say(a, { n: 1 });
+    for (let i = 0; i < 8; i++) expect(bucket.fires()).toEqual([ID]);
+    expect(bucket.alarm).toBe(w.now + HOP_NOTICE_MAX_MS);
+    // `global:main` asks at last, gets the row, and dies before it has applied it.
+    expect(w.answer(0).answer).toMatchObject({ rows: [{ shard: a }] });
+    expect(bucket.alarm).toBe(w.now + HOP_NOTICE_MS);
+    expect(bucket.fires()).toEqual([ID]);
     w.close();
   });
 

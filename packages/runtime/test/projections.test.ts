@@ -16,7 +16,7 @@ import { PROJECTION_SENDER, ProjectionSender } from "../src/projection-sender.ts
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
-import { byHand, turnOf } from "./alarms.ts";
+import { alarmOver, byHand, turnOf } from "./alarms.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -85,7 +85,7 @@ const ready = (build = 1) =>
     }),
   );
 
-type Inner = { alarm(i?: object): Promise<void>; driver: { transaction<T>(fn: () => T): T }; proj: { restored(e: string): void; host: { sync(): Promise<void> } }; epoch: string; storedAlarm: number | null };
+type Inner = { alarm(i?: object): Promise<void>; driver: { transaction<T>(fn: () => T): T }; proj: { running: Promise<void> | null; restored(e: string): void; host: { sync(): Promise<void> } }; epoch: string; storedAlarm: number | null };
 const inside = <T>(name: string, fn: (i: Inner, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(name), (i: Shard, s) => fn(i as unknown as Inner, s));
 const state = (name: string) => inside(name, (_i, s) => s.storage.sql.exec("SELECT due, attempts, error, held, done, build FROM _ember_proj_state").toArray()[0]);
 const run = async (name: string, fn = "put", args: object = { amount: 1 }) => {
@@ -438,6 +438,41 @@ describe("what goes wrong", () => {
     await run(org);
     answer();
     await sent(org, 2);
+  });
+
+  it("a commit while a slow run goes on after its turn has its alarm at the end of its window, not behind the run", async () => {
+    const org = fresh();
+    const { waitMs } = PROJECTION_SENDER;
+    deploy(projection(own(), { debounceMs: 10_000 }));
+    await ready();
+    // Not a shard's first call: that one is answered `held`, and the run then sends what came meanwhile by itself.
+    await run(org);
+    await sent(org, 1);
+    let answer = () => {};
+    const hangs = new Promise<void>((r) => (answer = r));
+    let n = 0;
+    network(async (a, pass) => (a.shard === org && ++n === 1 && (await hangs), pass()));
+    PROJECTION_SENDER.waitMs = 0; // the turn does not wait for its run
+    try {
+      await run(org);
+      await until(async () => (await waitOver(org), expect(n).toBe(1)));
+      await inside(org, async (i, s) => {
+        await alarmOver(i);
+        const { running } = i.proj;
+        expect(running).not.toBeNull();
+        // The alarm behind the run, which the commit leaves where it is.
+        expect(i.storedAlarm! - Date.now()).toBeGreaterThan(2 * current.manifest.debounceMs);
+        expect(await (i as unknown as Shard).mutation(org, "t:put", { amount: 1 }, null)).toMatchObject({ ok: true });
+        answer();
+        await running;
+        const { due } = s.storage.sql.exec<{ due: number }>("SELECT due FROM _ember_proj_state").one();
+        expect(due).toBeGreaterThan(Date.now());
+        expect(i.storedAlarm).toBeLessThanOrEqual(due + 1);
+      });
+      await sent(org, 3);
+    } finally {
+      PROJECTION_SENDER.waitMs = waitMs;
+    }
   });
 
   it("the turn after a killed one runs no `map` and leaves an alarm; a restart that finds an overdue mark counts it before `map` runs", async () => {
