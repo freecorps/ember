@@ -168,7 +168,8 @@ const OPTIONS = { environment: "node", testTimeout: 60_000, hookTimeout: 60_000 
 /**
  * Node loads the sources of the packages itself, as `bin/ember.js` does here, and not Vite's module runner: that one calls each function
  * of another module through an object (`ts.isIdentifier(n)` through a proxy), which the codemod and codegen do millions of times.
- * What that could change for a test, test/native-sources.test.ts holds.
+ * Only for their files: the others do little of that, and Vite loads the sources sooner, having them transformed once for all files.
+ * Which file is loaded which way, and what that could change for a test, test/native-sources.test.ts holds.
  */
 const NATIVE = {
   execArgv: ["--conditions=@freecorps/ember-source", "--experimental-transform-types", "--no-warnings=ExperimentalWarning"],
@@ -193,9 +194,11 @@ const MOCKS = /\bvi\.(mock|doMock|hoisted|importActual|importMock|resetModules)\
 const OWN_PROCESS = /\bvi\.(stub\w+|spyOn|useFakeTimers)\(|\bprocess\.(env|chdir|on|once|exit\w*)\b|\bglobalThis\.\w+ = |\bMiniflare\b|\bworkerd\b/;
 /** And those that load what does: Better Auth and its zod, a global `fetch` with a time limit, an app that keeps a function on the global object. */
 const LEAVE_SOMETHING = ["codegen-claims", "codegen-operator", "codegen-projections", "migrate-auth-touches", "migrate-better-auth-writes", "migrate-error-classes", "migrate-kept-between", "migrate-tests"].map((f) => `${f}.test.ts`);
-const mocking = tests.filter((t) => MOCKS.test(t.text)).map((t) => t.file);
-/** The files of the codemod and codegen that can share a process: most of a small one's time is the load of TypeScript and of the declarations. */
-const shared = tests.filter((t) => /^(migrate|codegen)\b/.test(t.name) && !mocking.includes(t.file) && !LEAVE_SOMETHING.includes(t.name) && !OWN_PROCESS.test(t.text)).map((t) => t.file);
+/** The files of the codemod and codegen, and the test of how these are loaded. */
+const native = tests.filter((t) => /^(migrate|codegen|native-sources)\b/.test(t.name) && !MOCKS.test(t.text));
+/** Those that can share a process: most of a small one's time is the load of TypeScript and of the declarations. */
+const shared = native.filter((t) => t.name !== "native-sources.test.ts" && !LEAVE_SOMETHING.includes(t.name) && !OWN_PROCESS.test(t.text)).map((t) => t.file);
+const alone = native.map((t) => t.file).filter((f) => !shared.includes(f));
 
 /** `--exclude` of the command line (`test:cli`, `test:codemod`): Vitest applies it to a config without projects, and says nothing of these. */
 const exclude = [...configDefaults.exclude, "test/fixtures/**", ...process.argv.flatMap((a, i, all) => (a === "--exclude" ? all.slice(i + 1, i + 2) : a.startsWith("--exclude=") ? [a.slice("--exclude=".length)] : []))];
@@ -213,9 +216,9 @@ export default defineConfig({
     maxWorkers: WORKERS,
     sequence: { sequencer: weightedShardSequencer(CLI_WEIGHTS, 2) },
     projects: [
-      { ...sourceResolve, test: { ...OPTIONS, name: "mocks", include: mocking, exclude } },
       // (The tests of the fixtures are what the codemod converts; `migrate-tests` runs the result.)
-      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "cli", exclude: [...exclude, ...mocking, ...shared] } },
+      { ...sourceResolve, test: { ...OPTIONS, name: "cli", exclude: [...exclude, ...alone, ...shared] } },
+      { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "native", include: alone, exclude } },
       { ...sourceResolve, test: { ...OPTIONS, ...NATIVE, name: "codemod", include: shared, exclude, isolate: false, setupFiles: [...NATIVE.setupFiles, "./test/shared-process.ts"] } },
     ],
   },

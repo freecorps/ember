@@ -6,7 +6,7 @@ import { vi } from "vitest";
 export const MODULE_MOCKS = ["mock", "doMock", "unmock", "doUnmock", "importActual", "importMock"] as const;
 for (const name of MODULE_MOCKS)
   (vi as unknown as Record<string, () => never>)[name] = () => {
-    throw new Error(`vi.${name}() does nothing for a module that Node loads itself: a test file that calls it (not a helper of one) runs in the project "mocks" (vitest.config.ts)`);
+    throw new Error(`vi.${name}() does nothing for a module that Node loads itself: a test file that calls it (not a helper of one) is one that Vite loads, in the project "cli" (vitest.config.ts)`);
   };
 
 // And Vitest's way of writing a stack knows only the source maps of its own runner: a line of a source would be one of what Node made of it.
