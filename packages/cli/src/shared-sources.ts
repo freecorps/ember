@@ -7,7 +7,7 @@ import { dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-const parsed = new Map<string, { stamp: string; sf: ts.SourceFile }>();
+export const parsed = new Map<string, { stamp: string; sf: ts.SourceFile }>();
 let registry: ts.DocumentRegistry | undefined;
 /** Ember's own packages where an app has their sources and not their `.d.ts`: in this repository (its tests build hundreds of small apps). */
 const packages = dirname(dirname(dirname(fileURLToPath(import.meta.url)))).split(sep).join("/");
