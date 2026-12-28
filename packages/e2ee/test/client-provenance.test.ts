@@ -141,7 +141,8 @@ describe("waitForKtCoverage / monitorOwnLink", () => {
       if (n === 2) throw new Error("stale");
       return { ktStatus: "verified" as const, entry: entry(head++) };
     };
-    const r = await waitForKtCoverage({ chainGen: 1, seq: 5 }, verify, { timeoutMs: 1000, intervalMs: 1 });
+    // (The clock stands still: however slow the machine, only the fourth answer ends the wait.)
+    const r = await waitForKtCoverage({ chainGen: 1, seq: 5 }, verify, { timeoutMs: 1000, intervalMs: 1, now: () => 0 });
     expect(r.covered).toBe(true);
     const offline = await waitForKtCoverage({ chainGen: 1, seq: 1 }, async () => ({ ktStatus: "unverified-offline" as const, entry: entry(9) }), { timeoutMs: 5, intervalMs: 1 });
     expect(offline).toMatchObject({ covered: false, reason: "timeout" });

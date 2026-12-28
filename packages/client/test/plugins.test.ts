@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { anyApi, composePlugins, MemoryPendingStorage, watchPaginatedQuery, type ClientPlugin, type ClientPluginHost, type ClientSessionEvent, type FunctionReference, type PendingMutationRecord, type QuerySnapshot } from "../src/index.ts";
 import { FakeFunctionError } from "../src/testing.ts";
-import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+import { gate, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 type Msg = { _id: string; channel: string; body: string };
 const api = anyApi as unknown as {
@@ -267,11 +267,12 @@ describe("plugins: lifecycle", () => {
   it("a later mutation's rejected wire args are handled at once, and async optimistic args re-run the update (CodeRabbit)", async () => {
     const s = server();
     let n = 0;
+    const first = gate();
     const plugin: ClientPlugin = {
       name: "slow",
       mutationArgs: (a) =>
         ++n === 1
-          ? { wireArgs: new Promise((r) => setTimeout(() => r(a), 40)) }
+          ? { wireArgs: first.opened.then(() => a) }
           : n === 2
             ? { wireArgs: Promise.reject(new Error("refused")) }
             : Promise.resolve({ wireArgs: a, optimisticArgs: { ...a, body: "late" } }),
@@ -288,8 +289,10 @@ describe("plugins: lifecycle", () => {
       const two = client.mutation(api.messages.post, { channel: "c", body: "two" });
       await tick(10);
       expect(unhandled).toEqual([]);
+      const refused = expect(two).rejects.toThrow("refused");
+      first.open();
       await one;
-      await expect(two).rejects.toThrow("refused");
+      await refused;
       // The update first runs with the app's args, then again with the plugin's (async) optimistic args.
       // Kept pending (the server does not see it yet): the overlay is what shows.
       s.open(SHARD)[0]!.holdIncoming();

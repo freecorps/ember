@@ -755,10 +755,15 @@ describe("the review of PR #208, fourth round (unit)", () => {
     log.setLinks("user", "carol", 1, ktUser("carol").chain).publish([{ chain: "user", entity: "carol" }], T0 + 2000);
     t.clock.now = T0 + 2000;
     await t.raw[2]!.submit(log.log.submission(0)!);
-    // 4→6 (asked first) never settles; 2→4 and 2→6 take 10 ms each, well within the 100 ms deadline: 3 of 3 vouch
-    // for size 2 (asked one after the other, they would only start once 4→6 used up the deadline).
-    const getConsistency = (_l: string, from: number, to: number) =>
-      from === 4 ? new Promise<readonly Uint8Array[]>(() => undefined) : new Promise<readonly Uint8Array[]>((ok) => setTimeout(() => ok(consistencyBetween(log.log, from, to)), 10));
+    // 4→6 (asked first) never settles; 2→4 and 2→6 are answered once all three were asked: 3 of 3 vouch for size 2
+    // (asked one after the other, they would only start once 4→6 used up the deadline).
+    let asked = 0;
+    let all!: () => void;
+    const together = new Promise<void>((r) => (all = r));
+    const getConsistency = (_l: string, from: number, to: number) => {
+      if (++asked === 3) all();
+      return from === 4 ? new Promise<readonly Uint8Array[]>(() => undefined) : together.then(() => consistencyBetween(log.log, from, to));
+    };
     expect((await quorumWitness(t.members, { threshold: 3, getConsistency, now: () => t.clock.now, timeoutMs: 100 }).highest("users"))!.treeSize).toBe(2);
   });
 

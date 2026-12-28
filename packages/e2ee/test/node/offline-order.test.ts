@@ -549,6 +549,7 @@ it("40 edits that are answered together read the queue four times at most, and o
   loads = 0;
   t.s.releaseMutations(SHARD);
   await Promise.all(all);
+  await until(() => t.disk.get("m1.e2ee1")?.e2eePassed);
   await settle();
   // (And whoever marks the copy reads it under its lock.)
   expect([t.left(), t.disk.get("m1.e2ee1")!.e2eePassed]).toEqual([["m1.e2ee1"], true]);
