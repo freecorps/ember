@@ -69,7 +69,7 @@ export function machine(root = ROOT, env: Record<string, string | undefined> = p
     // (Installed, which is not always what bun.lock says.)
     [...dirs.map((dir) => path.join(dir, "node_modules")), ...list(store).map((name) => path.join(store, name, "node_modules"))].map(links),
     // (Ignored by git, and read by what runs there.)
-    dirs.map((dir) => list(dir).filter((name) => /^\.(env|dev\.vars)/.test(name)).map((name) => [name, statSync(path.join(dir, name)).isFile() ? createHash("sha256").update(readFileSync(path.join(dir, name))).digest("hex") : ""])),
+    dirs.map((dir) => list(dir).filter((name) => /^\.(env|dev\.vars)/.test(name)).map((name) => [name, statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile() ? createHash("sha256").update(readFileSync(path.join(dir, name))).digest("hex") : ""])),
     browsers.map((dir) => (dir ? list(dir) : [])),
     Object.entries(env).filter(([name]) => (/^EMBER_/.test(name) && !/^EMBER_CHECK_/.test(name)) || /^(CI|TZ|LANG|LC_ALL|NODE_ENV|NODE_OPTIONS)$/.test(name)).sort(),
   ]);

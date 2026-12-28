@@ -92,12 +92,15 @@ describe("no kind of cell costs many times a number, for what it takes of the li
     await expect(all(of(other), { limits: { tags: CELLS * tags } })).rejects.toMatchObject({ data: { limit: "tags" } });
     const files = [of(other), of(number)] as const;
     await cost(files[0]);
-    // The middle one of nine, in turns. (Not the fastest: a number's is now and then a quarter below the others, alone. And a
-    // machine that is slower for a while is so for both.)
-    const times: [number[], number[]] = [[], []];
-    for (let i = 0; i < 9; i++) for (const k of [0, 1] as const) times[k].push(await once(files[k]));
-    const [most, least] = times.map((ms) => ms.sort((a, b) => a - b)[4]!) as [number, number];
-    expect(most / share(other, tags) / (least / share(number, 2))).toBeLessThan(3.5);
+    // The middle one of fifteen ratios is under 3.5: eight of them are. (Each of two reads in a row: a machine that is slower for a
+    // while is so for both.)
+    const ratios: number[] = [];
+    const under = () => ratios.filter((r) => r < 3.5).length;
+    while (under() < 8 && ratios.length - under() < 8) {
+      const [most, least] = [await once(files[0]), await once(files[1])];
+      ratios.push(most / share(other, tags) / (least / share(number, 2)));
+    }
+    expect(under(), `times a number: ${ratios.map((r) => r.toFixed(2)).join(", ")}`).toBe(8);
   }, 60_000);
 });
 

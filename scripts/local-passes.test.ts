@@ -82,6 +82,9 @@ test("another command, another machine and --fresh run it again", async () => {
   expect(withVars).not.toBe(now);
   write(".dev.vars", "A=2");
   expect(machine(root, {})).not.toBe(withVars);
+  // (A link whose file is gone.)
+  symlinkSync("gone", path.join(root, ".env"));
+  expect(machine(root, {})).toContain('[".env",""]');
 });
 
 test("what is linked counts, not what the store of Bun still has", () => {
