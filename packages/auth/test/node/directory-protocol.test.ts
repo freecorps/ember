@@ -744,4 +744,45 @@ describe("the daily audit", () => {
   });
 });
 
+describe("a key that another holds, or that only its home still knows", () => {
+  const newUser = (email: string) => ({ email, name: "C", emailVerified: false, createdAt: now(), updatedAt: now() });
+  it("a command's reserve of a key that another home's request holds pending: AUTH_BUSY, never a grant", async () => {
+    const c = await cluster(4);
+    const email = "pending-command@example.com";
+    const d = await c.dirOf("email", email);
+    const a = homeOtherThan(4, d);
+    const b = homeOtherThan(4, d, [a]);
+    const command = () => c.shards[b]!.dir.inRequest([{ kind: "email", key: email }], async () => (await ctxOf(c.shards[b]!)).adapter.create({ model: "user", data: newUser(email) }), false, true).catch((x: unknown) => x);
+    await c.inRequest(a, [{ kind: "email", key: email }], async (s) => {
+      expect(await c.entry("email", email)).toMatchObject({ home: a, state: 1 });
+      const e = (await command()) as APIError;
+      expect([e.statusCode, e.body?.code]).toEqual([503, "AUTH_BUSY"]);
+      expect(holder(c, "email", email)).toBeNull();
+      await s.api.signUpEmail!({ body: { email, password: PASSWORD, name: "First" } });
+    });
+    await c.alarms({ rounds: 2 });
+    expect(await c.entry("email", email)).toMatchObject({ home: a, state: 2 });
+    // Active now: a result for the command, not a retry.
+    expect(await command()).toMatchObject({ name: "Error", kind: "email" });
+    c.invariants();
+  });
+
+  for (const where of ["remote", "co-located"] as const)
+    it(`a key this shard binds already, its entry at D lost (${where}): the conflict, and the binding stays the holder's`, async () => {
+      const c = await cluster(2, { checkEveryStep: false });
+      const email = `lost-entry-${where}@example.com`;
+      const d = await c.dirOf("email", email);
+      const h = where === "remote" ? homeOtherThan(2, d) : d;
+      const { user } = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "Holder" } });
+      await c.alarms({ rounds: 2 });
+      c.shards[d]!.store.sql.exec(`DELETE FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email);
+      // An adapter write, past Better Auth's own lookup of the address.
+      const e = await c.inRequest(h, [{ kind: "email", key: email }], async (s) => (await ctxOf(s)).adapter.create({ model: "user", data: newUser(email) })).catch((x) => x);
+      expect(e).toBeInstanceOf(APIError);
+      expect([e.statusCode, e.body?.code]).toEqual([422, "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL"]);
+      expect(c.shards[h]!.store.peek(`SELECT "id" FROM "user" WHERE "email" = ?`, email)).toEqual([{ id: user.id }]);
+      expect(c.shards[h]!.store.peek(`SELECT "owner" FROM "_ember_auth_bindings" WHERE "key" = ?`, email)).toEqual([{ owner: user.id }]);
+    });
+});
+
 void sleep;
