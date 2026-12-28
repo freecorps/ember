@@ -78,24 +78,40 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
   const hers = row(1, "ana's", "a");
   const crossed = () => older([stored("a", VISITOR, [p1]), stored("b", VISITOR, [p2])], [hers, p2]);
 
-  it("a value whose row says what somebody else got goes, whoever's it is; one that matches stays", async () => {
+  it("a value whose row says what somebody else got goes; a user's that matches stays", async () => {
     for (const who of [null, bob, ana]) {
-      for (const owner of [VISITOR, ownerKey(bob)]) {
-        // (A value of hers without rows is left: so somebody else was here.)
-        const make = await older([stored("a", owner, [p1]), stored("b", owner, [p2]), stored("c", ownerKey(ana), [])], [hers, p2]);
-        const s = await make();
-        expect(await read(s, "a", who) ?? []).toEqual([]);
-        if (owner === VISITOR || who === bob) expect(await read(s, "b", who)).toEqual(["public 2"]);
-        await s.close();
-        // (Ana's run drops what is bob's.)
-        expect(await disk(await make())).toEqual({ marked: true, of: owner === VISITOR || who !== ana ? ["b", "c"] : ["c"] });
-      }
+      // (A value of hers without rows is left: so somebody else was here.)
+      const make = await older([stored("a", ownerKey(bob), [p1]), stored("b", ownerKey(bob), [p2]), stored("c", ownerKey(ana), [])], [hers, p2]);
+      const s = await make();
+      expect(await read(s, "a", who) ?? []).toEqual([]);
+      if (who === bob) expect(await read(s, "b", who)).toEqual(["public 2"]);
+      await s.close();
+      // (Ana's run drops what is bob's.)
+      expect(await disk(await make())).toEqual({ marked: true, of: who !== ana ? ["b", "c"] : ["c"] });
+    }
+  });
+
+  it("a visitor's value goes where somebody signed in left a trace, also one that matches: it may be that one's", async () => {
+    // (What clients up to 0.12.2 made of a query that refused ana and allowed her later: hers, with a visitor's tag.)
+    const values = () => [stored("a", VISITOR, [hers]), stored("v", VISITOR, [])];
+    const traces: Array<[string, QueryRecord[], LocalIdentity | undefined, string[]]> = [
+      ["none", [], undefined, ["a", "v"]],
+      ["a value of hers", [stored("t", ownerKey(ana), [])], undefined, ["t"]],
+      ["somebody's tag on a value that does not say whose it is", [stored("t", "?", [])], undefined, ["t"]],
+      ["she is the last user", [], ana, []],
+    ];
+    for (const [name, more, last, left] of traces) {
+      const make = await older([...values(), ...more], [hers], last);
+      const s = await make();
+      await read(s, "z", null);
+      expect([name, (await disk(s)).of]).toEqual([name, left]);
+      if (name !== "none") expect(await read(s, "a", null) ?? []).toEqual([]);
     }
   });
 
   it("a user's own values stay where nobody else signed in left a trace: their rows moved with others of theirs", async () => {
     const mine = () => [stored("a", ownerKey(ana), [p1]), stored("b", ownerKey(ana), [p2]), stored("v", VISITOR, [])];
-    for (const [last, of] of [[undefined, ["a", "b", "v"]], [ana, ["a", "b", "v"]], [bob, ["b", "v"]]] as const) {
+    for (const [last, of] of [[undefined, ["a", "b"]], [ana, ["a", "b"]], [bob, ["b"]]] as const) {
       const s = await (await older(mine(), [hers, p2], last))();
       // (Signed out: nothing runs over her rows, and nothing else goes.)
       await read(s, "z", null);
@@ -118,10 +134,10 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
     expect(await disk(s)).toEqual({ marked: true, of: ["d", "e"] });
   });
 
-  it("a visitor's value with the tag of somebody signed in was never a visitor's (clients 0.12.0 to 0.12.2)", async () => {
+  it("a visitor's value with the tag of somebody signed in was never a visitor's (clients 0.12.0 to 0.12.2), and is a trace of them", async () => {
     const s = await (await older([stored("a", VISITOR, [p1], { ik: "ana's tag" }), stored("b", VISITOR, [p2]), stored("c", VISITOR, [], { ik: "ana's tag" })], [p1, p2]))();
-    expect([await read(s, "a", null), await read(s, "b", null)]).toEqual([[], ["public 2"]]);
-    expect((await disk(s)).of).toEqual(["b"]);
+    expect([await read(s, "a", null) ?? [], await read(s, "b", null) ?? []]).toEqual([[], []]);
+    expect(await disk(s)).toEqual({ marked: false, of: [] });
   });
 
   it("pending mutations are not touched", async () => {
@@ -144,11 +160,15 @@ describe.each(BACKENDS)("a store of an older version, once: %s", (kind) => {
         await read(s, "z", last ?? null);
         expect((await disk(s)).of).toEqual(left);
       }
+      // (Beside a value of ana's, who is not the last user: its row may have moved with hers.)
+      const s = await (await older([...values(), stored("t", ownerKey(ana), [])], [hers, p2]))();
+      await read(s, "z", null);
+      expect((await disk(s)).of).toEqual(["b", "c", "t"]);
     }
   });
 
   it("a clean store loses nothing, and is read once: afterwards there is nothing to do", async () => {
-    const make = await older([stored("a", VISITOR, [p1]), stored("b", ownerKey(ana), [p2]), stored("c", ownerKey(ana), [])], [p1, p2], ana);
+    const make = await older([stored("a", ownerKey(ana), [p1]), stored("b", ownerKey(ana), [p2]), stored("c", ownerKey(ana), [])], [p1, p2], ana);
     const s = await make();
     const made = watchCommits(s);
     expect([await read(s, "a", ana), await read(s, "b", ana)]).toEqual([["public 1"], ["public 2"]]);
@@ -251,8 +271,8 @@ describe("a store that 0.12.2 wrote where it had happened (expo-sqlite)", () => 
   // `crossed` in test/fixtures/store-0.12.2.json, made with the code of that version: a visitor's pages a, b and c, and
   // bob's d. Then ana got a row of a and one of d with what is hers in it, which left her page again. A page of
   // hers, e, was stored as a visitor's (refused until she signed in).
-  const files = (JSON.parse(readFileSync(new URL("./fixtures/store-0.12.2.json", import.meta.url), "utf8")) as { crossed: Record<string, string> }).crossed;
-  it.each([["a visitor", null, [], undefined], ["bob", bob, [], []], ["ana", ana, [], []]] as const)("%s reads nothing of hers, and the public pages that it did not touch", async (_, who, a, d) => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/store-0.12.2.json", import.meta.url), "utf8")) as Record<"crossed" | "later", Record<string, string>>;
+  const at = async (files: Record<string, string>, who: LocalIdentity | null) => {
     const dir = mkdtempSync(join(tmpdir(), "ember-0122-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     for (const [name, data] of Object.entries(files)) writeFileSync(join(dir, name), gunzipSync(Buffer.from(data, "base64")));
@@ -260,6 +280,18 @@ describe("a store that 0.12.2 wrote where it had happened (expo-sqlite)", () => 
     cleanups.push(() => s.close());
     await s.load();
     if (who) await s.setIdentity(who);
-    expect([await read(s, "a", who), await read(s, "b", who), await read(s, "c", who), await read(s, "d", who), await read(s, "e", who)]).toEqual([a, ["public 3"], ["public 4"], d ?? [], []]);
+    return s;
+  };
+  const { crossed, later } = fixture;
+  it.each([["a visitor", null], ["bob", bob], ["ana", ana]] as const)("%s reads nothing of hers", async (_, who) => {
+    const s = await at(crossed, who);
+    for (const channel of ["a", "b", "c", "d", "e"]) expect([channel, (await read(s, channel, who)) ?? []]).toEqual([channel, []]);
+  });
+
+  // `later`: made with that version's client too. A visitor's pages a and b; then a refuses ana, who opens c, is allowed
+  // a, and signs out. What she got of a is kept as a visitor's, with a visitor's tag and the very rows it had.
+  it.each([["a visitor", null, []], ["bob", bob, []], ["ana", ana, ["ana's 3"]]] as const)("%s, where a public query had refused her and allowed her later", async (_, who, c) => {
+    const s = await at(later, who);
+    expect([(await read(s, "a", who)) ?? [], (await read(s, "b", who)) ?? [], (await read(s, "c", who)) ?? []]).toEqual([[], [], c]);
   });
 });

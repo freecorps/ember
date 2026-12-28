@@ -185,10 +185,7 @@ interface Watch {
 const DAY = 86_400_000;
 /** A signed-in user's owner key: not signed out, unknown or unsaid. */
 const VISITOR = ownerKey(null);
-/**
- * The identity tag (`ik`) that every shard gives a value for who is signed out. Clients 0.12.0 to 0.12.2 stored as a visitor's
- * the first value of a user whose query had been refused until they signed in: with that user's tag.
- */
+/** The identity tag (`ik`) that every shard gives a value for who is signed out. Another one is of somebody signed in. */
 const VISITOR_TAG = "950fm1zb10";
 const isUser = (owner: string | undefined): owner is string => owner !== undefined && owner !== VISITOR && owner !== UNKNOWN_OWNER;
 /** Whom such values count for (`meta.lastUser`) once the one who stored them signed out, and nobody knows who it was: no one. */
@@ -352,8 +349,9 @@ export class OfflineStore implements StorageAdapter {
    * Once per shard of a store that an older version wrote. Another value may have written the rows of one since, maybe
    * somebody else's that is gone by now: the stored ones whose rows are not what the server sent with them are dropped.
    * But for a signed-in user's own in a shard without a trace of another one: it was theirs that moved them, and a busy
-   * app would lose most of its lists. Dropped too: what says that it is a visitor's and is not (`VISITOR_TAG`), and what
-   * does not say whose it is where a user is known (the one before may be meant).
+   * app would lose most of its lists. Dropped too: every visitor's value where somebody signed in left a trace (it may be
+   * that one's: clients up to 0.12.2 kept as a visitor's, even with a visitor's tag, what a query that had refused them
+   * gave them later), and what does not say whose it is where a user is known (the one before may be meant).
    * The mark is written with the drop. One that fails fails the call, and the next use tries again. A shard with nothing
    * stored gets its mark with its first value (`applyBurstInner`).
    */
@@ -369,9 +367,10 @@ export class OfflineStore implements StorageAdapter {
     };
     const last = this.lastUser();
     const users = new Set([last, ...all.map((r) => r.owner)].filter(isUser));
+    const signedIn = users.size > 0 || all.some((r) => r.ik !== undefined && r.ik !== VISITOR_TAG);
     const drop = all.filter((r) => {
       if (isNameless(r.owner) && last !== undefined) return true;
-      if (r.owner === VISITOR && r.ik !== undefined && r.ik !== VISITOR_TAG) return true;
+      if (r.owner === VISITOR && signedIn) return true;
       return r.ids.length > 0 && !(isUser(r.owner) && users.size === 1) && !asSent(r);
     });
     if (drop.length) await this.dropRecords(drop, true);
