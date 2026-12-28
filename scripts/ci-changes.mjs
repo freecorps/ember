@@ -15,7 +15,6 @@ const INERT = [
   /^(apps|examples)\/[^/]+\/README\.md$/,
   /^\.(vscode|cursor|agents|devcontainer|gitar)\//,
   /^\.github\/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)\//,
-  /^\.github\/workflows\/pr-size\.yml$/,
 ];
 
 /** Paths copied into published npm tarballs (`scripts/release.ts`), affecting `pack` only. */
@@ -89,6 +88,9 @@ const FILE_READS = [
   [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
 ];
 
+/** Vite reads the tsconfig.json of what it transforms, with the projects that one refers to. */
+const TSCONFIGS = /^packages\/([^/]+\/)+tsconfig\.json$/;
+
 /**
  * The shard catalog's model check (#218, docs/design/catalog.md §12.1; `bun run --cwd packages/runtime test:model`)
  * runs on its own paths only, not on the runtime's gate: the models import none of the runtime's code but the merge that
@@ -122,6 +124,7 @@ export const MODEL_PATHS = [
   // e.test.ts runs the merge itself.
   /^packages\/runtime\/src\/directory-merge\.ts$/,
   /^packages\/(server|values)\/src\//,
+  TSCONFIGS,
 ];
 
 /**
@@ -139,6 +142,7 @@ export const REPLICATED_MODEL_PATHS = [
   /^packages\/runtime\/src\/replicated\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/server\/src\/replica\.ts$/,
+  TSCONFIGS,
 ];
 
 /**
@@ -152,6 +156,7 @@ export const GIDX_MODEL_PATHS = [
   /^packages\/runtime\/package\.json$/,
   /^packages\/runtime\/src\/index-sender\.ts$/,
   /^packages\/server\/src\/(gidx|projection-rules|projection-hop)\.ts$/,
+  TSCONFIGS,
 ];
 
 /**
@@ -166,6 +171,7 @@ export const AUTH_REFRESH_MODEL_PATHS = [
   /^packages\/auth\/src\/worker\.ts$/,
   /^packages\/auth\/src\/settings\.ts$/,
   /^packages\/auth\/src\/keys\.ts$/,
+  TSCONFIGS,
 ];
 
 /**
@@ -176,6 +182,9 @@ export const AUTH_MOVE_MODEL_PATHS = [
   /^packages\/auth\/test\/move-model\//,
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/auth\/src\/shards\/refs\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  TSCONFIGS,
+  /^packages\/auth\/vitest\.model\.config\.ts$/,
 ];
 
 /**
@@ -187,6 +196,9 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
   /^packages\/runtime\/src\/auth-outbox\.ts$/,
   /^packages\/runtime\/src\/auth-sync-out\.ts$/,
   /^packages\/runtime\/src\/auth-inbox\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  TSCONFIGS,
+  /^packages\/auth\/vitest\.model\.config\.ts$/,
 ];
 
 /**
@@ -199,6 +211,7 @@ export const AUTH_COMMANDS_MODEL_PATHS = [
   /^packages\/auth\/test\/commands-model\//,
   /^packages\/auth\/vitest\.commands-model\.config\.ts$/,
   /^packages\/auth\/package\.json$/,
+  TSCONFIGS,
 ];
 
 /**
@@ -213,6 +226,7 @@ export const AUTH_DIRECTORY_MODEL_PATHS = [
   /^packages\/auth\/src\/directory\.ts$/,
   /^packages\/auth\/src\/worker\.ts$/,
   /^packages\/auth\/src\/adapter\.ts$/,
+  TSCONFIGS,
 ];
 
 /**
@@ -231,8 +245,9 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/cli\/src\/deploy\/claims\.ts$/,
   /^packages\/cli\/test\/corpus\//,
   /^packages\/cli\/test\/fixtures\/convex-app\//,
-  /^packages\/server\/src\//,
-  /^packages\/values\/src\//,
+  // The converted apps are type-checked against the packages that they import, each linked from here.
+  /^packages\/(?!(cli|runtime)\/)[^/]+\/src\//,
+  TSCONFIGS,
 ];
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */
