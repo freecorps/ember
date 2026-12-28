@@ -52,6 +52,34 @@ async function onDisk(s: OfflineStore, shard = "s"): Promise<{ of: string; rows:
     }
   }
 }
+/**
+ * Before each query and value of somebody, `makeWay` leaves in the shard only what is theirs, or a visitor's: `told` gets
+ * any other value with rows that is still there, and any that the shard's entry does not name.
+ */
+function watchTheWay(s: OfflineStore, told: (what: string) => void): { count: number } {
+  type Inner = {
+    makeWay(shard: string, me: string): Promise<boolean>;
+    records: Map<string, { shard: string; ids: string[]; owner?: string; key: string }>;
+    entries: Map<string, { tag: string } | null>;
+  };
+  const inner = s as unknown as Inner;
+  const makeWay = inner.makeWay.bind(s);
+  const seen = { count: 0 };
+  inner.makeWay = async (shard, me) => {
+    const free = await makeWay(shard, me);
+    if (!free) return free;
+    const tag = inner.entries.get(shard)?.tag;
+    const of = tag?.slice(tag.indexOf(" ") + 1);
+    for (const r of inner.records.values()) {
+      if (r.shard !== shard || !r.ids.length || r.owner === "anon") continue;
+      seen.count++;
+      const named = r.owner !== undefined && r.owner !== "?";
+      if (named ? r.owner !== me || r.owner !== of : !of) told(`${JSON.stringify(r.owner)} stays for ${JSON.stringify(me)}, and the shard is ${JSON.stringify(of)}'s: ${JSON.stringify(r.key)}`);
+    }
+    return free;
+  };
+  return seen;
+}
 const identityOf = (who: Who): LocalIdentity | null => (who === null ? null : { subject: who });
 
 /**
@@ -64,12 +92,14 @@ async function walk(kind: BackendKind, seed: number) {
   const b = backend(kind);
   const wrong: string[] = [];
   const trail: string[] = [];
-  const seen = { shown: 0, stored: 0, failed: 0 };
+  const seen = { shown: 0, stored: 0, failed: 0, kept: 0 };
+  const ways: Array<{ count: number }> = [];
   let version = 1;
   type Tab = { n: number; store: OfflineStore; who: Who; offs: Array<() => void> };
   const open = async (n: number): Promise<Tab> => {
     const store = b.make({ schema, queries: offlineQueries, maxQueries: 6 });
     await store.load();
+    ways.push(watchTheWay(store, (what) => wrong.push(`tab ${n}: ${what} (after ${trail.join(", ")})`)));
     return { n, store, who: null, offs: [] };
   };
   const check = (tab: Tab, who: Who, what: string) => (r: LocalQueryResult | undefined) => {
@@ -153,6 +183,7 @@ async function walk(kind: BackendKind, seed: number) {
     await t.store.close();
   }
   b.cleanup();
+  seen.kept = ways.reduce((n, w) => n + w.count, 0);
   return { wrong, seen };
 }
 
@@ -168,7 +199,7 @@ describe.concurrent("several tabs without coordinateTabs", () => {
     if (process.env.WALKS) console.log(`${wrong.length} of ${WALKS} wrong | ${kind} | ${JSON.stringify(all)}${wrong.slice(0, 3).map((w) => `\n   ${w}`).join("")}`);
     expect(wrong).toEqual([]);
     // It came often, or this shows nothing.
-    expect([all.shown! > WALKS * 10, all.stored! > WALKS * 10, all.failed]).toEqual([true, true, 0]);
+    expect([all.shown! > WALKS * 10, all.stored! > WALKS * 10, all.kept! > WALKS * 10, all.failed]).toEqual([true, true, true, 0]);
   });
 });
 
@@ -429,6 +460,23 @@ describe.each(SHARED)("what a shard's entry is compared for: %s", (kind) => {
       upsert: onDisk.map((doc) => ({ table: "messages", doc })),
       ...(drop.length ? { drop } : {}),
     });
+
+  it("his value is just as the server sent it, and shares no row with hers: it goes all the same, and the entry is hers only then", async () => {
+    const { open } = setup();
+    const [his, hers] = [await open(), await open()];
+    await put(his, "list", list, [row(1, "of bob 1")], bob);
+    await put(his, "latest", latest, [row(3, "of visitor 3")], null);
+    // Her tab has read his value and the visitor's.
+    await hers.runQueryLocally(request("unknown", {}, null));
+    const wrong: string[] = [];
+    watchTheWay(hers, (what) => wrong.push(what));
+    expect(await onDisk(hers)).toEqual({ of: "bob", rows: ["of bob 1", "of visitor 3"] });
+    expect(await reads(hers, ana)).toEqual(["of visitor 3"]);
+    expect(await onDisk(hers)).toEqual({ of: "", rows: ["of visitor 3"] });
+    await put(hers, "list", { channel: "b" }, [{ ...row(2, "of ana 2"), channel: "b" }], ana);
+    expect(await onDisk(hers)).toEqual({ of: "ana", rows: ["of ana 2", "of visitor 3"] });
+    expect(wrong).toEqual([]);
+  });
 
   it("a query that fails on rows another tab has just stored for somebody else runs again without them", async () => {
     const { open } = setup();
