@@ -5,6 +5,7 @@ import { createAuthClient } from "better-auth/react";
 import { createElement, Fragment, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_GRANT_COOKIE } from "../../src/refresh/cookie.ts";
 import { EmberAuthProvider, useBetterAuthToken, type BetterAuthReactClient, type BetterAuthToken } from "../../src/react.ts";
 
 type Session = { data: { session: Record<string, unknown>; user: Record<string, unknown> } | null; isPending: boolean; error?: { status?: number } | null };
@@ -13,6 +14,7 @@ const NONE: Session = { data: null, isPending: false };
 const PENDING: Session = { data: null, isPending: true };
 /** The server could not say; `status` undefined: no network. */
 const failed = (status?: number): Session => ({ data: null, isPending: false, error: status === undefined ? {} : { status } });
+const PAGE = (globalThis as unknown as { location: { origin: string } }).location.origin;
 let made = 0;
 const jwt = (sid: string, seconds = 300) => `h.${btoa(JSON.stringify({ sid, n: ++made, exp: Math.floor(Date.now() / 1000) + seconds })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")}.s`;
 
@@ -707,6 +709,116 @@ describe("EmberAuthProvider", () => {
     expect(await (client.setAuth.mock.calls[0]![0] as BetterAuthToken["fetchToken"])()).toMatch(/^h\./);
     expect([asks, client.setAuth.mock.calls.length, client.clearAuth.mock.calls.length]).toEqual([3, 1, 0]);
     expect(seen.some((s) => !s.isLoading && !s.isAuthenticated)).toBe(false);
+  });
+
+  describe("the first `/token` after a session signal, with Better Auth's own client (auth-refresh.md §5.1)", () => {
+    const withGrant = (grant = "g") => () => Response.json({ token: jwt("s1", 20) }, { headers: { "set-auth-grant": grant } });
+    const down = () => Promise.reject(new TypeError("Failed to fetch"));
+    async function signedIn(baseURL: string, more: object = {}) {
+      const sent: Array<string | null> = [];
+      const hook = vi.fn();
+      const answers: Array<() => Response | Promise<never>> = [];
+      const customFetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.pathname.endsWith("/get-session")) return Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u" } });
+        if (!url.pathname.endsWith("/token")) return Response.json({ status: true });
+        const header = new Headers(init?.headers).get("x-ember-grant");
+        sent.push(url.searchParams.has("disableCookieCache") ? (header ? `query and ${header}` : "query") : header);
+        return (answers.shift() ?? (() => Response.json({ token: jwt("s1", 20) })))(); // (so near its end that each call asks)
+      };
+      const authClient = createAuthClient({ baseURL, fetchOptions: { customFetchImpl, retry: 0, onRequest: hook, ...more } });
+      render(createElement(Probe, { auth: authClient }));
+      await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
+      const write = async () => {
+        await act(() => authClient.updateUser({ name: "B" }));
+        await act(() => new Promise((r) => setTimeout(r, 20)));
+      };
+      return { sent, hook, answers, write, token: (o?: { fresh: boolean }) => last().fetchToken(o) };
+    }
+
+    it("asks the Auth object, until one was answered; the app's own hooks run too", async () => {
+      const { sent, hook, answers, write, token } = await signedIn(PAGE);
+      await token();
+      await write();
+      answers.push(down, down, () => new Response(null, { status: 503 }), () => new Response(null, { status: 503 }));
+      await expect(token()).rejects.toThrow();
+      await expect(token()).rejects.toThrow("answered 503");
+      hook.mockClear();
+      await token();
+      expect(hook).toHaveBeenCalledTimes(1);
+      await token();
+      await write();
+      await token();
+      expect(sent).toEqual([null, "none", "query", "none", "query", "none", null, "none"]);
+    });
+
+    it.each<[string, () => Response | Promise<never>]>([
+      ["fails as a network does", down],
+      ["is answered 403", () => new Response("<h1>no</h1>", { status: 403 })],
+      ["is answered a page", () => new Response("<h1>no</h1>", { headers: { "content-type": "text/html" } })],
+    ])("where the page's own origin refuses the header (%s), every call is answered, and the write shows", async (_, refuse) => {
+      const { sent, answers, write, token } = await signedIn(PAGE);
+      for (let i = 0; i < 2; i++) {
+        await write();
+        answers.push(refuse, withGrant());
+        for (let j = 0; j < 4; j++) expect(await token()).toBeTruthy();
+      }
+      expect(sent).toEqual([..."12"].flatMap(() => ["none", "query", null, null, null]));
+    });
+
+    it("one second try, and none when the session has ended or it is too often", async () => {
+      const { sent, answers, write, token } = await signedIn(PAGE);
+      await write();
+      answers.push(() => new Response(null, { status: 429 }), () => new Response(null, { status: 401 }));
+      await expect(token()).rejects.toThrow("answered 429");
+      expect(await token()).toBeNull();
+      expect(sent).toEqual(["none", "none"]);
+    });
+
+    it.each<[string, () => Response | Promise<never>, object, Array<string | null>]>([
+      ["a grant that its cookie holds", withGrant("g".repeat(MAX_GRANT_COOKIE)), {}, [null, null]],
+      ["one too long for it", withGrant("g".repeat(MAX_GRANT_COOKIE + 1)), {}, ["none", null]],
+      ["no grant", () => Response.json({ token: jwt("s1", 20) }), {}, ["none", null]],
+      ["a grant to a bearer, which gets no cookie", withGrant(), { auth: { type: "Bearer", token: "t" } }, ["none", null]],
+      ["a grant with an answer that is no token", () => new Response(null, { status: 500, headers: { "set-auth-grant": "g" } }), {}, ["none", null]],
+    ])("an answer to `disableCookieCache` with %s: whether the calls after it still send `none`", async (_, answer, more, after) => {
+      for (const how of ["a fresh token", "the second try"] as const) {
+        const { sent, answers, write, token } = await signedIn(PAGE, more);
+        await write();
+        if (how === "the second try") answers.push(down);
+        answers.push(answer);
+        await token(how === "a fresh token" ? { fresh: true } : undefined).catch(() => undefined);
+        await token();
+        await token();
+        expect(sent, how).toEqual([...(how === "the second try" ? ["none"] : []), "query", ...after]);
+        cleanup();
+        seen.length = 0;
+      }
+    });
+
+    it("an answer to a call from before the signal does not count", async () => {
+      const { sent, answers, write, token } = await signedIn(PAGE);
+      await write();
+      let go!: () => void;
+      const held = new Promise<void>((r) => (go = r));
+      answers.push((async () => (await held, Response.json({ token: jwt("s1", 20) }))) as never);
+      const before = token();
+      await write();
+      go();
+      await before;
+      await token();
+      await token();
+      expect(sent).toEqual(["none", "none", null]);
+    });
+
+    it("not to another origin, whose CORS may refuse the header: nor is a call tried twice there", async () => {
+      const { sent, answers, write, token } = await signedIn("https://auth.elsewhere.test");
+      await write();
+      answers.push(down);
+      await expect(token()).rejects.toThrow();
+      await token();
+      expect(sent).toEqual([null, null]);
+    });
   });
 
   describe("a signal whose question ends in a 5xx, with Better Auth's own client", () => {
