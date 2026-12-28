@@ -107,6 +107,8 @@ const status = async () => (await shardStub(HUB).inspect()).projectionTargets;
 const asked = async () => {
   await top();
   await until(async () => expect((await sql(shardStub(HUB), "SELECT full_by FROM _ember_proj_targets WHERE proj = ?", current.manifest.id))[0]?.full_by ?? null).not.toBeNull());
+  // Each bucket has answered once. One may be asked a second time, which would bring a row that is there by then.
+  await until(async () => expect(await runInDurableObject(shardStub(HUB), (i: Shard) => { const p = (i as unknown as { pulls: { running: number; pending: Set<unknown> } }).pulls; return p.running + p.pending.size; })).toBe(0));
 };
 /** `global:main` has said that it has what bucket `b` gave it: no notice is owed, and nobody asks again. */
 const received = (b: number) => soon(async () => expect(await sql(bucket(b), "SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id)).toEqual([{ next_at: null }]));
