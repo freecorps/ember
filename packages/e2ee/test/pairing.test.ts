@@ -229,8 +229,7 @@ describe("pairing attacks (the relay is the attacker)", () => {
     // The relay never delivers N's hello; it gives E hellos of its own (here: N's with one byte changed).
     hub.route = (_from, _to, f) => (f.k === "hello" ? null : f);
     const e = track(joinPairing({ transport: hub.endpoint("ana"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: u.append, askIntervalMs: 10, maxAttempts: 3 }));
-    await settle();
-    const real = hub.log.find((x) => x.frame.k === "hello")!.frame;
+    const real = await vi.waitFor(() => hub.log.find((x) => x.frame.k === "hello")!.frame, { timeout: 2000, interval: 5 });
     const forged = { ...real, d: real.d.slice(0, 40) + (real.d[40] === "A" ? "B" : "A") + real.d.slice(41) };
     for (let i = 0; i < 3; i++) hub.inject("relay", "ana", forged, hub.eps.find((x) => x.id === "m2"));
     expect(await errorOf(e.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "attempts" } });
@@ -350,8 +349,8 @@ describe("pairing attacks (the relay is the attacker)", () => {
     const hub = new Hub();
     const n = track(startPairing({ transport: hub.endpoint("ana"), userId: "ana", suite: "classic", verifiedUser: u.state }));
     // Partition: N talks only to the attacker's E' (m2); the real E (m3) only gets N's hello and reveal, relayed.
-    const aT = hub.endpoint("ana");
-    const eT = hub.endpoint("ana");
+    const aT = hub.endpoint("ana", "m2");
+    const eT = hub.endpoint("ana", "m3");
     hub.route = (from, to, f) => {
       const ids = [from.id, to.id].sort().join("-");
       if (ids === "m1-m2") return f; // N <-> attacker
@@ -381,11 +380,13 @@ describe("pairing attacks (the relay is the attacker)", () => {
     const pid = qrParts(n.qr).pid;
     const nEp = hub.eps.find((x) => x.id === "N")!;
     const eEp = hub.eps.find((x) => x.id === "E")!;
+    const had = hub.delivered.length;
     // A third socket of the same user sends garbage of every kind to both: ignored (never a strike).
     for (const k of ["xfer", "done", "ok", "cosig", "reveal", "hello"]) for (let i = 0; i < 3; i++) for (const to of [nEp, eEp]) hub.inject("other-tab", "ana", frameOf(pid, k, randomBytes(40)), to);
     // The peer's own kem, delivered again: ignored.
     const eKem = hub.log.find((x) => x.from === "E" && x.frame.k === "kem")!.frame;
     for (let i = 0; i < 3; i++) hub.inject("E", "ana", eKem, nEp);
+    await vi.waitFor(() => expect(hub.delivered.length).toBeGreaterThanOrEqual(had + 6 * 3 * 2 + 3), { timeout: 2000, interval: 5 });
     await settle();
     expect([n.state(), e.state()]).toEqual(["comparing", "comparing"]);
     n.confirm(true);
@@ -395,6 +396,7 @@ describe("pairing attacks (the relay is the attacker)", () => {
     const cosig = hub.log.find((x) => x.from === "N" && x.frame.k === "cosig")!.frame;
     const before = hub.delivered.filter((x) => x.to === "E" && x.k === "cosig").length;
     for (let i = 0; i < 2; i++) hub.inject("N", "ana", cosig, eEp);
+    await vi.waitFor(() => expect(hub.delivered.filter((x) => x.to === "E" && x.k === "cosig").length).toBeGreaterThanOrEqual(before + 2), { timeout: 2000, interval: 5 });
     await settle();
     expect(hub.delivered.filter((x) => x.to === "E" && x.k === "cosig").length).toBe(before + 2);
     expect(e.state()).toBe("transferring");

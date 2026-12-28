@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { KeyValuePendingStorage, unsafeRef, watchAuth, type ClientPlugin, type EmberClientOptions, type EmberError, type PendingMutationRecord } from "../src/index.ts";
 import type { FakeServerOptions, FakeSocket } from "../src/testing.ts";
-import { gate, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+import { gate, holdOpening, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 const mine = unsafeRef<"query">("users:mine");
 const send = unsafeRef<"mutation">("messages:send");
@@ -158,17 +158,19 @@ describe("whose a mutation is", () => {
 
   for (const kind of ["jwt", "opaque"] as const)
     it(`called at startup, it is the first user's that the source names (${kind}), also if the next one comes before it is sent`, async () => {
-      const s = server({ openDelayMs: 150 });
+      const s = server();
+      const open = holdOpening(s);
       const token = { now: kinds[kind]("ana") };
       const c = makeClient(s, { auth: () => tick(2).then(() => token.now) });
       const anas = ended(c.mutation(send, { as: "ana" }));
-      await tick(10);
+      await until(() => watchAuth(c).getSnapshot().status === "authenticated");
       expect(s.open(SHARD)).toEqual([]);
       // (Another opaque token of the same source may be the same user's: only a `setAuth` says that it is not.)
       if (kind === "jwt") {
         token.now = jwt("bob");
         await (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
       } else c.setAuth(() => opaque("bob"));
+      open();
       expect(await anas).toEqual(["identity_changed", "rejected"]);
       expect(await ended(c.mutation(send, { as: "bob" }))).toBe("ran");
       expect(rows(s)).toEqual(["bob as bob"]);
@@ -231,7 +233,6 @@ describe("whose a mutation is", () => {
     it(`called signed out, it went out as ana (${kind}) and its answer was lost: it is hers from then on`, async () => {
       let lose = true;
       const s: Server = server({
-        openDelayMs: 20,
         mutations: {
           "messages:send": (db, { as }, ctx) => {
             // The answer to the first one stays on its way.
@@ -241,10 +242,13 @@ describe("whose a mutation is", () => {
           },
         },
       });
+      const open = holdOpening(s);
       const c = makeClient(s, { auth: () => null });
       const call = ended(c.mutation(send, { as: "nobody" }));
       await tick();
       c.setAuth(() => kinds[kind]("ana"));
+      await until(() => watchAuth(c).getSnapshot().status === "authenticated");
+      open();
       await until(() => rows(s).length === 1);
       c.clearAuth();
       s.dropAll(SHARD);
@@ -259,7 +263,6 @@ describe("whose a mutation is", () => {
   it("the same when the source it was called under then answers for ana, and after her for bob", async () => {
     let lose = false;
     const s: Server = server({
-      openDelayMs: 20,
       mutations: {
         "messages:send": (db, { as }, ctx) => {
           if (lose) s.open(SHARD)[0]!.hold();
@@ -270,6 +273,7 @@ describe("whose a mutation is", () => {
     });
     let token: string | null = null;
     const storage = disk();
+    const open = holdOpening(s);
     const c = makeClient(s, { auth: () => token, storage });
     const again = () => (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
     lose = true;
@@ -277,6 +281,7 @@ describe("whose a mutation is", () => {
     await tick();
     token = jwt("ana");
     await again();
+    open();
     await until(() => rows(s).length === 1);
     expect(rows(s)).toEqual(["nobody as ana"]);
     expect(await storage.load()).toEqual([expect.objectContaining({ identity: expect.objectContaining({ subject: "ana" }) })]);
@@ -295,9 +300,15 @@ describe("whose a mutation is", () => {
     const stored: PendingMutationRecord[] = [];
     const put = storage.put.bind(storage);
     storage.put = (r) => (stored.push(structuredClone(r)), put(r));
-    const plugin: ClientPlugin = { name: "seal", mutationArgs: (args) => tick(20).then(() => ({ wireArgs: { as: args.as, sealed: true } })) };
+    const sealed = gate();
+    const plugin: ClientPlugin = { name: "seal", mutationArgs: (args) => sealed.opened.then(() => ({ wireArgs: { as: args.as, sealed: true } })) };
     const c = makeClient(s, { auth: () => tick(5).then(() => jwt("ana")), storage, plugins: [plugin] });
-    expect(await ended(c.mutation(send, { as: "ana", secret: "plain" }))).toBe("ran");
+    const call = ended(c.mutation(send, { as: "ana", secret: "plain" }));
+    // The source answers first, and what that brings has its time.
+    await until(() => watchAuth(c).getSnapshot().status === "authenticated");
+    await tick(5);
+    sealed.open();
+    expect(await call).toBe("ran");
     expect(stored.length).toBeGreaterThan(0);
     for (const x of stored) expect(x).toMatchObject({ args: { as: "ana", sealed: true }, identity: { subject: "ana" } });
     expect(JSON.stringify(stored)).not.toContain("plain");

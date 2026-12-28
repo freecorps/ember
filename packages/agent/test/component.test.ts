@@ -199,12 +199,13 @@ describe("agent component", () => {
 
   test("a delta write that throws: the text buffered while it ran is still written before the step fails", async () => {
     const seqs: number[] = [];
+    let drop!: () => void;
     const h = setup({
       beforeMutation: (name, args) => {
         if (!name.endsWith("lib:appendDelta")) return undefined;
         const seq = (args as any).seq as number;
         seqs.push(seq);
-        return seq === 0 ? new Promise<void>((_, reject) => setTimeout(() => reject(new Error("rpc dropped")), 0)) : undefined;
+        return seq === 0 ? new Promise<void>((_, reject) => (drop = () => reject(new Error("rpc dropped")))) : undefined;
       },
     });
     const threadId = h.mutate("chat:createThread", {}) as string;
@@ -214,6 +215,7 @@ describe("agent component", () => {
       async *stream() {
         yield { type: "text-delta", text: "aaaaaaaa" }; // a batch: its write throws
         yield { type: "text-delta", text: "bb" }; // buffered while that write runs
+        drop();
         await new Promise((r) => setTimeout(r, 5));
         yield { type: "text-delta", text: "c" }; // the failure is seen here and rethrown
       },

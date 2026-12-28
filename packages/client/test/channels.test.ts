@@ -3,7 +3,7 @@
 // the multiTab leader (one join for the tabs of a group, messages handed between them, the last tab out leaves), whose
 // cases run on simulated time.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeClient, messagesServer, tick, until } from "./helpers.ts";
+import { gate, makeClient, messagesServer, tick, until } from "./helpers.ts";
 import { elapse, hubLoadTracker, until as untilSimulated, useRealTime, useSimulatedTime } from "./sim-time.ts";
 import { FakeBrowser, FakeEmberServer, type FakeServerOptions, type FakeSocket, type FakeTab } from "../src/testing.ts";
 import type { ConnectivityEvent } from "../src/connectivity.ts";
@@ -435,13 +435,14 @@ describe("client.channel()", () => {
 
     it("a socket that opens meanwhile, as nobody, joins nothing until then", async () => {
       const { s, a, ch } = await joined("user:ana", "room:1");
-      let answer!: (token: string) => void;
+      const answer = gate();
       // The attempt under way got its token from the source before; the socket opens as the new one is asked.
-      a.setAuth(() => new Promise<string>((r) => (answer = r)));
+      a.setAuth(() => answer.opened.then(() => "user:bia"));
       s.history[0]!.drop();
+      await until(() => s.history[1]?.readyState === 1);
       await tick(20);
       expect(s.history.slice(1).flatMap((ws) => out(ws))).toEqual([]);
-      answer("user:bia");
+      answer.open();
       await until(() => ch.status() === "joined");
       expect(ch.members().map((m) => m.user)).toEqual(["bia"]);
       expect(s.history.at(-1)!.sent.filter((m) => typeof m === "object" && m.t === "join")).toHaveLength(1);

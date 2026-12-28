@@ -72,3 +72,17 @@ export const gate = () => {
   const opened = new Promise<void>((r) => (open = r));
   return { opened, open };
 };
+
+/** From now on a socket of `server` stays opening until the test calls what this returns; those after that open by themselves. */
+export const holdOpening = (server: FakeEmberServer) => {
+  const { opts } = server as unknown as { opts: FakeServerOptions };
+  opts.openDelayMs = 3_600_000;
+  return () => {
+    delete opts.openDelayMs;
+    for (const ws of server.history) {
+      if (ws.readyState !== 0) continue;
+      ws.readyState = 1;
+      ws.onopen?.({});
+    }
+  };
+};

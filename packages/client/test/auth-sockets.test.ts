@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { EmberClient, MemoryPendingStorage, memorySnapshotCache, unsafeRef, watchAuth, type ConnectivityEvent, type EmberClientOptions, type QueryUpdate, type StorageAdapter } from "../src/index.ts";
 import type { FakeServerOptions, FakeSocket } from "../src/testing.ts";
-import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+import { holdOpening, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 const me = unsafeRef<"query">("users:me");
 const mine = unsafeRef<"query">("users:mine");
@@ -89,13 +89,16 @@ describe("a source that answers for someone else, with no setAuth", () => {
     });
 
     it(`a socket still opening says hello as ${to ?? "nobody"}`, async () => {
-      const s = server({ openDelayMs: 20 });
+      const s = server();
+      const openSockets = holdOpening(s);
       const x = open(s, jwt("ana"));
       x.watch();
-      await until(() => s.history.length === 1);
+      // The source has said ana to this socket too.
+      await until(() => s.history.length === 1 && x.status() === "authenticated");
       await tick(5);
       x.token.now = to && jwt(to);
       await ask(x.c);
+      openSockets();
       await until(() => x.shown.at(-1) === value);
       expect(frames(s.history[0]!, "hello").map((m) => m.token ?? null)).toEqual([x.token.now]);
       expect([x.status(), s.history.length, x.shown.includes("ana")]).toEqual([status, 1, false]);
@@ -795,13 +798,15 @@ it("a listener that throws is reported, and neither the token nor the other list
 });
 
 it("setAuth while a socket opens: its hello never carries the token of the source before", async () => {
-  const s = server({ openDelayMs: 20 });
+  const s = server();
+  const openSockets = holdOpening(s);
   const x = open(s, jwt("ana"));
   x.watch();
-  await until(() => s.history.length === 1);
+  await until(() => s.history.length === 1 && x.status() === "authenticated");
   await tick(5);
   let give!: (t: string) => void;
   x.c.setAuth(() => new Promise<string>((r) => (give = r)));
+  openSockets();
   await tick(60);
   give(jwt("bob"));
   await until(() => x.shown.at(-1) === "bob");
