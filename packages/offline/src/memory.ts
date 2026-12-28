@@ -69,7 +69,7 @@ export class MemoryBackend implements OfflineBackend {
 
   commit(shard: string, c: Commit) {
     if (c.all) {
-      for (const [k, r] of this.queries) if (r.shard === shard) this.queries.delete(k), this.log.delete(k);
+      for (const m of [this.queries, this.log]) for (const k of m.keys()) if (k.startsWith(`${shard}\u0000`)) m.delete(k);
       this.rows.delete(shard);
       this.sorted.clear();
     }
@@ -94,7 +94,7 @@ export class MemoryBackend implements OfflineBackend {
   }
 
   storedShards() {
-    return [...new Set([...this.rows.keys(), ...[...this.queries.values()].map((r) => r.shard)])];
+    return [...new Set([...this.rows.keys(), ...[...this.queries.keys(), ...this.log.keys()].map((k) => k.slice(0, k.indexOf("\u0000")))])];
   }
   prune(shard: string) {
     const mine = [...this.queries.values()].filter((r) => r.shard === shard);

@@ -361,8 +361,11 @@ export class TinybaseBackend implements OfflineBackend {
     for (const t of tables) this.dropSorted(t);
   }
 
+  /** (Also one that is not in the list: where the app keeps two tabs' copies in step, one's list replaces the other's.) */
   storedShards(): string[] {
-    return this.shards;
+    const cells = this.tables.flatMap((t) => Object.values(this.store.getTable(t)).map((row) => row[SHARD_CELL]));
+    const keys = [QUERIES, LOG].flatMap((t) => Object.keys(this.store.getTable(t)).map((k) => k.slice(0, k.indexOf("\u0000"))));
+    return [...new Set([...this.shards, ...cells.filter((c) => typeof c === "string"), ...keys])];
   }
 
   /** `table`'s rows (all shards), decoded once per change of the table. */

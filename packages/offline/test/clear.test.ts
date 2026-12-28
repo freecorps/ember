@@ -11,7 +11,7 @@ import { decodeJson, stableStringify, type LocalIdentity, type PendingMutationRe
 import type { SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { recordKey, type OfflineBackend } from "../src/backend.ts";
-import type { OfflineStore } from "../src/index.ts";
+import { MemoryBackend, memoryStorage, type OfflineStore } from "../src/index.ts";
 import { indexedDbStorage } from "../src/indexeddb.ts";
 import { sqliteStorage } from "../src/sqlite.ts";
 import { offlineQueries, schema } from "./app.ts";
@@ -323,4 +323,30 @@ it("TinyBase: a row that the app wrote itself stays at the first use, and goes w
   expect(await reads(s, ana)).toEqual(["the app's"]);
   await s.clear();
   expect([store.getTable("messages"), store.getTable("settings")]).toEqual([{}, { theme: { dark: true } }]);
+});
+
+it("TinyBase: rows of a shard that the list of shards has lost go with clear() too (two tabs whose copies the app keeps in step: the list of the last one that wrote it stays)", async () => {
+  const b = backend("tinybase");
+  cleanups.push(b.cleanup);
+  const s = b.make({ schema, queries: offlineQueries });
+  cleanups.push(() => s.close());
+  await s.load();
+  const { store } = io(s) as unknown as { store: { setRow(t: string, id: string, r: object): void; getTable(t: string): object } };
+  await put(s, "list", { channel: "a" }, [row(1, "ana's")], ana, 1);
+  store.setRow("messages", row(2, "")._id, { ...row(2, "bob's"), _shard: "org:lost" });
+  store.setRow("_ember_queries", recordKey("org:gone", "messages:list", "{}"), { record: "{}" });
+  await s.clear();
+  expect([store.getTable("messages"), store.getTable("_ember_queries")]).toEqual([{}, {}]);
+});
+
+it("in memory: what is left of a log without its record goes with clear() too", async () => {
+  const be = new MemoryBackend();
+  const s = memoryStorage({ schema, queries: offlineQueries, backend: be });
+  await s.load();
+  const entry = (shard: string) => ({ key: recordKey(shard, "messages:list", "{}"), seq: 1, diff: { remove: [], upsert: [] }, version: 1, updatedAt: 1, add: [], remove: [] });
+  // (As a tab writes it that did not hear of the `clear()` of another one.)
+  await put(s, "list", { channel: "a" }, [row(1, "ana's")], ana, 1);
+  for (const shard of [SHARD, "org:other"]) be.commit(shard, { append: [entry(shard)] });
+  await s.clear();
+  expect([be.log.size, be.queries.size]).toEqual([0, 0]);
 });

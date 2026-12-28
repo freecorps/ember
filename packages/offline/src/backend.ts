@@ -129,7 +129,7 @@ export interface OfflineBackend {
    */
   batchPending?(ops: ReadonlyArray<PendingOp>): Promise<void> | void;
   commit(shard: string, c: Commit): Promise<void> | void;
-  /** Optional: every shard with something on the disk by now, whoever wrote it (another tab, too). */
+  /** Optional: at least every shard with something on the disk by now, whoever wrote it (another tab, too). */
   storedShards?(): Promise<string[]> | string[];
   /**
    * Optional: deletes the rows of a shard that no stored record holds, by what the disk says and not the caller, in one
