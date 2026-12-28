@@ -30,7 +30,7 @@ import {
   type LocalSchema,
   type SqlDriver,
 } from "@freecorps/ember-server";
-import { entryAfter, heldIds, inStep, type BackendReader, type Commit, type HolderEntry, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
+import { entriesByKey, entryAfter, follows, heldIds, inStep, isBehind, type BackendReader, type Commit, type HolderEntry, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord, type Stamp } from "./backend.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
 export type OpenSqlite = (name: string) => SqlDriver & { close?(): void };
@@ -293,26 +293,38 @@ export class SqliteBackend implements OfflineBackend {
   commit(shard: string, c: Commit): ReturnType<OfflineBackend["commit"]> {
     const s = this.shard(shard);
     const after = s.driver.transaction(() => {
+      // (The lock for writing first: in WAL mode a commit of another connection after the read would fail the write.)
+      s.driver.exec(`UPDATE "_ember_local_holder" SET "n" = "n" WHERE 0`);
       const entry = this.holderIn(s.driver);
       if (!inStep(entry, c)) return false;
       if (c.all) {
         for (const t of ["_ember_local_queries", "_ember_local_log"]) s.driver.exec(`DELETE FROM "${t}"`);
         this.deleteRows(s, new Set());
       }
-      for (const r of c.put ?? []) {
+      const put = (r: QueryRecord) => {
         s.driver.exec(
           `INSERT INTO "_ember_local_queries" ("key", "record") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "record" = excluded."record"`,
           r.key,
           encodeJson(r),
         );
         s.driver.exec(`DELETE FROM "_ember_local_log" WHERE "key" = ?`, r.key);
-      }
+      };
+      for (const r of c.put ?? []) put(r);
       for (const k of (!c.all && c.drop) || []) {
         s.driver.exec(`DELETE FROM "_ember_local_queries" WHERE "key" = ?`, k);
         s.driver.exec(`DELETE FROM "_ember_local_log" WHERE "key" = ?`, k);
       }
-      for (const e of c.append ?? []) {
-        s.driver.exec(`INSERT OR REPLACE INTO "_ember_local_log" ("key", "seq", "entry") VALUES (?, ?, ?)`, e.key, e.seq, encodeJson(e));
+      const behind = isBehind(entry, c);
+      for (const [key, entries] of entriesByKey(c)) {
+        const onto = behind ? c.onto?.get(key) : undefined;
+        if (onto) {
+          const last = s.driver.exec(`SELECT "seq", "entry" FROM "_ember_local_log" WHERE "key" = ? ORDER BY "seq" DESC LIMIT 1`, key).rows[0];
+          const now = last?.entry ?? s.driver.exec(`SELECT "record" FROM "_ember_local_queries" WHERE "key" = ?`, key).rows[0]?.record;
+          const what = follows(entries, onto.from, now === undefined ? null : (decodeJson(String(now)) as Stamp), Number(last?.seq ?? 0));
+          if (what === "whole") put(onto.whole());
+          if (what !== "append") continue;
+        }
+        for (const e of entries) s.driver.exec(`INSERT OR REPLACE INTO "_ember_local_log" ("key", "seq", "entry") VALUES (?, ?, ?)`, key, e.seq, encodeJson(e));
       }
       for (const { table, id } of (!c.all && c.delete) || []) s.writer.delete(table, id);
       for (const { table, doc } of c.upsert ?? []) s.writer.upsert(table, doc);

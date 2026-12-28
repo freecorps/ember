@@ -21,16 +21,19 @@
 export { createOfflineStorage, OfflineStore, type OfflineOptions } from "./store.ts";
 export { localOptimisticUpdates, type LocalOptimisticOptions } from "./mutations.ts";
 export {
+  follows,
   NeedData,
   recordKey,
   type BackendReader,
   type Commit,
   type ExternalChange,
   type HolderEntry,
+  type Onto,
   type OfflineBackend,
   type PendingOp,
   type QueryLogEntry,
   type QueryRecord,
+  type Stamp,
 } from "./backend.ts";
 export { MemoryBackend, memoryStorage } from "./memory.ts";
 export { coordinateTabs, TabCoordinator, type LockManagerLike, type TabRole, type TabsOptions } from "./tabs.ts";

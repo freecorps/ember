@@ -98,6 +98,10 @@ export interface Commit {
   was?: string | null;
   /** With `was`: and only if nobody has committed since the entry had this `n`. */
   at?: number;
+  /** With `was` and `append`: the `n` that this store saw last. With another one on the disk, `onto` is looked at. */
+  seen?: number;
+  /** The records that `append` changes, by key: see `follows`. */
+  onto?: Map<string, Onto>;
   /** The tag of the shard's entry from now on. */
   now?: string;
   /** With the rest, last: the rows that no stored record holds go (`OfflineBackend.prune`). */
@@ -119,6 +123,12 @@ export interface BackendReader extends LocalReader {
  */
 export type HolderEntry = { tag: string; n: number };
 
+/** Which value a record has: after its log, as its last entry says. */
+export type Stamp = { version: number } & { [K in "epoch" | "ik" | "owner" | "fp"]?: string | undefined };
+
+/** `from`: the value that a commit's first entry of a record is a diff of. `whole`: the record with its last one's. */
+export type Onto = { from: Stamp; whole(): QueryRecord };
+
 /** What a shard has on the disk, all of one moment. */
 export type StoredShard = { queries: QueryRecord[]; log?: QueryLogEntry[]; holder?: HolderEntry | null };
 
@@ -136,7 +146,7 @@ export interface OfflineBackend {
   openShard?(shard: string): Promise<StoredShard> | StoredShard;
   /**
    * Optional, for a storage that several tabs may open without `coordinateTabs`: a shard's entry, as it is on the disk by
-   * now. Needs `openShard`, and a `commit` that compares (`Commit.was`), writes it (`now`) and prunes, all in its transaction.
+   * now. Needs `openShard`, and a `commit` that compares (`Commit.was`, `onto`), writes it (`now`) and prunes, all in its transaction.
    */
   holder?(shard: string): Promise<HolderEntry | null> | HolderEntry | null;
   setMeta(key: string, value: string | null): Promise<void> | void;
@@ -195,6 +205,33 @@ export function heldIds(queries: readonly QueryRecord[], log: readonly QueryLogE
 /** Whether a commit may be written over the entry that the shard has. */
 export const inStep = (entry: HolderEntry | null, c: Commit): boolean =>
   c.was === undefined || ((entry?.tag ?? null) === c.was && (c.at === undefined || c.at === (entry?.n ?? 0)));
+
+/**
+ * What to do with the entries that a commit appends to a record, where another tab has committed since this store saw the
+ * shard. `now`: what the record has on the disk by now (null: it is not there), and `seq` of its last entry. The entries are
+ * diffs: they are only right after the very value they were made from (`append`). Else the record is written whole, and not
+ * at all where the other tab has stored the same value.
+ */
+export function follows(entries: readonly QueryLogEntry[], from: Stamp, now: Stamp | null, seq: number): "append" | "whole" | "there" {
+  const last = entries.at(-1)!;
+  const same = (a: Stamp, b: Stamp) => a.fp !== undefined && a.fp === b.fp && a.version === b.version && a.epoch === b.epoch;
+  if (now && same(now, last) && now.owner === last.owner && now.ik === last.ik) return "there";
+  return now && same(now, from) && entries[0]!.seq > seq ? "append" : "whole";
+}
+
+/** The entries of a commit by record. */
+export function entriesByKey(c: Commit): Map<string, QueryLogEntry[]> {
+  const by = new Map<string, QueryLogEntry[]>();
+  for (const e of c.append ?? []) {
+    const list = by.get(e.key);
+    if (list) list.push(e);
+    else by.set(e.key, [e]);
+  }
+  return by;
+}
+
+/** Whether `Commit.onto` has to be looked at: somebody else has committed since. */
+export const isBehind = (entry: HolderEntry | null, c: Commit): boolean => c.onto !== undefined && c.seen !== (entry?.n ?? 0);
 
 /** The entry of a shard after a commit. */
 export const entryAfter = (entry: HolderEntry | null, c: Commit): HolderEntry | null =>

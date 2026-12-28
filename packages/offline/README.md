@@ -40,8 +40,9 @@ export const client = new EmberClient({ url: window.location.origin, defaultShar
 
 **An app that can be open in more than one tab must use `coordinateTabs`**, as here: a web app nearly always can. One tab
 opens the storage, and the others go through it. Without it each tab writes to the same database and knows only what it
-stored itself. In IndexedDB and SQLite each shard then says on the disk whose rows it holds, and a tab compares that with
-every write and every local query, so the next user does not see rows of the one before. What still goes wrong:
+stored itself. In IndexedDB and SQLite each shard then says on the disk whose rows it holds. A tab compares that with
+every write and every local query that reads the disk, and never adds a change to a value that another tab has replaced. So
+the next user does not see rows of the one before. What still goes wrong:
 
 - Two tabs of the same user lose offline values: one drops a row that the other still needs, and a list is shorter or
   missing offline until it is opened online again.

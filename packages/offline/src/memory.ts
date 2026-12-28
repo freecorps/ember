@@ -4,7 +4,7 @@
 import type { PendingMutationRecord } from "@freecorps/ember-client";
 import { compareBytes } from "@freecorps/ember-values";
 import { indexFields, indexKey, isSparseIndex, jsSearch, type Doc, type LocalSchema } from "@freecorps/ember-server";
-import { entryAfter, heldIds, inStep, type BackendReader, type Commit, type HolderEntry, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
+import { entriesByKey, entryAfter, follows, heldIds, inStep, isBehind, type BackendReader, type Commit, type HolderEntry, type OfflineBackend, type PendingOp, type QueryLogEntry, type QueryRecord } from "./backend.ts";
 import { scanSorted } from "./sorted.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
@@ -84,12 +84,19 @@ export class MemoryBackend implements OfflineBackend {
       this.queries.delete(k);
       this.log.delete(k);
     }
-    // Keyed by (key, seq), like the SQLite (INSERT OR REPLACE) and IndexedDB (put) logs.
-    for (const e of c.append ?? []) {
-      const list = (this.log.get(e.key) ?? []).filter((x) => x.seq !== e.seq);
-      list.push(e);
-      list.sort((a, b) => a.seq - b.seq);
-      this.log.set(e.key, list);
+    const behind = isBehind(this.holder(shard), c);
+    for (const [key, entries] of entriesByKey(c)) {
+      const onto = behind ? c.onto?.get(key) : undefined;
+      if (onto) {
+        const log = this.log.get(key);
+        const what = follows(entries, onto.from, log?.at(-1) ?? this.queries.get(key) ?? null, log?.at(-1)?.seq ?? 0);
+        if (what === "whole") {
+          this.queries.set(key, onto.whole());
+          this.log.delete(key);
+        }
+        if (what !== "append") continue;
+      }
+      for (const e of entries) this.append(e);
     }
     for (const { table, doc } of c.upsert ?? []) this.table(shard, table).set(doc._id, doc);
     for (const { table, id } of c.delete ?? []) this.table(shard, table).delete(id);
@@ -98,6 +105,14 @@ export class MemoryBackend implements OfflineBackend {
     const entry = entryAfter(this.holder(shard), c);
     if (entry) this.holders.set(shard, entry);
     return entry;
+  }
+
+  /** Keyed by (key, seq), like the SQLite (INSERT OR REPLACE) and IndexedDB (put) logs. */
+  private append(e: QueryLogEntry): void {
+    const list = (this.log.get(e.key) ?? []).filter((x) => x.seq !== e.seq);
+    list.push(e);
+    list.sort((a, b) => a.seq - b.seq);
+    this.log.set(e.key, list);
   }
 
   holder(shard: string) {

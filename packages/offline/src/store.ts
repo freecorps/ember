@@ -79,6 +79,7 @@ import {
   type Commit,
   type ExternalChange,
   type HolderEntry,
+  type Onto,
   type OfflineBackend,
   type PendingOp as PendingWrite,
   type QueryLogEntry,
@@ -165,6 +166,8 @@ interface ShardTx {
   puts: Map<string, QueryRecord>;
   drops: Set<string>;
   appends: Map<string, QueryLogEntry[]>;
+  /** What each of `appends` begins with (`Commit.onto`). */
+  onto: Map<string, Onto>;
   /** `${table}\0${id}` → the row's last write in the burst. */
   rows: Map<string, { table: string; doc: Doc } | { table: string; id: string }>;
   changes: LocalRowChange[];
@@ -212,8 +215,8 @@ class Lost extends Error {}
 const isNameless = (owner: string | undefined): boolean => owner === undefined || owner === UNKNOWN_OWNER;
 /** The key of a record (without a `fn`) with which 0.12.3 said that it had looked through a shard. It goes in the next sweep. */
 const markOf = (shard: string): string => recordKey(shard, "", "");
-/** A record of an older version as `sweep` keeps it: whole, without its log. */
-function lookedAt(r: Rec): QueryRecord {
+/** A record written whole, without its log. */
+function wholeOf(r: Rec, rules: 0 | 1): QueryRecord {
   return {
     key: r.key,
     shard: r.shard,
@@ -230,7 +233,7 @@ function lookedAt(r: Rec): QueryRecord {
     ...(r.refs ? { refs: true as const } : {}),
     size: encodeJson(r.skel).length,
     ...(r.fp !== undefined ? { fp: r.fp } : {}),
-    rules: 0,
+    rules,
   };
 }
 
@@ -434,7 +437,7 @@ export class OfflineStore implements StorageAdapter {
     });
     const gone = new Set(drop);
     const kept = all.filter((r) => r.rules === undefined && !gone.has(r));
-    const put = kept.map(lookedAt);
+    const put = kept.map((r) => wholeOf(r, 0));
     // Whose the rows that stay are.
     const holders = new Set(all.filter((r) => r.ids.length && !gone.has(r) && r.owner !== VISITOR).map((r) => (isNameless(r.owner) ? (last ?? UNKNOWN_OWNER) : r.owner!)));
     const [holder = NOBODY] = holders;
@@ -471,10 +474,12 @@ export class OfflineStore implements StorageAdapter {
   private async write(shard: string, c: Commit, holder?: string, alone = false): Promise<void> {
     if (!this.backend.holder) return void (await this.backend.commit(shard, c));
     const entry = this.entries.get(shard) ?? null;
+    // (Every value that is stored names a holder, if only nobody: so a shard that has one has an entry, and `n` counts.)
     const next = holder === undefined || (entry && holder === this.holderOf(shard)) ? undefined : `${randomId()} ${holder}`;
     let after = await this.backend.commit(shard, {
       ...c,
       was: entry?.tag ?? null,
+      ...(c.append ? { seen: entry?.n ?? 0 } : {}),
       ...(alone ? { at: entry?.n ?? 0 } : {}),
       ...(next !== undefined ? { now: next } : {}),
     });
@@ -1129,7 +1134,11 @@ export class OfflineStore implements StorageAdapter {
           }
         }
       }
-      if (entry) c.append = [entry];
+      if (entry) {
+        c.append = [entry];
+        // (Asked once the burst is in memory: the record as its last update left it.)
+        if (!tx.appends.has(key)) tx.onto.set(key, { from: prev!, whole: () => wholeOf(this.records.get(key)!, 1) });
+      }
       else {
         const record: QueryRecord = {
           key,
@@ -1411,8 +1420,10 @@ export class OfflineStore implements StorageAdapter {
         const value = await this.valueOf(cached);
         // Its rows may have moved since (another value wrote them): not what the server sent at `version`, so no `resume`
         // from it, and not shown at all where another user may be the one who got them.
-        const asSent = !cached.refs || (cached.fp !== undefined && hasFingerprint(value, cached.fp));
-        if (!asSent && (this.isForeign(req.shard, me) || this.othersIn(req.shard, me).length)) return { result: undefined };
+        // (Without rows of the replica, only a value of before fingerprints cannot be told. One that is not as its
+        // fingerprint says is a diff on another tab's value: no moment's, and maybe of two people.)
+        const asSent = cached.fp === undefined ? !cached.refs : hasFingerprint(value, cached.fp);
+        if (!asSent && (!cached.refs || this.isForeign(req.shard, me) || this.othersIn(req.shard, me).length)) return { result: undefined };
         return { result: resumable && asSent ? { value, source: "cache", version: cached.version, epoch: cached.epoch!, ik: cached.ik! } : { value, source: "cache" } };
       } catch {
         return { result: undefined };
@@ -1716,7 +1727,7 @@ class RowCache {
   }
 }
 
-const newTx = (): ShardTx => ({ puts: new Map(), drops: new Set(), appends: new Map(), rows: new Map(), changes: [], keys: new Set(), undo: [] });
+const newTx = (): ShardTx => ({ puts: new Map(), drops: new Set(), appends: new Map(), onto: new Map(), rows: new Map(), changes: [], keys: new Set(), undo: [] });
 
 /** Adds one update's commit to its burst's (later writes of a record or a row replace earlier ones). */
 function mergeInto(tx: ShardTx, c: Commit): void {
@@ -1754,7 +1765,7 @@ function commitOf(tx: ShardTx): Commit | null {
   const c: Commit = {};
   if (tx.puts.size) c.put = [...tx.puts.values()];
   if (tx.drops.size) c.drop = [...tx.drops];
-  if (tx.appends.size) c.append = [...tx.appends.values()].flat();
+  if (tx.appends.size) Object.assign(c, { append: [...tx.appends.values()].flat(), onto: tx.onto });
   const upsert: Array<{ table: string; doc: Doc }> = [];
   const del: Array<{ table: string; id: string }> = [];
   for (const r of tx.rows.values()) {

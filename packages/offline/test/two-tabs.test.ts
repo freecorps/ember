@@ -1,6 +1,6 @@
 // Several tabs on one storage without `coordinateTabs`: each has a store of its own, and none hears of what another one
 // writes. The shard says on the disk whose rows it holds, and every commit and every local run compares that.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stableStringify, unsafeRef, type LocalIdentity, type LocalQueryResult } from "@freecorps/ember-client";
 import { defineSchema, defineTable, query, v } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
-import { ownerKey, recordKey, valueFingerprint, type OfflineBackend } from "../src/backend.ts";
+import { follows, isBehind, ownerKey, recordKey, valueFingerprint, type OfflineBackend, type QueryLogEntry } from "../src/backend.ts";
 import { MemoryBackend, memoryStorage, type OfflineOptions, type OfflineStore } from "../src/index.ts";
 import { indexedDbStorage } from "../src/indexeddb.ts";
 import { sqliteStorage } from "../src/sqlite.ts";
@@ -17,7 +17,7 @@ import { backend, type BackendKind } from "./backends.ts";
 import { cutDriver, cutIndexedDb, type Break } from "./cut.ts";
 
 // (More of them, or others: WALKS=2000 FROM=1 bunx vitest run test/two-tabs.test.ts)
-const WALKS = Number(process.env.WALKS ?? 60);
+const WALKS = Number(process.env.WALKS ?? 120);
 const FROM = Number(process.env.FROM ?? 1);
 /** TinyBase is not one of them: each tab has a copy of its own, which the app keeps in step. */
 const SHARED: BackendKind[] = ["memory", "sqlite", "indexeddb"];
@@ -35,7 +35,9 @@ const dice = (seed: number) => {
   };
 };
 const id = (i: number) => `messages_01HZY3Q8W5ABCDEFGHJKMNPQ${String(i).padStart(2, "0")}`;
-const QUERIES: Array<[string, Record<string, unknown>]> = [["list", { channel: "a" }], ["list", { channel: "b" }], ["latest", { channel: "a", n: 3 }], ["search", { q: "of" }], ["count", {}]];
+/** Not registered, and long: kept as it came, and its changes as diffs. */
+const LONG = "unregistered";
+const QUERIES: Array<[string, Record<string, unknown>]> = [[LONG, {}], ["list", { channel: "a" }], ["list", { channel: "b" }], ["latest", { channel: "a", n: 3 }], ["search", { q: "of" }], ["count", {}]];
 const texts = (v: unknown): string[] => (typeof v === "string" ? (v.startsWith("of ") ? [v] : []) : v && typeof v === "object" ? Object.values(v).flatMap(texts) : []);
 const io = (s: OfflineStore) => (s as unknown as { backend: OfflineBackend }).backend;
 /** The texts of the rows on the disk, held by a record or not, and whose the shard says they are. */
@@ -94,6 +96,7 @@ async function walk(kind: BackendKind, seed: number) {
   const trail: string[] = [];
   const seen = { shown: 0, stored: 0, failed: 0, kept: 0 };
   const ways: Array<{ count: number }> = [];
+  const tabs: Tab[] = [];
   let version = 1;
   type Tab = { n: number; store: OfflineStore; who: Who; offs: Array<() => void> };
   const open = async (n: number): Promise<Tab> => {
@@ -103,6 +106,8 @@ async function walk(kind: BackendKind, seed: number) {
     return { n, store, who: null, offs: [] };
   };
   const check = (tab: Tab, who: Who, what: string) => (r: LocalQueryResult | undefined) => {
+    // One that the server sent to that very person, whole.
+    if (what.endsWith(LONG) && r && !sent.has(`${who} ${texts(r.value).join()}`)) wrong.push(`tab ${tab.n}, ${what} as ${who}: no value of theirs: ${texts(r.value).join(", ")} (after ${trail.join(", ")})`);
     for (const t of texts(r?.value)) {
       seen.shown++;
       const of = t.split(" ")[1]!;
@@ -111,14 +116,31 @@ async function walk(kind: BackendKind, seed: number) {
   };
   const waiting: Promise<unknown>[] = [];
   const settle = () => Promise.all(waiting.splice(0));
-  const read = (tab: Tab, who = tab.who) => {
-    const [fn, args] = pick(QUERIES);
+  // (Every other walk is mostly about the long list.)
+  const some = () => (seed % 2 && d(5) ? QUERIES[0]! : pick(QUERIES));
+  const read = (tab: Tab, [fn, args] = some()) => {
+    const { who } = tab;
     trail.push(`${tab.n}: ${who} reads ${fn}`);
     waiting.push(tab.store.runQueryLocally({ shard: "s", fn: `messages:${fn}`, args, argsJson: stableStringify(args), identity: identityOf(who) }).then(check(tab, who, fn), () => void seen.failed++));
   };
+  /** What the server has of the long list: documents of one person, or for all, that come and go one at a time. */
+  let long = Array.from({ length: 6 }, (_, i) => ({ who: i % 3 ? "visitor" : pick(["ana", "bob"]), i }));
+  const sent = new Set<string>();
   const store = (tab: Tab) => {
     const who = d(6) ? tab.who : null;
-    const [fn, args] = pick(QUERIES);
+    const [fn, args] = some();
+    if (fn === LONG) {
+      if (d(4) === 0) long = long.filter((x) => x !== long[d(long.length)]);
+      for (let n = d(3); n > 0; n--) long = [...long, { who: pick(["ana", "bob", "visitor"]), i: version * 10 + n }];
+      const value = long.filter((x) => x.who === "visitor" || x.who === who).map((x) => ({ _id: `d${x.i}`, body: `of ${x.who} ${x.i}`, more: "x".repeat(300) }));
+      sent.add(`${who} ${texts(value).join()}`);
+      trail.push(`${tab.n}: ${who} gets the long list (${value.length})`);
+      seen.stored++;
+      // (In one tab, or in all that they are signed in in: each stores it.)
+      const update = { shard: "s", fn: `messages:${fn}`, args, argsJson: stableStringify(args), value, version: version++, epoch: "E", ik: `tag of ${who}`, identity: identityOf(who) };
+      for (const t of d(3) ? [tab] : tabs.filter((x) => x === tab || x.who === who)) waiting.push(t.store.applyPatch(structuredClone(update)).catch(() => void seen.failed++));
+      return;
+    }
     trail.push(`${tab.n}: ${who} gets ${fn}`);
     const text = `of ${who ?? "visitor"} ${version}`;
     const rows = [1, 2, 3, 4].filter(() => d(2)).map((i) => ({ _id: id(i), _creationTime: i, channel: (args.channel as string) ?? "a", body: text }));
@@ -136,7 +158,7 @@ async function walk(kind: BackendKind, seed: number) {
     waiting.push(tab.store.setIdentity(identityOf(who)));
   };
 
-  const tabs = [await open(1), await open(2), ...(d(3) ? [] : [await open(3)])];
+  tabs.push(await open(1), await open(2), ...(d(3) ? [] : [await open(3)]));
   for (const t of tabs) signIn(t, "bob");
   for (let i = 0; i < 40 && !wrong.length; i++) {
     const tab = pick(tabs);
@@ -178,6 +200,7 @@ async function walk(kind: BackendKind, seed: number) {
     const t = await open(9);
     trail.push(`next start as ${who}`);
     signIn(t, who);
+    read(t, [LONG, {}]);
     for (let i = 0; i < 4; i++) read(t);
     await settle();
     await t.store.close();
@@ -199,7 +222,7 @@ describe.concurrent("several tabs without coordinateTabs", () => {
     if (process.env.WALKS) console.log(`${wrong.length} of ${WALKS} wrong | ${kind} | ${JSON.stringify(all)}${wrong.slice(0, 3).map((w) => `\n   ${w}`).join("")}`);
     expect(wrong).toEqual([]);
     // It came often, or this shows nothing.
-    expect([all.shown! > WALKS * 10, all.stored! > WALKS * 10, all.kept! > WALKS * 10, all.failed]).toEqual([true, true, true, 0]);
+    expect([all.shown! > WALKS * 10, all.stored! > WALKS * 10, all.kept! > WALKS * 5, all.failed]).toEqual([true, true, true, 0]);
   });
 });
 
@@ -284,6 +307,111 @@ describe.each(SHARED)("two tabs without coordinateTabs: %s", (kind) => {
     await put(two, "list", list, [...long, row(21, "of bob 21")], bob);
     await two.close();
     expect((await reads(await open(bob), bob, 30)).length).toBe(21);
+  });
+});
+
+describe.each(SHARED)("a value that is stored as a diff, on what another tab has made of its record: %s", (kind) => {
+  const PAGE = { page: 1 };
+  /** (Long texts: a diff is only appended while it is much shorter than the value.) */
+  const docs = (who: string, from: number, n: number) => Array.from({ length: n }, (_, i) => ({ ...row(from + i, `of ${who} ${from + i}`), more: "x".repeat(300) }));
+  const setup = () => {
+    const b = backend(kind);
+    cleanups.push(b.cleanup);
+    return async (who: LocalIdentity | null) => {
+      const s = b.make({ schema, queries: offlineQueries });
+      cleanups.push(() => s.close().catch(() => undefined));
+      await s.load();
+      await s.setIdentity(who);
+      return s;
+    };
+  };
+  /** A query that is not registered: its value is kept as it came, and holds no row of the replica. */
+  const shown = async (s: OfflineStore, who: LocalIdentity | null) => {
+    const r = await s.runQueryLocally(request("unregistered", PAGE, who));
+    return r && { texts: texts(r.value).map((t) => t.replace("of ", "")), resumes: r.version !== undefined };
+  };
+  const [shared, secret] = [docs("team", 1, 8), docs("bob", 40, 12)];
+  const expected = (value: Array<{ body: string }>) => ({ texts: value.map((d) => d.body.replace("of ", "")), resumes: true });
+  const log = async (s: OfflineStore) => (await io(s).openShard!("s")).log!.length;
+
+  it.each(["what the first one got is appended", "the same, the other way round"])("one person's list in both tabs, then the next one's: %s", async (which) => {
+    const [first, next] = which.startsWith("the same") ? [ana, bob] : [bob, ana];
+    const open = setup();
+    const [one, two] = [await open(first), await open(first)];
+    await put(one, "unregistered", PAGE, shared, first);
+    expect((await shown(two, first))?.texts).toHaveLength(8);
+    await put(two, "unregistered", PAGE, [...shared, ...secret], first);
+    for (const who of [null, next]) for (const s of [one, two]) await s.setIdentity(who);
+    const theirs = [...shared, ...docs(next.subject, 30, 1)];
+    await put(one, "unregistered", PAGE, theirs, next);
+    expect(await shown(one, next)).toEqual(expected(theirs));
+    await Promise.all([one.close(), two.close()]);
+    const start = await open(next);
+    expect(await shown(start, next)).toEqual(expected(theirs));
+    // Nothing of the first one is on the disk: not only not shown.
+    expect(JSON.stringify(await io(start).openShard!("s"))).not.toContain("of bob 4");
+    expect(await log(start)).toBe(0);
+  });
+
+  it("the same person in both: the last value is the whole one, whoever wrote in between, and one that both get is written once", async () => {
+    const open = setup();
+    const [one, two] = [await open(bob), await open(bob)];
+    await put(one, "unregistered", PAGE, shared, bob);
+    expect((await shown(two, bob))?.texts).toHaveLength(8);
+    // Both get each value, as two pages with the same list do. The second one finds it there.
+    const both = async (value: unknown) => {
+      const v = ++version;
+      for (const s of [one, two]) await s.applyPatch({ ...request("unregistered", PAGE, bob), value, version: v, epoch: "E", ik: "tag of bob" });
+    };
+    await both([...shared, ...docs("bob", 20, 1)]);
+    await both([...shared, ...docs("bob", 20, 2)]);
+    await both([...shared, ...docs("bob", 20, 3)]);
+    expect(await log(one)).toBe(3);
+    // The other one has stored something else: two values at once still follow the one that is there.
+    await put(two, "count", {}, "of bob 0", bob);
+    await Promise.all([4, 5].map((n) => put(one, "unregistered", PAGE, [...shared, ...docs("bob", 20, n)], bob)));
+    expect(await log(one)).toBe(5);
+    expect(await shown(await open(bob), bob)).toEqual(expected([...shared, ...docs("bob", 20, 5)]));
+    // Tab 1 misses two of them. Its next diff is on a value that is no more there.
+    await put(two, "unregistered", PAGE, [...shared.slice(1), ...docs("bob", 20, 3)], bob);
+    await put(two, "unregistered", PAGE, [...shared.slice(2), ...docs("bob", 20, 4)], bob);
+    const last = [...shared, ...docs("bob", 30, 2)];
+    await put(one, "unregistered", PAGE, last, bob);
+    expect(await log(one)).toBe(0);
+    expect(await shown(await open(bob), bob)).toEqual(expected(last));
+    // Its record was dropped by the other tab: the next diff has nothing to follow.
+    await io(two).commit("s", { drop: [recordKey("s", "messages:unregistered", stableStringify(PAGE))], was: (await io(two).holder!("s"))!.tag });
+    await put(one, "unregistered", PAGE, [...last, ...docs("bob", 35, 1)], bob);
+    expect(await shown(await open(bob), bob)).toEqual(expected([...last, ...docs("bob", 35, 1)]));
+  });
+
+  it("a tab alone never asks what the record has on the disk; one asks from the first write of another one on", async () => {
+    const open = setup();
+    const [one, two] = [await open(bob), await open(bob)];
+    const asked: boolean[] = [];
+    const commit = io(one).commit.bind(io(one));
+    io(one).commit = async (shard, c) => {
+      if (c.append) asked.push(isBehind((await io(one).holder!(shard)) ?? null, c));
+      return commit(shard, c);
+    };
+    for (const n of [0, 1, 2]) await put(one, "unregistered", PAGE, [...shared, ...docs("bob", 20, n)], bob);
+    await put(two, "count", {}, "of bob 0", bob);
+    await put(one, "unregistered", PAGE, [...shared, ...docs("bob", 20, 3)], bob);
+    expect(asked).toEqual([false, false, true]);
+  });
+
+  it("a record that is no moment's value (an older version's tabs left it) is not shown", async () => {
+    const open = setup();
+    const one = await open(bob);
+    await put(one, "unregistered", PAGE, shared, bob);
+    await put(one, "unregistered", PAGE, [...shared, ...docs("bob", 20, 1)], bob);
+    const stored = await io(one).openShard!("s");
+    // Another tab's value under that diff.
+    await io(one).commit("s", { put: [{ ...stored.queries[0]!, value: [...shared, ...secret] }], append: stored.log! });
+    const start = await open(bob);
+    expect(await shown(start, bob)).toBeUndefined();
+    await put(start, "unregistered", PAGE, shared, bob);
+    expect(await shown(await open(bob), bob)).toEqual(expected(shared));
   });
 });
 
@@ -608,6 +736,54 @@ describe.each(SHARED)("what a shard's entry is compared for: %s", (kind) => {
     await at("s", small, ana, "of ana 1");
     expect([await onDisk(other, "t"), await onDisk(small, "s")]).toEqual([{ of: "bob", rows: ["of bob 1"] }, { of: "ana", rows: ["of ana 1"] }]);
   });
+});
+
+it("SQLite in WAL mode: another connection commits while a value is stored, and it is stored all the same", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ember-two-tabs-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  let between: (() => void) | null = null;
+  const s = sqliteStorage({
+    schema,
+    queries: offlineQueries,
+    name: "app",
+    open: (name) => {
+      const driver = createNodeSqliteDriver(join(dir, `${name}.db`));
+      driver.exec("PRAGMA journal_mode = WAL");
+      const exec = driver.exec.bind(driver);
+      driver.exec = ((sql: string, ...params: never[]) => {
+        const out = exec(sql, ...params);
+        if (sql.startsWith(`SELECT "tag"`)) between?.();
+        return out;
+      }) as typeof driver.exec;
+      return driver;
+    },
+  });
+  cleanups.push(() => s.close());
+  await s.load();
+  await put(s, "list", list, [row(1, "of bob 1")], bob);
+  const file = readdirSync(dir).find((f) => f.endsWith(".db") && f !== "app.db")!;
+  const other = createNodeSqliteDriver(join(dir, file));
+  let tried = 0;
+  between = () => {
+    tried++;
+    // (It has to wait: it is told that the database is locked.)
+    expect(() => other.exec(`UPDATE "_ember_local_holder" SET "n" = "n" + 1`)).toThrow("locked");
+  };
+  await put(s, "list", list, [row(1, "of bob 1"), row(2, "of bob 2")], bob);
+  between = null;
+  expect([tried, await onDisk(s)]).toEqual([1, { of: "bob", rows: ["of bob 1", "of bob 2"] }]);
+});
+
+it("a diff follows only the value it was made from, and is not written again where that very value is there", () => {
+  const at = (version: number, more: Partial<QueryLogEntry> = {}): QueryLogEntry => ({ key: "k", seq: version, diff: { remove: [], upsert: [] }, version, epoch: "E", ik: "k", owner: "ana", updatedAt: 0, add: [], remove: [], fp: `s${version}`, ...more });
+  const [from, diffs] = [at(2), [at(3), at(4)]];
+  const what = (now: QueryLogEntry | null, seq = 2, base = from) => follows(diffs, base, now, seq);
+  expect([what(from), what(at(2, { owner: "bob", ik: "b" })), what(at(4)), what(null)]).toEqual(["append", "append", "there", "whole"]);
+  // The same version of another moment or value, a log that is longer, a value of before fingerprints.
+  for (const other of [at(1), at(3), at(2, { fp: "s0" }), at(2, { epoch: "F" }), at(2, { version: 1 })]) expect(what(other)).toBe("whole");
+  expect([what(from, 3), what(at(2, { fp: undefined as never }), 2, at(2, { fp: undefined as never }))]).toEqual(["whole", "whole"]);
+  // The same value for another person, or with another tag.
+  for (const other of [at(4, { owner: "bob" }), at(4, { ik: "b" }), at(4, { fp: "s0" }), at(4, { version: 5 }), at(4, { epoch: "F" })]) expect(what(other, 4)).toBe("whole");
 });
 
 it.each(["memory", "indexeddb"] as const)("a schema change empties the store, and no shard is anybody's: %s", async (kind) => {
