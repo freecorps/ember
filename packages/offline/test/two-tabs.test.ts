@@ -385,6 +385,23 @@ describe.each(SHARED)("a value that is stored as a diff, on what another tab has
     expect(await shown(await open(bob), bob)).toEqual(expected([...last, ...docs("bob", 35, 1)]));
   });
 
+  it("another tab wrote between two commits of this one: that is not forgotten with the second one", async () => {
+    const open = setup();
+    const [one, two] = [await open(bob), await open(bob)];
+    await put(one, "unregistered", PAGE, shared, bob);
+    await put(two, "unregistered", PAGE, [...shared, ...secret], bob);
+    await put(one, "count", {}, "of bob 0", bob);
+    const last = [...shared, ...docs("bob", 30, 1)];
+    await put(one, "unregistered", PAGE, last, bob);
+    expect(await shown(await open(bob), bob)).toEqual(expected(last));
+    // The same before the shard goes to somebody else: what the other tab stored goes with it.
+    await put(two, "list", list, [row(1, "of bob 1")], bob);
+    await put(one, "count", {}, "of bob 1", bob);
+    await one.setIdentity(ana);
+    expect(await reads(one, ana)).toEqual([]);
+    expect(await onDisk(one)).toEqual({ of: "", rows: [] });
+  });
+
   it("a tab alone never asks what the record has on the disk; one asks from the first write of another one on", async () => {
     const open = setup();
     const [one, two] = [await open(bob), await open(bob)];
