@@ -26,6 +26,9 @@ const FINISH = `const finish = async (ctx: RunCtx, runs: Runs) => { for (const k
 const RUNNING = (o: { start?: string; finish?: string; ctx?: string; hook?: string; made?: string } = {}) =>
   lend(`{ args: {}, input: async (ctx) => { ${o.made ?? "const runs = start();"} const running = triggers.wrapDB(${o.ctx ?? "{ ...ctx, ...runs }"}); return { ctx: running, args: {}, onSuccess: ${o.hook ?? "async () => { await finish(running as any, runs); }"} }; } }`, `${RUNS}\n${o.start ?? START}\n${o.finish ?? FINISH}`);
 
+/** A builder to build on: once the handler and the flushes are through, its `onSuccess` counts what they wrote. */
+const COUNTS_ROWS = `const staff = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { await ctx.db.insert("audit", { by: "rows " + (await ctx.db.query("audit").collect()).length }); } }) });`;
+
 /** What the second flush writes runs a trigger that names the first value: `rows` rows are not added to it. */
 const CHECK = `if (touched.size > 2) throw new Error("late");`;
 const LATER = (between: string, after: string) =>
@@ -164,7 +167,9 @@ const STOPS: Record<string, Case> = {
   b2Throws: { source: lend(input({ made: "const touched = open();" }), `const open = (): Set<string> => { throw new Error("denied"); };\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
   b2Counts: { source: lend(input({ made: "const touched = open();", hook: "async () => { await tell(ctx, touched); }" }), `let n = 0;\nconst open = () => ({ n: ++n, all: new Set<string>() });\ntriggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.all.add("x"); });\nconst tell = async (ctx: MutationCtx, t: { n: number }) => { await ctx.db.insert("audit", { by: "n" + t.n }); };`), stops: /what makes `touched` is more than literals/ },
   b2Shared: { source: lend(input({ made: "const touched = open();" }), `const shared = new Set<string>();\nconst open = () => shared;\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
-  b3Under: { source: `${TRIGGER}\n${INDEX}\nconst staff = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { await ctx.db.insert("audit", { by: "rows " + (await ctx.db.query("audit").collect()).length }); } }) });\nexport const lend = customMutation(staff, ${input()});\nexport const lendFn = ${ADD("lend")};\n`, stops: /what it is built on has an `onSuccess`, which convex-helpers runs after this one's/ },
+  b3Under: { source: `${TRIGGER}\n${INDEX}\n${COUNTS_ROWS}\nexport const lend = customMutation(staff, ${input()});\nexport const lendFn = ${ADD("lend")};\n`, stops: /what it is built on has an `onSuccess`, which convex-helpers runs after this one's/ },
+  // (The same with the states that one loop flushes: no `flush` of their own.)
+  b3UnderLoop: { source: `${COUNTS_ROWS}\n${RUNNING().replace("customMutation(mutation,", "customMutation(staff,")}`, stops: /what it is built on has an `onSuccess`, which convex-helpers runs after this one's/ },
   b5Reads: { source: `${TRIGGER}\nconst reindex = async (ctx: MutationCtx & { readOnly?: boolean }, t: Set<string>) => { if (ctx.readOnly && t.size) throw new Error("denied"); for (const by of t) await ctx.db.insert("audit", { by }); };\nconst staff = customMutation(mutation, customCtx(async (ctx) => ({ readOnly: !(await ctx.auth.getUserIdentity()) })));\nexport const lend = customMutation(staff, ${input()});\nexport const lendFn = ${ADD("lend")};\n`, stops: /`reindex\(ctx, state\)` reads `readOnly` of its `ctx`/ },
   fromCtx: { source: lend(input({ made: "const touched = new Set<string>([(await ctx.db.query(\"docs\").collect()).length + \"\"]);" })), stops: /what makes `touched` is more than literals/ },
   sharedByAll: { source: lend(input({ made: "" }), `const touched = new Set<string>();\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
