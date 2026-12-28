@@ -1,11 +1,12 @@
 # Everything that ci.yml has, every night, whatever passed before (scripts/ci-passes.mjs): what depends on more than the files of
 # the commit (the runner's image, a clock, luck) shows here. And each package of `rest` runs alone, able to read only the files
 # that run it. A failure opens an issue, or adds to the one that is open.
-name: nightly
+name: nightly # (ci.yml looks at this name)
 
 on:
   schedule:
     - cron: "23 7 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read

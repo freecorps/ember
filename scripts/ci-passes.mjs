@@ -3,7 +3,7 @@
 // A job is a function of its inputs: the files of the commit that `detectChanges` runs it for, one by one, among them every
 // global file (bun.lock, ci.yml, scripts/, ...). Their paths and blob hashes make the job's key. `Check` stores the keys of the
 // jobs that passed or failed in the artifact `ci-passes` of the run, and `changes` turns off a job that passed the last time
-// it ran with its key. Every job first takes away its own right to read the other files (`lock`), so a file that a suite reads
+// it ran with its key. (A job that was cancelled may have hung: it counts as failed.) Every job first takes away its own right to read the other files (`lock`), so a file that a suite reads
 // and ci-changes.mjs does not know about fails it, and does not leave it out one day.
 // So a push that fixes one package runs that package again and not the rest, and a merge whose tree its pull request tested
 // runs nothing twice.
@@ -129,24 +129,27 @@ export async function fetchPassed({ api, repository, token, now = Date.now(), fe
   const res = await get(`${api}/repos/${repository}/actions/artifacts?name=${ARTIFACT}&per_page=${RUNS}`);
   if (!res.ok) throw new Error(`the artifacts could not be listed: HTTP ${res.status}`);
   const { artifacts } = await res.json();
-  const oldestFirst = trusted(artifacts, now).sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
   const results = await Promise.all(
-    oldestFirst.map(async (a) => {
+    trusted(artifacts, now).map(async (a) => {
+      const stored = Date.parse(a.created_at);
       try {
         const zip = await get(a.archive_download_url);
-        const { passes, failures } = JSON.parse(unzipOne(Buffer.from(await zip.arrayBuffer())).toString("utf8"));
-        return { run: a.workflow_run.id, passes: Object.entries(passes), failures: Object.entries(failures) };
+        const { at, passes, failures } = JSON.parse(unzipOne(Buffer.from(await zip.arrayBuffer())).toString("utf8"));
+        // "Re-run failed jobs" stores the run again, with the passes of its first attempt: a pass is as old as the plan it was
+        // in, which such a re-run keeps, and a failure as new as the last time it was stored.
+        if (!(at <= stored)) throw new Error("no time");
+        return [{ time: at, run: a.workflow_run.id, passes: Object.entries(passes) }, { time: stored, failures: Object.entries(failures) }];
       } catch {
-        return undefined;
+        // It may have been a failure of anything: nothing older counts.
+        return [{ time: stored, unread: true }];
       }
     }),
   );
-  // (One that cannot be read may have been a failure: nothing older than it counts.)
   const passed = new Map();
-  for (const result of results) {
-    if (!result) passed.clear();
-    for (const [unit, key] of result?.passes ?? []) passed.set(`${unit} ${key}`, result.run);
-    for (const [unit, key] of result?.failures ?? []) passed.delete(`${unit} ${key}`);
+  for (const result of results.flat().sort((a, b) => a.time - b.time)) {
+    if (result.unread) passed.clear();
+    if (now - result.time < MAX_AGE_MS) for (const [unit, key] of result.passes ?? []) passed.set(`${unit} ${key}`, result.run);
+    for (const [unit, key] of result.failures ?? []) passed.delete(`${unit} ${key}`);
   }
   return passed;
 }
@@ -156,7 +159,12 @@ export function undeclared(files, packages, units) {
   return files.map(([file]) => file).filter((file) => !unitsFor(file, packages).some((unit) => units.has(unit)));
 }
 
-/** Takes away the right to read the files that run none of `units`. Returns what gives it back. */
+/**
+ * Takes away the right to read the files that run none of `units`. Returns what gives it back.
+ *
+ * What this does not catch is a reader that goes on without the file. `tsgo -b` does, for a file that a tsconfig.json only includes: the
+ * type checks of the examples leave out the tests of the packages they refer to. The job `types` checks those.
+ */
 export function lock(units, packages = readWorkspaces(), root = ROOT) {
   const locked = [];
   for (const file of undeclared(filesOf(), packages, units)) {
@@ -191,5 +199,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   } catch (e) {
     console.log(`::warning::nothing is reused from earlier runs: ${e.message}`);
   }
-  writeOutputs(plan, { keys: JSON.stringify(keysByJob(plan, keys, packages)), reused: JSON.stringify(reused) });
+  writeOutputs(plan, { keys: JSON.stringify({ at: Date.now(), jobs: keysByJob(plan, keys, packages) }), reused: JSON.stringify(reused) });
 }

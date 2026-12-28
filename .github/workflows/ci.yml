@@ -430,14 +430,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - if: github.event_name != 'schedule'
+      - if: github.workflow != 'nightly'
         run: node scripts/ci-passes.mjs lock test_rest
         env:
           REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
       - name: Run rest workspace tests
         env:
           REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
-        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=3 --packages "$REST_PACKAGES" ${{ github.event_name == 'schedule' && '--locked' || '' }}
+        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=3 --packages "$REST_PACKAGES" ${{ github.workflow == 'nightly' && '--locked' || '' }}
 
   # Single required check for branch protection (`Check`). Passes only when every job succeeded or was
   # legitimately skipped by `changes`, so adding or resharding jobs never requires updating rulesets.
@@ -471,9 +471,9 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS" | jq '. as $jobs | (.changes.outputs.keys // "{}" | if . == "" then {} else fromjson end) as $keys
-            | def of($result): [$keys | to_entries[] | select($jobs[.key].result == $result) | .value] | add // {};
-            {passes: of("success"), failures: of("failure")}' > ci-passes.json
+          echo "$RESULTS" | jq '. as $jobs | (.changes.outputs.keys // "" | if . == "" then {at: 0, jobs: {}} else fromjson end) as $keys
+            | def of(is): [$keys.jobs | to_entries[] | select($jobs[.key].result | is) | .value] | add // {};
+            {at: $keys.at, passes: of(. == "success"), failures: of(. == "failure" or . == "cancelled")}' > ci-passes.json
       - name: Store it for the next runs (scripts/ci-passes.mjs)
         continue-on-error: true
         uses: actions/upload-artifact@v7

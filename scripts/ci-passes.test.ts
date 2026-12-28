@@ -119,7 +119,9 @@ describe("what is left of a run", () => {
 describe("whose passes count", () => {
   const now = Date.parse("2026-12-28T12:00:00Z");
   const artifact = (over: object = {}, run: object = {}) => ({ name: "ci-passes", expired: false, created_at: "2026-12-28T10:00:00Z", archive_download_url: "https://api.test/zip", workflow_run: { id: RUN, repository_id: 1, head_repository_id: 1, ...run }, ...over });
-  const ask = (artifacts: object[], body: Buffer | number | Record<string, Buffer> = zip(JSON.stringify({ passes: { test_cli: "k" }, failures: {} }))) =>
+  /** What a run stores. `at`: the hour of its plan, that of `artifact` unless it says so. */
+  const stored = (passes: object, failures: object, at = "2026-12-28T00:30:00Z") => zip(JSON.stringify({ at: Date.parse(at), passes, failures }));
+  const ask = (artifacts: object[], body: Buffer | number | Record<string, Buffer> = stored({ test_cli: "k" }, {})) =>
     fetchPassed({
       api: "https://api.test",
       repository: "o/r",
@@ -142,18 +144,31 @@ describe("whose passes count", () => {
   });
 
   test("the latest result of a key counts: a failure takes back an older pass, and a newer pass the failure", async () => {
-    const stored = (passes: object, failures: object) => zip(JSON.stringify({ passes, failures }));
     const at = (hour: number) => artifact({ created_at: `2026-12-28T0${hour}:00:00Z`, archive_download_url: `u${hour}` }, { id: hour });
-    const [pass, fail] = [stored({ test_cli: "k", types: "t" }, {}), stored({}, { test_cli: "k" })];
+    const passAt = (hour: number) => stored({ test_cli: "k", types: "t" }, {}, `2026-12-28T0${hour - 1}:30:00Z`);
+    const fail = stored({}, { test_cli: "k" });
     // (GitHub lists the newest first; the order of the list does not matter.)
     for (const list of [[at(2), at(1)], [at(1), at(2)]]) {
-      expect(await ask(list, { u1: pass, u2: fail })).toEqual(new Map([["types t", 1]]));
-      expect(await ask(list, { u1: fail, u2: pass })).toEqual(new Map([["types t", 2], ["test_cli k", 2]]));
+      expect(await ask(list, { u1: passAt(1), u2: fail })).toEqual(new Map([["types t", 1]]));
+      expect(await ask(list, { u1: fail, u2: passAt(2) })).toEqual(new Map([["types t", 2], ["test_cli k", 2]]));
       // Another key's failure says nothing of this one.
-      expect(await ask(list, { u1: pass, u2: stored({}, { test_cli: "other" }) })).toEqual(new Map([["types t", 1], ["test_cli k", 1]]));
+      expect(await ask(list, { u1: passAt(1), u2: stored({}, { test_cli: "other" }) })).toEqual(new Map([["types t", 1], ["test_cli k", 1]]));
       // One that cannot be read may have been a failure.
-      expect(await ask(list, { u1: pass, u2: Buffer.from("no archive") })).toEqual(new Map());
+      expect(await ask(list, { u1: passAt(1), u2: Buffer.from("no archive") })).toEqual(new Map());
     }
+  });
+
+  test("a re-run of failed jobs neither takes back a newer failure nor makes its old passes new", async () => {
+    const at = (day: number, run: number) => artifact({ created_at: `2026-12-${day}T09:00:00Z`, archive_download_url: `u${run}` }, { id: run });
+    // Run 1 passed `types` on the 24th; run 2 failed it on the 26th; run 1 is stored again on the 27th, for `test_cli`.
+    const again = stored({ types: "t", test_cli: "k" }, {}, "2026-12-24T09:00:00Z");
+    expect(await ask([at(27, 1), at(26, 2)], { u1: again, u2: stored({}, { types: "t" }, "2026-12-26T08:00:00Z") })).toEqual(new Map([["test_cli k", 1]]));
+    // A pass of eight days ago, stored again yesterday.
+    expect(await ask([at(27, 1)], { u1: stored({ types: "t" }, {}, "2026-12-20T09:00:00Z") })).toEqual(new Map());
+    // The re-run fails: newer than another run's pass in between.
+    expect(await ask([at(27, 1), at(26, 2)], { u1: stored({}, { types: "t" }, "2026-12-24T09:00:00Z"), u2: stored({ types: "t" }, {}, "2026-12-26T08:00:00Z") })).toEqual(new Map());
+    // A time that is missing, or after the artifact's own, is not believed.
+    for (const body of [zip(JSON.stringify({ passes: { types: "t" }, failures: {} })), stored({ types: "t" }, {}, "2026-12-27T10:00:00Z")]) expect(await ask([at(27, 1)], { u1: body })).toEqual(new Map());
   });
 
   test("only runs of a pull request and of main reuse them: not a release's tag, the nightly run, or one by hand", () => {
@@ -206,13 +221,14 @@ test("`Check` stores the keys of the jobs that passed, and of those that failed 
       return JSON.parse(readFileSync(path.join(dir, "ci-passes.json"), "utf8")) as unknown;
     };
     const plan = { ...full, test_rest: true, rest_packages: "@freecorps/ember-email @freecorps/ember-flags" };
-    const byJob = JSON.stringify(keysByJob(plan, keys, packages));
+    const byJob = JSON.stringify({ at: 5, jobs: keysByJob(plan, keys, packages) });
     const { test_cli, "test_rest:@freecorps/ember-email": email, "test_rest:@freecorps/ember-flags": flags } = keys;
     expect(store({ changes: { result: "success", outputs: { keys: byJob } }, test_cli: { result: "success" }, test_rest: { result: "success" }, types: { result: "failure" }, pack: { result: "cancelled" }, test_auth: { result: "skipped" } })).toEqual({
+      at: 5,
       passes: { test_cli, "test_rest:@freecorps/ember-email": email, "test_rest:@freecorps/ember-flags": flags },
-      failures: { types: keys.types },
+      failures: { types: keys.types, pack: keys.pack },
     });
-    expect(store({ changes: { result: "failure", outputs: {} } })).toEqual({ passes: {}, failures: {} });
+    expect(store({ changes: { result: "failure", outputs: {} } })).toEqual({ at: 0, passes: {}, failures: {} });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

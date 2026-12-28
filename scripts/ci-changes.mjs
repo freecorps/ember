@@ -94,6 +94,8 @@ const FILE_READS = [
  * packages too. A change of one runs everything, as a global file.
  */
 const TSCONFIGS = /(^|\/)tsconfig[^/]*\.json$/;
+/** What a package exports decides what every importer gets, and `lock` in ci-passes.mjs cannot take manifests away. */
+const MANIFESTS = /^(packages|apps)\/[^/]+\/package\.json$/;
 
 /**
  * The shard catalog's model check (#218, docs/design/catalog.md §12.1; `bun run --cwd packages/runtime test:model`)
@@ -388,7 +390,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       continue;
     }
     const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
-    if (!owner || (TSCONFIGS.test(file) && !file.includes("/test/fixtures/"))) return allOn(`global file changed: ${file}`);
+    if (!owner || MANIFESTS.test(file) || (TSCONFIGS.test(file) && !file.includes("/test/fixtures/"))) return allOn(`global file changed: ${file}`);
     // Keep top-level test entry points private to these suites. Move shared code into a
     // helper so it propagates to dependents and TEST_READS, just like models and fixtures.
     if (/^packages\/(?:runtime|cli)\/test\/[^/]+\.test\.ts$/.test(file)) {
