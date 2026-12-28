@@ -65,6 +65,11 @@ const SHAPES: Record<string, Shape> = {
   inlineConst: { is: `customMutation(mutation, { args: {}, input: async (ctx) => { ${SIGNED} const out = { ctx: { role: 1 }, args: {} }; return out; } })` },
   act: { is: `customAction(action, { args: {}, input: async (ctx) => { ${SIGNED} return { ctx: {}, args: {} }; } })` },
   actCtx: { is: `customAction(action, customCtx(async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject }; }))` },
+  // It runs a mutation of the app, in the same transaction.
+  mutRuns: {
+    is: `customMutation(mutation, customCtx(async (ctx) => { ${SIGNED} await ctx.runMutation(makeFunctionReference<"mutation">("b:noted") as any, { by: "built" }); return {}; }))`,
+    pre: `export const noted = mutation({ args: { by: v.string() }, handler: async (ctx, { by }) => { await ctx.db.insert("audit", { by }); } });\nimport { makeFunctionReference } from "convex/server";`,
+  },
   stacked: { is: `customQuery(ctxReads, customCtx(async (ctx: QueryCtx & { who: string; role: string }) => { if (!ctx.who.startsWith("a") || ctx.role !== "secret") throw new Error("denied"); return { role: ctx.who }; }))` },
   castBase: { is: `customQuery(query as typeof query, customCtx(signedIn))` },
   barrel: { is: `cq(query, cc(signedIn))`, pre: `import { cc, cq } from "./barrel";` },
@@ -303,6 +308,8 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
   const GUARD = `async (ctx: any, change: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); if (change.operation === "insert") await ctx.db.insert("audit", { by: change.newDoc.body }); }`;
   const TRIGGERS: Record<string, { source: string; stops?: RegExp; has?: string; item?: RegExp }> = {
     registered: { source: `const triggers = new Triggers<any>();\ntriggers.register("docs", ${GUARD});\ntriggers.register("audit", async () => {});` },
+    // Convex gives a trigger the `ctx` of the mutation, with its `runMutation`.
+    runs: { source: `import { makeFunctionReference } from "convex/server";\nconst triggers = new Triggers<any>();\nexport const note = mutation({ args: { by: v.string() }, handler: async (ctx, { by }) => { await ctx.db.insert("audit", { by }); } });\ntriggers.register("docs", async (ctx: any, change: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); if (change.operation === "insert") await ctx.runMutation(makeFunctionReference<"mutation">("b:note") as any, { by: change.newDoc.body }); });` },
     loop: { source: `const triggers = new Triggers<any>();\nconst tables = () => ["docs"] as const;\nfor (const t of tables()) triggers.register(t, ${GUARD});`, stops: /not every trigger/ },
     condition: { source: `const triggers = new Triggers<any>();\nif (mutation) triggers.register("docs", ${GUARD});`, stops: /not every trigger/ },
     namedFunction: { source: `const triggers = new Triggers<any>();\nconst guard = ${GUARD};\ntriggers.register("docs", guard);`, stops: /not every trigger/ },
@@ -1039,6 +1046,8 @@ export const named = internalQuery({ args: {}, handler: shared });
     barrels: { files: { "req.ts": REQ, "bar.ts": `export { requireUser as need } from "./req";\n`, "bar2.ts": `export { need as must } from "./bar";\n`, "bar3.ts": `export * from "./bar2";\n` }, imports: `import { must as last } from "./bar3";`, call: "await last(ctx as any);" },
     space: { files: { "req.ts": REQ, "bar.ts": `export { requireUser as need } from "./req";\n` }, imports: `import * as bar from "./bar";`, call: "await bar.need(ctx as any);" },
     byDefault: { files: { "req.ts": `${REQ}export default requireUser;\n`, "bar.ts": `export { default as need } from "./req";\n` }, imports: `import { need } from "./bar";`, call: "await need(ctx as any);" },
+    // (It has no other name: `who.default`, of the module taken whole.)
+    onlyDefault: { files: { "req.ts": `export { default as requireUser } from "./who";\n`, "who.ts": REQ.replace("export async function", "export default async function") }, imports: `import * as who from "./who";`, call: "await who.default(ctx as any);" },
     asDefault: { files: { "req.ts": `${REQ}export { requireUser as default };\n` }, imports: `import need from "./req";`, call: "await need(ctx as any);" },
     held: { files: { "req.ts": `${REQ}const checks = { user: requireUser };\nexport { checks as guards };\n` }, imports: `import { guards } from "./req";`, call: "await (guards as any).user(ctx);" },
     asSpace: { files: { "req.ts": REQ, "bar.ts": `export * from "./req";\n`, "top.ts": `export * as lib from "./bar";\n` }, imports: `import { lib } from "./top";`, call: "await (lib as any).requireUser(ctx);" },
