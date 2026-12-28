@@ -1724,6 +1724,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.alarmCandidates(Date.now());
     this.resetAlarmCache();
     this.deleteMeta(ACCEPT_TRIAL);
+    // Before the first answer: a restart in between would find `running`, and stop a shard whose data has just worked.
+    await this.ctx.storage.sync();
     // Not before: a restore to this bookmark would find the trial unfinished.
     await this.recordBookmark("migrate");
   }
@@ -2824,7 +2826,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.pullerMemo =
       bucket && group
         ? new Puller({
-            heads: () => headSourceFor(bucket, t.pullBucket, () => this.replicasCache(), t.pullTimeouts),
+            heads: () => headSourceFor(bucket, t.pullBucket, () => this.replicasCache()),
             db: this.driver,
             group,
             apply: (pull) => new Promise((resolve) => this.enqueue({ fn: REPLICA_APPLY_FN, args: { source: REPLICATED_SOURCE, pull }, ctx: callerCtx(null, false), resolve, at: Date.now(), quiet: true })),

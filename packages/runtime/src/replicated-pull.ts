@@ -388,8 +388,8 @@ class MissingObject extends Error {}
 let isolateHeads: { binding: object; source: HeadSource } | null = null;
 
 /** The isolate's head source for its `EMBER_REPLICAS` binding (one per Worker, so one per isolate). */
-export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: () => HeadCacheLayer | null = () => null, timeouts?: { head: number; object: number }): HeadSource {
-  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache(), timeouts) };
+export function headSourceFor(binding: ReplicaBucket, wrap?: (b: ReplicaBucket) => ReplicaBucket, cache: () => HeadCacheLayer | null = () => null): HeadSource {
+  if (isolateHeads?.binding !== binding) isolateHeads = { binding, source: new HeadSource(wrap ? wrap(binding) : binding, cache()) };
   return isolateHeads.source;
 }
 

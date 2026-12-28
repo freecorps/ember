@@ -55,8 +55,6 @@ export const replicasTest: {
   pullBucket?: ((b: ReplicaBucket) => ReplicaBucket) | undefined;
   /** Targets: wraps or drops the Cache API layer (D-r8) they read through. Read when the isolate's head source is made. */
   pullCache?: ((layer: HeadCacheLayer | null) => HeadCacheLayer | null) | undefined;
-  /** Targets: how long a read of the head and of an object may take. Read when the isolate's head source is made. */
-  pullTimeouts?: { head: number; object: number } | undefined;
   /** Targets: called between a pull's fetch and its apply, with the shard's name (M3: a test lands a delta there). */
   beforePullApply?: ((shard: string) => Promise<void>) | undefined;
   /**
