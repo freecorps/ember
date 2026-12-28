@@ -13,7 +13,9 @@ npx ember deploy                       # to your Cloudflare account (wrangler lo
 ```
 
 Node >= 22. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs it, and without
-`CLOUDFLARE_API_TOKEN` the CLI asks `npx wrangler auth token` for credentials.
+`CLOUDFLARE_API_TOKEN` the CLI asks `npx wrangler auth token` for credentials. So that the next command starts faster,
+Node (>= 22.8) keeps the CLI's compiled code in `node-compile-cache` in the system's temporary folder, about 8 MB, or in
+`NODE_COMPILE_CACHE`; `NODE_DISABLE_COMPILE_CACHE=1` turns this off.
 
 ## Commands
 

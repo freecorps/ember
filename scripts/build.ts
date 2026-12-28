@@ -4,7 +4,7 @@
 //   sources' `./x.ts` imports into `./x.js`). The build config drops the "@freecorps/ember-source" condition, so a
 //   package's workspace dependencies resolve to their dist/ types: packages build in dependency order.
 // - CLI: declarations from tsgo; the JS is one esbuild bundle (dist/index.js) so the private apps/dashboard modules it
-//   imports are inlined, with every npm dependency left external. The dashboard SPA and Worker are prebuilt into
+//   imports are inlined, with every npm dependency left external (packages/cli/scripts/bundle.ts). The dashboard SPA and Worker are prebuilt into
 //   dist/dashboard/ for `ember dashboard deploy` (the published CLI does not depend on apps/dashboard).
 //
 // In-repo development does not need this: tests, typecheck and `ember dev` run from the TypeScript sources.
@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import * as esbuild from "esbuild";
+import { cliBundle } from "../packages/cli/scripts/bundle.ts";
 
 export const ROOT = resolve(import.meta.dir, "..");
 const TSC = join(ROOT, "node_modules", ".bin", "tsgo");
@@ -62,22 +63,12 @@ function tsc(dir: string, extra: string[] = []): Promise<void> {
 async function buildCli(p: Pkg) {
   const out = join(p.dir, "dist/dashboard");
   mkdirSync(out, { recursive: true });
-  const external = Object.keys(p.json.dependencies ?? {}).flatMap((d) => [d, `${d}/*`]);
   const { dashboardFromSource, dashboardDir } = await import("../packages/cli/src/dashboard.ts");
   // Resolve every input before starting any task, so a resolution failure leaves no task running.
   const workerEntry = join(dashboardDir(), "src/worker.ts");
   const results = await Promise.allSettled([
     tsc(p.dir, ["--emitDeclarationOnly"]),
-    esbuild.build({
-      entryPoints: [join(p.dir, "src/index.ts")],
-      outfile: join(p.dir, "dist/index.js"),
-      bundle: true,
-      format: "esm",
-      platform: "node",
-      target: "node22",
-      external,
-      logLevel: "warning",
-    }),
+    esbuild.build(cliBundle(join(p.dir, "dist/index.js"))),
     dashboardFromSource().then((src) => {
       writeFileSync(join(out, "app.js"), src.js);
       writeFileSync(join(out, "app.css"), src.css);

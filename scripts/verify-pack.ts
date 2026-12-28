@@ -4,6 +4,7 @@
 //   - tarball contents: dist/ JS + .d.ts for every export, LICENSE/README, no sources or tests; the CLI ships bin/
 //     and the prebuilt dashboard;
 //   - `ember --help`, `ember init`, `ember codegen` on plain Node (no flags), then `tsc --noEmit` on the sample app;
+//     without TypeScript, `--help` still works and `codegen` names the package;
 //   - consumer code importing server/client/react (bundler resolution) and values/server/client (nodenext) type-checks,
 //     with a deliberate type error that must fail (so the types are real, not `any`);
 //   - Node-safe packages import at runtime; the CLI builds the dashboard from its prebuilt copy;
@@ -14,7 +15,7 @@
 // Temp dirs (project, tarballs, npm cache unless --npm-cache / EMBER_VERIFY_PACK_NPM_CACHE is set) are removed at the end unless --keep.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pack, stage } from "./release.ts";
@@ -255,6 +256,17 @@ try {
   await step("ember codegen", () => {
     ember("codegen");
     if (!existsSync(join(app, "ember/_generated/api.d.ts")) && !existsSync(join(app, "ember/_generated/api.ts"))) throw new Error("no ember/_generated/api");
+  });
+  await step("without TypeScript only the commands that use it fail, and say so", () => {
+    const at = join(app, "node_modules/typescript");
+    renameSync(at, `${at}-away`);
+    try {
+      if (!ember("--help").includes("ember <command>")) throw new Error("no usage");
+      const out = run(NODE, [EMBER_BIN(), "codegen"], app, true);
+      if (!out.includes("Cannot find package 'typescript' imported from")) throw new Error(out);
+    } finally {
+      renameSync(`${at}-away`, at);
+    }
   });
   mkdirSync(join(app, "src"), { recursive: true });
   writeFileSync(join(app, "src/consumer.ts"), CONSUMER);

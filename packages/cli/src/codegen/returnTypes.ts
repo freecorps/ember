@@ -1118,6 +1118,3 @@ class TypePrinter {
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const propName = (k: string) => (IDENT.test(k) ? k : JSON.stringify(k));
-
-/** Path of `file` relative to `from`'s directory, for source maps. */
-export const relativeTo = (fromFile: string, file: string) => relative(dirname(fromFile), file).split("\\").join("/");

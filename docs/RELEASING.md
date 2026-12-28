@@ -16,7 +16,7 @@ Those three and `@freecorps/ember-agent` have `/test` (#242), which registers th
 ## How the packages are built
 
 - `bun run build` writes `packages/*/dist` (ESM JS + `.d.ts`). Libraries use plain `tsc -p tsconfig.build.json`
-  (`rewriteRelativeImportExtensions`). The CLI JS is one esbuild bundle (it inlines the private `apps/dashboard`
+  (`rewriteRelativeImportExtensions`). The CLI JS is one esbuild bundle (`packages/cli/scripts/bundle.ts`; it inlines the private `apps/dashboard`
   modules), with `.d.ts` from tsc, plus `dist/dashboard/{app.js,app.css,worker.js}`.
 - `exports` point to `dist/` with `types` conditions. Inside the repo, the extra `@freecorps/ember-source`
   condition maps each entry to `src/*.ts`. tsconfig `customConditions`, Vitest (`vitest.shared.mjs`), Metro, and
