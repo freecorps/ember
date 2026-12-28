@@ -704,6 +704,10 @@ describe("per-pair queues", () => {
     const email = "dedup@example.com";
     const d = await c.dirOf("email", email);
     const h = homeOtherThan(2, d);
+    const delivered = vi.spyOn(c.shards[d]!.dir, "deliver");
+    // What applying the confirm runs: a second time it would change no row, so it is counted.
+    const ran = vi.spyOn(c.shards[d]!.store.sql, "exec");
+    const applied = () => ran.mock.calls.filter(([q, ...params]) => q.startsWith(`UPDATE "_ember_auth_dir" SET "state" = 2`) && params.includes(email)).length;
     c.fault = (call) => (call.op === "deliver" ? "lose-answer" : undefined);
     await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "D" } });
     await c.alarms({ all: true });
@@ -713,6 +717,7 @@ describe("per-pair queues", () => {
     await c.alarms({ all: true });
     expect(leftovers(c, "email", email).queued).toEqual([]);
     expect(c.shards[d]!.store.peek(`SELECT "seq" FROM "_ember_auth_queue_in"`)).toEqual([{ seq: 1 }]);
+    expect([delivered.mock.calls.length, applied()]).toEqual([3, 1]);
   });
 
   it("an unknown message stays at the head and is retried, never skipped", async () => {

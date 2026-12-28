@@ -18,6 +18,7 @@ import { organization } from "better-auth/plugins";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { joinedReads } from "../../src/adapter.ts";
 import { shardOf, tag } from "../../src/routing.ts";
+import type { Directory } from "../../src/shards/reservations.ts";
 import { classify, type FieldNames } from "../../src/shards/router.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
@@ -1033,6 +1034,23 @@ describe("a user's delete, the flush, the arming", () => {
     await accept(w);
     expect(w.c.shards[0]!.store.peek(`SELECT "attempts", "error" FROM "_ember_auth_queue" WHERE "target" = 1`)).toEqual([{ attempts: 1, error: "no answer within 2000 ms" }]);
     expect(w.c.shards[0]!.alarmAt).not.toBeNull();
+  });
+
+  it("a delivery that arrives again after a later one changes nothing: a removed member stays out of H's mirror", async () => {
+    const c = await cluster(4, { config: config(), router: {} });
+    const { W, A, members } = await orgWith(c, [1]);
+    const [U] = members as [User];
+    await c.alarms({ rounds: 3, all: true });
+    expect(mirror(c, 1, U.id)).toHaveLength(1);
+    const late = c.log.filter((x) => x.op === "deliver" && x.from === 0 && x.to === 1 && JSON.stringify(x.arg).includes('"mUp"'));
+    expect(late).not.toEqual([]);
+    await ok(post(c, 0, "/organization/remove-member", { memberIdOrEmail: "m0@example.com", organizationId: A.id }, W));
+    await c.alarms({ rounds: 3, all: true });
+    expect(mirror(c, 1, U.id)).toEqual([]);
+    // As from a sender that timed out and sent it again.
+    for (const x of late) await c.shards[1]!.dir.deliver(x.arg as unknown as Parameters<Directory["deliver"]>[0]);
+    expect(mirror(c, 1, U.id)).toEqual([]);
+    expect(await ok(get(c, 1, "/organization/list", U))).toEqual([]);
   });
 
   it("armed whatever the entry point: a request, an adapter write or transaction outside any request, a write served for another shard; each path's seed without its scope is caught", async () => {
