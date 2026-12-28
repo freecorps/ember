@@ -1428,3 +1428,35 @@ it("frames that wait for nothing but their turn are not counted: 600 at once run
   expect(await answer(c, "m599", MANY)).toMatchObject({ ok: true });
   expect(await wrote(shard)).toEqual(mids);
 }, 2 * MANY);
+
+it("600 frames of 2 KB behind one whose turn takes long wait, and are not counted: the socket stays open and all of them run", async () => {
+  const shard = newShard();
+  const c = await open(shard, session());
+  asked = [];
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await inside(shard, (i) => {
+    const x = i as unknown as { handleMessage(ws: WebSocket, data: string): Promise<void> };
+    const handle = x.handleMessage.bind(x);
+    x.handleMessage = async (ws, data) => {
+      if (data.includes('"first"')) await held;
+      return handle(ws, data);
+    };
+  });
+  let closed = 0;
+  void closing(c).then((code) => (closed = code));
+  add(c, "first");
+  const mids = Array.from({ length: 600 }, (_, i) => `m${i}`);
+  for (const m of mids) add(c, m, m.padEnd(2_000, "."));
+  // More than may wait behind a renewal, by their number (256) and by their size (1 MiB).
+  const waits = () => inside(shard, (i, st) => (i as unknown as { waiting: WeakMap<WebSocket, { frames: number; bytes: number }> }).waiting.get(st.getWebSockets()[0]!));
+  await until(async () => closed > 0 || (await waits())?.frames === 600, "600 waiting", MANY);
+  expect(closed).toBe(0);
+  expect((await waits())!.bytes).toBeGreaterThan(1024 * 1024);
+  expect(await wrote(shard)).toEqual([]);
+  release();
+  expect(await answer(c, "m599", MANY)).toMatchObject({ ok: true });
+  expect((await wrote(shard)).map((b) => String(b).replace(/\.+$/, ""))).toEqual(["first", ...mids]);
+  // No check of a token: they waited for their turn and nothing else.
+  expect(asked).toEqual([]);
+}, 2 * MANY);
