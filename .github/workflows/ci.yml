@@ -43,6 +43,10 @@ env:
   # At night the runtime's tests keep their databases on the runner's disk, two files at a time: a slow disk shows faults that memory
   # hides (packages/runtime/vitest.config.ts).
   EMBER_TESTS_ON_DISK: ${{ github.workflow == 'nightly' && '1' || '' }}
+  # A git download that stands still for 30 seconds fails, and actions/checkout tries it again (three times): without this it
+  # waits in silence until the job's time is up.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "30"
 
 jobs:
   # Sparse checkout + plain Node (~3s): skips unaffected jobs on PRs, fails open on main / releases / root changes.
