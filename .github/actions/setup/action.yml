@@ -27,7 +27,7 @@ runs:
     - name: Save Bun install cache
       if: >-
         inputs.save-bun-cache == 'true' &&
-        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
         steps.bun-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
