@@ -734,6 +734,51 @@ describe("whose a value is, before the client knows it", () => {
     nothingOfHers(await next(null));
   });
 
+  it("one person in two orgs, and a query that let them in later in the second: its value is not taken for the first one's at the next start", async () => {
+    const org = (name: string) => jwt("ana", { org: name });
+    let open = false;
+    const srv = new FakeEmberServer({
+      ident: true,
+      verify: (t) => ({ subject: `ana in ${JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()).org}` }),
+      mutations: { "t:bump": (db) => void db.insert("t", {}) },
+      queries: {
+        "messages:list": (db, _args, ctx) => {
+          db.all("t");
+          if (ctx.identity!.subject === "ana in two" && !open) throw new FakeFunctionError("forbidden", "not yet");
+          // (Many rows that are the same, so that a change comes as a `patch`.)
+          return [row(1, ctx.identity!.subject), ...[2, 3, 4, 5, 6].map((i) => row(i, "the same"))];
+        },
+      },
+    });
+    for (const registered of [offlineQueries, {}]) {
+      open = false;
+      const b = backend("sqlite");
+      cleanups.push(b.cleanup);
+      const make = () => b.make({ schema, queries: registered });
+      let token = org("one");
+      const c = client(srv, make(), null, true, { auth: async () => token });
+      const shown: string[] = [];
+      const firstRow = (s: QuerySnapshot) => (s.status === "success" ? (s.value as any[])[0].body : s.status);
+      c.subscribe(LIST, A, {}, (s) => shown.push(firstRow(s)));
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("ana in one"));
+      token = org("two");
+      await (c as any).reauthAll();
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("error"));
+      open = true;
+      srv.mutateDirect(SHARD, "t:bump", {});
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("ana in two"));
+      await finish(c);
+      // The next page is opened in the first org.
+      const next = client(srv, make(), null, true, { auth: async () => org("one") });
+      const online: string[] = [];
+      next.subscribe(LIST, A, {}, (s) => s.status === "success" && s.source === undefined && online.push(firstRow(s)));
+      await vi.waitFor(() => expect(online.length).toBeGreaterThan(0));
+      await sleep(5);
+      expect([...new Set(online)]).toEqual(["ana in one"]);
+      await finish(next);
+    }
+  });
+
   it("a token that does not say who it is, before the storage was read: nothing runs as the user in it, and it is told", async () => {
     const { srv, make } = setup();
     const before = make();

@@ -1,22 +1,33 @@
-// Random walks of an app over one storage: people sign in and out, late or never, the page was rendered on the server for
-// one of them, queries are refused and allowed, sockets drop, tabs close. Each value says whom the server sent it to: it is
-// stored as that one's, or not at all, and nobody else is shown it, also not at the next start without a network.
+// Random walks of an app: people sign in and out, late or never, the source changes its mind, one person has two orgs, the
+// page was rendered on the server or came over HTTP first, queries are refused and allowed, fail in the shard and recover,
+// tokens expire, sockets drop, tabs close. Each value says whom the server computed it for, and that is held against
+// everything that comes of it, at every step: what is on the screen, and as whose it is stored, with which tag.
 import { describe, expect, it } from "vitest";
-import { EmberClient, unsafeRef, type QuerySnapshot, type QueryUpdate } from "@freecorps/ember-client";
+import { EmberClient, memorySnapshotCache, unsafeRef, type QuerySnapshot, type QueryUpdate } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { offlineQueries, schema } from "./app.ts";
 import { backend } from "./backends.ts";
 
-const SEEDS = 150;
+// (More of them, or others: WALKS=4000 FROM=1 bunx vitest run test/client-walk.test.ts)
+const WALKS = Number(process.env.WALKS ?? 40);
+const FROM = Number(process.env.FROM ?? 1);
 const SHARD = "s";
-const jwt = (sub: string) => `x.${Buffer.from(JSON.stringify({ sub, exp: 4_000_000_000 })).toString("base64url")}.y`;
-/** (`opaque-…`: a token that does not say who it is.) */
-const subjectOf = (t: string) => (t.startsWith("x.") ? (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub : t);
-const tokenOf = (who: string | null) => (who === null || who.startsWith("opaque") ? who : jwt(who));
+/** `ana one` and `ana two` are ana in two orgs; `opaque-…` has a token that does not say who it is; null is signed out. */
+type Who = string | null;
+type Kind = "no option" | "snapshotCache" | "offline store";
+const isOpaque = (who: Who): boolean => !!who?.startsWith("opaque");
+const personOf = (who: Who): Who => (who === null || isOpaque(who) ? who : who.split(" ")[0]!);
+const jwt = (who: string) => `x.${Buffer.from(JSON.stringify({ sub: personOf(who), org: who.split(" ")[1], exp: 4_000_000_000 })).toString("base64url")}.y`;
+const tokenOf = (who: Who) => (who === null || isOpaque(who) ? who : jwt(who));
+const whoOf = (token: string): string => {
+  if (!token.startsWith("x.")) return token;
+  const { sub, org } = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as { sub: string; org?: string };
+  return org ? `${sub} ${org}` : sub;
+};
 const id = (i: number) => `messages_01HZY3Q8W5ABCDEFGHJKMNPQ${String(i).padStart(2, "0")}`;
 const QUERIES: Array<[string, Record<string, unknown>]> = [["list", { channel: "a" }], ["latest", { channel: "a", n: 3 }], ["count", {}]];
 const texts = (v: unknown): string[] => (typeof v === "string" ? (v.startsWith("to ") ? [v] : []) : v && typeof v === "object" ? Object.values(v).flatMap(texts) : []);
-const whose = (t: string): string | null => JSON.parse(t.slice(3, t.lastIndexOf(" "))) as string | null;
+const whose = (t: string): Who => JSON.parse(t.slice(3, t.lastIndexOf(" "))) as Who;
 const turn = () => new Promise<void>((r) => setImmediate(r));
 const dice = (seed: number) => {
   let s = seed * 2_654_435_761;
@@ -25,52 +36,129 @@ const dice = (seed: number) => {
     return (s >>> 8) % n;
   };
 };
+/** What the walk needs of the insides: when it all came to rest, and whom the client takes the present one for. */
+type Inside = { token: string | null; tokenKnown: boolean; authFetcher?: unknown; reauthAll(): Promise<void>; fetchToken(): Promise<string | null>; localQueryIdentity(): { subject: string } | null | undefined };
+const inside = (c: EmberClient) => c as unknown as Inside;
+type Sub = { qid: unknown; error: { code: string; message: string } | null; json: string };
+type Socket = { subs: Map<string, Sub> };
+type Shard = { publish(shard: unknown, ...a: unknown[]): void; evaluate(shard: unknown, ws: Socket, sub: Sub): boolean; sendSnap(shard: unknown, ws: Socket, sub: Sub): void; send(ws: Socket, m: object): void };
 
-async function walk(seed: number, people: Array<string | null>) {
-  const d = dice(seed);
-  const pick = <T>(a: readonly T[]): T => a[d(a.length)]!;
-  const wrong: string[] = [];
-  const seen = { stored: 0, late: 0, rendered: 0, refused: 0 };
-  let n = 0;
-  const refused = new Set<string>();
+function server(refused: Set<string>, openDelayMs: number) {
   const srv = new FakeEmberServer({
     ident: true,
-    verify: (t) => ({ subject: subjectOf(t) }),
-    mutations: { "t:bump": (db) => void db.insert("t", {}) },
+    openDelayMs,
+    verify: (t) => ({ subject: whoOf(t) }),
+    mutations: { "t:bump": (db, { table }: { table: string }) => void db.insert(table, {}) },
     queries: Object.fromEntries(
       QUERIES.map(([fn]) => [
         `messages:${fn}`,
         (db: { all(t: string): unknown[] }, _args: unknown, ctx: { identity: { subject: string } | null }) => {
-          db.all("t");
-          const who = ctx.identity?.subject ?? null;
-          if (refused.has(`${fn} ${who}`)) {
-            seen.refused++;
-            throw new FakeFunctionError("forbidden", "not now");
-          }
-          const text = () => `to ${JSON.stringify(who)} ${n++}`;
-          return fn === "count" ? text() : [1, 2].map((i) => ({ _id: id(i), _creationTime: i, channel: "a", body: text() }));
+          const text = `to ${JSON.stringify(ctx.identity?.subject ?? null)} ${db.all("t").length}.${db.all(fn).length}`;
+          if (refused.has(`${fn} ${ctx.identity?.subject ?? null}`)) throw new FakeFunctionError("forbidden", "not now");
+          return fn === "count" ? text : [1, 2].map((i) => ({ _id: id(i), _creationTime: i, channel: "a", body: text }));
         },
       ]),
     ),
   });
+  // A subscription that fails in the shard itself, as there (`shelve`, `warmDormant`): it is told so, and at the next write
+  // runs as whom the socket runs as, and is sent whole, by a `snap` that answers nothing.
+  const shard = srv as unknown as Shard;
+  const broke = { code: "Error", message: "broke" };
+  const publish = shard.publish.bind(srv);
+  shard.publish = (state, ...a) => {
+    for (const ws of srv.open(SHARD) as unknown as Socket[]) {
+      for (const sub of ws.subs.values()) if (sub.error === broke) shard.evaluate(state, ws, sub), shard.sendSnap(state, ws, sub);
+    }
+    publish(state, ...a);
+  };
+  const breaks = (n: number) => {
+    for (const ws of srv.open(SHARD) as unknown as Socket[]) {
+      const sub = [...ws.subs.values()][n];
+      if (!sub) continue;
+      Object.assign(sub, { error: broke, json: "\u0000broke" });
+      shard.send(ws, { t: "err", ...broke, qid: sub.qid });
+    }
+  };
+  return { srv, breaks };
+}
+
+/** The tag of each one's values. */
+async function tagsOf(people: readonly Who[]): Promise<Map<Who, string>> {
+  const { srv } = server(new Set(), 0);
+  const tags = new Map<Who, string>();
+  for (const who of people) {
+    const c = new EmberClient({ url: "https://ember.test", fetch: srv.fetch, defaultShard: SHARD, auth: async () => tokenOf(who) });
+    tags.set(who, (await c.fetchForHydration(unsafeRef<"query">("messages:count"), {})).ik);
+    c.close();
+  }
+  return tags;
+}
+
+async function walk(seed: number, people: readonly Who[], tags: Map<Who, string>, kind: Kind, http: boolean) {
+  const d = dice(seed);
+  const pick = <T>(a: readonly T[]): T => a[d(a.length)]!;
+  const wrong: string[] = [];
+  const trail: string[] = [];
+  const say = (what: string) => void wrong.push(`${what} (after ${trail.join(", ")})`);
+  const seen = { shown: 0, stored: 0, late: 0, rendered: 0, refused: 0, broken: 0, http: 0, rests: 0 };
+  const refused = new Set<string>();
+  const { srv, breaks } = server(refused, http ? d(3) : 0);
+  const bump = () => void srv.mutateDirect(SHARD, "t:bump", { table: pick(["t", "list", "latest", "count"]) });
   const { make, cleanup } = backend("memory");
-  const open = (online: boolean, storage: boolean, auth?: () => Promise<string | null>) => {
-    const s = storage ? make({ schema, queries: offlineQueries }) : undefined;
-    if (s) {
-      const applyPatch = s.applyPatch.bind(s);
-      s.applyPatch = (u: QueryUpdate) => {
-        for (const t of texts(u.value)) {
-          seen.stored++;
-          const who = whose(t);
-          if (u.ownerUnknown ? !who?.startsWith("opaque") : (u.identity?.subject ?? null) !== who) wrong.push(`${u.fn} stored for ${u.ownerUnknown ? "?" : JSON.stringify(u.identity)}: ${t}`);
-        }
+  const queries = d(4) ? offlineQueries : {};
+  /** A value is stored: as whose, and with which tag. */
+  const stored = (where: string, value: unknown, right: (who: Who) => boolean, as: string, ik: string | undefined) => {
+    for (const t of texts(value)) {
+      seen.stored++;
+      const who = whose(t);
+      if (!right(who)) say(`${where} stored for ${as}: ${t}`);
+      // ("-": nobody's, so nothing is resumed from it.)
+      if (ik !== undefined && ik !== "-" && ik !== tags.get(who)) say(`${where} stored with the tag of ${[...tags].find(([, tag]) => tag === ik)?.[0]}: ${t}`);
+    }
+  };
+  const cache = memorySnapshotCache();
+  const set = cache.set.bind(cache);
+  cache.set = (key, query, e) => {
+    stored(query, e.value, (who) => !isOpaque(who) && key === (who === null ? "anon" : `u\u0000\u0000${personOf(who)}`), JSON.stringify(key), e.ik);
+    return set(key, query, e);
+  };
+  let answers: Array<() => void> = [];
+  const letGo = () => void answers.splice(0).forEach((f) => f());
+  const slow = (async (url: string, init: RequestInit) => {
+    const res = await srv.fetch(url, init);
+    seen.http++;
+    if (d(3)) await new Promise<void>((r) => answers.push(r));
+    return res;
+  }) as typeof fetch;
+  let store: ReturnType<typeof make> | undefined;
+  /** What somebody whose token does not say who it is stored on the device. */
+  let left: "gone" | "theirs" | "going" = "gone";
+  const open = (online: boolean, app: boolean, auth?: () => Promise<string | null>) => {
+    store = app && kind === "offline store" ? make({ schema, queries }) : undefined;
+    if (store) {
+      const applyPatch = store.applyPatch.bind(store);
+      store.applyPatch = (u: QueryUpdate) => {
+        if (u.ownerUnknown) left = "theirs";
+        stored(u.fn, u.value, (who) => (u.ownerUnknown ? isOpaque(who) : !isOpaque(who) && (u.identity?.subject ?? null) === personOf(who)), u.ownerUnknown ? "?" : JSON.stringify(u.identity), u.ik);
         return applyPatch(u);
       };
     }
-    return new EmberClient({ url: "https://ember.test", WebSocket: srv.WebSocket, fetch: srv.fetch, connectivity: { isOnline: () => online, subscribe: () => () => {} }, defaultShard: SHARD, heartbeat: false, httpFirst: online && d(3) === 0, backoff: { baseMs: 1, maxMs: 2 }, onError: () => {}, ...(s ? { storage: s } : {}), ...(auth ? { auth } : {}) } as ConstructorParameters<typeof EmberClient>[0]);
+    return new EmberClient({
+      url: "https://ember.test",
+      WebSocket: srv.WebSocket,
+      fetch: app ? slow : srv.fetch,
+      connectivity: { isOnline: () => online, subscribe: () => () => {} },
+      defaultShard: SHARD,
+      heartbeat: false,
+      httpFirst: http && online,
+      backoff: { initialMs: 1, maxMs: 2 },
+      onError: () => {},
+      ...(store ? { storage: store } : app && kind === "snapshotCache" ? { snapshotCache: cache } : {}),
+      ...(auth ? { auth } : {}),
+    });
   };
   /** Who the source answers for, once it does. */
-  let source: { who: string | null; held: Array<() => void> | null } = { who: null, held: null };
+  let source: { who: Who; held: Array<() => void> | null } = { who: null, held: null };
   const fetcher = (s: typeof source) => async () => {
     if (s.held) await new Promise<void>((r) => s.held!.push(r));
     return tokenOf(s.who);
@@ -80,101 +168,201 @@ async function walk(seed: number, people: Array<string | null>) {
     source.held = null;
     for (const r of held ?? []) r();
   };
-  const as = (who: string | null) => {
+  const as = (who: Who) => {
     source = { who, held: d(2) ? [] : null };
     if (source.held) seen.late++;
     return fetcher(source);
   };
   let c!: EmberClient;
-  let offs: Array<() => void> = [];
-  const start = async () => {
-    const who = pick(people);
-    c = open(true, true, d(4) ? as(who) : undefined);
-    if (d(2) && (c as unknown as { authFetcher?: unknown }).authFetcher) {
-      // The page was rendered for who is signed in.
-      const server = open(true, false, async () => tokenOf(who));
-      for (const [fn, args] of QUERIES) {
-        const h = await server.fetchForHydration(unsafeRef<"query">(`messages:${fn}`), args).catch(() => null);
-        if (h && d(3)) c.hydrate(JSON.parse(JSON.stringify(h)) as typeof h), seen.rendered++;
-      }
-      server.close();
+  let me: Who | undefined;
+  /** Whom this page was rendered for, and whom the client first heard of: it takes that one for whom the page is of. */
+  let page: { of?: Who; first?: Who } = {};
+  let subs: Array<{ fn: string; off: () => void; last?: QuerySnapshot }> = [];
+  /** Who is signed in, as far as the client can know (undefined: no source of this page has said so far). */
+  const present = (): Who | undefined => {
+    const x = inside(c);
+    if (!x.authFetcher) me = null;
+    else if (x.tokenKnown) me = x.token === null ? null : whoOf(x.token);
+    if (me !== undefined && page.first === undefined) page.first = me;
+    if (isOpaque(me ?? null)) left = "theirs";
+    return me;
+  };
+  const look = (sub: (typeof subs)[number], rest = false) => {
+    const s = sub.last;
+    if (s?.status !== "success") return;
+    const now = present();
+    for (const t of texts(s.value)) {
+      seen.shown++;
+      const who = whose(t);
+      const right =
+        s.source !== undefined
+          ? // From the device: also before the source has answered, as the last one who was signed in.
+            isOpaque(who) ? who === now || left !== "gone" : who === null || personOf(who) === personOf(now ?? null) || personOf(who) === inside(c).localQueryIdentity()?.subject
+          : // The server's: until the shard has answered for who signs in, what a visitor sees stays, and what the same person
+            // got in another org.
+            rest ? who === now : who === null || now === undefined || personOf(who) === personOf(now) || (who === page.of && page.first !== page.of);
+      if (!right) say(`${sub.fn} on the screen of ${now}${rest ? ", at rest" : ""}, from ${s.source ?? "the server"}: ${t}`);
     }
   };
   const watch = () => {
     const [fn, args] = pick(QUERIES);
-    offs.push(c.subscribe(unsafeRef<"query">(`messages:${fn}`), args, {}, () => {}));
+    const sub: (typeof subs)[number] = { fn, off: () => {} };
+    subs.push(sub);
+    sub.off = c.subscribe(unsafeRef<"query">(`messages:${fn}`), args, {}, (s: QuerySnapshot) => {
+      sub.last = s;
+      look(sub);
+    });
+  };
+  const start = async () => {
+    const who = pick(people);
+    [me, page] = [undefined, {}];
+    c = open(true, true, d(4) ? as(who) : undefined);
+    if (d(2) && inside(c).authFetcher) {
+      // The page was rendered for who is signed in.
+      page.of = who;
+      const renderer = open(true, false, async () => tokenOf(who));
+      for (const [fn, args] of QUERIES) {
+        const h = await renderer.fetchForHydration(unsafeRef<"query">(`messages:${fn}`), args).catch(() => null);
+        if (h && d(3)) c.hydrate(JSON.parse(JSON.stringify(h)) as typeof h), seen.rendered++;
+      }
+      renderer.close();
+    }
   };
   const settle = async () => {
     for (let i = 0; i < 4; i++) await turn();
   };
+  /** Everything has arrived: what is on the screen is what the server has for who is signed in, and nothing else. */
+  const rest = async () => {
+    const came = ({ last }: (typeof subs)[number]) => last?.status === "error" || (last?.status === "success" && last.source === undefined);
+    for (const s of srv.open(SHARD)) s.releaseIncoming();
+    if (inside(c).authFetcher) {
+      answer();
+      await inside(c).reauthAll();
+    }
+    // (A subscription waits for its cache for up to 250 ms.)
+    for (let i = 0; i < 400; i++) {
+      letGo();
+      for (const s of srv.open(SHARD)) s.releaseIncoming();
+      await settle();
+      if (i > 2 && subs.every(came) && srv.open(SHARD).length) break;
+      if (i > 2) await new Promise((r) => setTimeout(r, 1));
+    }
+    bump();
+    await settle();
+    seen.rests++;
+    for (const sub of subs) {
+      if (!came(sub)) say(`${sub.fn} never came: ${sub.last?.status} ${sub.last?.source}`);
+      look(sub, true);
+    }
+  };
+  const close = async () => {
+    if (d(2)) await c.flushStorage();
+    c.close();
+    subs = [];
+    // What this page still waited for never comes: it is gone.
+    source = { who: null, held: null };
+    answers = [];
+    await settle();
+  };
+  /** What an app with such tokens must do once such a session has ended, but for `setAuth(undefined)` (contracts.md). */
+  const tidy = (did = false) => {
+    const now = present();
+    if (now !== undefined && !isOpaque(now) && left === "theirs") {
+      left = "going";
+      void (did ? store?.flush() : store?.clear())?.then(settle).then(() => left === "going" && (left = "gone"));
+    }
+  };
 
   await start();
   watch();
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 40; i++) {
     const what = d(100);
-    if (what < 22) watch();
-    else if (what < 28 && offs.length) offs.splice(d(offs.length), 1)[0]!();
-    else if (what < 45) srv.mutateDirect(SHARD, "t:bump");
-    else if (what < 58) {
+    if (what < 18) trail.push("watch"), watch();
+    else if (what < 23 && subs.length) trail.push("stop"), subs.splice(d(subs.length), 1)[0]!.off();
+    else if (what < 38) trail.push("write"), bump();
+    else if (what < 50) {
       const k = `${pick(QUERIES)[0]} ${pick(people)}`;
-      if (!refused.delete(k)) refused.add(k);
-      srv.mutateDirect(SHARD, "t:bump");
-    } else if (what < 68) c.setAuth(as(pick(people)));
-    else if (what < 74) c.setAuth(undefined);
-    else if (what < 80) {
+      if (!refused.delete(k)) refused.add(k), seen.refused++;
+      trail.push(`${refused.has(k) ? "refuse" : "allow"} ${k}`);
+      if (d(4)) bump();
+    } else if (what < 56) trail.push("break"), seen.broken++, breaks(d(3));
+    else if (what < 62) {
+      const who = pick(people);
+      trail.push(`setAuth(${who})`);
+      c.setAuth(as(who));
+    } else if (what < 65) trail.push("setAuth(undefined)"), c.setAuth(undefined), tidy(true);
+    else if (what < 76 && inside(c).authFetcher) {
       // The same source answers for somebody else.
       source.who = pick(people);
-      void (c as unknown as { reauthAll(): Promise<void> }).reauthAll().catch(() => {});
-    } else if (what < 86) answer();
-    else if (what < 90) for (const s of srv.open(SHARD)) d(2) ? s.holdIncoming() : s.releaseIncoming();
-    else if (what < 94) for (const s of srv.open(SHARD)) s.drop();
-    else if (what < 97) {
-      if (d(2)) await c.flushStorage();
-      c.close();
-      offs = [];
-      await settle();
-      await start();
-    }
+      trail.push(`source says ${source.who}`);
+      void inside(c).reauthAll();
+    } else if (what < 82) trail.push("source answers"), answer();
+    else if (what < 85) trail.push("http answers"), letGo();
+    else if (what < 89) trail.push("network"), srv.open(SHARD).forEach((s) => (d(2) ? s.holdIncoming() : s.releaseIncoming()));
+    else if (what < 92) trail.push("drop"), srv.open(SHARD).forEach((s) => s.drop());
+    else if (what < 95) trail.push("expire"), srv.expireAuth(SHARD, d(2) === 0);
+    else if (what < 97) trail.push("rest"), await rest();
+    else trail.push("reload"), await close(), await start();
     if (d(5) < 3) await turn();
     if (d(5) === 0) await settle();
+    if (http && d(6) === 0) await new Promise((r) => setTimeout(r, 1));
+    tidy();
+    for (const sub of subs) look(sub);
+    if (wrong.length) break;
   }
-  if (d(2)) answer();
-  for (const s of srv.open(SHARD)) s.releaseIncoming();
-  await settle();
-  await c.flushStorage();
-  c.close();
-  await settle();
-  // The next start, without a network, as each of them.
-  const readers: Array<string | null> = ["ana", "bob", null];
-  for (const me of readers.slice(d(3))) {
-    const r = open(false, true, me === null ? undefined : async () => tokenOf(me));
-    if (me === null) r.setAuth(undefined);
-    else await (r as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
-    for (const [fn, args] of QUERIES) r.subscribe(unsafeRef<"query">(`messages:${fn}`), args, {}, (s: QuerySnapshot) => void texts(s.value).forEach((t) => whose(t) !== null && whose(t) !== me && wrong.push(`${fn} shown to ${me} at the next start: ${t}`)));
-    await r.ready();
-    await settle();
-    await r.flushStorage();
-    r.close();
-    await settle();
+  if (!wrong.length) trail.push("rest at the end"), await rest();
+  await close();
+  // The next start as each of them: without a network, and with one.
+  for (const who of [...people].slice(d(people.length))) {
+    for (const online of [false, true]) {
+      if (wrong.length) break;
+      trail.push(`next start as ${who}${online ? "" : ", no network"}`);
+      [me, page] = [undefined, {}];
+      source = { who, held: null };
+      c = open(online, true, who === null && d(2) ? undefined : fetcher(source));
+      if (!inside(c).authFetcher) c.setAuth(undefined), tidy(true);
+      else await inside(c).fetchToken(), tidy();
+      for (const [fn] of QUERIES) {
+        const sub: (typeof subs)[number] = { fn, off: () => {} };
+        subs.push(sub);
+        sub.off = c.subscribe(unsafeRef<"query">(`messages:${fn}`), QUERIES.find(([q]) => q === fn)![1], {}, (s: QuerySnapshot) => {
+          sub.last = s;
+          look(sub);
+        });
+      }
+      await c.ready();
+      if (online) await rest();
+      else await settle();
+      await close();
+    }
   }
   cleanup();
   return { wrong, seen };
 }
 
-describe("whatever the order: a value is stored as whose it is, or not at all", () => {
-  it.each<[string, Array<string | null>]>([
-    ["people whose tokens say who they are", ["ana", "bob", null]],
-    ["and some whose tokens do not", ["ana", "opaque-carl", null]],
-  ])("%s", { timeout: 60_000 }, async (_, people) => {
-    const wrong: string[] = [];
-    const all = { stored: 0, late: 0, rendered: 0, refused: 0 };
-    for (let seed = 1; seed <= SEEDS; seed++) {
-      const w = await walk(seed, people);
-      if (w.wrong.length) wrong.push(`seed ${seed}: ${w.wrong[0]}`);
-      for (const k of Object.keys(all) as Array<keyof typeof all>) all[k] += w.seen[k];
-    }
-    expect(wrong).toEqual([]);
-    // A lot was stored, late tokens, rendered pages and refusals came, or this shows nothing.
-    expect(Object.entries(all).filter(([, times]) => times < SEEDS / 2)).toEqual([]);
-  });
+describe("whatever the order: a value is shown and stored as whose it is, or not at all", () => {
+  const PEOPLE: Array<[string, Who[]]> = [
+    ["people whose tokens say who they are", ["ana one", "ana two", "bob", null]],
+    ["and some whose tokens do not", ["ana one", "opaque-carl", null]],
+  ];
+  const KINDS: Kind[] = ["no option", "snapshotCache", "offline store"];
+  it.each(PEOPLE.flatMap(([name, people]) => KINDS.flatMap((kind) => [false, true].map((http) => [name, kind, http ? "HTTP first" : "socket only", people, http] as const))))(
+    "%s: %s, %s",
+    { timeout: 60_000 + WALKS * 200 },
+    async (_name, kind, _http, people, http) => {
+      const tags = await tagsOf(people);
+      const wrong: string[] = [];
+      const all: Record<string, number> = {};
+      for (let seed = FROM; seed < FROM + WALKS; seed++) {
+        const w = await walk(seed, people, tags, kind, http);
+        if (w.wrong.length) wrong.push(`seed ${seed}: ${w.wrong[0]}`);
+        for (const [k, n] of Object.entries(w.seen)) all[k] = (all[k] ?? 0) + n;
+      }
+      if (process.env.WALKS) console.log(`${wrong.length} of ${WALKS} wrong | ${_name} | ${kind} | ${_http} | ${JSON.stringify(all)}${wrong.slice(0, 4).map((w) => `\n   ${w}`).join("")}`);
+      expect(wrong).toEqual([]);
+      // All of it came often, or this shows nothing.
+      const none = [...(kind === "no option" ? ["stored"] : []), ...(http ? [] : ["http"])];
+      expect(Object.entries(all).filter(([k, times]) => !none.includes(k) && times < WALKS / 2)).toEqual([]);
+    },
+  );
 });
