@@ -35,6 +35,7 @@ import { createAppSync, type AppSyncShard, type SyncRead } from "../../src/shard
 import { QUEUE_DDL } from "../../src/shards/queues.ts";
 import { refsDDL } from "../../src/shards/refs.ts";
 import { INBOX_DDL, inboxApplied, inboxDueUsers, inboxFailed, inboxNextAt, inboxPick, inboxReconciled, inboxRecord, type InboxDelivery, type InboxRow } from "../../../runtime/src/auth-inbox.ts";
+import { contents, noted, walkOrders, type Known, type OrderRun } from "../order-walk.ts";
 import { drainTargets, outboxDDL, recordSync, SYNC_OUT_DDL } from "../../../runtime/src/auth-sync-out.ts";
 
 export const N = 2;
@@ -98,7 +99,9 @@ export function open(seed: Seed, ddl: readonly string[]) {
       throw e;
     }
   };
-  const peek = (q: string, ...p: unknown[]) => db.prepare(q).all(...(p as SQLInputValue[])) as Record<string, unknown>[];
+  const own = new Map<string, StatementSync>();
+  /** The walk's own reads: a seed never rewrites them. */
+  const peek = (q: string, ...p: unknown[]) => (own.get(q) ?? own.set(q, db.prepare(q)).get(q)!).all(...(p as SQLInputValue[])) as Record<string, unknown>[];
   const tables = peek(`SELECT "name" FROM sqlite_master WHERE type = 'table' AND "name" NOT LIKE 'sqlite_%' AND "name" <> '_ember_auth_ref_v'`).map((r) => String(r.name));
   const has = (name: string) => peek(`SELECT 1 FROM sqlite_master WHERE "name" = ?`, name).length > 0;
   const counter = has("_ember_auth_ref_v");
@@ -109,7 +112,10 @@ export function open(seed: Seed, ddl: readonly string[]) {
     if (sequence) db.exec(`DELETE FROM sqlite_sequence`);
     if (counter) db.exec(`UPDATE "_ember_auth_ref_v" SET "v" = 0`);
   };
-  return { db, sql: { exec }, driver: { exec } as unknown as Pick<SqlDriver, "exec">, tx, peek, reset };
+  const all = [...tables, ...(sequence ? ["sqlite_sequence"] : []), ...(counter ? ["_ember_auth_ref_v"] : [])];
+  /** All it holds, for the walk's states; the only real times in it are the triggers' (`born` or later). */
+  const dump = (born: number) => contents((t) => peek(`SELECT * FROM "${t}"`), all, { from: born - 1 });
+  return { db, sql: { exec }, driver: { exec } as unknown as Pick<SqlDriver, "exec">, tx, peek, reset, dump };
 }
 
 /** U's writes on its home: a profile update (`name`), a move to `app:y` (`team`, the per-user `shard` function), its delete. */
@@ -147,6 +153,7 @@ export async function world(seed: Seed, o: WalkOptions) {
   const U = userId(o.home, "u");
   const V = userId(1 - o.home, "v");
   if (shardOf(U, N) !== o.home || shardOf(V, N) !== 1 - o.home) throw new Error("the walk's ids are not homed as meant");
+  const born = Date.now();
   let now = T0;
   let lostLeft = o.lost ?? 0;
   let throwsLeft = 0;
@@ -156,9 +163,9 @@ export async function world(seed: Seed, o: WalkOptions) {
 
   const shards: AppSyncShard[] = [0, 1].map((k) => createAppSync({ sql: auth[k]!.sql, specs: SPECS, hidden: () => new Set(), self: k, n: N }));
   /** The seeded read: the row, a yield, then `uver` (any write may commit between). */
-  const splitRead = async (k: number, id: string, pause: () => Promise<void>): Promise<SyncRead> => {
+  const splitRead = async (k: number, id: string, pause: (held: unknown) => Promise<void>): Promise<SyncRead> => {
     const row = auth[k]!.peek(`SELECT ${FIELDS.map((f) => `"${f}"`).join(", ")} FROM "user" WHERE "id" = ?`, id)[0];
-    await pause();
+    await pause(row);
     const m = auth[k]!.peek(`SELECT "uver" FROM "_ember_auth_user_meta" WHERE "userId" = ?`, id)[0];
     const uver = m ? Number(m.uver) : null;
     return row ? { user: { ...row } as Record<string, unknown> & { id: string }, uver: uver ?? 0 } : { deleted: true, uver };
@@ -185,16 +192,17 @@ export async function world(seed: Seed, o: WalkOptions) {
   const plain = (u: Record<string, unknown>) => u as Record<string, unknown> & { id: string };
   const target = (u: Record<string, unknown>) => `app:${String(u.team)}`;
   /** The hook (or its seeded split read): the outbox row in one transaction, as `onUserChange` writes it. */
-  const hook = async (k: number, id: string, event: "create" | "update" | "delete", old: Record<string, unknown>, label: string, pause: () => Promise<void>) => {
+  const hook = async (k: number, id: string, event: "create" | "update" | "delete", old: Record<string, unknown>, label: string, pause: (held: unknown) => Promise<void>) => {
     const pending = seed.splitRead ? await splitRead(k, id, pause) : null;
     const s: AppSyncShard = pending ? { ...shards[k]!, read: () => pending } : shards[k]!;
     const sent = auth[k]!.tx(() => recordSync(auth[k]!.sql, s, { id, event, old, key: `${label}:${id}`, fn: FN, now, plain, target }));
     if (sent) noteSent(k);
   };
 
-  // ---- processes: each step is a waiter, resumed by its event (with the choice for `!`).
-  const waiting = new Map<string, (choice: string) => void>();
-  const wait = (label: string) => new Promise<string>((r) => waiting.set(label, r));
+  // ---- processes: each step is a waiter, resumed by its event (with the choice for `!`). `held`: what its process read
+  // or was given before the step and may still use after it (part of the run's state).
+  const waiting = new Map<string, { resume: (choice: string) => void; held: unknown }>();
+  const wait = (label: string, held: unknown = null) => new Promise<string>((resume) => waiting.set(label, { resume, held }));
   const errors: string[] = [];
   const spawn = (body: () => Promise<void>) => void body().catch((e: unknown) => errors.push(e instanceof Error ? e.stack ?? e.message : String(e)));
 
@@ -207,8 +215,8 @@ export async function world(seed: Seed, o: WalkOptions) {
       if (w === "delete") write(o.home, U, `DELETE FROM "user" WHERE "id" = ?`, U);
       else write(o.home, U, `UPDATE "user" SET "${w}" = ? WHERE "id" = ?`, w === "team" ? "y" : `U${n}`, U);
       spawn(async () => {
-        await wait(`U:h${n}`);
-        await hook(o.home, U, w === "delete" ? "delete" : "update", { ...old }, `u${n}`, () => wait(`U:h${n}'`).then(() => undefined));
+        await wait(`U:h${n}`, old);
+        await hook(o.home, U, w === "delete" ? "delete" : "update", { ...old }, `u${n}`, (row) => wait(`U:h${n}'`, [old, row]).then(() => undefined));
       });
     }
   });
@@ -218,8 +226,8 @@ export async function world(seed: Seed, o: WalkOptions) {
       const old = auth[1 - o.home]!.peek(`SELECT * FROM "user" WHERE "id" = ?`, V)[0]!;
       write(1 - o.home, V, `UPDATE "user" SET "name" = 'V1' WHERE "id" = ?`, V);
       spawn(async () => {
-        await wait("V:h");
-        await hook(1 - o.home, V, "update", old, "v1", () => wait("V:h'").then(() => undefined));
+        await wait("V:h", old);
+        await hook(1 - o.home, V, "update", old, "v1", (row) => wait("V:h'", [old, row]).then(() => undefined));
       });
     });
   }
@@ -256,15 +264,18 @@ export async function world(seed: Seed, o: WalkOptions) {
   const applying = new Set<string>();
   const applyPass = async (t: string, yielding: () => void) => {
     const a = apps[t]!;
-    for (const id of inboxDueUsers(a.driver, now, 100)) {
-      let p = a.tx(() => inboxPick(a.driver, id, now));
+    const given: unknown[] = [];
+    const driver = noted(a.driver, given);
+    for (const id of inboxDueUsers(driver, now, 100)) {
+      let p = a.tx(() => inboxPick(driver, id, now));
       if (p?.late) {
         const row = p.row;
         const answer = shards[shardOf(id, N)]!.read(id);
         yielding();
-        await wait(`reconcile ${t}`);
+        given.push(answer);
+        await wait(`reconcile ${t}`, given);
         counts.reconciled++;
-        p = a.tx(() => (inboxReconciled(a.driver, row, answer, now), inboxPick(a.driver, id, now)));
+        p = a.tx(() => (inboxReconciled(driver, row, answer, now), inboxPick(driver, id, now)));
       }
       if (p && !p.late) applyRow(t, p.row);
     }
@@ -272,7 +283,6 @@ export async function world(seed: Seed, o: WalkOptions) {
 
   // ---- the sending side: one pass of `drainTargets`, each target's delivery a step.
   const sending = new Set<number>();
-  const nextAt: Array<number | null> = [null, null];
   const record = (t: string, source: number, rows: InboxDelivery[]) => {
     const a = apps[t]!;
     if (seed.splitRecord) {
@@ -289,18 +299,21 @@ export async function world(seed: Seed, o: WalkOptions) {
     sending.add(k);
     const due = headsDue(k);
     const sent: string[] = [];
+    // All the pass reads (rows, clock, answers), in order: whatever it holds while a delivery waits comes from these.
+    const given: unknown[] = [];
     spawn(async () => {
-      nextAt[k] = await drainTargets({
-        sql: auth[k]!.sql,
+      await drainTargets({
+        sql: noted(auth[k]!.sql, given),
         tx: (f) => auth[k]!.tx(f),
-        now: () => now,
+        now: () => (given.push(now), now),
         batch: 10,
         delay: () => DELAY,
         warnAfter: 1_000,
         send: async (t, rows) => {
           sent.push(t);
-          const choice = await wait(`A${k}→${t}`);
+          const choice = await wait(`A${k}→${t}`, given);
           const mark = record(t, k, rows);
+          given.push([t, choice, mark]);
           counts.delivered++;
           if (choice === "!") {
             counts.lostAcks++;
@@ -355,6 +368,7 @@ export async function world(seed: Seed, o: WalkOptions) {
   };
   const sorted = (r: Record<string, unknown>) => Object.fromEntries(Object.entries(r).sort(([a], [b]) => (a < b ? -1 : 1)));
 
+  const byKey = <V>(m: ReadonlyMap<string, V>) => [...m].sort(([a], [b]) => (a < b ? -1 : 1));
   const pendingRows = (t: string) => apps[t]!.peek(`SELECT 1 FROM "_ember_auth_inbox" WHERE "next_at" <= ? LIMIT 1`, now).length > 0;
   return {
     U,
@@ -372,6 +386,19 @@ export async function world(seed: Seed, o: WalkOptions) {
       for (const t of [X, Y]) if (!applying.has(t) && pendingRows(t)) out.push(`apply ${t}`);
       if (o.late && !jumped) out.push("jump");
       return out;
+    },
+    /**
+     * All that a later step or check reads: every database, the clock, what the options still allow, where each process
+     * waits and what it holds, and what the checks remember.
+     */
+    state(): string | null {
+      if (violations.length) return null;
+      return JSON.stringify([
+        [...auth, ...Object.values(apps)].map((d) => d.dump(born)),
+        [now, lostLeft, throwsLeft, jumped, [...sending].sort(), [...applying].sort()],
+        byKey(waiting).map(([label, w]) => [label, w.held]),
+        [byKey(lastUver), byKey(lastSent).map(([t, m]) => [t, byKey(m)]), byKey(history).map(([id, m]) => [id, [...m]])],
+      ]);
     },
     async run(event: string): Promise<void> {
       if (event.startsWith("send A")) {
@@ -403,11 +430,11 @@ export async function world(seed: Seed, o: WalkOptions) {
       } else {
         const lost = event.endsWith("!");
         const label = lost ? event.slice(0, -1) : event;
-        const resume = waiting.get(label);
-        if (!resume) throw new Error(`${event} is not enabled`);
+        const waiter = waiting.get(label);
+        if (!waiter) throw new Error(`${event} is not enabled`);
         if (lost) lostLeft--;
         waiting.delete(label);
-        resume(lost ? "!" : "");
+        waiter.resume(lost ? "!" : "");
         await settle();
       }
       check(event);
@@ -448,43 +475,38 @@ export async function world(seed: Seed, o: WalkOptions) {
 
 export type Outcome = { order: string[]; violations: string[] };
 
-class Found extends Error {}
+/** The states met, per walk (its seed and its options): the tests of one walk's parts share them. */
+const known = new Map<string, Known>();
 
-/** Every complete order from `from`, depth first (each branch but the last replays its prefix in a fresh world). */
-export async function explore(seed: Seed, opts: WalkOptions, o: { from?: readonly string[]; first?: boolean; max?: number } = {}): Promise<{ orders: number; failing: Outcome[]; counts: Record<string, number> }> {
-  let orders = 0;
-  const failing: Outcome[] = [];
-  const totals: Record<string, number> = { applied: 0, failed: 0, reconciled: 0, delivered: 0, lostAcks: 0 };
-  const replay = async (prefix: readonly string[]) => {
-    const w = await world(seed, opts);
-    for (const e of prefix) await w.run(e);
-    return w;
-  };
-  const walk = async (prefix: string[], w: Awaited<ReturnType<typeof world>>): Promise<void> => {
-    const next = w.enabled();
-    if (!next.length) {
-      orders++;
-      if (o.max !== undefined && orders > o.max) throw new Found();
+/** Opens the runs of one walk, for `order-walk.ts`. */
+export const runs = (seed: Seed, opts: WalkOptions) => async (): Promise<OrderRun<Outcome>> => {
+  const w = await world(seed, opts);
+  return {
+    enabled: () => w.enabled(),
+    run: (step) => w.run(step),
+    state: () => w.state(),
+    tally: () => w.counts,
+    release: () => w.release(),
+    async end(order) {
       const violations = await w.finish();
-      for (const [k, v] of Object.entries(w.counts)) totals[k] = (totals[k] ?? 0) + v;
-      w.release();
-      if (violations.length) {
-        failing.push({ order: prefix, violations });
-        if (o.first) throw new Found();
-      }
-      return;
-    }
-    for (const [i, e] of next.entries()) {
-      const run = i === next.length - 1 ? w : await replay(prefix);
-      await run.run(e);
-      await walk([...prefix, e], run);
-    }
+      return violations.length ? { order, violations } : null;
+    },
   };
-  const from = [...(o.from ?? [])];
-  await walk(from, await replay(from)).catch((e: unknown) => {
-    if (!(e instanceof Found)) throw e;
+};
+
+/**
+ * Every complete order from `from`, depth first (`order-walk.ts`), and the sum of their runs' `counts`. `merge: false`
+ * walks each order in full.
+ */
+export async function explore(seed: Seed, opts: WalkOptions, o: { from?: readonly string[]; first?: boolean; merge?: boolean } = {}): Promise<{ orders: number; failing: Outcome[]; counts: Record<string, number> }> {
+  const walk = JSON.stringify([keyOf(seed), opts]);
+  const { orders, failing, tally } = await walkOrders({
+    open: runs(seed, opts),
+    from: o.from,
+    first: o.first,
+    known: o.merge === false ? null : (known.get(walk) ?? known.set(walk, new Map()).get(walk)!),
   });
-  return { orders, failing, counts: totals };
+  return { orders, failing, counts: tally };
 }
 
 /** One order, then the first enabled step while any is. */

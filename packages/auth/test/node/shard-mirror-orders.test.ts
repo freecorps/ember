@@ -27,6 +27,7 @@ import { describe, expect, it } from "vitest";
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { tag } from "../../src/routing.ts";
 import { createMirror, mirrorDDL } from "../../src/shards/mirror.ts";
+import { contents, noted, sameFutures, walkOrders, type Known, type OrderRun } from "../order-walk.ts";
 import { drainQueues, QUEUE_DDL, receive, type QueuedMsg, type QueueMsg } from "../../src/shards/queues.ts";
 import { refsDDL } from "../../src/shards/refs.ts";
 import { tableSpecs } from "../../src/ddl.ts";
@@ -53,6 +54,7 @@ const T1 = "2026-01-02T00:00:00.000Z";
 
 /** A rewrite of the statements a shard runs (its DDL included), for the seeds. */
 type Seed = (q: string) => string;
+const none: Seed = (q) => q;
 
 function shard(self: number, seed: Seed) {
   const db = new DatabaseSync(":memory:");
@@ -86,7 +88,9 @@ function shard(self: number, seed: Seed) {
     for (const t of [...tables, "sqlite_sequence"]) prepare(`DELETE FROM "${t}"`).run();
     prepare(`INSERT OR IGNORE INTO "_ember_auth_ref_v" ("k", "v") VALUES (0, 0)`).run();
   };
-  return { sql, tx, peek, reset, mirror: createMirror({ sql, options: OPTIONS }) };
+  /** All it holds, for the walk's states: the real times in it are the triggers' (`born` or later). */
+  const dump = (born: number) => contents((t) => peek(`SELECT * FROM "${t}"`), [...tables, "sqlite_sequence"], { from: born - 1 });
+  return { sql, tx, peek, reset, dump, mirror: createMirror({ sql, options: OPTIONS }) };
 }
 type Shard = ReturnType<typeof shard>;
 
@@ -133,6 +137,8 @@ interface Sender {
   gate: { resolve: (ack: number) => void; reject: (e: Error) => void } | null;
   ack: number;
   run: Promise<unknown> | null;
+  /** All its `drainQueues` read (rows, clock): what it holds while it waits. */
+  given: unknown[];
 }
 
 interface World {
@@ -143,6 +149,10 @@ interface World {
   /** O's state after each write, by the last sequence number it queued for H (and its JSON, for the checks). */
   snaps: Map<number, { state: ReturnType<typeof projection>; json: string }>;
   now: () => number;
+  /** The virtual clock's last answer. */
+  time: number;
+  /** The real clock as the run began (the triggers read it). */
+  born: number;
   /** The flush applies its batch at H directly, outside the queue's mark (the separate-channel seed). */
   separate: boolean;
   /** The latest of O's states H's mirror has been (by its last sequence number): it never goes back. */
@@ -157,8 +167,7 @@ async function world(seed: Seed, separate: boolean): Promise<World> {
   const [o, h] = pair;
   o.reset();
   h.reset();
-  let t = 0;
-  const w: World = { o, h, writes: 0, senders: { F: idle(), A: idle() }, snaps: new Map(), now: () => (t += 600_000), separate, seen: 0 };
+  const w: World = { o, h, writes: 0, senders: { F: idle(), A: idle() }, snaps: new Map(), now: () => (w.time += 600_000), time: 0, born: Date.now(), separate, seen: 0 };
   // H holds both users; O holds the org, its team, and the copies naming the users' home (§6.2).
   for (const u of [U, V]) {
     h.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, ?, ?, 0, ?, ?)`, u, u.slice(-1), `${u.slice(-1)}@example.com`, T0, T0);
@@ -177,7 +186,7 @@ function snap(w: World, seq: number) {
   w.snaps.set(seq, { state, json: JSON.stringify(state) });
 }
 function idle(): Sender {
-  return { phase: "idle", batch: null, gate: null, ack: 0, run: null };
+  return { phase: "idle", batch: null, gate: null, ack: 0, run: null, given: [] };
 }
 const markOf = (h: Shard) => Number(h.peek(`SELECT "seq" FROM "_ember_auth_queue_in" WHERE "source" = ?`, O)[0]?.seq ?? 0);
 const queuedFor = (o: Shard) => o.peek(`SELECT COUNT(*) AS n FROM "_ember_auth_queue" WHERE "target" = ?`, H)[0]!.n as number;
@@ -217,10 +226,15 @@ async function step(w: World, st: string): Promise<void> {
   const [name, what] = st.split(":") as ["F" | "A", string];
   const s = w.senders[name];
   if (what === "start") {
+    const now = () => {
+      const t = w.now();
+      s.given.push(t);
+      return t;
+    };
     s.run = drainQueues({
-      sql: w.o.sql,
+      sql: noted(w.o.sql, s.given),
       tx: w.o.tx,
-      now: w.now,
+      now,
       targets: [H],
       send: (_t, batch) =>
         new Promise<number>((resolve, reject) => {
@@ -285,67 +299,60 @@ function checked(w: World, where: string, mark: boolean, failure: { error?: Erro
   }
 }
 
-/**
- * Every complete order under `start`, each checked after every step (from a fresh world: "start", then each step) and,
- * once drained, against O's final state; or the first failing one in order with its assertion's message (`mark`: with
- * the prefix invariant). Any other error (the harness's) is thrown. A path is replayed from a fresh world, checked as it
- * goes; its last next step continues that world rather than replaying it (deterministic: the same run).
- */
-async function explore(start: string[], seed: Seed = (q) => q, separate = false, mark = true): Promise<{ orders: number; failed: string[] | null; error?: string }> {
-  let orders = 0;
-  let error: string | undefined;
-  const go = async (path: string[], carried?: { w: World; failure: { error?: Error } }): Promise<string[] | null> => {
-    const { w, failure } = carried ?? { w: await world(seed, separate), failure: {} };
-    // This frame releases the world, unless it handed it to its last next step.
-    let mine = true;
-    try {
-      if (!carried) {
-        checked(w, "start", mark, failure);
-        for (const [i, st] of path.entries()) {
-          await step(w, st);
-          checked(w, path.slice(0, i + 1).join(", "), mark, failure);
+/** All that a later step or check reads: both shards, the clock, what each sender holds, and what the checks remember. */
+const stateOf = (w: World) =>
+  JSON.stringify([w.o.dump(w.born), w.h.dump(w.born), w.time, w.writes, Object.values(w.senders).map((s) => [s.phase, s.batch, s.ack, s.phase === "done" ? null : s.given]), [...w.snaps].map(([seq, { json }]) => [seq, json]), w.seen]);
+
+/** The states met, per walk (its seed and what it checks): the tests of one walk's parts share them. */
+const known = new Map<Seed, Map<string, Known>>();
+function knownOf(seed: Seed, walk: string): Known {
+  const walks = known.get(seed) ?? known.set(seed, new Map()).get(seed)!;
+  return walks.get(walk) ?? walks.set(walk, new Map()).get(walk)!;
+}
+
+type Failed = { order: string[]; error: string };
+/** Opens the runs of one walk, each checked as it goes ("start", then after each step) and, once complete, drained. */
+const runs = (seed: Seed, separate: boolean, mark: boolean) => async (): Promise<OrderRun<Failed>> => {
+  const w = await world(seed, separate);
+  const failure: { error?: Error } = {};
+  const path: string[] = [];
+  checked(w, "start", mark, failure);
+  return {
+    enabled: () => enabled(w),
+    async run(st) {
+      await step(w, st);
+      path.push(st);
+      checked(w, path.join(", "), mark, failure);
+    },
+    state: () => (failure.error ? null : stateOf(w)),
+    async end(order) {
+      if (!failure.error) {
+        try {
+          await quiesce(w);
+          expect(mirrored(w.h), `${order.join(", ")}, drained`).toEqual(projection(w.o));
+        } catch (e) {
+          if (!(e instanceof Error) || e.name !== "AssertionError") throw e;
+          failure.error = e;
         }
       }
-      const next = enabled(w);
-      if (!next.length) {
-        orders++;
-        if (!failure.error) {
-          try {
-            await quiesce(w);
-            expect(mirrored(w.h), `${path.join(", ")}, drained`).toEqual(projection(w.o));
-          } catch (e) {
-            if (!(e instanceof Error) || e.name !== "AssertionError") throw e;
-            failure.error = e;
-          }
-        }
-        if (failure.error) {
-          error = failure.error.message;
-          return path;
-        }
-        return null;
-      }
-      for (const [i, st] of next.entries()) {
-        let f: string[] | null;
-        if (i < next.length - 1) f = await go([...path, st]);
-        else {
-          // The last next step: this world, one step further (its checks as a fresh replay would run them).
-          await step(w, st);
-          checked(w, [...path, st].join(", "), mark, failure);
-          mine = false;
-          f = await go([...path, st], { w, failure });
-        }
-        if (f) return f;
-      }
-      return null;
-    } finally {
-      if (mine) {
-        await settle(w);
-        release(seed, w);
-      }
-    }
+      return failure.error ? { order, error: failure.error.message } : null;
+    },
+    async release() {
+      await settle(w);
+      release(seed, w);
+    },
   };
-  const failed = await go(start);
-  return { orders, failed, ...(error ? { error } : {}) };
+};
+
+/**
+ * Every complete order under `start` (`order-walk.ts`), each checked after every step and, once drained, against O's
+ * final state; or the first failing one in order with its assertion's message (`mark`: with the prefix invariant). Any
+ * other error (the harness's) is thrown. `merge: false` walks each order in full.
+ */
+async function explore(start: string[], seed: Seed = none, separate = false, mark = true, merge = true): Promise<{ orders: number; failed: string[] | null; error?: string }> {
+  const { orders, failing } = await walkOrders({ open: runs(seed, separate, mark), from: start, first: true, known: merge ? knownOf(seed, JSON.stringify([separate, mark])) : null });
+  const failed = failing[0];
+  return { orders, failed: failed?.order ?? null, ...(failed ? { error: failed.error } : {}) };
 }
 
 /**
@@ -428,13 +435,13 @@ describe("the mirror's delivery orders (§6.4, D-93)", () => {
 
   it("the parts are the whole walk: every path of four steps, in the walk's order, and none ends before", async () => {
     const after = async (path: string[]) => {
-      const w = await world((q) => q, false);
+      const w = await world(none, false);
       try {
         for (const st of path) await step(w, st);
         return enabled(w);
       } finally {
         await settle(w);
-        release((q) => q, w);
+        release(none, w);
       }
     };
     let paths: string[][] = [[]];
@@ -456,5 +463,16 @@ describe("the mirror's delivery orders (§6.4, D-93)", () => {
     expect(r.failed).not.toBeNull();
     expect(r.orders).toBe(at);
     expect(r.error).toMatch(error);
+  });
+
+  // `order-walk.ts`: a run that comes to a state met before ends there.
+  it("orders that meet in one state go on alike: two parts walked in full", async () => {
+    expect(await sameFutures(runs(none, false, true), ["W1", "W2", "W3", "F:start"])).toMatchObject({ orders: 344, differs: null });
+    expect(await sameFutures(runs(none, false, true), ["W1", "F:start", "F:deliver", "A:start"])).toMatchObject({ orders: 280, differs: null });
+  });
+
+  it.each(Object.entries(SEEDS))("seeded: %s is caught by the same order in a walk that merges nothing", async (_name, { seed, separate, mark, start }) => {
+    const walk = (merge: boolean) => explore(start ?? [], seed, separate ?? false, mark ?? true, merge);
+    expect(await walk(true)).toEqual(await walk(false));
   });
 });
