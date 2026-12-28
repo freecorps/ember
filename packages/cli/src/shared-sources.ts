@@ -13,6 +13,27 @@ let registry: ts.DocumentRegistry | undefined;
 const packages = dirname(dirname(dirname(fileURLToPath(import.meta.url)))).split(sep).join("/");
 const isEmbers = (file: string) => file.startsWith(`${packages}/`) && /^[^/]+\/src\/.*\.ts$/.test(file.slice(packages.length + 1));
 
+/**
+ * `host`, which asks the disk once for each file and folder: a program is made in one turn, in which nothing else writes, and asks
+ * for the same ones again and again (each import looks in every folder above it). For the time of one program, or one conversion: the
+ * next has a host of its own, and looks again.
+ */
+export function lookOnce(host: ts.CompilerHost): ts.CompilerHost {
+  const once = <T>(ask: (path: string) => T): ((path: string) => T) => {
+    const known = new Map<string, T>();
+    return (path) => {
+      let hit = known.get(path);
+      if (hit === undefined) known.set(path, (hit = ask(path)));
+      return hit;
+    };
+  };
+  host.fileExists = once(host.fileExists.bind(host));
+  if (host.directoryExists) host.directoryExists = once(host.directoryExists.bind(host));
+  if (host.realpath) host.realpath = once(host.realpath.bind(host));
+  if (host.getDirectories) host.getDirectories = once(host.getDirectories.bind(host));
+  return host;
+}
+
 /** `host`, whose declaration files are shared with the other programs of this process. `own`: a file that is not what the disk has. */
 export function shareDeclarations(host: ts.CompilerHost, options: ts.CompilerOptions, own: (file: string) => boolean = () => false): ts.CompilerHost {
   const read = host.getSourceFile.bind(host);

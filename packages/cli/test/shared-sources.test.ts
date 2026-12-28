@@ -1,10 +1,10 @@
 // The declaration files that the TypeScript programs of a process share (src/shared-sources.ts): the same ones while they are the same on
 // disk and read with the same options, never one of the app's.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
-import { afterAll, expect, it } from "vitest";
-import { shareDeclarations } from "../src/shared-sources.ts";
+import { afterAll, describe, expect, it } from "vitest";
+import { lookOnce, shareDeclarations } from "../src/shared-sources.ts";
 import { TMP } from "./helpers.ts";
 
 const dir = join(TMP, `shared-sources-${process.pid}`);
@@ -71,4 +71,47 @@ it("the sources of Ember's own packages are shared as their declarations are", (
   expect(program()).toBeDefined();
   expect(program()).toBe(program());
   expect(program((f) => f === values)).not.toBe(program());
+});
+
+describe("lookOnce", () => {
+  const seeing = () => {
+    const real = ts.createCompilerHost(OPTIONS, true), asked: string[] = [];
+    const count = <T>(what: string, ask: (path: string) => T) => (path: string) => (asked.push(`${what} ${path}`), ask(path));
+    const host = lookOnce({ ...real, fileExists: count("file", real.fileExists), directoryExists: count("folder", real.directoryExists!), realpath: count("real", real.realpath!), getDirectories: count("in", real.getDirectories!) });
+    return { host, asked };
+  };
+
+  it("asks the disk once for each path and question, whatever the answer", () => {
+    write("number");
+    const { host, asked } = seeing();
+    const none = join(dir, "none.ts");
+    for (let i = 0; i < 2; i++) {
+      expect([host.fileExists(pkg), host.fileExists(none), host.fileExists(dir)]).toEqual([true, false, false]);
+      expect([host.directoryExists!(dir), host.directoryExists!(none), host.directoryExists!(pkg)]).toEqual([true, false, false]);
+      expect(host.getDirectories!(dir)).toEqual(["node_modules"]);
+      expect(host.realpath!(app)).toBe(ts.sys.realpath!(app));
+    }
+    expect(asked).toEqual([`file ${pkg}`, `file ${none}`, `file ${dir}`, `folder ${dir}`, `folder ${none}`, `folder ${pkg}`, `in ${dir}`, `real ${app}`]);
+  });
+
+  it("the next host looks again: what was added, deleted or linked elsewhere since is seen", () => {
+    write("number");
+    const program = () => ts.createProgram([app], OPTIONS, shareDeclarations(lookOnce(ts.createCompilerHost(OPTIONS, true)), OPTIONS));
+    const missing = ["Cannot find module 'shelf' or its corresponding type declarations."];
+    expect(errors(program())).toEqual([]);
+    rmSync(join(dir, "node_modules/shelf"), { recursive: true });
+    expect(errors(program())).toEqual(missing);
+    const elsewhere = (type: string) => {
+      mkdirSync(join(dir, type), { recursive: true });
+      writeFileSync(join(dir, type, "index.d.ts"), `export declare const size: ${type};\n`);
+      rmSync(join(dir, "node_modules/shelf"), { force: true });
+      symlinkSync(join(dir, type), join(dir, "node_modules/shelf"));
+    };
+    elsewhere("number");
+    expect(errors(program())).toEqual([]);
+    elsewhere("string");
+    expect(errors(program())).toEqual(["Type 'string' is not assignable to type 'number'."]);
+    rmSync(join(dir, "node_modules/shelf"));
+    expect(errors(program())).toEqual(missing);
+  });
 });

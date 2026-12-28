@@ -15,7 +15,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import ts from "typescript";
-import { shareDeclarations } from "../shared-sources.ts";
+import { lookOnce, shareDeclarations } from "../shared-sources.ts";
 import { SOURCE_CONDITIONS } from "../source.ts";
 
 export interface FunctionTypeInfo {
@@ -250,7 +250,7 @@ export class TypeOracle {
       this.files.set(key, { text, sf });
       return sf;
     };
-    return shareDeclarations(host, COMPILER_OPTIONS, (f) => virtual.has(resolve(f)));
+    return shareDeclarations(lookOnce(host), COMPILER_OPTIONS, (f) => virtual.has(resolve(f)));
   }
 
   /**
