@@ -1,16 +1,26 @@
 // Files (PLAN §7) end to end in workerd with a Miniflare R2 bucket: proxy-mode uploads (single and multipart),
 // confirmation by endpoint and by R2 event (queue), presigned/proxy downloads after the app's permission check,
 // refcounts and alarm GC, action helpers (store/get/thumbnail with a mock Images binding).
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
-import { describe, expect, it, vi } from "vitest";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PART_SIZE, defineApp, type FileIds, fileKey, FileStore, proxySigner, s3Signer, type SqlRow, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleR2Event, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, s3Multipart, type R2EventMessage, type Shard } from "../src/index.ts";
 import type { ServerMessage } from "../src/protocol.ts";
+import { runAlarm } from "./alarms.ts";
 import { schemaRefused } from "./app.ts";
 import { api, connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 import worker, { config, probes } from "./worker.ts";
+
+/**
+ * How long a file that no document names stays. A second, as worker.ts has it, passes on a slow machine in the middle of a test that is
+ * about something else, whose file is then rightly gone: only the tests of the grace have it (`shortGrace`).
+ */
+const grace = (ms: number) => void (config.files!.gcGraceMs = ms);
+const SHORT_GRACE = config.files!.gcGraceMs!;
+beforeEach(() => grace(600_000));
+const shortGrace = () => grace(SHORT_GRACE);
 
 const enc = new TextEncoder();
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -143,12 +153,13 @@ describe("files: several files of one object", () => {
     if (how === "event") await event(key);
     else expect(await (await confirm(shard, other)).json()).toMatchObject({ error: { code: "size_mismatch" } });
     // Its row goes with the shard's GC, the object does not.
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     await expect.poll(() => query(shard, "files:meta", { id: other.storageId })).toBeNull();
     expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
   });
 
   it("unreferenced keep: a stored file stays past the grace period, until it is deleted", async () => {
+    shortGrace();
     const shard = "org:kept";
     const stub = shardStub(shard);
     try {
@@ -159,12 +170,12 @@ describe("files: several files of one object", () => {
       const doc = await mutate(shard, "files:add", { title: "named", file: upload.ticket.storageId });
       await mutate(shard, "files:remove", { id: doc });
       await sleep(1050);
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(async () => (await stub.inspect()).files, SOON).toMatchObject({ total: 3, ready: 3 });
       // Nothing is left to wait for.
       await expect.poll(() => runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files" WHERE "zero_since" IS NOT NULL`).one().n), SOON).toBe(0);
       await mutate(shard, "files:deleteFile", { id: deleted });
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(() => query(shard, "files:meta", { id: deleted }), SOON).toBeNull();
       expect((await stub.inspect()).stats.filesCollected).toBe(1);
       for (const [id, text] of [[kept, "a logo"], [upload.ticket.storageId, "uploaded"]] as const) {
@@ -177,6 +188,7 @@ describe("files: several files of one object", () => {
   });
 
   it("unreferenced keep: a file stored with `collect` goes when no document names it, through an action and through a ticket", async () => {
+    shortGrace();
     const shard = "org:owned";
     const stub = shardStub(shard);
     try {
@@ -186,7 +198,7 @@ describe("files: several files of one object", () => {
       const ticket = await storage(shard).generateUploadUrl({ sha256: await sha(enc.encode("a component's")), collect: "abandoned" });
       expect(ticket.exists).toBe(true);
       await sleep(1050);
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(async () => (await stub.inspect()).files, SOON).toMatchObject({ total: 1, ready: 1 });
       expect(await env.EMBER_FILES.head(fileKey(shard, await sha(enc.encode("a component's"))))).toBeNull();
       expect(new TextDecoder().decode(await (await storage(shard).get(kept))!.arrayBuffer())).toBe("the app's");
@@ -299,12 +311,12 @@ describe("files: several files of one object", () => {
       expect(await again.waitFor(is("snap", (m) => m.qid === 5))).toMatchObject({ value: null });
 
       // The object stays for the other file of these bytes, and goes with it.
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       const key = fileKey(shard, await sha(data));
       await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
       expect(new Uint8Array(await (await storage(shard).get(other))!.arrayBuffer())).toEqual(data);
       await storage(shard).delete(other);
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
       // The app says "refuse" again: the value from before is no better for it.
       setEmberConfig(config);
@@ -397,6 +409,7 @@ describe("files: several files of one object", () => {
   });
 
   it("unreferenced keep: the same bytes are stored while the object of a marked file is being deleted: the new file has them, and no mark", async () => {
+    shortGrace();
     const shard = "org:again";
     const stub = shardStub(shard);
     const data = enc.encode("a decrypt that was taken back, and the app's");
@@ -426,7 +439,7 @@ describe("files: several files of one object", () => {
       expect(tries).toBe(2);
       expect(id).not.toBe(marked);
       await sleep(1050);
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
       expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
       expect(await runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files_collect"`).one().n)).toBe(0);
@@ -462,7 +475,7 @@ describe("files: several files of one object", () => {
       });
       await expect(actionStorage({ ...env, EMBER_FILES: bucket } as never, shard, () => rpc).store(data)).rejects.toThrow("R2 is down");
       expect(tries).toBe(2);
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 0 });
       // So the shard does not say that it has the bytes, and storing them again works.
       const ticket = (await mutate(shard, "files:generate", { sha256, size: data.length })) as UploadTicket;
@@ -480,7 +493,7 @@ describe("files: several files of one object", () => {
     const stub = shardStub(shard);
     const gone = async (id: string) => {
       await mutate(shard, "files:deleteFile", { id });
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       await expect.poll(() => query(shard, "files:meta", { id })).toBeNull();
     };
     try {
@@ -520,7 +533,7 @@ describe("files: several files of one object", () => {
     const t = (await mutate(shard, "files:generate", { sha256: await sha(data), size: data.length + 1 })) as UploadTicket;
     await env.EMBER_FILES.put(key, data);
     expect((await confirm(shard, t)).status).toBe(400);
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
   });
 
@@ -589,7 +602,7 @@ describe("files: several files of one object", () => {
     // Nothing of Ember's writes this: somebody with the bucket's credentials.
     await env.EMBER_FILES.put(key, foreign, { sha256: await sha(foreign) });
     expect(await (await confirm(shard, t)).json()).toMatchObject({ error: { code: "checksum_mismatch" } });
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     await expect.poll(() => query(shard, "files:meta", { id: t.storageId })).toBeNull();
     expect(await env.EMBER_FILES.head(key)).not.toBeNull();
     const bytes = async () => new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer());
@@ -614,7 +627,7 @@ describe("files: several files of one object", () => {
       },
     });
     expect(await confirmUpload(env.EMBER_FILES, racing, shard, ticket.storageId, ticket.token)).toMatchObject({ ok: false, status: 409, code: "upload_failed" });
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     await expect.poll(() => query(shard, "files:meta", { id: ticket.storageId })).toBeNull();
     for (const key of [fileKey(shard, await sha(data)), tmpKey(shard, ticket.storageId)]) await expect.poll(() => env.EMBER_FILES.head(key)).toBeNull();
   });
@@ -1094,6 +1107,7 @@ describe("files: R2 event notifications (queue)", () => {
 
 describe("files: refcount + GC", () => {
   it("deletes unreferenced files after the grace period (alarm), keeps referenced ones", async () => {
+    shortGrace();
     const shard = "org:files6";
     const a = await uploadSingle(shard, enc.encode("keep me"));
     const b = await uploadSingle(shard, enc.encode("drop me"));
@@ -1110,7 +1124,7 @@ describe("files: refcount + GC", () => {
     const orphan = (await mutate(shard, "files:generate", { contentType: "text/plain" })) as UploadTicket;
 
     const stub = shardStub(shard);
-    await runDurableObjectAlarm(stub);
+    await runAlarm(stub);
     // Before the grace period (gcGraceMs 1000) nothing is collected. On a slow runner the grace may already be over by
     // the time this alarm ran: the file is then rightly gone, so only check while the grace is known not to be over.
     // Read first, then the clock: under 1000 ms after the read means it was still inside the grace when read.
@@ -1120,7 +1134,7 @@ describe("files: refcount + GC", () => {
     // An alarm is armed (the orphan's, at the latest). The grace's own alarm may be running right now, and a running one
     // reads as null until its turn arms the next: wait for that turn. An alarm that is lost still fails here.
     await expect.poll(() => runInDurableObject(stub, (_i: Shard, state) => state.storage.getAlarm()), { timeout: 5000, interval: 20 }).not.toBeNull();
-    await runDurableObjectAlarm(stub);
+    await runAlarm(stub);
     expect(await query(shard, "files:meta", { id: b.ticket.storageId })).toBeNull();
     expect(await query(shard, "files:meta", { id: orphan.storageId })).toMatchObject({ state: "pending" });
     expect(await env.EMBER_FILES.head(fileKey(shard, await sha(enc.encode("drop me"))))).toBeNull();
@@ -1136,7 +1150,7 @@ describe("files: refcount + GC", () => {
     const a = await uploadSingle(shard, enc.encode("short lived"));
     await confirm(shard, a.ticket);
     await mutate(shard, "files:deleteFile", { id: a.ticket.storageId });
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     await expect(mutate(shard, "files:add", { title: "late", file: a.ticket.storageId })).rejects.toMatchObject({ code: "FileNotFound" });
   });
 });
@@ -1368,7 +1382,7 @@ describe("files: objects no row references (orphan sweep)", () => {
     expect(Object.fromEntries(del.body.value.refused.map((r: { id: string; reason: string }) => [r.id, r.reason]))).toEqual({ [used.storageId]: "referenced", [fresh.storageId]: "young", _storage_nope: "not_found" });
     // The alarm may have gone off by itself, and then this runs none: wait for that turn. It reads as null until the turn, after its GC, arms
     // the next one (the fresh upload's).
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     await expect.poll(() => runInDurableObject(shardStub(shard), (_i: Shard, state) => state.storage.getAlarm()), SOON).not.toBeNull();
     expect(await rpc(shard).fileMeta(shard, abandoned.storageId)).toBeNull();
     expect(await rpc(shard).fileMeta(shard, used.storageId)).toMatchObject({ state: "failed", refcount: 1 });
@@ -1408,7 +1422,7 @@ describe("files: objects no row references (orphan sweep)", () => {
     // Once the claim ran out (ORPHAN_CLAIM_MS) and a minute more (GC_RETRY_MS), the stale `deleting` row is retried: the
     // object and the row go.
     await runInDurableObject(shardStub(shard), (_i, state) => state.storage.sql.exec(`UPDATE _files SET updated_at = updated_at - 420000 WHERE key = ?`, key));
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     expect(await env.EMBER_FILES.head(key)).toBeNull();
     expect((await shardStub(shard).inspect()).files).toMatchObject({ total: 0 });
   });
@@ -1509,7 +1523,7 @@ describe("files: objects no row references (orphan sweep)", () => {
     await runInDurableObject(shardStub(shard), (_i, state) => state.storage.sql.exec(`UPDATE _files SET updated_at = updated_at - 420000 WHERE key = ?`, key));
     expect((await rpc(shard).fileOrphansDone(shard, ids)).ok).toBe(true);
     expect((await shardStub(shard).inspect()).files).toMatchObject({ deleting: 1 });
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     expect(await env.EMBER_FILES.head(key)).toBeNull();
     expect((await shardStub(shard).inspect()).files).toMatchObject({ total: 0 });
   });

@@ -5,12 +5,13 @@
 // `root_do_id` at any time (m2, Z3), a root of earlier code read as decided (Y2: the upgrade row), the occupancy
 // cross-check, and a slow or failed registry read taking the conservative path without blocking a first write. A wipe is
 // `deleteAll()` and an eviction, so the next call meets an empty root; time is driven by running the alarm explicitly.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest, openDirectory, type DirBucket, type DirRoot } from "../src/directory.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
+import { alarmOver, byHand } from "./alarms.ts";
 import { alarmUntil } from "./helpers.ts";
 import { singletonScope } from "../src/singletons.ts";
 
@@ -44,7 +45,10 @@ const nameIn = (kind: string, b: number) => {
 
 /** Empties an object's storage and evicts it: the next call meets an empty object (a lost root, a fresh bucket). */
 const wipe = async (stub: DurableObjectStub<Shard>) => {
-  await runInDurableObject(stub, async (_i: Shard, state) => {
+  await runInDurableObject(stub, async (i: Shard, state) => {
+    await state.storage.deleteAlarm();
+    // One that runs just now would still write to the registry, which the object does not have in its storage.
+    await alarmOver(i);
     await state.storage.deleteAlarm();
     await state.storage.deleteAll();
   });
@@ -180,6 +184,7 @@ describe("a root wiped while buckets hold groups, by each evidence path (§4.5 r
     expect(await meta(gm(), "dir_root_do_id")).toBe(id1);
     // global:main remembering nothing (a pre-6b′ global:main): new, then bucket 1's older identity takes the reset path (m2).
     await wipe(root());
+    await registry(null); // the alarm of the root before may have recorded it there by now
     await forgetGm();
     expect(await root().adopt({ record: REC })).toMatchObject({ ok: true });
     expect(await resetLoss()).toBeNull();
@@ -432,7 +437,8 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     await registry(null);
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
     expect(await resetLoss()).toMatchObject({ conservative: true });
-    await rootUntil(async () => (await resetLoss())?.refined === "new");
+    // The two are written one after the other.
+    await rootUntil(async () => (await resetLoss())?.refined === "new" && (await migration()).losses?.rows[0]?.rebuilt === true);
     expect((await migration()).losses?.rows[0]).toMatchObject({ conservative: true, refined: "new", rebuilt: true, loss: 1 });
   });
 
@@ -441,12 +447,15 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     for (const s of [root(), ...USED.map(bucket)]) await wipe(s);
     await forgetGm();
     await registry(null);
-    expect(await bucket(3).dirRegister({ ...L, b: 3, shard: nameIn("anon", 3) })).toMatchObject({ ok: true });
-    await runInDurableObject(bucket(3), (_i: Shard, state) => void state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'root_do_id'"));
-    await wipe(root());
+    // Not one alarm of the first root: it would ask every bucket, bucket 2 would remember it, and that is another evidence.
+    await byHand(root(), async () => {
+      expect(await bucket(3).dirRegister({ ...L, b: 3, shard: nameIn("anon", 3) })).toMatchObject({ ok: true });
+      await runInDurableObject(bucket(3), (_i: Shard, state) => void state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'root_do_id'"));
+      await wipe(root());
+    });
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
     await rootUntil(async () => (await migration()).losses?.rows[0]?.rebuilt === true);
-    await runDurableObjectAlarm(root());
+    await rootUntil(async () => (await resetLoss())?.ev !== undefined);
     expect(await resetLoss()).toMatchObject({ conservative: true, refined: null, ev: "unknown" });
   });
 

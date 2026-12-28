@@ -4,7 +4,7 @@
 // alarm (D-55), then apply deltas or switch to a snapshot through the applier. The pull's clock (`staleness`, `headTtl`,
 // the backoff) is a fake one (`replicasTest.pullNow`), so every freshness bound below is exact, never a wall-clock
 // threshold. The protocol's restores and losses over a fake R2: replicated-pull.test.ts.
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { action, defineSchema, defineShard, defineTable, dueArgs, internalMutation, makeConvexId, mutation, query, unsafeRef, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
@@ -12,6 +12,7 @@ import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, ty
 import { FAILED_PREFIX } from "../src/pull-failures.ts";
 import { HEAD_TTL_MS, resetPullHeads, STALENESS_MS, type Puller } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { retire, runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { connect, hello, is, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -79,11 +80,17 @@ let worker: ReturnType<typeof createEmberWorker>;
 const gm = () => env.SHARD.get(env.SHARD.idFromName("global:main"));
 const stub = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 let n = 0;
-const target = () => `team:pull-${Date.now()}-${n++}`;
+/** The shards of the test that runs. */
+const targets: string[] = [];
+const target = () => {
+  const name = `team:pull-${Date.now()}-${n++}`;
+  targets.push(name);
+  return name;
+};
 
 /**
  * The pull's fake clock, frozen and moved only by the tests. It starts a day ahead of real time, so an alarm armed from
- * it (D-55) never fires by itself: a test runs it (`runDurableObjectAlarm`).
+ * it (D-55) never fires by itself: a test runs it (`runAlarm`).
  */
 let fake = Date.now() + 86_400_000;
 const advance = (ms: number) => void (fake += ms);
@@ -176,7 +183,12 @@ beforeAll(async () => {
   await write("t:setRate", { base: "EUR", rate: 1 });
   await published();
 });
-beforeEach(() => {
+beforeEach(async () => {
+  // An alarm turn is a request too, which checks the head: one that the test before left would fill the memo that this test empties.
+  await Promise.all(targets.splice(0).map((name) => retire(stub(name))));
+  // `global:main` may be gone after a test of 10 s. Its boot check is made here: by itself it would come at a test's first call, find the
+  // head that the test put in the place of its own, and start a new lineage.
+  await published();
   resetPullHeads();
   Object.assign(r2, { headGets: 0, objectGets: 0, failGets: false, onGet: null });
   replicasTest.waitMs = 10_000;
@@ -705,7 +717,7 @@ describe("targets pull under the test flag", () => {
     await write("t:setRate", { base: "SEK", rate: 4 });
     await published();
     advance(STALENESS_MS);
-    await runDurableObjectAlarm(stub(t));
+    await runAlarm(stub(t));
     await idle(t);
     await c.waitFor(is("patch", () => true));
     expect(await q<string[]>(t, "t:rates")).toContain("SEK=4");
@@ -849,7 +861,7 @@ describe("targets pull under the test flag", () => {
       expect(await rpc(t).cancelJob(t, id!)).toBe(true);
       expect(await puller(t)).toBeNull();
       expect(await alarm(t)).toBe(soon);
-      expect(await runDurableObjectAlarm(stub(t))).toBe(true);
+      expect(await runAlarm(stub(t))).toBe(true);
       await idle(t);
       expect((await alarm(t))!).toBeGreaterThanOrEqual(pull);
       expect((await alarm(t))! - Date.now()).toBeLessThanOrEqual(STALENESS_MS);
@@ -1036,7 +1048,9 @@ describe("targets pull under the test flag", () => {
       return `EUR=${rate}`;
     };
     beforeEach(() => {
-      replicasTest.pullTimeouts = { head: 200, object: 200 };
+      // The others wait this long for the read that the reset leaves without an end, so it is short. But no read that is only slow may
+      // take longer: the shard would answer from its copy before it is reset.
+      replicasTest.pullTimeouts = { head: 2_000, object: 2_000 };
       resetPullHeads();
     });
     afterEach(() => {

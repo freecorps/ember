@@ -4,7 +4,7 @@
  */
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { api, shardStub, sleep } from "./helpers.ts";
+import { api, catalogued, shardStub, sleep } from "./helpers.ts";
 import worker, { probes } from "./worker.ts";
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 3000): Promise<T> {
@@ -24,6 +24,7 @@ const written = async (shard: string) => (await shardStub(shard).inspect()).rows
 async function runJobs(shard: string, fn: string, n: number): Promise<{ rows: number; ids: string[] }> {
   const stub = shardStub(shard);
   await stub.warm(shard);
+  await catalogued(shard);
   const w0 = await written(shard);
   const ids: string[] = [];
   for (let i = 0; i < n; i++) {

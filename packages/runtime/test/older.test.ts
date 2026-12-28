@@ -1,15 +1,16 @@
 // A shard that an older runtime left, whose schema this version's deploy does not change: its boot migrates nothing, and still nothing may
 // miss a table (docs/maps/runtime.md). And `migrate()` inside a transaction of its caller that rolls back.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, expect, describe, it, vi } from "vitest";
 import { createEngine, defineSchema, defineTable, dueArgs, internalMutation, makeConvexId, mutation, seededRandom, unsafeRef, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, type FileRpc } from "../src/files.ts";
 import type { EmberConfig } from "../src/index.ts";
+import { byHand, runAlarm } from "./alarms.ts";
 import { deploy, idOf, INBOX, inside, mutate, past, type Inst } from "./cut-turns.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
-import { shardStub } from "./helpers.ts";
+import { catalogued, shardStub, SOON } from "./helpers.ts";
 import { asOlder, NEWER, newerOf, olderApp } from "./older-app.ts";
 import { config } from "./worker.ts";
 
@@ -125,7 +126,7 @@ describe("a shard of 0.11.2, the same schema", () => {
         s.storage.sql.exec("UPDATE _ember_ext_outbox SET sent = 0, sent_at = 0, attempts = 0");
         await s.storage.setAlarm(Date.now() + 3_600_000);
       }, { ...olderApp, files: { ...olderApp.files, unreferenced } } as never);
-      expect(await runDurableObjectAlarm(shardStub(shard))).toBe(true);
+      expect(await runAlarm(shardStub(shard))).toBe(true);
       expect(logged.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("alarm"))).toEqual([]);
       const out = await inside(shard, (_i, s) => ({
         files: rows(s, "SELECT key FROM _files").map((r) => r.key),
@@ -142,8 +143,11 @@ describe("a shard of 0.11.2, the same schema", () => {
     const shard = "older:store";
     await left(shard);
     const rpc = shardStub(shard) as unknown as FileRpc;
-    const id = await actionStorage(env as never, shard, () => rpc).store("new", { collect: "unused" });
-    expect(await inside(shard, (_i, s) => rows(s, "SELECT id FROM _files_collect"))).toEqual([{ id }]);
+    // Nothing uses it: the first alarm after the grace collects it.
+    await byHand(shardStub(shard), async () => {
+      const id = await actionStorage(env as never, shard, () => rpc).store("new", { collect: "unused" });
+      expect(await inside(shard, (_i, s) => rows(s, "SELECT id FROM _files_collect"))).toEqual([{ id }]);
+    });
   });
 });
 
@@ -187,21 +191,27 @@ describe("the engine's first call, in a transaction that rolls back", () => {
     it(`${name}: the next call has the tables all the same`, async () => {
       const shard = `older:undone-${name.replace(/[^a-z]+/gi, "-")}`;
       deploy(app);
-      await inside(shard, async (i, s) => {
-        expect(await mutate(i, shard, "o:log", { v: 1 })).toMatchObject({ ok: true });
-        await before?.(i, shard);
-        past(s);
-        await s.storage.deleteAlarm();
-        // As if this deploy were the first with the app's own table: a private one is not of the schema's version.
-        s.storage.sql.exec("DROP TABLE log");
-      });
-      await restarted(shard);
       const log = (s: DurableObjectState) => rows(s, "SELECT name FROM sqlite_master WHERE name = 'log'").length;
-      await inside(shard, async (i, s) => {
-        await first(i, shard);
-        expect(log(s)).toBe(0);
-        expect(await mutate(i, shard, "o:log", { v: 2 })).toMatchObject({ ok: true });
-        expect(rows(s, "SELECT v FROM log")).toEqual([{ v: 2 }]);
+      // What is due would run by itself, and would be the first call. So would what the catalog's answer has the shard write.
+      await byHand(shardStub(shard), async () => {
+        await inside(shard, async (i) => expect(await mutate(i, shard, "o:log", { v: 1 })).toMatchObject({ ok: true }));
+        await catalogued(shard);
+        // Once it is in the catalog, `global:main` sends it the replicated table: a call too.
+        await vi.waitFor(async () => expect(await inside(shard, (_i, s) => rows(s, "SELECT source FROM _ember_replicas"))).toEqual([{ source: "global:main" }]), SOON);
+        await inside(shard, async (i, s) => {
+          await before?.(i, shard);
+          past(s);
+          await s.storage.deleteAlarm();
+          // As if this deploy were the first with the app's own table: a private one is not of the schema's version.
+          s.storage.sql.exec("DROP TABLE log");
+        });
+        await restarted(shard);
+        await inside(shard, async (i, s) => {
+          await first(i, shard);
+          expect(log(s)).toBe(0);
+          expect(await mutate(i, shard, "o:log", { v: 2 })).toMatchObject({ ok: true });
+          expect(rows(s, "SELECT v FROM log")).toEqual([{ v: 2 }]);
+        });
       });
     });
   }

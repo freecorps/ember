@@ -1,10 +1,15 @@
-import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { expect, vi } from "vitest";
 import { decodeServerMessage, encodeClientMessage, type ClientMessage, type ServerMessage } from "../src/protocol.ts";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** For `vi.waitFor` and `expect.poll` of something that only has to happen. Their own 1 s passes when the computer stands still. */
 export const SOON = { timeout: 10_000 };
+/** Until `ok` says yes, for as long as `SOON`: the test looks itself at what came of it. */
+export async function soon(ok: () => boolean | Promise<boolean>): Promise<void> {
+  for (const end = performance.now() + SOON.timeout; !(await ok()) && performance.now() < end; ) await sleep(5);
+}
 
 /**
  * Runs an object's alarm until `done` holds, at most `max` times. An alarm that is running by itself just then counts as none
@@ -46,8 +51,25 @@ export function expiryGuard(token: string, what: string): () => void {
   };
 }
 
+/** Evicts an object. The platform does it by itself to one that nothing called for some seconds, and there is then none to evict. */
+export async function evicted(stub: DurableObjectStub): Promise<void> {
+  await evictDurableObject(stub).catch((e: unknown) => {
+    if (!/not currently running/.test(String(e))) throw e;
+  });
+}
+
 export function shardStub(name: string) {
   return env.SHARD.get(env.SHARD.idFromName(name));
+}
+
+/**
+ * Waits until the shard's place in the catalog is stored: it registers in the background of its first call, and tells the
+ * registry's D1 (`catalog_at`, once told). Both end in a write to its own meta, which a test must not find between two looks at
+ * what a shard stores or has written.
+ */
+export async function catalogued(name: string): Promise<void> {
+  const keys = () => runInDurableObject(shardStub(name), (_i, { storage: { sql } }) => sql.exec<{ k: string }>("SELECT k FROM _ember_rt_meta WHERE k IN ('catalog_registered', 'catalog_at', 'catalog_due') ORDER BY k").toArray().map((r) => r.k));
+  await vi.waitFor(async () => expect(await keys()).toEqual(["catalog_at", "catalog_registered"]), SOON);
 }
 
 export interface Client {

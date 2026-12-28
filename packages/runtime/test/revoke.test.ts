@@ -2,7 +2,7 @@
 // sockets of that session at once, and an unexpired token issued before the revocation is refused meanwhile.
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { api, connect, expiryGuard, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, connect, expiryGuard, hello, is, shardStub, sleep, soon } from "./helpers.ts";
 import worker from "./worker.ts";
 
 const nowS = () => Math.floor(Date.now() / 1000);
@@ -117,7 +117,7 @@ describe("revokeSockets", () => {
     const closed: number[] = [];
     for (const c of [a, b]) c.ws.addEventListener("close", (e: CloseEvent) => closed.push(e.code));
     expect(await revoker(shard).revokeSockets(shard, { subject: "ana" }, { close: true, forMs: 0 })).toEqual({ sockets: 2 });
-    for (let i = 0; i < 40 && closed.length < 2; i++) await sleep(25);
+    await soon(() => closed.length >= 2);
     expect(closed).toEqual([4401, 4401]);
     expect(bia.frames.some((f) => f.t === "authExpired")).toBe(false);
     // Nothing remembered: the old token works again (forMs: 0).

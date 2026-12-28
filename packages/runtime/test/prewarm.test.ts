@@ -8,7 +8,7 @@ import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts
 import { setEmberConfig, type EmberAuthHook } from "../src/config.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { singletonTotals } from "../src/singletons.ts";
-import { shardStub } from "./helpers.ts";
+import { shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 type Claims = Record<string, unknown>;
@@ -137,6 +137,7 @@ describe("pre-warm at a JWT handed out (#243)", () => {
     expect(r).toMatchObject({ status: 200, body: { token: "jwt" } });
     let over = false;
     const settled = r.settled().then(() => (over = true));
+    await vi.waitFor(() => expect(r.woken).toEqual(["org:slow"]), SOON);
     for (let i = 0; i < 20; i++) await new Promise((ok) => setTimeout(ok, 0));
     expect([r.woken, over]).toEqual([["org:slow"], false]);
     end();

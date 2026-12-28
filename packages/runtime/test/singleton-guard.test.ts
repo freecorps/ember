@@ -33,7 +33,7 @@ import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
 import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
 import { appWithoutScreens } from "./components-app.ts";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, connect, evicted, hello, is, shardStub, sleep, soon } from "./helpers.ts";
 import { ALLOWED, ALLOWED_BUCKETS, NONE, type Calls } from "./singleton-allowlist.ts";
 import worker, { config, probes } from "./worker.ts";
 
@@ -98,7 +98,7 @@ const registeredAt = (shard: string) =>
 /** Evicts a shard once its registration is recorded (never mid-registration: a cold run would register again). */
 async function evict(shard: string): Promise<void> {
   await until(() => registeredAt(shard), (at) => at !== null);
-  await evictDurableObject(shardStub(shard));
+  await evicted(shardStub(shard));
 }
 
 /** A first contact's singleton RPCs: `global`, one registerShard (allowed); `buckets`, none (a bucket RPC, #218). */
@@ -322,6 +322,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
         return `guard:wake-${tag}-${i}`;
       };
       const [first, second] = [inB("a"), inB("b")];
+      await runInDurableObject(bucketStub(b), (i: Shard) => i.reasserting); // the setup's wake may still be at it
       points.length = 0;
       // Evicted explicitly, inside the measure: the first shard's registration wakes it, the wake re-asserts once.
       const woken = await singletonCalls(async () => {
@@ -376,7 +377,8 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
       await evictDurableObject(main);
       const { counts, calls } = ALLOWED_BUCKETS.lostMarker.expect;
       expect(await singletonCalls(ask)).toEqual({ counts: { ...counts, global }, calls: [...ALLOWED.routedToGlobal.expect.calls, ...calls] });
-      expect(await marker()).toMatch(/\+catalog$/);
+      // Written once the root has answered.
+      expect(await until(marker, (m) => /\+catalog$/.test(String(m)))).toMatch(/\+catalog$/);
       await evictDurableObject(main);
       expect(await singletonCalls(ask)).toEqual(ALLOWED.routedToGlobal.expect);
     } finally {
@@ -614,8 +616,11 @@ describe("singleton guard: counts land in the execution data point", () => {
       const outs = await Promise.all([0, 1, 2, 3, 4].map((i) => api("mutation", { fn: "runs:add", args: { label: `g${i}` }, shard })));
       expect(outs.every((o) => o.body.ok)).toBe(true);
       await until(() => registeredAt(shard), (at) => at !== null);
+      const written = () => points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add");
+      // They are written once the commit is durable.
+      await soon(() => written().length >= 5);
       await sleep(SETTLE_MS);
-      const firstPoints = points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add").map((p) => p.doubles!.slice(9));
+      const firstPoints = written().map((p) => p.doubles!.slice(9));
       expect(firstPoints).toHaveLength(5);
       if (BUCKETS) {
         expect(firstPoints).toEqual(new Array(5).fill([0, 0, 0, 0]));
@@ -632,8 +637,9 @@ describe("singleton guard: counts land in the execution data point", () => {
             ),
           );
         });
+        await soon(() => written().length >= 5);
       }
-      const mine = BUCKETS ? points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add").map((p) => p.doubles!.slice(9)) : firstPoints;
+      const mine = BUCKETS ? written().map((p) => p.doubles!.slice(9)) : firstPoints;
       expect(mine).toHaveLength(5);
       // Exactly once over the batch's points: not dropped, not repeated.
       expect(mine.map((d) => d[0]).sort()).toEqual([0, 0, 0, 0, 1]);
@@ -895,7 +901,7 @@ describe.runIf(BUCKETS)("singleton guard: a projection with a named target", () 
     barrier.mockRestore();
     expect(mapped).toBe(orgs.length);
     expect(await singletonCalls(async () => { await Promise.all(orgs.map((o) => add(o, "notes"))); await sleep(2_500); }), "no row").toEqual(NONE);
-    await Promise.all([evict(orgs[0]!), evictDurableObject(shardStub("global:main"))]);
+    await Promise.all([evict(orgs[0]!), evicted(shardStub("global:main"))]);
     expect(await singletonCalls(async () => { await read(); await add(orgs[0]!, "notes"); await sleep(1_500); }), "cold").toEqual(NONE);
   }, 60_000);
 });

@@ -2,8 +2,9 @@
 // `inspect().stats`. The cache is memory only, so an evicted object reads everything again, and the alarm still fires
 // for jobs and files. The scheduler RPCs: a claim does not arm, a settle reads `_jobs` alone (or nothing when another
 // job is sooner).
-import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { runAlarm } from "./alarms.ts";
 import { api, shardStub } from "./helpers.ts";
 
 const reads = async (shard: string) => {
@@ -50,7 +51,7 @@ describe("armAlarm cache", () => {
     // Its time comes (moved behind the shard's back, then a fresh instance): the alarm runs it.
     await runInDurableObject(stub, (_i, state) => state.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE id = ?", Date.now() - 1, at!.id));
     await evictDurableObject(stub);
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await runAlarm(stub)).toBe(true);
     expect(await labels(shard)).toContain("due");
     expect((await stub.inspect()).alarm).toBe(far);
   });

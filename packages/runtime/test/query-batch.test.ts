@@ -6,7 +6,7 @@ import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
 import { createEmberWorker } from "../src/worker.ts";
-import { api, connect, hello, is, shardStub } from "./helpers.ts";
+import { api, catalogued, connect, hello, is, shardStub } from "./helpers.ts";
 import { input as config } from "./worker.ts";
 
 type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: unknown; unchanged?: boolean };
@@ -239,6 +239,7 @@ describe("an HTTP query with warm, then the sub", () => {
       const r = await api("query", { fn: "messages:list", args: { channel: "p" }, shard, ...(warm ? { warm: true } : {}) }, "good:amy");
       const c = await connect(shard);
       await hello(c, "c1", "good:amy", ["ident"]);
+      await catalogued(shard);
       const before = await inspect(shard);
       c.send({ t: "sub", qid: "q", fn: "messages:list", args: { channel: "p" }, resume: { version: r.body.version, epoch: r.body.epoch, ik: r.body.ik } });
       expect(await c.waitFor<Snap>(is("snap"))).toMatchObject({ unchanged: true });

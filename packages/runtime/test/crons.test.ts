@@ -1,6 +1,7 @@
-import { createExecutionContext, createScheduledController, env, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, createScheduledController, env, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { setEmberConfig, type CronDef, type EmberConfig } from "../src/config.ts";
+import { runAlarm } from "./alarms.ts";
 import { api, shardStub } from "./helpers.ts";
 import worker, { config } from "./worker.ts";
 
@@ -25,7 +26,7 @@ describe("System crons", () => {
     expect((await system.tick(t1200Z + 60_000)).dispatched).toEqual([]); // 12:01: nothing matches
 
     const shard = shardStub("org:crons");
-    await runDurableObjectAlarm(shard);
+    await runAlarm(shard);
     const runs = await api("query", { fn: "runs:list", args: {}, shard: "org:crons" });
     expect(runs.body.value.map((r: { label: string }) => r.label).sort()).toEqual(["every-5", "every-5", "morning"]);
 
@@ -74,7 +75,7 @@ describe("System crons", () => {
       expect(alarm).not.toBeNull();
       // Fixed (e.g. the shard came back): the alarm alone dispatches the failed minute.
       setEmberConfig(flaky({ label: "flaky" }));
-      expect(await runDurableObjectAlarm(system)).toBe(true);
+      expect(await runAlarm(system)).toBe(true);
       const state = await system.state();
       expect(state.find((s) => s.name === "flaky")).toMatchObject({ last_error: null });
       expect(state.find((s) => s.name === "flaky")!.last_dispatch).toBeGreaterThanOrEqual(minute);
@@ -109,7 +110,7 @@ describe("System crons: retry and first sighting without per-minute ticks", () =
       expect(await runInDurableObject(system, (_i, st) => st.storage.getAlarm())).not.toBeNull();
       // Fixed: the alarm alone dispatches today's minute.
       setEmberConfig(only({ name: "daily", schedule }));
-      expect(await runDurableObjectAlarm(system)).toBe(true);
+      expect(await runAlarm(system)).toBe(true);
       expect((await system.state()).find((s) => s.name === "daily")).toMatchObject({ last_error: null, last_dispatch: minute });
       expect(await runInDurableObject(system, (_i, st) => st.storage.getAlarm())).toBeNull();
     } finally {

@@ -642,7 +642,7 @@ describe.concurrent("a suspect that is gone", { timeout: 60_000 }, () => {
   const suspect = async (s: string, i: Shard, st: DurableObjectState, fn: string): Promise<number> => {
     await i.enqueueJob(s, { fn: `t:${fn}`, args: { s, n: 1 }, runAt: Date.now() + 3_600_000, jobId: id(1) } as never);
     const row = Number(st.storage.sql.exec("UPDATE _jobs SET last_error = 'JobKilled: x', attempts = 1 RETURNING id").one().id);
-    (i as unknown as { setMeta(k: string, v: string): void }).setMeta("jobs_inflight", JSON.stringify({ suspects: [[row, id(1)]] }));
+    (i as unknown as { jobKills: JobKills }).jobKills.save({ suspects: [[row, id(1)]] }); // not by the row alone: a turn may have found none and remember that
     return row;
   };
   const GONE: Record<string, (s: string, i: Shard, st: DurableObjectState) => unknown> = {

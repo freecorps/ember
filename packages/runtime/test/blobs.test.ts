@@ -1,7 +1,7 @@
 // The bodies of `v.blob()` fields in a real shard (#244 slice 2, docs/design/blob-fields.md §3, §5): their copy to R2 and what a
 // kill at each step of it leaves, the collection likewise, and what `ctx.blobs` and the URLs answer before and after. The orders
 // of all this are test/blob-model.test.ts, and the cuts inside the two transactions test/turn-guard.test.ts.
-import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { actionGeneric as action, BlobBodies, BLOBS_DDL, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, restoresPrefix, unsafeRef, v, type ImportBody } from "@freecorps/ember-server";
 import { withEnv } from "cloudflare:workers";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { BLOB_MOVER } from "../src/blobs.ts";
 import { blobGraceOf, filesGraceOf, setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { runAlarm } from "./alarms.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -70,9 +71,10 @@ const rows = (shard: string) =>
     kept: Number(s.storage.sql.exec("SELECT count(*) AS n FROM _ember_blobs_kept").one().n),
   }));
 /** `f` with the clock `ms` ahead, for the Worker and the shard. The clock is set back here: a turn whose object dies never gets to it. */
-const ahead = async <T>(ms: number, f: () => Promise<T>): Promise<T> => {
+/** `from`: the clock stands still, `ms` after that time. */
+const ahead = async <T>(ms: number, f: () => Promise<T>, from?: number): Promise<T> => {
   const now = Date.now;
-  const spy = vi.spyOn(Date, "now").mockImplementation(() => now.call(Date) + ms);
+  const spy = vi.spyOn(Date, "now").mockImplementation(() => (from ?? now.call(Date)) + ms);
   try {
     return await f();
   } finally {
@@ -133,7 +135,7 @@ describe("the copy", () => {
       expect((await call("action", shard, "read", { id }))[0]).toBe(BIG);
       await kill(shard);
       // What the commit armed fires on a new object, with R2 as it is.
-      expect(await runDurableObjectAlarm(shardStub(shard))).toBe(true);
+      expect(await runAlarm(shardStub(shard))).toBe(true);
       await copied(shard);
       expect(await inR2(shard, blob.id)).toBe(BIG);
       expect((await call("action", shard, "read", { id }))[0]).toBe(BIG);
@@ -279,7 +281,7 @@ describe("the sweep, and a restore", () => {
   const post = async (path: string, body: object) =>
     (await (await fetch(`/api/_ember/${path}`, { method: "POST", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, body: JSON.stringify(body) })).json()) as { ok: boolean; value: any };
   /** What a sweep of the bucket says of `shard`. */
-  const sweep = async (shard: string, ms: number, o: object = { delete: true, graceMs: 0 }): Promise<{ deleted: string[]; skipped: Sweep["skipped"] }> => {
+  const sweep = async (shard: string, ms: number, o: object = { delete: true, graceMs: 0 }, from?: number): Promise<{ deleted: string[]; skipped: Sweep["skipped"] }> => {
     const deleted: string[] = [];
     const skipped: Sweep["skipped"] = [];
     await ahead(ms, async () => {
@@ -290,7 +292,7 @@ describe("the sweep, and a restore", () => {
         if (page.done) break;
         cursor = page.cursor;
       }
-    });
+    }, from);
     return { deleted, skipped };
   };
   const marks = async (shard: string) => (await env.EMBER_FILES.list({ prefix: restoresPrefix(shard) })).objects.length;
@@ -337,9 +339,11 @@ describe("the sweep, and a restore", () => {
     await restart(shard);
     // Nobody has finished it: the shard hears of it from R2.
     expect((await sweep(shard, 2 * DAY)).skipped).toMatchObject([{ code: "restored", message: expect.stringMatching(/asked again from \d{4}-/) }]);
-    await ahead(3 * DAY, () => shardStub(shard).restoreFinish(shard, info));
-    expect((await sweep(shard, 3 * DAY + GRACE - 1000)).skipped).toHaveLength(1);
-    expect(await sweep(shard, 3 * DAY + GRACE + 60_000)).toEqual({ deleted: [lost], skipped: [] });
+    // One clock for the three, which stands still in each: a second before the end is one also where the calls take longer.
+    const now = Date.now();
+    await ahead(3 * DAY, () => shardStub(shard).restoreFinish(shard, info), now);
+    expect((await sweep(shard, 3 * DAY + GRACE - 1000, undefined, now)).skipped).toHaveLength(1);
+    expect(await sweep(shard, 3 * DAY + GRACE + 60_000, undefined, now)).toEqual({ deleted: [lost], skipped: [] });
     // And the next start asks again, and finds nothing new.
     await kill(shard);
     expect(await sweep(shard, 3 * DAY + GRACE + 60_000)).toEqual({ deleted: [], skipped: [] });

@@ -5,7 +5,7 @@
  * the shard, a job claimed and never started in time is handed back to the shard.
  */
 import { env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ActionJobMessage } from "../src/config.ts";
 import type { ActionJobClaim, ActionJobOutcome } from "../src/shard.ts";
 import { api, shardStub, sleep, turns } from "./helpers.ts";
@@ -26,12 +26,12 @@ const LEASE_RPCS = ["claimActionJob", "settleActionJob", "claimActionJobs", "set
 
 /**
  * The test env with every Shard stub wrapped: counts the lease RPCs by name, and `missing` makes a method throw as a
- * shard instance of the runtime before it would (mid-deploy). `claimDelayMs`: the claim reaches the shard that late
+ * shard instance of the runtime before it would (mid-deploy). `onItsWay`: a claim is, between the consumer and the shard
  * (a slow hop: the lease starts when it arrives). `failClaimOf`: job ids whose one-job claim fails (the RPC itself).
  * `settled`: every outcome reported, with when. `lease`: what the consumer hears of the lease of one job, which in truth is much
  * longer: a computer that stands still must not let it run out.
  */
-function countingEnv(missing: string[] = [], claimDelayMs = 0, failClaimOf: string[] = [], failSettleOf: string[] = [], lease?: { jobId: string; ms: number }) {
+function countingEnv(missing: string[] = [], onItsWay: () => void = () => {}, failClaimOf: string[] = [], failSettleOf: string[] = [], lease?: { jobId: string; ms: number }) {
   let less = 0;
   const calls: string[] = [];
   const settled: Array<{ at: number; jobId: string; released?: true; error?: unknown }> = [];
@@ -50,7 +50,7 @@ function countingEnv(missing: string[] = [], claimDelayMs = 0, failClaimOf: stri
             if (prop === "claimActionJob" && failClaimOf.includes(args[1] as string)) return Promise.reject(new Error("network connection lost"));
             if (prop === "settleActionJob" && failSettleOf.includes(args[1] as string)) return Promise.reject(new Error("network connection lost"));
             if (prop === "settleActionJobs") for (const o of args[1] as Array<{ jobId: string }>) settled.push({ at: Date.now(), ...o });
-            if (prop === "claimActionJobs" && claimDelayMs) return sleep(claimDelayMs).then(() => (v as (...a: unknown[]) => unknown)(...args));
+            if (prop === "claimActionJobs") onItsWay();
             if (lease && prop === "claimActionJobs")
               return (v as (...a: unknown[]) => Promise<ActionJobClaim[]>)(...args).then((claims) =>
                 claims.map((c, i) => {
@@ -105,8 +105,11 @@ describe("leased action jobs, per shard and batch", () => {
     const shard = "leaseb:slowclaim";
     const msgs = await dispatched(shard, "actions:leased", ["late-claim"]);
     // 1 s lease; the claim takes 700 ms to reach the shard: past half the lease since it was sent, not since granted.
-    const { env: e, settled } = countingEnv([], 700);
-    const out = await deliverBatch(msgs, e);
+    // By a clock that only the claim's way moves: a slow machine spends the other half of the lease before the job starts.
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { env: e, settled } = countingEnv([], () => void (now += 700));
+    const out = await deliverBatch(msgs, e).finally(() => clock.mockRestore());
     expect(out.every((d) => d.acked && !d.retried)).toBe(true);
     expect(settled.map((s) => ({ jobId: s.jobId, released: s.released, error: s.error }))).toEqual([{ jobId: msgs[0]!.jobId, released: undefined, error: null }]);
     expect(await labels(shard)).toEqual(["late-claim"]);
@@ -117,7 +120,7 @@ describe("leased action jobs, per shard and batch", () => {
     const quick = await dispatched(shard, "actions:record", ["quick"]);
     const slow = await dispatched(shard, "actions:slowRecord", ["slow"]);
     // A lease of 4 s, so a report after 3 s. The other job ends after 4.5 s, and an outcome with no lease to mind waits for 5 s.
-    const { env: e, settled, calls } = countingEnv([], 0, [], [], { jobId: quick[0]!.jobId, ms: 4_000 });
+    const { env: e, settled, calls } = countingEnv([], undefined, [], [], { jobId: quick[0]!.jobId, ms: 4_000 });
     const clock = turns();
     const at: number[] = [];
     const push = settled.push.bind(settled);
@@ -204,7 +207,7 @@ describe("leased action jobs, per shard and batch", () => {
     const shard = "leaseb:old-partial";
     const msgs = await dispatched(shard, "actions:record", ["p1", "p2", "p3"]);
     const lost = msgs[1]!.jobId;
-    const { env: e } = countingEnv(["claimActionJobs", "settleActionJobs"], 0, [lost]);
+    const { env: e } = countingEnv(["claimActionJobs", "settleActionJobs"], undefined, [lost]);
     const out = await deliverBatch(msgs, e);
     expect(out.map((d) => ({ acked: d.acked, retried: d.retried }))).toEqual([
       { acked: true, retried: false },
@@ -223,7 +226,7 @@ describe("leased action jobs, per shard and batch", () => {
     const shard = "leaseb:old-settle";
     const msgs = await dispatched(shard, "actions:record", ["s1", "s2", "s3"]);
     const lost = msgs[0]!.jobId;
-    const { env: e, calls } = countingEnv(["settleActionJobs"], 0, [], [lost]);
+    const { env: e, calls } = countingEnv(["settleActionJobs"], undefined, [], [lost]);
     const out = await deliverBatch(msgs, e);
     expect(out.every((d) => d.acked && !d.retried)).toBe(true);
     expect(calls.filter((c) => c === "settleActionJob")).toHaveLength(3);

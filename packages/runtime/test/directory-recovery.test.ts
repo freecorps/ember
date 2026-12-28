@@ -7,12 +7,13 @@
 // path in the `buckets` layout, the root's occupancy rebuild after a recorded `bump` loss, `GET /shards/buckets` and
 // `capabilities.directory.gens`. Time is driven (`dirTest.now`, a clock years ahead so no alarm fires by itself) and
 // jitter fixed (`dirTest.random`); no test waits on the wall clock. The build that ships is test/directory-shipped.test.ts.
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, stableHash, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest, type DirBucket, type DirRoot } from "../src/directory.ts";
 import { Admission, ADMISSION_LIMITS, shedRecord, watchFire, watchStart, watchTouch, type ShedRow } from "../src/directory-recovery.ts";
 import type { Shard } from "../src/shard.ts";
+import { runAlarm } from "./alarms.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-recovery" };
@@ -308,23 +309,23 @@ describe("the availability watch (DD1, EE9, EE10)", () => {
     expect(await runInDurableObject(bucket(b), (_i: Shard, s) => s.storage.getAlarm())).toBe(t0 + MIN);
     // A firing 60 s later persists watch_at (no gap) and re-arms.
     clock += MIN;
-    expect(await runDurableObjectAlarm(bucket(b))).toBe(true);
+    expect(await runAlarm(bucket(b))).toBe(true);
     expect((await shedOf(b))[0]).toMatchObject({ lastAt: t0, watchAt: clock, watch: "running" });
     expect(await runInDurableObject(bucket(b), (_i: Shard, s) => s.storage.getAlarm())).toBe(clock + MIN);
     // The bucket did not run for 10 minutes: the firing that ends the gap records it (last_at = now), and its stop
     // check reads that last_at (EE10).
     clock += 10 * MIN;
-    expect(await runDurableObjectAlarm(bucket(b))).toBe(true);
+    expect(await runAlarm(bucket(b))).toBe(true);
     const gap = clock;
     expect((await shedOf(b))[0]).toMatchObject({ lastAt: gap, watchAt: gap, watch: "running" });
     // Firings every 60 s: still running at last_at + 90 min − 1 min, stopped at last_at + 90 min (max(2W = 20 min, 90 min)).
     for (let k = 1; k <= 89; k++) {
       clock = gap + k * MIN;
-      await runDurableObjectAlarm(bucket(b));
+      await runAlarm(bucket(b));
     }
     expect((await shedOf(b))[0]).toMatchObject({ lastAt: gap, watch: "running" });
     clock = gap + 90 * MIN;
-    expect(await runDurableObjectAlarm(bucket(b))).toBe(true);
+    expect(await runAlarm(bucket(b))).toBe(true);
     expect(await shedOf(b)).toEqual([{ gen: 3, n: 0, lastAt: gap, watch: "stopped", watchAt: clock, startedAt: t0 }]);
     expect(await runInDurableObject(bucket(b), (_i: Shard, s) => s.storage.getAlarm())).toBeNull();
     // Stopped: a later registration (a stale watch_at) changes nothing, and so does a boot carrying the same generation.
@@ -391,7 +392,7 @@ describe("the occupancy rebuild after a recorded bump loss (§4.5)", () => {
     // The alarm the record armed runs on the real clock (it may be running already): wait until the rebuild is done.
     const done = () => runInDurableObject(root(), (_i: Shard, s) => s.storage.sql.exec("SELECT done FROM _ember_dir_rebuilds WHERE loss = 2").toArray()[0]?.done);
     for (let k = 0; k < 300 && (await done()) !== 1; k++) {
-      await runDurableObjectAlarm(root());
+      await runAlarm(root());
       await new Promise((r) => setTimeout(r, 10));
     }
     expect(await done()).toBe(1);

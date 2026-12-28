@@ -1,12 +1,13 @@
 // Actions, job cancellation, location hints, migration refusal and the admin status endpoint.
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { PREFLIGHT_BODY_MAX } from "../src/admin-api.ts";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import { runtimeSchemaAhead } from "../src/shard.ts";
 import { locationHintFor } from "../src/stubs.ts";
+import { byHand, runAlarm } from "./alarms.ts";
 import { schemaRefused, schemaV2 } from "./app.ts";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, catalogued, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 import worker, { config } from "./worker.ts";
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 10_000): Promise<T> {
@@ -232,7 +233,7 @@ describe("migration status", () => {
 
       // The alarm runs nothing, and is armed again (at least REFUSED_ALARM_MS ahead) instead of being lost.
       await runInDurableObject(stub, (_i, state) => state.storage.setAlarm(Date.now()));
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       const next = await until(() => runInDurableObject(stub, (_i, state) => state.storage.getAlarm()), (t) => t !== null && t > Date.now() + 60_000);
       expect(next).toBeGreaterThan(Date.now() + 60_000);
       expect(await jobRows()).toEqual(jobsBefore);
@@ -265,7 +266,7 @@ describe("migration status", () => {
     expect((await stub.status(shard)).ready).toBe(true);
     // The alarm kept armed while refused runs both jobs: the mutation, and the action whose lease ran out (in the shard).
     expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).not.toBeNull();
-    await runDurableObjectAlarm(stub);
+    await runAlarm(stub);
     const labels = await until(
       async () => ((await api("query", { fn: "runs:list", args: {}, shard })).body.value ?? []).map((r: { label: string }) => r.label) as string[],
       (l) => l.includes("due") && l.includes("leased"),
@@ -318,6 +319,7 @@ describe("migration status", () => {
     const shard = "mig:runtime-ahead";
     const stub = shardStub(shard);
     expect((await api("mutation", { fn: "messages:send", args: { channel: "r", body: "row" }, shard })).body.ok).toBe(true);
+    await catalogued(shard);
     const sql = (q: string) => runInDurableObject(stub, (_i, state) => state.storage.sql.exec(q).toArray());
     const snapshot = async () => ({
       objects: await sql(`SELECT type, name, sql FROM sqlite_master ORDER BY name`),
@@ -389,6 +391,7 @@ describe("migration status", () => {
       const e = await p.then(() => null, (x: unknown) => x);
       expect(e).toMatchObject(refusal);
     };
+    await catalogued(shard);
     try {
       await sql(`UPDATE _ember_rt_meta SET v = '6' WHERE k = 'rt_schema'`);
       const before = await snapshot();
@@ -496,9 +499,9 @@ describe("migration status", () => {
       expect(finish.message).toMatch(/^restore_still_ahead/);
 
       // The alarm that fires (the newer runtime's) is armed again, a little later, without running anything.
-      // (Set to now, it fires on its own; `runDurableObjectAlarm` runs it if it has not yet.)
+      // (Set to now, it fires on its own; `runAlarm` runs it if it has not yet.)
       await runInDurableObject(stub, (_i, state) => state.storage.setAlarm(Date.now()));
-      await runDurableObjectAlarm(stub);
+      await runAlarm(stub);
       const next = await until(() => runInDurableObject(stub, (_i, state) => state.storage.getAlarm()), (t) => t !== null && t > Date.now() + 60_000);
       expect(next).toBeGreaterThan(Date.now() + 60_000);
 
@@ -508,11 +511,14 @@ describe("migration status", () => {
       await evictDurableObject(stub);
     }
     // Serving again, with what was there: the row, the job (still claimable), the revocation.
-    expect((await api("query", { fn: "messages:list", args: { channel: "t" }, shard })).body.value).toHaveLength(1);
-    expect(await rpc.claimActionJob(shard, jobId)).toEqual({ run: true });
-    expect(await rpc.checkIdentity(shard, { subject: "gone", issuer: "t", iat: 1 })).toMatchObject({ code: "unauthenticated" });
-    expect((await stub.status(shard)).migrationError).toBeNull();
-    expect((await admin(`/api/_ember/inspect?shard=${shard}`)).body.shard.jobs.length).toBeGreaterThan(0);
+    // By hand: the shard runs the job itself once its lease is over.
+    await byHand(stub, async () => {
+      expect((await api("query", { fn: "messages:list", args: { channel: "t" }, shard })).body.value).toHaveLength(1);
+      expect(await rpc.claimActionJob(shard, jobId)).toEqual({ run: true });
+      expect(await rpc.checkIdentity(shard, { subject: "gone", issuer: "t", iat: 1 })).toMatchObject({ code: "unauthenticated" });
+      expect((await stub.status(shard)).migrationError).toBeNull();
+      expect((await admin(`/api/_ember/inspect?shard=${shard}`)).body.shard.jobs.length).toBeGreaterThan(0);
+    });
   });
 });
 

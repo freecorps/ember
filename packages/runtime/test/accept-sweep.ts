@@ -6,6 +6,7 @@ import { evictDurableObject } from "cloudflare:test";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import { cutTest } from "../src/cut-test.ts";
+import { byHand } from "./alarms.ts";
 import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, fillCopies, filled, forget, fresh, inside, metaOf, mutate, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -79,7 +80,8 @@ async function healthy(shard: string, as: string, stopped: string, kept: Record<
 
 /** The shard takes new work of every kind, and keeps it. */
 async function works(t: Turn, shard: string, as: string): Promise<void> {
-  const done = await inside(shard, async (i, s) => {
+  // The turns below are the only ones: one that the platform makes beside them has the job, and they find nothing to do.
+  const done = await byHand(shardStub(shard), () => inside(shard, async (i, s) => {
     const doc = await mutate(i, as, "t:put", { table: "docs", doc: { body: "text", room: "new", n: 1 } });
     const job = await i.enqueueJob(as, { fn: "t:job", args: { n: 77 }, runAt: Date.now() + 3_600_000 } as never);
     s.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE id = (SELECT max(id) FROM _jobs)");
@@ -91,7 +93,7 @@ async function works(t: Turn, shard: string, as: string): Promise<void> {
     const inbox = await i.authInbox(as, 1, [{ pseq: 9, fn: "t:nothing", args: { event: "create", user: { id: "u9" }, key: "create:u9:1", uver: 1, at: 1 } }] as never);
     const file = await i.fileGenerateUpload(as, {} as never);
     return { doc, job: job.id, command, inbox, file, ran: ran() };
-  });
+  }));
   expect(done).toMatchObject({ doc: { ok: true }, command: { ok: true }, file: { ok: true }, ran: 1 });
   expect(done.job).toBeTruthy();
   // What was stopped can run again: whatever it made halfway is not in its way.

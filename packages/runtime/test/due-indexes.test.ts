@@ -31,7 +31,8 @@ import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_NEXT_LINE_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
 import { createEmberWorker, Shard, type EmberConfig } from "../src/index.ts";
-import { shardStub, sleep } from "./helpers.ts";
+import { byHand } from "./alarms.ts";
+import { catalogued, shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 // ------------------------------------------------------------------ the app under test
@@ -609,7 +610,8 @@ describe("left due", () => {
       if (batch.includes(bad)) throw new Error("poisoned");
     };
     await wake(shard);
-    await until("parked", async () => (await entries(shard)).some((e) => e.state === "parked"));
+    // And the others done: the bad one can park before the last of them had its turn.
+    await until("one left, parked", async () => (await entries(shard)).map((e) => e.state).join() === "parked");
     expect(of("tasks")[0]!.ids).toEqual(ids);
     for (const id of ids) if (id !== bad) expect(count(id)).toBeLessThanOrEqual(1 + 3);
     expect(count(bad)).toBeLessThanOrEqual(3 + 3);
@@ -959,20 +961,26 @@ describe("held back", () => {
     const shard = `due:gated-${crypto.randomUUID()}`;
     type Inner = { hasE2eeTablesMemo: boolean | undefined; catalogKnown: boolean; registerInCatalog: () => Promise<void>; gateSettled(o: { ok: true }): void };
     await rows(shard, "plain");
+    await catalogued(shard); // (its own registration would open the gate that the test closes)
     let attempts = 0;
-    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() + 500 }]);
-    await inside(shard, (inst, s) => {
-      const inner = inst as unknown as Inner;
-      // As a new shard of a schema with an `.e2ee()` table whose registration fails (catalog-gate.test.ts).
-      inner.hasE2eeTablesMemo = true;
-      inner.catalogKnown = false;
-      s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'catalog_registered'");
-      inner.registerInCatalog = async () => void attempts++;
+    const began = Date.now();
+    // Not one turn before the gate is there, though the row may be due by then.
+    const [id] = await byHand(shardStub(shard), async () => {
+      const ids = await put(shard, "sessions", [{ expiresAt: Date.now() + 500 }]);
+      await inside(shard, (inst, s) => {
+        const inner = inst as unknown as Inner;
+        // As a new shard of a schema with an `.e2ee()` table whose registration fails (catalog-gate.test.ts).
+        inner.hasE2eeTablesMemo = true;
+        inner.catalogKnown = false;
+        s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'catalog_registered'");
+        inner.registerInCatalog = async () => void attempts++;
+      });
+      return ids;
     });
     await until("the deferral", async () => (await dueMeta(shard)).due_deferred_until !== undefined);
     const turns = alarmsOf(shard).length;
     const at = Number((await dueMeta(shard)).due_deferred_until);
-    expect(at - Date.now()).toBeGreaterThan(28_000);
+    expect(at).toBeGreaterThanOrEqual(began + 30_000);
     expect(at - Date.now()).toBeLessThanOrEqual(30_000);
     expect(await alarmOf(shard)).toBe(at);
     await sleep(300);
@@ -993,14 +1001,19 @@ describe("held back", () => {
     const shard = `due:gated-global-${crypto.randomUUID()}`;
     type Inner = { hasE2eeTablesMemo: boolean | undefined; catalogKnown: boolean; registerInCatalog: () => Promise<void> };
     await rows(shard, "plain");
+    await catalogued(shard); // (its own registration would open the gate that the test closes)
     let up = false;
-    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() + 500 }]);
-    await inside(shard, (inst, s) => {
-      const inner = inst as unknown as Inner;
-      inner.hasE2eeTablesMemo = true;
-      inner.catalogKnown = false;
-      s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'catalog_registered'");
-      inner.registerInCatalog = async () => void (inner.catalogKnown = up);
+    // Not one turn before the gate is there, though the row may be due by then.
+    const [id] = await byHand(shardStub(shard), async () => {
+      const ids = await put(shard, "sessions", [{ expiresAt: Date.now() + 500 }]);
+      await inside(shard, (inst, s) => {
+        const inner = inst as unknown as Inner;
+        inner.hasE2eeTablesMemo = true;
+        inner.catalogKnown = false;
+        s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'catalog_registered'");
+        inner.registerInCatalog = async () => void (inner.catalogKnown = up);
+      });
+      return ids;
     });
     await until("the deferral", async () => (await dueMeta(shard)).due_deferred_until !== undefined);
     up = true;
@@ -1073,10 +1086,11 @@ describe("held back", () => {
   it("the replicated cap: the first half runs again at once, the rest waits uncharged; one row alone is charged", async () => {
     const shard = "due:cap";
     await rows(shard, "plain");
+    // There before the rows are: they are due 400 ms later.
+    await refuseCommits(shard, (n) => (n > 2 ? new EmberError("LimitExceeded", "over the cap") : null));
     const at = Date.now() + 400;
     const ids = await put(shard, "tasks", Array.from({ length: 8 }, (_, i) => ({ state: "leased", at: at - 10 + i / 10 })));
     const charged: Entry[][] = [];
-    await refuseCommits(shard, (n) => (n > 2 ? new EmberError("LimitExceeded", "over the cap") : null));
     await until("all of them", async () => (await rows(shard, "tasks")).every((r) => r.state === "queued"));
     charged.push(await entries(shard));
     expect(charged).toEqual([[]]);
@@ -1102,11 +1116,15 @@ describe("held back", () => {
     await rows(shard, "plain");
     await hold(shard);
     const ids = await put(shard, "tasks", Array.from({ length: 8 }, (_, i) => ({ state: "leased", at: Date.now() - 100 + i })));
-    await restart(shard);
-    let refusals = 0;
-    await refuseCommits(shard, () => (refusals++ === 0 ? new EmberError("Unavailable", "paused", { reason: "maintenance", retryAfterMs: 500 }) : null));
-    const noted = await notePauses(shard);
-    await rows(shard, "plain");
+    // Not one turn before the refusal and the look at it are there.
+    const noted = await byHand(shardStub(shard), async () => {
+      await restart(shard);
+      let refusals = 0;
+      await refuseCommits(shard, () => (refusals++ === 0 ? new EmberError("Unavailable", "paused", { reason: "maintenance", retryAfterMs: 500 }) : null));
+      const pauses = await notePauses(shard);
+      await rows(shard, "plain");
+      return pauses;
+    });
     await until("the delivery", async () => (await rows(shard, "tasks")).every((r) => r.state === "queued"));
     expect(noted).toEqual([{ meta: [expect.stringMatching(/^due_deferred_until:tasks\.by_state_at#/)], entries: [] }]);
     // Once for the refusal, once for the delivery: whole both times.

@@ -1,6 +1,7 @@
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
+import { byHand, runAlarm } from "./alarms.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 import worker, { config, probes } from "./worker.ts";
 import { setEmberConfig } from "../src/config.ts";
@@ -74,10 +75,10 @@ describe("scheduler", () => {
             past + i, i === 3 ? "jobs:flaky" : "jobs:record", JSON.stringify(i === 3 ? { label: "grp-flaky", failTimes: 99 } : { label: `g${i}` }), past, past, `job_grp${i}`,
           );
         }
-        // Armed far ahead, so only runDurableObjectAlarm below runs it (never the platform first, on its own).
+        // Armed far ahead, so only `runAlarm` below runs it (never the platform first, on its own).
         await state.storage.setAlarm(Date.now() + HOUR);
       });
-      expect(await runDurableObjectAlarm(stub)).toBe(true);
+      expect(await runAlarm(stub)).toBe(true);
       const runs = await api("query", { fn: "runs:list", args: {}, shard });
       expect(runs.body.value.map((r: { label: string }) => r.label)).toEqual(["g0", "g1", "g2", "g4", "g5"]);
       const info = await stub.inspect();
@@ -111,7 +112,7 @@ describe("scheduler", () => {
       );
       await state.storage.setAlarm(Date.now());
     });
-    await runDurableObjectAlarm(stub);
+    await runAlarm(stub);
     const runs = await api("query", { fn: "runs:list", args: {}, shard });
     expect(runs.body.value.map((r: { label: string }) => r.label)).toEqual(["c0", "c3"]);
     expect((await stub.inspect()).jobs.filter((j) => j.state === "pending")).toEqual([]);
@@ -139,7 +140,7 @@ describe("scheduler", () => {
       );
       await state.storage.setAlarm(Date.now());
     });
-    await runDurableObjectAlarm(stub);
+    await runAlarm(stub);
     const runs = await api("query", { fn: "runs:list", args: {}, shard });
     // `seeJobs` (third) saw the first two succeeded and the child pending (itself, k3, k4, the child), as if each had
     // run alone; without the per-job writes it would see them pending and no child (5).
@@ -168,7 +169,7 @@ describe("scheduler", () => {
       );
       await state.storage.setAlarm(Date.now());
     });
-    await runDurableObjectAlarm(stub);
+    await runAlarm(stub);
     const runs = await api("query", { fn: "runs:list", args: {}, shard });
     expect(runs.body.value.map((r: { label: string }) => r.label)).toEqual(["child", "e1", "e2"]);
   });
@@ -197,7 +198,7 @@ describe("scheduler", () => {
     expect((await stub.enqueueJob(shard, { fn: "jobs:record", args: { label: "far" }, runAt, dedupKey: "k" })).id).toBeNull();
     const a1 = (await stub.inspect()).alarm!;
     expect(Math.abs(a1 - (Date.now() + 30 * DAY))).toBeLessThan(5000);
-    await runDurableObjectAlarm(stub); // chain link fires early: nothing due, re-arm
+    await runAlarm(stub); // chain link fires early: nothing due, re-arm
     const after = await stub.inspect();
     expect(after.jobs).toHaveLength(1);
     expect(after.jobs[0]).toMatchObject({ state: "pending", attempts: 0, run_at: runAt });
@@ -342,10 +343,16 @@ describe("action jobs under a lease (the queue never loses one)", () => {
       setEmberConfig({ ...config, scheduler: { ...config.scheduler, actionLeaseMs: 0 } });
       await stub.warm(shard);
       await evictDurableObject(stub);
-      await stub.enqueueJob(shard, { fn: "actions:record", args: { label: "floor" }, kind: "action" });
-      const info = await until(() => stub.inspect(), (i) => i.jobs[0]?.state === "dispatched");
-      expect(info.jobs[0]!.run_at - Date.now()).toBeGreaterThan(500);
-      expect(await labels(shard)).toEqual([]);
+      // One turn and no other: a second later the job is due, and the shard runs it.
+      await byHand(stub, async () => {
+        await stub.enqueueJob(shard, { fn: "actions:record", args: { label: "floor" }, kind: "action" });
+        const before = Date.now();
+        expect(await runAlarm(stub)).toBe(true);
+        const info = await stub.inspect();
+        expect(info.jobs[0]!.state).toBe("dispatched");
+        expect(info.jobs[0]!.run_at).toBeGreaterThanOrEqual(before + 1_000);
+        expect(await labels(shard)).toEqual([]);
+      });
     } finally {
       setEmberConfig(config);
       await evictDurableObject(stub).catch(() => {});

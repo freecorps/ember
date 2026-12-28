@@ -1,11 +1,12 @@
 // Point-in-time recovery plumbing (restore.ts): bookmark rows per deploy / migration / on demand, the admin
 // endpoints, and the restore flow up to what local workerd supports.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
 import { AHEAD_MARKER_KEY, aheadFinishDecision } from "../src/restore.ts";
 import type { Shard } from "../src/shard.ts";
 import type { System } from "../src/system.ts";
-import { api, connect, hello, shardStub } from "./helpers.ts";
+import { runAlarm } from "./alarms.ts";
+import { api, connect, hello, shardStub, SOON, soon } from "./helpers.ts";
 
 const UNDO = "00000001-ffffffff-00005119-0123456789abcdef0123456789abcdef";
 const failure = (p: Promise<unknown>) => p.then(() => "resolved", (e: Error) => String(e?.message ?? e));
@@ -110,7 +111,7 @@ describe("PITR bookmarks", () => {
     const bookmark = (await shardStub(shard).bookmarks(shard))[0]!.bookmark;
     const first = shardStub(shard).restorePrepare(shard, bookmark, "c1");
     // The first one is now parked in its scheduling call: the second is answered without waiting for it.
-    for (let n = 0; n < 100 && !(await runInDurableObject(shardStub(shard), (i: Shard) => (i as unknown as { restoring: string | null }).restoring)); n++) await new Promise((r) => setTimeout(r, 5));
+    await soon(async () => !!(await runInDurableObject(shardStub(shard), (i: Shard) => (i as unknown as { restoring: string | null }).restoring)));
     expect(await failure(shardStub(shard).restorePrepare(shard, bookmark, "c2"))).toMatch(/restore_in_progress/);
     await runInDurableObject(shardStub(shard), (_i: Shard, state) => void ((state.storage as unknown as Parked).released = true));
     expect(await first).toMatchObject({ undo: UNDO });
@@ -141,7 +142,7 @@ describe("PITR bookmarks", () => {
     await runInDurableObject(env.SYSTEM.get(env.SYSTEM.idFromName("system")), (_i, state) => {
       state.storage.sql.exec("UPDATE _ember_restores SET next_at = 0");
     });
-    await runDurableObjectAlarm(env.SYSTEM.get(env.SYSTEM.idFromName("system")));
+    await runAlarm(env.SYSTEM.get(env.SYSTEM.idFromName("system")));
     expect((await system().restores()).filter((r) => r.nonce === prepared.nonce)).toEqual([]);
     expect(await closed).toBe(1012);
     const after = await shardStub(shard).inspect();
@@ -258,7 +259,7 @@ describe("PITR bookmarks", () => {
         state.storage.sql.exec("UPDATE _ember_restores SET next_at = 0 WHERE nonce = ?", entry!.nonce);
       });
     await due();
-    await runDurableObjectAlarm(system());
+    await runAlarm(system());
     const [kept] = await mine();
     expect(kept).toMatchObject({ nonce: entry!.nonce, undo: UNDO, last_error: expect.stringMatching(/^restore_still_ahead/) });
     expect(kept!.attempts).toBeGreaterThan(entry!.attempts);
@@ -272,7 +273,7 @@ describe("PITR bookmarks", () => {
     });
     await evictDurableObject(shardStub(shard));
     await due();
-    await runDurableObjectAlarm(system());
+    await runAlarm(system());
     expect(await mine()).toEqual([]);
     expect((await shardStub(shard).inspect()).epoch).not.toBe(before.epoch);
     const reasons = (await shardStub(shard).bookmarks(shard)).map((b) => b.reason);
@@ -311,7 +312,7 @@ describe("PITR bookmarks", () => {
     await runInDurableObject(system(), (_i, state) => {
       state.storage.sql.exec("UPDATE _ember_restores SET next_at = 0 WHERE nonce = ?", prepared.nonce);
     });
-    await runDurableObjectAlarm(system());
+    await runAlarm(system());
     expect((await system().restores()).filter((r) => r.nonce === prepared.nonce)).toEqual([]);
     expect(await failure(shardStub(shard).restoreFinish(shard, info))).toMatch(/restore_not_scheduled/);
     expect((await shardStub(shard).inspect()).epoch).toBe(before.epoch);
@@ -402,6 +403,8 @@ interface FakePitr {
   scheduled: string[];
   /** The SQL tables when scheduling ran (after prepare wrote whatever it writes). */
   atSchedule: Record<string, string[]> | null;
+  /** The restart with `restored` applied: on the platform it is over when `abort` is. */
+  restarted: boolean;
 }
 
 /** Every SQL table and row of a shard (what "nothing written" means), without the key-value storage. */
@@ -421,7 +424,7 @@ const kvMarker = (shard: string) => runInDurableObject(shardStub(shard), (_i: Sh
 
 /** Fake PITR on the live instance: `fail` makes scheduling throw; `restored` runs on the restart (null: none applies). */
 async function fakePitr(shard: string, o: { fail?: boolean; restored?: ((sql: SqlStorage) => void) | null; keepMarker?: boolean } = {}): Promise<FakePitr> {
-  const fake: FakePitr = { scheduled: [], atSchedule: null };
+  const fake: FakePitr = { scheduled: [], atSchedule: null, restarted: false };
   await runInDurableObject(shardStub(shard), (_i: Shard, state) => {
     const storage = state.storage as unknown as { onNextSessionRestoreBookmark: (b: string) => Promise<string>; get: (k: string) => Promise<unknown>; delete: (k: string) => Promise<boolean> };
     storage.onNextSessionRestoreBookmark = async (b: string) => {
@@ -435,14 +438,15 @@ async function fakePitr(shard: string, o: { fail?: boolean; restored?: ((sql: Sq
       const abort = s.abort.bind(state);
       s.abort = (reason?: string) => {
         if (!fake.scheduled.length) return abort(reason);
-        // Durably before the restart (writes of a turn that aborts are dropped), as the platform's swap would be.
-        void (async () => {
+        // Durably before the restart (writes of a turn that aborts are dropped), as the platform's swap would be. Nothing gets in until then.
+        void state.blockConcurrencyWhile(async () => {
           restored(state.storage.sql);
           // The marker is newer than the bookmark: the restored database does not have it.
           if (!o.keepMarker) await storage.delete(AHEAD_MARKER_KEY);
           await state.storage.sync();
+          fake.restarted = true;
           abort(reason);
-        })();
+        }).catch(() => undefined);
       };
     }
   });
@@ -546,7 +550,7 @@ describe("restore of a shard refused by RuntimeSchemaTooNew, from the older runt
   it("a finish on the instance that scheduled it says not restarted yet", async () => {
     const shard = "pitr:ahead-same";
     const target = await aheadShard(shard);
-    await fakePitr(shard, { restored: toDeployBookmark });
+    const fake = await fakePitr(shard, { restored: toDeployBookmark });
     const prepared = await shardStub(shard).restorePrepare(shard, target, "same", { discardNewer: true });
     expect(prepared).toMatchObject({ undo: UNDO });
     expect(prepared.rows.map((b) => b.bookmark)).toContain(target);
@@ -557,11 +561,12 @@ describe("restore of a shard refused by RuntimeSchemaTooNew, from the older runt
     await runInDurableObject(system(), (_i, state) => {
       state.storage.sql.exec("UPDATE _ember_restores SET next_at = 0 WHERE nonce = ?", prepared.nonce);
     });
-    await runDurableObjectAlarm(system());
+    await runAlarm(system());
+    await vi.waitFor(() => expect(fake.restarted).toBe(true), SOON);
     await runInDurableObject(system(), (_i, state) => {
       state.storage.sql.exec("UPDATE _ember_restores SET next_at = 0 WHERE nonce = ?", prepared.nonce);
     });
-    await runDurableObjectAlarm(system());
+    await runAlarm(system());
     expect(await mine(shard)).toEqual([]);
     expect((await shardStub(shard).status(shard))).toMatchObject({ ready: true, migrationError: null });
   });
