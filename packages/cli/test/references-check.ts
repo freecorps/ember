@@ -144,7 +144,25 @@ function nameOf(fn: ts.Node): { of: ts.Node; name: ts.Identifier } | undefined {
   const { name } = at as ts.FunctionDeclaration;
   return (ts.isFunctionDeclaration(at) || ts.isMethodDeclaration(at) || ts.isVariableDeclaration(at) || ts.isPropertyAssignment(at) || ts.isPropertyDeclaration(at)) && name && ts.isIdentifier(name) ? { of: at, name } : undefined;
 }
+const starts = new WeakMap<ts.SourceFile, Map<number, ts.Node>>();
+/** The innermost node that `pos` is in. */
 function tokenAt(sf: ts.SourceFile, pos: number): ts.Node {
+  let at = starts.get(sf);
+  if (!at) {
+    // (Each file is gone through once: the innermost node that starts at a place is the last one met there.)
+    const known = (at = new Map<number, ts.Node>());
+    const visit = (n: ts.Node): void => {
+      const start = n.getStart(sf);
+      if (start < n.end) known.set(start, n);
+      ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(sf, visit);
+    starts.set(sf, at);
+  }
+  return at.get(pos) ?? within(sf, pos);
+}
+/** The same of a place where no node starts: in a text (`o["run"]`). */
+function within(sf: ts.SourceFile, pos: number): ts.Node {
   let n: ts.Node = sf;
   for (;;) {
     const next: ts.Node | undefined = ts.forEachChild(n, (c) => (c.getStart(sf) <= pos && pos < c.end ? c : undefined));

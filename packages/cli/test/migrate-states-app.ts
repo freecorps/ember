@@ -3,9 +3,9 @@ import { readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import ts from "typescript";
 import { afterAll, expect } from "vitest";
-import { app, compare, HEAD, holes, type App } from "./migrate-app.ts";
+import { app, compare, convert, HEAD, holes, start, type App } from "./migrate-app.ts";
 
-export const reasons = (a: App, builder = "lend") => a.r.findings.find((f) => f.code === "custom-builder" && f.message.startsWith(`${builder} (`))?.message;
+export const reasons = (a: Pick<App, "r">, builder = "lend") => a.r.findings.find((f) => f.code === "custom-builder" && f.message.startsWith(`${builder} (`))?.message;
 export const SIGNED = `if (!(await ctx.auth.getUserIdentity())) throw new Error("denied");`;
 /** Two books, and what the state has by then. */
 export const ADD = (builder: string, more = "") => `${builder}({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { const book = await ctx.db.get(id); for (const n of [1, 2]) await ctx.db.insert("docs", { body: book.body + n }); ${more} return book.body; } } as any)`;
@@ -85,8 +85,9 @@ let ways = 0;
 /** Whether it converts; when it does, both answer and write the same. */
 export async function convertsHere(source: string, files: Files = {}, imports = ""): Promise<boolean> {
   const text = `${HEAD}${imports}${PRE}${source}`;
-  if (reasons(await app(`way-${++ways}`, text, files, true))) return false;
-  const a = await app(`way-${ways}-run`, text, files);
+  const c = convert(`way-${++ways}`, text, files);
+  if (reasons(c)) return false;
+  const a = await start(c);
   expect(holes(await compare(a, [{ fn: "lendFn", kind: "mutation" }])), a.text).toEqual({});
   converted.push([`${expect.getState().currentTestName} (${basename(a.dir)})`, a.dir]);
   return true;

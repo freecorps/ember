@@ -53,8 +53,8 @@ export const copiedAndNot = (findings: App["r"]["findings"]): string[] => {
   return said("mixed-ctx", / takes .*(no synchronous copy can be made|a synchronous copy .* would still be async)/).filter((x) => copied.includes(x));
 };
 
-/** Converts an app of one module of functions, `b.ts` (and others it imports), runs codegen on it and loads it. */
-export async function app(name: string, b: string, files: Record<string, string> = {}, onlyConverted?: unknown) {
+/** Converts an app of one module of functions, `b.ts` (and others it imports). */
+export function convert(name: string, b: string, files: Record<string, string> = {}) {
   const dir = join(root, name);
   const write = (path: string, text: string) => {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
@@ -78,8 +78,10 @@ export async function app(name: string, b: string, files: Record<string, string>
   const { r, a } = analysisOf(() => migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") }));
   expect(missedIn(join(dir, "convex"), a).missed, `${name}: references the index misses`).toEqual([]);
   expect(copiedAndNot(r.findings), `${name}: a copy, and an item that there is none`).toEqual([]);
-  // (Of some apps only what the codemod says is asked: they do not run.)
-  if (onlyConverted) return { r } as never;
+  return { r, dir, b };
+}
+/** Runs codegen on a converted app, and loads it. */
+export async function start({ r, dir, b }: ReturnType<typeof convert>) {
   const gen = await codegen(loadProject(dir));
   const load = async (f: string) => (await import(pathToFileURL(join(dir, "ember", f)).href)) as Record<string, unknown>;
   const triggers = r.files.some((f) => f.file === "triggers.ts") ? ((await load("triggers.ts")).default as TriggersDefinition) : undefined;
@@ -89,7 +91,12 @@ export async function app(name: string, b: string, files: Record<string, string>
   const refuses = (fn: string) => typeof (b2[fn] as { notMigrated?: string } | undefined)?.notMigrated === "string";
   return { r, gen, t, dir, refuses, text: readFileSync(join(dir, "ember", "b.ts"), "utf8"), lines: b.split("\n") };
 }
-export type App = Awaited<ReturnType<typeof app>>;
+export type App = Awaited<ReturnType<typeof start>>;
+/** Both. (Of some apps only what the codemod says is asked: they do not run.) */
+export async function app(name: string, b: string, files: Record<string, string> = {}, onlyConverted?: unknown): Promise<App> {
+  const converted = convert(name, b, files);
+  return onlyConverted ? ({ r: converted.r } as never) : start(converted);
+}
 export type Outcome = { value: unknown } | { error: string };
 export const REFUSED: Outcome = { error: "refused" };
 /** What the codemod wrote to refuse a call: a builder's `notMigrated`, a trigger's `throw`. */

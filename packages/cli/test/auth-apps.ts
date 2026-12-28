@@ -15,6 +15,7 @@ import { lazyActionModules } from "../src/build.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { isDiscovered, RESERVED } from "../src/modules.ts";
 import { CONFIG, project } from "./better-auth-app.ts";
+import { transpiled } from "./transpiled.ts";
 
 export type Files = Record<string, string>;
 type Options = Record<string, unknown>;
@@ -52,7 +53,7 @@ function runner(files: Files, given: Record<string, string>) {
     if (known) return known.exports;
     const module = { exports: {} as Record<string, unknown> };
     cache.set(file, module);
-    const js = ts.transpileModule(files[file]!, { fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
+    const js = transpiled(files[file]!, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }, file);
     const require = (spec: string): unknown => {
       if (spec === "@freecorps/ember-server") return server;
       if (!spec.startsWith(".") || spec.includes("_generated")) return lib;
