@@ -2,6 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { rolldown } from "rolldown";
 
 /*
@@ -24,8 +25,8 @@ import { rolldown } from "rolldown";
  * - A project's `define`s: the plugin sets them on `globalThis` in workerd, so the build does not see them.
  *
  * What does not, and fails the run instead of passing for nothing: `vi.mock` and `vi.doMock` of what the build has or imports,
- * and `vi.resetModules`, which reach only what Vitest loads (`refuseMocks`); and `vi.spyOn` of a module's namespace, which is
- * frozen. Spy on a prototype or an object, or run the test in a config without this plugin.
+ * and `vi.resetModules`, which reach only what Vitest loads (vitest.workerd-bundle-setup.mjs); and `vi.spyOn` of a module's
+ * namespace, which is frozen. Spy on a prototype or an object, or run the test in a config without this plugin.
  *
  * What differs and changes no result: a namespace has its keys in the order of the alphabet, and not a name that two
  * `export *` both bring, as the ES specification says (Vitest: the order of the source, and the first of the two). Nothing can
@@ -53,6 +54,7 @@ const ONCE = `{ const once = Symbol.for("ember-code"); if (globalThis[once]) thr
 /** What workerd has, or Vitest has loaded in it. */
 const EXTERNAL = /^(?:cloudflare|workerd|node):|^vitest(?:\/|$)|^@vitest\//;
 const RUNNER = /\/node_modules\/(?:\.bun\/[^/]+\/node_modules\/)?(?:vitest|@vitest|@cloudflare\/vitest-plugin)\//;
+const SETUP = fileURLToPath(new URL("./vitest.workerd-bundle-setup.mjs", import.meta.url));
 const OURS = { ember: "workerd-bundle" };
 /** The directory of a build, with the process that it is of. */
 const DIR = /^ember-code-(\d+)-/;
@@ -78,6 +80,7 @@ export function workerdBundle({ inline, also = [] } = {}) {
     configureVitest({ vitest, project }) {
       if (vitest.config.watch || vitest.config.related || vitest.config.changed) return;
       projects.add(project);
+      project.config.setupFiles.push(SETUP);
       const { onStackTrace } = project.config;
       project.config.onStackTrace = (error, frame) => {
         if (at) Object.assign(frame, at(frame));
@@ -113,9 +116,7 @@ async function entriesOf(ctx, projects, bundled, also) {
     if (seen.has(file)) return;
     seen.add(file);
     // Also finds what looks like an import in a comment or a type: an entry too many costs nothing.
-    const source = readFileSync(file, "utf8");
-    await refuseMocks(ctx, file, source, bundled);
-    const imports = new Set([...source.matchAll(/\b(?:from|import)\s*\(?\s*(["'])([^"'\n]+)\1/g)].map((m) => m[2]));
+    const imports = new Set([...readFileSync(file, "utf8").matchAll(/\b(?:from|import)\s*\(?\s*(["'])([^"'\n]+)\1/g)].map((m) => m[2]));
     await Promise.all(
       [...imports].map(async (id) => {
         if (EXTERNAL.test(id)) return;
@@ -131,20 +132,6 @@ async function entriesOf(ctx, projects, bundled, also) {
   return new Map([...entries].sort().map((file, i) => [file, `${i}-${path.basename(file).replace(/\W/g, "_")}`]));
 }
 
-/** A mock that would reach the test's own import of a module, and not the code under test, is an error. (Also in a comment: say it in other words.) */
-async function refuseMocks(ctx, file, source, bundled) {
-  for (const { 1: call, 3: id, index } of source.matchAll(/\b(?:vi|vitest)\s*\.\s*(mock|doMock|resetModules)\s*(?:<[^;]*?>\s*)?\(\s*(?:import\s*\(\s*)?(?:(["'`])([^"'`\n]+)\2)?/g)) {
-    // (A path that is computed may be any module's.)
-    const resolved = id === undefined || EXTERNAL.test(id) ? null : await ctx.resolve(id, file, { custom: OURS, skipSelf: true });
-    if (resolved && !resolved.external && !bundled(fileOf(resolved.id))) continue;
-    const line = source.slice(0, index).split("\n").length;
-    throw new Error(
-      `vitest.workerd-bundle.mjs: ${file}:${line}: vi.${call}(${id === undefined ? "" : JSON.stringify(id)}) does not reach the code under test, which workerd loads as one file. ` +
-        (call === "resetModules" ? "Put what needs new modules in a test file of its own." : "Use vi.spyOn on a prototype or an object, or run the test in a config without workerdBundle()."),
-    );
-  }
-}
-
 /** Removes the builds of runs that were killed: their process is gone, or its number is another's by now. */
 function removeLeft() {
   for (const name of readdirSync(tmpdir())) {
@@ -152,12 +139,20 @@ function removeLeft() {
     if (!pid) continue;
     const dir = path.join(tmpdir(), name);
     try {
-      if (Date.now() - statSync(dir).mtimeMs < 24 * 3_600_000) process.kill(pid, 0);
-      else rmSync(dir, { recursive: true, force: true });
-    } catch (e) {
-      // (EPERM: the process of another user. ENOENT: another run was faster.)
-      if (e.code === "ESRCH") rmSync(dir, { recursive: true, force: true });
+      if (Date.now() - statSync(dir).mtimeMs < 24 * 3_600_000 && runs(pid)) continue;
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Another run was faster, or it is another user's: nothing that this run needs.
     }
+  }
+}
+function runs(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // (EPERM: the process of another user.)
+    return e.code !== "ESRCH";
   }
 }
 

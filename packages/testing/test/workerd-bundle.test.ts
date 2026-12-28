@@ -1,7 +1,7 @@
 // What a run on the build of the code under test (vitest.workerd-bundle.mjs) says when it fails, what it refuses, and what it
 // leaves behind. What the build must not change is test/workerd-bundle, in workerd (vitest.workerd-bundle.config.ts).
 import { execFile, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,28 +48,34 @@ test("a module that the build does not have fails the run, and never becomes a s
 });
 
 test.each([
-  ["mocks", 4, 'vi.mock("../packages/lib/src/state.ts")'],
-  ["mocks-typed", 5, 'vi.doMock("../packages/lib/src/state.ts")'],
-  ["mocks-platform", 4, 'vi.mock("cloudflare:workers")'],
-  ["resets", 5, "vi.resetModules()"],
-])("%s: what would not reach the code under test fails the run", { timeout: 60_000 }, async (file, line, call) => {
+  ["mocks", 'vi.mock("../packages/lib/src/state.ts")'],
+  ["mocks-last", 'vi.mock("../packages/lib/src/state.ts")'],
+  ["mocks-platform", 'vi.mock("cloudflare:workers")'],
+  ["resets", "vi.resetModules()"],
+])("%s: what would not reach the code under test fails the run", { timeout: 60_000 }, async (file, call) => {
   const said = await run(file);
-  expect(said).toContain(`fails/${file}.test.ts:${line}: ${call} does not reach the code under test`);
+  expect(said).toContain(`${call} does not reach the code under test`);
   expect(said).toContain("Test Files  1 failed (1)");
-  expect(said).toContain("no tests");
 });
 
 test("a run removes its build, and those of runs that were killed, but not another run's", { timeout: 60_000 }, async () => {
   const gone = spawnSync(process.execPath, ["-e", ""]).pid;
   const old = `ember-code-${process.pid}-old`;
-  for (const name of [`ember-code-${gone}-killed`, old, `ember-code-${process.pid}-running`]) {
+  const locked = `ember-code-${gone}-locked`;
+  for (const name of [`ember-code-${gone}-killed`, locked, old, `ember-code-${process.pid}-running`]) {
     mkdirSync(path.join(tmp, name));
     writeFileSync(path.join(tmp, name, "ember-code.mjs"), "");
   }
   // Two days: the process that has the number now is another.
   utimesSync(path.join(tmp, old), new Date(Date.now() - 2 * 86_400_000), new Date(Date.now() - 2 * 86_400_000));
-  expect(await run("throws")).toContain("Error: from the sources");
-  expect(builds()).toEqual([`ember-code-${process.pid}-running`]);
+  // As another user's: one that cannot be deleted is left, and does not stop the run.
+  chmodSync(path.join(tmp, locked), 0o555);
+  try {
+    expect(await run("throws")).toContain("Error: from the sources");
+    expect(builds().sort()).toEqual([locked, `ember-code-${process.pid}-running`].sort());
+  } finally {
+    chmodSync(path.join(tmp, locked), 0o755);
+  }
 });
 
 test("`vitest related` finds the tests of a source", { timeout: 60_000 }, async () => {

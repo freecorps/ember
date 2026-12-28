@@ -1,7 +1,7 @@
 // What vitest.workerd-bundle.mjs must not change. The same tests in three projects (vitest.workerd-bundle.config.ts): `modules` loads each
 // module by itself, as Vitest does; `bundle` and `flag` load the build. other.test.ts is the other file of the run.
 import { env, runInDurableObject } from "cloudflare:test";
-import { expect, inject, test, vi } from "vitest";
+import { expect, inject, test, vi, vitest } from "vitest";
 import { Counter as Deep } from "./packages/lib/src/counter.ts";
 import { FLAG } from "./packages/lib/src/flag.ts";
 import { bump, count, Counter, later, stateLater } from "./packages/lib/src/index.ts";
@@ -59,6 +59,31 @@ test("a spy on a namespace is what the object calls, or it is refused", async ()
   const spy = vi.spyOn(state, "bump").mockReturnValue(-7);
   expect(await COUNTER.getByName("a").add()).toBe(-7);
   spy.mockRestore();
+});
+
+test.runIf(inject("bundled"))("a mock that the code would not see is refused, however it is written", async () => {
+  const mocker = (globalThis as unknown as { __vitest_mocker__: { resolveMocks(): Promise<void>; constructor: { pendingIds: unknown[] } } }).__vitest_mocker__;
+  const { doMock, resetModules } = vi;
+  const path = "./packages/lib/src/state.ts";
+  const mocks: Array<() => unknown> = [
+    () => vi.doMock(path),
+    () => vi?.doMock(path),
+    () => vi!.doMock(path),
+    () => vi["doMock"](path),
+    () => vi.doMock<{ count: number; bump: () => number }>(path as never, () => ({ count: 7 })),
+    () => vitest.doMock(path),
+    () => doMock(path),
+    () => vi.doMock.call(vi, path as never),
+    () => vi.clearAllMocks().doMock(path),
+    () => vi.doMock("cloudflare:workers"),
+  ];
+  for (const mock of mocks) {
+    mock();
+    await expect(mocker.resolveMocks(), String(mock)).rejects.toThrow("does not reach the code under test");
+    mocker.constructor.pendingIds.length = 0;
+  }
+  const resets = [() => vi.resetModules(), () => vi?.resetModules(), () => vi["resetModules"](), () => vitest.resetModules(), () => resetModules(), () => vi.resetModules.call(vi), () => vi.clearAllMocks().resetModules()];
+  for (const reset of resets) expect(reset, String(reset)).toThrow("does not reach the code under test");
 });
 
 test("two functions of one name in two modules keep it", () => {
