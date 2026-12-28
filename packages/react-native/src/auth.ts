@@ -146,6 +146,8 @@ const MAX_RESET_REMINTS = 3;
  * `feedMaxAge` (60 s) and the 1 s between clocks (docs/design/auth-refresh.md §5.1), and some to spare.
  */
 const LATE_GRANT_MS = 65_000;
+/** Not the device's clock, which may be set meanwhile. */
+const upFor = () => (typeof performance === "undefined" ? Date.now() : performance.now());
 
 export class AuthError extends Error {
   constructor(
@@ -389,9 +391,9 @@ export class EmberAuthClient {
     if (grantValue) headers["x-ember-grant"] = grantValue;
     let url = "";
     const send = () => {
-      // Without the header the Worker may answer from its own cache, where a grant from before this client's write can be:
-      // with this query the Auth object answers, on both paths (docs/design/auth-refresh.md §5.1).
-      const now = ofGrant && !headers["x-ember-grant"] && (grantValue === "none" || this.now() < this.lateUntil);
+      // Without the header the Worker may answer from its own cache, where a grant from before this client's write, or from
+      // before what a `fresh` call is about, can be: with this query the Auth object answers, on both paths (docs/design/auth-refresh.md §5.1).
+      const now = ofGrant && !headers["x-ember-grant"] && (grantValue === "none" || init.fresh || upFor() < this.lateUntil);
       const query = init.query || now ? "?" + new URLSearchParams({ ...init.query, ...(now && { disableCookieCache: "true" }) }).toString() : "";
       url = this.base + path + query;
       return this.fetchImpl(url, { method, headers, redirect: "manual", ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
@@ -512,7 +514,7 @@ export class EmberAuthClient {
   private dropGrant(): void {
     this.resetGen++;
     this.afterReset = true;
-    this.lateUntil = this.now() + LATE_GRANT_MS;
+    this.lateUntil = upFor() + LATE_GRANT_MS;
     // A mint in flight stays: it sees the new generation and mints again, so whoever waits on it gets the new claims.
     this.jwt = null;
     if (this.grant !== null) {

@@ -205,7 +205,9 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         try {
           const first = await get(false);
           ends = true;
-          if (!none || typeof tokenOf(first.data) === "string" || statusOf(first.error) === 401 || statusOf(first.error) === 429) return first;
+          const status = Number(statusOf(first.error));
+          // (401: no session. 429 and a 5xx: the server's own, which a second call would only load more.)
+          if (!none || typeof tokenOf(first.data) === "string" || status === 401 || status === 429 || status >= 500) return first;
         } catch (e) {
           if (!none) throw e;
         }

@@ -740,7 +740,7 @@ describe("EmberAuthProvider", () => {
       const { sent, hook, answers, write, token } = await signedIn(PAGE);
       await token();
       await write();
-      answers.push(down, down, () => new Response(null, { status: 503 }), () => new Response(null, { status: 503 }));
+      answers.push(down, down, () => new Response(null, { status: 503 }));
       await expect(token()).rejects.toThrow();
       await expect(token()).rejects.toThrow("answered 503");
       hook.mockClear();
@@ -749,7 +749,7 @@ describe("EmberAuthProvider", () => {
       await token();
       await write();
       await token();
-      expect(sent).toEqual([null, "none", "query", "none", "query", "none", null, "none"]);
+      expect(sent).toEqual([null, "none", "query", "none", "none", null, "none"]);
     });
 
     it.each<[string, () => Response | Promise<never>]>([
@@ -766,13 +766,16 @@ describe("EmberAuthProvider", () => {
       expect(sent).toEqual([..."12"].flatMap(() => ["none", "query", null, null, null]));
     });
 
-    it("one second try, and none when the session has ended or it is too often", async () => {
+    it("no second try when the session has ended, it is too often, or the server fails", async () => {
       const { sent, answers, write, token } = await signedIn(PAGE);
       await write();
-      answers.push(() => new Response(null, { status: 429 }), () => new Response(null, { status: 401 }));
-      await expect(token()).rejects.toThrow("answered 429");
+      for (const status of [429, 500, 503]) {
+        answers.push(() => new Response(null, { status }));
+        await expect(token()).rejects.toThrow(`answered ${status}`);
+      }
+      answers.push(() => new Response(null, { status: 401 }));
       expect(await token()).toBeNull();
-      expect(sent).toEqual(["none", "none"]);
+      expect(sent).toEqual(["none", "none", "none", "none"]);
     });
 
     it.each<[string, () => Response | Promise<never>, object, Array<string | null>]>([
