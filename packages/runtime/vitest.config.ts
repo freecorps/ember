@@ -102,11 +102,19 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
 // two rows (#493, src/turn-guard.ts).
 const STRICT = { __EMBER_GUARD_TEST__: "true" };
 
-const CI = !!process.env.CI;
 // The objects' databases are in the temporary directory, and the tests wait for each `sync()`: 0.2 to 9 ms on a CI runner's disk, by the
-// runner, and 0.002 ms in memory. On the slowest of 48 the sweeps, thousands of syncs each, reached their 240 s. A shard needs up to 2 GB.
-const MEMORY = "/dev/shm";
-if (CI && existsSync(MEMORY) && ((s) => s.bavail * s.bsize)(statfsSync(MEMORY)) > 4 * 2 ** 30) process.env.TMPDIR = MEMORY;
+// runner, and 0.002 ms in memory. On the slowest of 48 the sweeps, thousands of syncs each, reached their 240 s. So CI keeps them in
+// memory, except at night (`EMBER_TESTS_ON_DISK` of ci.yml): a slow disk shows faults that memory hides. A laptop uses its disk too.
+const inMemory = !!process.env.CI && !process.env.EMBER_TESTS_ON_DISK;
+if (inMemory) {
+  const memory = "/dev/shm";
+  /** GB. A shard's databases take up to 2. */
+  const needed = 3;
+  const { bavail, bsize } = existsSync(memory) ? statfsSync(memory) : { bavail: 0, bsize: 0 };
+  const free = (bavail * bsize) / 2 ** 30;
+  if (free < needed) throw new Error(`The runtime's tests keep their databases in ${memory} in CI, which has ${free.toFixed(1)} GB free: they need ${needed} (packages/runtime/vitest.config.ts)`);
+  process.env.TMPDIR = memory;
+}
 
 export default defineConfig({
   ...workerdSourceResolve,
@@ -127,10 +135,10 @@ export default defineConfig({
     ...workerdTest,
     testTimeout: 20_000,
     hookTimeout: 20_000,
-    // Each file is in a workerd of its own, so files side by side share nothing. In CI as many at a time as a runner has CPUs. On a laptop
-    // two. For another number set VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
+    // Each file is in a workerd of its own, so files side by side share nothing. In memory as many at a time as a CI runner has CPUs, on a
+    // disk two. For another number set VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
     fileParallelism: true,
-    maxWorkers: CI ? 4 : 2,
+    maxWorkers: inMemory ? 4 : 2,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4.5) },
     projects: [
       { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", "test/gidx-model/**", "test/projection-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
