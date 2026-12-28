@@ -45,6 +45,7 @@
  * - **I-quiescent**, from every state: the same with no write (S's instance runs a pass, as its alarm, or the finish step
  *   of a restore, would).
  */
+import { clone, completion, explore as check, peek, replay as run, type Counts, type Model, type Result, type Step as ModelStep, type Violation } from "../commands-model/checker.ts";
 
 export type Seed = {
   /** #396 seed 1: the mark ignores the epoch (today's rule: one mark per source, no epoch sent). */
@@ -105,6 +106,8 @@ export interface ModelOptions {
   quiescent?: boolean;
   /** Check I-mono (default true). */
   mono?: boolean;
+  /** The completions start from the whole state, without the resets: what `reference.test.ts` holds those to. */
+  whole?: boolean;
 }
 
 export type Why = "first" | "rebuilt" | "generation" | "unreadable" | "self-check" | "refused";
@@ -153,15 +156,6 @@ export interface State {
   recorded: number[];
 }
 
-// State is a tree of plain records, dense arrays and JSON scalars. Copy each occurrence
-// independently, as a JSON round trip would, without serializing every transition.
-function clone<T>(v: T): T {
-  if (v === null || typeof v !== "object") return v;
-  if (Array.isArray(v)) return v.map(clone) as T;
-  const copy = { ...v };
-  for (const key in copy) copy[key] = clone(copy[key]);
-  return copy;
-}
 /** T's held epoch for a mark its own restore brought back without one (`UNKNOWN_LINEAGE`): below every epoch and the clock. */
 const UNKNOWN = -1;
 /** A marker's `uver` until its answer: above every real one and exactly representable in a JSON key. */
@@ -170,7 +164,7 @@ const PENDING = Number.MAX_SAFE_INTEGER;
 const OTHER: Record<string, User> = { X: { live: true, val: 1, uver: 1 } };
 const homeOf = (user: string): "S" | "O" => (user in OTHER ? "O" : "S");
 
-export function initial(o: ModelOptions): State {
+function initial(o: ModelOptions): State {
   const st: State = {
     s: { users: {}, outbox: [], seq: 0, tip: 0, sev: {}, meta: null, announce: null },
     inst: 0,
@@ -239,7 +233,6 @@ function read(st: State, user: string): Read {
   return u.live ? { live: true, val: u.val, uver: u.uver } : { live: false, uver: u.uver };
 }
 
-export type Counts = Record<string, number>;
 const count = (c: Counts, k: string) => void (c[k] = (c[k] ?? 0) + 1);
 
 /** A new epoch, past the stored one and `floor` (the clock never goes back here: past every epoch minted before). */
@@ -280,8 +273,6 @@ function pass(st: State, seed: Seed, c: Counts): void {
   if (st.s.announce.epoch === lin.epoch && (st.s.tip > 0 || st.s.announce.all) && !seed.noAnnounce) st.msgs.push({ inst: st.inst, lin, tip: st.s.tip, rows: [], announce: true, old: false });
   st.s.announce = null;
 }
-
-type Violation = string;
 
 /** A user's marker (reconciled through its home), its applied `uver` reset. */
 function marker(st: State, user: string, gen: number, seed: Seed): void {
@@ -436,7 +427,7 @@ function audited(st: State, seed: Seed, c: Counts): void {
   for (const user of Object.keys(st.s.sev).sort()) if (st.s.sev[user]! > from) queue(st, user, st.s.users[user]!);
 }
 
-export type Step = { name: string; fault?: boolean; run: (st: State, out: Violation[], c: Counts) => void };
+type Step = ModelStep<State>;
 
 const USERS = (t: AppState) => [...new Set(t.inbox.map((x) => x.user))].sort();
 const newInstance = (x: State) => {
@@ -445,7 +436,7 @@ const newInstance = (x: State) => {
   x.acks = [];
 };
 
-export function enabled(st: State, o: ModelOptions, seed: Seed): Step[] {
+function enabled(st: State, o: ModelOptions, seed: Seed): Step[] {
   const steps: Step[] = [];
   const fault = (name: string, when: boolean, run: (x: State, c: Counts) => void) => {
     if (when && !st.done.includes(name))
@@ -557,34 +548,36 @@ export function enabled(st: State, o: ModelOptions, seed: Seed): Step[] {
 const ORDER = ["deliver", "ack", "pass", "sweep", "audit", "reconciled", "read", "apply", "drop", "send"];
 
 /** Completed deterministically, with a probe write of W first (I-final) or none (I-quiescent): T holds the homes' state. */
-export function finish(st0: State, o: ModelOptions, seed: Seed, probe: boolean): Violation[] {
-  const st = clone(st0);
-  const out: Violation[] = [];
-  const c: Counts = {};
+function finisher(o: ModelOptions, seed: Seed, probe: boolean): (st0: State) => Violation[] {
   const name = probe ? "I-final" : "I-quiescent";
-  if (probe) write(st, "W+");
   const done: ModelOptions = { ...o, script: [], sends: Infinity };
-  for (let round = 0; round < 200; round++) {
-    const steps = enabled(st, done, seed).filter((s) => !s.fault);
-    if (!steps.length) break;
-    let next: Step | undefined;
-    for (const prefix of ORDER) {
-      next = steps.find((s) => s.name.startsWith(prefix));
-      if (next) break;
-    }
-    (next ?? steps[0]!).run(st, out, c);
-    if (out.length) return out.map((v) => `${v} (${name}'s completion)`);
-  }
-  if (st.s.outbox.length || st.msgs.length || st.t.inbox.length || st.reads.length || st.t.sweep || st.audit) return [`${name}: no convergence within 200 steps (outbox ${st.s.outbox.length}, in flight ${st.msgs.length}, inbox ${st.t.inbox.length})`];
-  const want: Record<string, number> = {};
-  for (const [u, v] of Object.entries(st.s.users)) if (v.live) want[u] = v.val;
-  if (o.preSources) for (const [u, v] of Object.entries(OTHER)) if (v.live) want[u] = v.val;
-  const got = JSON.stringify(Object.fromEntries(Object.entries(st.t.app).sort()));
-  const exp = JSON.stringify(Object.fromEntries(Object.entries(want).sort()));
-  // The residual (auth-sharding.md §5.2): a restore to a point before S's first row to T, outside Ember, leaves S nothing
-  // that names T; T learns the epoch with S's next row to it (I-final), not before.
-  if (got !== exp && !(probe === false && st.s.tip === 0)) return [`${name}: T holds ${got}, the homes have ${exp}`];
-  return [];
+  const end = (st: State): Violation[] => {
+    if (st.s.outbox.length || st.msgs.length || st.t.inbox.length || st.reads.length || st.t.sweep || st.audit) return [`${name}: no convergence within 200 steps (outbox ${st.s.outbox.length}, in flight ${st.msgs.length}, inbox ${st.t.inbox.length})`];
+    const want: Record<string, number> = {};
+    for (const [u, v] of Object.entries(st.s.users)) if (v.live) want[u] = v.val;
+    if (o.preSources) for (const [u, v] of Object.entries(OTHER)) if (v.live) want[u] = v.val;
+    const got = JSON.stringify(Object.fromEntries(Object.entries(st.t.app).sort()));
+    const exp = JSON.stringify(Object.fromEntries(Object.entries(want).sort()));
+    // The residual (auth-sharding.md §5.2): a restore to a point before S's first row to T, outside Ember, leaves S nothing
+    // that names T; T learns the epoch with S's next row to it (I-final), not before.
+    if (got !== exp && !(probe === false && st.s.tip === 0)) return [`${name}: T holds ${got}, the homes have ${exp}`];
+    return [];
+  };
+  return completion({ enabled: (st: State) => enabled(st, done, seed) }, ORDER, end, {
+    budget: 200,
+    late: end,
+    by: `${name}'s completion`,
+    begin: (st) => {
+      // Only the faults read these, and `sends` has no bound here: states that differ in them alone complete alike.
+      if (!o.whole) {
+        st.bookmark = null;
+        st.tBookmark = null;
+        st.done = [];
+        st.sends = 0;
+      }
+      if (probe) write(st, "W+");
+    },
+  });
 }
 
 /** I-mono: T's epoch for S never goes back, nor its mark within one epoch and switch count. */
@@ -596,103 +589,89 @@ function mono(before: Hw | null, after: Hw | null): Violation | null {
 }
 
 /**
- * A state's key, up to what no rule can tell apart: epochs only compare (and a mint takes the clock + 1, past all), and
+ * A state's form, up to what no rule can tell apart: epochs only compare (and a mint takes the clock + 1, past all), and
  * markers are only told apart by identity (one per user at most; any marker's `pseq` is below every row's). Both are
  * renamed to their rank among the values present, so two states that differ only in those numbers are one.
  */
-function keyOf(st0: State): string {
-  const st = clone(st0);
-  const epochs = new Set<number>([st.clock]);
-  const markers = new Set<number>([st.nextMarker]);
-  const metas = [st.s, ...(st.bookmark ? [st.bookmark] : [])];
-  const hws = [st.t.hw, st.tBookmark?.hw ?? null];
-  const inboxes = [st.t.inbox, ...(st.tBookmark ? [st.tBookmark.inbox] : [])];
-  const visit = (f: (v: number | null) => number | null) => {
-    for (const s of metas) {
-      if (s.meta) s.meta = "epoch" in s.meta ? { ...s.meta, epoch: f(s.meta.epoch)! } : { ...s.meta, after: f(s.meta.after) };
-      if (s.announce) s.announce.epoch = f(s.announce.epoch)!;
+function canonical(st: State): void {
+  const read = peek(st);
+  const epochs = new Set<number>([read.clock]);
+  // `UNKNOWN` (-1) is no epoch: kept as is, below every rank.
+  const epoch = (v: number | null) => void (v !== null && v !== UNKNOWN && epochs.add(v));
+  for (const s of [read.s, read.bookmark]) {
+    if (s?.meta) epoch("epoch" in s.meta ? s.meta.epoch : s.meta.after);
+    if (s?.announce) epoch(s.announce.epoch);
+  }
+  if (read.lin) epoch(read.lin.epoch);
+  for (const m of read.msgs) if (m.lin) epoch(m.lin.epoch);
+  for (const a of read.acks) {
+    epoch(a.epoch);
+    if ("refused" in a.answer) epoch(a.answer.epoch);
+  }
+  for (const h of [read.t.hw, read.tBookmark?.hw]) if (h) epoch(h.epoch);
+  if (read.audit) epoch(read.audit.epoch);
+  const markers = new Set<number>([read.nextMarker]);
+  for (const t of [read.t, read.tBookmark]) if (t) for (const x of t.inbox) if (x.marker !== null) markers.add(x.marker);
+  for (const r of read.reads) markers.add(r.marker);
+
+  const er = ranks(epochs);
+  if (er) {
+    const f = <V extends number | null>(v: V): V => (v === null || v === UNKNOWN ? v : (er.get(v)! as V));
+    for (const s of [st.s, st.bookmark]) {
+      if (s?.meta) s.meta = "epoch" in s.meta ? { ...s.meta, epoch: f(s.meta.epoch) } : { ...s.meta, after: f(s.meta.after) };
+      if (s?.announce) s.announce.epoch = f(s.announce.epoch);
     }
-    if (st.lin) st.lin.epoch = f(st.lin.epoch)!;
-    for (const m of st.msgs) if (m.lin) m.lin.epoch = f(m.lin.epoch)!;
+    if (st.lin) st.lin.epoch = f(st.lin.epoch);
+    for (const m of st.msgs) if (m.lin) m.lin.epoch = f(m.lin.epoch);
     for (const a of st.acks) {
       a.epoch = f(a.epoch);
       if ("refused" in a.answer) a.answer.epoch = f(a.answer.epoch);
     }
-    for (const h of hws) if (h) h.epoch = f(h.epoch);
+    for (const h of [st.t.hw, st.tBookmark?.hw]) if (h) h.epoch = f(h.epoch);
     if (st.audit) st.audit.epoch = f(st.audit.epoch);
-    st.clock = f(st.clock)!;
-  };
-  // `UNKNOWN` (-1) is no epoch: kept as is, below every rank.
-  visit((v) => (v !== null && v !== UNKNOWN && epochs.add(v), v));
-  const er = new Map([...epochs].sort((a, b) => a - b).map((v, i) => [v, i + 1]));
-  visit((v) => (v === null || v === UNKNOWN ? v : er.get(v)!));
-  for (const ib of inboxes) for (const x of ib) if (x.marker !== null) markers.add(x.marker);
-  for (const r of st.reads) markers.add(r.marker);
-  const mr = new Map([...markers].sort((a, b) => a - b).map((v, i) => [v, i + 1]));
-  for (const ib of inboxes)
-    for (const x of ib)
-      if (x.marker !== null) {
-        x.marker = mr.get(x.marker)!;
-        x.pseq = -x.marker;
-      }
-  for (const r of st.reads) r.marker = mr.get(r.marker)!;
-  st.nextMarker = mr.get(st.nextMarker)!;
-  return JSON.stringify(st);
+    st.clock = f(st.clock);
+  }
+  const mr = ranks(markers);
+  if (mr) {
+    for (const t of [st.t, st.tBookmark])
+      for (const x of t?.inbox ?? [])
+        if (x.marker !== null) {
+          x.marker = mr.get(x.marker)!;
+          x.pseq = -x.marker;
+        }
+    for (const r of st.reads) r.marker = mr.get(r.marker)!;
+    st.nextMarker = mr.get(st.nextMarker)!;
+  }
 }
-const sorted = (c: Counts): Counts => Object.fromEntries(Object.entries(c).sort(([a], [b]) => a.localeCompare(b)));
+/** Each number's rank from 1, or null when each is its own. */
+function ranks(of: Set<number>): Map<number, number> | null {
+  const sorted = [...of].sort((a, b) => a - b);
+  return sorted.every((v, i) => v === i + 1) ? null : new Map(sorted.map((v, i) => [v, i + 1]));
+}
 
-export interface Result {
-  states: number;
-  failing: { path: string[]; violations: Violation[] } | null;
-  /** How often each mechanism ran on the transitions into new states (shown to run). */
-  counts: Counts;
+export function lineageModel(o: ModelOptions, seed: Seed = {}): Model<State> {
+  const ends = [...(o.final === false ? [] : [finisher(o, seed, true)]), ...(o.quiescent === false ? [] : [finisher(o, seed, false)])];
+  return {
+    initial: () => initial(o),
+    enabled: (st) => {
+      const before = clone(st.t.hw);
+      return enabled(st, o, seed).map((step) => ({
+        ...step,
+        run: (x, out, c) => {
+          step.run(x, out, c);
+          const m = o.mono === false || step.name === "T restore" ? null : mono(before, peek(x).t.hw);
+          if (m) out.push(m);
+        },
+      }));
+    },
+    finish: (st) => ends.flatMap((end) => end(st)),
+    canonical,
+    records: { s: {}, t: {} },
+  };
 }
 
 /** Breadth first over every reachable state; stops at the first violation (its path is the shortest). */
-export function explore(o: ModelOptions, seed: Seed = {}, limit = 2_000_000): Result {
-  const start = initial(o);
-  const seen = new Set<string>([keyOf(start)]);
-  let frontier: Array<{ st: State; path: string[] }> = [{ st: start, path: [] }];
-  const counts: Counts = {};
-  const check = (st: State) => [...(o.final === false ? [] : finish(st, o, seed, true)), ...(o.quiescent === false ? [] : finish(st, o, seed, false))];
-  while (frontier.length) {
-    const next: typeof frontier = [];
-    for (const { st, path } of frontier) {
-      const fin = check(st);
-      if (fin.length) return { states: seen.size, failing: { path, violations: fin }, counts: sorted(counts) };
-      for (const step of enabled(st, o, seed)) {
-        const x = clone(st);
-        const out: Violation[] = [];
-        const c: Counts = {};
-        step.run(x, out, c);
-        const m = o.mono === false || step.name === "T restore" ? null : mono(st.t.hw, x.t.hw);
-        if (m) out.push(m);
-        if (out.length) return { states: seen.size, failing: { path: [...path, step.name], violations: out }, counts: sorted(counts) };
-        const k = keyOf(x);
-        if (seen.has(k)) continue;
-        seen.add(k);
-        if (seen.size > limit) throw new Error(`state space over ${limit}`);
-        for (const [n, v] of Object.entries(c)) counts[n] = (counts[n] ?? 0) + v;
-        next.push({ st: x, path: [...path, step.name] });
-      }
-    }
-    frontier = next;
-  }
-  return { states: seen.size, failing: null, counts: sorted(counts) };
-}
+export const explore = (o: ModelOptions, seed: Seed = {}, limit = 2_000_000): Result => check(lineageModel(o, seed), limit);
 
 /** Runs one trace by its steps' names (each must be enabled), then the end checks: what a hand-written counterexample does. */
-export function replay(o: ModelOptions, seed: Seed, path: string[]): Violation[] {
-  const st = initial(o);
-  const out: Violation[] = [];
-  for (const name of path) {
-    const step = enabled(st, o, seed).find((s) => s.name === name);
-    if (!step) throw new Error(`replay: "${name}" is not enabled (enabled: ${enabled(st, o, seed).map((s) => s.name).join(" | ")})`);
-    const before = clone(st.t.hw);
-    step.run(st, out, {});
-    const m = o.mono === false || name === "T restore" ? null : mono(before, st.t.hw);
-    if (m) out.push(m);
-    if (out.length) return out;
-  }
-  return [...(o.final === false ? [] : finish(st, o, seed, true)), ...(o.quiescent === false ? [] : finish(st, o, seed, false))];
-}
+export const replay = (o: ModelOptions, seed: Seed, path: string[]): Violation[] => run(lineageModel(o, seed), path);
