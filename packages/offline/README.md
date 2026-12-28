@@ -84,7 +84,8 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   sign-out.
 - With tokens that do not say who the user is (not a JWT with `sub`), two users cannot be told apart. `setAuth(undefined)`
   drops what such a user stored; where a session ends in another way (the source answers `null`, or goes over to another
-  user's token), call `clear()`.
+  user's token), call `clear()`. An app that goes from JWTs to such tokens calls `clear()` once: what a JWT's user stored
+  stays that user's, and nothing after says who that was.
 - An app that starts before its token source has answered, or without a network, runs local queries as the last user
   who was signed in and did not sign out. `setAuth(undefined)` is a sign-out: do not call it while your session is still
   loading, or a start without a network shows nothing.

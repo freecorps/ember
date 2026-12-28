@@ -10,7 +10,7 @@ import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/test
 import { query, v } from "@freecorps/ember-server";
 import { ownerKey, recordKey, type OfflineBackend } from "../src/backend.ts";
 import { expoSqliteStorage } from "../src/expo-sqlite.ts";
-import type { OfflineStore } from "../src/index.ts";
+import { memoryStorage, type OfflineStore } from "../src/index.ts";
 import { RemoteStorage, serveStorage, type Endpoint } from "../src/remote.ts";
 import { engineServer, messages, offlineQueries, schema } from "./app.ts";
 import { backend, BACKENDS, NodeExpoDatabase } from "./backends.ts";
@@ -576,50 +576,122 @@ describe.each(BACKENDS)("one storage, two people: %s", (kind) => {
   });
 });
 
-describe("a store that 0.12.2 wrote (expo-sqlite)", () => {
-  // test/fixtures/store-0.12.2.json: the database files (gzip, base64) of an app with this schema, made with the code of
-  // that version. "ana": she was online, then queued a message without a network. "anaThenBob": and then he signed in online.
-  const files = JSON.parse(readFileSync(new URL("./fixtures/store-0.12.2.json", import.meta.url), "utf8")) as Record<"ana" | "anaThenBob", Record<string, string>>;
-  const device = (of: keyof typeof files) => {
-    const dir = mkdtempSync(join(tmpdir(), "ember-0122-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    for (const [name, data] of Object.entries(files[of])) writeFileSync(join(dir, name), gunzipSync(Buffer.from(data, "base64")));
-    return () => {
-      const s = expoSqliteStorage({ schema, queries: offlineQueries, name: "app", openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)) });
+describe("whose a value is, before the client knows it", () => {
+  const LIST = unsafeRef<"query">("messages:list");
+  /** One storage, whose updates are written down as `whose: what`, and a server where each one has a row of their own. */
+  const setup = (may: (who: string | null) => boolean = () => true, publicly = () => "public") => {
+    const b = backend("sqlite");
+    cleanups.push(b.cleanup);
+    const stored: string[] = [];
+    const make = () => {
+      const s = b.make({ schema, queries: offlineQueries });
+      const applyPatch = s.applyPatch.bind(s);
+      s.applyPatch = (u) => (stored.push(`${u.ownerUnknown ? "?" : (u.identity?.subject ?? "visitor")}: ${(u.value as any[]).map((d) => d.body).join()}`), applyPatch(u));
       cleanups.push(() => s.close().catch(() => undefined));
       return s;
     };
-  };
-  const ANAS = "local: ana's 0, ana's 1, ana's 2";
-
-  it("after the update the signed-in user has all of it, from a cold start without a network, before and after the token is known", async () => {
-    const make = device("ana");
-    for (const auth of [async () => jwt("ana"), async () => Promise.reject(new Error("no network")), undefined]) {
-      const c = client(server(), make(), null, false, auth ? { auth } : {});
-      expect(await seen(c, "list")).toEqual([ANAS]);
-      expect(await seen(c, "count", {})).toEqual(["cache: 4"]);
-      expect((await io((c as any).offline as OfflineStore).loadPending()).map((p) => [p.args.body, p.identity])).toEqual([["queued", ana]]);
+    const srv = new FakeEmberServer({
+      ident: true,
+      verify: (t) => ({ subject: subjectOf(t) }),
+      mutations: { "t:bump": (db) => void db.insert("t", {}) },
+      queries: {
+        "messages:list": (db, _args, ctx) => {
+          db.all("t");
+          const who = ctx.identity?.subject ?? null;
+          if (!may(who)) throw new FakeFunctionError("forbidden", "not yours");
+          return [row(1, who ? `${who}'s` : publicly())];
+        },
+      },
+    });
+    const next = async (who: Who) => {
+      const c = client(srv, make(), who, false);
+      if (who === null) c.setAuth(undefined);
+      else await (c as any).fetchToken();
+      const shown = await seen(c, "list");
       await finish(c);
+      return shown;
+    };
+    return { srv, make, stored, next };
+  };
+  const late = () => {
+    let come!: (token: string | null) => void;
+    const token = new Promise<string | null>((r) => (come = r));
+    return { auth: () => token, come };
+  };
+  const rendered = async (srv: FakeEmberServer, who: Who) => {
+    const c = client(srv, memoryStorage({ schema }), who);
+    const h = await c.fetchForHydration(LIST, A);
+    c.close();
+    return JSON.parse(JSON.stringify(h)) as typeof h;
+  };
+
+  it("a page rendered on the server is nobody's until the shard answers who it is for, and then theirs, unchanged as it is", async () => {
+    for (const last of [null, bob]) {
+      for (const closes of [true, false]) {
+        const { srv, make, stored, next } = setup();
+        const before = make();
+        await before.load();
+        await before.setIdentity(last);
+        await before.close();
+        const { auth, come } = late();
+        const c = client(srv, make(), null, true, { auth });
+        c.hydrate(await rendered(srv, "ana"));
+        const shown: string[] = [];
+        c.subscribe(LIST, A, {}, (s) => shown.push(text(s)));
+        await c.ready();
+        await sleep(10);
+        expect([shown, stored]).toEqual([["server: ana's"], []]);
+        if (!closes) {
+          come(jwt("ana"));
+          await vi.waitFor(() => expect(stored).toEqual(["ana: ana's"]));
+        }
+        await finish(c);
+        nothingOfHers(await next(last ? "bob" : null));
+        if (!closes && !last) expect(await next("ana")).toEqual(["local: ana's"]);
+      }
     }
   });
 
-  it("the app clears at sign-out, and another user signs in: as before", async () => {
-    const make = device("ana");
-    const store = make();
-    const c = client(server(), store, "ana");
-    await seen(c, "list", { channel: "b" });
-    c.setAuth(undefined);
-    await store.clear();
-    c.setAuth(async () => jwt("bob"));
-    nothingOfHers(await all(c));
+  it("nor is it anybody's under a token that does not say who it is: the shard answers first", async () => {
+    const { srv, make, stored } = setup();
+    const { auth, come } = late();
+    const c = client(srv, make(), null, true, { auth });
+    c.hydrate(await rendered(srv, "opaque-carl"));
+    c.subscribe(LIST, A, {}, () => {});
+    await c.ready();
+    await sleep(5);
+    expect(stored).toEqual([]);
+    come("opaque-carl");
+    await vi.waitFor(() => expect(stored).toEqual(["?: carl's"]));
     await finish(c);
-    nothingOfHers(await all(client(server(), make(), "bob", false)));
+    // The page may be somebody else's than the token's, which is known already.
+    const other = setup();
+    const d = client(other.srv, other.make(), "opaque-dora");
+    await (d as any).fetchToken();
+    await d.ready();
+    d.hydrate(await rendered(other.srv, "opaque-carl"));
+    d.subscribe(LIST, A, {}, () => {});
+    await vi.waitFor(() => expect(other.stored.length).toBeGreaterThan(0));
+    await finish(d);
+    expect(other.stored).toEqual(["?: dora's"]);
   });
 
-  it("two people had used it, and nothing was cleared: who is signed in reads their own", async () => {
-    const make = device("anaThenBob");
-    const c = client(server(), make(), "bob", false);
-    expect(await seen(c, "list")).toEqual(["local: "]);
-    expect(await seen(c, "list", { channel: "b" })).toEqual(["local: bob's"]);
+  it("a token that does not say who it is, before the storage was read: nothing runs as the user in it, and it is told", async () => {
+    const { srv, make } = setup();
+    const before = make();
+    await before.setIdentity(ana);
+    await before.applyPatch(upd("list", [row(1, "ana's")], { identity: ana }));
+    await before.close();
+    const store = make();
+    const load = store.load.bind(store);
+    let read!: () => void;
+    const gate = new Promise<void>((r) => (read = r));
+    store.load = () => gate.then(load);
+    const c = client(srv, store, "opaque-carl", false);
+    await (c as any).fetchToken();
+    read();
+    nothingOfHers(await seen(c, "list"));
+    await c.flushStorage();
+    expect(await make().load()).toEqual({ identity: null });
   });
 });

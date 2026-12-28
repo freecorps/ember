@@ -101,6 +101,8 @@ has confirmed it. What an app can see of that:
 - Another `fetchAccessToken` for the same user (the same issuer and subject in the token) changes no value on the screen.
   `ConvexProviderWithAuth` is `isLoading` until its token came, as on Convex, and what is below `Authenticated` is mounted
   anew. `ConvexBetterAuthProvider` gives one function for a session, so this happens there only for another session.
+- Keep the provider at the root of the app: one that unmounts signs its client out. With offline storage, and a token that
+  does not say who the user is, the values on the device go with it (in development, strict mode does it at every start).
 - When another user signs in, or the user signs out, a query on the screen is `undefined` until the server answered.
   Convex shows the value of the user before until then.
 

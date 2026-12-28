@@ -3215,6 +3215,9 @@ export class EmberClient {
         }
         continue;
       }
+      // Whose it is comes with the shard's answer, which hands it over (a server render, or HTTP under such a token). Only
+      // what the shard sent to a token that does not say who it is, while that is the token, is stored without an owner.
+      if (!sub.owner && (sub.fromHttp || !opaque(this.token))) continue;
       try {
         const r = offline.applyPatch({
           shard: sub.shard,
@@ -4752,11 +4755,12 @@ export class EmberClient {
         sub.epoch = conn.epoch;
         sub.authGen = conn.authGen!;
         sub.error = null;
+        const http = sub.fromHttp;
         sub.fromHttp = false;
         // RUM: a resume answered `unchanged` carries no value, so it is no first value (and is not measured).
         if (m.unchanged) sub.rumAt = undefined;
         else this.rumFirst(conn, sub);
-        if (!m.unchanged || promoted) this.persist([sub]);
+        if (!m.unchanged || promoted || http) this.persist([sub]);
         if (same) {
           const told = sub.same;
           sub.same = undefined;
