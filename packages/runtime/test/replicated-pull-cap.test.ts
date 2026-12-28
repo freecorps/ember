@@ -2,13 +2,14 @@
 // R2: written on global:main through mutations, published, and loaded by the shard's first request in one applier call
 // (more SQLite rows than any function's limits allow), with triggers that make it a commit of more changes than a JavaScript call takes
 // arguments (about 120,000). The engine's side: packages/server/test/replica-limits.test.ts.
-import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, defineTriggers, defineTxnState, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { GROUP_MAX_ROWS, HEAD_KEY, replicasTest, type Head, type Publisher } from "../src/replicated-publish.ts";
 import { resetPullHeads, type Puller } from "../src/replicated-pull.ts";
+import { byHand, runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { config } from "./worker.ts";
 
@@ -63,9 +64,12 @@ afterAll(() => {
 });
 
 it("a new shard's first request loads a group at the cap; a commit past the cap is still refused at the source", async () => {
-  for (let i = 0; i < GROUP_MAX_ROWS; i += BATCH) expect(await fill(i, BATCH)).toMatchObject({ ok: true });
+  // Its alarm waits until all are there: a turn between two fills makes a snapshot of the first and a delta of the rest.
+  await byHand(gm(), async () => {
+    for (let i = 0; i < GROUP_MAX_ROWS; i += BATCH) expect(await fill(i, BATCH)).toMatchObject({ ok: true });
+  });
   expect(await fill(GROUP_MAX_ROWS, 1)).toMatchObject({ ok: false, error: { code: "LimitExceeded", data: { limit: "replicatedGroup", rows: GROUP_MAX_ROWS + 1 } } });
-  await runDurableObjectAlarm(gm());
+  await runAlarm(gm());
   await runInDurableObject(gm(), async (i: Shard) => void (await (i as unknown as { publisher: Publisher }).publisher.turn()));
   const head = JSON.parse(await (await env.EMBER_REPLICAS.get(HEAD_KEY))!.text()) as Head;
   expect(Object.values(head.groups)[0]!.snap.rows).toBe(GROUP_MAX_ROWS);

@@ -4,7 +4,7 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
-import { connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { connect, hello, is, shardStub, sleep, soon } from "./helpers.ts";
 
 type Snap = Extract<ServerMessage, { t: "snap"; value: unknown }>;
 type Patch = Extract<ServerMessage, { t: "patch" }>;
@@ -117,12 +117,16 @@ describe("zframe: compressed server frames", () => {
     // In one event of the shard: a large frame starts compressing for each socket, then the user's access is revoked
     // with close. Without the revocation the frame goes out compressed (as it does to `plain`, of another session).
     const big = JSON.stringify({ t: "err", code: "before_revoke", message: "x".repeat(20_000) });
-    await runInDurableObject(shardStub(shard), (instance) => {
+    const states = await runInDurableObject(shardStub(shard), async (instance) => {
       const self = instance as unknown as { ctx: DurableObjectState; sendFrame(ws: WebSocket, f: string): void; revokeSockets(s: string, m: unknown, o: unknown): Promise<unknown> };
-      for (const ws of self.ctx.getWebSockets()) self.sendFrame(ws, big);
-      return self.revokeSockets(shard, { claim: "sid", value: "s1" }, { close: true, forMs: 0 });
+      const sockets = self.ctx.getWebSockets();
+      for (const ws of sockets) self.sendFrame(ws, big);
+      await self.revokeSockets(shard, { claim: "sid", value: "s1" }, { close: true, forMs: 0 });
+      return sockets.map((ws) => ws.readyState);
     });
-    for (let i = 0; i < 40 && closed.length < 1; i++) await sleep(25);
+    // At once: the shard has closed it before it answers.
+    expect(states.sort()).toEqual([WebSocket.OPEN, WebSocket.CLOSING]);
+    await soon(() => closed.length >= 1);
     expect(closed).toEqual([4401]);
     await sleep(100);
     expect(c.wire.slice(before).some((f) => f.binary)).toBe(false);
@@ -150,7 +154,7 @@ describe("zframe: compressed server frames", () => {
       return self.revokeSockets(shard, { claim: "sid", value: "s1" }, { forMs: 0 });
     });
     const ours = () => c.frames.filter((f) => (f.t === "mres" && f.mid === "before_revoke") || f.t === "authExpired").map((f) => f.t);
-    for (let i = 0; i < 40 && ours().length < 2; i++) await sleep(25);
+    await soon(() => ours().length >= 2);
     await sleep(50);
     // In order: the mres (produced first) before the authExpired; the patch never.
     expect(ours()).toEqual(["mres", "authExpired"]);
@@ -174,7 +178,7 @@ describe("zframe: compressed server frames", () => {
       self.sendFrame(ws!, big);
       await self.webSocketMessage(ws!, JSON.stringify({ t: "auth", token: `sess:bob:s9:${iat}` }));
     });
-    for (let i = 0; i < 40 && !c.frames.some((f) => f.t === "mres" && f.mid === "before_auth"); i++) await sleep(25);
+    await soon(() => c.frames.some((f) => f.t === "mres" && f.mid === "before_auth"));
     await sleep(50);
     expect(c.frames.some((f) => f.t === "mres" && f.mid === "before_auth")).toBe(true);
     expect(c.frames.some((f) => f.t === "patch" && f.version === 77)).toBe(false);

@@ -73,6 +73,8 @@ describe("migrate, abort, migrate again", () => {
   it("while the first one is closed, a shard from before it and `global:main` write rows and tell no bucket", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     await inside(OLD, (i) => (i.setShardName(OLD), i.setMeta("catalog_registered", String(Date.now()))));
+    // `global:main` has the shard's registration, and with it the tables of the legacy catalog.
+    await until(async () => expect(await inside("global:main", (_i, s) => s.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_shard_directory'").toArray())).toHaveLength(1));
     expect(await root().adopt({ record: I1, closed: true })).toMatchObject({ ok: true });
     deploy(I1);
     for (const s of [OLD, "global:main"]) {

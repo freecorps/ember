@@ -2,12 +2,13 @@
 // the import of `global:main` receives its copies and answers their ids, and a live query that found nothing hears of the document,
 // whether a delivery brings it or an import does. The engine's part: packages/server/test/foreign-unknown.test.ts; the tries of a parked
 // target: replicated.test.ts.
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, makeConvexId, mutation, query, seededRandom, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { connect, hello, is, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -62,7 +63,7 @@ const foreignIds = (shard: string) =>
 async function pushUntil(ok: () => Promise<boolean>): Promise<void> {
   for (let n = 0; n < 300; n++) {
     if (await ok()) return;
-    await runDurableObjectAlarm(byName("global:main"));
+    await runAlarm(byName("global:main"));
     await sleep(10);
   }
   throw new Error("the copy never arrived");

@@ -33,11 +33,14 @@ describe("rateLimit on workerd", () => {
   it("limits per key in the shard, inside the caller's transaction", async () => {
     const shard = "rl:a";
     const post = async (user: string) => (await api("mutation", { fn: "official:post", args: { user }, shard })).body.value;
+    const from = Date.now();
     expect(await post("u1")).toEqual({ ok: true });
     expect(await post("u1")).toEqual({ ok: true });
     const third = await post("u1");
     expect(third.ok).toBe(false);
-    expect(third.retryAfter).toBeGreaterThan(29_000);
+    // Half a minute for a token, less what went by since the first call.
+    expect(third.retryAfter).toBeGreaterThanOrEqual(30_000 - (Date.now() - from));
+    expect(third.retryAfter).toBeLessThanOrEqual(30_000);
     expect(await post("u2")).toEqual({ ok: true });
     const runs = (await api("query", { fn: "runs:list", args: {}, shard })).body.value.map((r: { label: string }) => r.label);
     expect(runs).toEqual(["post:u1", "post:u1", "post:u2"]);

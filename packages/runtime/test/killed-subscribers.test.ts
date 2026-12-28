@@ -35,6 +35,9 @@ const killers = {
 const none = { audit: async () => ({ sent: 0, next: null }), targets: async () => [] };
 const app: EmberConfig = {
   ...config,
+  // A killer that failed is due again after this. With the 20 to 100 ms of worker.ts that is before an alarm that comes a little late, and
+  // then it goes first again, before those that it held up.
+  scheduler: { ...config.scheduler, backoffBaseMs: 500, backoffMaxMs: 500 },
   functions: { ...(config.functions as Record<string, unknown>), killers },
   auth: { ...config.auth!, sessionEvents: { shards: 1, resync: async () => {}, ...none }, appSync: { shards: 2, row: async (_e: unknown, id: string) => ({ user: { id }, uver: 1 }), ...none } },
 };
@@ -55,7 +58,8 @@ async function read<T>(shard: string, f: (s: DurableObjectState) => T): Promise<
   return inDO(shardStub(shard), (_i, s) => f(s)).catch(() => null);
 }
 const applied = (shard: string) => read(shard, (s) => s.storage.sql.exec(`SELECT "label" FROM "runs" ORDER BY rowid`).toArray().map((r) => String(r.label).replaceAll(`|${shard}`, "")));
-async function until<T>(f: () => Promise<T | null>, ok: (v: T) => boolean, ms = 30_000): Promise<T> {
+/** Each kill costs the 2 s or more that the platform waits before it runs the alarm again: up to 26 s in one test where nothing is slow. */
+async function until<T>(f: () => Promise<T | null>, ok: (v: T) => boolean, ms = 55_000): Promise<T> {
   for (const end = Date.now() + ms; ; await sleep(50)) {
     const got = await f();
     if (got !== null && ok(got)) return got;

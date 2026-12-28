@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Shard } from "../src/shard.ts";
 import type { ServerMessage } from "../src/protocol.ts";
-import { connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { catalogued, connect, expiryGuard, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 
 type QRes = Extract<ServerMessage, { t: "qres" }>;
 const query = async (c: Client, qid: string | number, fn = "messages:list", args: Record<string, unknown> = { channel: "x" }) => {
@@ -21,6 +21,7 @@ describe("one-shot socket queries", () => {
     expect((await hello(c, "a", undefined, ["query", "ident", "future"])).features).toEqual(["ident", "query"]);
     c.send({ t: "mut", mid: 1, fn: "messages:send", args: { channel: "x", body: "one" } });
     await c.waitFor(is("mres"));
+    await catalogued(shard);
     const beforeMiss = await stateOf(shard);
     expect(await query(c, 1)).toMatchObject({ ok: true, version: 1, value: [expect.objectContaining({ body: "one" })] });
     const afterMiss = await stateOf(shard);

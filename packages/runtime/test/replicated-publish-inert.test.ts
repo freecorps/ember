@@ -5,12 +5,13 @@
 // `publish`. Since #220 slice 3 the layout decides, not the flag: a binding without `EMBER_REPLICAS_LAYOUT` (an
 // environment `ember replicas migrate` has not moved) is this push path; the capabilities list `replicas/publish`
 // (level 31) since the shipped build serves it where the layout is. The flag-on behaviour: replicated-publish-shard.test.ts.
-import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { appEnv, indexEnv, indexOverlay, setEmberConfig } from "../src/config.ts";
 import { REPLICAS_TEST_FLAG } from "../src/replicated-publish.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -107,7 +108,7 @@ describe("without the test flag (the build that ships)", () => {
     expect(await call("/api/query", { fn: "t:rates", args: {}, shard: "team:inert" })).toMatchObject({ ok: true });
     let copied = 0;
     for (let n = 0; n < 300 && copied !== 1; n++) {
-      await runDurableObjectAlarm(byName("global:main"));
+      await runAlarm(byName("global:main"));
       copied = Number(((await call("/api/query", { fn: "t:rates", args: {}, shard: "team:inert" })) as { value: number }).value);
       if (copied !== 1) await sleep(10);
     }

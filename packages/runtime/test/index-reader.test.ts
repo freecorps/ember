@@ -13,7 +13,7 @@ import type { EmberConfig } from "../src/index.ts";
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
-import { shardStub } from "./helpers.ts";
+import { shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const N = 32;
@@ -195,7 +195,8 @@ describe("a bucket without an answer", () => {
     try {
       const seen = network(() => new Promise(() => {}));
       expect(await call("boxes:find", addr())).toMatchObject({ code: "Unavailable", data: { reason: "directory" } });
-      expect(seen).toHaveBeenCalledTimes(2);
+      // The bucket may get the second one after the caller gave it up.
+      await vi.waitFor(() => expect(seen).toHaveBeenCalledTimes(2), SOON);
     } finally {
       INDEX_READER.timeoutMs = 5_000;
     }

@@ -1,12 +1,13 @@
 // `ember import` admin endpoints (admin-api.ts, contracts.md "Importing from Convex") in workerd: batches with foreign
 // ids, the validation report, search after the import, files with their original storage ids (bytes in
 // the local R2), the verify hash, and what live subscribers see.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { defineSchema, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
+import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -132,7 +133,7 @@ describe("import endpoints", () => {
       expect((await post("finish", { shard })).body.ok).toBe(true);
       await sleep(1_100); // past `gcGraceMs`
       // The GC took the file that nothing names, and only it.
-      await expect.poll(async () => (await runDurableObjectAlarm(shardStub(shard)), env.EMBER_FILES.head(fileKey(shard, dropped.sha256))), { timeout: 10_000, interval: 200 }).toBeNull();
+      await expect.poll(async () => (await runAlarm(shardStub(shard)), env.EMBER_FILES.head(fileKey(shard, dropped.sha256))), { timeout: 10_000, interval: 200 }).toBeNull();
       expect(await (await env.EMBER_FILES.get(fileKey(shard, kept.sha256)))?.text()).toBe("kept");
       expect(await files()).toEqual([{ id: kept.id, refcount: 1, state: "ready" }]);
 
@@ -177,7 +178,7 @@ describe("import endpoints", () => {
     const dl = await SELF.fetch(url.body.value.startsWith("http") ? url.body.value : `http://ember${url.body.value}`);
     expect(await dl.text()).toBe("imported bytes");
     // The GC keeps the unreferenced import (zero_since NULL) and the referenced one.
-    await runDurableObjectAlarm(shardStub(shard));
+    await runAlarm(shardStub(shard));
     expect((await api("query", { fn: "files:meta", args: { id: unreferenced }, shard })).body.value).toMatchObject({ state: "ready" });
     // `_storage` hash.
     const h = new DocSetHash();
@@ -218,7 +219,7 @@ describe("while an import is open (contracts.md \"Files\", \"While an import is 
     expect((await post("batch", { shard, table: "photos", docs })).body.value.written).toBe(2);
     return { file, docs, there: async () => (await env.EMBER_FILES.head(key)) !== null };
   };
-  /** The alarm after every grace: a whole turn that begins now. (`runDurableObjectAlarm` does nothing while one runs, and a delete has one run at once.) */
+  /** The alarm after every grace: a whole turn that begins now. (A delete has one run at once.) */
   const muchLater = (shard: string) =>
     runInDurableObject(shardStub(shard), async (i, s) => {
       s.storage.sql.exec("UPDATE _files SET zero_since = 1 WHERE zero_since > 1");
@@ -357,7 +358,7 @@ describe("while an import is open (contracts.md \"Files\", \"While an import is 
     const warn = console.warn;
     console.warn = (...a: unknown[]) => void warned.push(a.join(" "));
     try {
-      await runDurableObjectAlarm(shardStub(shard));
+      await runAlarm(shardStub(shard));
     } finally {
       console.warn = warn;
     }

@@ -148,6 +148,8 @@ it("a version without the index between two runs of the walk: its writes are nev
   await expect.poll(async () => (await finish(next, 0)).why, { timeout: 15_000 }).toBe("1 shard is not done");
   await run(A, "put", { email: "between@example.test" });
   await deploy(next);
+  // The deploy may have stopped it before that key was sent: the next call sends it, and with none its alarm, up to 30 s later.
+  await shardStub(A).status(A);
   await run(B, "put", { email: "after@example.test" });
   down.clear();
   expect(await finish(next, 15_000)).toEqual({ state: "ready", shards: 2 });

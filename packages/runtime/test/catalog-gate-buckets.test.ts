@@ -11,6 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
 import type { Shard } from "../src/shard.ts";
+import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, is, type Client } from "./helpers.ts";
 
 const N = 32;
@@ -33,7 +34,7 @@ type Inner = {
   holders: Map<WebSocket, "held" | "lost">;
   pending: unknown[];
   cut: WeakSet<WebSocket>;
-  regGate: { inFlight: boolean; run(): Promise<{ ok: boolean }> };
+  regGate: { inFlight: boolean; run(): Promise<{ ok: true } | { ok: false; kind: "entered" | "inside" | "failed"; until: number }> };
   registerOnce(name: string): Promise<void>;
   registrationDue(): boolean;
   enqueue(p: unknown): void;
@@ -189,6 +190,45 @@ async function lateAck(name: string, then?: (k: number, t: { release: () => void
     fire: deadline.fire,
   };
 }
+/** How much later than the shard says a period of `heldPeriods` ends: past any test, and before the idle retry (an hour). */
+const HELD_MS = 600_000;
+/**
+ * From here on a failed period of `name` ends when the test says (`endPeriod`), and not a second after it began, which a
+ * slow machine spends between two steps: in the turn that records a period, before its alarm can run, its end is moved on.
+ * Answers what the shard had written then, and the alarm that it had set for it: that one is seen here only, since the end
+ * that was moved needs another, which this sets. Called before the shard knows its name, so that the boot's run is held too;
+ * an eviction takes it away, and the period in the meta stays.
+ */
+async function heldPeriods(name: string): Promise<() => Promise<Period>> {
+  const recorded: Array<Promise<Period>> = [];
+  let last: number | undefined;
+  periods.push(recorded);
+  await runInDurableObject(byName(name), (i: Shard, { storage }) => {
+    const s = inner(i);
+    const run = s.regGate.run.bind(s.regGate);
+    s.regGate.run = async () => {
+      const o = await run();
+      // Every trigger shares the run: the first one to go on moves it.
+      if (!o.ok && o.kind !== "inside" && last !== o.until) {
+        last = o.until;
+        const wrote = { backoff: s.getMeta("dir_reg_backoff"), until: Number(s.getMeta("dir_reg_until")), due: Number(s.getMeta("dir_reg_due")), holding: s.holders.size > 0 };
+        // Asked before the line that sets another, so it is the shard's own.
+        recorded.push(storage.getAlarm().then((alarm) => ({ ...wrote, alarm })));
+        s.setMeta("dir_reg_until", String(o.until + HELD_MS));
+        s.armAlarm();
+      }
+      return o;
+    };
+  });
+  return () => {
+    if (!recorded.length) throw new Error(`test: ${name} recorded no failed period`);
+    return recorded.at(-1)!;
+  };
+}
+/** What a shard had written of a failed period, whether it held a mutation of a socket, and its alarm. */
+type Period = { backoff: string | null; until: number; due: number; holding: boolean; alarm: number | null };
+/** Those of the test that runs. */
+const periods: Array<Array<Promise<Period>>> = [];
 /** The period is over (time moved, not waited): its end in the past. */
 const endPeriod = (name: string) => runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_reg_until", String(Date.now() - 1)));
 const send = (c: Client, mid: number, body: string, channel = "g") => c.send({ t: "mut", mid, fn: "messages:send", args: { channel, body } });
@@ -208,7 +248,9 @@ beforeAll(async () => {
 beforeEach(() => {
   dirTest.layout = SECRET;
 });
-afterEach(() => {
+afterEach(async () => {
+  // The shard set an alarm of its own for each: at the period's end when it holds a mutation, else for the idle retry.
+  for (const p of await Promise.all(periods.splice(0).flat())) expect(p.alarm ?? Infinity, JSON.stringify(p)).toBeLessThanOrEqual(p.holding ? p.until : p.due);
   delete dirTest.layout;
   delete dirTest.failRegister;
   delete dirTest.registerAttempts;
@@ -263,6 +305,7 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
 
   it("three failures: the state is persisted, the HTTP caller gets 503 + Retry-After (no `gate` field), and inside the period no attempt is made", async () => {
     const name = fresh();
+    const period = await heldPeriods(name);
     dirTest.failRegister = 3;
     const before = Date.now();
     const res = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "messages:send", args: { channel: "c", body: "x" }, shard: name }) });
@@ -275,11 +318,11 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     expect(Object.keys(body)).toEqual(["ok", "error"]);
     expect(body.error.data.retryAfterMs).toBeLessThanOrEqual(1500);
     expect(dirTest.registerAttempts).toBe(3);
-    expect(await meta(name, "dir_reg_backoff")).toBe("1000");
-    const until = Number(await meta(name, "dir_reg_until"));
+    const { backoff, until, due } = await period();
+    expect(backoff).toBe("1000");
     expect(until).toBeGreaterThanOrEqual(before + 1000);
     expect(until).toBeLessThanOrEqual(Date.now() + 1500);
-    expect(Number(await meta(name, "dir_reg_due"))).toBeGreaterThan(Date.now() + 3_500_000);
+    expect(due).toBeGreaterThanOrEqual(before + 3_600_000);
     // The per-function path answers the same way; inside the period, no attempt.
     const perFn = await SELF.fetch(`http://ember/api/mutation/messages:send?shard=${encodeURIComponent(name)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ channel: "c", body: "y" }) });
     expect(perFn.status).toBe(503);
@@ -502,11 +545,12 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     await runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_reg_attempt", inner(i).getMeta("dir_reg_until")!));
     dirTest.failRegister = 0;
     dirTest.registerAttempts = 0;
+    const booted = Date.now();
     await evictDurableObject(byName(name));
     expect((await api("query", { fn: "messages:list", args: { channel: "c" }, shard: name })).status).toBe(200);
     const out = await runInDurableObject(byName(name), (i: Shard) => ({ backoff: inner(i).getMeta("dir_reg_backoff"), attempt: inner(i).getMeta("dir_reg_attempt"), until: Number(inner(i).getMeta("dir_reg_until")) }));
     expect(out).toMatchObject({ backoff: "4000", attempt: null });
-    expect(out.until).toBeGreaterThan(Date.now());
+    expect(out.until).toBeGreaterThanOrEqual(booted + 4000); // a period from that boot on
     expect(dirTest.registerAttempts).toBe(0);
     expect(await meta(name, "dir_registered")).toBeNull();
   });
@@ -533,6 +577,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
   it("held with no mres and `hold` set, the alarm armed at ≤ dir_reg_until; the period's success commits them in order and clears `hold`", async () => {
     const name = fresh();
     dirTest.failRegister = 3;
+    await heldPeriods(name);
     const c = await socket(name);
     await settled(name);
     const arrived = await arrivals(name);
@@ -556,7 +601,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     expect(dirTest.registerAttempts).toBe(3);
     dirTest.failRegister = 0;
     await endPeriod(name);
-    await runDurableObjectAlarm(byName(name));
+    await runAlarm(byName(name));
     const results = await Promise.all([1, 2, 3].map((mid) => c.waitFor(is("mres", (m) => m.mid === mid))));
     expect(results.map((m) => (m as { ok: boolean }).ok)).toEqual([true, true, true]);
     expect(await bodies(name)).toEqual(["m1", "m2", "m3"]);
@@ -568,6 +613,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
   it("the period's failure closes every holding socket with 1013, removes its entries and cuts it; a socket holding nothing stays open", async () => {
     const name = fresh();
     dirTest.failRegister = 1000;
+    await heldPeriods(name);
     const a = await socket(name);
     const b = await socket(name);
     const idle = await socket(name);
@@ -580,7 +626,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     const aClosed = closed(a);
     const bClosed = closed(b);
     await endPeriod(name);
-    await runDurableObjectAlarm(byName(name));
+    await runAlarm(byName(name));
     expect(await aClosed).toEqual({ code: 1013, reason: "ember: registration pending" });
     expect(await bClosed).toEqual({ code: 1013, reason: "ember: registration pending" });
     expect(a.frames.filter((m) => m.t === "mres")).toEqual([]);
@@ -602,6 +648,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
   it("the cut marker (BB1): a frame still in the socket's chain at the close (a sensitive check) is dropped, even once the shard registered", async () => {
     const name = fresh();
     dirTest.failRegister = 1000;
+    await heldPeriods(name);
     const c = await socket(name);
     const arrived = await arrivals(name);
     send(c, 1, "held");
@@ -631,7 +678,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     await step(name, () => checking.promise);
     const gone = closed(c);
     await endPeriod(name);
-    await runDurableObjectAlarm(byName(name));
+    await runAlarm(byName(name));
     expect((await gone).code).toBe(1013);
     // Another trigger registers the shard before the frame reaches `enqueue`.
     dirTest.failRegister = 0;
@@ -649,6 +696,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
   it("a socket the client closes loses its held entries (webSocketClose) and is cut; the others commit", async () => {
     const name = fresh();
     dirTest.failRegister = 1000;
+    await heldPeriods(name);
     const a = await socket(name);
     const b = await socket(name);
     const arrived = await arrivals(name);
@@ -662,7 +710,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)).toBe(1);
     dirTest.failRegister = 0;
     await endPeriod(name);
-    await runDurableObjectAlarm(byName(name));
+    await runAlarm(byName(name));
     expect(await b.waitFor(is("mres", (m) => m.mid === 1))).toMatchObject({ ok: true });
     expect(await bodies(name)).toEqual(["from-b"]);
     b.close();
@@ -671,6 +719,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
   it("the boot scan (AA2, BB3): a socket carrying `hold` after an eviction is cut and closed at the period's end; a registered shard closes it at once", async () => {
     const name = fresh();
     dirTest.failRegister = 1000;
+    await heldPeriods(name);
     const c = await socket(name);
     const arrived = await arrivals(name);
     send(c, 1, "lost");
@@ -720,6 +769,7 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     // A boot that finds the shard registered (a crash between clearing the state and clearing `hold`): closed at once.
     const other = fresh();
     dirTest.failRegister = 1000;
+    await heldPeriods(other);
     const d = await socket(other);
     const arrivedOther = await arrivals(other);
     send(d, 1, "x");
@@ -739,7 +789,10 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
   it("inside the period a due job is deferred 30 s and an import refused, with no attempt; the idle alarm then registers", async () => {
     const name = fresh();
     dirTest.failRegister = 1000;
+    const period = await heldPeriods(name);
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(503);
+    const own = await period();
+    expect(own.alarm).toBe(own.due);
     // Idle (nothing held, no job yet: no other alarm source): the alarm is the idle retry at dir_reg_due, past the period.
     const idle = await runInDurableObject(byName(name), async (i: Shard, s) => ({ alarm: await s.storage.getAlarm(), due: Number(inner(i).getMeta("dir_reg_due")), until: Number(inner(i).getMeta("dir_reg_until")) }));
     expect(idle.alarm).toBe(idle.due);
@@ -760,7 +813,7 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
       inner(i).setMeta("dir_reg_due", String(Date.now() - 1));
       inner(i).setMeta("dir_reg_until", String(Date.now() - 1));
     });
-    await runDurableObjectAlarm(byName(name));
+    await runAlarm(byName(name));
     expect(await meta(name, "dir_registered")).not.toBeNull();
     expect(await meta(name, "dir_reg_due")).toBeNull();
   });
@@ -809,7 +862,7 @@ describe("forward-or-refuse (catalog §4.2)", () => {
       inner(i).setMeta("dir_reg_due", String(Date.now() - 1));
       inner(i).setMeta("dir_reg_until", String(Date.now() - 1));
     });
-    await runDurableObjectAlarm(byName(name));
+    await runAlarm(byName(name));
     expect(await meta(name, "catalog_registered")).not.toBeNull();
     expect(await meta(name, "dir_registered")).toBeNull();
     // Nothing more goes out in the background: no announcement, registration or gate run is left in flight.

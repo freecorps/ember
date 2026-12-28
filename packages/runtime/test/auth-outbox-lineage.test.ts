@@ -30,8 +30,11 @@ import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import { outboxDDL } from "../src/auth-sync-out.ts";
 import type { InboxLineage } from "../src/auth-inbox.ts";
 import { Shard } from "../src/shard.ts";
+import { alarmOver, watchAlarms } from "./alarms.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
-import { config } from "./worker.ts";
+import { config, SyncAuthBox } from "./worker.ts";
+
+watchAlarms(SyncAuthBox as never);
 
 const auth = (world: string, k: number) => env.SYNC_AUTH.get(env.SYNC_AUTH.idFromName(`${world}:${k}`));
 /** An id `k<k>.<world>.<name>` lives on Auth shard k of `world`. */
@@ -95,6 +98,12 @@ const owedIn = (st: DurableObjectState, queue = "outbox_announce") => {
   const rows = st.storage.sql.exec(`SELECT "target", "tries", "at" FROM _ember_auth_untold WHERE "queue" = ?`, queue).toArray() as Array<{ target: string; tries: number; at: number }>;
   return { epoch, cursor, untold: Object.fromEntries(rows.map(({ target, ...o }) => [target, o])) };
 };
+
+/** `settled`, and its epoch is announced: nothing under way writes the app shard's mark any more. */
+async function announced(a: ReturnType<typeof auth>, shard: string) {
+  await settled(a, shard);
+  await until(() => inDO(a, (_i, st) => owedIn(st)), (x) => x === null);
+}
 
 type Snapshot = { tables: Map<string, Record<string, unknown>[]>; sequence: Record<string, unknown>[] };
 const isOwnTable = (name: string) => !name.startsWith("sqlite_") && !name.startsWith("_cf_");
@@ -165,7 +174,8 @@ const INBOX_TABLES = ["_ember_auth_inbox", "_ember_auth_inbox_hw", "_ember_auth_
 const UNDO = "00000001-ffffffff-00005119-0123456789abcdef0123456789abcdef";
 /**
  * A restore of app shard `shard` to `point` (a bookmark row it recorded), as auth-inbox.test.ts simulates it (local
- * workerd has no PITR): `rewind` puts its inbox back as it was there; the shard restarts; the finish owes the audit.
+ * workerd has no PITR): `rewind` puts its inbox back as it was there; the shard restarts; the finish owes the audit. The marks as it
+ * saves them: the audit that it owes may be answered before it is over.
  */
 async function restoreTo(shard: string, point: { bookmark: string }, rewind: (q: SqlStorage) => void) {
   await inDO(shardStub(shard), (_i, s) => {
@@ -175,7 +185,20 @@ async function restoreTo(shard: string, point: { bookmark: string }, rewind: (q:
   const prepared = await shardStub(shard).restorePrepare(shard, point.bookmark, "lineage");
   await inDO(shardStub(shard), (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'"));
   await evictDurableObject(shardStub(shard));
-  await shardStub(shard).restoreFinish(shard, { nonce: prepared.nonce, instance: prepared.instance, rows: prepared.rows, undo: prepared.undo, bookmark: point.bookmark, label: "lineage" });
+  return inDO(shardStub(shard), async (i, s) => {
+    const own = i as unknown as { oweInboxAudit(info: unknown): void };
+    const owe = own.oweInboxAudit.bind(i);
+    // What was delivered since the shard's last turn is not in the restored data either.
+    rewind(s.storage.sql);
+    let marks!: Promise<Record<string, SqlStorageValue>[]>;
+    own.oweInboxAudit = (info) => {
+      owe(info);
+      // Once the transaction that this is in is over, and before anything else can run.
+      marks = Promise.resolve().then(() => s.storage.sql.exec(`SELECT "source", "epoch" FROM "_ember_auth_inbox_hw"`).toArray());
+    };
+    await i.restoreFinish(shard, { nonce: prepared.nonce, instance: prepared.instance, rows: prepared.rows, undo: prepared.undo, bookmark: point.bookmark, label: "lineage" });
+    return marks;
+  });
 }
 
 describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)", () => {
@@ -612,7 +635,7 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     const meta = point.tables.get("_ember_replication_meta") ?? [];
     point.tables.set("_ember_replication_meta", meta.filter((r) => r.key !== "outbox_epoch" && r.key !== "outbox_announce"));
     await a.writeUser("update", { id: U, email: "u2@x.test" });
-    await settled(a, shard);
+    await announced(a, shard);
     expect(await synced(shard, U)).toEqual({ uver: 2, deleted: 0 });
     // The app shard recorded those rows without an epoch (its sender's runtime was older).
     await sql(shard, `UPDATE "_ember_auth_inbox_hw" SET "epoch" = NULL WHERE "source" = 1`);
@@ -637,7 +660,7 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     const meta = point.tables.get("_ember_replication_meta") ?? [];
     point.tables.set("_ember_replication_meta", meta.filter((r) => r.key !== "outbox_epoch" && r.key !== "outbox_announce"));
     await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
-    await settled(a, shard);
+    await announced(a, shard);
     // Row 1 recorded by an older runtime: no epoch, no key (the upgrade added the column empty).
     await sql(shard, `UPDATE "_ember_auth_inbox_hw" SET "epoch" = NULL, "key" = NULL WHERE "source" = 1`);
     expect(await sql(shard, `SELECT "pseq", "key" FROM "_ember_auth_inbox_hw" WHERE "source" = 1`)).toEqual([{ pseq: 1, key: null }]);
@@ -669,6 +692,7 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     // failed try, so a read in a later call may already see one more.
     const turn = (due: boolean) =>
       inDO(a, async (i, st) => {
+        await alarmOver(i);
         if (due) st.storage.sql.exec(`UPDATE _ember_auth_untold SET "at" = 0`);
         const before = owedIn(st);
         await (i as unknown as { alarm(): Promise<void> }).alarm();
@@ -701,7 +725,7 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     const authPoint = await bookmark(a);
     noEpoch(authPoint);
     await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
-    await settled(a, shard);
+    await announced(a, shard);
     // As both sides were before #396: the app shard's mark with no epoch and no key, U with no source; no epoch stored.
     await sql(shard, `UPDATE "_ember_auth_inbox_hw" SET "epoch" = NULL, "key" = NULL WHERE "source" = 1`);
     await sql(shard, `UPDATE "_ember_auth_sync" SET "source" = NULL`);
@@ -722,13 +746,13 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     await until(() => synced(shard, U), (r) => r?.deleted === 1);
     expect((await lineageOf(a))?.why).toBe("first");
     // The app shard restored to its bookmark: U is back, its mark of no epoch, of a lineage no longer known here.
-    await restoreTo(shard, point, (q) => {
+    const marks = await restoreTo(shard, point, (q) => {
       for (const t of INBOX_TABLES) {
         q.exec(`DELETE FROM "${t}"`);
         for (const r of saved[t]!) q.exec(`INSERT INTO "${t}" (${Object.keys(r).map((c) => `"${c}"`).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`, ...Object.values(r));
       }
     });
-    expect(await sql(shard, `SELECT "epoch" FROM "_ember_auth_inbox_hw" WHERE "source" = 1`)).toEqual([{ epoch: "" }]);
+    expect(marks.filter((m) => m.source === 1).map((m) => m.epoch)).toEqual([""]);
     // The audit from 0 re-sends V under the Auth shard's `first` epoch: it switches the app shard, and U is reconciled.
     await until(() => synced(shard, V), (r) => r !== null);
     await until(async () => [...(await sql(shard, `SELECT "sweep" FROM "_ember_auth_inbox_hw" WHERE "sweep" IS NOT NULL`)), ...(await sql(shard, `SELECT 1 FROM "_ember_auth_inbox"`))].length, (n) => n === 0);
@@ -890,6 +914,9 @@ describe("#597: an answer that comes after the pass went on without its send (N 
       inDO(w.a, async (i, st) => {
         const o = i as unknown as { env: Record<string, unknown>; alarm(): Promise<void> };
         const real = o.env;
+        await st.storage.deleteAlarm();
+        // Nor one that began before.
+        await alarmOver(i);
         await st.storage.deleteAlarm();
         o.env = { ...real, SHARD: { idFromName: (name: string) => name, get: (name: string) => ({ authInbox: (_t: string, _s: number, _r: unknown[], l: { epoch: string }) => answer(name, l.epoch) }) } };
         try {

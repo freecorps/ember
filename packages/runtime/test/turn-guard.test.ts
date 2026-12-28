@@ -8,6 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { setEmberConfig } from "../src/config.ts";
 import { CUT_TEST_FLAG, cutTest } from "../src/cut-test.ts";
 import type { Shard } from "../src/index.ts";
+import { byHand } from "./alarms.ts";
 import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, later, metaOf, mutate, past, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, v2, VEC } from "./cut-turns.ts";
 import { shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -142,9 +143,12 @@ describe("the data a half-saved transaction left is accepted (src/accept.ts)", (
     await expect.poll(async () => (await snapshots()).some((r) => r.target === target), SOON).toBe(true);
     await inside("global:main", (_i, s) => void s.storage.sql.exec("UPDATE _ember_bcast_targets SET snapshot = 0, dead = 1"));
     await stop("global:main");
-    const r = await shardStub("global:main").acceptPartialWrite("global:main", "ada");
-    expect(r).toMatchObject({ ok: true });
-    expect((await snapshots()).find((x) => x.target === target)).toMatchObject({ snapshot: 1 });
+    // Looked at before its alarm restarts it.
+    await byHand(shardStub("global:main"), async () => {
+      const r = await shardStub("global:main").acceptPartialWrite("global:main", "ada");
+      expect(r).toMatchObject({ ok: true });
+      expect((await snapshots()).find((x) => x.target === target)).toMatchObject({ snapshot: 1 });
+    });
     await accept("global:main");
     expect(await codeOf("global:main")).toBeNull();
   });

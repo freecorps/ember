@@ -71,6 +71,8 @@ const fake = {
   searches: [] as Array<Record<string, unknown>>,
   ai: [] as Array<{ model: string; input: Record<string, unknown> }>,
   failUpserts: 0,
+  /** Only this binding fails (null: the first that is called). */
+  failing: null as string | null,
 };
 
 function fakeVectorize(binding: string): VectorizeLike {
@@ -81,7 +83,7 @@ function fakeVectorize(binding: string): VectorizeLike {
   };
   return {
     async upsert(vs) {
-      if (fake.failUpserts > 0) {
+      if (fake.failUpserts > 0 && (fake.failing ?? binding) === binding) {
         fake.failUpserts--;
         throw new Error("vectorize unavailable");
       }
@@ -233,6 +235,7 @@ beforeEach(() => {
   fake.searches.length = 0;
   fake.ai.length = 0;
   fake.failUpserts = 0;
+  fake.failing = null;
 });
 
 describe("outbox → queue → consumer → Vectorize / AI Search", () => {
@@ -395,7 +398,7 @@ describe("outbox → queue → consumer → Vectorize / AI Search", () => {
     const shard = newShard();
     const id = await mutate(shard, "notes:add", { title: "x", body: "y", lang: "pt", stars: 1, vec: P(1, 1, 0) });
     const sent = [...(await until(() => fake.queue, (q) => q.length >= 3))];
-    fake.failUpserts = 1;
+    [fake.failUpserts, fake.failing] = [1, "EMBER_VEC__notes__by_vec"];
     const r1 = await consume();
     expect(r1.retried).toBe(1); // by_vec failed; the queue redelivers the same message
     expect((await stub(shard).inspect()).outbox.inFlight).toBe(1);

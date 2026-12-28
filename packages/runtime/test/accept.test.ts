@@ -8,6 +8,7 @@ import { INBOX_DDL } from "../src/auth-inbox.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/index.ts";
 import { resyncAllTargets } from "../src/replicated.ts";
+import { byHand } from "./alarms.ts";
 import { accept, answers, bootAs, codeOf, copies1, deploy, fillCopies, filled, fresh, inside, INBOX, meta, mutate, SESSIONS, stop, v1, v2, type Inst } from "./cut-turns.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -20,14 +21,16 @@ const until = <T>(f: () => T | Promise<T>) => expect.poll(f, { timeout: 10_000 }
 const trialOf = (shard: string) => inside(shard, (_i, s) => (s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'accept_trial'").toArray()[0]?.v ?? null) as string | null);
 /** Accepts, changes what is stored before the restart, restarts, and waits until the shard answers its status again. */
 const acceptThen = async (shard: string, f: (s: DurableObjectState) => void) => {
-  // In one call: an alarm that is due restarts an accepted shard by itself.
-  await inside(shard, async (i, s) => {
-    expect(await (i as unknown as Shard).acceptPartialWrite(shard, "ada")).toMatchObject({ ok: true });
-    f(s);
-    await s.storage.sync();
+  // By hand: an alarm that is due restarts an accepted shard by itself, also in the middle of the call.
+  await byHand(shardStub(shard), async () => {
+    await inside(shard, async (i, s) => {
+      expect(await (i as unknown as Shard).acceptPartialWrite(shard, "ada")).toMatchObject({ ok: true });
+      f(s);
+      await s.storage.sync();
+    });
+    await shardStub(shard).restoreAbort().catch(() => undefined);
+    await until(() => shardStub(shard).status(shard).then(() => true, () => false)).toBe(true);
   });
-  await shardStub(shard).restoreAbort().catch(() => undefined);
-  await until(() => shardStub(shard).status(shard).then(() => true, () => false)).toBe(true);
 };
 const EPOCH = "0".repeat(31) + "1";
 /** Stopped as before the acceptance: nothing runs, and each way out is there. */

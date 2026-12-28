@@ -7,7 +7,7 @@ import { setEmberConfig } from "../src/config.ts";
 import type { Identity } from "../src/engine-types.ts";
 import { createEmberWorker } from "../src/index.ts";
 import type { ServerMessage } from "../src/protocol.ts";
-import { connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { connect, hello, is, shardStub, sleep, soon } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const byOrg = { org: fromAuth("org") } as const;
@@ -220,7 +220,7 @@ describe("what goes on from an operator's call", () => {
   it("a job runs as the system", async () => {
     expect((await call("mutation", shard, "add", { body: "a" }, operator)).status).toBe(200);
     expect((await call("mutation", shard, "addLater", { body: "b" }, operator)).status).toBe(200);
-    for (let i = 0; i < 100 && (await call("query", shard, "by", {}, member)).value.length < 3; i++) await sleep(20);
+    await soon(async () => (await call("query", shard, "by", {}, member)).value.length >= 3);
     expect((await call("query", shard, "by", {}, member)).value).toEqual(["null", JSON.stringify({ claim: "platformRole", value: "support" }), "null"]);
   });
 });

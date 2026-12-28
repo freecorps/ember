@@ -2,7 +2,7 @@
 // the app's subscriber, fed by a scripted Auth object (`Source`: the numbering, the queue and the answers of §9.2, as model E
 // has them; the real one is slice 5b's). Every wait is on an outcome. The 10-minute gap is passed by moving the stored times
 // back (`pass`), never by a shorter bound.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { internalMutation, v, type MutationCtx } from "@freecorps/ember-server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ADMIN_FEATURES, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
@@ -11,6 +11,7 @@ import { auditAlso, INBOX_DDL, inboxRecord, type InboxAudit } from "../src/auth-
 import { SESSION_GAP_MS, SESSION_INBOX_DDL, sessionBehind, sessionPick, sessionRecord, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEvent, type SessionImage, type SessionRowArgs } from "../src/auth-session-inbox.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
+import { runAlarm } from "./alarms.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -129,7 +130,7 @@ const withHook: EmberConfig = { ...config, functions: { ...(config.functions as 
 
 const inDO = runInDurableObject as unknown as <R>(stub: unknown, f: (instance: Shard, state: DurableObjectState) => R | Promise<R>) => Promise<R>;
 const sql = (shard: string, q: string, ...p: unknown[]) => inDO(shardStub(shard), (_i, s) => s.storage.sql.exec(q, ...p).toArray());
-const alarm = (shard: string) => runDurableObjectAlarm(shardStub(shard) as never);
+const alarm = (shard: string) => runAlarm(shardStub(shard) as never);
 const labels = async (shard: string) => (await sql(shard, `SELECT "label" FROM "runs" ORDER BY rowid`).catch(() => [])).map((r) => String(r.label)).filter((l) => l.startsWith("{"));
 /** The events the app applied, `kind:user:session` (a resync's sessions joined by `+`). */
 const seen = async (shard: string) =>

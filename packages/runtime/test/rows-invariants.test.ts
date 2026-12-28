@@ -6,7 +6,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
 import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
-import { api, connect, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { api, catalogued, type Client, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 
 type MRes = Extract<ServerMessage, { t: "mres" }> & { value?: any };
 type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: any; ik?: string };
@@ -67,6 +67,7 @@ describe("mutation dedup (generation tables)", () => {
     expect(await mut(b.c, "m1", "runs:add", { label: "x" })).toMatchObject({ ok: true, value: first.value });
     expect(await runsCount(shard)).toBe(1);
     // A second rotation (another full window later) drops generation 1 with a DROP TABLE.
+    await catalogued(shard);
     const w0 = (await stub.inspect()).rows.written;
     expect(await runInDurableObject(stub, (i: Shard) => internals(i).rotateDedup(Date.now() + 3 * DEDUP_RETENTION_MS))).toBe(true);
     const names = (await sqlOf(shard, "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dedup%' ORDER BY name")).map((r) => r.name);

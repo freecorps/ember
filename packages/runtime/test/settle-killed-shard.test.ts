@@ -7,6 +7,7 @@ import { setEmberConfig, type ActionJobMessage } from "../src/config.ts";
 import { readerLimits } from "../src/directory-reader.ts";
 import { createEmberWorker, type Shard } from "../src/index.ts";
 import type { ActionJobClaim, ActionJobOutcome } from "../src/shard.ts";
+import { byHand } from "./alarms.ts";
 import { shardStub, sleep, turns } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -373,12 +374,16 @@ describe("a report is taken for its own claim only", () => {
     const first = await claim(m);
     expect(first).toMatchObject({ run: true, checked: true });
     // Its lease runs out: the shard runs it, it fails, and it goes out again.
-    const second = await claim(await next(shard));
-    expect(second.leaseUntil).toBeGreaterThan(first.leaseUntil!);
-    for (const o of [{ error: null }, { error: { code: "x", message: "late" } }, { released: true as const }]) {
-      expect(await lease(shard).settleActionJobs(shard, [{ jobId: m.jobId, ...o, leaseUntil: first.leaseUntil! }])).toEqual({ stale: [m.jobId] });
-      expect(await jobOf(shard, m.jobId)).toEqual({ state: "claimed", attempts: 1, run_at: second.leaseUntil });
-    }
+    const again = await next(shard);
+    // The second lease is a second long, too, and no turn of the shard ends it meanwhile.
+    await byHand(shardStub(shard), async () => {
+      const second = await claim(again);
+      expect(second.leaseUntil).toBeGreaterThan(first.leaseUntil!);
+      for (const o of [{ error: null }, { error: { code: "x", message: "late" } }, { released: true as const }]) {
+        expect(await lease(shard).settleActionJobs(shard, [{ jobId: m.jobId, ...o, leaseUntil: first.leaseUntil! }])).toEqual({ stale: [m.jobId] });
+        expect(await jobOf(shard, m.jobId)).toEqual({ state: "claimed", attempts: 1, run_at: second.leaseUntil });
+      }
+    });
   });
 
   it("one refused outcome does not hold back the others of its report", async () => {
