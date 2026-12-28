@@ -1,5 +1,5 @@
-// node:sqlite-backed SqlDriver for tests (Node >= 22.16, or 23.11). Not imported by the main entry: values/server stay
-// free of Node-only APIs, and run on older versions than this file.
+// node:sqlite-backed SqlDriver for tests, on Node 24. Not imported by the main entry: values/server stay free of Node-only
+// APIs, and run on older versions than this file.
 
 import { createHash } from "node:crypto";
 import { DatabaseSync, StatementSync } from "node:sqlite";
@@ -39,10 +39,19 @@ const bindable = (params: SqlValue[]): Bind[] => {
   return out ?? (params as Bind[]);
 };
 
+/**
+ * A `SqlDriver` over `node:sqlite`, for tests. Node 24 is what is supported and tested. It opens from Node 22.16 (23.11 of
+ * Node 23) on, with these known gaps before Node 24:
+ * - Numbered parameters (`?1`) cannot be bound by position: global indexes, external indexes and staged index backfills
+ *   fail with "column index out of range".
+ * - The first call of a kept `SELECT *` after a schema change can give the columns from before it.
+ * - `DatabaseSync` has no `serialize`: `@freecorps/ember-testing` migrates each shard instead of copying a migrated one.
+ * - The official build of Node 23.11.1 has no FTS5: search indexes fail.
+ */
 export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
   // Without it nothing tells a write from a read that found no rows.
   if (typeof StatementSync.prototype.columns !== "function") {
-    throw new Error(`createNodeSqliteDriver needs Node 22.16 or later (23.11 or later of Node 23): node:sqlite of ${process.version} cannot tell whether a statement gives rows`);
+    throw new Error(`createNodeSqliteDriver: use Node 24. node:sqlite of ${process.version} cannot tell whether a statement gives rows`);
   }
   const db = new DatabaseSync(path);
   const fixEmpty = EMPTY_BLOB_AS_NULL(db);

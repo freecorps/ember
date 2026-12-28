@@ -78,7 +78,9 @@ export const send = mutation({
 - **Local execution**: `runLocalQuery`, `runLocalMutation` and friends, used by `@freecorps/ember-offline` to run the
   same `query()` definitions on the device.
 - **`@freecorps/ember-server/testing`**: `createNodeSqliteDriver()`, a `node:sqlite` `SqlDriver` for tests in Node
-  (Node >= 22.16; kept out of the main entry so it stays free of Node-only APIs). For app tests, prefer
+  (kept out of the main entry so it stays free of Node-only APIs). Node 24 is what is supported and tested. It opens on
+  Node 22.16 and later too, with known gaps: global indexes, external indexes and staged index backfills fail there with
+  "column index out of range" (the others are in the JSDoc of the function). For app tests, prefer
   `@freecorps/ember-testing`.
 
 ## Context
