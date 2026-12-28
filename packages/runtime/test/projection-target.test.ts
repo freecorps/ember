@@ -71,7 +71,6 @@ const top = async (name = HUB) => {
   return r.value as unknown as Array<[string, number]>;
 };
 const until = <T>(fn: () => T | Promise<T>, timeout = 12_000) => vi.waitFor(fn, { timeout, interval: 50 });
-const shows = (rows: Array<[string, number]>) => until(async () => expect(await top()).toEqual(rows));
 const fresh = () => `org:${crypto.randomUUID().slice(0, 12)}`;
 /** Shards of one bucket. */
 const together = (n: number): string[] => {
@@ -85,14 +84,34 @@ const together = (n: number): string[] => {
 };
 const sql = <R = Record<string, unknown>>(stub: DurableObjectStub, q: string, ...p: unknown[]) => runInDurableObject(stub, (_i, s) => s.storage.sql.exec(q, ...(p as never[])).toArray() as R[]);
 const bucket = (b: number) => gidxStub(env as never, b) as unknown as DurableObjectStub;
+/**
+ * What a tenant of this test, or its bucket, has to send after a window (`debounceMs`, `HOP_NOTICE_MS`) or a wait after a failure is due now: the stored time is
+ * moved, and the alarm set, which hides a product that never set it. So the product's own alarm fires, on real time, in the first test (the windows), in "a notice
+ * that is lost comes again …" (the second notice) and in "a bucket that heard late …" (the first notice of a feed).
+ */
+const windowsOver = async () => {
+  const now = Date.now();
+  const move = (stub: DurableObjectStub, table: string, column: string) =>
+    runInDurableObject(stub, async (_i, { storage }) => {
+      if (!storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = ?", table).toArray().length) return;
+      if (storage.sql.exec(`UPDATE ${table} SET ${column} = ? WHERE ${column} > ? RETURNING 1`, now, now).toArray().length) await storage.setAlarm(now);
+    });
+  await Promise.all([...wrote].map((name) => move(shardStub(name), "_ember_proj_state", "due")));
+  await Promise.all([...new Set([...wrote].map((name) => partitionOf(name, N)))].map((b) => move(bucket(b), "_ember_proj_feed", "next_at")));
+};
+const soon = <T>(fn: () => T | Promise<T>) => until(async () => (await windowsOver(), fn()));
+const showsByItself = (rows: Array<[string, number]>) => until(async () => expect(await top()).toEqual(rows));
+const shows = (rows: Array<[string, number]>) => soon(async () => expect(await top()).toEqual(rows));
 const status = async () => (await shardStub(HUB).inspect()).projectionTargets;
 /** The first start of `global:main` has asked every bucket for this projection: from here on only a notice, or the check of a later start, brings it a row. */
 const asked = async () => {
   await top();
   await until(async () => expect((await sql(shardStub(HUB), "SELECT full_by FROM _ember_proj_targets WHERE proj = ?", current.manifest.id))[0]?.full_by ?? null).not.toBeNull());
+  // Each bucket has answered once. One may be asked a second time, which would bring a row that is there by then.
+  await until(async () => expect(await runInDurableObject(shardStub(HUB), (i: Shard) => { const p = (i as unknown as { pulls: { running: number; pending: Set<unknown> } }).pulls; return p.running + p.pending.size; })).toBe(0));
 };
 /** `global:main` has said that it has what bucket `b` gave it: no notice is owed, and nobody asks again. */
-const received = (b: number) => until(async () => expect(await sql(bucket(b), "SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id)).toEqual([{ next_at: null }]));
+const received = (b: number) => soon(async () => expect(await sql(bucket(b), "SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id)).toEqual([{ next_at: null }]));
 const quiet = (m: "warn" | "error") => vi.spyOn(console, m).mockImplementation(() => undefined);
 const notices = (on: (projs: string[], pass: () => ReturnType<Shard["projNotice"]>, b: number) => ReturnType<Shard["projNotice"]>) => {
   const real = Shard.prototype.projNotice;
@@ -135,12 +154,12 @@ describe("the table of global:main", () => {
     c.send({ t: "sub", qid: 1, fn: "t:top", args: {} });
     await run(a, "put", { amount: 5 });
     await run(b, "put", { amount: 9 });
-    await shows([[b, 9], [a, 5]]);
+    await showsByItself([[b, 9], [a, 5]]);
     await until(() => expect(c.raw.some((x) => x.includes(a) && x.includes(b))).toBe(true));
     await run(a, "put", { amount: 5 });
-    await shows([[a, 10], [b, 9]]);
+    await showsByItself([[a, 10], [b, 9]]);
     await run(b, "clear", {});
-    await shows([[a, 10]]);
+    await showsByItself([[a, 10]]);
     expect(await status()).toEqual([{ proj: current.manifest.id, rows: 1, maxRows: 100, short: false, waiting: 0, invalid: { n: 0, shards: [] }, failing: [], complete: true }]);
     expect((await shardStub(HUB).inspect()).stats).toMatchObject({ guardReopened: 0 });
     c.close();
@@ -215,7 +234,7 @@ describe("what goes wrong", () => {
     const spy = notices((projs, pass) => (projs.includes(current.manifest.id) && lost++ < 1 ? Promise.reject(new Error("the network")) : pass()));
     await asked();
     await run(a);
-    await shows([[a, 1]]);
+    await showsByItself([[a, 1]]);
     expect(lost).toBeGreaterThan(1);
     // Nobody hears of the next one: the row is owed, and the check of the next late start is what asks, since it is this bucket's turn (#711).
     spy.mockImplementation(async () => { throw new Error("the network"); });
@@ -251,7 +270,7 @@ describe("what goes wrong", () => {
     notices((_projs, pass, from) => (from === partitionOf(a, N) && n > 0 ? Promise.reject(new Error("the network")) : pass()));
     await run(a);
     await run(b);
-    await until(async () => expect(await status()).toMatchObject([{ rows: 1, failing: [{ b: partitionOf(a, N), error: "the network" }], complete: false }]));
+    await soon(async () => expect(await status()).toMatchObject([{ rows: 1, failing: [{ b: partitionOf(a, N), error: "the network" }], complete: false }]));
     down = false;
     await until(async () => expect((await top()).map(([s]) => s).sort()).toEqual([a, b].sort()));
     expect(await status()).toMatchObject([{ rows: 2, failing: [], complete: true }]);
@@ -267,13 +286,13 @@ describe("what goes wrong", () => {
     const [a, b, c] = together(3) as [string, string, string];
     await run(a, "put", { amount: 0 });
     await run(b, "put", { amount: 5 });
-    await until(async () => expect(await status()).toMatchObject([{ rows: 2, complete: true }]));
+    await soon(async () => expect(await status()).toMatchObject([{ rows: 2, complete: true }]));
     expect((await top()).map(([s, n]) => [s, Object.is(n, -0) ? "-0" : n])).toEqual([[a, "-0"], [b, -5]]);
     expect(error).not.toHaveBeenCalled();
     // What `map` gave is not what `value` says any more.
     await sql(bucket(partitionOf(a, N)), "UPDATE _ember_proj SET value = '{\"sum\":\"x\"}' WHERE shard = ?", a);
     await run(c, "put", { amount: 7 });
-    await until(async () => expect(await status()).toMatchObject([{ rows: 2, invalid: { n: 1, shards: [a] }, failing: [], complete: false }]));
+    await soon(async () => expect(await status()).toMatchObject([{ rows: 2, invalid: { n: 1, shards: [a] }, failing: [], complete: false }]));
     expect(await top()).toEqual([[b, -5], [c, -7]]);
     await received(partitionOf(a, N));
     const pulls = vi.spyOn(Shard.prototype, "projPull");
@@ -286,7 +305,7 @@ describe("what goes wrong", () => {
     const error = quiet("error");
     const tenants = together(6);
     for (const s of tenants) await run(s);
-    await until(async () => expect(await status()).toMatchObject([{ rows: 6, complete: true }]));
+    await soon(async () => expect(await status()).toMatchObject([{ rows: 6, complete: true }]));
     // It reads the bucket from the beginning, all six in one page.
     const anew = () => sql(shardStub(HUB), "DELETE FROM _ember_proj_targets");
     await anew();
@@ -315,6 +334,7 @@ describe("what goes wrong", () => {
     });
     const heard = vi.spyOn(IndexBucket.prototype, "unfollowed");
     await run(a);
+    // On real time: a feed that begins sets the bucket's alarm itself.
     await until(() => expect(went).toBe(1));
     // The next one starts meanwhile, and reads the bucket by itself.
     await shows([[a, 1]]);
