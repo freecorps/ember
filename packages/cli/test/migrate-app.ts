@@ -11,7 +11,7 @@ import { loadProject } from "../src/config.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { CLAIMS, convexGenerated, NAMELESS, oracle } from "./convex-oracle.ts";
 import { TMP } from "./helpers.ts";
-import { missedReferences } from "./references-check.ts";
+import { analysisOf, missedIn } from "./references-check.ts";
 
 export const root = join(TMP, `migrate-app-${process.pid}`);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -75,8 +75,8 @@ export async function app(name: string, b: string, files: Record<string, string>
   }
   convexGenerated(dir);
   // The index of who calls what misses nothing that TypeScript's own finds, in any app here.
-  expect(missedReferences(join(dir, "convex")).missed, `${name}: references the index misses`).toEqual([]);
-  const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
+  const { r, a } = analysisOf(() => migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") }));
+  expect(missedIn(join(dir, "convex"), a).missed, `${name}: references the index misses`).toEqual([]);
   expect(copiedAndNot(r.findings), `${name}: a copy, and an item that there is none`).toEqual([]);
   // (Of some apps only what the codemod says is asked: they do not run.)
   if (onlyConverted) return { r } as never;
