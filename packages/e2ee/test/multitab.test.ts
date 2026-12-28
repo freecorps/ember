@@ -21,7 +21,9 @@ function collect<T>() {
   return { seen, cb: (s: QuerySnapshot<T>) => seen.push(s), last: () => seen[seen.length - 1] };
 }
 
-describe.skipIf(!hasBC)("e2eeMultiTab", () => {
+// Side by side: each test has tabs, a server and a channel name of its own, and those that show that nobody answers wait
+// out the request's 2 s.
+describe.skipIf(!hasBC)("e2eeMultiTab", { concurrent: true }, () => {
   it("shares the unlock with a tab of the same identity, never another; lock and sign-out lock every tab", async () => {
     const name = `t${Math.random()}`;
     const w = world();
@@ -205,7 +207,7 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
  * SF2 (security re-check): lock ids instead of a Lamport clock, over a hand-scheduled channel where every message
  * waits in a queue until the test delivers it (any order: BroadcastChannel's ordering is not relied on).
  */
-describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
+describe("e2eeMultiTab under out-of-order delivery (SF2)", { concurrent: true }, () => {
   type Ev = { data: unknown };
   function hub() {
     const chans: Chan[] = [];
@@ -445,7 +447,8 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
     close();
   });
 
-  it("a malformed want (an all-zero X25519 key) is dropped, never an unhandled rejection (P-SF2b)", async () => {
+  // Alone: it listens to the whole process.
+  it("a malformed want (an all-zero X25519 key) is dropped, never an unhandled rejection (P-SF2b)", { concurrent: false }, async () => {
     const { h, mk, close } = tabs();
     const A = mk(true);
     const seen: unknown[] = [];

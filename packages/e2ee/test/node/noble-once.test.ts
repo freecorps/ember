@@ -1,4 +1,8 @@
-/** `noble-once/`: the library's own answers, each computed once, whatever a caller does with its bytes afterwards. */
+/**
+ * `noble-once/`: the library's own answers, each computed once, whatever a caller does with its bytes afterwards; and
+ * Node's Ed25519 signatures in the place of the library's, the same bytes.
+ */
+import { randomBytes as random } from "node:crypto";
 import { ed25519 as curve } from "@noble/curves/ed25519.js";
 import { ml_dsa65 as dsa } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
@@ -6,9 +10,11 @@ import { ed25519Keygen, ed25519PublicKey, ed25519Sign, ed25519Verify, generateSi
 import { mlDsa65Keygen, mlDsa65Sign, mlDsa65Verify } from "../../src/crypto/pq.ts";
 import { verifyUserSigchain } from "../../src/sigchain.ts";
 import { append, makeUser, pub, signer } from "../chains.ts";
+import { ed25519 as library } from "./noble-once/library.ts";
 import { once } from "./noble-once/once.ts";
 
 const bytes = (...b: number[]) => Uint8Array.from(b);
+const randomBytes = (n: number) => new Uint8Array(random(n));
 
 describe("once", () => {
   const counted = () => {
@@ -83,6 +89,41 @@ describe("the package's signatures over it", () => {
     expect(key).toEqual(curve.getPublicKey(secretKey));
     // The library's own object, with the functions that answer once in the place of its own.
     for (const fn of [curve.getPublicKey, curve.verify, dsa.verify]) expect(fn.toString().includes("answers.get(key)")).toBe(!full);
+    expect(curve.sign === library.sign).toBe(full);
+  });
+
+  // RFC 8032's own vectors are in `vectors.test.ts`, which runs over the same substitute.
+  it("a signature is the library's, byte for byte, and the library takes it", () => {
+    const messages = [new Uint8Array(0), bytes(0), new Uint8Array(200_000).fill(7), ...Array.from({ length: 30 }, (_, i) => randomBytes(1 + 7 * i))];
+    const secrets = [new Uint8Array(32), new Uint8Array(32).fill(0xff), ...messages.map(() => randomBytes(32))];
+    for (const [i, secret] of secrets.entries()) {
+      const m = messages[i % messages.length]!;
+      const [key, before] = [secret.slice(), m.slice()];
+      const s = curve.sign(m, secret);
+      expect(s).toEqual(library.sign(m, secret));
+      expect(library.verify(s, m, library.getPublicKey(secret), { zip215: false })).toBe(true);
+      // Neither argument is written, and the answer is the caller's own.
+      expect([secret, m]).toEqual([key, before]);
+      s.fill(0);
+      expect(curve.sign(m, secret)).toEqual(library.sign(m, secret));
+    }
+    // Parts of a larger array, as the halves of the hybrid suite's secret key are.
+    const both = randomBytes(64);
+    expect(curve.sign(both.subarray(8, 20), both.subarray(32))).toEqual(library.sign(both.slice(8, 20), both.slice(32)));
+  });
+
+  it("what the library refuses to sign, it refuses", () => {
+    const answer = (sign: typeof curve.sign, args: unknown[]) => {
+      try {
+        return (sign as (...args: unknown[]) => Uint8Array)(...args);
+      } catch (e) {
+        return String(e);
+      }
+    };
+    const secret = randomBytes(32);
+    for (const args of [[bytes(1), randomBytes(31)], [bytes(1), randomBytes(33)], [bytes(1), randomBytes(64)], [bytes(1), "secret"], ["text", secret], [undefined, secret], [bytes(1), secret, { context: bytes(1) }], [bytes(1), secret, {}]]) {
+      expect(answer(curve.sign, args)).toEqual(answer(library.sign, args));
+    }
   });
 
   it("a check that failed fails again, a good one after it is good, and each again", () => {
