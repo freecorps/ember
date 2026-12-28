@@ -195,7 +195,8 @@ describe("what a job may read", () => {
   test("the files that run it, and no other", () => {
     const hidden = (...units: string[]) => undeclared(files, packages, new Set(units)) as string[];
     expect(hidden("test_cli")).toContain("docs/design/contracts.md");
-    expect(hidden("test_cli")).not.toContain("docs/migrate-from-convex.md");
+    expect(hidden("test_cli")).toContain("docs/migrate-from-convex.md");
+    expect(hidden("test_codemod")).not.toContain("docs/migrate-from-convex.md");
     expect(hidden("test_auth")).toContain("packages/cli/src/index.ts");
     expect(hidden("test_auth")).not.toContain("docs/design/contracts.md");
     for (const unit of ["test_cli", "test_auth_model", "test_rest:@freecorps/ember-values"]) expect(hidden(unit)).not.toContain("bun.lock");

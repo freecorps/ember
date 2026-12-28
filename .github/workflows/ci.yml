@@ -36,6 +36,10 @@ env:
   # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser,
   # examples/e2ee/test/browser, examples/tanstack-start) skip without a browser locally; here a missing browser fails.
   EMBER_REQUIRE_BROWSER: "1"
+  # At night and for a release, nothing is taken for the same as before: every order of the walks runs, and every password hash
+  # and signature is computed at its real cost (packages/auth and packages/e2ee, test/node).
+  EMBER_WALK_FULL: ${{ contains(fromJSON('["nightly", "release"]'), github.workflow) && '1' || '' }}
+  EMBER_TESTS_FULL: ${{ contains(fromJSON('["nightly", "release"]'), github.workflow) && '1' || '' }}
 
 jobs:
   # Sparse checkout + plain Node (~3s): skips unaffected jobs on PRs, fails open on main / releases / root changes.
@@ -61,6 +65,8 @@ jobs:
       # Its own paths too (scripts/ci-changes.mjs CONVEX_CORPUS_PATHS).
       test_convex_corpus: ${{ steps.detect.outputs.test_convex_corpus }}
       test_cli: ${{ steps.detect.outputs.test_cli }}
+      # Its own paths too (scripts/ci-changes.mjs CODEMOD_PATHS).
+      test_codemod: ${{ steps.detect.outputs.test_codemod }}
       test_auth: ${{ steps.detect.outputs.test_auth }}
       test_auth_model: ${{ steps.detect.outputs.test_auth_model }}
       test_auth_directory_model: ${{ steps.detect.outputs.test_auth_directory_model }}
@@ -264,7 +270,7 @@ jobs:
           retention-days: 14
 
   test_cli:
-    name: test (cli ${{ matrix.shard }}/8)
+    name: test (cli ${{ matrix.shard }}/2)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_cli != 'false' }}
     runs-on: ubuntu-latest
@@ -272,12 +278,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: node scripts/ci-passes.mjs lock test_cli
-      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/8
+      - run: bun run --cwd packages/cli test:cli --shard=${{ matrix.shard }}/2
+
+  # The codemod's tests (packages/cli/test/migrate-*.test.ts), four fifths of the CLI's suite. On their own paths.
+  test_codemod:
+    name: test (codemod ${{ matrix.shard }}/6)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_codemod != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_codemod
+      - run: bun run --cwd packages/cli test:codemod --shard=${{ matrix.shard }}/6
 
   test_auth:
     name: test (${{ matrix.name }})
@@ -455,6 +478,7 @@ jobs:
         test_gidx_model,
         test_convex_corpus,
         test_cli,
+        test_codemod,
         test_auth,
         test_auth_models,
         test_auth_commands_model,
