@@ -4,6 +4,8 @@
 #   - changes: sparse-checkouts only package.json manifests + scripts/ci-changes.mjs on preinstalled Node (~3s) and
 #              maps changed files through the workspace dependency graph to the exact jobs affected. Pushes to main,
 #              releases (`workflow_call`), and global/root changes fail open and run everything;
+#              Then it leaves out what an earlier run passed with the very same files (scripts/ci-passes.mjs): not in the
+#              nightly run, one started by hand, or a release;
 #   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, lint:turn-guard, test:scripts;
 #   - pack:    parallel DAG `bun run build` + `verify-pack` with cached npm store;
 #   - test_*:  parallel sharded suites tuned to finish in ~45-70s each on GitHub's 20-runner public quota.
@@ -19,6 +21,10 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+  # Everything, whatever passed before (scripts/ci-passes.mjs).
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
 
 # A new push to a pull request cancels the run of the previous one. On main one run goes at a time and always finishes, and
 # the next one is of the latest commit: what several merges in a row put there is tested together (each was tested in its
@@ -41,6 +47,9 @@ jobs:
     name: changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       all: ${{ steps.detect.outputs.all }}
       reason: ${{ steps.detect.outputs.reason }}
@@ -68,6 +77,9 @@ jobs:
       test_rest: ${{ steps.detect.outputs.test_rest }}
       browser_packages: ${{ steps.detect.outputs.browser_packages }}
       rest_packages: ${{ steps.detect.outputs.rest_packages }}
+      # What `Check` stores of the jobs that pass, and what this run did not repeat (scripts/ci-passes.mjs).
+      keys: ${{ steps.detect.outputs.keys }}
+      reused: ${{ steps.detect.outputs.reused }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,6 +87,7 @@ jobs:
           sparse-checkout: |
             /package.json
             /scripts/ci-changes.mjs
+            /scripts/ci-passes.mjs
             /packages/*/package.json
             /apps/*/package.json
             /examples/*/package.json
@@ -85,7 +98,8 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/ci-changes.mjs
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-passes.mjs
 
   types:
     name: types
@@ -432,6 +446,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Collect what passed
+        continue-on-error: true
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq '. as $jobs | {passes: ([(.changes.outputs.keys // "{}") | (if . == "" then "{}" else . end) | fromjson | to_entries[]
+            | select($jobs[.key].result == "success") | .value] | add // {})}' > ci-passes.json
+      - name: Store it for the next runs (scripts/ci-passes.mjs)
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-passes
+          path: ci-passes.json
+          retention-days: 7
+          overwrite: true
       - name: Verify all required gates and write summary
         env:
           RESULTS: ${{ toJSON(needs) }}
@@ -456,6 +485,9 @@ jobs:
                  else "❌ \($r)" end) as $badge
               | "| `\($k)` | `\($g)` | \($badge) |"
             '
+            echo "$RESULTS" | jq -r --arg runs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs" '
+              (.changes.outputs.reused // "{}") | (if . == "" then "{}" else . end) | fromjson | to_entries
+              | if length == 0 then empty else "", "Passed before with the same files, and not run again:", "", (.[] | "- `\(.key)` in [\(.value)](\($runs)/\(.value))") end'
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'

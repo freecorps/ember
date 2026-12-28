@@ -461,7 +461,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
 }
 
 /** Resolves changed files for a GitHub Actions PR event (or returns null to fail open). */
-function resolveCiFiles() {
+export function resolveCiFiles() {
   const event = process.env.GITHUB_EVENT_NAME;
   if (event !== "pull_request") return null;
 
@@ -493,40 +493,10 @@ function resolveCiFiles() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = detectChanges(resolveCiFiles());
-  const outputs = {
-    all: String(result.all),
-    reason: result.reason,
-    types: String(result.types),
-    pack: String(result.pack),
-    test_runtime: String(result.test_runtime),
-    test_directory_model: String(result.test_directory_model),
-    test_replicated_model: String(result.test_replicated_model),
-    test_gidx_model: String(result.test_gidx_model),
-    test_convex_corpus: String(result.test_convex_corpus),
-    test_cli: String(result.test_cli),
-    test_auth: String(result.test_auth),
-    test_auth_model: String(result.test_auth_model),
-    test_auth_directory_model: String(result.test_auth_directory_model),
-    test_auth_models: String(result.test_auth_models),
-    test_auth_commands_model: String(result.test_auth_commands_model),
-    test_e2ee: String(result.test_e2ee),
-    test_e2ee_example: String(result.test_e2ee_example),
-    test_browser: String(result.test_browser),
-    test_rest: String(result.test_rest),
-    browser_packages: result.browser_packages,
-    rest_packages: result.rest_packages,
-  };
-
+/** The plan as the outputs of the `changes` job (strings), printed and handed to GitHub. */
+export function writeOutputs({ affected: _affected, tested: _tested, ...result }, more = {}) {
+  const outputs = Object.entries({ ...result, ...more }).map(([k, v]) => [k, String(v).replace(/\r?\n/g, " ")]);
   console.log(`ci-changes: ${result.reason}`);
-  for (const [k, v] of Object.entries(outputs)) {
-    console.log(`  ${k}=${v}`);
-  }
-
-  const outFile = process.env.GITHUB_OUTPUT;
-  if (outFile) {
-    const lines = Object.entries(outputs).map(([k, v]) => `${k}=${v.replace(/\r?\n/g, " ")}`).join("\n") + "\n";
-    appendFileSync(outFile, lines);
-  }
+  for (const [k, v] of outputs) console.log(`  ${k}=${v}`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, outputs.map(([k, v]) => `${k}=${v}\n`).join(""));
 }
