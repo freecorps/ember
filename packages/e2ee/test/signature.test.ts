@@ -6,14 +6,19 @@ import {
   ed25519Sign,
   ed25519Verify,
   generateSigningKeyPair,
+  ML_DSA_65,
   mlDsa65Keygen,
   mlDsa65Sign,
+  mlDsa65Verify,
   sign,
   signedMessage,
   SIGNATURE_SIZES,
   signingPublicKey,
   verify,
 } from "../src/crypto/index.ts";
+import { encodeLabeled, type Kind } from "../src/codec.ts";
+import { signingKeyId } from "../src/sigchain.ts";
+import { signSth, verifyIdpAssertion, verifyKtPolicy, verifySthSignature, verifyWitnessCosig } from "../src/kt/sth.ts";
 import { flip, rejectsWith } from "./helpers.ts";
 
 const msg = new TextEncoder().encode("add_device: dev_01, key 0x…");
@@ -40,6 +45,12 @@ describe.each(["classic", "pq-hybrid"] as const)("%s", (suite) => {
     expect(verify(suite, other.publicKey, ctx, msg, sig)).toBe(false);
     for (const i of [0, 31, 63, sig.length - 1]) expect(verify(suite, kp.publicKey, ctx, msg, flip(sig, i))).toBe(false);
     await rejectsWith(() => assertSignature(suite, kp.publicKey, ctx, flip(msg, 0), sig), "E2eeSignatureInvalid", { suite });
+  });
+
+  it("refuses a signature with a high bit of S or R set", () => {
+    const kp = generateSigningKeyPair(suite, new Uint8Array(SIGNATURE_SIZES[suite].secretKey).fill(7));
+    const sig = sign(suite, kp.secretKey, ctx, msg);
+    for (const [i, bit] of [[63, 0x20], [63, 0x40], [63, 0x80], [31, 0x80]] as const) expect(verify(suite, kp.publicKey, ctx, msg, flip(sig, i, bit)), `byte ${i}, bit ${bit}`).toBe(false);
   });
 
   it("wrong sizes and contexts are typed errors", async () => {
@@ -112,5 +123,82 @@ describe("pq-hybrid needs BOTH signatures", () => {
     // With a fresh Ed25519 signature over m2 it would verify: binding means the Ed25519 holder must sign for that key.
     const honest = concat(ed25519Sign(kp.secretKey.subarray(0, 32), m2), forged.subarray(64));
     expect(verify("pq-hybrid", mixedPk, ctx, msg, honest)).toBe(true);
+  });
+});
+
+describe("an error while a signature is checked refuses it", () => {
+  const seed = new Uint8Array(32).fill(7);
+  /** Bytes that throw when their length is read, as a stand-in for an error inside the signature library. */
+  const unreadable = () => Object.defineProperty(new Uint8Array(1), "length", { get: () => { throw new Error("unreadable"); } });
+
+  it("the raw checks: Ed25519 and ML-DSA-65", () => {
+    const ed = generateSigningKeyPair("classic", seed);
+    expect(() => unreadable().length).toThrow("unreadable");
+    expect(ed25519Verify(ed.publicKey, unreadable(), ed25519Sign(seed, msg))).toBe(false);
+    const dsa = mlDsa65Keygen(seed);
+    expect(mlDsa65Verify(dsa.publicKey, unreadable(), mlDsa65Sign(dsa.secretKey, msg, { deterministic: true }))).toBe(false);
+  });
+
+  it("Key Transparency: a head, a cosignature, a policy and an assertion that cannot be encoded", async () => {
+    const key = generateSigningKeyPair("classic", seed);
+    const pinned = { suite: key.suite, publicKey: key.publicKey };
+    const hash = new Uint8Array(32).fill(1);
+    const sth = signSth({ logId: "users", treeSize: 2, logRoot: hash, mapRoot: hash, timestamp: 1 }, key);
+    const sig = new Uint8Array(64);
+    // A lone surrogate has no UTF-8: a text of the right shape that the codec refuses.
+    const lone = "\ud800";
+    expect(verifySthSignature(sth)).toBe(true);
+    expect(verifySthSignature({ ...sth, logId: lone })).toBe(false);
+    expect(verifyWitnessCosig(sth, { witnessId: lone, key: pinned, timestamp: 1, sig }, pinned)).toBe(false);
+    const policy = { directoryMode: "replicated" as const, requireInitAssertion: true, orgResetWithoutQuorum: false, idpKeyIds: {}, legacyUntil: null, revision: 1 };
+    expect(verifyKtPolicy({ policy, witnessId: lone, witnessKey: pinned, sig }, pinned)).toBe(false);
+    const binding = { chain: "user" as const, entity: "ana", chainGen: 1, rootKey: pinned };
+    await rejectsWith(() => verifyIdpAssertion({ issuer: lone, jti: "1", exp: 1, token: sig }, binding, { [lone]: pinned }), "KtUnauthenticatedHeadError", { reason: "assertion" });
+  });
+});
+
+describe("a signed tree head is signed under its own context only", () => {
+  const STH: Kind = { struct: [["logId", "str"], ["treeSize", "u64"], ["logRoot", "hash"], ["mapRoot", "hash"], ["timestamp", "u64"], ["keyId", "hash"]] };
+
+  it.each(["classic", "pq-hybrid"] as const)("%s", (suite) => {
+    const key = generateSigningKeyPair(suite, new Uint8Array(SIGNATURE_SIZES[suite].secretKey).fill(7));
+    const logKey = { suite, publicKey: key.publicKey };
+    const fields = { logId: "users", treeSize: 2, logRoot: new Uint8Array(32).fill(1), mapRoot: new Uint8Array(32).fill(2), timestamp: 1_700_000_000_000 };
+    const body = encodeLabeled("ember-e2ee:v1:kt:sth", STH, { ...fields, keyId: signingKeyId(logKey) });
+    const head = (context: string) => ({ ...fields, logKey, sig: sign(suite, key.secretKey, context, body) });
+    expect(verifySthSignature(head("ember-e2ee:v1:kt:sth"))).toBe(true);
+    for (const other of ["ember-e2ee:v1:kt:cosig", "ember-e2ee:v1:kt:policy", "ember-e2ee:v1:kt:idp-assertion", "sigchain:user", "sigchain:org"]) expect(verifySthSignature(head(other)), other).toBe(false);
+    expect(verifySthSignature({ ...head("ember-e2ee:v1:kt:sth"), sig: ed25519Sign(key.secretKey.subarray(0, 32), body) })).toBe(false);
+  });
+});
+
+describe("the ML-DSA-65 key expanded from a seed is wiped", () => {
+  const seed = new Uint8Array(64).fill(7);
+  /** The 4032-byte secret keys that `run` fills with zeros, as they were before. */
+  function wiped(run: () => unknown): Uint8Array[] {
+    const seen: Uint8Array[] = [];
+    const fill = Uint8Array.prototype.fill;
+    Object.defineProperty(Uint8Array.prototype, "fill", {
+      configurable: true,
+      writable: true,
+      value(this: Uint8Array, value: number, start?: number, end?: number) {
+        if (this.length === ML_DSA_65.secretKey && value === 0 && start === undefined && end === undefined) seen.push(this.slice());
+        return fill.call(this, value, start, end);
+      },
+    });
+    try {
+      run();
+    } finally {
+      delete (Uint8Array.prototype as { fill?: unknown }).fill;
+    }
+    return seen;
+  }
+
+  it("after a signature, after one that fails, and after the public key is taken", () => {
+    const expanded = mlDsa65Keygen(seed.subarray(32)).secretKey;
+    expect(wiped(() => sign("pq-hybrid", seed, ctx, msg))).toContainEqual(expanded);
+    expect(wiped(() => expect(() => sign("pq-hybrid", seed, "", msg)).toThrow())).toContainEqual(expanded);
+    expect(wiped(() => signingPublicKey("pq-hybrid", seed))).toContainEqual(expanded);
+    expect(Object.hasOwn(Uint8Array.prototype, "fill")).toBe(false);
   });
 });

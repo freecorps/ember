@@ -38,6 +38,7 @@ import hpkeVectors from "./vectors/hpke-rfc9180.json";
 import mlDsa from "./vectors/ml-dsa-65.json";
 import mlKem from "./vectors/ml-kem-768.json";
 import xwing from "./vectors/xwing.json";
+import { flip } from "./helpers.ts";
 
 const h = fromHex;
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -204,6 +205,20 @@ describe("Ed25519 (RFC 8032 §7.1 tests 1–3)", () => {
       carry = s >> 8;
     }
     expect(ed25519Verify(h(t.pk), h(t.msg), sig)).toBe(false);
+  });
+  it.each(tests.map((t, i) => [i + 1, t] as const))("test %i with a high bit set, in S, R or the key, is refused", (_, t) => {
+    // S < L < 2^253, so the three high bits of the last byte are always clear; the high bit of byte 31 is the sign of R's x.
+    for (const [i, bit] of [[63, 0x20], [63, 0x40], [63, 0x80], [31, 0x80]] as const) expect(ed25519Verify(h(t.pk), h(t.msg), flip(h(t.sig), i, bit)), `byte ${i}, bit ${bit}`).toBe(false);
+    expect(ed25519Verify(flip(h(t.pk), 31, 0x80), h(t.msg), h(t.sig))).toBe(false);
+  });
+  it.each([
+    ["the identity", "0100000000000000000000000000000000000000000000000000000000000000"],
+    ["the identity with y = p + 1, not canonical", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"],
+    ["the identity with the sign bit set, not canonical", "0100000000000000000000000000000000000000000000000000000000000080"],
+  ])("refuses a key of small order, whose signatures anybody can make: %s", (_, pk) => {
+    // R = B and S = 1: with A the identity, [S]B = R + [k]A holds for every message (ZIP-215 accepts these).
+    const sig = h("5866666666666666666666666666666666666666666666666666666666666666" + "0100000000000000000000000000000000000000000000000000000000000000");
+    for (const msg of ["", "72", "af82"]) expect(ed25519Verify(h(pk), h(msg), sig)).toBe(false);
   });
 });
 
