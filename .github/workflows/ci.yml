@@ -466,15 +466,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # (Without a plan there is nothing to say, and a first attempt's result stays.)
       - name: Collect what passed
+        if: needs.changes.result == 'success'
         continue-on-error: true
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq '. as $jobs | (.changes.outputs.keys // "" | if . == "" then {at: 0, jobs: {}} else fromjson end) as $keys
             | def of(is): [$keys.jobs | to_entries[] | select($jobs[.key].result | is) | .value] | add // {};
-            {at: $keys.at, passes: of(. == "success"), failures: of(. == "failure" or . == "cancelled")}' > ci-passes.json
+            {at: $keys.at, passes: of(. == "success"), failures: of(. != "success")}' > ci-passes.json
       - name: Store it for the next runs (scripts/ci-passes.mjs)
+        if: needs.changes.result == 'success'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:

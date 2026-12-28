@@ -167,6 +167,10 @@ describe("whose passes count", () => {
     expect(await ask([at(27, 1)], { u1: stored({ types: "t" }, {}, "2026-12-20T09:00:00Z") })).toEqual(new Map());
     // The re-run fails: newer than another run's pass in between.
     expect(await ask([at(27, 1), at(26, 2)], { u1: stored({}, { types: "t" }, "2026-12-24T09:00:00Z"), u2: stored({ types: "t" }, {}, "2026-12-26T08:00:00Z") })).toEqual(new Map());
+    // Forty others in between, and the failure has left the list: what the list does not reach is not believed.
+    const others = Array.from({ length: 39 }, (_, i) => artifact({ created_at: `2026-12-26T1${i % 10}:00:00Z`, archive_download_url: "other" }, { id: 100 + i }));
+    expect(await ask([at(27, 1), ...others], { u1: again, other: stored({}, {}, "2026-12-26T08:00:00Z") })).toEqual(new Map());
+    expect(await ask([at(27, 1), ...others.slice(1)], { u1: again, other: stored({}, {}, "2026-12-26T08:00:00Z") })).toEqual(new Map([["types t", 1], ["test_cli k", 1]]));
     // A time that is missing, or after the artifact's own, is not believed.
     for (const body of [zip(JSON.stringify({ passes: { types: "t" }, failures: {} })), stored({ types: "t" }, {}, "2026-12-27T10:00:00Z")]) expect(await ask([at(27, 1)], { u1: body })).toEqual(new Map());
   });
@@ -226,7 +230,8 @@ test("`Check` stores the keys of the jobs that passed, and of those that failed 
     expect(store({ changes: { result: "success", outputs: { keys: byJob } }, test_cli: { result: "success" }, test_rest: { result: "success" }, types: { result: "failure" }, pack: { result: "cancelled" }, test_auth: { result: "skipped" } })).toEqual({
       at: 5,
       passes: { test_cli, "test_rest:@freecorps/ember-email": email, "test_rest:@freecorps/ember-flags": flags },
-      failures: { types: keys.types, pack: keys.pack },
+      // (What the plan has and did not pass, whatever the reason: a job that was skipped by a cancelled re-run too.)
+      failures: Object.fromEntries(unitsOf(plan, packages).filter((unit) => unit !== "test_cli" && !unit.startsWith("test_rest:")).map((unit) => [unit, keys[unit]])),
     });
     expect(store({ changes: { result: "failure", outputs: {} } })).toEqual({ at: 0, passes: {}, failures: {} });
   } finally {

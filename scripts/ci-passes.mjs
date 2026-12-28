@@ -3,8 +3,9 @@
 // A job is a function of its inputs: the files of the commit that `detectChanges` runs it for, one by one, among them every
 // global file (bun.lock, ci.yml, scripts/, ...). Their paths and blob hashes make the job's key. `Check` stores the keys of the
 // jobs that passed or failed in the artifact `ci-passes` of the run, and `changes` turns off a job that passed the last time
-// it ran with its key. (A job that was cancelled may have hung: it counts as failed.) Every job first takes away its own right to read the other files (`lock`), so a file that a suite reads
-// and ci-changes.mjs does not know about fails it, and does not leave it out one day.
+// it ran with its key. (A job that was cancelled may have hung: it counts as failed.) Every job first takes away its own right
+// to read the other files (`lock`), so a file that a suite reads and ci-changes.mjs does not know about fails it, and does not
+// leave it out one day.
 // So a push that fixes one package runs that package again and not the rest, and a merge whose tree its pull request tested
 // runs nothing twice.
 //
@@ -145,10 +146,12 @@ export async function fetchPassed({ api, repository, token, now = Date.now(), fe
       }
     }),
   );
+  // (In a full list, what is older than its oldest is not known, a failure neither.)
+  const known = Math.max(now - MAX_AGE_MS, artifacts.length < RUNS ? 0 : Math.min(...artifacts.map((a) => Date.parse(a.created_at))));
   const passed = new Map();
   for (const result of results.flat().sort((a, b) => a.time - b.time)) {
     if (result.unread) passed.clear();
-    if (now - result.time < MAX_AGE_MS) for (const [unit, key] of result.passes ?? []) passed.set(`${unit} ${key}`, result.run);
+    if (result.time > known) for (const [unit, key] of result.passes ?? []) passed.set(`${unit} ${key}`, result.run);
     for (const [unit, key] of result.failures ?? []) passed.delete(`${unit} ${key}`);
   }
   return passed;
