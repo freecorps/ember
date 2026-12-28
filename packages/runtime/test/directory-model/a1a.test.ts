@@ -5,7 +5,7 @@
 
 import { describe, expect, test, vi } from "vitest";
 import { BudgetExceeded, check, formatStats, Violation, type Model, type Step } from "./checker.ts";
-import { a1aModel, a1aSJobs, A1A_S, type A1aBug } from "./a1a.ts";
+import { a1aModel, a1aSJobs, A1A_F_JOBS, A1A_S, type A1aBug } from "./a1a.ts";
 
 const S_BUDGET = 2_500_000;
 
@@ -405,6 +405,21 @@ describe("sleep-set reduction (safety pass)", () => {
     const on = check(a1aModel(sc, A1A_S), { budget: S_BUDGET, por: true, liveness: false });
     expect(on.states).toBe(off.states);
     expect(on.transitions).toBeLessThan(off.transitions);
+  });
+
+  // The S jobs have one shard, and only with two are a state's shards, and its steps' labels, renamed: the two smallest of
+  // the weekly F jobs, one with a crash and one with an eviction, with the counts of `a1a.ts`'s header.
+  test.each([
+    [1, { states: 4_730, transitions: 19_028 }],
+    [6, { states: 3_337, transitions: 9_924 }],
+  ])("prunes transitions, never states, with two shards: F job a1a:%i", (row, counts) => {
+    const { scenario, bounds } = A1A_F_JOBS[row]!;
+    expect(bounds.shards).toBe(2);
+    const run = (por: boolean) => check(a1aModel(scenario, bounds), { budget: 10_000, por, liveness: false });
+    expect(run(true)).toMatchObject(counts);
+    const off = run(false);
+    expect(off.states).toBe(counts.states);
+    expect(off.transitions).toBeGreaterThan(counts.transitions);
   });
 });
 
