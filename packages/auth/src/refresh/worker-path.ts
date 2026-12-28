@@ -83,7 +83,7 @@ export interface RefreshPathOptions {
    */
   compact?: boolean;
   /**
-   * How many colo grants whose delete failed this path refuses at once (b6-22): 10,000 per isolate, so `shardedRefresh`
+   * Of how many sessions, after a reset, this path refuses the older colo grants at once (b6-22): 10,000 per isolate, so `shardedRefresh`
    * gives each of its N paths 10,000 / N (#217 c4b, review A m4).
    */
   refusedColoCap?: number;
@@ -106,7 +106,17 @@ export interface RefreshWaits {
   stuckMs?: number;
 }
 
-/** The refused colo grants an isolate keeps (b6-22), whatever its number of Auth shards. */
+/** What an isolate knows of a session after a reset: `from`: a point after the write, once the DO has issued a grant since. */
+interface ColoRefusal {
+  until: number;
+  reset: number;
+  from: { ep: string; seq: number } | null;
+}
+
+/** Resets this isolate has answered, over all its paths: a request that began before one may carry the state from before it. */
+let resets = 0;
+
+/** The sessions whose older colo grants an isolate refuses at once (b6-22), whatever its number of Auth shards. */
 export const REFUSED_COLO_CAP = 10_000;
 
 /**
@@ -141,7 +151,7 @@ type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey; kb: 
 type Key = { imp: ImportedSigningKey; ep: string; seq: number; at: number; p0: number; fetchedAt: number; hk: Uint8Array; hkx: Uint8Array };
 type Fallback = { reason: GetSessionFallbackReason; sid?: string };
 /** What a `/token` request carried (check 1): its session token and transport, and whether it sent a grant itself. */
-type Carried = { token: string | null; kind: "bearer" | "cookie" | null; grant: boolean };
+type Carried = { token: string | null; kind: "bearer" | "cookie" | null; grant: boolean; began: number };
 /** A request held by admission: `seen`, when it last looked for its turn; `out`, taken off its queue by another. */
 type Held = { seen: number; out: boolean };
 type Filter = { ep: string; kid: string; from: number; to: number; bits: Uint8Array };
@@ -335,7 +345,7 @@ export class RefreshPath {
       return (via ? await via(request, env) : this).answer(r, request, env);
     }
     let fb: Fallback;
-    const carried: Carried = { token: null, kind: null, grant: request.headers.has(GRANT_HEADER) };
+    const carried: Carried = { token: null, kind: null, grant: (request.headers.get(GRANT_HEADER) ?? "none") !== "none", began: resets };
     try {
       const r = await this.#refresh(request, env, ctx, carried, gs);
       if (r instanceof Response) {
@@ -376,27 +386,34 @@ export class RefreshPath {
     if (!request || !issuer) return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
     const ck = this.#cookiesFor(issuer);
     // The request's token and transport, read only when an answer needs them (outside `/token`, or before check 1 set them).
-    const who = async (): Promise<Carried> => (carried?.kind ? carried : { ...(await this.#carried(request, env, ck)), grant: carried?.grant ?? true });
+    const who = async (): Promise<Carried> => (carried?.kind ? carried : { ...(await this.#carried(request, env, ck)), grant: carried?.grant ?? true, began: carried?.began ?? 0 });
     if (ck && (reset || expires(headers.getSetCookie(), ck.sessionToken.name))) headers.append("set-cookie", serializeCookie(ck.grant.name, "", { ...ck.grant.attributes, maxAge: 0 }));
     else if (ck && grant && (await who()).kind === "cookie") this.#grantCookie(headers, ck, grant, undefined, await this.#forgets(request, env, ck, headers));
     const tier = this.#tierFor(issuer, request);
     // A reset deletes the caller's colo grant whatever the route and whether or not this isolate holds a key (§5.1):
     // the DO names it (`Kc(token)` in the reset header; an older DO's `"1"` needs the key). A delete that fails or
-    // times out leaves the entry: this isolate then refuses it until the snapshot must cover the write (A + S), and
-    // other isolates within that bound may still mint from it (b6-22).
+    // times out leaves the entry, and the put of an answer from before the write can land after the delete: this isolate
+    // refuses such a grant until the snapshot must cover the write (A + S), and other isolates within that bound may
+    // still mint from it (b6-22).
     if (tier && reset) {
       const feed = this.feed;
       const token = resetKc ? null : (await who()).token;
       const kc = resetKc ?? (feed && token ? await kcOf(feed.kc, token) : null);
-      if (kc && !(await tier.delete(tier.grantKey(kc)))) this.#refuseColoGrant(kc);
+      if (kc) {
+        this.#refuseColoGrants(kc); // (Before the delete, which others of this isolate do not wait for.)
+        await tier.delete(tier.grantKey(kc));
+      }
     }
-    // A grant goes to the colo cache only from a `/token` or `/get-session` answer to a request that sent none (an
-    // older SDK, a jar that drops the grant cookie; get-session-worker.md §3.3).
+    // A grant goes to the colo cache only from a `/token` or `/get-session` answer to a request that sent no grant (an
+    // older SDK, a jar that drops the grant cookie; get-session-worker.md §3.3), or `none`: what a launch then finds is the
+    // newest.
     const feed = this.feed;
     if (tier && feed && !reset && grant && carried && !carried.grant) {
       const c = await who();
       const g = c.token ? (await openGrant(grant, (k) => (k === feed.kid ? feed.kg : null)))?.payload : null;
-      if (g) await tier.put(tier.grantKey(await kcOf(feed.kc, c.token!)), grant, Math.min(g.conf + this.#o.settings.reconfirmAfterMs, g.exp) - this.#now());
+      const kc = g && (await kcOf(feed.kc, c.token!));
+      // Not one whose request was on its way when a reset came: the DO may have read the session before that write.
+      if (kc && this.#afterReset(kc, g, carried.began)) await tier.put(tier.grantKey(kc), grant, Math.min(g.conf + this.#o.settings.reconfirmAfterMs, g.exp) - this.#now());
     }
     return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
   }
@@ -434,9 +451,9 @@ export class RefreshPath {
     const s = this.#o.settings;
     const secret = this.#o.secret(env);
     const bearer = await bearerToken(request, { secret, requireSignature: s.requireSignature });
-    if (bearer !== "none") return { token: bearer.token, kind: "bearer", grant: true };
+    if (bearer !== "none") return { token: bearer.token, kind: "bearer", grant: true, began: 0 };
     const t = ck ? await signedCookie(parseCookies(request.headers.get("cookie") ?? ""), ck.sessionToken.name, secret) : null;
-    return { token: t, kind: t ? "cookie" : null, grant: true };
+    return { token: t, kind: t ? "cookie" : null, grant: true, began: 0 };
   }
 
   /**
@@ -461,14 +478,42 @@ export class RefreshPath {
     return !!(await signedCookie(parseCookies(request.headers.get("cookie") ?? ""), ck.dontRemember.name, this.#o.secret(env)));
   }
 
-  /** A colo grant whose delete failed, refused by this isolate until the snapshot must cover the write (b6-22). */
-  #refuseColoGrant(kc: string): void {
+  /**
+   * A reset came for the session of `kc`: until the snapshot must cover its write (A + S), this isolate refuses every
+   * colo grant of it that may be from before the write, however it got there (a delete that failed, a put that landed
+   * after it), but takes those the DO issued since (b6-22).
+   */
+  #refuseColoGrants(kc: string): void {
     const now = this.#now();
-    for (const [k, until] of this.#refusedColo) if (until <= now) this.#refusedColo.delete(k);
-    if (this.#refusedColo.size < (this.#o.refusedColoCap ?? REFUSED_COLO_CAP)) this.#refusedColo.set(kc, now + this.#A + SKEW_MS);
+    // (In the order in which they end.)
+    for (const [k, r] of this.#refusedColo) {
+      if (r.until > now) break;
+      this.#refusedColo.delete(k);
+    }
+    this.#refusedColo.delete(kc);
+    // Full: the oldest goes, whose put is the least likely to be still on its way.
+    if (this.#refusedColo.size >= (this.#o.refusedColoCap ?? REFUSED_COLO_CAP)) for (const [k] of this.#refusedColo) if (this.#refusedColo.delete(k)) break;
+    this.#refusedColo.set(kc, { until: now + this.#A + SKEW_MS, reset: ++resets, from: null });
   }
 
-  readonly #refusedColo = new Map<string, number>();
+  #refusal(kc: string): ColoRefusal | null {
+    const r = this.#refusedColo.get(kc);
+    return r && r.until > this.#now() ? r : null;
+  }
+
+  /**
+   * Whether `g`, which the DO has just issued to a request of this isolate that began at `began`, was read after the last
+   * reset of `kc`: then it is the oldest that the refusal lets pass.
+   */
+  #afterReset(kc: string, g: GrantPayload, began: number): boolean {
+    const r = this.#refusal(kc);
+    if (!r) return true;
+    if (began < r.reset) return false;
+    if (r.from?.ep !== g.ep || g.seq < r.from.seq) r.from = { ep: g.ep, seq: g.seq };
+    return true;
+  }
+
+  readonly #refusedColo = new Map<string, ColoRefusal>();
 
   /**
    * §2.3's checks in order; a `Response` when the Worker answers: `/token`'s, or `/get-session`'s (`gs`) from the grant's
@@ -550,9 +595,11 @@ export class RefreshPath {
     if (!text) {
       // A colo entry that does not open (another app's, planted, an old grant key) is ignored: the tier is skipped.
       const kc = await kcOf(feed.kc, token);
-      const refused = this.#refusedColo.get(kc);
-      text = refused !== undefined && refused > this.#now() ? null : await tier!.text(tier!.grantKey(kc));
-      if (!text || !(await openGrant(text, (k) => (k === feed.kid ? feed.kg : null)))) return { reason: "no-grant" };
+      text = this.#refusal(kc)?.from === null ? null : await tier!.text(tier!.grantKey(kc));
+      const found = text ? await openGrant(text, (k) => (k === feed.kid ? feed.kg : null)) : null;
+      // (Asked again: a reset may have come during the read.)
+      const refused = this.#refusal(kc);
+      if (!text || !found || (refused && !(refused.from?.ep === found.payload.ep && found.payload.seq >= refused.from.seq))) return { reason: "no-grant" };
       fromColo = true;
     }
     // 3. MAC.
@@ -698,7 +745,10 @@ export class RefreshPath {
     if (gs && ck && !cc) for (const c of cleanSetCookies(ck.sessionData, jar)) headers.append("set-cookie", c);
     // A colo grant is put again only once its point is in the older half of the feed's retention (§2.4): it stays
     // coverable, without a put per refresh.
-    if (fromColo && tier && now - g.at > s.feedRetentionMs / 2) await tier.put(tier.grantKey(await kcOf(feed.kc, token)), grant, Math.min(next.conf + s.reconfirmAfterMs, next.exp) - now);
+    if (fromColo && tier && now - g.at > s.feedRetentionMs / 2) {
+      const kc = await kcOf(feed.kc, token);
+      if (this.#afterReset(kc, next, carried.began)) await tier.put(tier.grantKey(kc), grant, Math.min(next.conf + s.reconfirmAfterMs, next.exp) - now);
+    }
     return new Response(gs ? sessionAnswerOf(body!, token) : JSON.stringify({ token: jwt }), { status: 200, headers });
   }
 

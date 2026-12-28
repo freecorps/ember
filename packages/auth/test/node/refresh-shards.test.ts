@@ -217,15 +217,15 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
     c.fakes.forEach(granting);
     const a = c.isolate();
     const random = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
-    /** A session on shard `k` with a colo grant, whose reset's delete fails: refused by `k`'s path, or not. */
-    const refusedOn = async (k: number) => {
+    /** A session on shard `k` with a colo grant, whose reset's delete fails: refused by `k`'s path after `more` others, or not. */
+    const refusedOn = async (k: number, more: number) => {
       const t = tokenOn(k, n);
       expect((await send(a, k, tokenRequest({ token: t }))).grant).toMatch(/^eg1\./);
       c.fakes[k]!.answerHeaders = async () => ({ "x-ember-grant-reset": await kcUnder(c.fakes[k]!, t) });
       c.cache.failing = true;
       await send(a, k, write(k, t));
       c.cache.failing = false;
-      granting(c.fakes[k]!);
+      await fill(k, more);
       return (await send(a, k, tokenRequest({ token: t }))).minted === false;
     };
     /** `count` failed deletes on shard `k`'s path of entries no session holds. */
@@ -242,12 +242,16 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
     };
     expect(cap).toBe(156);
     await fill(1, cap - 1);
-    // The path's last slot: refused.
-    expect(await refusedOn(1)).toBe(true);
-    // Past it, the colo grant serves until the snapshot covers the write (b6-22's bound, as at N = 1's 10,001st).
-    expect(await refusedOn(1)).toBe(false);
+    // The path's last slot: refused, and so is the next one, for which the first goes.
+    expect(await refusedOn(1, 0)).toBe(true);
+    expect(await refusedOn(1, 0)).toBe(true);
+    // With as many after it as there are slots, the colo grant serves until the snapshot covers the write (b6-22's bound).
+    expect(await refusedOn(1, cap - 1)).toBe(true);
+    expect(await refusedOn(1, cap)).toBe(false);
     // Shard 2's path has its own slots.
-    expect(await refusedOn(2)).toBe(true);
+    expect(await refusedOn(2, 0)).toBe(true);
+    await fill(1, cap);
+    expect(await refusedOn(2, 0)).toBe(true);
   }, 60_000);
 });
 

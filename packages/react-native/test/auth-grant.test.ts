@@ -193,7 +193,39 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     expect(await store.get()).toBeNull();
     const b = await auth.fetchToken();
     expect(b).not.toBe(a); // the cache went with it
-    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined]); // the next /token takes `no-grant` to the DO
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", "none"]); // the next /token is the DO's, whatever the Worker has
+  });
+
+  it("after a reset, `none` goes on /token and /get-session until one of them has answered, and not to another session", async () => {
+    const s = server({ grants: true });
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    s.calls.length = 0;
+    const write = () => auth.request("/update-user", { body: { name: "n" } });
+    await write();
+    await auth.request("/get-session");
+    await auth.fetchToken();
+    await write();
+    await auth.request("/sign-in/email", { body: {} }); // (another path carries nothing, and changes nothing)
+    await auth.fetchToken();
+    await auth.request("/get-session");
+    const sent = s.calls.filter((c) => c.path !== "/update-user").map((c) => [c.path, c.grant]);
+    expect(sent).toEqual([["/get-session", "none"], ["/token", "g2"], ["/sign-in/email", undefined], ["/token", "none"], ["/get-session", "g4"]]);
+    await write();
+    s.calls.length = 0;
+    await auth.signInEmail({ email: "x@y.z", password: "p" });
+    await auth.fetchToken();
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual([undefined]);
+  });
+
+  it("where the header is not sent, a reset does not send it either", async () => {
+    const s = server({ grants: true });
+    const auth = client(s, { grantHeader: "never" });
+    await auth.ready();
+    await auth.request("/update-user", { body: { name: "n" } });
+    await auth.fetchToken();
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual([undefined]);
   });
 
   it("keeps the reset answer's own set-auth-jwt (minted after the write): the next fetchToken mints nothing", async () => {
@@ -233,8 +265,8 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     s.release();
     const t = await p;
     expect(await joined).toBe(t);
-    // Two /token: the held one (its answer predates the write) and the re-mint, which carries no grant (reset).
-    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined]);
+    // Two /token: the held one (its answer predates the write) and the re-mint, which the DO makes (after a reset).
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", "none"]);
     expect(t).toContain(b64url({ alg: "EdDSA" }));
     expect(JSON.parse(atob(t!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))).n).toBe(minted);
     expect(await auth.fetchToken()).toBe(t);

@@ -118,7 +118,13 @@ export default defineConfig({
       {
         extends: true,
         plugins: [workerdBundle(), cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { modulesRules: [bundleRule], bindings: authTestBindings } })],
-        resolve: { alias: { samlify } },
+        resolve: {
+          alias: [
+            { find: "samlify", replacement: samlify },
+            // The app's client (refresh-shards.test.ts) looks for a device's modules, and does without them here.
+            { find: /^(react-native|@react-native-[\w-]+\/[\w-]+|expo-[\w-]+)$/, replacement: join(dirname(fileURLToPath(import.meta.url)), "test/no-device.ts") },
+          ],
+        },
         test: {
           name: "auth-isolated",
           isolate: true,
