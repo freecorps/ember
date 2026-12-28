@@ -1269,9 +1269,10 @@ export interface ShardedRefresh {
 /**
  * Per-shard refresh (#217 c4b, docs/design/auth-sharding.md §7, D-c7): shard 0's path is named as at N = 1
  * (`<binding>/<instance>`), shard k's `<binding>/<instance>:<k>`, the Auth DO it reads, so each shard has its own colo
- * entries; every path keeps its pages in the compact index, and refuses up to 10,000 / N failed colo deletes (an
- * isolate's 10,000, as at N = 1). A path is built at its shard's first request. One per isolate and key, as
- * `sharedRefreshPath`: `emberAuthLazy` and the `emberAuth` it loads count every shard's path (review A m3).
+ * entries; every path keeps its pages in the compact index, and remembers up to 10,000 / N sessions whose older colo
+ * grants it refuses after a reset (an isolate's 10,000, as at N = 1). A path is built at its shard's first request. One
+ * per isolate and key, as `sharedRefreshPath`: `emberAuthLazy` and the `emberAuth` it loads count every shard's path
+ * (review A m3).
  */
 export function shardedRefresh(key: { binding: string; instance: string }, n: number, o: ShardedRefreshOptions): ShardedRefresh {
   const id = JSON.stringify([key.binding, key.instance, n, o.project, o.basePath, o.settings, ...(o.waits ? [o.waits] : [])]);

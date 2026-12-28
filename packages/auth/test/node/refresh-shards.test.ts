@@ -121,7 +121,7 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
     w = await world(N);
     token = tokenOn(H, N);
     // Shard H answers a grant on a /token without one, which the path puts in H's colo entries.
-    for (const f of w.fakes) f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(new Headers(req.headers).get("authorization")!.slice(7)) } : {});
+    for (const f of w.fakes) f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(new Headers(req.headers).get("authorization")!.slice(7), {}, req) } : {});
   });
 
   it("the executing shard's answer carries H's Kc(token): H's colo grant is deleted, by a warm and by a cold isolate", async () => {
@@ -185,7 +185,7 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
 
   it("a bad bearer that routes to X beside a valid session cookie of H: the reset lands on H's entry (review A m1)", async () => {
     const c = await world(N, { cookie: {} });
-    for (const f of c.fakes) f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(token) } : {});
+    for (const f of c.fakes) f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(token, {}, req) } : {});
     w = c;
     const a = c.isolate();
     // The session's colo grant on H, as a /token without a grant leaves it.
@@ -213,7 +213,7 @@ describe("a remote write's reset (§7.2, D-77, D-84)", () => {
     const n = 64;
     const cap = Math.floor(10_000 / n);
     const c = await world(n);
-    const granting = (f: FakeAuth) => (f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(new Headers(req.headers).get("authorization")!.slice(7)) } : {}));
+    const granting = (f: FakeAuth) => (f.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await f.grant(new Headers(req.headers).get("authorization")!.slice(7), {}, req) } : {}));
     c.fakes.forEach(granting);
     const a = c.isolate();
     const random = () => b64url(crypto.getRandomValues(new Uint8Array(32)));

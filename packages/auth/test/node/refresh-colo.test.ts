@@ -180,7 +180,7 @@ describe("colo feed tier (§3.4)", () => {
 
 describe("colo grant (§2.4)", () => {
   beforeEach(() => {
-    fake.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await fake.grant(TOKEN) } : {});
+    fake.answerHeaders = async (req) => (new URL(req.url).pathname.endsWith("/token") ? { "x-ember-refresh": await fake.grant(TOKEN, {}, req) } : {});
   });
 
   it("a DO answer to a request that sent no grant is put under Kc(token); another isolate serves the next one from it", async () => {
@@ -275,7 +275,7 @@ describe("colo grant (§2.4)", () => {
       [arrive, hold] = [null, false];
       fake.answerHeaders = async (req) => {
         if (!new URL(req.url).pathname.endsWith("/token")) return { "x-ember-grant-reset": await kc(TOKEN) };
-        const g = await fake.grant(TOKEN);
+        const g = await fake.grant(TOKEN, {}, req);
         if (hold) {
           hold = false;
           const g2 = gate<void>();
@@ -333,16 +333,33 @@ describe("colo grant (§2.4)", () => {
       expect((await refresh(isolate(), tokenRequest())).minted).toBe(true); // (what `a` was answered then was put)
     });
 
-    it("what the DO answers to `none` is put too: a launch after a write finds it, in any isolate", async () => {
-      await token("a");
-      await write("a");
-      const fresh = () => refresh(isolates.b!, tokenRequest({ headers: { "x-ember-grant": "none" } }));
-      expect((await fresh()).reason).toBe("client-fresh");
-      expect(await stored()).toBe(fake.head);
-      const asked = fake.calls.handle;
-      expect([(await token("b")).minted, (await refresh(isolate(), tokenRequest())).minted]).toEqual([true, true]);
-      expect(fake.calls.handle).toBe(asked);
-    });
+    // The grant of an answer to `none` has the `iat` of its JWT, so a Worker mints from it only on a snapshot from after that
+    // (check 9). Within about A + S of the write the DO is asked once more by the client, and once by a launch without a
+    // grant, whose answer replaces the one in the colo; then no more.
+    for (const [who, next, soon] of [
+      ["the client's next /token, with that grant", (grant: string) => refresh(isolates.b!, tokenRequest({ grant })), [1, 1, 0]],
+      ["a launch without one, in an isolate with a snapshot", () => token("b"), [1, 0, 0]],
+      ["a launch without one, in a new isolate", () => refresh(isolate(), tokenRequest()), [1, 0, 0]],
+    ] as const) {
+      it(`what the DO answers to \`none\` is put too: calls of the DO after a write (${who})`, async () => {
+        for (const [later, expected] of [[0, soon], [A + 1_000, [0, 0, 0]]] as const) {
+          await write("a");
+          const fresh = await refresh(isolates.b!, tokenRequest({ headers: { "x-ember-grant": "none" } }));
+          expect(fresh.reason).toBe("client-fresh");
+          expect(await stored()).toBe(fake.head);
+          clock.t += later;
+          const calls: number[] = [];
+          for (const ask of [() => next(fresh.grant!), () => token("b"), () => refresh(isolate(), tokenRequest())]) {
+            const before = fake.calls.handle;
+            const r = await ask();
+            calls.push(fake.calls.handle - before);
+            expect(r.reason).toBe(calls.at(-1) ? "iat-behind" : null);
+          }
+          expect(calls, `${later} ms later`).toEqual(expected);
+          clock.t += 60_000;
+        }
+      });
+    }
 
     it("past the cap, the reset that came first is forgotten, never the last one", async () => {
       const p = makePath(fake, clock, { cache: () => cache, instance: "auth", refusedColoCap: 1 });

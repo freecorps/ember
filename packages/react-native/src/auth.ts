@@ -83,7 +83,8 @@ export interface EmberAuthClientOptions {
   /**
    * When `x-ember-grant` is sent: `"same-origin"` (default) on native and when the page's origin is the deployment's
    * (Expo web), `"always"` (a cross-origin app whose CORS allows `x-ember-grant` and exposes `set-auth-grant`), or
-   * `"never"`. On the web a network or CORS failure with the header is retried once without it, which then stops.
+   * `"never"`. On the web a network or CORS failure with the header is retried once without it; if it carried a grant, the
+   * header then stops.
    */
   grantHeader?: "same-origin" | "always" | "never";
 }
@@ -379,9 +380,10 @@ export class EmberAuthClient {
     try {
       res = await send();
     } catch (e) {
-      // A CORS refusal looks like a network failure: once without the header, which then stays off.
+      // A CORS refusal looks like a network failure: once without the header, which stays off when it carried a grant.
+      // After a failed `none` the next grant decides: the first `/token` after a reset turns nothing off.
       if (!grantValue || !this.grantHeaderFallback) throw e;
-      this.grantHeaderOff = true;
+      if (grantValue !== "none") this.grantHeaderOff = true;
       delete headers["x-ember-grant"];
       res = await send();
     }

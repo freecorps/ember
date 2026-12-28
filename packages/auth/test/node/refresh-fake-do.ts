@@ -192,9 +192,13 @@ export class FakeAuth implements RefreshStub {
     return new Response(JSON.stringify({ token: "from-the-do" }), { status: 200, headers });
   }
 
-  /** A grant as the DO issues it at its safe point now (§2.2), for `token`. */
-  async grant(token: string, over: Partial<GrantPayload> = {}): Promise<string> {
+  /**
+   * A grant as the DO issues it at its safe point now (§2.2), for `token`; `request`: the one it answers. To `none`, the
+   * grant has the `iat` of the JWT beside it, which is of now: no Worker mints an older one from it (check 9).
+   */
+  async grant(token: string, over: Partial<GrantPayload> = {}, request?: Request): Promise<string> {
     const at = this.now();
+    const fresh = request?.headers.get("x-ember-grant") === "none";
     const payload: GrantPayload = {
       v: 1,
       sid: "s1",
@@ -204,7 +208,7 @@ export class FakeAuth implements RefreshStub {
       ep: this.ep,
       seq: this.head,
       at,
-      iat: Math.floor((at - S) / 1000),
+      iat: Math.floor((fresh ? at : at - S) / 1000),
       exp: at + 7 * 86_400_000,
       slide: 0,
       conf: at,

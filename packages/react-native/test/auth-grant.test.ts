@@ -17,6 +17,7 @@ interface Call {
  * (`g<n>`); `/update-user` is the caller's own write (an empty `set-auth-grant`). `hold` parks the next `/token`.
  */
 function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => Promise<unknown>) | undefined; resetJwt?: boolean; tokenResets?: boolean }) {
+  let down = 0;
   const calls: Call[] = [];
   let n = 0;
   let held: { release: () => void } | null = null;
@@ -25,6 +26,10 @@ function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => 
     const path = new URL(String(input)).pathname.replace("/api/auth", "");
     const headers = (init?.headers ?? {}) as Record<string, string>;
     calls.push({ path, grant: headers["x-ember-grant"] });
+    if (down > 0) {
+      down--;
+      throw new TypeError("Failed to fetch");
+    }
     if (o.failWithGrant && headers["x-ember-grant"]) throw new TypeError("Failed to fetch");
     const grant = (): Record<string, string> => (o.grants ? { "set-auth-grant": `g${++n}` } : {});
     const json = (data: unknown, extra: Record<string, string> = {}) => new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json", ...extra } });
@@ -55,6 +60,8 @@ function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => 
     tokenCalls: () => calls.filter((c) => c.path === "/token"),
     hold: () => void (holdNext = true),
     release: () => held?.release(),
+    /** The network fails the next `n` requests. */
+    down: (n: number) => void (down = n),
   };
 }
 
@@ -400,6 +407,23 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     await auth.fetchToken({ fresh: true });
     expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", undefined, undefined]);
   });
+
+  for (const [what, n] of [["the retry too", 2], ["not the retry", 1]] as const) {
+    it(`on the web, a network failure of the first /token after a reset (${what}) does not turn the header off`, async () => {
+      (globalThis as { location?: unknown }).location = { origin: "https://app.example.com" };
+      const s = server({ grants: true });
+      const auth = client(s);
+      await auth.ready();
+      await settle();
+      await auth.request("/update-user", { body: { name: "New" } });
+      s.down(n);
+      if (n === 2) await expect(auth.fetchToken()).rejects.toThrow("Failed to fetch");
+      await auth.fetchToken();
+      await auth.fetchToken({ fresh: true });
+      const sent = s.tokenCalls().map((c) => c.grant);
+      expect(sent).toEqual(n === 2 ? ["none", undefined, "none", "none"] : ["none", undefined, "none"]);
+    });
+  }
 
   it("on native, a network failure with the header throws and keeps the grant", async () => {
     const s = server({ grants: true, failWithGrant: true });
