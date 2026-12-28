@@ -11,6 +11,7 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 import type { SqlLike, TableSpec } from "../../src/ddl.ts";
 import { shardOf, tag } from "../../src/routing.ts";
 import { QUEUE_DDL, QUEUE_TABLE } from "../../src/shards/queues.ts";
+import { contents, noted, WALK_FULL, walkOrders, type Known, type OrderRun, type Running } from "../order-walk.ts";
 import { createRefs, refsDDL, REGISTRATION_MS, type RefAddAnswer, type RefAddMsg, type Refs } from "../../src/shards/refs.ts";
 
 export const O = 0;
@@ -68,7 +69,10 @@ function shard(self: number, seed: Seed) {
     }
     prepare(`UPDATE "_ember_auth_ref_v" SET "v" = 0`).run();
   };
-  return { db, sql, tx, peek, reset };
+  const tables = peek(`SELECT "name" FROM sqlite_master WHERE "type" = 'table'`).map((r) => String(r.name));
+  /** All it holds, for the walk's states: every time in it is this run's (`born` or later). */
+  const dump = (born: number) => contents((t) => peek(`SELECT * FROM "${t}"`), tables, { from: born - 1 });
+  return { db, sql, tx, peek, reset, dump };
 }
 
 /** Shards of finished runs, per seed: a run takes a pair from here (emptied) rather than creating the DDL again. */
@@ -82,6 +86,8 @@ interface Proc {
   /** Resolved when the process reaches its next step or ends. */
   signal: () => void;
   out: string;
+  /** Everything the process was given since it began (rows, answers): with `at`, all its locals can hold. */
+  given: unknown[];
 }
 
 /**
@@ -101,7 +107,9 @@ export interface WalkOptions {
  */
 export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) {
   const pool = pools.get(seed) ?? pools.set(seed, []).get(seed)!;
-  const [o, h] = pool.pop() ?? [shard(O, seed), shard(H, seed)];
+  const pair = pool.pop() ?? [shard(O, seed), shard(H, seed)];
+  const run: Running = { given: null, over: false };
+  const [o, h] = pair.map((s) => ({ ...s, sql: noted(s.sql, run) })) as typeof pair;
   const born = Date.now();
   // The user's home: H, or O itself with `local`.
   const home = opts.local ? o : h;
@@ -122,7 +130,7 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
   const procs: Proc[] = [];
   const spawn = async (name: string, body: (step: (label: string) => Promise<void>, refs: Refs) => Promise<string>) => {
     let attempt = 0;
-    const p: Proc = { name, at: null, resume: () => undefined, signal: () => undefined, out: "" };
+    const p: Proc = { name, at: null, resume: () => undefined, signal: () => undefined, out: "", given: [] };
     const step = (label: string) =>
       new Promise<void>((resume) => {
         p.at = `${name}:${label}`;
@@ -135,17 +143,20 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
         const n = ++attempt;
         await step(`refAdd#${n} at H`);
         const a = await hRefs.refAdd(m);
+        p.given.push(a);
         await step(`answer#${n} at O`);
         return a;
       },
     }));
     procs.push(p);
     const reached = new Promise<void>((r) => (p.signal = r));
+    run.given = p.given;
     void body(step, refs).then(
       (out) => ((p.out = out), (p.at = null), p.signal()),
       (e: unknown) => ((p.out = `refused (${e instanceof Error ? e.message : String(e)})`), (p.at = null), p.signal()),
     );
     await reached;
+    run.given = null;
   };
   /** A request on O: registered unless O already references U (the router's `ensureRef`), then the row's commit. */
   const add = async (step: (l: string) => Promise<void>, refs: Refs, insert: string) => {
@@ -205,11 +216,17 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
     o,
     h,
     procs,
-    /** Back to the pool: only once every process ended (a complete order), within half the trigger's window. */
+    /**
+     * All that a later step or check reads: both shards, where each process waits and what it was given, and what
+     * `checkStep` remembers. The rows' times are left out: they are compared with the 60 s registration window only,
+     * and `release` refuses a run that lasted half of it.
+     */
+    state: () => (stepViolations.length ? null : JSON.stringify([o.dump(born), h.dump(born), procs.map((p) => (p.at ? [p.at, p.given] : p.name)), newest])),
+    /** Back to the pool, within half the trigger's window. A process that still waits can touch its shards no more. */
     release() {
-      if (procs.some((p) => p.at !== null)) throw new Error("a run released before it ended");
+      run.over = true;
       if (Date.now() - born >= REGISTRATION_MS / 2) throw new Error("a run outlasted half the registration window: the trigger's clock could have decided an order");
-      pool.push([o, h]);
+      pool.push(pair);
     },
     enabled(): string[] {
       return [...procs.flatMap((p) => (p.at ? [p.at] : [])), ...(queued(o, H) ? ["O→H"] : []), ...(queued(h, O) ? ["H→O"] : [])];
@@ -221,8 +238,10 @@ export async function world(seed: Seed, prior: boolean, opts: WalkOptions = {}) 
         const p = procs.find((x) => x.at === event);
         if (!p) throw new Error(`${event} is not enabled`);
         const reached = new Promise<void>((r) => (p.signal = r));
+        run.given = p.given;
         p.resume();
         await reached;
+        run.given = null;
       }
       checkStep(event);
     },
@@ -271,42 +290,36 @@ export async function runOrder(seed: Seed, order: readonly string[], opts: WalkO
   return r;
 }
 
-class Found extends Error {}
+/** The states met, per walk (its seed, its start and its options): the tests of one walk's parts share them. */
+const known = new Map<Seed, Map<string, Known>>();
+function knownOf(seed: Seed, walk: string): Known {
+  const walks = known.get(seed) ?? known.set(seed, new Map()).get(seed)!;
+  return walks.get(walk) ?? walks.set(walk, new Map()).get(walk)!;
+}
+
+/** Opens the runs of one walk, for `order-walk.ts`. */
+export const runs = (seed: Seed, prior: boolean, opts?: WalkOptions) => async (): Promise<OrderRun<Outcome>> => {
+  const w = await world(seed, prior, opts);
+  return {
+    ...w,
+    end(order) {
+      const violations = w.violations();
+      return violations.length ? { order, violations, outs: w.procs.map((p) => `${p.name}: ${p.out}`) } : null;
+    },
+  };
+};
 
 /**
- * Every complete order that starts with `from`, depth first: the last branch of a step goes on in the run at hand,
- * each other one in a run that replays the prefix from scratch (so every run ends complete). Their count and the
- * failing ones; with `first`, it stops at the first failing order (a seed's walk: caught or not).
+ * Every complete order that starts with `from`, depth first (`order-walk.ts`): their count and the failing ones; with
+ * `first`, it stops at the first failing order (a seed's walk: caught or not). `merge: false` walks each order in full.
  */
-export async function explore(seed: Seed, o: { prior?: boolean; from?: readonly string[]; first?: boolean; opts?: WalkOptions } = {}): Promise<{ orders: number; failing: Outcome[] }> {
+export async function explore(seed: Seed, o: { prior?: boolean; from?: readonly string[]; first?: boolean; opts?: WalkOptions; merge?: boolean } = {}): Promise<{ orders: number; failing: Outcome[] }> {
   const prior = o.prior ?? false;
-  let orders = 0;
-  const failing: Outcome[] = [];
-  const replay = async (prefix: readonly string[]) => {
-    const w = await world(seed, prior, o.opts);
-    for (const e of prefix) await w.run(e);
-    return w;
-  };
-  const walk = async (prefix: string[], w: Awaited<ReturnType<typeof world>>): Promise<void> => {
-    const next = w.enabled();
-    if (!next.length) {
-      orders++;
-      const violations = w.violations();
-      if (violations.length) failing.push({ order: prefix, violations, outs: w.procs.map((p) => `${p.name}: ${p.out}`) });
-      w.release();
-      if (violations.length && o.first) throw new Found();
-      return;
-    }
-    for (const [i, e] of next.entries()) {
-      const run = i === next.length - 1 ? w : await replay(prefix);
-      await run.run(e);
-      await walk([...prefix, e], run);
-    }
-  };
-  const from = [...(o.from ?? [])];
-  await walk(from, await replay(from)).catch((e: unknown) => {
-    if (!(e instanceof Found)) throw e;
+  const { orders, failing } = await walkOrders({
+    open: runs(seed, prior, o.opts),
+    from: o.from,
+    first: o.first,
+    known: o.merge === false || WALK_FULL ? null : knownOf(seed, JSON.stringify([prior, o.opts])),
   });
   return { orders, failing };
 }
-
