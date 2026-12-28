@@ -753,3 +753,151 @@ describe("whose a value is, before the client knows it", () => {
     expect(await make().load()).toEqual({ identity: null });
   });
 });
+
+describe.each(["memory", "sqlite", "indexeddb"] as const)("a visitor's value over a user's row: %s", (kind) => {
+  const L = { channel: "a", n: 5 };
+  const versioned = { version: 5, epoch: "E", ik: "k" };
+  const setup = (more: object = {}) => {
+    const b = backend(kind);
+    cleanups.push(b.cleanup);
+    return () => {
+      const s = b.make({ schema, queries, ...more });
+      cleanups.push(() => s.close().catch(() => undefined));
+      return s;
+    };
+  };
+  const turns = async (s: OfflineStore) => {
+    await s.setIdentity(ana);
+    await s.applyPatch(upd("list", [row(1, "ana's")], { ...versioned, identity: ana }));
+    await s.setIdentity(null);
+    await s.applyPatch(upd("latest", [row(1, "public")], { ...versioned, args: L, identity: null }));
+    await s.setIdentity(ana);
+  };
+
+  it("the user's own value is written again when it comes, at the same version", async () => {
+    const make = setup();
+    const s = make();
+    await turns(s);
+    await s.applyPatch(upd("list", [row(1, "ana's")], { ...versioned, identity: ana }));
+    expect(await local(s, "list", ana)).toEqual(["ana's"]);
+    await s.close();
+    expect(await local(make(), "list", ana)).toEqual(["ana's"]);
+  });
+
+  it("until then, what is left of it is not offered as what the server sent at that version", async () => {
+    // (Not registered, so not run: the stored value is what is shown.)
+    const make = setup({ queries: {}, sync: [{ query: unsafeRef("messages:list"), args: A }, { query: unsafeRef("messages:latest"), args: L }] });
+    const s = make();
+    await turns(s);
+    for (const at of [s, make()]) {
+      if (at !== s) await s.close();
+      const r = await at.runQueryLocally(req("list", ana));
+      expect([r?.version, r?.epoch, r?.ik]).toEqual([undefined, undefined, undefined]);
+    }
+  });
+});
+
+describe("a burst, and a drop that fails", () => {
+  const setup = (kind: "memory" | "sqlite" = "memory") => {
+    const b = backend(kind);
+    cleanups.push(b.cleanup);
+    return () => {
+      const s = b.make({ schema, queries });
+      cleanups.push(() => s.close().catch(() => undefined));
+      return s;
+    };
+  };
+  const B = { channel: "b" };
+
+  it("every value of a burst makes room, not only the first", async () => {
+    const s = setup()();
+    await s.applyPatch(upd("list", [row(1, "public")], { identity: null }));
+    await s.setIdentity(ana);
+    await Promise.all([s.applyPatch(upd("list", [row(2, "ana's 2", { channel: "b" })], { args: B, identity: ana })), s.applyPatch(upd("latest", [row(1, "ana's 1")], { args: { channel: "a", n: 5 }, identity: ana }))]);
+    expect([...(s as any).records.values()].map((r) => r.owner)).toEqual([ownerKey(ana), ownerKey(ana)]);
+  });
+
+  it("where room cannot be made, the value is not stored", async () => {
+    const make = setup();
+    const s = make();
+    await s.applyPatch(upd("list", [row(1, "public")], { identity: null }));
+    await s.setIdentity(ana);
+    const commit = io(s).commit.bind(io(s));
+    let fail = true;
+    io(s).commit = (shard, c) => {
+      if (fail && c.drop) throw new Error("disk full");
+      return commit(shard, c);
+    };
+    await expect(s.applyPatch(upd("latest", [row(1, "ana's")], { args: { channel: "a", n: 5 }, identity: ana }))).rejects.toThrow("disk full");
+    fail = false;
+    await s.setIdentity(null);
+    expect(await local(s, "list", null)).toEqual(["public"]);
+  });
+
+  it("a visitor's value and one that does not say whose it is, together: they share no row, and the visitor keeps none of it", async () => {
+    const s = setup()();
+    await s.load();
+    await Promise.all([s.applyPatch(upd("list", [row(1, "public")], { identity: null })), s.applyPatch(upd("latest", [row(1, "carl's")], { args: { channel: "a", n: 5 }, ownerUnknown: true }))]);
+    expect([...(s as any).records.values()].map((r) => r.owner)).toEqual(["?"]);
+    await s.setIdentity(null);
+    expect(await local(s, "list", null)).toEqual([]);
+  });
+
+  it("what nobody known left in a shard that is not read yet goes at its first use, and the visitor's query runs", async () => {
+    const make = setup("sqlite");
+    const before = make();
+    await before.applyPatch(upd("latest", [row(1, "carl's")], { args: { channel: "a", n: 5 }, ownerUnknown: true }));
+    await before.close();
+    const s = make();
+    await s.setIdentity(null);
+    expect(await s.runQueryLocally(req("list", null))).toMatchObject({ value: [], source: "local" });
+  });
+});
+
+describe("a store that 0.12.2 wrote (expo-sqlite)", () => {
+  // test/fixtures/store-0.12.2.json: the database files (gzip, base64) of an app with this schema, made with the code of
+  // that version. "ana": she was online, then queued a message without a network. "anaThenBob": and then he signed in online.
+  const files = JSON.parse(readFileSync(new URL("./fixtures/store-0.12.2.json", import.meta.url), "utf8")) as Record<"ana" | "anaThenBob", Record<string, string>>;
+  const device = (of: keyof typeof files) => {
+    const dir = mkdtempSync(join(tmpdir(), "ember-0122-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    for (const [name, data] of Object.entries(files[of])) writeFileSync(join(dir, name), gunzipSync(Buffer.from(data, "base64")));
+    return () => {
+      const s = expoSqliteStorage({ schema, queries: offlineQueries, name: "app", openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)) });
+      cleanups.push(() => s.close().catch(() => undefined));
+      return s;
+    };
+  };
+  const ANAS = "local: ana's 0, ana's 1, ana's 2";
+
+  it("after the update the signed-in user has all of it, from a cold start without a network, before and after the token is known", async () => {
+    const make = device("ana");
+    for (const auth of [async () => jwt("ana"), async () => Promise.reject(new Error("no network")), undefined]) {
+      const c = client(server(), make(), null, false, auth ? { auth } : {});
+      expect(await seen(c, "list")).toEqual([ANAS]);
+      expect(await seen(c, "count", {})).toEqual(["cache: 4"]);
+      expect((await io((c as any).offline as OfflineStore).loadPending()).map((p) => [p.args.body, p.identity])).toEqual([["queued", ana]]);
+      await finish(c);
+    }
+  });
+
+  it("the app clears at sign-out, and another user signs in: as before", async () => {
+    const make = device("ana");
+    const store = make();
+    const c = client(server(), store, "ana");
+    await seen(c, "list", { channel: "b" });
+    c.setAuth(undefined);
+    await store.clear();
+    c.setAuth(async () => jwt("bob"));
+    nothingOfHers(await all(c));
+    await finish(c);
+    nothingOfHers(await all(client(server(), make(), "bob", false)));
+  });
+
+  it("two people had used it, and nothing was cleared: who is signed in reads their own", async () => {
+    const make = device("anaThenBob");
+    const c = client(server(), make(), "bob", false);
+    expect(await seen(c, "list")).toEqual(["local: "]);
+    expect(await seen(c, "list", { channel: "b" })).toEqual(["local: bob's"]);
+  });
+});

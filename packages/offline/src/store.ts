@@ -866,6 +866,13 @@ export class OfflineStore implements StorageAdapter {
         }
         if (!prevIds.has(doc._id)) ref(doc._id, +1);
       }
+      // A visitor's row under somebody's value: that one is no more what the server sent, and is written when it comes again.
+      if (owner === VISITOR && written.length) {
+        const ids = new Set(written.map((w) => w.doc._id));
+        for (const r of this.records.values()) {
+          if (r.shard === u.shard && r.owner !== VISITOR && r.refs && r.ids.some((id) => ids.has(id))) Object.assign(r, { materialized: false, value: undefined, json: undefined });
+        }
+      }
       for (const id of prevIds) {
         if (newIds.has(id)) continue;
         const k = `${u.shard}\u0000${id}`;
@@ -1127,9 +1134,11 @@ export class OfflineStore implements StorageAdapter {
       if (cached.owner === undefined && this.lastUser() !== (isUser(me) ? me : undefined)) return { result: undefined };
       try {
         const value = await this.valueOf(cached);
-        // Its rows may have moved to what another user got since: only the value as the server sent it.
-        if (cached.refs && this.othersIn(req.shard, me).length && !(cached.fp !== undefined && hasFingerprint(value, cached.fp))) return { result: undefined };
-        return { result: resumable ? { value, source: "cache", version: cached.version, epoch: cached.epoch!, ik: cached.ik! } : { value, source: "cache" } };
+        // Its rows may have moved since (another value wrote them): not what the server sent at `version`, so no `resume`
+        // from it, and not shown at all where another user may be the one who got them.
+        const asSent = !cached.refs || (cached.fp !== undefined && hasFingerprint(value, cached.fp));
+        if (!asSent && this.othersIn(req.shard, me).length) return { result: undefined };
+        return { result: resumable && asSent ? { value, source: "cache", version: cached.version, epoch: cached.epoch!, ik: cached.ik! } : { value, source: "cache" } };
       } catch {
         return { result: undefined };
       }
