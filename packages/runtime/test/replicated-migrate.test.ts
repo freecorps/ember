@@ -19,7 +19,7 @@ import { resetPullHeads, STALENESS_MS } from "../src/replicated-pull.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { type BroadcastStatus } from "../src/replicated.ts";
-import { sleep } from "./helpers.ts";
+import { alarmUntil, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
@@ -429,7 +429,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
       await runDurableObjectAlarm(gm()); // one page of the deletion (the alarm also runs on its own)
     }
     expect(observed).toBeGreaterThan(0);
-    for (let k = 0; k < 10 && Number((await runInDurableObject(gm(), (_i: Shard, st) => st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n))) > 0; k++) await runDurableObjectAlarm(gm());
+    await alarmUntil(gm(), async () => Number(await runInDurableObject(gm(), (_i: Shard, st) => st.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_targets").one().n)) === 0, 10);
     // No push row left: the next publish collects the log up to the head.
     expect((await write("t:setRate", { base: "GBP", rate: 3 })).ok).toBe(true);
     await published();

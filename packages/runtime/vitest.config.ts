@@ -120,11 +120,11 @@ export default defineConfig({
     ...workerdTest,
     testTimeout: 20_000,
     hookTimeout: 20_000,
-    // Each file is in a workerd of its own, so files side by side share nothing. Four at a time on CI's four CPUs (the four shards:
-    // 464 s for 810 s with two); two elsewhere, which is what `bun run check` counts on (scripts/check.ts). For another number, set
-    // VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
+    // Each file is in a workerd of its own, so files side by side share nothing. Two at a time. Four take 464 s for 810 s (the four shards on
+    // machines with 4 CPUs), but on CI's slower runners tests that count on the clock then failed (#983, #988): they come first.
+    // For another number set VITEST_MAX_WORKERS: this value wins over `--maxWorkers`.
     fileParallelism: true,
-    maxWorkers: process.env.CI ? 4 : 2,
+    maxWorkers: 2,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4.5) },
     projects: [
       { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", "test/gidx-model/**", "test/projection-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
