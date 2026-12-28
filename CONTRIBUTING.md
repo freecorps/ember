@@ -37,4 +37,4 @@ bun run verify:pack
 - Keep pull requests small and focused, with [Conventional Commits](https://www.conventionalcommits.org/) messages (e.g. `feat(client): ...`, `fix(runtime): ...`, `docs: ...`).
 - Keep `packages/values` and `packages/server` free of Cloudflare- or Node-only imports (they run in workerd, browsers, and React Native).
 - Do not introduce new explicit `any` types in `packages/*/src` (`bun run lint:any` enforces a strict ratchet).
-- Add or update tests alongside code changes.
+- Add or update tests alongside code changes. [docs/TESTING.md](docs/TESTING.md) says how: which level, how to wait, and what keeps the suite fast.

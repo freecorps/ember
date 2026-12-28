@@ -47,6 +47,7 @@ This file is read into every agent's context, so a line here says what a package
 
 ## Conventions
 - Bun workspaces; TypeScript strict; tests with Vitest. Runtime tests use `@cloudflare/vitest-plugin` (workerd).
+- **Before you add or change a test, read `docs/TESTING.md`** (how to wait, where a test belongs, what to share, what to show in the pull request). In short: the cheapest level that sees the fault; wait for the event, never a fixed `sleep`; move a stored time instead of waiting for it; costly setup once; plant the fault and see the test fail; no retry and no longer limit for a flaky one.
 - Package `exports` point to `dist/` (what npm gets) plus a `"@freecorps/ember-source": "./src/*.ts"` condition that tsconfig, Vitest (`vitest.shared.mjs`), Metro and the CLI enable in the repo: tests, typecheck and `ember dev` run from source, no build needed. A new entry point needs both (see `docs/RELEASING.md`). `bun run build` / `bun run verify:pack` before touching packaging.
 - The workerd suites of runtime, auth, e2ee and `examples/files-auth-jobs` load the code under test as one file that each run builds: what stays the same, what a test cannot do there and what to do instead are at the top of `vitest.workerd-bundle.mjs`.
 - `packages/values` and `packages/server` must not import Cloudflare or Node-only APIs (they run in workerd, browsers and RN). Tests may use `node:sqlite` as a stand-in for DO SQLite through the `SqlDriver` interface.
