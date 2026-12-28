@@ -31,13 +31,13 @@ import { DIR_TEST_FLAG, dirTest } from "../src/directory.ts";
 import { ActionRunner, createEmberWorker, shardStub as publicShardStub, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
-import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
+import { gidxStub, shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { api, connect, evicted, hello, is, shardStub, sleep, soon, timersIn } from "./helpers.ts";
 import { ALLOWED, ALLOWED_BUCKETS, NONE, type Calls } from "./singleton-allowlist.ts";
 import worker, { config, probes } from "./worker.ts";
 
-/** Time for background work (registration, group commit, alarms) to finish before and after a measure. */
+/** Time for background work (registration, group commit, alarms) to finish, after a measure and after work that none covers. */
 const SETTLE_MS = 150;
 
 /** This run's layout: a new environment (`buckets`, born) in the `replicas` project, else `global` (see the header). */
@@ -56,9 +56,15 @@ async function wakeBuckets(): Promise<void> {
   for (let b = 0; b < N; b++) await runInDurableObject(bucketStub(b), (i: Shard) => i.reasserting);
 }
 
-/** The singleton RPCs this isolate made while `fn` ran (and settled), with their `<kind>.<method>` in order. */
+/** What a test did outside a measure is over: a call it makes late is not the next measure's. */
+const settled = () => sleep(SETTLE_MS);
+
+/**
+ * The singleton RPCs this isolate made while `fn` ran (and settled), with their `<kind>.<method>` in order. It ends with
+ * `SETTLE_MS` in which nothing may call, so a measure right after another starts at once. After work that no measure covers,
+ * `settled()` comes first; where that is forgotten, a late call is counted and fails the measure, it is not lost.
+ */
 async function singletonCalls(fn: () => Promise<unknown>): Promise<Calls> {
-  await sleep(SETTLE_MS);
   await wakeBuckets();
   const before = singletonTotals();
   await fn();
@@ -123,6 +129,7 @@ beforeAll(async () => {
   if (!BUCKETS) return;
   dirTest.layout = BORN;
   for (const kind of ["guard", "org", "team", "notes"]) await occupy(kind);
+  await settled();
 }, 60_000);
 afterAll(() => {
   if (BUCKETS) delete dirTest.layout;
@@ -353,6 +360,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
   it(`a function routed to global:main (${ALLOWED.routedToGlobal.removedBy})`, async () => {
     // Settled first: global:main never registers itself.
     await api("query", { fn: "runs:list", args: {}, shard: "global:main" });
+    await settled();
     expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard: "global:main" }))).toEqual(ALLOWED.routedToGlobal.expect);
   });
 
@@ -362,6 +370,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     const { global } = ALLOWED.routedToGlobal.expect.counts;
     const marker = () => runInDurableObject(main, (_i: Shard, s) => s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'").one().v);
     await ask();
+    await settled();
     // As in a migrated environment: a born one writes its marker itself.
     dirTest.layout = BORN.replace(":born", "");
     try {
@@ -401,6 +410,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     // Registered in setup (a fresh kind: its pairs' first contacts with the root are not this measure's).
     for (const s of shards) await api("query", { fn: "runs:list", args: {}, shard: s });
     for (const s of shards) await until(() => registeredAt(s), (at) => at !== null);
+    await settled();
     const pageAll = action({
       args: { limit: v.number() },
       handler: async (ctx: ActionCtx, a: { limit: number }) => {
@@ -500,6 +510,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     // The crons' shard (worker.ts: `org:crons`) contacted first: its own first registration is not the cron's.
     await api("query", { fn: "runs:list", args: {}, shard: "org:crons" });
     await until(() => registeredAt("org:crons"), (at) => at !== null);
+    await settled();
     // The last minute the `every-5` cron matches and no daily one does. Those run on the hour, and the component's `sweep`
     // (components-app.ts, 03:00 UTC) would add its own shard's first registration to the count.
     let scheduledTime = Math.floor(Date.now() / 300_000) * 300_000;
@@ -729,6 +740,7 @@ describe("singleton guard: a schema with a .replicated() table, its target kind 
 
   it("query, encrypted and clear writes, replica reads: 0 on a warm, a cold and a warm-again shard of the target kind", async () => {
     const richWorker = createEmberWorker(richConfig); // shards constructed from here on run this config
+    await settled(); // the tests before this one end outside a measure
     const call = async (path: "query" | "mutation", body: unknown) => {
       const ctx = createExecutionContext();
       const res = await richWorker.fetch(new Request(`http://ember/api/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), env as never, ctx);
@@ -834,6 +846,7 @@ describe("singleton guard: a due index", () => {
 
     // Cold: the row is written before the eviction, and nothing but its alarm wakes the shard.
     const later = await put(Date.now() + 2_000);
+    await settled();
     await evict(shard);
     expect(times(later), "delivered before the measure").toBe(0);
     expect(await singletonCalls(() => until(() => times(later), (x) => x === 1, 15_000)), "cold").toEqual(NONE);
@@ -888,7 +901,13 @@ describe.runIf(BUCKETS)("singleton guard: a projection with a named target", () 
     const all = (n: number) => until(read, (m) => orgs.every((o) => m.get(o) === n), 20_000);
     for (const o of orgs) await add(o);
     await all(1);
-    await sleep(2_500);
+    // At rest: no tenant has a change to send, their bucket owes no notice, and `global:main` has asked every bucket and asks none now.
+    const stored = (stub: DurableObjectStub, q: string) => runInDurableObject(stub, (_i: Shard, st) => st.storage.sql.exec<{ at: number | null }>(q).one().at);
+    for (const o of orgs) await until(() => stored(shardStub(o), "SELECT due AS at FROM _ember_proj_state"), (at) => at === null, 20_000);
+    await until(() => stored(gidxStub(env as never, 3) as unknown as DurableObjectStub, "SELECT next_at AS at FROM _ember_proj_feed"), (at) => at === null, 20_000);
+    await until(() => stored(shardStub("global:main"), "SELECT full_by AS at FROM _ember_proj_targets"), (at) => at !== null, 20_000);
+    const asking = () => runInDurableObject(shardStub("global:main"), (i: Shard) => ((p) => p.running + p.pending.size)((i as unknown as { pulls: { running: number; pending: Set<unknown> } }).pulls));
+    await until(asking, (k) => k === 0, 20_000);
 
     const idle = await singletonCalls(() => sleep(2_500));
     expect(idle, "idle").toEqual(NONE);

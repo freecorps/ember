@@ -64,7 +64,7 @@
   "packages/runtime/test/restore.test.ts": 2000,
   "packages/runtime/test/revoke-meanwhile.test.ts": 60000,
   "packages/runtime/test/scheduler.test.ts": 150,
-  "packages/runtime/test/singleton-guard.test.ts": 11500,
+  "packages/runtime/test/singleton-guard.test.ts": 9000,
   "packages/runtime/test/slow-targets.test.ts": 3100,
   "packages/runtime/test/socket-renewal.test.ts": 10500,
   "packages/runtime/test/whole-identity.test.ts": 200,
