@@ -17,15 +17,17 @@ const strings = (inside: string) => part("xl/sharedStrings.xml", `<sst>${inside}
 const styles = (formats: string) => part("xl/styles.xml", `<styleSheet><numFmts>${formats}</numFmts><cellXfs><xf numFmtId="200"/></cellXfs></styleSheet>`);
 const workbook = (attrs: string) => part(BOOK, `<workbook><sheets><sheet name="S1" ${attrs} r:id="s1"/></sheets></workbook>`);
 
-/** The CPU of the fastest of three, in ms. */
+/** The CPU of one read, in ms. */
+async function once(file: Uint8Array): Promise<number> {
+  const from = process.cpuUsage();
+  await all(file).catch((e: { code?: string }) => (e.code?.startsWith("Xlsx") ? undefined : Promise.reject(e)));
+  const { user, system } = process.cpuUsage(from);
+  return (user + system) / 1000;
+}
+/** Of the fastest of three. */
 async function cost(file: Uint8Array): Promise<number> {
   let least = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const from = process.cpuUsage();
-    await all(file).catch((e: { code?: string }) => (e.code?.startsWith("Xlsx") ? undefined : Promise.reject(e)));
-    const { user, system } = process.cpuUsage(from);
-    least = Math.min(least, (user + system) / 1000);
-  }
+  for (let i = 0; i < 3; i++) least = Math.min(least, await once(file));
   return least;
 }
 
@@ -90,10 +92,12 @@ describe("no kind of cell costs many times a number, for what it takes of the li
     await expect(all(of(other), { limits: { tags: CELLS * tags } })).rejects.toMatchObject({ data: { limit: "tags" } });
     const files = [of(other), of(number)] as const;
     await cost(files[0]);
-    // (In turns: a machine that is slower for a while is so for both.)
-    const least = [Infinity, Infinity] as [number, number];
-    for (let i = 0; i < 3; i++) for (const k of [0, 1] as const) least[k] = Math.min(least[k], await cost(files[k]));
-    expect(least[0] / share(other, tags) / (least[1] / share(number, 2))).toBeLessThan(3.5);
+    // The middle one of nine, in turns. (Not the fastest: a number's is now and then a quarter below the others, alone. And a
+    // machine that is slower for a while is so for both.)
+    const times: [number[], number[]] = [[], []];
+    for (let i = 0; i < 9; i++) for (const k of [0, 1] as const) times[k].push(await once(files[k]));
+    const [most, least] = times.map((ms) => ms.sort((a, b) => a - b)[4]!) as [number, number];
+    expect(most / share(other, tags) / (least / share(number, 2))).toBeLessThan(3.5);
   }, 60_000);
 });
 
