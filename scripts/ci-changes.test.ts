@@ -98,6 +98,45 @@ describe("ci-changes", () => {
     }
   });
 
+  test("a package's tests, helpers and benchmarks run its own suite, and of others only the ones that read them", () => {
+    const of = (file: string) => { const { all, types, pack, tested } = detectChanges([file], workspaces); return { all, types, pack, tested }; };
+    // The examples whose suite builds the package with its helpers (`tsgo -b`).
+    const builders = (name: string) => {
+      const reach = new Set([name]);
+      for (const n of reach) for (const w of workspaces) if ([...w.deps, ...w.testDeps].includes(n)) reach.add(w.name);
+      return workspaces.filter((w) => w.buildsReferences && reach.has(w.name)).map((w) => w.name);
+    };
+    const packages = workspaces.filter((w) => w.dir.startsWith("packages/"));
+    expect(packages.length).toBeGreaterThan(20);
+    for (const { name, dir } of packages) {
+      const alone = { all: false, types: true, pack: false, tested: [name] };
+      for (const file of ["test/new.test.ts", "test/node/new.test.tsx", "bench/new.test.ts"]) expect(of(`${dir}/${file}`), `${dir}/${file}`).toEqual(alone);
+      for (const file of ["test/fixtures/new.json", "bench/new.ts"]) expect(of(`${dir}/${file}`), `${dir}/${file}`).toEqual({ ...alone, tested: [...new Set([name, ...builders(name)])].sort() });
+      // Its code is another matter.
+      expect(of(`${dir}/src/new.ts`).tested, dir).toEqual(expect.arrayContaining([name, ...workspaces.filter((w) => w.deps.includes(name)).map((w) => w.name)]));
+    }
+    const readers = (file: string) => of(file).tested.filter((name) => !name.includes("example"));
+    expect(readers("packages/runtime/test/cut-objects.ts")).toEqual(["@freecorps/ember-auth", "@freecorps/ember-client", "@freecorps/ember-offline", "@freecorps/ember-runtime"]);
+    expect(readers("packages/server/test/fixtures.ts")).toEqual(["@freecorps/ember-cli", "@freecorps/ember-server"]);
+    expect(readers("packages/agent/test/harness.ts")).toEqual(["@freecorps/ember-agent", "@freecorps/ember-cli"]);
+    expect(readers("packages/server/test/token-vectors.ts")).toEqual(["@freecorps/ember-runtime", "@freecorps/ember-server"]);
+  });
+
+  test("what only the static checks read runs the job `types` and nothing else", () => {
+    const files = ["knip.json", "scripts/any-allowlist.json", "scripts/check.ts", "scripts/check-any.ts", "scripts/check-turn-guard.test.ts", "scripts/local-passes.ts", "scripts/ci-changes.test.ts"];
+    const on = (r: object) => Object.entries(r).filter(([, v]) => v === true).map(([k]) => k);
+    for (const file of files) expect(on(detectChanges([file], workspaces)), file).toEqual(["types"]);
+    // With a change of a package: that one's jobs, as without them.
+    const { reason: _r, ...alone } = detectChanges(["packages/values/src/index.ts"], workspaces);
+    expect(detectChanges([...files, "packages/values/src/index.ts"], workspaces)).toMatchObject(alone);
+    // Every file there that a workflow, or another job's script, runs is not one of them.
+    const others = readdirSync(path.join(ROOT, "scripts")).filter((f) => !detectChanges([`scripts/${f}`], workspaces).all);
+    const used = [...readdirSync(path.join(ROOT, ".github/workflows")).map((f) => `.github/workflows/${f}`), ...["build.ts", "verify-pack.ts", "run-rest-tests.mjs", "ci-changes.mjs", "ci-passes.mjs", "convex-corpus-ci.ts", "convex-corpus.ts", "release.ts"].map((f) => `scripts/${f}`)]
+      .map((f) => readFileSync(path.join(ROOT, f), "utf8").replace(/^\s*(#|\/\/|\*|\/\*).*$|\s\/\/ .*$/gm, ""));
+    expect(others.length).toBeGreaterThan(10);
+    expect(others.filter((f) => used.some((text) => text.includes(f)))).toEqual([]);
+  });
+
   test("docs and markdown-only PRs skip all heavy jobs", () => {
     const r = detectChanges(["docs/PLAN.md", "README.md", "examples/e2ee/README.md", "AGENTS.md", ".gitar/review/core-invariants.md", ".gitar/rules/pr-hygiene.md"], workspaces);
     expect(r.all).toBe(false);
@@ -511,14 +550,20 @@ describe("cross-workspace path imports", () => {
     const missing: string[] = [];
     for (const w of workspaces) {
       for (const file of walk(path.join(ROOT, w.dir))) {
-        for (const m of readFileSync(file, "utf8").matchAll(/["'`]((?:\.\.\/)+[^"'`\s$]+)["'`]/g)) {
-          const rel = path.relative(ROOT, path.resolve(path.dirname(file), m[1]!)).replaceAll("\\", "/");
+        const text = readFileSync(file, "utf8");
+        // And a helper that a suite names from packages/ on (`load("agent/test/harness.ts")`).
+        const named = [...text.matchAll(/["'`]([\w-]+\/(?:test|bench)\/[^"'`\s$]+)["'`]/g)].map((m) => `packages/${m[1]}`).filter((rel) => existsSync(path.join(ROOT, rel)));
+        const relative = [...text.matchAll(/["'`]((?:\.\.\/)+[^"'`\s$]+)["'`]/g)].map((m) => path.relative(ROOT, path.resolve(path.dirname(file), m[1]!)).replaceAll("\\", "/"));
+        for (const rel of [...relative, ...named]) {
           const target = rel.startsWith("..") ? undefined : ownerOf(rel);
           if (!target || target.name === w.name) continue;
           // Check the imported path itself: a test entry point can have narrower coverage than src.
           const input = rel.replace(/\.test(?:\.js)?$/, ".test.ts");
-          if (!detectChanges([input], workspaces).tested.includes(w.name)) {
-            missing.push(`${path.relative(ROOT, file)} imports ${m[1]} (${target.name}) but is not tested when it changes`);
+          // A helper in another package's test/ comes with what it imports itself, which runs nobody else either.
+          const helper = path.join(ROOT, input.endsWith(".ts") ? input : `${input}.ts`);
+          const all = /^packages\/[^/]+\/(test|bench)\//.test(input) && existsSync(helper) ? [...importsOf([helper], ROOT)].map((f) => path.relative(ROOT, f).replaceAll("\\", "/")) : [input];
+          for (const each of all) {
+            if (!detectChanges([each], workspaces).tested.includes(w.name)) missing.push(`${path.relative(ROOT, file)} imports ${each} (${target.name}) but is not tested when it changes`);
           }
         }
       }

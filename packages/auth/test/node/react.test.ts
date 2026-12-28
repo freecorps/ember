@@ -718,9 +718,10 @@ describe("EmberAuthProvider", () => {
       const sent: Array<string | null> = [];
       const hook = vi.fn();
       const answers: Array<() => Response | Promise<never>> = [];
+      let asks = 0;
       const customFetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(input instanceof Request ? input.url : String(input));
-        if (url.pathname.endsWith("/get-session")) return Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u" } });
+        if (url.pathname.endsWith("/get-session")) return asks++, Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u" } });
         if (!url.pathname.endsWith("/token")) return Response.json({ status: true });
         const header = new Headers(init?.headers).get("x-ember-grant");
         sent.push(url.searchParams.has("disableCookieCache") ? (header ? `query and ${header}` : "query") : header);
@@ -729,8 +730,12 @@ describe("EmberAuthProvider", () => {
       const authClient = createAuthClient({ baseURL, fetchOptions: { customFetchImpl, retry: 0, onRequest: hook, ...more } });
       render(createElement(Probe, { auth: authClient }));
       await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
+      const session = authClient.$store.atoms.session as { get(): { isRefetching: boolean } };
       const write = async () => {
+        const before = asks;
         await act(() => authClient.updateUser({ name: "B" }));
+        // Better Auth asks who is signed in a moment later: that answer is there before the write is over.
+        await act(() => vi.waitFor(() => expect([asks > before, session.get().isRefetching]).toEqual([true, false]), { timeout: 2_000, interval: 5 }));
         await act(() => new Promise((r) => setTimeout(r, 20)));
       };
       return { sent, hook, answers, write, token: (o?: { fresh: boolean }) => last().fetchToken(o) };

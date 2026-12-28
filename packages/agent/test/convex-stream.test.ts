@@ -104,7 +104,11 @@ describe("a stream", () => {
     const id = thread();
     const at: number[] = [];
     before = (name) => (name === "streams:append" ? void at.push(Date.now()) : undefined);
-    await go(id, botOf(modelOf([[said("a b c d e f g h i j k l m n o p q r s t u v w x y z")]], 5)), {}, { throttleMs: 60 });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let over = false;
+    const reply = go(id, botOf(modelOf([[said("a b c d e f g h i j k l m n o p q r s t u v w x y z")]], 5)), {}, { throttleMs: 60 }).finally(() => (over = true));
+    while (!over) await vi.advanceTimersByTimeAsync(1);
+    await reply;
     // The last ones come at once, before the save.
     const gaps = at.slice(1, -1).map((t, i) => t - at[i]!);
     expect(gaps.length).toBeGreaterThan(0);
@@ -442,21 +446,24 @@ describe("a stream that is stopped", () => {
   });
 
   it("with a call its tool had not answered, or had", async () => {
+    let stop: () => void;
+    let stopped: Promise<void>;
     const say = async (when: (name: string, parts?: string) => boolean, execute: () => Promise<string>) => {
       const id = thread();
-      let stopped = false;
+      stopped = new Promise((r) => (stop = () => (run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "enough" })), r())));
+      let seen = false;
       before = (name, a) => {
-        if (!stopped && when(name, a.parts)) {
-          stopped = true;
-          setTimeout(() => run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "enough" })), name === "streams:append" ? 5 : 0);
-          if (name !== "streams:append") return new Promise((r) => setTimeout(r, 10));
+        if (!seen && when(name, a.parts)) {
+          seen = true;
+          setTimeout(stop, name === "streams:append" ? 5 : 0);
+          if (name !== "streams:append") return stopped;
         }
         return undefined;
       };
       await go(id, botOf(undefined, { tools: { find: createTool({ inputSchema: jsonSchema({}), execute }) } }));
       return docs(id).slice(1).map((m) => [m.message!.role, m.status, (m.message!.content as any[]).map((p) => p.type).join()]);
     };
-    expect(await say((_, parts) => !!parts?.includes("tool-input-available"), () => new Promise((r) => setTimeout(() => r("found"), 60)))).toEqual([["assistant", "failed", "text,tool-call"]]);
+    expect(await say((_, parts) => !!parts?.includes("tool-input-available"), () => stopped.then(() => new Promise((r) => setTimeout(() => r("found"), 55))))).toEqual([["assistant", "failed", "text,tool-call"]]);
     expect(await say((name) => name === "generations:saveStep", async () => "found")).toEqual([["assistant", "failed", "text,tool-call"], ["tool", "failed", "tool-result"]]);
     expect(left()).toEqual(NONE);
   });

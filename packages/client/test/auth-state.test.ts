@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { EmberClient, unsafeRef, watchAuth, type AuthState } from "../src/index.ts";
 import type { FakeSocket } from "../src/testing.ts";
-import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+import { holdOpening, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 const me = unsafeRef<"query">("users:me");
 const list = unsafeRef<"query">("messages:list");
@@ -103,10 +103,11 @@ describe("watchAuth", () => {
   });
 
   it.each([
-    ["is not open yet", { openDelayMs: 30 }, false],
-    ["has not answered its signed-out hello", {}, true],
-  ])("the same while a socket %s: it runs with the token", async (_, opts, hello) => {
-    const server = messagesServer(opts);
+    ["is not open yet", false],
+    ["has not answered its signed-out hello", true],
+  ])("the same while a socket %s: it runs with the token", async (_, hello) => {
+    const server = messagesServer();
+    const open = hello ? undefined : holdOpening(server);
     let token: string | null = null;
     let asked = 0;
     const c = makeClient(server, { auth: () => (asked++, token), httpFirst: false });
@@ -133,6 +134,7 @@ describe("watchAuth", () => {
       expect(f.now().status).toBe("loading");
       first.releaseIncoming();
     }
+    open?.();
     await until(() => f.now().status === "authenticated");
     await until(() => server.open(SHARD)[0]?.identity?.subject === "ana");
     await until(() => values.at(-1) === "ana");

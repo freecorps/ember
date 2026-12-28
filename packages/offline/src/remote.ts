@@ -56,10 +56,12 @@
 // identity with the same value fingerprint, still fresh, or a newer version), nor resend such a call to the next
 // leader — except while its own `clear()` is on its way (the notices describe what that clear is about to drop).
 //
-// Every operation is idempotent (results are keyed by query, the pending queue by `mid`, metadata by key), so a
-// client resends whatever is still in flight when a new server announces itself — each call under a new `id`, so
-// only the server it was last sent to can settle it. A stopped server (a leader leaving) answers nothing more: what
-// it was still running is resent to the next one rather than failed with an error it got while closing.
+// An operation may run twice (results are keyed by query, the pending queue by `mid`, metadata by key), so a client
+// resends whatever is still in flight when a new server announces itself — in its order, for a call that runs again
+// after a later one undoes that (a value stored before a `clear`), which is also why an answered write settles the older
+// ones that it replaces (`replaced`); each call under a new `id`, so only the server it was last sent to can settle it. A
+// stopped server (a leader leaving) answers nothing more: what it was still running is resent to the next one rather than
+// failed with an error it got while closing.
 
 import { applyAnyDiff, type RowDiff, type ValueDiff } from "@freecorps/ember-values";
 import { hasFingerprint, recordKey, UNKNOWN_OWNER, updateOwner, type SavedNotice } from "./backend.ts";
@@ -215,7 +217,7 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
   /** This server, and no other one of the same tab before or after it. */
   const name = Math.random().toString(36).slice(2, 10);
   // Once stopped (a leader leaving), calls still running here are not answered: their callers resend them to the
-  // next server (every op is idempotent), instead of settling with an error this server got while closing.
+  // next server (in order: a call may run twice), instead of settling with an error this server got while closing.
   let stopped = false;
   const peers = new Set<string>();
   const watches = new Map<string, Map<number, () => void>>();
@@ -411,6 +413,17 @@ export function serveStorage(storage: ServableStorage, endpoint: Endpoint, optio
  */
 /** `order`: the caller's order (its first request id): a retry goes out under a new id, but replays keep this order. */
 type Call = { op: Op; a: unknown[]; order: number; resolve(v: unknown): void; reject(e: unknown): void; whole?: boolean; diffed?: boolean; retryOf?: number | undefined; seq?: number };
+/**
+ * What a call writes: of two that write the same, the earlier one must not run last. (Cached values are one thing: they run
+ * in their order, and queries share rows.) An answer says nothing of older calls that write something else: a store may
+ * answer a value before a mutation that was put earlier (`OfflineStore.queuePending`).
+ */
+const writes = ({ op, a }: Call): string | undefined => {
+  if (op === "applyPatch" || op === "clear") return "values";
+  if (op === "putPending") return `mutation ${(a[0] as PendingMutationRecord).mid}`;
+  if (op === "removePending") return `mutation ${a[0] as string}`;
+  return op === "setIdentity" || op === "setClientId" ? op : undefined;
+};
 /** `g`: its current establishment; `last`: the last value it got (what a diff applies to). */
 type RemoteWatch = { req: LocalQueryRequest; onResult(r: LocalQueryResult | undefined): void; onError?(e: Error): void; g: number; last: unknown };
 
@@ -753,6 +766,20 @@ export class RemoteStorage implements StorageAdapter {
     for (const wid of this.watches.keys()) this.establish(wid);
   }
 
+  /**
+   * `x` ran: an older call that wrote the same thing and whose answer was lost is not sent again (it would undo `x`).
+   * Done, as far as its caller can tell. But not a `clear`: again, it costs cached values, and dropped, it may leave some.
+   */
+  private replaced(x: Call): void {
+    const what = writes(x);
+    if (what === undefined) return;
+    for (const [id, c] of this.inflight) {
+      if (c.order > x.order || c.op === "clear" || writes(c) !== what) continue;
+      this.inflight.delete(id);
+      c.resolve(undefined);
+    }
+  }
+
   private onMessage(m: unknown): void {
     if (!isMsg(m) || this.closed) return;
     if (m.k === "batch") {
@@ -790,6 +817,7 @@ export class RemoteStorage implements StorageAdapter {
       }
       this.misdirected = 0;
       this.inflight.delete(m.id);
+      if (m.ok) this.replaced(c);
       if (m.ok) c.resolve(m.v);
       else if (c.diffed && (m.e?.code === NO_BASE || /unknown operation/.test(m.e?.message ?? ""))) {
         // The server does not hold our base (or does not speak diffs): the whole value, under a new id. A server

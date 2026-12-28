@@ -13,7 +13,8 @@
 // away (tab closed, crashed, `close()`), the browser hands the lock to the next tab in the queue, which opens the
 // storage (retrying while the old owner releases it, e.g. OPFS access handles) and announces itself; followers
 // resend every call still in flight and re-establish their watches. A follower that becomes the leader re-runs its
-// own in-flight calls locally. All calls are idempotent, so a call the old leader ran before dying is harmless.
+// own in-flight calls locally. A call the old leader ran before dying may run again: that is harmless, since all that
+// its caller called after it and has no answer comes again too, in order.
 //
 // A tab that gets the lock but cannot open the storage (`openAttempts` tries) closes whatever it half-opened and
 // gives the lock up as `failed`: its calls in flight and new ones fail at once (there may be no other tab to wait
