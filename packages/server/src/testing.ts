@@ -1,8 +1,8 @@
-// node:sqlite-backed SqlDriver for tests (Node >= 22.5). Not imported by the main entry: values/server stay free
-// of Node-only APIs.
+// node:sqlite-backed SqlDriver for tests (Node >= 22.16, or 23.11). Not imported by the main entry: values/server stay
+// free of Node-only APIs, and run on older versions than this file.
 
 import { createHash } from "node:crypto";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { Undos, type SqlDriver, type SqlRawResult, type SqlResult, type SqlRow, type SqlValue } from "./driver.ts";
 import { memoManifestHash } from "./schema.ts";
 
@@ -19,9 +19,10 @@ export type NodeSqliteDriver = SqlDriver & {
  */
 const EMPTY_BLOB_AS_NULL = (db: DatabaseSync): boolean => (db.prepare("SELECT typeof(?) AS t").get(new Uint8Array(new ArrayBuffer(0))) as { t: string }).t !== "blob";
 /**
- * A compiled statement and whether it gives rows (it has columns). That much stays true of its text: SQLite compiles the
- * statement again when the schema changed, which can change its columns but not whether it has any. So it is asked once,
- * and not the columns: describing them takes longer than reading a row.
+ * A compiled statement and whether it gives rows (it has columns). That holds whatever becomes of the schema: SQLite
+ * compiles the statement again when it changed, which can change the columns but not whether there are any. (What can
+ * change that is the connection: `PRAGMA count_changes`, which gives writes a row, and an authorizer. Nothing here uses
+ * either.) So it is asked once, and not the columns: describing them takes longer than reading a row.
  */
 interface Kept {
   stmt: StatementSync;
@@ -39,6 +40,10 @@ const bindable = (params: SqlValue[]): Bind[] => {
 };
 
 export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
+  // Without it nothing tells a write from a read that found no rows.
+  if (typeof StatementSync.prototype.columns !== "function") {
+    throw new Error(`createNodeSqliteDriver needs Node 22.16 or later (23.11 or later of Node 23): node:sqlite of ${process.version} cannot tell whether a statement gives rows`);
+  }
   const db = new DatabaseSync(path);
   const fixEmpty = EMPTY_BLOB_AS_NULL(db);
   // Node 22 reads TEXT back up to its first NUL (the value is stored whole): the engine is told (`truncatesTextAtNul`).
@@ -96,7 +101,7 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
     },
     ifRolledBack: (undo) => undos.add(depth, undo),
   };
-  // Rows as arrays (`setReturnArrays`, Node >= 22.16), or the objects' values in column order on older Nodes. Not
+  // Rows as arrays (`setReturnArrays`), or the objects' values in column order on Node 23, which has none. Not
   // enumerable: a test wrapping the driver (`{ ...driver, exec }`) sees every statement through its own `exec`; one
   // that replaces `driver.exec` too (array rows are then built from what its `exec` returns).
   const ownExec = driver.exec;

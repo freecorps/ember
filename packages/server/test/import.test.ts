@@ -375,6 +375,30 @@ describe("engine import", () => {
     expect(store.gcBegin(Date.now()).map((x) => x.id)).toEqual([]);
   });
 
+  test("a file imported with other content while the collector deletes its old object stays when that turn ends", () => {
+    const { driver, engine, sql } = setup();
+    const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
+    const [f, gone] = [fileId(), fileId()];
+    const file = (id: string, c: string) => ({ id, sha256: c.repeat(64), size: 10, contentType: null, createdAt: 1 });
+    const begin = () => engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+    begin();
+    engine.importer.files([file(f, "a"), file(gone, "b")]);
+    engine.importer.finish();
+    for (const id of [f, gone]) store.delete(id, Date.now());
+    // The turn has marked both, and waits for the bucket.
+    const held = store.gcBegin(Date.now());
+    expect(held.map((x) => [x.id, x.deleteObject]).sort()).toEqual([[f, true], [gone, true]].sort());
+    begin();
+    // (The same content would be under the key that is being deleted.)
+    expect(() => engine.importer.files([file(f, "a")])).toThrow(expect.objectContaining({ code: "StorageError" }));
+    engine.importer.files([file(f, "c")]);
+    engine.importer.documents("tasks", [{ _id: taskId(), _creationTime: 1, orgId: orgId(), title: "a", points: 1, done: false, file: f }]);
+    store.gcFinish(held.map((x) => x.id));
+    const finished = engine.importer.finish();
+    expect([finished.refcounts, finished.missingFiles]).toEqual([1, undefined]);
+    expect(sql("SELECT id, sha256, state, refcount, zero_since FROM _files")).toEqual([{ id: f, sha256: "c".repeat(64), state: "ready", refcount: 1, zero_since: null }]);
+  });
+
   test("`finish` says which files the documents name and the shard does not have", () => {
     const { engine, driver } = setup();
     const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
