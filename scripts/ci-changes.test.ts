@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { ROOT, detectChanges, readWorkspaces } from "./ci-changes.mjs";
 import { sharedReferences, shardWorkspaces } from "./run-rest-tests.mjs";
@@ -532,6 +532,8 @@ describe("shardWorkspaces", () => {
 });
 
 describe("cross-workspace path imports", () => {
+  const TESTS_OF = /^packages\/[^/]+\/(test|bench)(\/|$)/;
+
   // A workspace that imports another's files by relative path (not through package.json) must still be tested when
   // that workspace changes: through a declared dependency, EXTRA_DEPS or TEST_READS. Template-literal paths
   // (e.g. `../../${pkg}/src/component.ts`) are not resolved here; list those in TEST_READS by hand.
@@ -551,8 +553,14 @@ describe("cross-workspace path imports", () => {
     for (const w of workspaces) {
       for (const file of walk(path.join(ROOT, w.dir))) {
         const text = readFileSync(file, "utf8");
-        // And a helper that a suite names from packages/ on (`load("agent/test/harness.ts")`).
-        const named = [...text.matchAll(/["'`]([\w-]+\/(?:test|bench)\/[^"'`\s$]+)["'`]/g)].map((m) => `packages/${m[1]}`).filter((rel) => existsSync(path.join(ROOT, rel)));
+        // And what a suite names from packages/ on (`load("agent/test/harness.ts")`), from the root on, or in parts
+        // (`join(ROOT, "packages", "server", "test")`). Comments name files from the root on too, and read none.
+        const code = text.replace(/^\s*(?:\/\/|\/?\*).*$|\s\/\/ .*$/gm, "");
+        const named = [
+          ...[...text.matchAll(/["'`]([\w-]+\/(?:test|bench)\/[^"'`\s$]+)["'`]/g)].map((m) => `packages/${m[1]}`),
+          ...[...code.matchAll(/["'`](packages\/[\w-]+\/(?:test|bench)(?:\/[^"'`\s$]*)?)["'`]/g)].map((m) => m[1]!),
+          ...[...code.matchAll(/["'`]packages["'`]((?:\s*,\s*["'`][\w./-]+["'`])+)/g)].map((m) => ["packages", ...m[1]!.matchAll(/[\w./-]+/g)].join("/")),
+        ].filter((rel) => TESTS_OF.test(rel) && existsSync(path.join(ROOT, rel)));
         const relative = [...text.matchAll(/["'`]((?:\.\.\/)+[^"'`\s$]+)["'`]/g)].map((m) => path.relative(ROOT, path.resolve(path.dirname(file), m[1]!)).replaceAll("\\", "/"));
         for (const rel of [...relative, ...named]) {
           const target = rel.startsWith("..") ? undefined : ownerOf(rel);
@@ -561,7 +569,12 @@ describe("cross-workspace path imports", () => {
           const input = rel.replace(/\.test(?:\.js)?$/, ".test.ts");
           // A helper in another package's test/ comes with what it imports itself, which runs nobody else either.
           const helper = path.join(ROOT, input.endsWith(".ts") ? input : `${input}.ts`);
-          const all = /^packages\/[^/]+\/(test|bench)\//.test(input) && existsSync(helper) ? [...importsOf([helper], ROOT)].map((f) => path.relative(ROOT, f).replaceAll("\\", "/")) : [input];
+          const inTests = TESTS_OF.test(input);
+          // Of a directory there, any file may be the one that is read.
+          const directory = inTests && statSync(path.join(ROOT, input), { throwIfNoEntry: false })?.isDirectory();
+          const all = directory
+            ? readdirSync(path.join(ROOT, input), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.relative(ROOT, path.join(e.parentPath, e.name)).replaceAll("\\", "/"))
+            : inTests && existsSync(helper) ? [...importsOf([helper], ROOT)].map((f) => path.relative(ROOT, f).replaceAll("\\", "/")) : [input];
           for (const each of all) {
             if (!detectChanges([each], workspaces).tested.includes(w.name)) missing.push(`${path.relative(ROOT, file)} imports ${each} (${target.name}) but is not tested when it changes`);
           }
