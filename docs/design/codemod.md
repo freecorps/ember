@@ -216,6 +216,7 @@ It shares only the conversion of tests and `migrate/id-patterns.ts` with the abo
 | `test/migrate-oracle.ts` | An access check before and after: who was refused is refused |
 | `test/migrate-app.ts` | A whole app, both ways, for someone signed in and for nobody |
 | `test/transpiled.ts`, `test/references-check.ts` | What these keep: a text transpiled once, the innermost node at each place of a file (`test/kept-by-tests.test.ts`) |
+| `test/shared-process.ts` | The codemod's files run one after another in a process (project `codemod` of `vitest.config.ts`): one that leaves a global, the environment or a prototype changed fails |
 | `test/migrate-registry-app.ts`, `test/migrate-states-app.ts`, `test/component-app.ts` | Shared apps: triggers, states, components |
 
 Several suites also make programs at random. `EMBER_BUILDERS_SEED` and `EMBER_TEST_SEED` choose the seed, `EMBER_PROPERTY=1000-1160` a range for the Better Auth
