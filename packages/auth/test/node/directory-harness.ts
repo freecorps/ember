@@ -42,6 +42,7 @@ import { createRouter, homeUsersOnly, type RemoteAnswer, type RemoteOp, type Rou
 import { deferSends } from "../../src/shards/sends.ts";
 import { captureDatabaseHooks } from "../../src/plugin-hooks.ts";
 import { writeFirstOf } from "../../src/shards/write-first.ts";
+import { statements } from "./statements.ts";
 
 export const KEY = "0f".repeat(32);
 const SECRET = "directory-secret-directory-secret-directory-0123456789";
@@ -66,12 +67,10 @@ export class Crashed extends Error {
 export function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: (q: string) => string = (q) => q) {
   const db = new DatabaseSync(":memory:");
   const bind = (v: unknown): SQLInputValue => (v instanceof ArrayBuffer ? new Uint8Array(v) : typeof v === "boolean" ? (v ? 1 : 0) : v instanceof Date ? v.getTime() : v === undefined ? null : (v as SQLInputValue));
+  const answer = statements(db);
   const run = (q: string, params: unknown[]) => {
     if (isDown()) throw new Crashed(self);
-    const st = db.prepare(mutate(q));
-    if (st.columns().length) return { rows: st.all(...params.map(bind)) as Record<string, unknown>[], changes: 0 };
-    const r = st.run(...params.map(bind));
-    return { rows: [], changes: Number(r.changes) };
+    return answer(mutate(q), params.map(bind));
   };
   const sql: SqlLike = {
     exec(q, ...params) {
@@ -80,7 +79,7 @@ export function sqlite(isDown: () => boolean, self: number, gate: Gate, mutate: 
     },
   };
   /** Reads for the invariants: they see the database even while the shard is down. */
-  const peek = (q: string, ...params: unknown[]) => db.prepare(q).all(...params.map(bind)) as Record<string, unknown>[];
+  const peek = (q: string, ...params: unknown[]) => answer(q, params.map(bind)).rows;
   // Nesting is per async context: another request's transaction waits for the gate, it never nests in this one.
   const open = new AsyncLocalStorage<true>();
   let names = 0;

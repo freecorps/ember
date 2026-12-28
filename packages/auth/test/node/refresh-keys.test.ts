@@ -62,6 +62,7 @@ import {
 import { importSigningKey, mintJwt, mintPayload, SigningKeyImports } from "../../src/refresh/mint.ts";
 import { FEED_TABLE, feedDDL, installFeed } from "../../src/refresh/feed.ts";
 import { jwtTtlSeconds, staticIssuer } from "../../src/settings.ts";
+import { statements } from "./statements.ts";
 
 const ORIGIN = "https://app.example";
 const BASE = "base-secret-base-secret-base-secret-0123456789";
@@ -84,12 +85,8 @@ function rng(seed: number) {
 function sqlite() {
   const db = new DatabaseSync(":memory:");
   const bind = (v: unknown): SQLInputValue => (v instanceof ArrayBuffer ? new Uint8Array(v) : typeof v === "boolean" ? (v ? 1 : 0) : v === undefined ? null : (v as SQLInputValue));
-  const run = (q: string, params: unknown[]) => {
-    const st = db.prepare(q);
-    if (st.columns().length) return { rows: st.all(...params.map(bind)) as Record<string, unknown>[], changes: 0 };
-    const r = st.run(...params.map(bind));
-    return { rows: [], changes: Number(r.changes) };
-  };
+  const answer = statements(db);
+  const run = (q: string, params: unknown[]) => answer(q, params.map(bind));
   const sql: SqlLike = {
     exec(q, ...params) {
       const { rows } = run(q, params);
