@@ -20,7 +20,7 @@ import { newScopeSecret } from "../../src/keys.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
 import { parseSigchainLink, signLink, type SignedLink } from "../../src/sigchain.ts";
 import { signer } from "../chains.ts";
-import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+import { migrationWorld, nextMicro, ORG, type MigrationWorld } from "./migration-app.ts";
 
 type Doc = { _id: string; _e2ee?: E2eeEnvelope };
 type Head = { chainGen: number; seq: number; hash: Uint8Array };
@@ -57,7 +57,7 @@ async function opts(w: MigrationWorld, extra: Partial<ClientMigrationOptions> = 
   } as ClientMigrationOptions;
 }
 
-async function memberDoc(w: MigrationWorld, fields: Record<string, unknown> = { title: "t", body: "b" }, files?: string[], id = makeIdMicros("notes", Date.now() * 1000, Math.random)) {
+async function memberDoc(w: MigrationWorld, fields: Record<string, unknown> = { title: "t", body: "b" }, files?: string[], id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random)) {
   const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
   const doc = { shard: "org:acme", table: "notes", docId: id };
   const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields, ...(files ? { files } : {}) });
@@ -239,7 +239,7 @@ describe("CodeRabbit r4733948984: a damaged chunk envelope names its file", () =
   /** A document whose `cover` is an `EMBERF1` blob sealed for it, each chunk's envelope passed through `damage`. */
   async function coverDoc(w: MigrationWorld, damage: (e: E2eeEnvelope) => E2eeEnvelope, key?: Parameters<typeof sealEnvelope>[0]["key"], epoch = 1) {
     const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const doc = { shard: "org:acme", table: "notes", docId: id };
     const blob = await sealFileBlob(new TextEncoder().encode("cover"), { doc, field: "cover", ordinal: 0 }, async (cd, fields) => damage(await sealEnvelope({ doc: cd, scope: "org:acme", epoch, key: key ?? k1.key, fields })));
     const fileId = (await w.transport().action("mig:writeFile", { bytes: blob, sealed: true })) as string;
@@ -277,7 +277,7 @@ describe("CodeRabbit r4733948986: the file cleanup is bounded", () => {
     const w = await migrationWorld();
     const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
     // Document 1: a real sealed cover (its re-sealed copy is written, then discarded when the batch fails).
-    const id1 = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id1 = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const d1 = { shard: "org:acme", table: "notes", docId: id1 };
     const own = await sealFileBlob(new TextEncoder().encode("one"), { doc: d1, field: "cover", ordinal: 0 }, (cd, fields) => sealEnvelope({ doc: cd, scope: "org:acme", epoch: 1, key: k1.key, fields }));
     const f1 = (await w.transport().action("mig:writeFile", { bytes: own, sealed: true })) as string;

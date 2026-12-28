@@ -15,7 +15,7 @@ import { verifyOrgSigchain, verifyUserSigchain } from "../../src/sigchain.ts";
 import { sign } from "../../src/crypto/ed25519.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
 import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
-import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+import { migrationWorld, nextMicro, ORG, type MigrationWorld } from "./migration-app.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -57,7 +57,7 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
 /** A member document sealed under the org scope's epoch 1 (member provenance), and its DEK. */
 async function memberDoc(w: MigrationWorld, fields: Record<string, unknown> = { title: "ana's secret", body: "plan" }, extra: Record<string, unknown> = {}) {
   const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
-  const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+  const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "notes", docId: id };
   const files = (fields.attachments as string[] | undefined) ?? [];
   const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields, ...(files.length ? { files } : {}) });
@@ -157,7 +157,7 @@ describe("B3: file chunks open as the document says; an hpke-* chunk makes the c
     const w = await migrationWorld();
     const org = await w.serverOrg();
     const k = w.keyring().sealKey(org, "org:acme")!;
-    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
     const doc = { shard: "org:acme", table: "notes", docId: id };
     const sealM = (dd: E2eeDocContext, f: Record<string, unknown>) => sealEnvelope({ doc: dd, scope: "org:acme", epoch: 1, key: k.key, fields: f });
     const fid = (await w.transport().action("mig:writeFile", { bytes: await sealFileBlob(enc.encode("genuine"), { doc, field: "attachments", ordinal: 0 }, sealM), sealed: true })) as string;
@@ -181,7 +181,7 @@ describe("B3: file chunks open as the document says; an hpke-* chunk makes the c
   it("a scope-aes-gcm chunk at another slot does not open (a chunk is bound to its field and ordinal)", async () => {
     const w = await migrationWorld();
     const k = w.keyring().sealKey(w.verify(), "org:acme")!;
-    const doc = { shard: "org:acme", table: "notes", docId: makeIdMicros("notes", Date.now() * 1000, Math.random) };
+    const doc = { shard: "org:acme", table: "notes", docId: makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random) };
     const seal = (dd: E2eeDocContext, f: Record<string, unknown>) => sealEnvelope({ doc: dd, scope: "org:acme", epoch: 1, key: k.key, fields: f });
     const blob = await sealFileBlob(enc.encode("x"), { doc, field: "attachments", ordinal: 1 }, seal);
     const open = async (dd: E2eeDocContext, e: E2eeEnvelope) => (await openEnvelope({ doc: dd, envelope: e, key: k.key as never })).fields;
