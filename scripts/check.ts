@@ -232,6 +232,8 @@ export const MODEL_TASKS: Array<CheckTask & { unit: string }> = [
   { label: "test:model (@freecorps/ember-runtime, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:job", "all"], weight: 60, unit: "test_directory_model", slots: 2 },
   { label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, unit: "test_replicated_model", slots: 2 },
   { label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 50, unit: "test_gidx_model", slots: 2 },
+  // (It runs the runtime's own sender, so it goes with the runtime's suite.)
+  { label: "test:model:gidx-sender (@freecorps/ember-runtime, global index sender)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx-sender"], weight: 10, unit: "test_runtime" },
   // In parts, as in CI: each is held under 2 minutes.
   ...["1/2", "2/2"].map((part) => ({ label: `test:model:projections ${part} (@freecorps/ember-runtime, projection model)`, cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:projections", part], weight: 75, unit: "test_gidx_model", slots: 1 })),
   { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 115, unit: "test_auth_model", slots: 2 },

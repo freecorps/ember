@@ -39,6 +39,16 @@ describe("ci-changes", () => {
     expect(detectChanges(["packages/runtime/src/shard.ts"], workspaces)).toMatchObject({ test_runtime: true, test_cli: true, test_auth: true, test_e2ee: true, test_e2ee_example: true });
   });
 
+  test("whose own suite builds the packages that it refers to", () => {
+    // By the text of the `test` script: one that calls another script with `tsgo -b` would not be seen.
+    expect(workspaces.filter((w) => w.buildsReferences).map((w) => w.dir).sort()).toEqual(["examples/chat", "examples/convex-parity", "examples/e2ee", "examples/files-auth-jobs", "examples/tanstack-start", "examples/todo", "examples/webhooks"]);
+    for (const { dir } of workspaces) {
+      const { scripts = {} } = JSON.parse(readFileSync(path.join(ROOT, dir, "package.json"), "utf8")) as { scripts?: Record<string, string> };
+      const builds = Object.keys(scripts).filter((name) => name !== "test" && /\b(tsc|tsgo) (-b|--build)\b/.test(scripts[name]!));
+      expect(builds.filter((name) => new RegExp(`\\brun ${name}\\b`).test(scripts.test ?? "")), dir).toEqual([]);
+    }
+  });
+
   test("the code of a package imports nothing that its manifest has for the tests alone", () => {
     const wrong: string[] = [];
     let read = 0;

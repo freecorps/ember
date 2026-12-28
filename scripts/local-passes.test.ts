@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildTestTasks, MODEL_TASKS, runScheduled, staticCheckTasks, type CheckTask } from "./check.ts";
@@ -77,8 +77,42 @@ test("another command, another machine and --fresh run it again", async () => {
   const now = machine(root, { PATH: process.env.PATH });
   expect(machine(root, { PATH: "elsewhere", EMBER_CHECK_CONCURRENCY: "2" })).toBe(now);
   expect(machine(root, { EMBER_REQUIRE_BROWSER: "1" })).not.toBe(now);
-  mkdirSync(path.join(root, "node_modules/.bun/x@1.0.1"), { recursive: true });
-  expect(machine(root, {})).not.toBe(now);
+  write(".dev.vars", "A=1");
+  const withVars = machine(root, {});
+  expect(withVars).not.toBe(now);
+  write(".dev.vars", "A=2");
+  expect(machine(root, {})).not.toBe(withVars);
+});
+
+test("what is linked counts, not what the store of Bun still has", () => {
+  // As after `bun install` on two branches: both versions stay in the store.
+  for (const v of ["6.0.0", "7.0.0"]) for (const dep of ["dep", "@s/dep"]) mkdirSync(path.join(root, `node_modules/.bun/${dep.replace("/", "+")}@${v}/node_modules/${dep}`), { recursive: true });
+  const link = (dir: string, name: string, to: string) => {
+    mkdirSync(path.dirname(path.join(root, dir, name)), { recursive: true });
+    rmSync(path.join(root, dir, name), { force: true });
+    symlinkSync(to, path.join(root, dir, name));
+  };
+  for (const [dir, name] of [["node_modules", "dep"], ["packages/a/node_modules", "dep"], ["packages/a/node_modules", "@s/dep"], ["node_modules/.bun/other@1.0.0/node_modules", "dep"]] as const) {
+    link(dir, name, "../dep@6.0.0");
+    const six = machine(root, {});
+    expect(machine(root, {})).toBe(six);
+    link(dir, name, "../dep@7.0.0");
+    expect(machine(root, {}), `${dir}/${name}`).not.toBe(six);
+  }
+});
+
+test("checks that start together may both clear what is old", async () => {
+  mkdirSync(dir, { recursive: true });
+  const week = new Date(Date.now() - 8 * 24 * 3_600_000);
+  for (let i = 0; i < 300; i++) {
+    writeFileSync(path.join(dir, `old${i}`), "{}");
+    utimesSync(path.join(dir, `old${i}`), week, week);
+  }
+  const script = path.join(import.meta.dir, "local-passes.ts");
+  const run = () => Bun.spawn(["bun", "-e", `const { localPasses } = await import(${JSON.stringify(script)}); localPasses(${JSON.stringify({ root, dir, salt: "" })})`], { stderr: "pipe" });
+  const all = [run(), run(), run(), run()];
+  expect(await Promise.all(all.map(async (p) => [await p.exited, await new Response(p.stderr).text()]))).toEqual(all.map(() => [0, ""]));
+  expect(readdirSync(dir)).toEqual([]);
 });
 
 test("a failure is not stored, and takes an earlier pass back", async () => {

@@ -7,7 +7,7 @@
 // are files in a directory of this machine, for all of its worktrees. CI neither reads nor writes them, and it decides a merge.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import type { CheckTask, Passes } from "./check.ts";
@@ -40,8 +40,26 @@ const list = (dir: string) => {
   }
 };
 
+/** What every package of a `node_modules` really is: its links, followed one step. (Bun keeps the versions of other branches too.) */
+function links(dir: string): string[] {
+  const out: string[] = [];
+  for (const name of list(dir)) {
+    if (name.startsWith("@")) out.push(...links(path.join(dir, name)).map((l) => `${name}/${l}`));
+    else {
+      try {
+        out.push(`${name} ${readlinkSync(path.join(dir, name))}`);
+      } catch {
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+
 /** What a result depends on besides the files of the repository. */
 export function machine(root = ROOT, env: Record<string, string | undefined> = process.env): string {
+  const dirs = ["", ...readWorkspaces(root).map((w) => w.dir)].map((dir) => path.join(root, dir));
+  const store = path.join(root, "node_modules/.bun");
   const browsers = [env.PLAYWRIGHT_BROWSERS_PATH, path.join(homedir(), "Library/Caches/ms-playwright"), path.join(homedir(), ".cache/ms-playwright")];
   return JSON.stringify([
     process.platform,
@@ -49,7 +67,9 @@ export function machine(root = ROOT, env: Record<string, string | undefined> = p
     process.versions.bun,
     execFileSync("node", ["--version"], { encoding: "utf8" }).trim(),
     // (Installed, which is not always what bun.lock says.)
-    list(path.join(root, "node_modules/.bun")),
+    [...dirs.map((dir) => path.join(dir, "node_modules")), ...list(store).map((name) => path.join(store, name, "node_modules"))].map(links),
+    // (Ignored by git, and read by what runs there.)
+    dirs.map((dir) => list(dir).filter((name) => /^\.(env|dev\.vars)/.test(name)).map((name) => [name, statSync(path.join(dir, name)).isFile() ? createHash("sha256").update(readFileSync(path.join(dir, name))).digest("hex") : ""])),
     browsers.map((dir) => (dir ? list(dir) : [])),
     Object.entries(env).filter(([name]) => (/^EMBER_/.test(name) && !/^EMBER_CHECK_/.test(name)) || /^(CI|TZ|LANG|LC_ALL|NODE_ENV|NODE_OPTIONS)$/.test(name)).sort(),
   ]);
@@ -74,7 +94,8 @@ export function localPasses({ root = ROOT, dir = process.env.EMBER_CHECK_PASSES 
   const keys = keysOf(files, packages) as Record<string, string>;
 
   mkdirSync(dir, { recursive: true });
-  for (const name of list(dir)) if (start - statSync(path.join(dir, name)).mtimeMs > MAX_AGE_MS) rmSync(path.join(dir, name), { force: true });
+  // (Another check may be doing the same.)
+  for (const file of list(dir).map((name) => path.join(dir, name))) if (start - (statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? start) > MAX_AGE_MS) rmSync(file, { force: true });
 
   const fileOf = (task: CheckTask) => {
     const key = task.unit === undefined ? tree : keys[task.unit];
