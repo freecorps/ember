@@ -4,7 +4,7 @@ import { runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { setEmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
-import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 3000): Promise<T> {
@@ -22,12 +22,13 @@ describe("ctx.scheduler.get / list", () => {
   it("pending → success with scheduledTime and completedTime; the row stays for get()", async () => {
     const shard = "sget:run";
     const t0 = Date.now();
-    await api("mutation", { fn: "jobs:schedule", args: { items: [{ label: "x", delayMs: 30 }] }, shard });
+    // (Long enough for the read below to come first on a loaded machine.)
+    await api("mutation", { fn: "jobs:schedule", args: { items: [{ label: "x", delayMs: 1_000 }] }, shard });
     const [job] = (await api("query", { fn: "jobs:listJobs", args: {}, shard })).body.value;
     expect(job).toMatchObject({ name: "jobs:record", args: { label: "x" }, state: { kind: "pending" }, attempts: 0 });
-    expect(job.scheduledTime).toBeGreaterThanOrEqual(t0 + 30);
+    expect(job.scheduledTime).toBeGreaterThanOrEqual(t0 + 1_000);
     expect(job.completedTime).toBeUndefined();
-    const done = await until(() => status(shard, job.id), (j) => j?.state.kind === "success");
+    const done = await until(() => status(shard, job.id), (j) => j?.state.kind === "success", SOON.timeout);
     expect(done).toMatchObject({ id: job.id, state: { kind: "success" }, scheduledTime: job.scheduledTime, attempts: 1 });
     expect(done.completedTime).toBeGreaterThanOrEqual(job.scheduledTime);
     expect((await api("query", { fn: "jobs:listJobs", args: { state: "success" }, shard })).body.value.map((j: { id: string }) => j.id)).toEqual([job.id]);
