@@ -1,10 +1,23 @@
-import { env, SELF } from "cloudflare:test";
+import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
 import { decodeServerMessage, encodeClientMessage, type ClientMessage, type ServerMessage } from "../src/protocol.ts";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** For `vi.waitFor` and `expect.poll` of something that only has to happen. Their own 1 s passes when the computer stands still. */
 export const SOON = { timeout: 10_000 };
+
+/**
+ * Runs an object's alarm until `done` holds, at most `max` times. An alarm that is running by itself just then counts as none
+ * (`runDurableObjectAlarm` answers false at once): that one is waited for, as long as `SOON`. The caller asserts what it waited for.
+ */
+export async function alarmUntil(stub: DurableObjectStub, done: () => Promise<boolean>, max = 50): Promise<void> {
+  for (let ran = 0, idle = 0; ran < max && idle < SOON.timeout / 20 && !(await done()); )
+    if (await runDurableObjectAlarm(stub)) ran++;
+    else {
+      idle++;
+      await sleep(20);
+    }
+}
 
 /**
  * Time in turns of a 50 ms timer, for a test that has to tell a short wait from a long one: a computer that stands still for a second or

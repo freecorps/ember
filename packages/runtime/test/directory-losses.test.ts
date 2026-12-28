@@ -5,7 +5,7 @@
 // loss is unacknowledged unless `lossy=ok`, which marks the page, `GET /shards/migration`'s `losses`, and a `global`
 // environment reaching none of it (no layout secret: the root is never asked; a root without a layout refuses every
 // loss). The build that ships is test/directory-shipped.test.ts.
-import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, DIR_PROTOCOL, v, type DirLayoutRecord } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
@@ -13,6 +13,7 @@ import { dirTest, type DirLossesArgs, type DirRoot } from "../src/directory.ts";
 import { createEmberWorker } from "../src/index.ts";
 import type { Shard } from "../src/shard.ts";
 import { appWithoutScreens } from "./components-app.ts";
+import { alarmUntil } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const N = 32;
@@ -149,7 +150,7 @@ describe("a bucketed environment", () => {
     // also have run on its own already, so the alarm runs until it reports the rebuild done (one invocation covers
     // buckets 0 and 5), and the value is then exactly true.
     const rebuilt = async () => ((await migration()).losses as { rows: Array<{ loss: number; rebuilt?: boolean }> }).rows.find((r) => r.loss === 2)?.rebuilt;
-    for (let k = 0; k < 5 && (await rebuilt()) !== true; k++) await runDurableObjectAlarm(root());
+    await alarmUntil(root(), async () => (await rebuilt()) === true, 5);
     expect((await migration()).losses).toEqual({
       since: 3,
       acked: 3,
