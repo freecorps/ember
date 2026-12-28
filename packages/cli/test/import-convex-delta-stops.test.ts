@@ -10,7 +10,7 @@ import { loadProject, type Project } from "../src/config.ts";
 import { onlyRun } from "../src/import-files.ts";
 import { deltaKept, importConvexDeltas, type ConvexDeltaReport } from "../src/import-convex-delta.ts";
 import type { ImportTarget } from "../src/import-convex.ts";
-import { TMP } from "./helpers.ts";
+import { stateInMemory, TMP } from "./helpers.ts";
 
 // The project's code is built once per text: these tests run the import some hundreds of times.
 vi.mock("../src/build.ts", async (original) => {
@@ -172,15 +172,20 @@ class World {
 }
 
 let project: Project;
+let forget: () => void;
 beforeAll(() => {
   rmSync(root, { recursive: true, force: true });
   mkdirSync(join(root, "ember"), { recursive: true });
+  forget = stateInMemory(root);
   writeFileSync(join(root, "ember.json"), JSON.stringify({ project: "stops", compatibilityDate: "2026-10-01", environments: { prod: {} }, resources: { files: true } }));
   writeFileSync(join(root, "ember", "schema.ts"), SCHEMA);
   configure();
   project = loadProject(root);
 });
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+  forget();
+});
 
 /** Deleted, moved, edited and new documents. (The task of a deleted project goes too, and one whose project moved is written again, as an app does.) */
 const change = (c: Convex) => {
