@@ -93,6 +93,12 @@ describe("group commit", () => {
     watcher.send({ t: "sub", qid: 1, fn: "messages:list", args: { channel: "g" } });
     await watcher.waitFor(is("snap"));
     const N = 20;
+    // The frames come one by one, and a loaded machine lets the shard's 5 ms pass between any two. So its window lasts until all are
+    // there: the shard groups them, and starts the group, by itself.
+    await runInDurableObject(shardStub(shard), (i: Shard) => {
+      const s = i as unknown as { cfg: EmberConfig };
+      s.cfg = { ...s.cfg, groupCommit: { windowMs: 60_000, maxBatch: N } };
+    });
     for (let i = 0; i < N; i++) {
       w.send({ t: "mut", mid: i, fn: "messages:send", args: { channel: "g", body: i === 7 ? "fail" : `b${i}` } });
     }

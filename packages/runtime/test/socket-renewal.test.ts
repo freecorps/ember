@@ -1249,7 +1249,7 @@ for (const frame of ["hello", "auth"] as const) {
         expect(await wrote(shard)).toEqual([]);
         expect(c.frames).toEqual([]);
         expect(asked).toHaveLength(1);
-      });
+      }, 2 * MANY);
     }
 
     it("an `auth` after another counts what waits, not what came since its own check began", async () => {

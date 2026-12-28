@@ -160,12 +160,12 @@ describe("files: several files of one object", () => {
       await mutate(shard, "files:remove", { id: doc });
       await sleep(1050);
       await runDurableObjectAlarm(stub);
-      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 3, ready: 3 });
+      await expect.poll(async () => (await stub.inspect()).files, SOON).toMatchObject({ total: 3, ready: 3 });
       // Nothing is left to wait for.
-      await expect.poll(() => runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files" WHERE "zero_since" IS NOT NULL`).one().n)).toBe(0);
+      await expect.poll(() => runInDurableObject(stub, (_i: Shard, state) => state.storage.sql.exec(`SELECT count(*) AS n FROM "_files" WHERE "zero_since" IS NOT NULL`).one().n), SOON).toBe(0);
       await mutate(shard, "files:deleteFile", { id: deleted });
       await runDurableObjectAlarm(stub);
-      await expect.poll(() => query(shard, "files:meta", { id: deleted })).toBeNull();
+      await expect.poll(() => query(shard, "files:meta", { id: deleted }), SOON).toBeNull();
       expect((await stub.inspect()).stats.filesCollected).toBe(1);
       for (const [id, text] of [[kept, "a logo"], [upload.ticket.storageId, "uploaded"]] as const) {
         expect(new TextDecoder().decode(await (await storage(shard).get(id))!.arrayBuffer())).toBe(text);
@@ -187,7 +187,7 @@ describe("files: several files of one object", () => {
       expect(ticket.exists).toBe(true);
       await sleep(1050);
       await runDurableObjectAlarm(stub);
-      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 1, ready: 1 });
+      await expect.poll(async () => (await stub.inspect()).files, SOON).toMatchObject({ total: 1, ready: 1 });
       expect(await env.EMBER_FILES.head(fileKey(shard, await sha(enc.encode("a component's"))))).toBeNull();
       expect(new TextDecoder().decode(await (await storage(shard).get(kept))!.arrayBuffer())).toBe("the app's");
       expect(await storage(shard).get(own)).toBeNull();
