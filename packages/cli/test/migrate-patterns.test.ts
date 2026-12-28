@@ -11,6 +11,7 @@ import * as emberServer from "@freecorps/ember-server";
 import { Edits } from "../src/migrate/edits.ts";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
+import { transpiled } from "./transpiled.ts";
 
 let seq = 0;
 /** Runs the codemod (dry run) on `files` and returns the result. */
@@ -857,7 +858,7 @@ export async function verifyOnly(secret: Uint8Array) {
     const r = snippet({ "a.ts": `${HEAD}${MAC}export const m = mutation(async () => [${NAMES.map((n) => `await ${n}(...([] as never))`).join(", ")}]);\n` });
     type Fn = (...args: unknown[]) => unknown;
     const load = (source: string): Record<string, Fn> => {
-      const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+      const js = transpiled(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 });
       const exports: Record<string, Fn> = {};
       const builders = { mutation: (f: unknown) => f };
       new Function("exports", "require", js)(exports, (id: string) => (id === "@freecorps/ember-server" ? emberServer : builders));

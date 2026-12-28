@@ -8,6 +8,7 @@ import { emberTest } from "@freecorps/ember-testing";
 import ts from "typescript";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
+import { transpiled } from "./transpiled.ts";
 
 export type Files = Record<string, string>;
 let seq = 0;
@@ -39,7 +40,7 @@ function load(files: Files, builders: Record<"query" | "mutation" | "action", Bu
     "acme-rules": { allowed: async (id: string) => (await fetch(id)).ok, check: async ({ id }: { id: string }) => (await fetch(id)).ok, assert: async (id: string) => { if (!(await fetch(id)).ok) throw new Error("denied"); } },
   };
   const file = (f: string): Module => {
-    const js = ts.transpileModule(files[f]!, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
+    const js = transpiled(files[f]!, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true });
     const exports: Module = {};
     loaded.set(f, exports);
     const require = (m: string) => {
