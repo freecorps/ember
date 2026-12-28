@@ -4,7 +4,7 @@
 // tables and counters, single-flight dirOccupy), the root (adopt, sticky and validated, dirOccupy refusing b >= n,
 // dirOccupancy), crash injection between their steps, and the `"<n>+catalog"` marker on global:main. No caller
 // reaches any of it in a `global` environment: the tests call the objects directly.
-import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { action, bucketOf, DIR_PROTOCOL, type ActionCtx, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirRoleOfName } from "../src/directory.ts";
@@ -12,7 +12,7 @@ import { catalogMarker, forgetVerifiedInIsolate, runtimeSchemaAhead, type Shard 
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { ActionRunner, type EmberConfig, type ShardApi } from "../src/index.ts";
 import { shardStub as runtimeShardStub } from "../src/stubs.ts";
-import { api, shardStub } from "./helpers.ts";
+import { alarmUntil, api, shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const N = 32;
@@ -284,9 +284,10 @@ describe("the root (catalog §4.5, §9.1)", () => {
   it("a restart keeps the root's identity and record (dir_do_id is drawn once)", async () => {
     await adopted();
     // The root's owed work is its alarm's, off every ack path (K12's sentinels, §4.5's identity record): settled first,
-    // so the comparison sees a restart and never an alarm that lands between the two reads (CI on #379).
-    for (let k = 0; k < 20 && (await runDurableObjectAlarm(root())); k++);
+    // so the comparison sees a restart and never an alarm that lands between the two reads (CI on #379, #986).
+    await alarmUntil(root(), async () => !Object.keys(await metaOf(root())).some((k) => k.endsWith("_owed")), 20);
     const meta = await metaOf(root());
+    expect(Object.keys(meta).filter((k) => k.endsWith("_owed"))).toEqual([]);
     await evictDurableObject(root());
     expect(await metaOf(root())).toEqual(meta); // the identity survives a restart (never re-drawn)
     expect(await root().dirRootStatus()).toMatchObject({ ok: true, root: "decided", dirDoId: meta.dir_do_id, record: REC });

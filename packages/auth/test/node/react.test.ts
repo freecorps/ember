@@ -740,12 +740,13 @@ describe("EmberAuthProvider", () => {
       const { sent, hook, answers, write, token } = await signedIn(PAGE);
       await token();
       await write();
-      answers.push(down, down, () => new Response(null, { status: 503 }), () => new Response(null, { status: 503 }));
+      answers.push(down, down, () => new Response(null, { status: 503 }));
       await expect(token()).rejects.toThrow();
       await expect(token()).rejects.toThrow("answered 503");
       hook.mockClear();
       await token();
       expect(hook).toHaveBeenCalledTimes(1);
+      await token();
       await token();
       await write();
       await token();
@@ -766,13 +767,37 @@ describe("EmberAuthProvider", () => {
       expect(sent).toEqual([..."12"].flatMap(() => ["none", "query", null, null, null]));
     });
 
-    it("one second try, and none when the session has ended or it is too often", async () => {
+    it("no second try when the session has ended, it is too often, or the server fails", async () => {
       const { sent, answers, write, token } = await signedIn(PAGE);
       await write();
-      answers.push(() => new Response(null, { status: 429 }), () => new Response(null, { status: 401 }));
-      await expect(token()).rejects.toThrow("answered 429");
+      for (const status of [429, 500, 503]) {
+        answers.push(() => new Response(null, { status }));
+        await expect(token()).rejects.toThrow(`answered ${status}`);
+      }
+      answers.push(() => new Response(null, { status: 401 }));
       expect(await token()).toBeNull();
-      expect(sent).toEqual(["none", "none"]);
+      expect(sent).toEqual(["none", "none", "query", "none"]);
+    });
+
+    it("while the server is down, each question is one request", async () => {
+      const { sent, answers, write, token } = await signedIn(PAGE);
+      await write();
+      for (let i = 0; i < 6; i++) {
+        answers.push(() => new Response(null, { status: 503 }));
+        await expect(token()).rejects.toThrow("answered 503");
+      }
+      expect(sent).toEqual(["none", "query", "none", "query", "none", "query"]);
+    });
+
+    it("where the header is refused with a 503, the second question is answered, and the write shows", async () => {
+      const { sent, answers, write, token } = await signedIn(PAGE);
+      for (let i = 0; i < 2; i++) {
+        await write();
+        answers.push(() => new Response(null, { status: 503 }), withGrant());
+        await expect(token()).rejects.toThrow("answered 503");
+        for (let j = 0; j < 3; j++) expect(await token()).toBeTruthy();
+      }
+      expect(sent).toEqual([..."12"].flatMap(() => ["none", "query", null, null]));
     });
 
     it.each<[string, () => Response | Promise<never>, object, Array<string | null>]>([
@@ -782,15 +807,19 @@ describe("EmberAuthProvider", () => {
       ["a grant to a bearer, which gets no cookie", withGrant(), { auth: { type: "Bearer", token: "t" } }, ["none", null]],
       ["a grant with an answer that is no token", () => new Response(null, { status: 500, headers: { "set-auth-grant": "g" } }), {}, ["none", null]],
     ])("an answer to `disableCookieCache` with %s: whether the calls after it still send `none`", async (_, answer, more, after) => {
-      for (const how of ["a fresh token", "the second try"] as const) {
+      for (const how of ["a fresh token", "the second try", "the question after a 5xx"] as const) {
         const { sent, answers, write, token } = await signedIn(PAGE, more);
         await write();
         if (how === "the second try") answers.push(down);
+        if (how === "the question after a 5xx") {
+          answers.push(() => new Response(null, { status: 503 }));
+          await expect(token()).rejects.toThrow("answered 503");
+        }
         answers.push(answer);
         await token(how === "a fresh token" ? { fresh: true } : undefined).catch(() => undefined);
         await token();
         await token();
-        expect(sent, how).toEqual([...(how === "the second try" ? ["none"] : []), "query", ...after]);
+        expect(sent, how).toEqual([...(how === "a fresh token" ? [] : ["none"]), "query", ...after]);
         cleanup();
         seen.length = 0;
       }

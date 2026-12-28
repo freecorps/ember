@@ -13,7 +13,7 @@ import { GATE_META } from "../src/directory-gate.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { SHARDS_TABLE_DDL } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
-import { api } from "./helpers.ts";
+import { alarmUntil, api } from "./helpers.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "mig-1" };
@@ -465,7 +465,7 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
     });
     expect(batch.deleted).toBe(Math.min(7, before));
     expect(batch.more).toBe(batch.left > 0);
-    for (let k = 0; k < 50 && (await legacyCount()) > 0; k++) await runDurableObjectAlarm(gm());
+    await alarmUntil(gm(), async () => (await legacyCount()) === 0);
     expect(await legacyCount()).toBe(0);
   });
 });

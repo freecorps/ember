@@ -11,6 +11,7 @@ import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-s
 import { dirTest, openDirectory, type DirBucket, type DirRoot } from "../src/directory.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
+import { alarmUntil } from "./helpers.ts";
 import { singletonScope } from "../src/singletons.ts";
 
 const N = 16;
@@ -57,8 +58,8 @@ const forgetGm = () =>
     if (has("_ember_bookmarks")) state.storage.sql.exec("DELETE FROM _ember_bookmarks WHERE reason LIKE 'undo:%'");
   });
 /** Runs the root's alarm until `done` holds (at most `max` invocations); time moves only here. */
-const alarmUntil = async (done: () => Promise<boolean>, max = 12) => {
-  for (let k = 0; k < max && !(await done()); k++) await runDurableObjectAlarm(root());
+const rootUntil = async (done: () => Promise<boolean>, max = 12) => {
+  await alarmUntil(root(), done, max);
   expect(await done()).toBe(true);
 };
 
@@ -92,7 +93,7 @@ const before = async (o: { born?: boolean } = {}) => {
   const id0 = (await meta(root(), "dir_do_id"))!;
   expect(await bucket(1).dirRegister({ ...L, b: 1, shard: nameIn("held", 1) })).toMatchObject({ ok: true });
   expect(await meta(bucket(1), "root_do_id")).toBe(id0);
-  await alarmUntil(async () => (await registryId()) === id0);
+  await rootUntil(async () => (await registryId()) === id0);
   return id0;
 };
 /** The bucket's re-assertion (the one its boot sends, V1), awaited. */
@@ -130,7 +131,7 @@ describe("a root wiped while buckets hold groups, by each evidence path (§4.5 r
     // Lossy from the decision on, pending or numbered: the listing refuses.
     expect((await call("/api/_ember/shards?kinds=all")).status).toBe(503);
     // The alarm: the registry allocates loss 1, the root mirrors it, rebuilds from every bucket, records its identity.
-    await alarmUntil(async () => (await migration()).losses?.rows.find((r) => r.cause === `root-reset:${id1}`)?.rebuilt === true && (await registryId()) === id1);
+    await rootUntil(async () => (await migration()).losses?.rows.find((r) => r.cause === `root-reset:${id1}`)?.rebuilt === true && (await registryId()) === id1);
     expect(await registryLosses()).toEqual([{ loss: 1, cause: `root-reset:${id1}` }]);
     expect((await migration()).losses).toMatchObject({ since: 1, acked: 0, rows: [{ loss: 1, cause: `root-reset:${id1}`, kind: "bump", scope: "all", conservative: false, refined: null, rebuilt: true }] });
     expect((await migration()).losses).not.toHaveProperty("pending");
@@ -162,7 +163,7 @@ describe("a root wiped while buckets hold groups, by each evidence path (§4.5 r
     expect(await meta(root(), "restores_lost")).toBeNull();
     expect(await migration()).toMatchObject({ layout: "buckets", root: "decided", state: "open", losses: null, restoresLost: false });
     // Its identity reaches the registry (6b-3: recorded with a layout).
-    await alarmUntil(async () => (await registryId()) === id1);
+    await rootUntil(async () => (await registryId()) === id1);
   });
 
   it("global:main as the caller: its remembered root_do_id decides reset; with none remembered it decides new (rule 3)", async () => {
@@ -216,7 +217,7 @@ describe("a decided root without a layout in a bucketed environment (Opus review
     expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: false });
     expect(await rowsOf(root(), "SELECT ns, grp, bucket FROM _ember_dir_occupancy")).toEqual([{ ns: "shards", grp: "held", bucket: 1 }]);
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
-    await alarmUntil(async () => (await registryLosses()).length === 1 && (await registryId()) === id1);
+    await rootUntil(async () => (await registryLosses()).length === 1 && (await registryId()) === id1);
     expect(await registryLosses()).toEqual([{ loss: 1, cause: `root-reset:${id1}` }]);
   });
 
@@ -277,7 +278,7 @@ describe("a decided root without a layout in a bucketed environment (Opus review
     expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: true });
     expect(await meta(root(), "restores_lost")).toBe("1");
     // Refined like any conservative loss: global:main's restore call above left its trace, which is reset evidence.
-    await alarmUntil(async () => (await resetLoss())?.refined === "reset");
+    await rootUntil(async () => (await resetLoss())?.refined === "reset");
     expect((await migration()).losses?.rows[0]).toMatchObject({ cause: `root-reset:${id1}`, conservative: true, refined: "reset", rebuilt: true });
   });
 
@@ -387,7 +388,7 @@ describe("H8: a root reset between `start` and `open` (Opus review A on #379, M1
     expect(await root().dirAbort({ incarnation: REC.incarnation })).toMatchObject({ ok: false });
     // The CLI's lossy finish, as `migrate` sends it (packages/cli/test/directory-migrate.test.ts "H8"): the root's own
     // loss is allocated by the registry; the CLI allocates `flip:` after it and mirrors it before `open`.
-    await alarmUntil(async () => (await registryLosses()).length === 1);
+    await rootUntil(async () => (await registryLosses()).length === 1);
     await DB().prepare("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at) VALUES ('test', 'test', ?, 2, ?, 'legacy', 'all', NULL, 5)").bind(REC.incarnation, `flip:${REC.incarnation}`).run();
     await DB().prepare("UPDATE environments SET dir_loss_since = 2").run();
     const mirrored = await call("/api/_ember/shards/losses", { method: "POST", body: JSON.stringify({ record: { loss: 2, cause: `flip:${REC.incarnation}`, kind: "legacy", scope: "all", gen: null, at: 5 } }) });
@@ -420,7 +421,7 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     expect(await resetLoss()).toMatchObject({ cause: `root-reset:${id1}`, conservative: true });
     expect(await meta(root(), "restores_lost")).toBe("1");
     // The rebuild reads bucket 1, which remembers the older root: refined reset.
-    await alarmUntil(async () => (await resetLoss())?.refined === "reset");
+    await rootUntil(async () => (await resetLoss())?.refined === "reset");
     expect((await migration()).losses?.rows[0]).toMatchObject({ cause: `root-reset:${id1}`, conservative: true, refined: "reset", rebuilt: true });
   });
 
@@ -431,7 +432,7 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     await registry(null);
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
     expect(await resetLoss()).toMatchObject({ conservative: true });
-    await alarmUntil(async () => (await resetLoss())?.refined === "new");
+    await rootUntil(async () => (await resetLoss())?.refined === "new");
     expect((await migration()).losses?.rows[0]).toMatchObject({ conservative: true, refined: "new", rebuilt: true, loss: 1 });
   });
 
@@ -444,7 +445,7 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     await runInDurableObject(bucket(3), (_i: Shard, state) => void state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'root_do_id'"));
     await wipe(root());
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
-    await alarmUntil(async () => (await migration()).losses?.rows[0]?.rebuilt === true);
+    await rootUntil(async () => (await migration()).losses?.rows[0]?.rebuilt === true);
     await runDurableObjectAlarm(root());
     expect(await resetLoss()).toMatchObject({ conservative: true, refined: null, ev: "unknown" });
   });
@@ -456,7 +457,7 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     await registry(null);
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
     const id1 = (await meta(root(), "dir_do_id"))!;
-    await alarmUntil(async () => (await resetLoss())?.refined === "new");
+    await rootUntil(async () => (await resetLoss())?.refined === "new");
     // The operator acknowledges it (the registry's counter, then the root's mirror).
     await DB().prepare("UPDATE environments SET dir_loss_acked = 1").run();
     expect((await call("/api/_ember/shards/losses", { method: "POST", body: JSON.stringify({ ack: { loss: 1, fast: false } }) })).status).toBe(200);
@@ -466,7 +467,7 @@ describe("the conservative reset (rule 4) and its refinement (M3, Y5, Z3, AA5)",
     await reassert(2);
     expect(await resetLoss()).toMatchObject({ refined: "reset" });
     expect((await call("/api/_ember/shards?kinds=all")).status).toBe(503);
-    await alarmUntil(async () => (await registryLosses()).length === 2);
+    await rootUntil(async () => (await registryLosses()).length === 2);
     expect(await registryLosses()).toEqual([
       { loss: 1, cause: `root-reset:${id1}` },
       { loss: 2, cause: `root-reset-evidence:${id1}` },
@@ -763,7 +764,7 @@ describe("BB5's pull applies the newest ack with its own flag (Mira on #379)", (
     expect(await bucket(2).dirRegister({ ...L, b: 2, shard: nameIn("fresh", 2) })).toMatchObject({ ok: true });
     const id1 = (await meta(root(), "dir_do_id"))!;
     // Bucket 1 remembers the older root: the rebuild refines the conservative loss 1 `reset`.
-    await alarmUntil(async () => (await resetLoss())?.refined === "reset" && (await registryLosses()).length === 1);
+    await rootUntil(async () => (await resetLoss())?.refined === "reset" && (await registryLosses()).length === 1);
     // The operator acknowledged a newer loss 2 before the 2 W wait (`ack_fast`); the root has applied no ack yet.
     await DB().batch([
       DB().prepare("INSERT INTO dir_losses (project, env, incarnation, loss, cause, kind, scope, gen, at, ack_fast) VALUES ('test', 'test', ?, 2, 'bump:test', 'bump', 'all', 0, 1, 1)").bind(REC.incarnation),
@@ -772,7 +773,7 @@ describe("BB5's pull applies the newest ack with its own flag (Mira on #379)", (
     expect(Number((await meta(root(), "loss_acked")) ?? 0)).toBe(0);
     // Five minutes pass: BB5's pull is due (the root found no ack at its last pull).
     await runInDurableObject(root(), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_rt_meta SET v = json_set(v, '$.pullAt', 0) WHERE k = 'reset_loss'"));
-    await alarmUntil(async () => (await registryLosses()).some((r) => r.cause === `root-reset-evidence:${id1}`));
+    await rootUntil(async () => (await registryLosses()).some((r) => r.cause === `root-reset-evidence:${id1}`));
     expect(await registryLosses()).toEqual([
       { loss: 1, cause: `root-reset:${id1}` },
       { loss: 2, cause: "bump:test" },

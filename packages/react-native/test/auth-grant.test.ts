@@ -80,6 +80,7 @@ function client(s: ReturnType<typeof server>, o: Partial<EmberAuthClientOptions>
 const settle = () => new Promise<void>((r) => setTimeout(r, 0));
 
 afterEach(() => {
+  vi.restoreAllMocks();
   delete (globalThis as { location?: unknown }).location;
 });
 
@@ -458,8 +459,9 @@ function lateWorker() {
       return json({ status: true }, { "set-auth-grant": "" });
     }
     const header = (init!.headers as Record<string, string>)["x-ember-grant"];
-    const how = header === "none" ? "none" : header ? "grant" : url.searchParams.get("disableCookieCache") === "true" ? "query" : "bare";
-    sent.push([path, how]);
+    const query = url.searchParams.get("disableCookieCache") === "true";
+    const how = header === "none" ? "none" : header ? "grant" : query ? "query" : "bare";
+    sent.push([path, header && query ? `${how} and query` : how]);
     if (now.down > 0 && now.down--) throw new TypeError("Failed to fetch");
     if (now.refused && header) throw new TypeError("Failed to fetch");
     const name = how === "grant" ? header!.slice(2) : how === "bare" ? "Old" : now.name;
@@ -475,18 +477,22 @@ function lateWorker() {
 const claims = (token: string | null) => JSON.parse(atob(token!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { name: string; n: number };
 
 describe("EmberAuthClient on the web, when requests with the grant header fail", () => {
+  /** The time that passes, which no setting of the device's clock changes. */
+  let up = 0;
   /** A page signed in. `ask`: every `fetchToken()` asks the server. */
   async function page(o: Partial<EmberAuthClientOptions> & { ask?: boolean; launched?: boolean } = {}) {
     (globalThis as { location?: unknown }).location = { origin: "https://app.example.com" };
     const w = lateWorker();
     const clock = { now: NOW };
+    vi.spyOn(performance, "now").mockImplementation(() => up);
+    const pass = (ms: number) => void ((clock.now += ms), (up += ms));
     const { ask = true, launched = true, ...opts } = o;
     const auth = createEmberAuthClient({ url: "https://app.example.com", fetch: w.fetch, tokenStore: { get: async () => "sess-1", set: async () => {}, clear: async () => {} }, now: () => clock.now, ...(ask && { jwtRefreshMarginMs: 400_000 }), ...opts });
     if (launched) await auth.getSession();
     w.sent.length = 0;
     const client = new EmberClient({ url: "https://app.example.com", WebSocket: null, connectivity: null, defaultShard: "org:a", fetch: w.fetch, auth: auth.fetchToken });
     const write = (name = "New") => auth.request("/update-user", { body: { name } });
-    return { ...w, clock, auth, client, write };
+    return { ...w, clock, pass, auth, client, write };
   }
   type Page = Awaited<ReturnType<typeof page>>;
   const save = unsafeRef<"mutation">("notes:save");
@@ -549,11 +555,25 @@ describe("EmberAuthClient on the web, when requests with the grant header fail",
       expect(claims(await p.auth.fetchToken()).name).toBe("New");
       expect(p.how()).toEqual(["none", "grant", "query"]);
       expect(p.how("/get-session")).toEqual(["grant", "query"]);
-      // `feedMaxAge` is 60 s at most: then the Worker refuses that grant, and answers a bare call itself.
-      p.clock.now += 65_000;
+      // `feedMaxAge` is 60 s at most, and clocks are 1 s apart: then the Worker refuses that grant, and answers a bare call itself.
+      p.pass(61_000);
       p.now.down = 1;
       await p.auth.fetchToken();
-      expect(p.how().slice(3)).toEqual(["grant", "bare"]);
+      p.pass(4_000);
+      p.now.down = 1;
+      await p.auth.fetchToken();
+      expect(p.how().slice(3)).toEqual(["grant", "query", "grant", "bare"]);
+    });
+
+    it.each([["back an hour", -3_600_000], ["forward two minutes", 120_000]])("nor with the device's clock set %s after the write, and no longer than that", async (_, by) => {
+      const p = await page({ grantHeader: "never" });
+      await p.write();
+      p.clock.now += by;
+      expect(claims(await p.auth.fetchToken()).name).toBe("New");
+      p.pass(65_000);
+      p.clock.now = NOW + 65_000;
+      await p.auth.fetchToken();
+      expect(p.how()).toEqual(["query", "bare"]);
     });
 
     it("a `/get-session` answered without the header does not end the `none`; a `/token` that brought no grant neither", async () => {
@@ -581,10 +601,46 @@ describe("EmberAuthClient on the web, when requests with the grant header fail",
         await p.write();
         expect(claims(await p.auth.fetchToken()).name).toBe("New");
         expect((await p.auth.getSession())!.user).toMatchObject({ name: "New" });
-        p.clock.now += 65_000;
+        p.pass(65_000);
         await p.auth.fetchToken();
         expect(p.sent).toEqual([["/token", "query"], ["/get-session", "query"], ["/token", "bare"]]);
       }
+    });
+
+    it("where the header is off, a fresh token is asked by the query too, at any time", async () => {
+      const p = await page({ grantHeader: "never" });
+      await p.auth.fetchToken({ fresh: true });
+      await p.auth.fetchToken();
+      expect(p.how()).toEqual(["query", "bare"]);
+    });
+
+    it("where the header is on and no grant was seen yet, a fresh token is asked by the query too", async () => {
+      const p = await page({ launched: false, validateOnLoad: false });
+      await p.auth.fetchToken({ fresh: true });
+      await p.auth.fetchToken();
+      expect(p.how()).toEqual(["query", "grant"]);
+    });
+
+    it.each<[string, () => void]>([
+      ["is not declared", () => void Reflect.deleteProperty(globalThis, "performance")],
+      ["is undefined", () => vi.stubGlobal("performance", undefined)],
+      ["has no now()", () => vi.stubGlobal("performance", {})],
+    ])("where `performance` %s, the time is the device's", async (_, without) => {
+      const own = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
+      const p = await page({ grantHeader: "never" });
+      const at = Date.now();
+      const date = vi.spyOn(Date, "now").mockReturnValue(at);
+      try {
+        without();
+        await p.write();
+        date.mockReturnValue(at + 61_000);
+        await p.auth.fetchToken();
+        date.mockReturnValue(at + 65_000);
+        await p.auth.fetchToken();
+      } finally {
+        Object.defineProperty(globalThis, "performance", own);
+      }
+      expect(p.how()).toEqual(["query", "bare"]);
     });
 
     it("the query of the caller stays, and is not given twice", async () => {
