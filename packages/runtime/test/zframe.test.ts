@@ -4,7 +4,7 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
-import { connect, hello, is, shardStub, sleep, soon } from "./helpers.ts";
+import { connect, hello, is, shardStub, sleep, soon, timersIn } from "./helpers.ts";
 
 type Snap = Extract<ServerMessage, { t: "snap"; value: unknown }>;
 type Patch = Extract<ServerMessage, { t: "patch" }>;
@@ -148,13 +148,16 @@ describe("zframe: compressed server frames", () => {
       { t: "patch", version: 99, changes: [{ qid: 1, value: "x".repeat(20_000) }], mids: [] },
       { t: "mres", mid: "before_revoke", ok: true, value: null },
     ]);
-    await runInDurableObject(shardStub(shard), (instance) => {
-      const self = instance as unknown as { ctx: DurableObjectState; sendFrame(ws: WebSocket, f: string): void; revokeSockets(s: string, m: unknown, o: unknown): Promise<unknown> };
-      for (const ws of self.ctx.getWebSockets()) self.sendFrame(ws, big);
-      return self.revokeSockets(shard, { claim: "sid", value: "s1" }, { forMs: 0 });
-    });
     const ours = () => c.frames.filter((f) => (f.t === "mres" && f.mid === "before_revoke") || f.t === "authExpired").map((f) => f.t);
-    await soon(() => ours().length >= 2);
+    const timers = await timersIn(async () => {
+      await runInDurableObject(shardStub(shard), (instance) => {
+        const self = instance as unknown as { ctx: DurableObjectState; sendFrame(ws: WebSocket, f: string): void; revokeSockets(s: string, m: unknown, o: unknown): Promise<unknown> };
+        for (const ws of self.ctx.getWebSockets()) self.sendFrame(ws, big);
+        return self.revokeSockets(shard, { claim: "sid", value: "s1" }, { forMs: 0 });
+      });
+      await soon(() => ours().length >= 2);
+    });
+    expect(timers).toEqual([]); // both go out at once
     await sleep(50);
     // In order: the mres (produced first) before the authExpired; the patch never.
     expect(ours()).toEqual(["mres", "authExpired"]);
@@ -172,13 +175,16 @@ describe("zframe: compressed server frames", () => {
       { t: "patch", version: 77, changes: [{ qid: 1, value: "x".repeat(20_000) }], mids: [] },
       { t: "mres", mid: "before_auth", ok: true, value: null },
     ]);
-    await runInDurableObject(shardStub(shard), async (instance) => {
-      const self = instance as unknown as { ctx: DurableObjectState; sendFrame(ws: WebSocket, f: string): void; webSocketMessage(ws: WebSocket, m: string): Promise<void> };
-      const [ws] = self.ctx.getWebSockets();
-      self.sendFrame(ws!, big);
-      await self.webSocketMessage(ws!, JSON.stringify({ t: "auth", token: `sess:bob:s9:${iat}` }));
+    const timers = await timersIn(async () => {
+      await runInDurableObject(shardStub(shard), async (instance) => {
+        const self = instance as unknown as { ctx: DurableObjectState; sendFrame(ws: WebSocket, f: string): void; webSocketMessage(ws: WebSocket, m: string): Promise<void> };
+        const [ws] = self.ctx.getWebSockets();
+        self.sendFrame(ws!, big);
+        await self.webSocketMessage(ws!, JSON.stringify({ t: "auth", token: `sess:bob:s9:${iat}` }));
+      });
+      await soon(() => c.frames.some((f) => f.t === "mres" && f.mid === "before_auth"));
     });
-    await soon(() => c.frames.some((f) => f.t === "mres" && f.mid === "before_auth"));
+    expect(timers).toEqual([]); // it goes out at once
     await sleep(50);
     expect(c.frames.some((f) => f.t === "mres" && f.mid === "before_auth")).toBe(true);
     expect(c.frames.some((f) => f.t === "patch" && f.version === 77)).toBe(false);

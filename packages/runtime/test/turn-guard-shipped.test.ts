@@ -8,7 +8,7 @@ import { seededRandom } from "@freecorps/ember-server";
 import { CUT_TEST_FLAG } from "../src/cut-test.ts";
 import { forgetVerifiedInIsolate, type Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
-import { byHand } from "./alarms.ts";
+import { alarmLate, byHand } from "./alarms.ts";
 import { api, catalogued, connect, hello, shardStub, sleep, soon } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -1011,6 +1011,7 @@ describe("a commit and the alarm it needs", () => {
     const left = await inside(shard, async (_i, s) => ({ alarm: await s.storage.getAlarm(), jobs: s.storage.sql.exec("SELECT state FROM _jobs").toArray(), version: s.storage.sql.exec("SELECT MAX(version) AS v FROM _ember_changes").toArray()[0]!.v }));
     expect(left).toEqual({ alarm: null, jobs: [{ state: "pending" }], version: 1 });
     expect(await list(shard)).toEqual(["x"]);
+    expect(await alarmLate(shardStub(shard))).toBe(0);
     await soon(async () => (await list(shard)).length >= 2);
     expect(await list(shard)).toEqual(["x", "job"]);
     expect(await inside(shard, (_i, s) => s.storage.sql.exec("SELECT state FROM _jobs").toArray())).toEqual([{ state: "success" }]);

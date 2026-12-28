@@ -33,7 +33,7 @@ import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
 import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
 import { appWithoutScreens } from "./components-app.ts";
-import { api, connect, evicted, hello, is, shardStub, sleep, soon } from "./helpers.ts";
+import { api, connect, evicted, hello, is, shardStub, sleep, soon, timersIn } from "./helpers.ts";
 import { ALLOWED, ALLOWED_BUCKETS, NONE, type Calls } from "./singleton-allowlist.ts";
 import worker, { config, probes } from "./worker.ts";
 
@@ -613,12 +613,15 @@ describe("singleton guard: counts land in the execution data point", () => {
       // event runs the timer; the registration was counted in the scope of the RPC that named the shard first (`global`;
       // `buckets`: a bucket RPC, nothing to count).
       await wakeBuckets();
-      const outs = await Promise.all([0, 1, 2, 3, 4].map((i) => api("mutation", { fn: "runs:add", args: { label: `g${i}` }, shard })));
-      expect(outs.every((o) => o.body.ok)).toBe(true);
-      await until(() => registeredAt(shard), (at) => at !== null);
       const written = () => points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add");
-      // They are written once the commit is durable.
-      await soon(() => written().length >= 5);
+      const timers = await timersIn(async () => {
+        const outs = await Promise.all([0, 1, 2, 3, 4].map((i) => api("mutation", { fn: "runs:add", args: { label: `g${i}` }, shard })));
+        expect(outs.every((o) => o.body.ok)).toBe(true);
+        await until(() => registeredAt(shard), (at) => at !== null);
+        // They are written once the commit is durable, and wait for nothing else.
+        await soon(() => written().length >= 5);
+      });
+      expect(timers.filter((ms) => ms !== 10_000)).toEqual([]); // but the limit of the registration's own call
       await sleep(SETTLE_MS);
       const firstPoints = written().map((p) => p.doubles!.slice(9));
       expect(firstPoints).toHaveLength(5);
@@ -627,17 +630,20 @@ describe("singleton guard: counts land in the execution data point", () => {
         // Five queued at once again, one of them after a call counted in its own scope (what the `global` layout's
         // first registration is); without `caller`, the shard writes each mutation's point itself.
         points.length = 0;
-        await runInDurableObject(shardStub(shard), async (inst: Shard) => {
-          await Promise.all(
-            [0, 1, 2, 3, 4].map((i) =>
-              singletonScope(() => {
-                if (i === 3) countedStub({ probe: () => undefined }, "global").probe();
-                return inst.mutation(shard, "runs:add", { label: `h${i}` }, null, false);
-              }, true),
-            ),
-          );
+        const timers = await timersIn(async () => {
+          await runInDurableObject(shardStub(shard), async (inst: Shard) => {
+            await Promise.all(
+              [0, 1, 2, 3, 4].map((i) =>
+                singletonScope(() => {
+                  if (i === 3) countedStub({ probe: () => undefined }, "global").probe();
+                  return inst.mutation(shard, "runs:add", { label: `h${i}` }, null, false);
+                }, true),
+              ),
+            );
+          });
+          await soon(() => written().length >= 5);
         });
-        await soon(() => written().length >= 5);
+        expect(timers).toEqual([]); // the shard writes them, at once
       }
       const mine = BUCKETS ? written().map((p) => p.doubles!.slice(9)) : firstPoints;
       expect(mine).toHaveLength(5);

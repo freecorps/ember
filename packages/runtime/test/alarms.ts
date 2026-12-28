@@ -69,6 +69,17 @@ export async function byHand<T>(stub: DurableObjectStub, f: () => Promise<T>): P
 }
 
 /**
+ * By how much the alarm of the shard `stub` is set later than it can be for its first pending job, in ms: 0 for one that is on its
+ * way, or whose turn runs. For a test that then waits for the job for as long as it takes.
+ */
+export const alarmLate = (stub: DurableObjectStub): Promise<number> =>
+  runInDurableObject(stub, async (i, { storage }) => {
+    const at = storage.sql.exec("SELECT MIN(run_at) AS at FROM _jobs WHERE state = 'pending'").one().at as number | null;
+    const alarm = turns.has(i) ? null : await storage.getAlarm();
+    return at === null || alarm === null ? 0 : Math.max(0, alarm - Math.max(at, Date.now() + 1));
+  });
+
+/**
  * A whole alarm turn has run that began after the call. `runDurableObjectAlarm` alone answers false at once while the alarm that
  * was due runs by itself, and the caller would look before that turn has done anything, or it began before what the caller wrote:
  * here that turn is waited for, and then the alarm it left runs. False: no alarm was set, and none was running. Under `byHand` it

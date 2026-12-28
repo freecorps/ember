@@ -34,12 +34,13 @@ const killers = {
   job: internalMutation({ args: { user: v.string() }, handler: ((ctx: MutationCtx, a: { user: string }) => run(ctx, a.user, a.user)) as never }),
   sync: internalMutation({ args: { event: v.string(), user: v.unsafeAny(), key: v.string() }, handler: ((ctx: MutationCtx, a: { user: { id: string } }) => run(ctx, a.user.id, `profile:${a.user.id}`)) as never }),
 };
+const RETRY_MS = 500;
 const none = { audit: async () => ({ sent: 0, next: null }), targets: async () => [] };
 const app: EmberConfig = {
   ...config,
   // A killer that failed is due again after this. With the 20 to 100 ms of worker.ts that is before an alarm that comes a little late, and
   // then it goes first again, before those that it held up.
-  scheduler: { ...config.scheduler, backoffBaseMs: 500, backoffMaxMs: 500 },
+  scheduler: { ...config.scheduler, backoffBaseMs: RETRY_MS, backoffMaxMs: RETRY_MS },
   functions: { ...(config.functions as Record<string, unknown>), killers },
   auth: { ...config.auth!, sessionEvents: { shards: 1, resync: async () => {}, ...none }, appSync: { shards: 2, row: async (_e: unknown, id: string) => ({ user: { id }, uver: 1 }), ...none } },
 };
@@ -69,6 +70,9 @@ async function until<T>(f: () => Promise<T | null>, ok: (v: T) => boolean, ms = 
   }
 }
 const sev = (shard: string, user: string) => read(shard, (s) => s.storage.sql.exec<{ last: number; attempts: number; error: string | null }>(`SELECT "last", "attempts", "error" FROM "_ember_auth_sev" WHERE "userId" = ?`, user).toArray()[0] ?? null);
+/** When what a user of the shard has waiting is due at the latest: a failure puts it off by `RETRY_MS`, and never by more. The waits here are too long to say so. */
+const retriesSoon = async (shard: string, table: "_ember_auth_sev" | "_ember_auth_inbox") =>
+  expect(await until(() => read(shard, (s) => Number(s.storage.sql.exec(`SELECT MAX("next_at") AS at FROM "${table}"`).one().at) - Date.now()), () => true)).toBeLessThanOrEqual(RETRY_MS);
 /** The most turns in a row that did not end: the platform drops an alarm after 7. */
 const worst = (shard: string) => (turns.get(idOf(shard)) ?? []).reduce(([now, most], ended) => (ended ? [0, most] : [now + 1, Math.max(most, now + 1)]) as [number, number], [0, 0] as [number, number])[1];
 
@@ -103,6 +107,7 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     expect((await until(() => applied(shard), (l) => l.length >= 3)).sort()).toEqual(["a:1", "profile:p", "z:1"]);
     await read(shard, (s) => s.storage.sql.exec(`INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES ('next_maint', '1')`));
     const held = await until(() => sev(shard, k), (r) => r.attempts >= 3);
+    await retriesSoon(shard, "_ember_auth_sev");
     expect(held).toMatchObject({ last: 0, error: "SubscriberKilled: the shard stopped while this subscriber was running (its CPU or memory limit, or a restart)" });
     await until(() => read(shard, (s) => s.storage.sql.exec(`SELECT v FROM _ember_rt_meta WHERE k = 'next_maint'`).toArray()[0]?.v ?? "gone"), (m) => m !== "1");
     // The first kill met a turn with no sign of one; each after it is an attempt.
@@ -126,6 +131,7 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     expect((await until(() => applied(shard), (l) => l.length >= 3)).sort()).toEqual(["profile:a", "profile:z", "s:1"]);
     const row = () => read(shard, (st) => st.storage.sql.exec<{ attempts: number; error: string }>(`SELECT "attempts", "error" FROM "_ember_auth_inbox"`).toArray()[0] ?? { attempts: 0, error: "" });
     expect((await until(row, (r) => r.attempts >= 2)).error).toMatch(/^SubscriberKilled: /);
+    await retriesSoon(shard, "_ember_auth_inbox");
     expect(worst(shard)).toBeLessThanOrEqual(2);
     deadly.delete(k);
     expect((await until(() => applied(shard), (l) => l.length === 4)).at(-1)).toBe("profile:k");

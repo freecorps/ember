@@ -405,27 +405,21 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/setup-chromium
-      - run: node scripts/ci-passes.mjs lock test_browser
-        env:
-          BROWSER_PACKAGES: ${{ needs.changes.outputs.browser_packages }}
+      # One after the other, each with the right to read what runs it alone: together, one could read what only another may.
       - name: Run affected browser suites
         env:
           BROWSER_PACKAGES: ${{ needs.changes.outputs.browser_packages }}
         run: |
           set -euo pipefail
-          has() { [[ -z "$BROWSER_PACKAGES" || " $BROWSER_PACKAGES " == *" $1 "* ]]; }
-          if has "@freecorps/ember-offline"; then
-            bun run --cwd packages/offline test
-          fi
-          if has "@freecorps/ember-dashboard"; then
-            bun run --cwd apps/dashboard test
-          fi
-          if has "@freecorps/ember-e2ee"; then
-            bun run --cwd packages/e2ee test:browser
-          fi
-          if has "@freecorps/ember-example-tanstack-start"; then
-            bun run --cwd examples/tanstack-start test
-          fi
+          suite() {
+            if [[ -z "$BROWSER_PACKAGES" || " $BROWSER_PACKAGES " == *" $1 "* ]]; then
+              node scripts/ci-passes.mjs locked "test_browser:$1" "${@:2}"
+            fi
+          }
+          suite @freecorps/ember-offline bun run --cwd packages/offline test
+          suite @freecorps/ember-dashboard bun run --cwd apps/dashboard test
+          suite @freecorps/ember-e2ee bun run --cwd packages/e2ee test:browser
+          suite @freecorps/ember-example-tanstack-start bun run --cwd examples/tanstack-start test
 
   # Every other workspace with a `test` script, discovered automatically and balanced across 2 shards.
   test_rest:

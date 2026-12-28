@@ -14,7 +14,7 @@
 // never used, and none is after a week. Any doubt runs the job.
 //
 // Pure Node ESM with zero dependencies, as ci-changes.mjs.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
 import path from "node:path";
@@ -195,6 +195,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (gates.length === 0 || gates.some((gate) => ![...units].some((unit) => unit.split(":")[0] === gate))) throw new Error(`not a job: ${gates.join(" ")}`);
     lock(units, packages);
     process.exit(0);
+  }
+  if (command === "locked") {
+    // node scripts/ci-passes.mjs locked <unit> <command...>: runs it with the right to read what runs that unit alone.
+    const [unit, program, ...args] = gates;
+    const all = { ...Object.fromEntries([...WHOLE, ...AUTH_MODELS, "test_browser", "test_rest"].map((gate) => [gate, true])), browser_packages: "", rest_packages: "" };
+    if (!program || !unitsOf(all, packages).includes(unit)) throw new Error(`not a unit and a command: ${gates.join(" ")}`);
+    const unlock = lock(new Set([unit]), packages);
+    let status;
+    try {
+      ({ status } = spawnSync(program, args, { stdio: "inherit" }));
+    } finally {
+      unlock();
+    }
+    process.exit(status ?? 1);
   }
   let plan = detectChanges(resolveCiFiles(), packages);
   let [keys, reused] = [{}, {}];
