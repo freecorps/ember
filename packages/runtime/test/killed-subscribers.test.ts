@@ -18,6 +18,12 @@ const instances = new Map<string, DurableObjectState>();
 const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 /** Every alarm turn of a shard: whether it ended. */
 const turns = new Map<string, boolean[]>();
+/** How often a user's subscriber ran, in a turn that may have been killed later. */
+const called = new Map<string, number>();
+/** Shards that die in a task after the subscribers' (`filesGc`), when this says so of the turn: whether it recorded a kill. */
+const taskDies = new Map<string, (recorded: boolean) => boolean>();
+/** How often a shard counted a kill. */
+const records = new Map<string, number>();
 /** Shards whose alarm is never told that it is a retry: something set it again after each kill. */
 const noRetries = new Set<string>();
 /** Shards where what failed is due again after 1 ms, which is before any next turn. */
@@ -25,6 +31,7 @@ const dueAtOnce = new Set<string>();
 
 function run(ctx: MutationCtx, user: string, label: string) {
   ctx.db.insert("runs" as never, { label, at: ctx.now } as never);
+  called.set(user, (called.get(user) ?? 0) + 1);
   if (!deadly.has(user)) return;
   died.set(user, (died.get(user) ?? 0) + 1);
   instances.get(idOf(user.split("|")[1]!))!.abort("test: the isolate died in a subscriber");
@@ -85,6 +92,21 @@ beforeAll(() => {
     const id = ctx.id.toString();
     instances.set(id, ctx);
     if ([...dueAtOnce].some((s) => idOf(s) === id)) (this as unknown as { backoff(attempts: number): number }).backoff = () => 1;
+    const shard = [...taskDies.keys()].find((s) => idOf(s) === id);
+    if (shard) {
+      const i = this as unknown as { recordSubscriberKill(): Promise<boolean>; filesGc(): Promise<number> };
+      const [record, gc] = [Shard.prototype["recordSubscriberKill" as never] as () => Promise<boolean>, Shard.prototype["filesGc" as never] as () => Promise<number>];
+      let recorded = false;
+      i.recordSubscriberKill = async () => {
+        recorded = await record.call(this);
+        if (recorded) records.set(shard, (records.get(shard) ?? 0) + 1);
+        return recorded;
+      };
+      i.filesGc = async () => {
+        if (taskDies.get(shard)!(recorded)) ctx.abort("test: the isolate died in a task");
+        return gc.call(this);
+      };
+    }
     const mine = turns.get(id) ?? [];
     turns.set(id, mine);
     const n = mine.push(false) - 1;
@@ -213,6 +235,33 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
     deadly.delete(k);
     deadly.delete(l);
     expect((await until(() => applied(shard), (all) => all.length === 3)).slice(1).sort()).toEqual(["k:1", "profile:l"]);
+  });
+
+  it("a task that dies after a subscriber that ran under a marker: its entry is not charged, nor run again", async () => {
+    const shard = "org:kill-task-after";
+    const [a, z] = [`a|${shard}`, `z|${shard}`];
+    let left = 1;
+    taskDies.set(shard, () => (called.get(z) ?? 0) > 0 && left-- > 0);
+    await deliver(shard, [event(1, a), event(2, z)], [], { aged: 10_000 });
+    await until(async () => turns.get(idOf(shard)) ?? [], (t) => left < 1 && t.at(-1) === true);
+    expect(await until(() => applied(shard), (l) => l.length === 2)).toEqual(["a:1", "z:1"]);
+    expect([called.get(a), called.get(z), records.get(shard)]).toEqual([1, 1, undefined]);
+    expect(await sev(shard, z)).toEqual({ last: 1, attempts: 0, error: null });
+  });
+
+  it("a task that dies in the turn that counts a kill: the kill is counted once, and stays counted", async () => {
+    const shard = "org:kill-record-dies";
+    const k = `k|${shard}`;
+    deadly.add(k);
+    let left = 1;
+    taskDies.set(shard, (recorded) => {
+      if (!recorded || left-- < 1) return false;
+      deadly.delete(k); // no other kill to count
+      return true;
+    });
+    await deliver(shard, [event(1, k)]);
+    expect(await until(() => applied(shard), (l) => l.length === 1)).toEqual(["k:1"]);
+    expect([died.get(k), records.get(shard)]).toEqual([2, 1]);
   });
 
   it("without the platform's word that a turn is a retry, an entry's own lateness is the sign", async () => {

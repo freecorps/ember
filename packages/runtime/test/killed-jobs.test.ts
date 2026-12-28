@@ -79,6 +79,8 @@ const killsLeft = new Map<string, number>();
 const spent = new Map<string, number>();
 const taskDies = new Map<string, (kind: JobTurn) => boolean>();
 const duringSync = new Map<string, () => Promise<void> | void>();
+/** Shards that die in the last task of an alarm turn, after the suspects, when this says so. */
+const lastTaskDies = new Map<string, () => boolean>();
 const badDue = new Set<string>();
 /** How often a due row was delivered, by a turn that may have been killed later. */
 const delivered = new Map<string, number>();
@@ -94,6 +96,11 @@ beforeAll(() => {
   Shard.prototype.alarm = async function (this: Shard, info?: AlarmInvocationInfo) {
     const name = (this as unknown as { shardName?: string }).shardName;
     const before = turnsOf(name ?? "").length;
+    const dies = lastTaskDies.get(name ?? "");
+    if (dies) {
+      const { pulls, ctx } = this as unknown as { pulls: { turn(): void }; ctx: DurableObjectState };
+      pulls.turn = () => void (dies() && ctx.abort("test: the isolate died in the turn's last task"));
+    }
     await realAlarm.call(this, noRetries.has(name ?? "") ? undefined : info);
     const mine = turnsOf((this as unknown as { shardName?: string }).shardName ?? "")[before];
     if (mine) mine.ended = true;
@@ -391,6 +398,17 @@ describe.concurrent("the count of a kill", { timeout: 90_000 }, () => {
     once(x, [2]);
     expect(timesCalled(s, 2)).toBe(1);
     expect(kinds(s)).not.toContain("record");
+  });
+
+  it("a task that dies after the suspects of a turn: none of them is charged, nor run again", async () => {
+    const s = "kill:after-suspects";
+    let left = 1;
+    lastTaskDies.set(s, () => timesCalled(s, 3) > 0 && left-- > 0);
+    await schedule(s, [["die", 1, { maxAttempts: 2 }], ["fine", 2], ["fine", 3]]);
+    const x = await until(s, "all over", over);
+    expect(left).toBeLessThanOrEqual(0);
+    once(x, [2, 3]);
+    expect([timesCalled(s, 2), timesCalled(s, 3)]).toEqual([1, 1]);
   });
 
   it("a suspect on a shard that is not registered yet waits for that, and runs then", async () => {

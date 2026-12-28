@@ -2,7 +2,7 @@
 // ids, the validation report, search after the import, files with their original storage ids (bytes in
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { defineSchema, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
@@ -364,6 +364,28 @@ describe("while an import is open (contracts.md \"Files\", \"While an import is 
     }
     expect(warned.filter((w) => w.includes("was not finished"))).toEqual([expect.stringContaining(`${shard}: an import that began 1970-01-01`)]);
     expect([await openImport(shard), await counts(shard), await there()]).toEqual([null, [2], true]);
+  });
+
+  it("the count kills the shard: that it began is durable before it runs, and the next alarm does not begin it again", async () => {
+    const shard = "global:import-open-kills";
+    const { there } = await opened(shard);
+    let begun = 0;
+    const dies = runInDurableObject(shardStub(shard), async (i, s) => {
+      s.storage.sql.exec("UPDATE _ember_meta SET value = ? WHERE key = 'import_open'", JSON.stringify({ since: 1, last: 1 }));
+      const { importer } = (i as unknown as { engine: { importer: { settle(o: object): unknown } } }).engine;
+      importer.settle = () => {
+        begun++;
+        s.abort("test: the isolate died in the count");
+        throw new Error("test: the isolate died in the count");
+      };
+      await (i as unknown as { alarm(): Promise<void> }).alarm();
+    });
+    await expect(dies).rejects.toThrow();
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await muchLater(shard);
+    error.mockRestore();
+    expect(begun).toBe(1);
+    expect([await openImport(shard), await counts(shard), await there()]).toEqual([{ since: 1, last: 1, tooLarge: true, settlesAt: null }, [0], true]);
   });
 
   it("the count did not end: the next alarm does not begin it again, says so once, and only `finish` ends the import", async () => {
