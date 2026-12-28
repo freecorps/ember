@@ -1460,8 +1460,12 @@ export class EmberClient {
       try {
         const named = this.storedIdentity !== null;
         this.rememberIdentity(null);
-        // Told also when the storage remembers nobody: what a token did not say whose it was goes there.
-        if (!named) this.storeIdentity(null);
+        // Told also when the storage remembers nobody: what a token did not say whose it was goes there, and what is on
+        // the screen of it.
+        if (!named) {
+          this.storeIdentity(null);
+          this.rereadLocal();
+        }
         this.keepUser(null);
       } finally {
         this.settingAuth = false;
@@ -1787,9 +1791,8 @@ export class EmberClient {
   private storeIdentity(id: LocalIdentity | null): void {
     const offline = this.offline;
     if (!offline?.setIdentity) return;
-    void Promise.resolve()
-      .then(() => offline.setIdentity!(id))
-      .catch(() => undefined);
+    // (Handed over now: what is read after this comes after it in the storage's queue.)
+    void (async () => offline.setIdentity!(id))().catch(() => undefined);
   }
 
   /** The source answered with a token that does not say who it is: nothing runs as the user stored before any more. */

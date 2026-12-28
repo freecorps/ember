@@ -734,6 +734,30 @@ describe("whose a value is, before the client knows it", () => {
     nothingOfHers(await next(null));
   });
 
+  it("a token that does not say who it is, no network: `setAuth(undefined)` takes what is on the screen from the device away", async () => {
+    const b = backend("memory");
+    cleanups.push(b.cleanup);
+    const make = () => b.make({ schema, queries: offlineQueries });
+    const before = make();
+    await before.applyPatch({ ...upd("list", [row(1, "carl's")]), ownerUnknown: true });
+    await before.applyPatch(upd("latest", [row(2, "public")], { args: { channel: "a", n: 5 }, identity: null }));
+    await before.close();
+    const c = client(new FakeEmberServer({ queries: {}, mutations: {} }), make(), null, false);
+    const [shown, publicly]: [string[], string[]] = [[], []];
+    c.subscribe(LIST, A, {}, (s) => shown.push(text(s)));
+    c.subscribe(unsafeRef("messages:latest"), { channel: "a", n: 5 }, {}, (s) => publicly.push(text(s)));
+    await vi.waitFor(() => expect(shown.at(-1)).toContain("carl's"));
+    const from = shown.length;
+    c.setAuth(undefined);
+    expect(shown.at(-1)).toBe("loading");
+    await sleep(5);
+    await c.flushStorage();
+    await sleep(5);
+    expect(shown.slice(from).filter((x) => x.includes("carl"))).toEqual([]);
+    expect(publicly.at(-1)).toContain("public");
+    await finish(c);
+  });
+
   it("one person in two orgs, and a query that let them in later in the second: its value is not taken for the first one's at the next start", async () => {
     const org = (name: string) => jwt("ana", { org: name });
     let open = false;
