@@ -643,7 +643,7 @@ function ranks(of: Set<number>): Map<number, number> | null {
   return sorted.every((v, i) => v === i + 1) ? null : new Map(sorted.map((v, i) => [v, i + 1]));
 }
 
-function model(o: ModelOptions, seed: Seed): Model<State> {
+export function lineageModel(o: ModelOptions, seed: Seed = {}): Model<State> {
   const ends = [...(o.final === false ? [] : [finisher(o, seed, true)]), ...(o.quiescent === false ? [] : [finisher(o, seed, false)])];
   return {
     initial: () => initial(o),
@@ -665,7 +665,7 @@ function model(o: ModelOptions, seed: Seed): Model<State> {
 }
 
 /** Breadth first over every reachable state; stops at the first violation (its path is the shortest). */
-export const explore = (o: ModelOptions, seed: Seed = {}, limit = 2_000_000): Result => check(model(o, seed), limit);
+export const explore = (o: ModelOptions, seed: Seed = {}, limit = 2_000_000): Result => check(lineageModel(o, seed), limit);
 
 /** Runs one trace by its steps' names (each must be enabled), then the end checks: what a hand-written counterexample does. */
-export const replay = (o: ModelOptions, seed: Seed, path: string[]): Violation[] => run(model(o, seed), path);
+export const replay = (o: ModelOptions, seed: Seed, path: string[]): Violation[] => run(lineageModel(o, seed), path);
