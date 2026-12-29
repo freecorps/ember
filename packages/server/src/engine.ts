@@ -92,6 +92,7 @@ import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated
 import { idMicros } from "./ids.ts";
 import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
 import { READ_SHARD, retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
+import { movedAgain } from "./fine.ts";
 import { ColdStore, type ColdLine, type GroupRow } from "./cold.ts";
 import { ColdRun, withinValue, type ColdReader } from "./cold-read.ts";
 import { checkPlace } from "./shard-key.ts";
@@ -2287,6 +2288,8 @@ class EngineImpl implements Engine {
       [PUT_BACK]: ({ table, doc: was }: ColdLine): boolean => {
         const t = this.table(table);
         const { storage } = t;
+        // (The schema may name another shard key since: the index keys leave out the one that this row has not.)
+        if (storage.own) checkPlace(table, {}, was, this.shardName(), undefined, storage.own);
         let doc = was;
         let at: number | undefined;
         if (storage.compact) {
@@ -2294,7 +2297,10 @@ class EngineImpl implements Engine {
           at = rowidOf(storage, was._creationTime);
           while (tx.exec(`SELECT 1 AS x FROM ${q(table)} WHERE "_rowid" = ?`, at).length) at++;
           const time = timeOf(storage, at);
-          if (time !== was._creationTime) doc = { ...was, _creationTime: time };
+          if (time !== was._creationTime) {
+            doc = { ...was, _creationTime: time };
+            movedAgain(this.driver, table, was._id, was._creationTime, time);
+          }
           if (rowidOfId(storage, was._id) !== at && !storage.legacy) throw new EmberError("DocumentExists", `${was._id} cannot come back: ${table} has no place for it any more`, { table, id: was._id });
         }
         const own: Array<[string, SqlValue]> = at === undefined ? [] : [["_rowid", at], ...(rowidOfId(storage, doc._id) === at ? [] : [["_legacy", 1] as [string, SqlValue]])];

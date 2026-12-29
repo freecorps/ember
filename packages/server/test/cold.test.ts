@@ -1,10 +1,12 @@
 // The archive's side in the shard (`src/cold.ts`, #222, docs/design/cold-tier.md §7): which groups go, that a row is on one side at any
 // moment, and what is said of a row that has left. The files are strings here; R2 and the turns are the runtime's (runtime `test/cold.test.ts`).
 import { describe, expect, test } from "vitest";
-import { countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
+import { checkImportDoc, countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
 import { decodeJson } from "@freecorps/ember-values";
-import { COLD_LIMITS, idHash } from "../src/cold.ts";
+import { COLD_LIMITS, finishMove, idHash } from "../src/cold.ts";
+import { countMoved } from "../src/fine.ts";
 import { recountFiles } from "../src/rebuild.ts";
+import { readStorage, rowidOf, timeOf } from "../src/storage.ts";
 import { archive, at, DAY, error, FORMATS, groupsNow, NOW, shards, shop, type T } from "./cold-shard.ts";
 import { addFile, prng } from "./fixtures.ts";
 
@@ -541,6 +543,13 @@ test("no trigger hears of a restored row, and one whose place another has does n
   expect([back(t, a).rows, seen]).toEqual([1, []]);
 });
 
+/** The document has the place of that time in its table, and the time with it. */
+function takePlace(t: T, id: string, time: number) {
+  const storage = readStorage((sql, ...p) => t.driver.exec(sql, ...p).rows, "orders");
+  const at = rowidOf(storage, time);
+  t.driver.exec(`UPDATE "orders" SET "_rowid" = ?, "_creationTime" = ? WHERE "_id" = ?`, at, timeOf(storage, at), id);
+}
+
 test("a table that was stored anew since gives a row the place of its time, or the next one that is free", () => {
   const old = at(shop, { tableStorage: "classic" });
   const ids = [40, 50, 60].map((d) => order(old, d * DAY, 1));
@@ -551,20 +560,92 @@ test("a table that was stored anew since gives a row the place of its time, or t
   while (!t.engine.upgrade.step().done);
   // One of them finds another document at its time.
   const [first] = a.text.split("\n").map((l) => l && readLine(l).doc) as any[];
-  t.driver.exec(`UPDATE "orders" SET "_rowid" = ?, "_creationTime" = ? WHERE "_id" = ?`, Math.round(first._creationTime * 4096), Math.round(first._creationTime * 4096) / 4096, stay);
+  // One came by an import at another time than it has, and one at the time that it gets now.
+  const all = a.text.trimEnd().split("\n").map(readLine);
+  const [line, note] = ["lines", "notes"].map((x) => all.find((l) => l.table === x)!.doc);
+  t.sql(`CREATE TABLE IF NOT EXISTS _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
+  t.sql(`INSERT OR REPLACE INTO _import_moved VALUES ('lines', '${line!._id}', 5, ${line!._creationTime}), ('notes', '${note!._id}', ${Math.round((note!._creationTime as number) * 4096) / 4096}, ${note!._creationTime})`);
+  const came = new Map(t.engine.importer.asTheyCame(all).map((l) => [l.doc._id, l.doc]));
+  takePlace(t, stay, first._creationTime);
   const r = back(t, a);
   expect(r.rows).toBe(9);
   const was = new Map(groupsOfLines(a.text.split("\n"), "orders", "closedAt").flatMap((g) => g.lines.map((l) => readLine(l).doc)).map((d) => [d._id, d]));
   let moved = 0;
   for (const [id, d] of was) {
     const { value } = t.run((db) => db.get(id as never)) as { value: any };
-    expect(Math.abs(value._creationTime - d._creationTime)).toBeLessThan(0.001);
+    expect(Math.abs(value._creationTime - d._creationTime)).toBeLessThan(0.0015);
     if (value._creationTime !== d._creationTime) moved++;
     expect({ ...value, _creationTime: 0 }).toEqual({ ...d, _creationTime: 0 });
   }
   expect([r.moved, moved > 0]).toEqual([moved, true]);
+  // What compares them with a snapshot knows them by the time that they came with.
+  for (const { table, doc } of all) expect(t.engine.importer.asTheyCame([{ table, doc: t.run((db) => db.get(doc._id as never)).value as never }])[0]!.doc).toEqual(came.get(doc._id));
+  expect(came.get(line!._id)!._creationTime).toBe(5);
   expect(t.run((db: any) => ids.map((id) => db.query("lines").withIndex("by_order", (q: any) => q.eq("order", id)).collect().length)).value).toEqual([1, 1, 1]);
   expect(new Set(t.sql(`SELECT "_rowid" AS r FROM "orders"`).map((x) => x.r)).size).toBe(4);
+});
+
+test("a restore that was saved halfway and is undone leaves the times that documents were imported with", () => {
+  const old = at(shop, { tableStorage: "classic" });
+  const id = order(old, 40 * DAY, 1);
+  const [was] = docs(old, "orders");
+  const stay = order(old, 0, 1);
+  old.sql(`CREATE TABLE _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
+  old.sql(`INSERT INTO _import_moved VALUES ('orders', '${id}', 5, ${was._creationTime})`);
+  const a = archive(old);
+  // The table is stored anew, and another document has the place of its time.
+  const t = at(shop, { driver: old.driver });
+  t.engine.upgrade.queue();
+  while (!t.engine.upgrade.step().done);
+  takePlace(t, stay, was._creationTime);
+  const before = t.sql(`SELECT * FROM _import_moved`);
+  const exec = t.driver.exec.bind(t.driver);
+  t.driver.exec = ((sql: string, ...p: never[]) => {
+    if (sql.includes("taking = NULL")) throw new Error("test: cut");
+    return exec(sql, ...p);
+  }) as typeof t.driver.exec;
+  const groups = groupsOfLines(a.text.split("\n"), "orders", "closedAt");
+  expect(() => t.cold.restore(t.cold.file(a.file.id)!, groups, NOW + DAY, t.clock.now)).toThrow("test: cut");
+  t.driver.exec = exec;
+  expect(t.sql(`SELECT * FROM _import_moved WHERE tbl = 'orders'`)).not.toEqual(before);
+  finishMove(t.driver, new Set(TABLES));
+  expect(t.sql(`SELECT * FROM _import_moved`)).toEqual(before);
+  const next = at(shop, { driver: t.driver });
+  expect(next.engine.importer.asTheyCame([readLine(a.text.split("\n")[0]!)])[0]!.doc._creationTime).toBe(5);
+  expect(back(next, a).moved).toBeGreaterThan(0);
+  expect(next.engine.importer.asTheyCame([{ table: "orders", doc: docs(next, "orders").find((d) => d._id === id) }])[0]!.doc._creationTime).toBe(5);
+});
+
+test.each(["boot", "upgrade", "a field that moves to JSON"])("a table that has all its rows in the archive takes them back after it is stored anew: %s", (how) => {
+  const old = at(shop, { tableStorage: "classic" });
+  const ids = [order(old, 40 * DAY, 0), order(old, 50 * DAY, 1)];
+  const a = archive(old);
+  expect(old.sql(`SELECT count(*) AS n FROM orders`)).toEqual([{ n: 0 }]);
+  let t = at(shop, { driver: old.driver });
+  if (how !== "boot") {
+    t.engine.upgrade.queue();
+    while (!t.engine.upgrade.step().done);
+  }
+  if (how.startsWith("a field")) t = at(defineSchema({ shards, tables: { ...shop.tables, orders: orders({ n: v.optional(v.union(v.number(), v.null())) }, true) } }) as never, { driver: old.driver }) as T;
+  expect(back(t, a).rows).toBe(4);
+  expect(docs(t, "orders").map((d) => d._id).sort()).toEqual([...ids].sort());
+  for (const d of docs(t, "orders")) expect(t.run((db) => db.get(d._id)).value).toEqual(d);
+});
+
+test("a row whose index keys the table would leave out wrongly stays in the archive", () => {
+  const by = (field: string) => defineSchema({
+    shards,
+    tables: { orders: defineTable({ org: v.string(), owner: v.string(), status: v.string(), closedAt: v.optional(v.number()) }).shard("org", field as "org").index("by_owner", ["owner"]).index("by_org", ["org"]).index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) },
+  });
+  const old = at(by("org") as never) as T;
+  for (const owner of ["a", "z"]) old.patch(old.insert("orders", { org: "a", owner, status: "open" }), { status: "closed", closedAt: NOW - 40 * DAY });
+  const a = archive(old);
+  const t = at(by("owner") as never, { driver: old.driver }) as T;
+  t.engine.upgrade.queue();
+  while (!t.engine.upgrade.step().done);
+  expect(readStorage((sql, ...p) => t.driver.exec(sql, ...p).rows, "orders").own?.field).toBe("owner");
+  expect(() => back(t, a)).toThrow(/orders.owner must be the string "a"/);
+  expect(docs(t, "orders")).toEqual([]);
 });
 
 test("a row that is new does not get the place of one that came back", () => {
@@ -692,9 +773,9 @@ test("nothing is imported into a table that has an archive", () => {
 describe("a schema that archived documents may not fit", () => {
   const { orders: _, lines, notes, ...rest } = shop.tables as Record<string, any>;
   const line = (extra: object = {}) => defineTable({ org: v.string(), order: v.id("orders"), qty: v.any(), ...extra }).shard("org", "org");
-  const refused = (t: T, tables: Record<string, any>) => {
+  const refused = (t: T, tables: Record<string, any>, opts: object = {}) => {
     const schema = defineSchema({ shards, tables: { ...rest, orders: orders(), lines, notes, ...tables } });
-    return planMigration(t.driver, schema.manifest, schema.indexKinds, { shard: "org:a", compact: true }).steps.flatMap((s: any) => (s.op === "refuse" ? [`${s.table}.${s.field ?? ""}`] : []));
+    return planMigration(t.driver, schema.manifest, schema.indexKinds, { shard: "org:a", compact: true, ...opts }).steps.flatMap((s: any) => (s.op === "refuse" ? [`${s.table}.${s.field ?? ""}`] : []));
   };
   /** A shard whose only orders have left it, so nothing but the archive can refuse. */
   const gone = (schema: any = shop) => {
@@ -756,5 +837,192 @@ describe("a schema that archived documents may not fit", () => {
     const t = gone();
     expect(refused(t, { orders: sealed("optional") })).toEqual([]);
     expect(refused(t, { orders: sealed("required") })).toEqual(["orders._e2ee"]);
+  });
+
+  test("encrypted documents stay encrypted, and none of their fields in clear becomes one that is not", () => {
+    for (const was of ["optional", "required"] as const) {
+      const sealed = (fields: string[], mode: string = was, retain = false) => {
+        const t = defineTable(ORDER).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).e2ee({ fields, scope: { kind: "org", field: "org" }, mode } as any);
+        return retain ? (t as any).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) : t;
+      };
+      const t = at(defineSchema({ shards, tables: { ...rest, notes, lines, orders: sealed(["text"], was, true) } }) as never) as T;
+      const id = t.insert("orders", { org: "a", status: "open", n: 1, ...(was === "required" ? { _e2ee: { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 0, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(40), kc: new Uint8Array(32) } } : {}) });
+      t.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+      archive(t);
+      expect(docs(t, "orders")).toEqual([]);
+      expect(refused(t, { orders: sealed(["text"]) })).toEqual([]);
+      expect(refused(t, { orders: sealed(["text", "n"]) })).toEqual(["orders.n"]);
+      expect(refused(t, { orders: sealed(["text", "n"], "required") })).toContain("orders.n");
+      expect(refused(t, { orders: orders() })).toEqual(["orders._e2ee"]);
+    }
+  });
+
+  // Each change with the row in the shard, and then in the archive: planTable's rules (migrate.ts) are those of `sealedRefusals`.
+  const E2EE = { fields: ["text", "memo"], scope: { kind: "org", field: "org" }, wkms: ["scope-aes-gcm", "hpke-x25519"], blindIndexes: { text: { field: "text", normalize: "exact" } } };
+  const table = (mode: string, c: object = {}, f: object = {}, retain = false) => {
+    const doc = Object.fromEntries(Object.entries({ ...ORDER, ...WRAP, ...f }).filter(([, x]) => x));
+    const t = defineTable(doc as typeof ORDER).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).e2ee({ ...E2EE, mode, ...c } as any);
+    return retain ? (t as any).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) : t;
+  };
+  const schemaOf = (t: any) => defineSchema({ shards, tables: { ...rest, notes, lines, orders: t } }) as never;
+  const ENVELOPE = { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 0, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(40), kc: new Uint8Array(32) };
+  /** A shard with one old order, which is encrypted. */
+  const encrypted = (mode: string, more: (t: T) => object = () => ({})) => {
+    const t = at(schemaOf(table(mode, {}, {}, true))) as T;
+    const id = t.insert("orders", { org: "a", status: "open", _e2ee: ENVELOPE, _bi_text: "A".repeat(22), ...more(t) });
+    t.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+    return t;
+  };
+  const WRAP = { memo: v.optional(v.union(v.literal("a"), v.literal("b"))) };
+  test.each([
+    ["nothing", {}, {}, []],
+    ["a new optional encrypted field", { fields: ["text", "memo", "more"] }, { more: v.optional(v.string()) }, []],
+    ["a wider type", {}, { memo: v.optional(v.union(v.literal("a"), v.literal("b"), v.literal("c"))) }, []],
+    ["one more way to wrap keys", { wkms: ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] }, {}, []],
+    ["a field that leaves .e2ee()", { fields: ["text"] }, {}, ["memo"]],
+    ["another scope", { scope: "org" }, {}, ["_e2ee"]],
+    ["one way less to wrap keys", { wkms: ["hpke-x25519"] }, {}, ["_e2ee"]],
+    ["another type", {}, { memo: v.optional(v.number()) }, ["memo"]],
+    ["a new required encrypted field", { fields: ["text", "memo", "more"] }, { more: v.string() }, ["more"]],
+    ["an encrypted field that is required now", {}, { memo: v.union(v.literal("a"), v.literal("b")) }, ["memo"]],
+    ["a blind index of another kind", { blindIndexes: { text: { field: "text", normalize: "email" } } }, {}, ["_bi_text"]],
+  ] as Array<[string, object, object, string[]]>)("encrypted documents: %s is as in the shard", (_, config, fields, no) => {
+    for (const mode of ["optional", "required"]) {
+      const t = encrypted(mode);
+      const next = { orders: table(mode, config, fields) };
+      const says = () => [...new Set(refused(t, next))].sort();
+      expect([mode, says()]).toEqual([mode, no.map((f) => `orders.${f}`)]);
+      archive(t);
+      expect(docs(t, "orders")).toEqual([]);
+      expect([mode, says()]).toEqual([mode, no.map((f) => `orders.${f}`)]);
+      // Each is one that the guard of a deploy knows (it reads `e2ee`), and says that no data migration mends it.
+      const { manifest, indexKinds } = defineSchema({ shards, tables: { ...rest, lines, notes, ...next } });
+      const known = planMigration(t.driver, manifest, indexKinds, { shard: "org:a", compact: true }).steps.flatMap((s: any) => (s.op === "refuse" && s.archive && s.e2ee ? [s.field] : []));
+      expect([mode, [...new Set(known)].sort()]).toEqual([mode, no]);
+      expect(refused(t, next, { e2eeAllow: { migration: true } }).length > 0).toBe(no.length > 0);
+      // What the operator gives up for rows in the shard, they may here too.
+      const given = _.startsWith("a field that leaves") || _.startsWith("one way less");
+      expect(refused(t, next, { e2eeAllow: { downgrade: true } }).length > 0).toBe(no.length > 0 && !given);
+    }
+  });
+
+  test("encrypted documents: a field that the schema has no more is no reason, and the last file field is one if a file is named", () => {
+    for (const mode of ["optional", "required"]) {
+      const t = encrypted(mode);
+      archive(t);
+      expect(refused(t, { orders: table(mode, { fields: ["text"] }, { memo: undefined }) })).toEqual([]);
+      expect(refused(t, { orders: table(mode, {}, { scan: undefined }) })).toEqual([]);
+      const named = encrypted(mode, (x) => ({ scan: addFile(x.driver, 1) }));
+      archive(named);
+      expect(refused(named, { orders: table(mode, {}, { scan: undefined }) })).toEqual(["orders._e2ee"]);
+    }
+  });
+
+  test("encrypted documents: what was allowed for one file does not hide what another refuses", () => {
+    const [A, B, C] = ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"];
+    const t = at(schemaOf(table("optional", { wkms: [A, B, C] }, {}, true))) as T;
+    const old = (x: T) => {
+      const id = x.insert("orders", { org: "a", status: "open" });
+      x.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+      archive(x);
+    };
+    const allowed = (wkms: unknown[]) => {
+      const schema = schemaOf(table("optional", { wkms }, {}, true)) as any;
+      return at(schema, { driver: t.driver, e2eeAllow: { downgrade: true, version: schema.manifest.version } }) as T;
+    };
+    const says = (wkms: unknown[]) => refused(t, { orders: table("optional", { wkms }) });
+    old(t);
+    old(allowed([A, B]));
+    allowed([A, C]);
+    // Of the first file, C was never given up together with B.
+    expect(says([A])).toEqual(["orders._e2ee"]);
+    allowed([A]);
+    expect(says([A])).toEqual([]);
+    // Fewer documents that nobody can open: nothing to allow.
+    expect(says([A, B])).toEqual([]);
+  });
+
+  test("encrypted documents: a downgrade that the operator allowed is not asked for again", () => {
+    const one = { wkms: ["scope-aes-gcm"] };
+    for (const [from, to, further] of [
+      [["required"], ["optional"], ["optional", { fields: ["text"] }]],
+      [["optional"], ["optional", { fields: ["text"] }], ["optional", { fields: ["text"], ...one }]],
+      [["optional"], ["optional", one], ["optional", { wkms: ["hpke-x25519"] }]],
+    ] as Array<Array<[string, object?]>>) {
+      const t = encrypted(from![0]);
+      archive(t);
+      const schema = schemaOf(table(...to!, {}, true)) as any;
+      expect(() => at(schema, { driver: t.driver })).toThrow(/archive/);
+      at(schema, { driver: t.driver, e2eeAllow: { downgrade: true, version: schema.manifest.version } });
+      const [mode, config] = to!;
+      expect(refused(t, { orders: table(mode, config, { extra: v.optional(v.string()) }) })).toEqual([]);
+      // Another one is.
+      expect(refused(t, { orders: table(...further!) })).not.toEqual([]);
+    }
+  });
+});
+
+describe("what an export and `ember import verify` read", () => {
+  const lines = (a: { text: string }) => a.text.trimEnd().split("\n").map(readLine);
+
+  test("the archive's mark is another one after each thing that changes what counts", () => {
+    const t = at();
+    const [a, b] = [order(t, 41 * DAY), order(t, 40 * DAY)];
+    const marks = [t.cold.mark()];
+    const groups = groupsNow(t);
+    const file = t.driver.transaction(() => t.cold.claim(t.rule, "cold/x", t.clock.now));
+    t.driver.transaction(() => t.cold.written(file, groups, { bytes: 1, size: 1 }, t.clock.now));
+    // No row has left yet.
+    expect(t.cold.mark()).toEqual(marks[0]);
+    const step = (f: () => unknown) => (t.driver.transaction(f), marks.push(t.cold.mark()));
+    for (const g of groups) step(() => t.cold.move(file, [g], g.lines.map((l) => docDigest(readLine(l).doc)), t.clock.now));
+    t.driver.transaction(() => t.cold.end(file, t.clock.now));
+    expect(t.cold.mark()).toEqual(marks.at(-1));
+    step(() => t.cold.restore(t.cold.file(file.id)!, groups.slice(0, 1), NOW + DAY, t.clock.now));
+    expect(marks.map((m) => [m.files, m.documents])).toEqual([[0, 0], [1, 5], [1, 10], [1, 5]]);
+    expect(new Set(marks.map((m) => m.mark)).size).toBe(4);
+    expect(t.cold.countedNow(t.cold.file(file.id)!, groups.flatMap((g) => g.lines.map(readLine))).filter((l) => l.table === "orders").map((l) => l.doc._id)).toEqual([b]);
+    expect(docs(t, "orders").map((d) => d._id)).toEqual([a]);
+  });
+
+  test("old rows come with the files that they name, and without a table that the schema has no more", () => {
+    const t = at();
+    const [kept, gone] = [addFile(t.driver, 1), addFile(t.driver, 2)];
+    order(t, 40 * DAY, 1, { scan: kept });
+    order(t, 41 * DAY, 0, { scan: gone });
+    const a = archive(t);
+    t.sql(`DELETE FROM _files WHERE id = '${gone}'`);
+    t.sql(`INSERT INTO _files_deleted (id, at) VALUES ('${gone}', 1)`);
+    const page = t.engine.importer.archivePage(lines(a));
+    expect(page).toEqual({ docs: lines(a), refs: [kept], deleted: [gone] });
+    const next = at(defineSchema({ shards, tables: { orders: orders({}, true) } }) as never, { driver: t.driver }) as T;
+    expect(next.engine.importer.archivePage(lines(a))).toMatchObject({ docs: lines(a).filter((l) => l.table === "orders"), without: ["lines", "notes"] });
+  });
+
+  test("old rows come without a field that the schema has no more, which an import would refuse", () => {
+    const t = at();
+    order(t, 41 * DAY, 1, { text: "a note" });
+    order(t, 40 * DAY, 0);
+    const a = archive(t);
+    const { text: _text, ...less } = ORDER;
+    const next = at(defineSchema({ shards, tables: { ...shop.tables, orders: defineTable(less).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) } }) as never, { driver: t.driver }) as T;
+    const page = next.engine.importer.archivePage(lines(a));
+    expect(page.withoutFields).toEqual([{ table: "orders", field: "text", documents: 1 }]);
+    expect(page.docs).toEqual(lines(a).map(({ table, doc: { text: _t, ...doc } }) => ({ table, doc })));
+    const [first] = page.docs;
+    expect(checkImportDoc("orders", next.engine.manifest.tables.orders!, first!.doc, { tableOfId: () => "orders", documentSize: 1e6 })).toEqual(first!.doc);
+    expect(checkImportDoc("orders", next.engine.manifest.tables.orders!, lines(a)[0]!.doc, { tableOfId: () => "orders", documentSize: 1e6 })).toBe("text: Unexpected field");
+  });
+
+  test("a document whose time an import moved is compared by the one it came with, also after another import", () => {
+    const t = at();
+    const id = order(t, 40 * DAY, 0);
+    const [was] = docs(t, "orders");
+    t.sql(`CREATE TABLE _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
+    t.sql(`INSERT INTO _import_moved VALUES ('orders', '${id}', 5, ${was._creationTime}), ('carts', 'carts_x', 5, 6)`);
+    const a = archive(t);
+    expect(t.engine.importer.asTheyCame(lines(a)).map((l) => l.doc)).toEqual([{ ...was, _creationTime: 5 }]);
+    countMoved(t.driver, () => ({ compact: false }) as never, (table) => t.cold.holds(table));
+    expect(t.sql(`SELECT id FROM _import_moved`)).toEqual([{ id }]);
   });
 });

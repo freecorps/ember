@@ -43,6 +43,10 @@ export type EmberErrorCode =
   | "BlobBacklogFull"
   /** Export or import of a shard with `v.blob()` fields by a caller that does not say it knows them (an older CLI). */
   | "BlobsNotUnderstood"
+  /** Export of a shard that has old rows in R2 (`.retain()`) by a caller that does not say it knows of them (an older CLI). */
+  | "ArchiveNotUnderstood"
+  /** The old rows of the shard in R2 are not what they were at the page before: what reads all of it begins again. */
+  | "ArchiveChanged"
   /** `ctx.tokens` without `EMBER_TOKEN_SECRET`, or with one shorter than 32 bytes (#248). */
   | "TokenSecretMissing"
   /** `ctx.directory` in a public action, also when a cron or the scheduler runs it (#248). */

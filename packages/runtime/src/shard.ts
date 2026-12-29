@@ -149,7 +149,7 @@ import {
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { Backoff, BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
-import { COLD_ACCEPTED, ColdMover, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer } from "./cold.ts";
+import { COLD_ACCEPTED, ColdMover, hashOfLines, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer, type ImportColdAnswer } from "./cold.ts";
 import { COLD_FILES, ColdFiles } from "./cold-read.ts";
 import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
@@ -167,7 +167,7 @@ import { type ProjectionInspection, ProjectionSender } from "./projection-sender
 import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures, sweepFailed } from "./pull-failures.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, ColdMiss, retainRules, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, ColdMiss, retainRules, type ColdMark, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -11040,18 +11040,43 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** `importHash` of several tables, for `limit` documents in all. */
-  async importHashes(shard: string, tables: string[], after: string | null, limit: number, o?: { pull?: boolean }): Promise<FileResult<ImportHashesPage & { checked?: boolean }>> {
+  async importHashes(shard: string, tables: string[], after: string | null, limit: number, o?: { pull?: boolean; cold?: string }): Promise<FileResult<ImportHashesPage & { checked?: boolean; cold?: ColdMark }>> {
     this.setShardName(shard);
     const checked = o?.pull && !this.refused ? await this.puller?.checkNow() : undefined;
-    return this.importOp(shard, false, () => ({ ...this.engine.importer.hashes(tables, after, limit), ...(checked === undefined ? {} : { checked }) }));
+    return this.importOp(shard, false, () => ({ ...this.engine.importer.hashes(tables, after, limit), ...this.readsArchive(o?.cold), ...(checked === undefined ? {} : { checked }) }));
   }
 
-  async importMeta(shard: string, o?: { blobs?: boolean }): Promise<FileResult<ImportMeta>> {
-    return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.describe()));
+  /** `cold`: the caller reads the archive too (`ColdMover.reading`); null: it does not say so, and is refused where it would leave rows out. */
+  private readsArchive(cold: string | null | undefined, left?: () => boolean): { cold?: ColdMark } {
+    if (cold === null && left?.()) throw new EmberError("ArchiveNotUnderstood", `${this.shardName} has old rows in R2 (.retain()), which this version of the ember CLI would leave out: update the CLI (@freecorps/ember-cli) and repeat`);
+    const mark = cold ? this.cold.reading(cold) : null;
+    return mark ? { cold: mark } : {};
   }
 
-  async importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[] }): Promise<FileResult<ImportExportPage>> {
-    return this.importOp(shard, false, () => (this.blobsUnknown(o), this.engine.importer.page(table, after, limit, o?.ids)));
+  async importMeta(shard: string, o?: { blobs?: boolean; cold?: string | null }): Promise<FileResult<ImportMeta>> {
+    return this.importOp(shard, false, () => {
+      this.blobsUnknown(o);
+      const cold = this.readsArchive(o?.cold, () => this.engine.cold.readable().length > 0);
+      return { ...this.engine.importer.describe(), ...cold };
+    });
+  }
+
+  async importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[]; cold?: string | null }): Promise<FileResult<ImportExportPage>> {
+    return this.importOp(shard, false, () => {
+      this.blobsUnknown(o);
+      this.readsArchive(o?.cold, () => this.engine.cold.holds(table));
+      return this.engine.importer.page(table, after, limit, o?.ids);
+    });
+  }
+
+  /** Old rows from R2, for who reads the whole shard. `hash`: only their `DocSetHash`, by table. */
+  async importCold(shard: string, o: { cold: string; after: number; hash: boolean }): Promise<FileResult<ImportColdAnswer>> {
+    return this.coldOp(shard, async () => {
+      const now = this.cold.reading(o.cold);
+      const { rows, lost, next } = now ? await this.cold.page(now.mark, o.after) : { rows: [], lost: [], next: null };
+      if (!o.hash) return { ...this.engine.importer.archivePage(rows), lost, next };
+      return { tables: await hashOfLines(this.engine.importer.asTheyCame(rows)), lost, next };
+    });
   }
 
   /**
@@ -11375,6 +11400,7 @@ export const SHARD_ENTRY_POINTS = [
   "importHashes",
   "importMeta",
   "importExport",
+  "importCold",
   "preflight",
   "sqlQuery",
   "fileUploadTarget",

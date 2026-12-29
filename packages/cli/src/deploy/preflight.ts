@@ -9,7 +9,7 @@ import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 import { directFetch } from "../direct-fetch.ts";
 
-export type PreflightStep = { op: string; table: string; field?: string; index?: string; kind?: string; staged?: boolean; reason?: string; e2ee?: string };
+export type PreflightStep = { op: string; table: string; field?: string; index?: string; kind?: string; staged?: boolean; reason?: string; e2ee?: string; archive?: boolean };
 
 export type PreflightResult =
   | {
@@ -285,7 +285,7 @@ export function formatOutcome(x: PreflightOutcome): string[] {
   const from = r.fromVersion?.slice(0, 12) ?? "none";
   if (r.status === "refused") {
     out.push(`  ✗ ${x.shard}: would REFUSE schema ${from} → ${r.toVersion.slice(0, 12)}${now}`);
-    for (const s of r.steps.filter((s) => s.op === "refuse")) out.push(`      ${s.table}${s.field ? `.${s.field}` : ""}: ${s.reason}${s.e2ee ? `  [${e2eeHint(s.e2ee)}]` : ""}`);
+    for (const s of r.steps.filter((s) => s.op === "refuse")) out.push(`      ${s.table}${s.field ? `.${s.field}` : ""}: ${s.reason}${s.e2ee ? `  [${e2eeHint(s.e2ee, s.archive)}]` : ""}`);
     return out;
   }
   if (!r.changed) out.push(`  ✓ ${x.shard}: schema unchanged (${from})${now}`);
@@ -352,8 +352,13 @@ export type E2eeAllowFlags = { migration?: boolean; downgrade?: boolean };
 export const ALLOW_E2EE_MIGRATION_FLAG = "--allow-e2ee-migration";
 export const ALLOW_E2EE_DOWNGRADE_FLAG = "--allow-e2ee-downgrade";
 
-/** What relaxes (or resolves) a `.e2ee()` refusal of the planner (`E2EE_RELAXED_BY` of @freecorps/ember-server). */
-export function e2eeHint(kind: string): string {
+/** What relaxes (or resolves) a `.e2ee()` refusal of the planner (`E2EE_RELAXED_BY` of @freecorps/ember-server). `archive`: over old rows in R2. */
+export function e2eeHint(kind: string, archive = false): string {
+  if (archive) {
+    const back = "bring the old rows back first (ember cold restore; ember e2ee migrate does not reach R2), migrate, then deploy";
+    if (kind === "downgrade" || kind === "wkm") return `keep it as it is, or ${back}, or ${ALLOW_E2EE_DOWNGRADE_FLAG}`;
+    return `no flag: ${back}, or keep it as it is`;
+  }
   switch (kind) {
     case "downgrade":
       return `${ALLOW_E2EE_DOWNGRADE_FLAG} (the documents' encrypted fields go to clear as they are written), or keep the table as it is`;
@@ -377,27 +382,27 @@ export function e2eeHint(kind: string): string {
 }
 
 /** One `.e2ee()` refusal of one shard. */
-export type E2eeRefusalLine = { shard: string; table: string; field?: string; e2ee: string; reason: string };
+export type E2eeRefusalLine = { shard: string; table: string; field?: string; e2ee: string; archive?: true; reason: string };
 
 /** The `.e2ee()` refusals in a preflight's outcomes (every other refusal is the normal planner's). */
 export function e2eeRefusals(outcomes: readonly PreflightOutcome[]): E2eeRefusalLine[] {
   const out: E2eeRefusalLine[] = [];
   for (const x of outcomes) {
     if (x.state !== "refused" || x.answer.result.status !== "refused") continue;
-    for (const s of x.answer.result.steps) if (s.op === "refuse" && s.e2ee) out.push({ shard: x.shard, table: s.table, ...(s.field ? { field: s.field } : {}), e2ee: s.e2ee, reason: s.reason ?? "" });
+    for (const s of x.answer.result.steps) if (s.op === "refuse" && s.e2ee) out.push({ shard: x.shard, table: s.table, ...(s.field ? { field: s.field } : {}), e2ee: s.e2ee, ...(s.archive ? { archive: true as const } : {}), reason: s.reason ?? "" });
   }
   return out;
 }
 
 function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: string): string[] {
   const shards = new Set(refusals.map((r) => r.shard)).size;
-  const kinds = new Set(refusals.map((r) => r.e2ee));
+  const kinds = new Set(refusals.filter((r) => !r.archive || r.e2ee === "downgrade" || r.e2ee === "wkm").map((r) => r.e2ee));
   const flags = [kinds.has("downgrade") || kinds.has("wkm") ? ALLOW_E2EE_DOWNGRADE_FLAG : "", [...kinds].some((k) => k === "field" || k === "blindIndex") ? ALLOW_E2EE_MIGRATION_FLAG : ""].filter(Boolean);
   // No flag relaxes these (`E2EE_RELAXED_BY`): the deploy waits for a data migration (or a schema change).
-  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files" || k === "bodies");
+  const blocked = refusals.some((r) => r.archive && r.e2ee !== "downgrade" && r.e2ee !== "wkm") || [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files" || k === "bodies");
   return [
     `e2ee: the schema would be refused by ${shards} shard(s) over their encrypted (or still clear) documents:`,
-    ...refusals.map((r) => `  ${r.shard}  ${r.table}${r.field ? `.${r.field}` : ""}: ${r.reason}  [${e2eeHint(r.e2ee)}]`),
+    ...refusals.map((r) => `  ${r.shard}  ${r.table}${r.field ? `.${r.field}` : ""}: ${r.reason}  [${e2eeHint(r.e2ee, r.archive)}]`),
     `  ${nothing}.${flags.length && !blocked ? ` To deploy it anyway: ember deploy --env ${env} ${flags.join(" ")}` : ""}`,
   ];
 }

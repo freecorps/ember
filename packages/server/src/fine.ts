@@ -47,8 +47,26 @@ export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyM
   for (const [id, { time, at }] of moved) driver.exec(`INSERT OR REPLACE INTO "${MOVED_TABLE}" ("tbl", "id", "time", "at") VALUES (?, ?, ?, ?)`, table, id, time, at);
 }
 
-/** How many documents of the shard are remembered. An entry of one that the app deleted since goes. `storage`: of a table, or undefined when the schema has none of that name. */
-export function countMoved(driver: SqlDriver, storage: (table: string) => TableStorage | undefined): number {
+/** One that comes back from the archive (`was`: the time that it had there) to another place, `at`. The time it came with stays the first one. */
+export function movedAgain(driver: SqlDriver, table: string, id: string, was: number, at: number): void {
+  const time = movedTimes(driver, table, new Map([[id, was]])).get(id) ?? was;
+  if (time === at) forgetMoved(driver, table, [id]);
+  else rememberMoved(driver, table, new Map([[id, { time, at }]]));
+}
+
+type Moved = [id: string, time: number, at: number];
+/** What is remembered of these documents, for `putMoved` to put back. */
+export function movedOf(driver: SqlDriver, table: string, ids: readonly string[]): Moved[] {
+  if (!hasMoved(driver)) return [];
+  return [...idChunks(ids)].flatMap((chunk) => rows(driver, `SELECT "id", "time", "at" FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND "id" IN (SELECT value FROM json_each(?))`, table, chunk).map((r): Moved => [String(r.id), Number(r.time), Number(r.at)]));
+}
+export function putMoved(driver: SqlDriver, table: string, ids: readonly string[], was: readonly Moved[]): void {
+  forgetMoved(driver, table, ids);
+  rememberMoved(driver, table, new Map(was.map(([id, time, at]) => [id, { time, at }])));
+}
+
+/** How many documents of the shard are remembered. An entry of one that the app deleted since goes, but not of a table that has rows in the archive (`archived`): it may be one of those. `storage`: of a table, or undefined when the schema has none of that name. */
+export function countMoved(driver: SqlDriver, storage: (table: string) => TableStorage | undefined, archived: (table: string) => boolean = () => false): number {
   if (!hasMoved(driver)) return 0;
   const m = `"${MOVED_TABLE}"`;
   let n = 0;
@@ -56,7 +74,7 @@ export function countMoved(driver: SqlDriver, storage: (table: string) => TableS
     const s = storage(name);
     if (!s) continue;
     const place = s.compact ? `d."_rowid" = ${rowidSql(s, `${m}."at"`)} AND d."_id" = ${m}."id"` : `d."_id" = ${m}."id" AND d."_creationTime" = ${m}."at"`;
-    driver.exec(`DELETE FROM ${m} WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d WHERE ${place})`, name);
+    if (!archived(name)) driver.exec(`DELETE FROM ${m} WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d WHERE ${place})`, name);
     n += Number(rows(driver, `SELECT count(*) AS n FROM ${m} WHERE "tbl" = ?`, name)[0]!.n);
   }
   return n;

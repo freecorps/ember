@@ -528,6 +528,114 @@ describe("operators", () => {
     expect([value.tables, value.waitsFor, Math.round((value.next - Date.now()) / DAY)]).toEqual([[], "an import", 7]);
   });
 
+  describe("what reads the whole shard", () => {
+    const mark = async (shard: string) => (await admin("GET", `import/meta?shard=${shard}&blobs=1&cold=1`)).value.cold;
+    const page = (shard: string, q: string) => admin("GET", `import/cold?shard=${shard}&${q}`);
+
+    it("gets the old rows from their files, a few at a time, and none leaves meanwhile", async () => {
+      const { shard, before, orders } = await archived();
+      const cold = await mark(shard);
+      expect(cold).toEqual({ mark: expect.any(String), files: 2, documents: 20 });
+      COLD_MOVER.pageBytes = 1;
+      const pages: any[] = [];
+      try {
+        for (let after: number | null = 0; after !== null; after = pages.at(-1).next) pages.push((await page(shard, `cold=${cold.mark}&after=${after}`)).value);
+      } finally {
+        COLD_MOVER.pageBytes = was.pageBytes;
+      }
+      expect(pages.map((p) => [p.docs.length, p.lost, p.next])).toEqual([[10, [], 1], [10, [], null]]);
+      const all = (await page(shard, `cold=${cold.mark}`)).value;
+      expect(all).toEqual({ docs: pages.flatMap((p) => p.docs), refs: [], lost: [], next: null });
+      const hot = (await Promise.all(["orders", "lines"].map((t) => admin("GET", `import/export?shard=${shard}&table=${t}&blobs=1&cold=${cold.mark}`)))).flatMap((r) => r.value.docs);
+      expect([hot.length, hashOf([...hot, ...all.docs.map((x: any) => x.doc)])]).toEqual([5, before.hash]);
+      expect((await page(shard, `cold=${cold.mark}&hash=1`)).value).toEqual({ tables: ["orders", "lines"].map((table) => ({ table, ...hashOf(all.docs.filter((x: any) => x.table === table).map((x: any) => x.doc)) })), lost: [], next: null });
+      // One that an import moved is compared by the time it came with.
+      const [moved1] = all.docs;
+      await inside(shard, (_i, s) => {
+        s.storage.sql.exec("CREATE TABLE _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID");
+        s.storage.sql.exec("INSERT INTO _import_moved VALUES (?, ?, 5, ?)", moved1.table, moved1.doc._id, moved1.doc._creationTime);
+      });
+      const came = all.docs.filter((x: any) => x.table === moved1.table).map((x: any) => (x === moved1 ? { ...x.doc, _creationTime: 5 } : x.doc));
+      expect((await page(shard, `cold=${cold.mark}&hash=1`)).value.tables).toContainEqual({ table: moved1.table, ...hashOf(came) });
+      // Another order gets old: it waits for the reader, who asks again and again.
+      await seed(shard, { days: [44], lines: 1 });
+      const status = async () => (await admin("GET", `cold?shard=${shard}`)).value;
+      expect(await status()).toMatchObject({ waitsFor: "an export" });
+      expect(Math.min(...(await inside(shard, (i) => i.cold.nextAt(Date.now())))) - Date.now()).toBeGreaterThan(0.99 * COLD_MOVER.readerMs);
+      const now = Date.now;
+      const ahead = (ms: number) => vi.spyOn(Date, "now").mockImplementation(() => now.call(Date) + ms);
+      // Whenever a page comes, the next one has as long.
+      ahead(0.49 * COLD_MOVER.readerMs);
+      expect(await mark(shard)).toEqual(cold);
+      expect(Math.min(...(await inside(shard, (i) => i.cold.nextAt(Date.now())))) - Date.now()).toBeGreaterThan(0.99 * COLD_MOVER.readerMs);
+      ahead(0.8 * COLD_MOVER.readerMs);
+      expect(await mark(shard)).toEqual(cold);
+      ahead(1.6 * COLD_MOVER.readerMs);
+      await moved(shard);
+      expect((await status()).tables).toMatchObject([{ documents: 20 }]);
+      // Whoever comes too late begins again, in every endpoint, and does not get less.
+      ahead(2.4 * COLD_MOVER.readerMs);
+      await moved(shard);
+      expect((await status()).tables).toMatchObject([{ documents: 22 }]);
+      const late = await Promise.all([page(shard, `cold=${cold.mark}`), ...["export?table=orders", "hash?tables=orders", "meta?"].map((q) => admin("GET", `import/${q}&shard=${shard}&blobs=1&cold=${cold.mark}`))]);
+      expect(late).toMatchObject(late.map(() => ({ status: 409, error: { code: "ArchiveChanged" } })));
+      expect(await mark(shard)).toMatchObject({ documents: 22 });
+      expect(orders.length).toBe(5);
+    });
+
+    it("stops a mover that is at work: the open file stays as it is", async () => {
+      const shard = fresh();
+      await seed(shard, { days: [40, 41], lines: 9 });
+      const before = await everything(shard);
+      await oneTurn(shard, { n: 0 });
+      // It has just asked R2 for the open file.
+      let cold: any;
+      await bucket(shard, { get: async (k) => ((cold ??= await mark(shard)), real.get(k)) });
+      await inside(shard, (i) => (i.cold.retry.until = i.cold.wait.until = 0));
+      await runAlarm(shardStub(shard));
+      await expect.poll(() => inside(shard, (i) => cold !== undefined && !i.cold.running), { timeout: 10_000 }).toBe(true);
+      expect(await filesOf(shard)).toMatchObject([{ state: "moving", rows: 20, upto: 10 }]);
+      expect(cold).toMatchObject({ files: 1, documents: 10 });
+      const { docs } = (await page(shard, `cold=${cold.mark}`)).value;
+      expect(hashOf([...((await call("query", shard, "all", {})) as any[]), ...docs.map((x: any) => x.doc)])).toEqual(before.hash);
+    });
+
+    it("hears of a row that comes back while its file is read, and of a file that R2 has lost", async () => {
+      const { shard, orders } = await archived();
+      const cold = await mark(shard);
+      // (The restore reads R2 too.)
+      let asked = false;
+      await bucket(shard, { get: async (k) => {
+        if (!asked) {
+          asked = true;
+          await admin("POST", "cold/restore", { shard, id: orders[0], holdMs: DAY });
+        }
+        return real.get(k);
+      } });
+      expect(await page(shard, `cold=${cold.mark}`)).toMatchObject({ status: 409, error: { code: "ArchiveChanged" } });
+      const now = await mark(shard);
+      expect(now).toMatchObject({ files: 2, documents: 15 });
+      const [a, b] = await filesOf(shard);
+      await real.delete(b!.key);
+      const { value } = await page(shard, `cold=${now.mark}`);
+      expect([value.docs.length, value.docs.some((x: any) => x.doc._id === orders[0]), value.lost, value.next]).toEqual([5, false, [{ file: 2, key: b!.key, table: "orders", documents: 10, problem: "R2 does not have it" }], null]);
+      expect(a!.back).toBe(5);
+    });
+
+    it("has to say that it reads the archive, or it is refused", async () => {
+      const { shard } = await archived();
+      const asks = () => Promise.all(["meta?", "export?table=orders", "export?table=lines"].map((q) => admin("GET", `import/${q}&shard=${shard}&blobs=1`)));
+      expect(await asks()).toMatchObject([1, 2, 3].map(() => ({ status: 409, error: { code: "ArchiveNotUnderstood", message: expect.stringContaining("update the CLI") } })));
+      expect((await admin("GET", `import/export?shard=${shard}&table=_storage&blobs=1`)).status).toBe(200);
+      expect((await page(shard, "after=0")).status).toBe(400);
+      const none = fresh();
+      await seed(none, { days: [1], lines: 1 });
+      expect((await admin("GET", `import/meta?shard=${none}&blobs=1`)).value).not.toHaveProperty("cold");
+      // One that has no old rows yet is held all the same.
+      expect(await mark(none)).toMatchObject({ files: 0, documents: 0 });
+    });
+  });
+
   it("are refused by a shard that is stopped, or in a restore", async () => {
     const { shard, orders } = await archived();
     const restore = () => admin("POST", "cold/restore", { shard, id: orders[0], holdMs: 1 });

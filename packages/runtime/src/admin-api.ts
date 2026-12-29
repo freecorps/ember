@@ -5,12 +5,12 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashesPage, type ImportHashPage, type ImportLoad, type ImportLoadAnswer, type LoadClose, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ColdMark, type ImportHashesPage, type ImportHashPage, type ImportLoad, type ImportLoadAnswer, type LoadClose, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import { DUE_PARKED_PAGE, type DueListed, type DueParkedPage } from "./due.ts";
-import type { ColdEraseAnswer, ColdEraseRequest, ColdRestoreAnswer, ColdRestoreRequest, ColdStatusAnswer, ColdVerifyAnswer } from "./cold.ts";
+import type { ColdEraseAnswer, ColdEraseRequest, ColdRestoreAnswer, ColdRestoreRequest, ColdStatusAnswer, ColdVerifyAnswer, ImportColdAnswer } from "./cold.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, revokeMsOf, type RevokeMatch } from "./shard.ts";
@@ -31,7 +31,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 52;
+export const ADMIN_API_LEVEL = 53;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -267,6 +267,9 @@ export const ADMIN_FEATURES = [
   "cold/restore",
   // level 52 (#222): `POST cold/erase { shard, id | table + from + to | all, after? }`, old rows deleted for good
   "cold/erase",
+  // level 53 (#222): the archive in an export. `cold=1` in `GET import/meta`, `import/export` and `import/hash?tables=` holds its rows where they are, and
+  // the answer's `cold.mark` is the `cold=` of the next page; `GET import/cold?shard=&cold=<mark>&after=` has the old rows (`hash=1`: their `DocSetHash` by table)
+  "import/cold",
 ] as const;
 
 /** `POST storage/upgrade`. `working`: an upgrade, or the deletion of what one left, goes on. */
@@ -372,9 +375,10 @@ export interface AdminShardRpc {
   blobUsage(shard: string): Promise<ImportOutcome<BlobUsageDates>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
   importHash(shard: string, table: string, after: number, limit: number, o?: { pull?: boolean }): Promise<ImportOutcome<ImportHashPage & { checked?: boolean }>>;
-  importHashes(shard: string, tables: string[], after: string | null, limit: number, o?: { pull?: boolean }): Promise<ImportOutcome<ImportHashesPage & { checked?: boolean }>>;
-  importMeta(shard: string, o?: { blobs?: boolean }): Promise<ImportOutcome<ImportMeta>>;
-  importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[] }): Promise<ImportOutcome<ImportExportPage>>;
+  importHashes(shard: string, tables: string[], after: string | null, limit: number, o?: { pull?: boolean; cold?: string }): Promise<ImportOutcome<ImportHashesPage & { checked?: boolean; cold?: ColdMark }>>;
+  importMeta(shard: string, o?: { blobs?: boolean; cold?: string | null }): Promise<ImportOutcome<ImportMeta>>;
+  importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[]; cold?: string | null }): Promise<ImportOutcome<ImportExportPage>>;
+  importCold(shard: string, o: { cold: string; after: number; hash: boolean }): Promise<ImportOutcome<ImportColdAnswer>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
   shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<LegacyDirectoryPage>;
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
@@ -530,7 +534,7 @@ function statusOf(code: string): number {
   if (code === "NotFound" || code === "FunctionNotFound") return 404;
   if (code === "Forbidden" || code === "ReadOnlyTable") return 403;
   if (code === "ValidationError" || code === "QueryError" || code === "InvalidCursor" || code === "SchemaError" || code === "DocumentTooLarge" || code === "BlobTooLarge" || code === "BlobRefUnknown" || code === "WrongShard" || code === "ParentNotFound" || code === "ArchiveTooWide" || code.startsWith("TooMany")) return 400;
-  if (code === "IndexNotReady" || code === "DocumentExists" || code === "ChildrenExist" || code === "RetainedRowImmutable" || code === "ArchivedDocument" || code === "E2eeBodyConflict" || REFUSED_CODES.includes(code)) return 409;
+  if (code === "IndexNotReady" || code === "DocumentExists" || code === "ChildrenExist" || code === "RetainedRowImmutable" || code === "ArchivedDocument" || code === "ArchiveNotUnderstood" || code === "ArchiveChanged" || code === "E2eeBodyConflict" || REFUSED_CODES.includes(code)) return 409;
   return 500;
 }
 
@@ -1755,20 +1759,25 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
   const p = url.pathname.slice("/api/_ember/import/".length);
   const done = <T>(r: ImportOutcome<T>) =>
     r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, r.code === "ValidationError" || r.code === "ImportNotBegun" ? 400 : r.code === "ReadOnlyTable" ? 403 : r.code === "ImportConflict" || r.code === "ImportReplaced" || r.code === "BlobsNotUnderstood" || statusOf(r.code) === 409 ? 409 : r.code === "StorageError" ? 503 : 500);
-  if (p === "hash" || p === "meta" || p === "export") {
+  if (p === "hash" || p === "meta" || p === "export" || p === "cold") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const q = url.searchParams;
     const shard = q.get("shard") ?? "";
     if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
     const stub = deps.stub(shard);
     const blobs = q.get("blobs") === "1";
-    if (p === "meta") return done(await stub.importMeta(shard, { blobs }));
+    const cold = q.get("cold");
+    if (p === "meta") return done(await stub.importMeta(shard, { blobs, cold }));
+    if (p === "cold") {
+      if (!cold) return deps.error(400, "bad_request", "?cold= must be the cold.mark of import/meta");
+      return done(await stub.importCold(shard, { cold, after: Number(q.get("after") ?? 0) || 0, hash: q.get("hash") === "1" }));
+    }
     const tables = q.get("tables");
-    if (p === "hash" && tables !== null) return done(await stub.importHashes(shard, tables.split(",").filter(Boolean), q.get("after"), Number(q.get("limit") ?? 1000) || 1000, { pull: q.get("pull") === "1" }));
+    if (p === "hash" && tables !== null) return done(await stub.importHashes(shard, tables.split(",").filter(Boolean), q.get("after"), Number(q.get("limit") ?? 1000) || 1000, { pull: q.get("pull") === "1", ...(cold ? { cold } : {}) }));
     const [table, after, limit] = [q.get("table") ?? "", Number(q.get("after") ?? 0) || 0, Number(q.get("limit") ?? 1000) || 1000];
     if (p === "hash") return done(await stub.importHash(shard, table, after, limit, { pull: q.get("pull") === "1" }));
     const ids = q.get("ids");
-    return done(await stub.importExport(shard, table, after, limit, { blobs, ...(ids === null ? {} : { ids: ids.split(",").filter(Boolean) }) }));
+    return done(await stub.importExport(shard, table, after, limit, { blobs, cold, ...(ids === null ? {} : { ids: ids.split(",").filter(Boolean) }) }));
   }
   if (p === "body") return importBody(request, url, deps, done);
   if (p === "blob") {

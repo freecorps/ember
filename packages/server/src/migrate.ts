@@ -44,7 +44,7 @@ import { hasUpgrades, stopUpgrade } from "./upgrade-state.ts";
 import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, rowidSql, storageConverted, type OwnKey } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
-import { archiveRefusals } from "./cold.ts";
+import { archiveRefusals, mayComeBack, type ArchiveRefusal } from "./cold.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
@@ -66,7 +66,7 @@ export type MigrationStep =
   | { op: "addColumn"; table: string; field: string; sql: string[] }
   | { op: "dropColumn"; table: string; field: string; sql: string[] }
   /** `e2ee`: a `.e2ee()` refusal the deploy's flag relaxed (`PlanOptions.e2eeAllow`), kept visible in the plan. */
-  | { op: "noop"; table: string; field?: string; reason: string; e2ee?: E2eeRefusal }
+  | { op: "noop"; table: string; field?: string; reason: string; e2ee?: E2eeRefusal; archive?: true }
   | { op: "createIndex"; table: string; index: string; kind: string; staged: boolean; sql: string[] }
   | { op: "dropIndex"; table: string; index: string; sql: string[] }
   /** The table's rows may no longer all hold the shard key that its index keys leave out (storage.ts `OwnKey`): the indexes led by it are made again, whole. */
@@ -94,6 +94,8 @@ export type MigrationStep =
        * body. `E2EE_RELAXED_BY` says which flag relaxes which; `encrypt`, `remove` and `bodies` none.
        */
       e2ee?: E2eeRefusal;
+      /** Refused for the old rows in R2 (`.retain()`, cold.ts `archiveRefusals`), which no data migration reaches. */
+      archive?: true;
     };
 
 /** The `.e2ee()` refusals of the planner (docs/design/e2ee.md §7.1). */
@@ -174,7 +176,7 @@ export function formatE2eeAllow(version: string, allow: E2eeAllow, token?: strin
  * `EMBER_E2EE_ALLOW`): what the runtime publishes (`capabilities`, `preflight`) and `ember deploy` compares before
  * trusting a preflight with `--allow-e2ee-*`. Monotonic: raise it whenever those rules change.
  */
-export const E2EE_PLANNER_VERSION = 2;
+export const E2EE_PLANNER_VERSION = 3;
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 
@@ -459,10 +461,27 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: [...dropTableSql(table, have), ...forgetTargetSql(driver, table)] });
     else steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
   }
-  steps.push(...archiveRefusals(driver, next).map((r) => ({ op: "refuse" as const, ...r })));
+  steps.push(...archiveSteps(driver, cur.stored, next, opts.e2eeAllow));
   const plan: MigrationPlan = { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
   plannedFrom.set(plan, { stored: cur.stored, dropped: cur.dropped, tables: cur.tables });
   return plan;
+}
+
+/**
+ * What the old rows in R2 refuse. `--allow-e2ee-downgrade` relaxes what it does for rows in the shard, and `--allow-e2ee-migration` nothing: the
+ * migration that has to follow it does not reach the archive. The files keep the shape of then, so a downgrade that the operator allowed once
+ * would be asked for with every deploy: what the shard's schema has already is not refused again.
+ */
+function archiveSteps(driver: SqlDriver, stored: SchemaManifest | undefined, next: SchemaManifest, allow: E2eeAllow | undefined): MigrationStep[] {
+  const relaxable = (r: ArchiveRefusal) => r.e2ee !== undefined && E2EE_RELAXED_BY[r.e2ee] === "downgrade";
+  const refused = archiveRefusals(driver, next);
+  const taken = refused.some(relaxable) && stored ? archiveRefusals(driver, stored).filter(relaxable) : [];
+  return refused.flatMap((r): MigrationStep[] => {
+    if (!relaxable(r)) return [{ op: "refuse", ...r }];
+    // (By what it says: each mode dropped from `wkms` is a thing to allow.)
+    if (taken.some((x) => same(x, r))) return [];
+    return [allow?.downgrade ? { op: "noop", ...r, reason: `allowed by --allow-e2ee-downgrade: ${r.reason}` } : { op: "refuse", ...r }];
+  });
 }
 
 const TWO_STEP = "deploy it as v.optional(...) first, fill it with a data migration (@freecorps/ember-migrations, `ember migrations run`), then make it required";
@@ -918,8 +937,10 @@ function planTable(
     const resync = projection ? forgetTargetSql(driver, table) : replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     // (One for imported documents stays so: an import may be under way.)
     const fine = have.storage.perMs !== undefined && !t.replicated;
-    const own = ownOf(table, t, shard, fine);
-    const ddl = fine ? tableDdl(table, t, kinds, fineStorage(own)) : createTableDdl(table, t, kinds, compact && format, own);
+    // (So does one with ids that are not their row's place: such a row may come back from the archive.)
+    const legacy = compact && (have.storage.legacy || !have.storage.compact) && mayComeBack(driver);
+    const own = ownOf(table, t, shard, fine || legacy);
+    const ddl = fine ? tableDdl(table, t, kinds, fineStorage(own)) : legacy ? tableDdl(table, t, kinds, { ...newStorage(format, own), legacy }) : createTableDdl(table, t, kinds, compact && format, own);
     return [{ op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...ddl, ...resync], ...(fine || compact ? { compact: fine ? 4 : format } : {}) }];
   }
 
@@ -1359,7 +1380,9 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   const [tmp] = conversionTables(table);
   driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
   // Converted tables are compact format 2: the conversion is the format-2 path as it was (the key column is copied).
-  driver.exec(createTableSql(tmp, layout, t, { ...newStorage(2), legacy: hasData }));
+  // (All its rows may be in the archive, and come back with the ids that they had in classic storage.)
+  const legacy = hasData || mayComeBack(driver);
+  driver.exec(createTableSql(tmp, layout, t, { ...newStorage(2), legacy }));
   const cols = (rows(driver, `SELECT name FROM pragma_table_xinfo(?)`, tmp) as Array<{ name: string }>).map((c) => c.name).filter((c) => c !== "_rowid" && c !== "_legacy");
   const extra = [...have.columns.keys()].filter((c) => c !== "_rowid" && !cols.includes(c));
   if (cols.some((c) => !have.columns.has(c)) || extra.length) {
@@ -1381,14 +1404,14 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   }
   driver.exec(`DROP TABLE ${q(table)}`);
   driver.exec(`ALTER TABLE ${q(tmp)} RENAME TO ${q(table)}`);
-  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy: hasData, v3: false, v4: false })) {
+  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy, v3: false, v4: false })) {
     if (keep.has(index.name)) continue;
     for (const o of objects) driver.exec(o.sql);
     // Rowid-keyed objects (FTS5 external content) are refilled; kinds without local objects keep their state.
     const fill = index.kind === "db" || !objects.length ? undefined : kinds.get(index.kind)?.backfill?.(layout, index);
     if (fill && hasData) driver.exec(fill, -SAFE, SAFE);
   }
-  if (hasData) driver.exec(legacyIdIndexSql(table));
+  if (legacy) driver.exec(legacyIdIndexSql(table));
   return undefined;
 }
 
