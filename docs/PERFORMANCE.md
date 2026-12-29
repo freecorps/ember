@@ -325,6 +325,20 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 - **Classic was not larger than format 3 here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
 - **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
 
+## Old rows to R2 (#222, local)
+
+`bench/megatenant/cold-run.ts`: a shard of 1,000,000 rows (orders with four lines, two years, `hot: "30d"`) on Miniflare, SQLite and R2 in memory; AMD Ryzen 7 9800X3D in WSL, one run ([evidence/cold.md](../bench/megatenant/evidence/cold.md); what it means: [cold-tier.md](design/cold-tier.md) §7.8).
+
+| | |
+|---|---:|
+| rows that left | 958,000 (95.8%), 479 files, 29 bytes a row in R2 |
+| the shard, before / after | 283.4 / 51.5 MB |
+| the move | 61 s, 70 µs of workerd's CPU a row |
+| **the mover's longest turn**, of 10,057 | **28.3 ms** |
+| a query of one row meanwhile, p50 / p99 / slowest | 19.1 / 36.9 / 61.7 ms (at rest 1.6 / 2.7 / 9.3) |
+| a page of 500 orders, before / after, p50 | 4 / 18.6 ms |
+| reads of R2 for a page of 50 old orders, first / again / after a restart | 2 / 0 / 0 |
+
 ## Import from Convex (#223, local)
 
 `bench/megatenant/import-run.ts`: `ember import convex` with 100,000 documents of the scale harness as a Convex snapshot, against a target that answers after 30 ms and stores nothing, up to 64 requests at once. Full table: [evidence/import.md](../bench/megatenant/evidence/import.md).
@@ -494,6 +508,7 @@ bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
 (cd bench/megatenant && bun run bench:storage)    # storage formats (#251): bytes per document; env in the header of storage.ts (ROWS, RUNS, FORMATS)
 (cd bench/megatenant && bun run bench:import)     # ember import convex (#223): requests, documents/s, memory; env in the header of import-run.ts (ROWS, SHARDS, RTT, REAL, LARGE)
+(cd bench/megatenant && bun run bench:cold)       # old rows to R2 (#222): env in the header of cold-run.ts (ROWS, STATE)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
 

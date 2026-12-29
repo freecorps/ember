@@ -1,0 +1,92 @@
+{
+  "rows": 1000000,
+  "seedS": 22.6,
+  "before": {
+    "size": 283381760,
+    "page": {
+      "orders": 200000,
+      "pages": 400,
+      "hash": "d4b99644f4d68e9f8ea142f9b7418cb804bf00330a18823035c180a7e8fa9980",
+      "p50": 4,
+      "p99": 6.7,
+      "max": 9
+    }
+  },
+  "after": {
+    "size": 51548160,
+    "page": {
+      "orders": 200000,
+      "pages": 400,
+      "hash": "d4b99644f4d68e9f8ea142f9b7418cb804bf00330a18823035c180a7e8fa9980",
+      "p50": 18.6,
+      "p99": 50.2,
+      "max": 66.4
+    }
+  },
+  "hashes": {
+    "orders": {
+      "count": 200000,
+      "sum": "237266bf3ce3ae4c404a256a911b5c0d"
+    },
+    "lines": {
+      "count": 800000,
+      "sum": "02114a1b7eeb23d0740813849188caff"
+    }
+  },
+  "archived": {
+    "files": 479,
+    "documents": 958000,
+    "bytes": 28046896,
+    "share": 0.958
+  },
+  "move": {
+    "seconds": 61.3,
+    "cpuUsPerRow": 70.3,
+    "turns": {
+      "take rows out": {
+        "turns": 3843,
+        "p50": 9.3,
+        "p99": 12.3,
+        "max": 28.3
+      },
+      "read rows": {
+        "turns": 2036,
+        "p50": 4.7,
+        "p99": 18.1,
+        "max": 23.3
+      },
+      "hash, pack or compare": {
+        "turns": 4178,
+        "p50": 1.2,
+        "p99": 5.3,
+        "max": 19.5
+      }
+    },
+    "rest": {
+      "asked": 1219,
+      "p50": 1.6,
+      "p99": 2.7,
+      "p999": 4.5,
+      "max": 9.3,
+      "over50": 0
+    },
+    "moving": {
+      "asked": 14974,
+      "p50": 19.1,
+      "p99": 36.9,
+      "p999": 48.3,
+      "max": 61.7,
+      "over50": 6
+    }
+  },
+  "page": {
+    "getsFirst": 2,
+    "getsAgain": 0,
+    "getsLines": 0,
+    "getsCached": 0,
+    "cachedMs": 38.5,
+    "firstMs": 44.8,
+    "againMs": 2,
+    "linesMs": 3.7
+  }
+}
