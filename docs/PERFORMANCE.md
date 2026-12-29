@@ -320,6 +320,23 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 - **Classic is not larger here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
 - **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
 
+## Import from Convex (#223, local)
+
+`bench/megatenant/import-run.ts`: `ember import convex` with 100,000 documents of the scale harness as a Convex snapshot, against a target that answers after 30 ms and stores nothing, up to 64 requests at once. Full table: [evidence/import.md](../bench/megatenant/evidence/import.md).
+
+| Commit `634a520ec2`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards |
+|---|---|---|---|
+| requests | 211 | 1,600 | 75,000 |
+| documents a batch | 491 | 125.4 | 3.3 |
+| load, documents/s | 12,988 | 116,607 | 3,007 |
+| largest RSS | 374 MB | 407 MB | 433 MB |
+
+Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 29,126 documents/s, 128 ms a batch with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard.
+
+- **One shard is bound by the round trip**: its requests go one after another, 500 documents each.
+- **5,000 small shards are bound by the number of requests**, 15 a shard. The importer before this one sent 123,159, one after another ([spike](spikes/import-at-scale/README.md)): an hour at 30 ms each, against 38 s here. One request a shard comes with `import/load` ([import-at-scale.md](design/import-at-scale.md) §3).
+- **Not measured**: a deployment, and millions of documents. **Deferred — full scale unmeasured** (#283).
+
 ## Auth shards: Worker routing (#217 c4a, local)
 
 > Local Miniflare (one workerd process: every shard shares this laptop's cores), commit `8cc9bb84` plus the bench's own fixes, one run per configuration under the heavy lock, 16 requests in flight, 6 s per operation, Better Auth's limiter on (database storage; at N > 1 each client's key counted on its own shard, D-c9), each request from its own address. Rates are completions per second; the median and range are over the run's 1-second windows. These measure the routing's cost on one machine, not a deployment's scale-out. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts`.
