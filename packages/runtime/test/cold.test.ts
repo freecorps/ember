@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { COLD_MOVER, linesOfFile, type ColdBucket } from "../src/cold.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
-import { runAlarm } from "./alarms.ts";
+import { alwaysByHand, runAlarm } from "./alarms.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -77,7 +77,12 @@ const later = (days: number) => {
 };
 const never = () => new Promise<never>(() => undefined);
 let n = 0;
-const fresh = () => `org:cold${++n}-${crypto.randomUUID().slice(0, 8)}`;
+/** A new shard. Its old rows leave in the turns that a test runs, and not while it counts them. */
+const fresh = () => {
+  const shard = `org:cold${++n}-${crypto.randomUUID().slice(0, 8)}`;
+  alwaysByHand(shardStub(shard));
+  return shard;
+};
 
 type File = { id: number; key: string; state: string; rows: number; upto: number; back: number };
 const filesOf = (shard: string) =>

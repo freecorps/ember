@@ -109,6 +109,9 @@ export async function turnOf(i: Alarmed, { storage }: DurableObjectState, info: 
   await i.alarm(own);
 }
 
+/** From here on no alarm of a shard that nothing has asked yet runs by itself, only by `runAlarm`, until the end of the file. */
+export const alwaysByHand = (stub: DurableObjectStub): void => void held.set(stub.id.toString(), null);
+
 /** From here on no alarm of `stub` runs by itself, and the turn that it is in is over: for an object that a test leaves behind, in a file whose objects share something. */
 export async function retire(stub: DurableObjectStub): Promise<void> {
   held.set(stub.id.toString(), null);
