@@ -65,16 +65,18 @@ export class D extends DurableObject {
   async fetch(req) {
     const { l, op, from, to } = await req.json();
     this.r = this.w = 0;
-    let first;
+    // Of the rows of every page, so that two layouts, or two ways to read, are compared on all of them.
+    let seen = 0;
     if (op === "setup") this.setup(l);
-    else for (let n = from; n < to; n++) { const x = this[op](l, n); if (n === from) first = x; }
-    return Response.json({ first, r: this.r, w: this.w, size: this.ctx.storage.sql.databaseSize });
+    else for (let n = from; n < to; n++) { const x = this[op](l, n); if (typeof x === "string") for (let i = 0; i < x.length; i++) seen = (Math.imul(seen, 31) + x.charCodeAt(i)) | 0; }
+    return Response.json({ seen, r: this.r, w: this.w, size: this.ctx.storage.sql.databaseSize });
   }
 }
 export default { fetch: (req, env) => { const l = new URL(req.url).pathname; return env.D.get(env.D.idFromName(l)).fetch(req); } };`;
 const mf = new Miniflare(convertV4MiniflareOptions({ modules: [{ type: "ESModule", path: "worker.mjs", contents: script }], compatibilityDate: "2026-10-01", durableObjects: { D: { className: "D", useSQLite: true } } }));
-const call = async (l: string, op: string, from = 0, to = 0) => (await (await fetch(new URL(`/${l}`, await mf.ready), { method: "POST", body: JSON.stringify({ l, op, from, to }) })).json()) as { first?: string; r: number; w: number; size: number };
+const call = async (l: string, op: string, from = 0, to = 0) => (await (await fetch(new URL(`/${l}`, await mf.ready), { method: "POST", body: JSON.stringify({ l, op, from, to }) })).json()) as { seen: number; r: number; w: number; size: number };
 const pages = new Set<string>();
+let read = "";
 try {
   for (const l of ["column", "tables", "one"]) {
     await call(l, "setup");
@@ -86,8 +88,10 @@ try {
         const x = await call(l, op, n, n + step);
         ms += performance.now() - t;
         (r += x.r), (w += x.w), (size = x.size);
-        if (op === "page" && n === from) pages.add(x.first!);
+        if (op === "page") read += `${x.seen},`;
       }
+      if (op === "page") pages.add(read);
+      read = "";
       const k = to - from;
       out.push(`${name}: read ${(r / k).toFixed(1)}, written ${(w / k).toFixed(1)}, ${((ms * 1000) / k).toFixed(1)} µs`);
       return size;
@@ -99,12 +103,12 @@ try {
     console.log(`${l} (${(size / 20_000).toFixed(0)} B/doc)\n  ${out.join("\n  ")}`);
   }
   await call("group", "group", 0, 1);
-  const at: (string | undefined)[] = [];
+  const at: number[] = [];
   for (const op of ["one", "split"]) {
     await call("group", op, 0, 500);
     const t = performance.now();
     const x = await call("group", op, 0, 500);
-    at.push(x.first);
+    at.push(x.seen);
     console.log(`page of 50 inside a group of equal keys, ${op}: read ${(x.r / 500).toFixed(1)}, ${((performance.now() - t) * 2).toFixed(1)} µs`);
   }
   if (at[0] !== at[1]) throw new Error("the two ways to read a group gave different pages");
