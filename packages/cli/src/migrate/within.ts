@@ -49,7 +49,10 @@ export function withinCandidates(a: Analysis): WithinCandidate[] {
     visit(sf);
   });
 
-  /** Whether `e` may be the id that an insert into `parent` gave. `seen`: what was looked at, each expression once. */
+  /**
+   * Whether `e` may be the id that an insert into `parent` gave. `seen`: what was looked at, each expression once. That is
+   * enough: where an expression comes from does not depend on how it was come to (a parameter: every call of its function).
+   */
   const isNew = (e: ts.Expression, parent: string, seen = new Set<ts.Node>()): boolean => {
     const x = strip(e);
     if (seen.has(x)) return false;
