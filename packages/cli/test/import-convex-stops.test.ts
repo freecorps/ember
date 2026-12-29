@@ -26,7 +26,7 @@ vi.mock("../src/build.ts", async (original) => {
 });
 
 // (Nothing here cuts the power.)
-vi.mock("node:fs", async (original) => ({ ...(await original<typeof import("node:fs")>()), fsyncSync: () => {} }));
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof import("node:fs")>()), fsyncSync: () => {}, fsync: (_fd: number, done: (e: null) => void) => queueMicrotask(() => done(null)) }));
 
 const root = join(TMP, `import-stops-${process.pid}`);
 const zip = join(root, "snapshot.zip");
@@ -123,7 +123,7 @@ class World {
   }
   run(o: Partial<ConvexImportOptions> = {}): Promise<ConvexImportReport> {
     this.requests = [];
-    return importConvex({ project, target: this.target, zip, batchDocs: 2, checkpointEvery: 4, ...o });
+    return importConvex({ project, target: this.target, zip, batchDocs: 2, ...o });
   }
   /** Where each document is. */
   state(): Record<string, string[]> {
@@ -220,14 +220,14 @@ describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
       configure({ to: "v3-" });
       const before = w.state();
       const e = await w.run().then(() => null, (x: Error) => x);
-      // (Stopped among the plans, which have one shard whatever the route says.)
+      // (Stopped when only the plans were sent, which have one shard whatever the route says.)
       if (!e) return void early++;
       expect(e.message, at).toMatch(/has changed since this import began: \d+ document\(s\) .* have another shard now .*Nothing was sent/);
       expect(w.requests, at).toEqual([]);
       expect(w.state(), at).toEqual(before);
       named(w, await w.run({ fresh: true }), at);
     });
-    expect(early).toBe(r.fresh ? 0 : 4);
+    expect(early).toBe(r.fresh ? 0 : 2);
   }, 60_000);
 
   it("--fresh with a third route, after one that was stopped too, names the copies of both", async () => {
@@ -311,7 +311,7 @@ it("a second run of the same import at the same time stops before it sends anyth
   const target: ImportTarget = { url: "http://127.0.0.1:2/", adminToken: "t", fetch: (async (u: RequestInfo | URL) => (sent.push(String(u)), Response.json({ ok: true, value: {} }))) as typeof fetch };
   let state = "";
   w.during = async () => {
-    const files = () => readdirSync(dir).filter((f) => !f.includes(".lock")).map((f) => [f, readFileSync(join(dir, f), "utf8")]);
+    const files = () => readdirSync(dir, { withFileTypes: true, recursive: true }).filter((f) => f.isFile() && !f.name.includes(".lock")).map((f) => [f.name, readFileSync(join(f.parentPath, f.name), "utf8")]);
     const before = files();
     for (const o of [{}, { fresh: true }]) await expect(importConvex({ project, target, zip, ...o })).rejects.toThrow(`another run of this import (${zip} into http://127.0.0.1:2/) is going on (process ${process.pid}, since `);
     expect(files()).toEqual(before);
@@ -319,7 +319,8 @@ it("a second run of the same import at the same time stops before it sends anyth
     await importConvex({ project, zip, dryRun: true });
     state = "looked";
   };
-  await w.run();
+  // (One request at a time: nothing else of the first run changes a file meanwhile.)
+  await w.run({ concurrency: 1 });
   expect([state, sent]).toEqual(["looked", []]);
   expect(w.state()).toEqual(want());
   // The lock went with the run, and with one that is stopped.

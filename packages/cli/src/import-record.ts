@@ -22,14 +22,16 @@ export class SentRecord {
   /** The places of `waiting`, by their text. */
   private readonly numbers = new Map<string, number>();
   private readonly fd: number;
+  private readonly lazy: boolean;
 
-  private constructor(fd: number) {
+  private constructor(fd: number, lazy = false) {
     this.fd = fd;
+    this.lazy = lazy;
   }
 
-  /** An empty record at `path`, whatever was there. */
-  static create(path: string): SentRecord {
-    return new SentRecord(openSync(path, "w+"));
+  /** An empty record at `path`, whatever was there. `lazy`: it is on disk only with `sync`. */
+  static create(path: string, lazy = false): SentRecord {
+    return new SentRecord(openSync(path, "w+"), lazy);
   }
 
   /** The record at `path`, without an entry that was cut short at its end. `look`: the file stays as it is. */
@@ -86,6 +88,11 @@ export class SentRecord {
     w.p.push(n);
   }
 
+  sync(): void {
+    this.flush();
+    fsyncSync(this.fd);
+  }
+
   /** What `add` was given is on disk. */
   flush(): void {
     const e = this.waiting;
@@ -94,7 +101,7 @@ export class SentRecord {
     this.numbers.clear();
     const b = Buffer.from(`${JSON.stringify(e)}\n`);
     for (let n = 0; n < b.length; ) n += writeSync(this.fd, b, n, b.length - n, this.size + n);
-    fsyncSync(this.fd);
+    if (!this.lazy) fsyncSync(this.fd);
     this.index(e, b.length);
   }
 

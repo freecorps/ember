@@ -1,0 +1,309 @@
+// The plan of `ember import convex` (docs/design/import-at-scale.md §2): every document that is still to be sent, in local files by shard,
+// before the first request. A folder:
+//   plan.json      what it is, written last: a folder without it is no plan
+//   <n>            part n: a line for each document, `[shard, table, _creationTime, _id, line, bodies]`, a tab, and the document's JSON
+//   <n>.bodies     the bytes of its `v.blob()` bodies, one after another
+//   places.jsonl   the shard of each line that is planned (import-record.ts)
+//   sent.jsonl     of a `--fresh`: the record that takes the place of the import's own
+//   refs.jsonl     the files that documents name, with the shards of those documents
+//   log.jsonl      what was sent of it (import-log.ts)
+
+import { createHash, type Hash } from "node:crypto";
+import { appendFileSync, closeSync, createReadStream, fsyncSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import type { OutBody } from "./import-bodies.ts";
+import { replaceFile, syncFolder } from "./import-files.ts";
+
+/** A body in `<part>.bodies`: id, size, whether it is text, and where it starts. */
+type BodyRef = [id: string, size: number, text: 0 | 1, at: number];
+type Head = [shard: string, table: number, ct: number | null, id: string, line: number, bodies?: BodyRef[]];
+
+/** A document of a plan. `json` is its wire JSON; none: only its bodies go (the shard has the document, and lacks them). */
+export type PlannedDoc = { shard: string; table: number; ct: number | null; id: string; line: number; json: string; bodies: OutBody[] };
+
+/** `docs`: its lines, those that are only bodies too. */
+export type PlanPart = { docs: number; size: number; sha256: string; bodies: number };
+
+const MB = 1024 * 1024;
+const BUFFERS = 256 * MB;
+/** What a part is meant to have. Smaller ones are more shards at once in the same memory. */
+const PART_BYTES = 16 * MB;
+const MAX_PARTS = 1024;
+/** The most that is sorted at once. */
+const SORT_BYTES = 64 * MB;
+
+/** How many parts for so many bytes of documents. */
+export const partsFor = (bytes: number): number => Math.min(MAX_PARTS, Math.max(1, Math.ceil(bytes / PART_BYTES)));
+
+/** A number that says nothing but which shard it is of, the same on every machine. */
+export const shardHash = (shard: string): number => createHash("sha256").update(shard).digest().readUInt32BE(0);
+
+const syncFile = (path: string): void => {
+  const fd = openSync(path, "r+");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+};
+
+export class PlanWriter {
+  private readonly parts: Array<{ lines: string[]; bytes: number; docs: number; size: number; hash: Hash; bodies: Uint8Array[]; bodyBytes: number; bodySize: number }>;
+  private readonly partOf = new Map<string, number>();
+  private readonly buffer: number;
+  readonly dir: string;
+
+  constructor(dir: string, parts: number) {
+    this.dir = dir;
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    this.buffer = Math.min(MB, Math.floor(BUFFERS / parts));
+    this.parts = Array.from({ length: parts }, () => ({ lines: [], bytes: 0, docs: 0, size: 0, hash: createHash("sha256"), bodies: [], bodyBytes: 0, bodySize: 0 }));
+  }
+
+  add(d: Omit<PlannedDoc, "bodies">, bodies: readonly OutBody[]): void {
+    let n = this.partOf.get(d.shard);
+    if (n === undefined) this.partOf.set(d.shard, (n = shardHash(d.shard) % this.parts.length));
+    const p = this.parts[n]!;
+    const refs: BodyRef[] = [];
+    for (const b of bodies) {
+      const data = b.content() as Uint8Array;
+      refs.push([b.id, b.size, b.text ? 1 : 0, p.bodySize + p.bodyBytes]);
+      p.bodies.push(data);
+      p.bodyBytes += data.byteLength;
+    }
+    const head: Head = [d.shard, d.table, d.ct, d.id, d.line];
+    if (refs.length) head.push(refs);
+    // (JSON text has no tab and no line feed of its own.)
+    const text = `${JSON.stringify(head)}\t${d.json}\n`;
+    p.lines.push(text);
+    p.bytes += text.length;
+    p.docs++;
+    if (p.bytes >= this.buffer || p.bodyBytes >= this.buffer) this.write(n);
+  }
+
+  private write(n: number): void {
+    const p = this.parts[n]!;
+    if (p.bodyBytes) {
+      for (const b of p.bodies) appendFileSync(join(this.dir, `${n}.bodies`), b);
+      p.bodySize += p.bodyBytes;
+      [p.bodies, p.bodyBytes] = [[], 0];
+    }
+    if (!p.lines.length) return;
+    const b = Buffer.from(p.lines.join(""));
+    appendFileSync(join(this.dir, String(n)), b);
+    p.hash.update(b);
+    p.size += b.length;
+    [p.lines, p.bytes] = [[], 0];
+  }
+
+  /** Every part is on disk. (Its name is with `endPlan`.) */
+  finish(): PlanPart[] {
+    return this.parts.map((p, n) => {
+      this.write(n);
+      if (p.size) syncFile(join(this.dir, String(n)));
+      if (p.bodySize) syncFile(join(this.dir, `${n}.bodies`));
+      return { docs: p.docs, size: p.size, sha256: p.hash.digest("hex"), bodies: p.bodySize };
+    });
+  }
+}
+
+/** The files that documents name, with the shards that name them. */
+export function writeRefs(dir: string, refs: ReadonlyMap<string, ReadonlySet<string>>): void {
+  const path = join(dir, "refs.jsonl");
+  writeFileSync(path, "");
+  let some: string[] = [];
+  const write = () => {
+    if (some.length) appendFileSync(path, some.join(""));
+    some = [];
+  };
+  for (const [id, shards] of refs) if (some.push(`${JSON.stringify([id, ...shards])}\n`) >= 10_000) write();
+  write();
+  syncFile(path);
+}
+
+export async function readRefs(dir: string): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  for await (const line of createInterface({ input: createReadStream(join(dir, "refs.jsonl")), crlfDelay: Infinity })) {
+    const [id, ...shards] = JSON.parse(line) as [string, ...string[]];
+    out.set(id, new Set(shards));
+  }
+  return out;
+}
+
+/** The plan is whole from here on: what `meta` says is on disk before `plan.json` is. */
+export function endPlan(dir: string, meta: object): void {
+  syncFolder(dir);
+  replaceFile(join(dir, "plan.json"), JSON.stringify(meta));
+}
+
+type Key = Pick<PlannedDoc, "shard" | "table" | "ct" | "id" | "line">;
+const compare = (a: Key, b: Key): number =>
+  a.shard !== b.shard ? (a.shard < b.shard ? -1 : 1) : a.table - b.table || (a.ct ?? -Infinity) - (b.ct ?? -Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : a.line - b.line);
+
+/** The lines of a file, without their ends. (Not `readline`: it also ends one at U+2028, which JSON text may have.) */
+async function* linesOf(path: string, highWaterMark: number): AsyncGenerator<Buffer> {
+  let rest: Buffer[] = [];
+  for await (const b of createReadStream(path, { highWaterMark }) as AsyncIterable<Buffer>) {
+    let from = 0;
+    for (let end = b.indexOf(10); end >= 0; end = b.indexOf(10, from)) {
+      yield rest.length ? Buffer.concat([...rest, b.subarray(from, end)]) : b.subarray(from, end);
+      rest = [];
+      from = end + 1;
+    }
+    if (from < b.length) rest.push(b.subarray(from));
+  }
+}
+
+const headOf = (line: Buffer): Head => JSON.parse(line.toString("utf8", 0, line.indexOf(9))) as Head;
+const keyOf = (line: Buffer): Key => {
+  const [shard, table, ct, id, n] = headOf(line);
+  return { shard, table, ct, id, line: n };
+};
+
+function readBody(path: string, at: number, size: number): Uint8Array {
+  const b = Buffer.alloc(size);
+  const fd = openSync(path, "r");
+  try {
+    for (let got = 0; got < size; ) {
+      const n = readSync(fd, b, got, size - got, at + got);
+      if (!n) throw new Error(`${path} is shorter than this import's plan says`);
+      got += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return new Uint8Array(b.buffer, b.byteOffset, size);
+}
+
+/** Lines as `compare` has their documents, from lists that are. */
+async function* merged(lists: Array<AsyncIterator<Buffer>>): AsyncGenerator<Buffer> {
+  // A heap of the first of each.
+  const heap: Array<{ key: Key; line: Buffer; from: AsyncIterator<Buffer> }> = [];
+  const down = (i: number) => {
+    for (;;) {
+      let m = i;
+      for (const c of [2 * i + 1, 2 * i + 2]) if (c < heap.length && compare(heap[c]!.key, heap[m]!.key) < 0) m = c;
+      if (m === i) return;
+      [heap[i], heap[m]] = [heap[m]!, heap[i]!];
+      i = m;
+    }
+  };
+  for (const from of lists) {
+    const x = await from.next();
+    if (!x.done) heap.push({ key: keyOf(x.value), line: x.value, from });
+  }
+  for (let i = heap.length >> 1; i >= 0; i--) down(i);
+  while (heap.length) {
+    const top = heap[0]!;
+    yield top.line;
+    const x = await top.from.next();
+    if (x.done) {
+      const last = heap.pop()!;
+      if (heap.length) heap[0] = last;
+    } else (top.line = x.value), (top.key = keyOf(x.value));
+    down(0);
+  }
+}
+
+/** A part whose documents are in order: by shard, table, `_creationTime` and `_id`. */
+export type SortedPart = {
+  /** What it takes of memory until `close`. */
+  held: number;
+  docs(): AsyncIterable<PlannedDoc>;
+  close(): void;
+};
+
+/** What `sortPart` takes of memory for a part while it sorts. */
+export const sortCost = (part: PlanPart, most = SORT_BYTES): number => Math.min(part.size, most);
+
+/**
+ * Part `n` of a plan, sorted. One larger than `most` is sorted in pieces, in files beside it until `close`, and merged as it is read. A
+ * part that is not what `plan.json` says it is throws.
+ */
+export async function sortPart(dir: string, n: number, part: PlanPart, most = SORT_BYTES): Promise<SortedPart> {
+  const path = join(dir, String(n));
+  const damaged = () => new Error(`${path}, a part of this import's plan, is damaged. Nothing of it was sent now. Run the import again with --fresh: every document is then sent again, over what the app changed since`);
+  const sizeOf = (p: string) => {
+    try {
+      return statSync(p).size;
+    } catch {
+      return -1;
+    }
+  };
+  if (!part.docs) return { held: 0, docs: async function* () {}, close() {} };
+  if (sizeOf(path) !== part.size || (part.bodies && sizeOf(`${path}.bodies`) !== part.bodies)) throw damaged();
+  const parse = (line: Buffer): PlannedDoc => {
+    const tab = line.indexOf(9);
+    const [shard, table, ct, id, at, refs] = JSON.parse(line.toString("utf8", 0, tab)) as Head;
+    return {
+      shard, table, ct, id, line: at, json: line.toString("utf8", tab + 1),
+      bodies: (refs ?? []).map(([body, size, text, from]) => ({ id: body, size, text: text === 1, table: null, createdAt: 0, content: () => readBody(`${path}.bodies`, from, size) })),
+    };
+  };
+  const hash = createHash("sha256");
+  if (part.size <= most) {
+    const all = readFileSync(path);
+    if (hash.update(all).digest("hex") !== part.sha256) throw damaged();
+    const found: Array<Key & { from: number; to: number }> = [];
+    for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
+    // (The keys go: only where each line is stays in memory.)
+    const order = new Float64Array(found.length * 2);
+    for (const [i, x] of found.sort(compare).entries()) (order[2 * i] = x.from), (order[2 * i + 1] = x.to);
+    return {
+      held: part.size,
+      docs: async function* () {
+        for (let i = 0; i < order.length; i += 2) yield parse(all.subarray(order[i], order[i + 1]));
+      },
+      close() {},
+    };
+  }
+  const pieces: string[] = [];
+  const close = () => {
+    for (const p of pieces) rmSync(p, { force: true });
+  };
+  try {
+    let some: Array<Key & { text: Buffer }> = [];
+    let bytes = 0;
+    const piece = () => {
+      const p = `${path}.sorted-${pieces.length}`;
+      pieces.push(p);
+      writeFileSync(p, "");
+      some.sort(compare);
+      const end = Buffer.from("\n");
+      for (let i = 0; i < some.length; i += 10_000) appendFileSync(p, Buffer.concat(some.slice(i, i + 10_000).flatMap((x) => [x.text, end])));
+      [some, bytes] = [[], 0];
+    };
+    for await (const line of linesOf(path, MB)) {
+      hash.update(line).update("\n");
+      some.push({ ...keyOf(line), text: line });
+      bytes += line.length + 1;
+      if (bytes >= most) piece();
+    }
+    if (some.length) piece();
+    if (hash.digest("hex") !== part.sha256) throw damaged();
+  } catch (e) {
+    close();
+    throw e;
+  }
+  return {
+    held: Math.min(pieces.length * MB, most),
+    docs: async function* () {
+      for await (const line of merged(pieces.map((p) => linesOf(p, MB / 16)))) yield parse(line);
+    },
+    close,
+  };
+}
+
+/** `plan.json` of the folder, or null: no whole plan. */
+export function readPlan<T>(dir: string): T | null {
+  let text: string;
+  try {
+    text = readFileSync(join(dir, "plan.json"), "utf8");
+  } catch (e) {
+    if ((e as { code?: string }).code === "ENOENT") return null;
+    throw e;
+  }
+  return JSON.parse(text) as T;
+}
