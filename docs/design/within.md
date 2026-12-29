@@ -15,7 +15,7 @@ An order and its lines are a **group**. When a tenant is split over several obje
 
 `defineSchema` refuses, each with its own message: a parent that is no table; a field that is not a required, top-level `v.id(parent)` (in every variant of a union table); an encrypted field; two parents; a cycle; more than 4 parents above a row; a `.replicated()` table on either side; a parent in another kind of shard, or with `.shard()` on one side only.
 
-It needs a db index led by the field that is not sparse. It uses the one the table has, or adds `by_<field>`. An added index is not in the table's types: declare it to query by it. The manifest has `within: { table, field, index, onDelete? }`, and a schema without `.within` keeps its hash. Changing `onDelete` changes no table and no index.
+It needs a db index led by the field that is not sparse. It uses the one the table has, or adds `by_<field>`. When that name is taken by another index, or cannot be an index's name, the schema is refused too: declare one. An added index is not in the table's types: declare it to query by it. The manifest has `within: { table, field, index, onDelete? }`, and a schema without `.within` keeps its hash. Changing `onDelete` changes no table and no index.
 
 ## 2. The rules
 
@@ -39,7 +39,7 @@ It needs a db index led by the field that is not sparse. It uses the one the tab
 
 - `groupRoot(manifest, table, doc, get)`: the id of the top row of the group. A row whose parent is gone has the missing id as its root, so siblings stay together.
 - `groupToken(root)`: 16 bits from a hash of the root. Every row of a group has the same one.
-- `planCuts(weights, parts)`: where to cut a shard into ranges of about the same weight. A cut falls between two tokens, so it cannot separate a group. A group heavier than a range is a range of its own.
+- `planCuts(groups, parts)`: `groups` has a `[root, weight]` pair for each group (its bytes, or its rows). Where to cut a shard into ranges of about the same weight. A cut falls between two tokens, so it cannot separate a group. A group heavier than a range is a range of its own.
 - `rangeOf(cuts, root)`: the range of a group.
 
 **A row's group can change in one case:** a parent that was missing is replaced by one that is there, or a missing parent comes back in an import. Whoever moves rows has to work out the root when it moves them, not keep an earlier answer.
