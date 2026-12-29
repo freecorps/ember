@@ -20,6 +20,8 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   E2eeBodyConflict: "nothing",
   BlobBacklogFull: "nothing",
   BlobsNotUnderstood: "not a mutation's",
+  ArchiveNotUnderstood: "not a mutation's",
+  ArchiveChanged: "not a mutation's",
   SchemaError: "nothing",
   MigrationRefused: "nothing",
   StorageFormatTooNew: "nothing",

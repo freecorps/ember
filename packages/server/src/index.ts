@@ -19,7 +19,7 @@ export {
   type DueSpec,
 } from "./due.ts";
 export { coldPrefix } from "./files.ts";
-export { COLD_LIMITS, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStatus, type ColdStore, type ColdTableStatus } from "./cold.ts";
+export { COLD_LIMITS, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdLine, type ColdMark, type ColdStatus, type ColdStore, type ColdTableStatus } from "./cold.ts";
 export { COLD_READ, ColdContent, ColdMiss, type ColdReader } from "./cold-read.ts";
 export { readShardRows, retainRules, writeRetained, type RetainManifest, type RetainOptions, type RetainOptionsOf, type RetainRule, type RetainTime } from "./retain.ts";
 export {
@@ -185,7 +185,7 @@ export {
 export { canonicalInteger, makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
 export { LOAD_MAX_DOCS, type ImportLoad, type ImportLoadAnswer, type ImportLoadTable, type LoadClose, type LoadTicket } from "./import-load.ts";
-export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportHashesPage, type ImportLoadSteps, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
+export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportHashesPage, type ImportLoadSteps, type ImportExportPage, type ImportMeta, type ImportColdPage, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
 export { type UpgradeEstimate, type UpgradePhase, type UpgradeState } from "./upgrade.ts";
 export { hasUpgrades } from "./upgrade-state.ts";
 export { countRefs, rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildReport } from "./rebuild.ts";

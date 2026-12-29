@@ -23,6 +23,7 @@ import { finished, importCounting, importTooLarge, importWrote, openImport, sett
 import { answeredLoad, checkLoad, closeLoad, cutInvalid, loadApplied, preparedBy, type ImportInvalid, type ImportLoad, type ImportLoadAnswer, type LoadClose, type LoadTicket } from "./import-load.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, tableLayout, type Layout } from "./layout.ts";
+import type { ColdLine, ColdMark } from "./cold.ts";
 import { countMoved, forgetMoved, movedTimes, placesFor, rememberMoved, toFine, type TakenRuns } from "./fine.ts";
 import { classicTables, toClassic, unpinClassic } from "./migrate.ts";
 import { IMPORT_TIME_END, readStorage, rowidOfId, selectByIds, timeOf, timeSql, type TableStorage } from "./storage.ts";
@@ -74,7 +75,9 @@ export type ImportLoadSteps = {
 };
 /** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
 export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[]; /** Files that these documents name and that the app deleted (`DeleteInUse`): in no `refs`. */ deleted?: string[] };
-export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[]; /** Copies that have rows here (replica tables, and `.replicated()` tables outside `global:main`): left out too. */ copies?: string[] };
+export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[]; /** Copies that have rows here (replica tables, and `.replicated()` tables outside `global:main`): left out too. */ copies?: string[]; /** Its archive of old rows (`.retain()`), whose documents are not among `rows`; absent: the shard has none, or the caller did not ask. */ cold?: ColdMark };
+/** A page of the old rows that are in R2, for an export. `without`: tables that the schema has no more, whose documents are left out. */
+export type ImportColdPage = { docs: ColdLine[]; refs: string[]; deleted?: string[]; without?: string[] };
 /**
  * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
  * stored; a document written again unchanged is left out), when there is one. A throw rolls the whole batch back. The
@@ -673,7 +676,7 @@ export class Importer {
       const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missingFiles = f) }) : null;
       // The next call counts again, and says it again if nothing came.
       finished(exec, missingFiles !== undefined);
-      const moved = touched.size ? countMoved(this.d.driver, (name) => (Object.hasOwn(this.d.manifest.tables, name) ? this.storage(name) : undefined)) : 0;
+      const moved = touched.size ? countMoved(this.d.driver, (name) => (Object.hasOwn(this.d.manifest.tables, name) ? this.storage(name) : undefined), this.d.archived) : 0;
       return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}), ...(moved ? { moved } : {}) };
     });
     this.d.refresh();
@@ -843,13 +846,44 @@ export class Importer {
     const layout = tableLayout(table, t);
     const { rs, next } = this.pageOf(table, after, n);
     const docs = rs.map((r) => decodeRow(layout, r));
-    const refs = [...new Set(docs.flatMap(refsOf(layout.document)))];
-    const { deleted } = this.deletedOf(refs);
-    const gone = new Set(deleted);
-    return { docs, refs: refs.filter((id) => !gone.has(id)), ...(deleted ? { deleted } : {}), next };
+    return { docs, ...this.namedBy(docs.flatMap(refsOf(layout.document))), next };
+  }
+  /** Documents of the archive, as `page` gives those of a table. */
+  archivePage(lines: readonly ColdLine[]): ImportColdPage {
+    this.d.ensureMigrated();
+    const named = new Map<string, ((doc: Record<string, unknown>) => string[]) | null>();
+    const docs: ColdLine[] = [];
+    const refs: string[] = [];
+    for (const line of lines) {
+      let of = named.get(line.table);
+      if (of === undefined) named.set(line.table, (of = Object.hasOwn(this.d.manifest.tables, line.table) ? refsOf(tableLayout(line.table, this.appTable(line.table)).document) : null));
+      if (!of) continue;
+      docs.push(line);
+      for (const id of of(line.doc)) refs.push(id);
+    }
+    const without = [...named].filter(([, of]) => !of).map(([table]) => table);
+    return { docs, ...this.namedBy(refs), ...(without.length ? { without } : {}) };
+  }
+  /** Documents of the archive with the times that they were imported with, as `hash` takes them. */
+  asTheyCame(lines: readonly ColdLine[]): ColdLine[] {
+    const stored = new Map<string, Map<string, number>>();
+    for (const { table, doc } of lines) stored.set(table, (stored.get(table) ?? new Map()).set(doc._id, doc._creationTime));
+    const came = new Map([...stored].map(([table, times]) => [table, movedTimes(this.d.driver, table, times)]));
+    return lines.map((l) => {
+      const time = came.get(l.table)!.get(l.doc._id);
+      return time === undefined ? l : { table: l.table, doc: { ...l.doc, _creationTime: time } };
+    });
   }
 
   // ---------------------------------------------------------------------------------------------- internals
+
+  /** `refs` and `deleted` of a page whose documents name these. */
+  private namedBy(ids: readonly string[]): { refs: string[]; deleted?: string[] } {
+    const refs = [...new Set(ids)];
+    const { deleted } = this.deletedOf(refs);
+    const gone = new Set(deleted);
+    return { refs: refs.filter((id) => !gone.has(id)), ...(deleted ? { deleted } : {}) };
+  }
 
   /** Which of `ids` the app deleted while documents named them. */
   private deletedOf(ids: readonly string[]): { deleted?: string[] } {

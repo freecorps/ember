@@ -47,8 +47,8 @@ export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyM
   for (const [id, { time, at }] of moved) driver.exec(`INSERT OR REPLACE INTO "${MOVED_TABLE}" ("tbl", "id", "time", "at") VALUES (?, ?, ?, ?)`, table, id, time, at);
 }
 
-/** How many documents of the shard are remembered. An entry of one that the app deleted since goes. `storage`: of a table, or undefined when the schema has none of that name. */
-export function countMoved(driver: SqlDriver, storage: (table: string) => TableStorage | undefined): number {
+/** How many documents of the shard are remembered. An entry of one that the app deleted since goes, but not of a table that has rows in the archive (`archived`): it may be one of those. `storage`: of a table, or undefined when the schema has none of that name. */
+export function countMoved(driver: SqlDriver, storage: (table: string) => TableStorage | undefined, archived: (table: string) => boolean = () => false): number {
   if (!hasMoved(driver)) return 0;
   const m = `"${MOVED_TABLE}"`;
   let n = 0;
@@ -56,7 +56,7 @@ export function countMoved(driver: SqlDriver, storage: (table: string) => TableS
     const s = storage(name);
     if (!s) continue;
     const place = s.compact ? `d."_rowid" = ${rowidSql(s, `${m}."at"`)} AND d."_id" = ${m}."id"` : `d."_id" = ${m}."id" AND d."_creationTime" = ${m}."at"`;
-    driver.exec(`DELETE FROM ${m} WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d WHERE ${place})`, name);
+    if (!archived(name)) driver.exec(`DELETE FROM ${m} WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d WHERE ${place})`, name);
     n += Number(rows(driver, `SELECT count(*) AS n FROM ${m} WHERE "tbl" = ?`, name)[0]!.n);
   }
   return n;

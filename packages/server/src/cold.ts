@@ -208,6 +208,8 @@ export type ColdDeps = {
   /** Writes these documents as they are, parents first, with the exceptions of `takeOut`. `moved`: those whose time had to change. */
   putBack(rows: readonly ColdLine[], now: number): { changes: RowChange[]; moved: number };
 };
+/** `ColdStore.mark`. */
+export type ColdMark = { mark: string; files: number; documents: number };
 export type ColdLine = { table: string; doc: Doc };
 export type GroupRow = { table: string; row: SqlRow; doc: Doc };
 
@@ -329,6 +331,16 @@ export class ColdStore {
     if (!ids.length) return () => false;
     const there = new Set(exec(`SELECT h FROM ${COLD_IDS} WHERE h IN (SELECT value FROM json_each(?)) AND file = ?`, JSON.stringify(ids.map(idHash)), file.id).map((r) => Number(r.h)));
     return (id) => there.has(idHash(id));
+  }
+  /** Of these lines of `file`, those that count now. */
+  countedNow(file: ColdFile, lines: readonly ColdLine[]): ColdLine[] {
+    const there = this.counted(file, lines.map((l) => l.doc._id), this.rows);
+    return lines.filter((l) => there(l.doc._id));
+  }
+  /** What the archive has, in a name of its own: another one once a row leaves, comes back or is erased, or a file is written again. */
+  mark(): ColdMark {
+    const files = this.readable();
+    return { mark: `a${idHash(files.map((f) => `${f.id} ${f.key} ${f.upto} ${f.back}`).join("\n"))}`, files: files.length, documents: files.reduce((n, f) => n + f.upto - f.back, 0) };
   }
   /** Whether rows of `table`, or of its group, are in the archive: of the group as it is now, or as it was when they left. */
   holds(table: string): boolean {

@@ -7,7 +7,7 @@
 //
 // The work runs behind the alarm, in slices with other work between them. All it needs to go on after a kill is in the shard.
 
-import { COLD_LIMITS, DocSetHash, EmberError, coldPrefix, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStatus, type ColdStore, type RetainRule, type RowChange } from "@freecorps/ember-server";
+import { COLD_LIMITS, DocSetHash, EmberError, coldPrefix, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdLine, type ColdMark, type ColdStatus, type ColdStore, type ImportColdPage, type RetainRule, type RowChange } from "@freecorps/ember-server";
 import { encodeJsonStable } from "@freecorps/ember-values";
 import { Backoff } from "./blobs.ts";
 import { withTimeout } from "./directory-merge.ts";
@@ -16,6 +16,8 @@ import { pipe } from "./replicated-publish.ts";
 const DAY_MS = 86_400_000;
 /** Meta: until when an import holds the mover. */
 const IMPORT = "cold_import";
+/** Meta: until when what reads the whole shard holds it. */
+const READER = "cold_reader";
 /** Meta: the last restore after which the objects that nothing names were deleted. */
 const SWEPT = "cold_swept";
 
@@ -37,12 +39,16 @@ export const COLD_MOVER = {
   /** After the last call of an import that has not ended, and after the end of one: what verifies it reads the shard's rows. */
   importMs: 7 * DAY_MS,
   importedMs: DAY_MS,
+  /** After a page of an export: who reads the whole shard has asked for the next one long before. */
+  readerMs: 600_000,
   /** How much older than it has to be the oldest row is when the mover starts: a part of `hot`, up to this. It moves all that is old then. */
   lingerMaxMs: 30 * DAY_MS,
   lingerPart: 0.1,
   /** What one request of `ember cold verify` reads: so many files, or more than so many bytes of text. */
   verifyFiles: 16,
   verifyBytes: 16_000_000,
+  /** And one of an export, whose answer has all of it. One file is given whatever its size. */
+  pageBytes: 8_000_000,
   /** How long a group that does not fit in a file is left alone. */
   tooBigMs: 30 * DAY_MS,
   /** How long a file may have lines that count no more, before it is written again without them: one restore of many requests is one such write. */
@@ -86,6 +92,13 @@ export interface ColdHost {
 export type ColdStatusAnswer = ColdStatus & { next: number | null; waitsFor: string | null; lastError: string | null };
 /** A page of `GET cold/verify`. `next`: the file to go on after. */
 export type ColdVerifyAnswer = { files: number; documents: number; bytes: number; wrong: Array<{ file: number; key: string; table: string; problem: string }>; next: number | null };
+/**
+ * The next documents of the archive, for who reads the whole shard. `lost`: files that R2 does not have as they were written, whose documents
+ * are not here. `next`: the file to go on after.
+ */
+export type ColdPage = { rows: ColdLine[]; lost: Array<{ file: number; key: string; table: string; documents: number; problem: string }>; next: number | null };
+/** `GET import/cold`. */
+export type ImportColdAnswer = (ImportColdPage | { tables: Array<{ table: string; count: number; sum: string }> }) & Pick<ColdPage, "lost" | "next">;
 /** Which groups: that of a document, or those of a table whose `by` is in `[from, to)`. `after`: the answer's `next` of the request before. */
 export type ColdRestoreRequest = { id?: string; table?: string; from?: number; to?: number; holdMs: number; after?: number };
 /** `moved`: documents that got another `_creationTime`, less than a µs away or so, as their place was taken. `held`: the root of a group that was still in the shard, or there again, and stays until then. */
@@ -150,6 +163,20 @@ function* slices(groups: readonly ColdGroup[]): Generator<ColdGroup[]> {
 const digestsOf = (docs: ReadonlyArray<Record<string, unknown>>): Promise<Uint8Array[]> =>
   Promise.all(docs.map(async (d) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encodeJsonStable(d))))));
 
+/** `DocSetHash` of the documents of each table. */
+export async function hashOfLines(lines: readonly ColdLine[]): Promise<Array<{ table: string; count: number; sum: string }>> {
+  const hashes = new Map<string, DocSetHash>();
+  for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
+    const some = lines.slice(i, i + COLD_MOVER.lines);
+    for (const [n, d] of (await digestsOf(some.map((l) => l.doc))).entries()) {
+      const { table } = some[n]!;
+      if (!hashes.has(table)) hashes.set(table, new DocSetHash());
+      hashes.get(table)!.addDigest(d);
+    }
+  }
+  return [...hashes].map(([table, { count, sum }]) => ({ table, count, sum }));
+}
+
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 
 export class ColdMover {
@@ -165,6 +192,8 @@ export class ColdMover {
   private readonly wait = new Backoff(() => COLD_MOVER.waitMs, () => COLD_MOVER.retryMaxMs);
   /** Meta `IMPORT`; undefined: read it again. */
   private importUntil: number | undefined;
+  /** Meta `READER`, as `importUntil`. */
+  private readerUntil: number | undefined;
   /** Until then no object may be deleted. */
   private notDeleting = 0;
   /** By table, its first row to leave; undefined: read it again. */
@@ -180,12 +209,12 @@ export class ColdMover {
   /** Rows were written by something else than a commit, or an index is ready. */
   changed(): void {
     this.heads.clear();
-    this.files = this.importUntil = undefined;
+    this.files = this.importUntil = this.readerUntil = undefined;
   }
 
   /** A transaction, or a part of one, rolled back: what it wrote is not there. */
   rolledBack(): void {
-    this.files = this.importUntil = undefined;
+    this.files = this.importUntil = this.readerUntil = undefined;
   }
 
   /**
@@ -202,13 +231,57 @@ export class ColdMover {
   private importHold(): number {
     return (this.importUntil ??= Number(this.host.getMeta(IMPORT) ?? 0));
   }
+  private readerHold(): number {
+    return (this.readerUntil ??= Number(this.host.getMeta(READER) ?? 0));
+  }
+  /** Until when, and why, no row leaves though it is old enough. */
+  private held(): number {
+    return Math.max(this.importHold(), this.readerHold());
+  }
+  private heldBy(now: number): string | null {
+    return this.importHold() > now ? "an import" : this.readerHold() > now ? "an export" : null;
+  }
+
+  /**
+   * For each page of what reads the whole shard: no row leaves for a while, so that each is on one page, and not on two or on none. `mark`: what
+   * the archive was at the page before, or `"1"` at the first. Gives what it is; null: no row ever leaves this shard.
+   */
+  reading(mark: string): ColdMark | null {
+    const store = this.host.store();
+    if (!this.host.rules().size && !store.hasTables()) return null;
+    const until = Date.now() + COLD_MOVER.readerMs;
+    if (this.readerHold() < until - COLD_MOVER.readerMs / 2) this.host.transaction(() => this.host.setMeta(READER, String((this.readerUntil = until))));
+    const now = store.mark();
+    if (mark !== "1" && mark !== now.mark) throw new EmberError("ArchiveChanged", `the old rows of ${this.host.shard()} in R2 changed while they were read (ember cold restore or erase, or a pause of more than ${COLD_MOVER.readerMs / 60_000} minutes): run it again`);
+    return now;
+  }
+  /** The documents of the next files after `after`, once `reading`. */
+  async page(mark: string, after: number): Promise<ColdPage> {
+    const out: ColdPage = { rows: [], lost: [], next: null };
+    const store = this.host.store();
+    let [files, bytes] = [0, 0];
+    for (const { id } of store.readable().filter((f) => f.id > after)) {
+      const f = store.file(id)!;
+      if (files && (files === COLD_MOVER.verifyFiles || bytes + f.size > COLD_MOVER.pageBytes)) return out;
+      files++;
+      bytes += f.size;
+      const got = await this.left(f);
+      // It is the file that `mark` speaks of, and so are its lines that count.
+      this.reading(mark);
+      if ("problem" in got) out.lost.push({ file: id, key: f.key, table: f.table, documents: f.upto - f.back, problem: got.problem });
+      else for (const line of store.countedNow(f, got.rows)) out.rows.push(line);
+      out.next = id;
+    }
+    out.next = null;
+    return out;
+  }
 
   /** What keeps old rows in the shard, for its status. */
   trouble(): { oldRows?: { waitsFor: string | null; lastError: string | null } } {
     const now = Date.now();
     if (this.idle || !this.nextAt(now).length) return {};
     const move = this.moveAt(now);
-    const waitsFor = move === null || move > now ? null : this.importHold() > now ? "an import" : this.waitsFor;
+    const waitsFor = move === null || move > now ? null : (this.heldBy(now) ?? this.waitsFor);
     return waitsFor === null && this.lastError === null ? {} : { oldRows: { waitsFor, lastError: this.lastError } };
   }
 
@@ -264,10 +337,10 @@ export class ColdMover {
     // (An import does not say what it writes: `onChanges` hears of commits.)
     if (this.importHold() > now) this.heads.clear();
     const move = this.moveAt(now);
-    if (move !== null) at.push(Math.max(move, this.retry.until, this.wait.until, this.importHold()));
+    if (move !== null) at.push(Math.max(move, this.retry.until, this.wait.until, this.held()));
     const { deleteAt, cleanAt, sweepAt } = this.look();
     for (const t of [deleteAt, sweepAt]) if (t !== null) at.push(Math.max(t, this.retry.until, this.notDeleting));
-    if (cleanAt !== null) at.push(Math.max(cleanAt, this.retry.until, this.wait.until, this.importHold()));
+    if (cleanAt !== null) at.push(Math.max(cleanAt, this.retry.until, this.wait.until, this.held()));
     return at;
   }
 
@@ -324,7 +397,8 @@ export class ColdMover {
   /** After each wait: what stops the mover may have begun. */
   private check(top?: string): ColdBucket {
     const bucket = this.host.bucket();
-    const why = !bucket || !this.host.runs() ? "the shard stopped" : this.commands ? "an operator's command" : this.importHold() > Date.now() ? "an import" : top !== undefined && !this.host.store().ready(top) ? "an index that is being built" : this.host.blocked();
+    const held = this.heldBy(Date.now());
+    const why = !bucket || !this.host.runs() ? "the shard stopped" : this.commands ? "an operator's command" : held ?? (top !== undefined && !this.host.store().ready(top) ? "an index that is being built" : this.host.blocked());
     if (why !== null) throw new NotNow(why);
     return bucket!;
   }
@@ -471,7 +545,7 @@ export class ColdMover {
   status(): ColdStatusAnswer {
     const now = Date.now();
     const next = this.idle ? null : this.moveAt(now);
-    return { ...this.host.store().status(now), next: next === null ? null : Math.max(next, this.importHold(), this.retry.until, this.wait.until), waitsFor: null, lastError: null, ...this.trouble().oldRows };
+    return { ...this.host.store().status(now), next: next === null ? null : Math.max(next, this.held(), this.retry.until, this.wait.until), waitsFor: null, lastError: null, ...this.trouble().oldRows };
   }
 
   /** The next files after `after`, each read from R2 and compared with what the shard says of it. */
@@ -494,21 +568,32 @@ export class ColdMover {
     return out;
   }
   private async problem(f: ColdFile): Promise<string | undefined> {
+    const ids: Array<{ table: string; id: string }> = [];
+    const problem = await this.lines(f, ({ table, doc }) => ids.push({ table, id: doc._id }));
+    const now = this.host.store().file(f.id);
+    return problem ?? (now && this.host.store().wrong(now, ids));
+  }
+  /** The rows that have left by this file, those that count no more too, if they are what left. */
+  private async left(f: ColdFile): Promise<{ rows: ColdLine[] } | { problem: string }> {
+    const rows: ColdLine[] = [];
+    const { upto } = f;
+    const problem = await this.lines(f, (line, i) => i < upto && rows.push(line));
+    return problem === undefined ? { rows } : { problem };
+  }
+  /** Each line of a file from R2. Answers why it is not the one that was written; undefined: it is. */
+  private async lines(f: ColdFile, each: (line: ColdLine, i: number) => unknown): Promise<string | undefined> {
     const body = await this.get(this.bucket(), f.key);
     if (!body) return "R2 does not have it";
     const lines = await linesOfFile(body).catch(() => null);
     if (!lines) return "it cannot be unpacked";
-    const ids: Array<{ table: string; id: string }> = [];
     // (Of the lines that counted when it was asked for: more may since.)
     const hash = new DocSetHash();
     for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
       const some = lines.slice(i, i + COLD_MOVER.lines).map(readLine);
-      ids.push(...some.map(({ table, doc }) => ({ table, id: doc._id })));
+      some.forEach((line, n) => each(line, i + n));
       for (const d of await digestsOf(some.slice(0, Math.max(0, f.upto - i)).map((x) => x.doc))) hash.addDigest(d);
     }
-    if (hash.sum !== f.sum) return "its documents are not those that left the shard";
-    const now = this.host.store().file(f.id);
-    return now && this.host.store().wrong(now, ids);
+    return hash.sum === f.sum ? undefined : "its documents are not those that left the shard";
   }
   private bucket(): ColdBucket {
     const bucket = this.host.bucket();

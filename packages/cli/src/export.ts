@@ -9,14 +9,16 @@
 //   blobs/<base64url(shard)>/<id>                       the bytes of the others
 // `version` is 2 when a shard has bodies, so that a CLI that does not know them refuses the file instead of importing it without them.
 // A file or a body that a document names, or that the shard lists, and whose bytes it does not have is said, and named in `missing`.
+// The old rows of a shard that are in R2 (`.retain()`) are lines of their table like any other, after those of the shard; `archived` says how many.
 // Read through the admin endpoints `import/meta`, `import/export` and `files/content`; written back through the same
 // `import/*` endpoints the Convex import uses (ids, `_creationTime` and storage ids kept).
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { isProjectionTable, refsOf, REPLICATED_SOURCE, type ForeignIds, type ImportBody, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
+import { isProjectionTable, refsOf, REPLICATED_SOURCE, type ForeignIds, type ImportBody, type ImportColdPage, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { sendBodies, type OutBody } from "./import-bodies.ts";
@@ -32,7 +34,7 @@ export interface ExportManifest {
   version: 1 | 2;
   project: string;
   createdAt: number;
-  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Files and bodies that its documents name, or that it lists, and whose bytes it did not have. */ missing?: string[]; /** Files that its documents name and that the app had deleted (`storage: { deleteInUse: "allow" }`). */ deleted?: string[]; /** `.replicated()` tables with rows here, which are copies and not in the export. */ copies?: string[]; /** Of those, the rows that the source did not have either: no shard of the export has them. */ unsourced?: Record<string, Unsourced> }>;
+  shards: Array<{ name: string; foreignIds: ForeignIds | null; classicTables: string[]; tables: Record<string, number>; files: number; /** Bodies of `v.blob()` fields. */ blobs?: number; /** Files and bodies that its documents name, or that it lists, and whose bytes it did not have. */ missing?: string[]; /** Files that its documents name and that the app had deleted (`storage: { deleteInUse: "allow" }`). */ deleted?: string[]; /** Of its documents, those that came from its archive in R2 (`.retain()`). */ archived?: number; /** Documents of the archive that it could not give: R2 does not have their file as it was written. */ archiveLost?: number; /** `.replicated()` tables with rows here, which are copies and not in the export. */ copies?: string[]; /** Of those, the rows that the source did not have either: no shard of the export has them. */ unsourced?: Record<string, Unsourced> }>;
 }
 
 type ShardEntry = ExportManifest["shards"][number];
@@ -45,6 +47,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
   // Written to `<out>.partial` and renamed when complete: a failed export never leaves a truncated zip at `out`.
   const partial = `${o.out}.partial`;
   const zip = new ZipWriter(partial);
+  let spool: string | undefined;
   try {
     const manifest: ExportManifest = { format: EXPORT_FORMAT, version: 1, project: o.project.config.project, createdAt: Date.now(), shards: [] };
     const files = new Map<string, Array<{ entry: ShardEntry; id: string }>>();
@@ -57,36 +60,78 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
     /** The runtime says what its documents name, and gives a body by its id. */
     let says = false;
     let local: ((table: string, docs: readonly unknown[]) => string[]) | undefined;
+    /** Of the shard that is read: what its archive was at the page before, for the runtime to compare. */
+    let cold: string | undefined;
+    const names = (p: { refs?: string[]; deleted?: string[] }, o: { named?: Set<string>; deleted?: Set<string> }) => {
+      for (const id of p.refs ?? []) o.named?.add(id);
+      for (const id of p.deleted ?? []) {
+        o.named?.delete(id);
+        o.deleted?.add(id);
+      }
+    };
     const pages = async function* (shard: string, table: string, count: (n: number) => void, o: { ids?: string[]; named?: Set<string>; deleted?: Set<string> } = {}) {
       let after = 0;
       for (;;) {
-        const p = await admin.call<ImportExportPage>("GET", `/api/_ember/import/export?${new URLSearchParams({ shard, table, after: String(after), limit: "1000", blobs: "1", ...(o.ids ? { ids: o.ids.join(",") } : {}) })}`);
+        const p = await admin.call<ImportExportPage>("GET", `/api/_ember/import/export?${new URLSearchParams({ shard, table, after: String(after), limit: "1000", blobs: "1", ...(cold ? { cold } : {}), ...(o.ids ? { ids: o.ids.join(",") } : {}) })}`);
         count(p.docs.length);
         // (An older runtime does not say what they name: this project's schema does.)
         says ||= p.refs !== undefined;
-        if (o.named) for (const id of p.refs ?? (local ??= await localRefs(project, log))(table, p.docs)) o.named.add(id);
-        for (const id of p.deleted ?? []) {
-          o.named?.delete(id);
-          o.deleted?.add(id);
-        }
+        names(p.refs || !o.named ? p : { ...p, refs: (local ??= await localRefs(project, log))(table, p.docs) }, o);
         for (const d of p.docs) yield `${encodeJson(d)}\n`;
         if (p.next === null) return;
         after = p.next;
       }
     };
+    /** The old rows of `shard`, as lines in a file for each table: a file of the archive has rows of several, and is read once. */
+    const archive = async (shard: string, entry: ShardEntry, o: { named: Set<string>; deleted: Set<string> }) => {
+      const tables = new Map<string, { path: string; rows: number }>();
+      const without = new Set<string>();
+      for (let after: number | null = 0; after !== null; ) {
+        const p: ImportColdPage & { lost: Array<{ key: string; table: string; documents: number; problem: string }>; next: number | null } = await admin.call("GET", `/api/_ember/import/cold?${new URLSearchParams({ shard, cold: cold!, after: String(after) })}`);
+        const lines = new Map<string, string[]>();
+        for (const { table, doc } of p.docs) {
+          if (!lines.has(table)) lines.set(table, []);
+          lines.get(table)!.push(`${encodeJson(doc)}\n`);
+        }
+        for (const [table, some] of lines) {
+          let t = tables.get(table);
+          if (!t) tables.set(table, (t = { path: join((spool ??= mkdtempSync(`${partial}.`)), String(tables.size)), rows: 0 }));
+          await appendFile(t.path, some.join(""));
+          t.rows += some.length;
+        }
+        names(p, o);
+        for (const t of p.without ?? []) without.add(t);
+        for (const f of p.lost) {
+          entry.archiveLost = (entry.archiveLost ?? 0) + f.documents;
+          log(`warning: ${shard}: ${f.documents} old rows of ${f.table} and what is below them are not in the export: ${f.problem} (${f.key})`);
+        }
+        after = p.next;
+      }
+      if (without.size) log(`${shard}: old rows of ${[...without].sort().join(", ")} left out: the schema has no such table any more`);
+      return tables;
+    };
     for (const shard of [...new Set(o.shards)].sort()) {
-      const meta = await admin.call<ImportMeta>("GET", `/api/_ember/import/meta?blobs=1&shard=${encodeURIComponent(shard)}`);
+      const meta = await admin.call<ImportMeta>("GET", `/api/_ember/import/meta?blobs=1&cold=1&shard=${encodeURIComponent(shard)}`);
+      cold = meta.cold?.mark;
       const entry: ShardEntry = { name: shard, foreignIds: meta.foreignIds, classicTables: meta.classicTables, tables: {}, files: 0 };
       /** What the documents name and none of the lists below has. */
       const named = new Set<string>();
       /** What they name and the app has deleted (`DeleteInUse`): nothing is lacking. */
       const deleted = new Set<string>();
+      const old = meta.cold?.files ? await archive(shard, entry, { named, deleted }) : new Map<string, { path: string; rows: number }>();
       for (const t of meta.tables) {
-        if (!t.rows) continue;
+        const o = old.get(t.name);
+        if (!t.rows && !o) continue;
         let n = 0;
-        await zip.add(`shards/${b64url(shard)}/${t.name}/documents.jsonl`, pages(shard, t.name, (k) => (n += k), { named, deleted }));
-        entry.tables[t.name] = n;
+        await zip.add(`shards/${b64url(shard)}/${t.name}/documents.jsonl`, (async function* () {
+          yield* pages(shard, t.name, (k) => (n += k), { named, deleted });
+          if (o) yield* createReadStream(o.path);
+        })());
+        entry.tables[t.name] = n + (o?.rows ?? 0);
+        if (o) entry.archived = (entry.archived ?? 0) + o.rows;
       }
+      if (spool) rmSync(spool, { recursive: true });
+      spool = undefined;
       if (meta.projections?.length) log(`${shard}: ${meta.projections.join(", ")} left out: a projection's rows are other shards', and come back by themselves`);
       if (meta.copies?.length) log(`${shard}: ${meta.copies.join(", ")} left out: here they are copies, whose rows come from their source`);
       // (`<source>:<table>` has another source, and only its applier ever wrote it.)
@@ -146,7 +191,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
       for (const id of named) lack(entry, id);
       if (deleted.size) entry.deleted = [...deleted].sort();
       manifest.shards.push(entry);
-      log(`${shard}: ${Object.values(entry.tables).reduce((a, b) => a + b, 0)} documents, ${entry.files} files${entry.blobs ? `, ${entry.blobs} v.blob() bodies` : ""}`);
+      log(`${shard}: ${Object.values(entry.tables).reduce((a, b) => a + b, 0)} documents${entry.archived ? ` (${entry.archived} of them old rows from R2)` : ""}, ${entry.files} files${entry.blobs ? `, ${entry.blobs} v.blob() bodies` : ""}`);
     }
     for (let i = 0; i < bodies.length; i += BODIES_AT_ONCE) {
       const some = bodies.slice(i, i + BODIES_AT_ONCE);
@@ -173,6 +218,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
   } catch (e) {
     await zip.abort();
     rmSync(partial, { force: true });
+    if (spool) rmSync(spool, { recursive: true, force: true });
     throw e;
   }
 }
@@ -184,7 +230,9 @@ const IDS_PER_CALL = 100;
 export function exportLacks(m: ExportManifest): string | null {
   const some = m.shards.filter((s) => s.missing?.length);
   const files = some.length ? `it lacks ${some.map((s) => `${s.missing!.length} file(s) or v.blob() bodies of ${s.name}`).join(", ")} (named above, and in its ember-export.json)` : null;
-  const all = [files, copiesLack(m.shards)].filter((x) => x !== null);
+  const lost = m.shards.filter((s) => s.archiveLost);
+  const archive = lost.length ? `it lacks ${lost.map((s) => `${s.archiveLost} old rows of ${s.name}`).join(", ")}, whose files R2 does not have as they were written (ember cold verify)` : null;
+  const all = [files, archive, copiesLack(m.shards)].filter((x) => x !== null);
   return all.length ? `the export is not whole: ${all.join("; ")}` : null;
 }
 

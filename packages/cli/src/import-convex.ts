@@ -33,6 +33,7 @@ import {
   type ImportFilesResult,
   type ImportBatchResult,
   type ImportFinishResult,
+  type ColdMark,
   type ImportHashesPage,
   type ImportHashPage,
   type ImportLoadAnswer,
@@ -631,20 +632,42 @@ export async function finishImport(admin: AdminClient, shard: string): Promise<{
   return { missing, moved };
 }
 
-/** The hash of each of `tables` in `shard`. `several`: the runtime answers for more than one at a time. */
-export async function hashTables(admin: AdminClient, shard: string, tables: readonly string[], several: boolean): Promise<Map<string, DocSetHash>> {
+/**
+ * The hash of each of `tables` in `shard`, with its old rows in R2 (`.retain()`). `several`: the runtime answers for more than one at a time.
+ * `lost`: hears of a file of old rows that R2 does not have as it was written.
+ */
+export async function hashTables(admin: AdminClient, shard: string, tables: readonly string[], several: boolean, lost: (line: string) => void = () => {}): Promise<Map<string, DocSetHash>> {
+  for (let n = 1; ; n++) {
+    try {
+      return await hashesOf(admin, shard, tables, several, lost);
+    } catch (e) {
+      // (Its archive changed between two pages.)
+      if ((e as { code?: string }).code !== "ArchiveChanged" || n === 3) throw e;
+    }
+  }
+}
+async function hashesOf(admin: AdminClient, shard: string, tables: readonly string[], several: boolean, lost: (line: string) => void): Promise<Map<string, DocSetHash>> {
   const out = new Map(tables.map((t) => [t, new DocSetHash()]));
+  let cold: ColdMark | undefined;
   const get = <T>(q: Record<string, string>, after: string | number | null) => admin.call<T>("GET", `/api/_ember/import/hash?${new URLSearchParams({ shard, ...q, limit: "2000", ...(after === null ? {} : { after: String(after) }) })}`);
   // (A URL has room for so many names.)
   for (let i = 0; i < tables.length; i += several ? 50 : 1) {
     const some = tables.slice(i, i + 50);
     for (let after: string | number | null = null; ; ) {
-      const page: { tables: ImportHashesPage["tables"]; next: string | number | null } = several
-        ? await get<ImportHashesPage>({ tables: some.join(",") }, after)
+      const page: { tables: ImportHashesPage["tables"]; next: string | number | null; cold?: ColdMark } = several
+        ? await get<ImportHashesPage & { cold?: ColdMark }>({ tables: some.join(","), cold: cold?.mark ?? "1" }, after)
         : await get<ImportHashPage>({ table: some[0]! }, after).then((p) => ({ tables: [{ table: some[0]!, ...p }], next: p.next }));
       for (const t of page.tables) out.get(t.table)!.merge(t);
+      cold = page.cold;
       if ((after = page.next) === null) break;
     }
+  }
+  // (None in a runtime that does not say, or in a shard whose rows never leave.)
+  for (let after: number | null = cold?.files ? 0 : null; after !== null; ) {
+    const page: { tables: ImportHashesPage["tables"]; lost: Array<{ key: string; table: string; documents: number; problem: string }>; next: number | null } = await admin.call("GET", `/api/_ember/import/cold?${new URLSearchParams({ shard, cold: cold!.mark, hash: "1", after: String(after) })}`);
+    for (const t of page.tables) out.get(t.table)?.merge(t);
+    for (const f of page.lost) lost(`${shard}: ${f.documents} old rows of ${f.table} and what is below them cannot be compared: ${f.problem} (${f.key})`);
+    after = page.next;
   }
   return out;
 }
@@ -1505,7 +1528,7 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
     const found = new Map<string, Map<string, DocSetHash>>();
     const window = new Window<{ shard: string; bytes: number; bodyBytes: number }>(o.concurrency ?? 64, async ({ shard }) => {
       // Not a copy: the import writes none, and its rows follow the source's in their own time.
-      found.set(shard, await hashTables(admin, shard, tables.filter((t) => !isCopy(manifest, t, shard)), several));
+      found.set(shard, await hashTables(admin, shard, tables.filter((t) => !isCopy(manifest, t, shard)), several, (line) => (warnings.push(line), log(`warning: ${line}`))));
     });
     admin.onBusy = () => window.busy();
     for (const shard of sorted) if (!window.over) await window.push({ shard, bytes: 0, bodyBytes: 0 });
