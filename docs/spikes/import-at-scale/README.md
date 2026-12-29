@@ -20,7 +20,7 @@ The target answers at once.
 | 100 | 100,282 | 2,300 | 43.6 | 3,100 | 209,869 | 151 MB |
 | 5,000 | 114,517 | 83,159 | 1.4 | 123,159 | 2,127 | not measured |
 
-Every 5,000 lines the importer sends what it holds for every shard, so that its checkpoint is one line number. A snapshot is in the order of random ids, so with many shards each of those sends is one or two documents. The requests also go one after the other: 123,159 of them at 30 ms are an hour, for 114,517 documents. The rate at 5,000 shards is low without any network too. For each (shard, table) the importer writes its whole state file again, with the list of all shards, and it syncs the record of sent documents before each batch. Which of the two costs more was not measured.
+Every 5,000 lines the importer sends what it holds for every shard, so that its checkpoint is one line number. A snapshot is in the order of random ids, so with many shards each of those sends is one or two documents. The requests also go one after the other: 123,159 of them at 30 ms are an hour, for 114,517 documents. The rate at 5,000 shards is low without any network too. For each (shard, table) the importer writes its whole state file again, with the list of all shards.
 
 ## The prototype
 
@@ -37,7 +37,9 @@ First every document goes through the importer's own pipeline to one of 64 files
 - A request carries documents of several tables. With one table a request, the last-but-one row would need up to seven times as many.
 - One shard takes one batch after another, so it is bound by the round trip: 500 documents in 30 ms and the time to write them.
 - The window was not full where 2 of the 64 files held fewer shards than it has places.
-- The plan takes 3.7 times the ZIP on disk (285 MB for 77 MB).
+- The plan takes 285 MB on disk: 1.27 times the 225 MB of uncompressed tables. These documents compress well, to a ZIP of 77 MB.
+- The plan's rate leaves out what the importer does with files, bodies and the check of a document. An independent review measured 1.4 µs a document for that, on top of about 2.1: some 280,000 documents/s.
+- Larger parts (about 71 MB) took 725 MB of memory, in the same review.
 
 ## Reading the snapshot
 
