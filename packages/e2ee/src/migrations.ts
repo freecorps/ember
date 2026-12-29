@@ -74,6 +74,7 @@ import {
   internalMutationGeneric,
   internalQueryGeneric,
   makeFunctionReference,
+  readShardRows,
   v,
   writeRetained,
   type E2eeClientManifest,
@@ -1114,7 +1115,8 @@ export class E2eeMigrations {
           const orgId = self.options.e2ee.orgId(ctx);
           const shard = self.options.e2ee.shardOf(orgId);
           const n = Math.min(Math.max(1, a.batchSize), MAX_MIGRATION_BATCH);
-          const read = (numItems: number) => (ctx.db as Db).query(a.table).paginate({ cursor: a.cursor, numItems });
+          // (No document of the archive of `.retain()`: none can be written.)
+          const read = (numItems: number) => readShardRows(ctx, () => (ctx.db as Db).query(a.table).paginate({ cursor: a.cursor, numItems }));
           let p = read(n);
           const json = p.page.map((doc) => ({ doc, json: encodeJsonStable(doc).length }));
           const fit = pageFit(json, Object.keys(t.bodies ?? {}), a.grants === true);
@@ -1424,6 +1426,8 @@ export class E2eeMigrations {
         // longer accepts) is read again on the next pass.
         const code = (e as { code?: unknown }).code;
         if (code === "E2eeConflict") return "conflict";
+        // It left for the archive since the page was read.
+        if (code === "ArchivedDocument") return "gone";
         refused ??= `document ${item.id}, ${typeof code === "string" ? code : "an error"}`;
         return "refused";
       }

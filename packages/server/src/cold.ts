@@ -67,9 +67,9 @@ export const COLD_LIMITS = {
   /** Of one group, which leaves in one transaction: its rows are in memory, their lines, and what subscribers and the change log hear. */
   group: 4_000_000,
 };
-/** Rows read at a time, and bytes of one above which it is read by itself: how much one statement gives is then known. */
 /** Values of `by` in memory: 4 MB. */
 const KNOWN_TIMES = 500_000;
+/** Rows read at a time, and bytes of one above which it is read by itself: how much one statement gives is then known. */
 const SCAN = { rows: 50, bytes: 20_000 };
 
 /**

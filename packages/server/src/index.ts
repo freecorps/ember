@@ -21,7 +21,7 @@ export {
 export { coldPrefix } from "./files.ts";
 export { COLD_LIMITS, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStore } from "./cold.ts";
 export { COLD_READ, ColdContent, ColdMiss, type ColdReader } from "./cold-read.ts";
-export { retainRules, writeRetained, type RetainManifest, type RetainOptions, type RetainOptionsOf, type RetainRule, type RetainTime } from "./retain.ts";
+export { readShardRows, retainRules, writeRetained, type RetainManifest, type RetainOptions, type RetainOptionsOf, type RetainRule, type RetainTime } from "./retain.ts";
 export {
   GLOBAL_INDEXES_MAX,
   globalIndexId,

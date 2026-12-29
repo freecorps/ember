@@ -27,7 +27,7 @@ export const schema = defineSchema({
     pages: defineTable({ title: v.string(), body: v.optional(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "body"], wkms: ["scope-aes-gcm", "hpke-x25519"] }),
     /** #203: a field that holds a bare `v.file()` or an `E2eeFileRef`: the runners write `EMBERF2` there. */
     refs: defineTable({ title: v.string(), file: v.optional(v.union(v.file(), e2eeFileRefValidator)) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "file"], wkms: ["scope-aes-gcm", "hpke-x25519"] })
-      // Frozen 1 ms after they are written, for all but a data migration.
+      // Frozen 1 ms after they are written, for all but a data migration. (They leave for the archive only where a test says so.)
       .retain({ hot: 1, by: "_creationTime" }),
   },
 });

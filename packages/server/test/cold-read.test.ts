@@ -1,7 +1,7 @@
 // What a query reads of the rows that left its shard (`src/cold-read.ts`, #222, docs/design/cold-tier.md §7.4). The shard has a twin with
 // the same rows that never archived one: what the design says is read has to be what the twin gives, byte for byte.
 import { afterEach, describe, expect, test } from "vitest";
-import { COLD_READ, ColdContent, ColdMiss, defineSchema, defineTable, mergeStreams, mutationGeneric, NestedQueryMemo, queryGeneric, seededRandom, v, type QueryCtx } from "../src/index.ts";
+import { COLD_READ, ColdContent, ColdMiss, defineSchema, defineTable, mergeStreams, mutationGeneric, NestedQueryMemo, queryGeneric, readShardRows, seededRandom, v, type QueryCtx } from "../src/index.ts";
 import { DAY, NOW, archive, at, error, FORMATS, groupsNow, shards, type T } from "./cold-shard.ts";
 import { prng } from "./fixtures.ts";
 
@@ -97,7 +97,7 @@ describe.each(FORMATS)("%s", (_, opts) => {
     expect(cold.cold.readable()).toHaveLength(5);
     const at = [...files.texts.values()].flatMap((text) => [...new Set([...text.matchAll(/"closedAt":(\d+)/g)].map((m) => m[1]))]);
     const most = Math.max(...at.map((x) => at.filter((y) => x === y).length));
-    const seen = (q: any) => [q.value, q.readSet.map(({ archive: _, ...e }: any) => e)];
+    const seen = (q: any) => [q.value, q.readSet];
     for (const id of ids) {
       expect(seen(files.run((db) => db.get(id as never)))).toEqual(seen(hot.run((db) => db.get(id as never))));
       const below = (db: any) => {
@@ -134,14 +134,15 @@ describe.each(FORMATS)("%s", (_, opts) => {
       const pinned = (db: any) => build(db).paginate({ numItems: n, cursor: null, endCursor: first.continueCursor });
       expect([say, seen(files.run(pinned))]).toEqual([say, seen(hot.run(pinned))]);
       // However few files a run may open, no row is missed or given twice.
-      Object.assign(COLD_READ, { files: pick([1, 2, 4]) });
+      const few = pick([1, 2, 4]);
+      Object.assign(COLD_READ, { files: few, tied: pick([few, limits.tied]) });
       let some: any[] | undefined;
       try {
         some = pages(files.run, build, n).flat();
       } catch (e) {
         expect(e).toMatchObject({ code: "ArchiveTooWide" });
         // Only since that many files have orders of one same time.
-        expect(most).toBeGreaterThan(COLD_READ.files);
+        expect(most).toBeGreaterThan(COLD_READ.tied);
       }
       if (some) expect([say, some]).toEqual([say, b.flat()]);
       Object.assign(COLD_READ, limits);
@@ -183,11 +184,16 @@ test("a run opens so many files and so many bytes: a page ends there, any other 
   expect(files.run(newest(20, page.continueCursor)).value).toMatchObject({ page: old.slice(0, 4).reverse().map((_id) => ({ _id })), isDone: true });
   const get = (n: number) => (db: any) => old.slice(0, n).map((id) => db.get(id)._id);
   expect(files.run(get(8)).value).toEqual(old.slice(0, 8));
-  const refused = { code: "ArchiveTooWide", data: limits };
+  const refused = { code: "ArchiveTooWide", data: { files: limits.files, bytes: limits.bytes } };
   expect(error(() => files.run(get(9)))).toEqual(refused);
   expect(error(() => files.run((db: any) => old.map((id) => db.query("lines").withIndex("by_order_qty", (q: any) => q.eq("order", id)).collect())))).toEqual(refused);
-  // A page after so many of other files has none left for its own, and would give the same cursor for ever.
-  expect(error(() => pages((f) => files.run((db) => (get(8)(db), f(db))), (db) => db.query("orders").withIndex("by_closed").order("desc"), 20))).toEqual(refused);
+  // A page after so many of other files opens the one where it starts all the same: without it, it would give the same cursor for ever.
+  const after = (f: any) => files.run((db: any) => (get(8)(db), f(db)));
+  const list = (db: any) => db.query("orders").withIndex("by_closed").order("desc");
+  expect(pages(after, list, 20).flat().map((d) => d._id)).toEqual([...old].reverse());
+  COLD_READ.tied = 8;
+  expect(error(() => pages(after, list, 20))).toEqual(refused);
+  COLD_READ.tied = limits.tied;
   // What a file has in memory counts, and one is opened however large it is.
   COLD_READ.bytes = Math.max(...[...files.texts.values()].map((x) => x.length)) * 3;
   expect([error(() => files.run(get(3))), error(() => files.run(get(4)))]).toEqual(["written", { code: "ArchiveTooWide", data: { files: 8, bytes: COLD_READ.bytes } }]);
@@ -220,14 +226,46 @@ test("a page of one time reads the files that have it", () => {
   expect([files.run(at(44)).value.page.length, files.fetches.length]).toEqual([1, 2]);
 });
 
-test("a read set says where the archive had a part, which it may not have in memory the next time", () => {
+test.each(["desc", "asc"])("a list goes on through one time that more files have than a run may open else: %s", (dir) => {
+  const { cold: t, hot, both } = twins();
+  const files = shelf(t);
+  // Invoices by the day they were due, each paid late, when its day had long been archived.
+  for (let i = 0; i < 20; i++) {
+    both({ closed: NOW - 50 * DAY });
+    both({ closed: NOW - (i % 2 ? 60 : 40) * DAY });
+    files.add(archive(t));
+  }
+  for (let i = 0; i < 24; i++) {
+    both({ closed: NOW - (i % 2 ? 45 : 55) * DAY - i });
+    files.add(archive(t));
+  }
+  const build = (db: any) => db.query("orders").withIndex("by_closed").order(dir);
+  const of = (db: any) => db.query("orders").withIndex("by_closed", (q: any) => q.eq("closedAt", NOW - 50 * DAY)).order(dir);
+  for (const n of [3, 7]) for (const list of [build, of]) expect(pages(files.run, list, n).flat()).toEqual(pages(hot.run, list, n).flat());
+  // Of the others it asks for no more than a run may open.
+  files.memory.clear();
+  files.fetches.length = 0;
+  files.run((db: any) => build(db).paginate({ numItems: 50, cursor: null }));
+  expect(files.fetches.flat()).toHaveLength(8);
+  files.run((db: any) => db.query("orders").withIndex("by_closed", (q: any) => (dir === "asc" ? q.gte("closedAt", NOW - 50 * DAY) : q.lte("closedAt", NOW - 50 * DAY))).order(dir).paginate({ numItems: 50, cursor: null }));
+  expect(new Set(files.fetches.flat()).size).toBe(20);
+  // Up to so many of them, and of the bytes that a run may have.
+  COLD_READ.tied = 19;
+  expect(error(() => pages(files.run, build, 3))).toMatchObject({ code: "ArchiveTooWide" });
+  Object.assign(COLD_READ, limits, { bytes: 1000 });
+  expect(error(() => pages(files.run, build, 3))).toMatchObject({ code: "ArchiveTooWide" });
+});
+
+test("readShardRows: what it runs sees what a mutation sees, and asks for no file", () => {
   const { files, old, recent } = history(2, 1, 2, { lines: 1 });
-  const says = (f: (db: any) => unknown) => files.run(f).readSet.map((e) => e.archive === true);
-  const lines = (id: unknown) => (db: any) => db.query("lines").withIndex("by_order_qty", (q: any) => q.eq("order", id).eq("qty", 0));
-  expect(says((db) => [db.get(recent[0]), db.get(old[0]), lines(recent[0])(db).collect(), lines(old[0])(db).collect()])).toEqual([false, true, false, true]);
-  expect(says((db) => [mergeStreams([lines(recent[0])(db), lines(old[0])(db)], ["_creationTime"]).collect(), db.query("orders").collect()])).toEqual([false, true, false]);
-  // Also when a page did not get to it.
-  expect(says(newest(1))).toEqual([true]);
+  const ids = (r: any) => r.page.map((d: any) => d._id);
+  const both = files.run((db) => [readShardRows({ db }, () => ids(newest(9)(db))), ids(newest(9)(db))]).value;
+  expect(both).toEqual([[...recent].reverse(), [...old, ...recent].reverse()]);
+  files.fetches.length = 0;
+  expect(error(() => files.run((db) => readShardRows({ db }, () => db.get(old[0] as never))))).toEqual({ code: "ArchivedDocument", data: { table: "orders", id: old[0] } });
+  // Nor does a failure in it leave the rest of the query without the archive.
+  expect(files.run((db) => [error(() => readShardRows({ db }, () => db.get(old[0] as never))), db.get(old[0] as never)]).value).toMatchObject([{ code: "ArchivedDocument" }, { _id: old[0] }]);
+  expect(files.fetches).toEqual([]);
 });
 
 test("files are asked for together only as far as the run may open them, and a query between two turns of a move sees what has left", () => {

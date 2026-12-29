@@ -109,6 +109,19 @@ export function writeRetained<T>(ctx: { db: unknown }, write: () => T): T {
   return run ? run(write) : write();
 }
 
+/** On the engine's `ctx.db` of a query: runs a function whose reads do not go to the archive. */
+export const READ_SHARD = Symbol.for("ember.readShardRows");
+
+/**
+ * Runs `read`, whose reads through the `ctx` of a query see the rows of the **shard alone**, as those of a mutation do: `paginate` does
+ * not go on into the archive of a table with `.retain()`, and `ctx.db.get` of an archived id is `ArchivedDocument`. For what reads rows
+ * in order to write them, as a data migration does.
+ */
+export function readShardRows<T>(ctx: { db: unknown }, read: () => T): T {
+  const run = (ctx.db as { [READ_SHARD]?: (f: () => T) => T })[READ_SHARD];
+  return run ? run(read) : read();
+}
+
 /** What the engine and the mover ask of a table with `.retain()`. */
 export type RetainRule = {
   readonly table: string;

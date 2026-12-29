@@ -55,6 +55,15 @@ const app: EmberConfig = {
       order: query({ args: { id: v.id("orders") }, handler: ((ctx: any, { id }: any) => [ctx.db.get(id)?.name, ctx.db.query("lines").withIndex("by_order", (q: any) => q.eq("order", id)).collect().map((l: any) => l.text)]) as never }),
       rename: mutation({ args: { id: v.id("orders"), name: v.string() }, handler: ((ctx: any, { id, name }: any) => ctx.db.patch(id, { name })) as never }),
       read: mutation({ args: { id: v.id("orders") }, handler: ((ctx: any, { id }: any) => ctx.db.get(id)?.name) as never }),
+      // Its check reads an old row, and it does not.
+      desk: query({ args: { old: v.id("orders"), hot: v.id("orders") }, authorize: ((ctx: any, { old, hot }: any) => {
+        if (!ctx.db.get(old) || !ctx.db.get(hot)) throw new Error("no");
+      }) as never, handler: ((ctx: any, { hot }: any) => ctx.db.get(hot).name) as never }),
+      // It reads an old row only while the other one says so.
+      link: query({ args: { old: v.id("orders"), hot: v.id("orders") }, handler: ((ctx: any, { old, hot }: any) => {
+        const { name } = ctx.db.get(hot);
+        return name === "old" ? ctx.db.get(old).name : name;
+      }) as never }),
       hot: query({ args: {}, handler: ((ctx: any) => ctx.db.query("orders").collect().length) as never }),
       whose: query({ args: { n: v.number() }, handler: ((ctx: any, { n }: any) => [ctx.auth.getUserIdentity()?.subject ?? null, ctx.db.query("orders").withIndex("by_closed").paginate({ numItems: n, cursor: null }).page.length]) as never }),
     },
@@ -262,7 +271,7 @@ describe("over a socket", () => {
     sub(c, 1, "page", { n: 9 });
     const { ik } = await c.waitFor<any>(is("snap"));
     sub(c, 2, "order", { id: ids.b });
-    const row = await c.waitFor<any>(is("snap"));
+    await c.waitFor<any>(is("snap"));
     /** With what it has, over a socket and over HTTP. */
     const back = async (version: number) => {
       const { c } = await open();
@@ -321,11 +330,48 @@ describe("over a socket", () => {
     r2.open();
     await evicted(shardStub(shard));
     expect(await back(two.version + 3)).toEqual(newest);
-    // What never reads the archive is as it was.
-    const { c: hot } = await open();
-    hot.send({ t: "sub", qid: 2, fn: "t:order", args: { id: ids.b }, resume: { version: two.version + 3, epoch, ik: row.ik } });
-    expect(await hot.waitFor(is("snap"))).toMatchObject({ unchanged: true });
-    hot.close();
+  });
+
+  it.each([
+    ["whose check waited", "desk", ["B"]],
+    ["that waited for an old row, which it does not read any more", "link", ["old", "C"]],
+  ])("nor is that of a query %s", async (_, fn, names) => {
+    const { shard, ids, rename } = await shop({ a: 40, b: 1 });
+    const open = async () => {
+      const c = await connect(shard);
+      c.send({ t: "hello", protocol: 1, clientId: "c1", features: ["ident"], token: "good:ada" });
+      return { c, epoch: (await c.waitFor<any>(is("ready"))).epoch };
+    };
+    const { c, epoch } = await open();
+    const args = { old: ids.a, hot: ids.b };
+    sub(c, 1, fn, args);
+    const { ik } = await c.waitFor<any>(is("snap"));
+    sub(c, 2, "order", { id: ids.b });
+    await snap(c, 2);
+    const r2 = gate();
+    await evicted(shardStub(shard));
+    await bucket(shard, r2.get);
+    let version = 0;
+    for (const name of names) {
+      await rename("b", name);
+      const p = await c.waitFor<any>(is("patch", (m) => m.changes.length > 0));
+      expect(p.changes.map((x: any) => x.qid)).toEqual([2]);
+      version = p.version;
+    }
+    c.close();
+    await expect.poll(() => inside(shard, (_i, s) => s.getWebSockets().length)).toBe(0);
+    r2.open();
+    await expect.poll(() => inside(shard, (i) => (i.oldRows as unknown as { free: number }).free)).toBe(2);
+    const back = async () => {
+      const { c } = await open();
+      c.send({ t: "sub", qid: 1, fn: `t:${fn}`, args, resume: { version, epoch, ik } });
+      const s = await c.waitFor<any>(is("snap"));
+      c.close();
+      return s.unchanged ?? s.value;
+    };
+    expect(await back()).toBe(names.at(-1));
+    await evicted(shardStub(shard));
+    expect(await back()).toBe(names.at(-1));
   });
 
   it("while R2 fails, its subscribers are told once, and get the value when it works", async () => {

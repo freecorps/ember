@@ -2505,8 +2505,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * before, of which nothing is known.)
    */
   private lagged = 0;
-  private mayLag(readSet: ReadSet, version: number): boolean {
-    if (!readSet.some((e) => e.archive)) return false;
+  private mayLag(version: number): boolean {
+    // Any query of the shard: the run that waited may have read the archive where the one of now does not, or its check may have.
+    if (!this.engine.cold.hasTables()) return false;
     return version <= this.lagged || [...this.dormant.values()].some((d) => d.cold);
   }
 
@@ -9544,7 +9545,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const readSet = entry.readSet;
     if (!readSet) return false;
     if (resume.epoch !== this.epoch || resume.version > this.version) return false;
-    if (!this.resumable(readSet, resume.version, entry) || this.mayLag(readSet, resume.version)) return false;
+    if (!this.resumable(readSet, resume.version, entry) || this.mayLag(resume.version)) return false;
     if (att.ident) {
       // The tag of the snapshot the client holds (echoed): same identity as this socket's, or a full snap.
       if (resume.ik !== identTag(att.identity, entry.who)) return false;
@@ -9750,7 +9751,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const at = { version: this.version, epoch: this.epoch, ik: identTag(identity, cached ? cached.entry.who : whoOf(identity, { identityRead: true, tokenRead: track.token === true })) };
       // The caller's value (same epoch and identity) is still current: nothing it read changed since its version.
       const rs = opts.resume;
-      if (rs && r.readSet && rs.epoch === this.epoch && rs.ik === at.ik && rs.version <= this.version && this.resumable(r.readSet, rs.version, cached?.entry) && !this.mayLag(r.readSet, rs.version)) {
+      if (rs && r.readSet && rs.epoch === this.epoch && rs.ik === at.ik && rs.version <= this.version && this.resumable(r.readSet, rs.version, cached?.entry) && !this.mayLag(rs.version)) {
         const changes = rs.version === this.version ? [] : this.changesSince(rs.version);
         if (changes !== null && !(changes.length && this.engine.matches(r.readSet, changes))) {
           if (opts.caller) return { ok: true, unchanged: true, ...at, metrics: metrics(0) };

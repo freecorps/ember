@@ -220,7 +220,7 @@ class Merged {
       if (!s.env.readSet) continue;
       const key = upTo && concatBytes(s.prefix, upTo);
       const range = !key ? (want === 0 ? { lo, hi: lo } : { lo, hi }) : asc ? { lo, hi: min(hi, keySuccessor(key)) } : { lo: max(lo, key), hi };
-      s.env.readSet.push({ table: s.t.name, index: s.index, ...range, kind: "db", ...(s.filter ? { filter: s.filter } : {}), ...(s.archive ? { archive: s.archive } : {}) });
+      s.env.readSet.push({ table: s.t.name, index: s.index, ...range, kind: "db", ...(s.filter ? { filter: s.filter } : {}) });
     }
     return cut ? { docs, places, cut } : { docs, places };
   }

@@ -28,8 +28,6 @@ export type ReadSetEntry = {
   kind: string;
   filter?: FilterExpr;
   data?: unknown;
-  /** The archive of old rows (`.retain()`) may have had a part in it: another run of the query may have to wait for a file of it. */
-  archive?: true;
 };
 export type ReadSet = ReadSetEntry[];
 

@@ -91,7 +91,7 @@ import {
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
-import { retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
+import { READ_SHARD, retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
 import { ColdStore, type GroupRow } from "./cold.ts";
 import { ColdRun, withinValue, type ColdReader } from "./cold-read.ts";
 import { checkPlace } from "./shard-key.ts";
@@ -1581,8 +1581,6 @@ class EngineImpl implements Engine {
     const absent = (table: string, id: string): Doc | null => {
       if (!this.cold.archived(id, tx.exec)) return null;
       if (!tx.cold) throw notHere(table, id);
-      const read = tx.readSet?.at(-1);
-      if (read) read.archive = true;
       const found = tx.cold.document(coldDeps, id);
       if (!found) return null;
       tx.docs(1);
@@ -1713,6 +1711,16 @@ class EngineImpl implements Engine {
         scoped.sql,
         scoped.returns,
       ),
+      /** `readShardRows` (retain.ts). */
+      [READ_SHARD]<T>(f: () => T): T {
+        const was = tx.cold;
+        tx.cold = undefined;
+        try {
+          return syncValue(f()) as T;
+        } finally {
+          tx.cold = was;
+        }
+      },
     };
     return { db, getRaw };
   }

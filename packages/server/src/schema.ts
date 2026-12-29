@@ -201,7 +201,8 @@ export class TableDefinition<
    *
    * A query still reads them: `ctx.db.get(id)`, the rows within one, and `paginate` over an index that has `by` right after its
    * `eq` fields, or as the last of them. Everything else (`collect`, `first`, search, aggregates) sees the rows of the shard alone, and a mutation is
-   * told (`ArchivedDocument`).
+   * told (`ArchivedDocument`). Best is a `by` with the time of day in it: a page has to open every file that has a row of the
+   * time where it starts, 64 at most.
    *
    * From the moment a row is old enough, a mutation cannot change it, delete it or put a row within it
    * (`RetainedRowImmutable`), whether it has left yet or not. A data migration may, and so may what `writeRetained` runs, as

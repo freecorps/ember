@@ -17,6 +17,8 @@ export const COLD_READ = {
   /** Files that one run of a query opens, and their size in memory. One is opened whatever its size. */
   files: 8,
   bytes: 16_000_000,
+  /** Files, when they all have rows at the place where a page starts: it cannot go on without them. Most are small then, of rows that were finished late. */
+  tied: 64,
 };
 
 /** The run needs these files, which are not in memory: it is run again with them. Nothing that a handler does with it counts. */
@@ -147,26 +149,26 @@ export class ColdRun {
 
   constructor(private readonly reader: ColdReader) {}
 
-  private fits(f: ColdFile): boolean {
-    return this.open.has(f.id) || !this.open.size || (this.open.size < COLD_READ.files && this.bytes + f.size <= COLD_READ.bytes);
+  private fits(f: ColdFile, most: number): boolean {
+    return this.open.has(f.id) || !this.open.size || (this.open.size < most && this.bytes + f.size <= COLD_READ.bytes);
   }
   /** The content of `files[0]`. The others are asked for with it when it has to be fetched. */
-  private content(files: readonly ColdFile[]): ColdContent {
+  private content(files: readonly ColdFile[], most = COLD_READ.files): ColdContent {
     const [f] = files as [ColdFile];
-    if (!this.fits(f)) throw tooWide();
+    if (!this.fits(f, most)) throw tooWide();
     let c = this.open.get(f.id);
     if (!c) {
       c = this.reader.file(f);
-      if (!c) throw (this.miss = new ColdMiss(this.together(files).filter((x) => x === f || !this.reader.file(x))));
+      if (!c) throw (this.miss = new ColdMiss(this.together(files, most).filter((x) => x === f || !this.reader.file(x))));
       this.open.set(f.id, c);
       this.bytes += f.size;
     }
     return c;
   }
   /** As many of these files, from the first on, as the run may open. */
-  private together(files: readonly ColdFile[]): readonly ColdFile[] {
+  private together(files: readonly ColdFile[], most: number): readonly ColdFile[] {
     let [n, bytes] = [this.open.size, this.bytes];
-    const end = files.findIndex((f, i) => i > 0 && (n + i >= COLD_READ.files || bytes + files.slice(0, i + 1).reduce((s, x) => s + x.size, 0) > COLD_READ.bytes));
+    const end = files.findIndex((f, i) => i > 0 && (n + i >= most || bytes + files.slice(0, i + 1).reduce((s, x) => s + x.size, 0) > COLD_READ.bytes));
     return end < 0 ? files : files.slice(0, end);
   }
 
@@ -191,6 +193,7 @@ export class ColdRun {
       if (!all.length) return { rows: hot };
       all.sort((a, b) => (asc ? compareBytes(a.first, b.first) : compareBytes(b.first, a.first)));
       const order = (a: ScannedRow, b: ScannedRow) => (asc ? compareBytes(a.key, b.key) : compareBytes(b.key, a.key));
+      const atStart = (first: Uint8Array) => start !== undefined && (asc ? compareBytes(first, start) <= 0 : compareBytes(first, start) >= 0);
       let rows = hot;
       let cut: Uint8Array | undefined;
       for (let i = 0; i < all.length; i++) {
@@ -198,15 +201,17 @@ export class ColdRun {
         const { first } = all[i]!;
         const before = (r: ScannedRow) => (asc ? compareBytes(r.key, first) < 0 : compareBytes(r.key, first) >= 0);
         if (rows.length >= limit && before(rows[limit - 1]!)) break;
-        if (!this.fits(all[i]!.file)) {
+        const most = atStart(first) ? COLD_READ.tied : COLD_READ.files;
+        if (!this.fits(all[i]!.file, most)) {
           // (A page that ended where it starts would never go on.)
-          if (!start || (asc ? compareBytes(first, start) <= 0 : compareBytes(first, start) >= 0)) throw tooWide();
+          if (!start || atStart(first)) throw tooWide();
           rows = rows.filter(before);
           cut = first;
           break;
         }
         // (Twice as many each time, so that rows that are far apart do not take a run for each file.)
-        const found = this.rowsOf(d, all.slice(i, i + Math.max(1, i)).map((s) => s.file), t, index, lo, hi, asc, limit);
+        const next = all.slice(i, i + Math.max(1, i)).filter((s) => atStart(s.first) === atStart(first)).map((s) => s.file);
+        const found = this.rowsOf(d, next, most, t, index, lo, hi, asc, limit);
         if (found.length) rows = [...rows, ...found].sort(order).slice(0, limit);
       }
       d.docs(rows.reduce((n, r) => n + (r instanceof ColdRow ? 1 : 0), 0));
@@ -215,9 +220,9 @@ export class ColdRun {
   }
 
   /** The first `limit` rows of `files[0]` in the range that count. */
-  private rowsOf(d: Deps, files: readonly ColdFile[], t: TableRuntime, index: string, lo: Uint8Array, hi: Uint8Array, asc: boolean, limit: number): ColdRow[] {
+  private rowsOf(d: Deps, files: readonly ColdFile[], most: number, t: TableRuntime, index: string, lo: Uint8Array, hi: Uint8Array, asc: boolean, limit: number): ColdRow[] {
     const [f] = files as [ColdFile];
-    const c = this.content(files);
+    const c = this.content(files, most);
     const range = c.range(t, index, lo, hi);
     if (!asc) range.reverse();
     const out: ColdRow[] = [];
