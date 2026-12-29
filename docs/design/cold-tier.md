@@ -138,12 +138,12 @@ Two kinds of rows never leave: those whose parent is gone, and those of a table 
 
 | Table | A row for each | Holds |
 |---|---|---|
-| `_ember_cold` | file | Its table, `by` and `where` as they were, its key, its state, the shape that its documents had, the first and last value of `by`, its number of rows, `upto`, the `DocSetHash` of the rows up to there, since when it has that state, and, inside a move, which rows are leaving |
+| `_ember_cold` | file | Its table, `by` and `where` as they were, its key, its state, the shape that its documents had, the first and last value of `by`, its number of rows, `upto`, the `DocSetHash` of the rows up to there, `back` (how many of those are in the shard again, §7.6), since when it has that state, and, inside a move or a restore, which rows are leaving or coming |
 | `_ember_cold_ids` | archived document | 53 bits of a hash of its id, and its file. **A line of a file counts only if there is a row with its hash and that file** |
 | `_ember_cold_held` | group that has to stay | Until when, and why. `restored`: it may be written until then. `size`: it is too large to leave in one transaction. It is as frozen as before, and is measured again after 30 days |
 | `_ember_cold_times` | file | The values of `by` in it, 8 bytes each. For a page to know where the file has rows |
 | `_ember_cold_shapes` | shape of a group's documents | The document shape of each of its tables as it is stored, and its `.within()`, once for all the files that have it |
-| `_ember_cold_refs` | stored file that archived documents name, archive file and move | How often. A recount of files adds it |
+| `_ember_cold_refs` | stored file that archived documents name, archive file and move | How often. A recount of files adds it. A restore has rows of its own, below zero |
 
 A file is `c/<b64url(shard)>/<table>/<uuid>.ndjson.gz`: a line for each document, group after group, as `encodeJson` writes it. Up to 2,000 documents or 8 million characters, and a group is never divided. One of more than 2,000 documents or 4 million characters stays in the shard, and `ember cold status` counts it. Files are read by what `_ember_cold` says of them and not by the schema, so a table that loses its `.retain()`, or gets another `by`, keeps its archive.
 
@@ -176,7 +176,7 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 2. **Claim:** a row of `_ember_cold`, `writing`, with the file's name. The name is random, so no two attempts share a file.
 3. **Write** the file, and read it back. It must have the same bytes.
 4. **Delete** 250 rows or 500,000 characters at a time, whole groups. The transaction reads each group again and compares it with its lines. In the same transaction: their ids come, `upto` moves, the rows go, and subscribers and indexes hear of it as of any commit. Triggers do not run, and references to files stay. The writes come in that order, after a note of which rows are leaving: when an operator accepts what a transaction left that was saved halfway ([partial-writes.md](partial-writes.md) §5), the rows go if `upto` says that they have left, and otherwise their ids and references do. So no document is lost, or there twice (`finishMove`).
-5. **A group that is not as its lines say** (an operator, a restore, `writeRetained`, a longer `hot` since) ends the file there. What was moved stays moved.
+5. **A group that is not as its lines say** (an operator, a restore, `writeRetained`, a longer `hot` since) ends the file there. What was moved stays moved. So does a group with an id whose hash the file has already (1 in 10^10 files): it goes to the next one, so that a group can be restored without another of its file.
 
 **When it runs.** Not at the ms at which a row is old: that would make a file for each row. It wakes when the oldest row that is not held is `linger` older than it has to be (a tenth of `hot`, at most 30 days), and then moves everything that is old. A held group counts from the end of its hold.
 
@@ -190,8 +190,13 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 
 ### 7.6 Operators
 
-- **`ember cold status`** and **`ember cold verify`** (every file against its hash).
-- **`ember cold restore --table --id | --from --to [--for 7d]`** puts groups back. In one transaction for each group, its rows come, its ids go from `_ember_cold_ids`, and it is held. So its lines in the old file count no more, and when it leaves again they do not come twice. If another line of that file has the same 53 bits as one of them (1 in 10^12 for a file of 2,000 and a group of 5), taking its row away would hide that line, so the file is written again without the group, as `erase` does.
+- **`ember cold status <kind:key> | --kind k | --all`** ✅: files, documents and bytes by table, their first and last `by`, the groups that are held, the files that wait to be deleted, when rows leave next, and why they do not.
+- **`ember cold verify`** (the same shards) ✅ reads every file from R2, 16 of them or 16 MB a request. The first `upto` lines have to give the file's `DocSetHash`. Then the shard's side: as many documents have to count as the file has less `back`, and none of them may be a row of the shard too.
+- **`ember cold restore <kind:key> --id | --table --from --to [--for 7d]`** ✅ puts groups back, those of one file a request, 250 rows or a group at a time. In one transaction the rows come, their ids go from `_ember_cold_ids`, `back` counts them, and their groups are held. So their lines in the old file count no more, and when they leave again they do not come twice. No file is written again. One that nothing counts in any more is let go.
+  - **As they were:** each row has its `_id`, its `_creationTime` and its place, and is in every index. No trigger runs, and references to files stay. A table that was stored anew meanwhile may have given a place to another row: then the document gets the next free one, and a time that is some µs later. The answer says how many.
+  - **Until `--for` is over** the group may be written as any other row: this is how an old row is corrected. Then it leaves again, as it is by then.
+  - **With the mover:** a restore goes first. The mover stops at its next step and goes on after it.
+  - **A cut in the middle** of the transaction, accepted by an operator, undoes it: the rows go, and the lines count again (`undoReturn`).
 - **`ember cold erase --table --id`** takes a group out of the archive: it writes the file again without it. The transaction that changes the file's name also removes the ids, lowers the references to stored files, and tells the subscribers who had read the group. The old file stays for 30 days, for a recovery. `--now` writes the name of the new file over it at once: a shard that recovers to a day before names the old one, reads that, and finds the groups that were not erased. From then on the shard has the new name in `_ember_cold`, and the listing deletes no file that a named one leads to.
 - **`ember export`** includes the archive. The mover waits while an export of the shard runs, and an export that finds an open file waits for it, so no row is missed or given twice. What holds the mover is each page of the export, for 10 minutes: one that died holds nothing for longer. A page that comes later than that, when a file has left meanwhile, is refused, and the export of that shard starts again.
 - **An import** into any table of a group that has an archive is refused: a document could be on both sides, and a line would have an archived order above it.
@@ -201,4 +206,8 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 1. The declaration and the rule for writes. ✅
 2. The mover, with a crash at every step, and `get` of an archived id in a mutation. ✅
 3. Reading, and the marker of the runtime without which `ember deploy` refuses `.retain()`. ✅
-4. Operators, `ember import verify` of a shard with an archive, the sweep of files that a recovery left without a name, `export`, erasing a tenant, the comparison of formats and the case of 1 million rows.
+4. Operators:
+   - `status`, `verify` and `restore`. ✅
+   - `erase`, the sweep of files that a recovery left without a name, and erasing a tenant.
+   - `export`, and `ember import verify` of a shard with an archive.
+   - The comparison of formats and the case of 1 million rows.

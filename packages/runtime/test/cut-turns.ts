@@ -209,11 +209,16 @@ const leaving: { groups: ColdGroup[]; setup: NonNullable<Turn["setup"]> } = {
     moves(i, leaving.groups);
   },
 };
+/** The group that left comes back. */
+const comesBack = (i: Inst) => {
+  const { host, store } = moverOf(i);
+  host.commit(() => store.restore(store.files("moving")[0]!, leaving.groups.slice(0, 1), Date.now() + 1e9, Date.now()).changes);
+};
 /** Each old row is in the shard or in the lines that count, and in one of them only; and so is what it says of files. */
 export const oldRowsWhole = (d: string): boolean => {
   const count = (table: string) => rowsOf(d, table).length;
   const [file] = rowsOf(d, "_ember_cold");
-  const upto = Number(file?.[11] ?? 0);
+  const upto = Number(file?.[11] ?? 0) - Number(file?.[15] ?? 0);
   const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
   return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && (file?.[14] ?? null) === null;
 };
@@ -883,6 +888,12 @@ export const turns: Record<string, Turn> = {
     from: retained,
     setup: leaving.setup,
     run: (i) => moves(i, leaving.groups),
+    pair: oldRowsWhole,
+  },
+  "old rows that come back from their file": {
+    from: retained,
+    setup: leaving.setup,
+    run: comesBack,
     pair: oldRowsWhole,
   },
   "the first delivery of copies": {

@@ -149,7 +149,7 @@ import {
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { Backoff, BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
-import { ColdMover, type ColdBucket } from "./cold.ts";
+import { ColdMover, type ColdBucket, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer } from "./cold.ts";
 import { COLD_FILES, ColdFiles } from "./cold-read.ts";
 import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
@@ -8427,6 +8427,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
+  /** RPC (admin `GET /api/_ember/cold`): what the archive of old rows has, and when more leave. */
+  async coldStatus(shard: string): Promise<FileResult<ColdStatusAnswer>> {
+    return this.dueOp(shard, () => this.cold.status());
+  }
+  /** RPC (admin `GET /api/_ember/cold/verify`): the next files of the archive, against R2. */
+  async coldVerify(shard: string, after: number): Promise<FileResult<ColdVerifyAnswer>> {
+    return this.coldOp(shard, () => this.cold.verify(after));
+  }
+  /** RPC (admin `POST /api/_ember/cold/restore`): old rows are rows of the shard again, those of one file at a time. */
+  async coldRestore(shard: string, o: ColdRestoreRequest): Promise<FileResult<ColdRestoreAnswer>> {
+    return this.coldOp(shard, () => this.cold.restore(o));
+  }
+  private async coldOp<T>(shard: string, fn: () => Promise<T>): Promise<FileResult<T>> {
+    this.setShardName(shard);
+    const stop = this.refused ?? this.readOnlyStop;
+    if (stop) return { ok: false, code: stop.code, message: stop.message };
+    try {
+      return { ok: true, value: await fn() };
+    } catch (e) {
+      if (!(e instanceof EmberError)) console.error("ember: a command for old rows (.retain()) failed", e);
+      const { code, message } = errorInfo(e);
+      return { ok: false, code, message };
+    }
+  }
+
   /** One chunk of staged-index backfill per alarm turn; the alarm re-arms immediately until done. */
   private backfillTurn(): void {
     try {
@@ -11312,6 +11337,9 @@ export const SHARD_ENTRY_POINTS = [
   "dueParked",
   "dueRetry",
   "storageUpgrade",
+  "coldStatus",
+  "coldVerify",
+  "coldRestore",
   "status",
   "browse",
   "inspect",

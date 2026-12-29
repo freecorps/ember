@@ -580,7 +580,7 @@ const snapSoon = async (c: Client, qid: number) => (await c.waitFor<any>(is("sna
 
 describe("the files in memory", () => {
   const text = (id: string) => fileText([{ id, by: 1, lines: [JSON.stringify(["orders", { _id: id, _creationTime: 1 }])] }]);
-  const file = (id: number, size = 10): ColdFile => ({ id, table: "orders", by: "at", key: `c/${id}`, state: "done", lo: 1, hi: 1, rows: 1, bytes: 1, size, upto: 1, sum: "0", at: 1 });
+  const file = (id: number, size = 10): ColdFile => ({ id, table: "orders", by: "at", key: `c/${id}`, state: "done", lo: 1, hi: 1, rows: 1, bytes: 1, size, upto: 1, back: 0, sum: "0", at: 1 });
   const zip = (s: string) => new Response(new Response(s).body!.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
   const files = () => {
     const gets: string[] = [];
