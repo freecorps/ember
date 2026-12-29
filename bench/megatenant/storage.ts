@@ -203,6 +203,7 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
       if (at !== null) pages.push([at, r.continueCursor]);
       at = r.continueCursor;
     }
+    if (!pages.length) throw new Error(`${o.rows} rows give no page with rows on both sides: set more ROWS`);
     let turn = 0;
     const live = time(Math.ceil(samples / 4), () => {
       const [from, to] = pages[turn++ % pages.length]!;

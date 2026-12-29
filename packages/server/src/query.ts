@@ -850,7 +850,7 @@ function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean
     const col = q(kc);
     const dir = asc ? "ASC" : "DESC";
     const pair = `(${col}, "_rowid")`;
-    // (A sparse index is a partial one: SQLite uses it where the statement says the condition, which it does not see in the pair.)
+    // (A sparse index is a partial one: SQLite uses it where the statement implies the condition. A bound on the key alone does, a pair does not.)
     const sparse = pairs === 3 && t.manifest.indexes.some((i) => i.name === index && i.sparse) ? `${col} IS NOT NULL AND ` : "";
     // `_rowid` is `_creationTime` in µs on compact storage: a primary-key range around the bounds, the key column the
     // exact filter. Format 4 (`tieScan`): SQLite seeks a pair by its second column only where the two sides have one collation, and a
