@@ -200,7 +200,7 @@ export class TableDefinition<
    * and then `by` finds them. A row goes with every row `.within()` it, so this goes on the top table of a group.
    *
    * A query still reads them: `ctx.db.get(id)`, the rows within one, and `paginate` over an index that has `by` right after its
-   * `eq` fields. Everything else (`collect`, `first`, search, aggregates) sees the rows of the shard alone, and a mutation is
+   * `eq` fields, or as the last of them. Everything else (`collect`, `first`, search, aggregates) sees the rows of the shard alone, and a mutation is
    * told (`ArchivedDocument`).
    *
    * From the moment a row is old enough, a mutation cannot change it, delete it or put a row within it

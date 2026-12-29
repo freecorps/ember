@@ -2016,7 +2016,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // The newest change-log entry carries the version (meta `version` is only what runtimes before v3 wrote).
     // Read by the guard's check (`guardAtBoot`), except on the first boot under a runtime with the guard.
     newest ??= Number(this.driver.exec("SELECT MAX(version) AS v FROM _ember_changes").rows[0]?.v ?? 0);
-    this.version = Math.max(Number(this.getMeta("version") ?? "0"), newest);
+    this.version = this.lagged = Math.max(Number(this.getMeta("version") ?? "0"), newest);
     this.loadDedup();
     if (!cached) this.trimRing();
     this.loadOversized();
@@ -2472,6 +2472,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const identity = this.attachments.get(d.sid)?.identity ?? null;
       const as = () => `${this.entryBase(d.fn, args)}${tokenId(identity)}`;
       this.dormant.delete(k);
+      if (d.cold) this.lagged = this.version;
       try {
         if (failed.size && failed.has(as())) throw failed.get(as());
         const { entry, gate } = this.bind(d.sid, d.qid, d.fn, args, identity);
@@ -2496,8 +2497,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (miss) throw miss;
   }
 
-  /** The keys (`Dormant.cold`) whose files are being fetched. */
-  private readonly warmingCold = new Set<string>();
+  /** The keys (`Dormant.cold`) whose files are being fetched. `wake`: ends the pause after R2 failed. */
+  private readonly warmingCold = new Map<string, { wake?: () => void }>();
+  /**
+   * Up to this version a client may say that it has the newest value of a query, and have an older one: while a subscription waits for old
+   * rows, its client is told nothing, and takes what it has for as new as the patches that it gets. (It waited in this instance, or in one
+   * before, of which nothing is known.)
+   */
+  private lagged = 0;
+  private mayLag(readSet: ReadSet, version: number): boolean {
+    if (!readSet.some((e) => e.archive)) return false;
+    return version <= this.lagged || [...this.dormant.values()].some((d) => d.cold);
+  }
 
   /** Fetches the files that these subscriptions wait for, and runs them. While R2 fails they are told once, and it is tried again for some minutes. */
   private async warmCold(key: string, miss: ColdMiss): Promise<void> {
@@ -2519,7 +2530,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (!left) delete d.cold;
         }
         if (!left) return void this.warmingCold.delete(key);
-        await new Promise((next) => setTimeout(next, pauses.failed()));
+        // Who comes during the pause was told nothing yet, and R2 may work again.
+        const woken = await new Promise<boolean>((next) => {
+          setTimeout(() => next(false), pauses.failed());
+          this.warmingCold.set(key, { wake: () => next(true) });
+        });
+        this.warmingCold.set(key, {});
+        if (woken) left = COLD_FILES.rounds;
       }
     }
   }
@@ -4816,7 +4833,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private bind(sid: string, qid: Id, fn: string, args: unknown, identity: Identity | null): { entry: QueryEntry; gate: GateEntry | undefined } {
     const ctx: AuthCtx = { identity };
     let gate = this.hasAuthorize(fn) ? this.gateFor(fn, args, ctx) : undefined;
-    let entry = this.entryFor(fn, args, ctx);
+    let entry: QueryEntry;
+    try {
+      entry = this.entryFor(fn, args, ctx);
+    } catch (e) {
+      if (gate && !gate.subs.size) this.forgetGate(gate.key);
+      throw e;
+    }
     // A run that passes tells those who had an error, and a fault there closes them (`close`): with the last of them went
     // the entry, or the gate.
     if (this.queries.get(entry.key) !== entry) entry = this.entryFor(fn, args, ctx);
@@ -5349,7 +5372,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     m.delete(qk);
     if (!m.size) this.subs.delete(sid);
     const s = `${sid}\n${qk}`;
-    if (this.dormant.delete(s)) return true;
+    const waited = this.dormant.get(s);
+    if (waited) {
+      this.dormant.delete(s);
+      if (waited.cold) this.lagged = this.version;
+      return true;
+    }
     const entry = this.queries.get(sub.key);
     if (entry) {
       entry.subs.delete(s);
@@ -5556,8 +5584,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (e instanceof ColdMiss) {
       const key = this.entryBase(fn, args) + tokenId(this.attachments.get(sid)?.identity ?? null);
       Object.assign(d, { cold: { key, ...(json === undefined ? {} : { json }) }, ...(told ? { told } : {}) });
-      if (this.warmingCold.has(key)) return;
-      this.warmingCold.add(key);
+      const warming = this.warmingCold.get(key);
+      if (warming) return warming.wake?.();
+      this.warmingCold.set(key, {});
       return this.ctx.waitUntil(this.warmCold(key, e));
     }
     d.told = true;
@@ -9515,7 +9544,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const readSet = entry.readSet;
     if (!readSet) return false;
     if (resume.epoch !== this.epoch || resume.version > this.version) return false;
-    if (!this.resumable(readSet, resume.version, entry)) return false;
+    if (!this.resumable(readSet, resume.version, entry) || this.mayLag(readSet, resume.version)) return false;
     if (att.ident) {
       // The tag of the snapshot the client holds (echoed): same identity as this socket's, or a full snap.
       if (resume.ik !== identTag(att.identity, entry.who)) return false;
@@ -9721,7 +9750,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const at = { version: this.version, epoch: this.epoch, ik: identTag(identity, cached ? cached.entry.who : whoOf(identity, { identityRead: true, tokenRead: track.token === true })) };
       // The caller's value (same epoch and identity) is still current: nothing it read changed since its version.
       const rs = opts.resume;
-      if (rs && r.readSet && rs.epoch === this.epoch && rs.ik === at.ik && rs.version <= this.version && this.resumable(r.readSet, rs.version, cached?.entry)) {
+      if (rs && r.readSet && rs.epoch === this.epoch && rs.ik === at.ik && rs.version <= this.version && this.resumable(r.readSet, rs.version, cached?.entry) && !this.mayLag(r.readSet, rs.version)) {
         const changes = rs.version === this.version ? [] : this.changesSince(rs.version);
         if (changes !== null && !(changes.length && this.engine.matches(r.readSet, changes))) {
           if (opts.caller) return { ok: true, unchanged: true, ...at, metrics: metrics(0) };

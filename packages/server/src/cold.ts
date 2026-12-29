@@ -27,6 +27,7 @@ export const COLD_IDS = "_ember_cold_ids";
 export const COLD_HELD = "_ember_cold_held";
 export const COLD_REFS = "_ember_cold_refs";
 export const COLD_SHAPES = "_ember_cold_shapes";
+export const COLD_TIMES = "_ember_cold_times";
 const NAMED_SHAPES = `FROM ${COLD_FILES} AS f JOIN ${COLD_SHAPES} AS s ON s.id = f.shape WHERE f.upto > 0 AND f.state != 'gone'`;
 
 /** Made by the first file of a shard: one without old rows has none of them. */
@@ -37,6 +38,8 @@ export const COLD_DDL: readonly string[] = [
   // (`at`: the lines of the file that counted before the rows left that name it.)
   `CREATE TABLE IF NOT EXISTS ${COLD_REFS} (id TEXT NOT NULL, file INTEGER NOT NULL, at INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (id, file, at)) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS ${COLD_SHAPES} (id INTEGER PRIMARY KEY, shape TEXT NOT NULL)`,
+  // (The values of `by` in a file, each once and in order, as 64-bit floats: `ColdStore.times`.)
+  `CREATE TABLE IF NOT EXISTS ${COLD_TIMES} (file INTEGER PRIMARY KEY, times BLOB NOT NULL)`,
   // Last: where it is, the others are (`hasTables`), also when an operator accepted a transaction that was saved halfway.
   `CREATE TABLE IF NOT EXISTS ${COLD_FILES} (
     id INTEGER PRIMARY KEY,
@@ -65,6 +68,8 @@ export const COLD_LIMITS = {
   group: 4_000_000,
 };
 /** Rows read at a time, and bytes of one above which it is read by itself: how much one statement gives is then known. */
+/** Values of `by` in memory: 4 MB. */
+const KNOWN_TIMES = 500_000;
 const SCAN = { rows: 50, bytes: 20_000 };
 
 /**
@@ -208,6 +213,9 @@ export class ColdStore {
   private exists: boolean | undefined;
   /** Of `readable`; undefined: read it again. */
   private list: readonly ColdFile[] | undefined;
+  /** Of `times`, by file, and how many numbers they are. */
+  private readonly known = new Map<number, Float64Array>();
+  private knownTimes = 0;
   /** By table, every table within it. */
   private readonly below: ReadonlyMap<string, Array<WithinManifest & { child: string }>>;
 
@@ -248,6 +256,24 @@ export class ColdStore {
   /** The files that a query reads, whose list a shard with years of old rows does not read from its tables each time. */
   readable(): readonly ColdFile[] {
     return (this.list ??= this.files("moving", "done").filter((f) => f.upto > 0));
+  }
+  /**
+   * The values of `by` that the file has, in order: a file with one late row reaches over years that it has nothing of. In memory while they
+   * are few, since each run of a query asks again.
+   */
+  times(f: ColdFile, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): Float64Array {
+    let known = this.known.get(f.id);
+    if (!known) {
+      const blob = exec(`SELECT times FROM ${COLD_TIMES} WHERE file = ?`, f.id)[0]?.times as Uint8Array | ArrayBuffer | undefined;
+      // (A copy: a view of 64-bit floats has to begin at a multiple of 8.)
+      known = new Float64Array(blob instanceof Uint8Array ? blob.slice().buffer : (blob ?? new ArrayBuffer(0)));
+      if ((this.knownTimes += known.length) > KNOWN_TIMES) {
+        this.known.clear();
+        this.knownTimes = known.length;
+      }
+      this.known.set(f.id, known);
+    }
+    return known;
   }
   /** Those that may have the document: by a hash of its id. */
   filesOf(id: string, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): ColdFile[] {
@@ -392,6 +418,8 @@ export class ColdStore {
 
   /** R2 has the file, and gave it back as it was written. */
   written(file: ColdFile, groups: readonly ColdGroup[], { bytes, size }: { bytes: number; size: number }, now: number): void {
+    this.known.delete(file.id);
+    this.rows(`INSERT OR REPLACE INTO ${COLD_TIMES} (file, times) VALUES (?, ?)`, file.id, new Uint8Array(Float64Array.from(new Set(groups.map((g) => g.by))).buffer));
     this.rows(`UPDATE ${COLD_FILES} SET state = 'moving', lo = ?, rows = ?, bytes = ?, size = ?, at = ? WHERE id = ? AND state = 'writing'`, groups[0]!.by, groups.reduce((n, g) => n + g.lines.length, 0), bytes, size, now, file.id);
   }
 
@@ -445,7 +473,7 @@ export class ColdStore {
   }
   /** The row goes too: its object was deleted. */
   forget(ids: readonly number[]): void {
-    this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+    for (const id of ids) if (this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id = ? RETURNING id`, id).length) this.rows(`DELETE FROM ${COLD_TIMES} WHERE file = ?`, id);
   }
   /** Until then the group stays in the shard. */
   hold(id: string, until: number, why: "size" | "restored"): void {

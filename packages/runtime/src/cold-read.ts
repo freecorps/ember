@@ -15,6 +15,8 @@ export const COLD_FILES = {
   /** How long one read of R2 may take, how often it is tried, and the pause before it is tried again, twice as long each time. */
   timeoutMs: 20_000,
   tries: 3,
+  /** How long the data centre's cache may take before R2 is asked. */
+  nearMs: 2000,
   pauseMs: 200,
   /** How often all of that is done for a subscription, with a growing pause between, before it waits for the next write instead. */
   rounds: 10,
@@ -107,13 +109,18 @@ export class ColdFiles {
 
   private async fetch(file: ColdFile): Promise<Held> {
     const near = this.host.near();
-    let body = (await near?.getObject(file.key).catch(() => null)) ?? null;
-    if (!body) {
-      body = await this.get(file.key);
+    // (A copy that does not come, or cannot be read, is as none.)
+    const copied = async () => {
+      const body = await withTimeout(near!.getObject(file.key), COLD_FILES.nearMs, "the cache");
+      return body && linesOfFile(body);
+    };
+    let lines = near && (await copied().catch(() => null));
+    if (!lines) {
+      const body = await this.get(file.key);
+      lines = await linesOfFile(body);
       const copy = near?.putObject(file.key, body).catch(() => undefined);
       if (copy) this.host.background(copy);
     }
-    const lines = await linesOfFile(body);
     const content = new ColdContent();
     for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await pause(0)) content.add(lines.slice(i, i + COLD_MOVER.lines));
     const held = { content, size: file.size };

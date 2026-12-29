@@ -104,11 +104,32 @@ type Deps = {
   docs(n: number): void;
   scan: QueryEnv["scan"];
 };
-/** A file with the keys that its rows can have in the range that is read. */
-type Segment = { file: ColdFile; lo: Uint8Array; hi: Uint8Array };
+/** A file, and in the order of the read the key that no row of it in `[lo, hi)` is before; undefined: it has none there. */
+type Segment = { file: ColdFile; first(lo: Uint8Array, hi: Uint8Array): Uint8Array | undefined };
 
 const tooWide = (): EmberError =>
   new EmberError("ArchiveTooWide", `The query needs more than ${COLD_READ.files} files of old rows (.retain()), or more than ${COLD_READ.bytes} bytes of them: read less in one query`, { files: COLD_READ.files, bytes: COLD_READ.bytes });
+
+/** The first of these values that is `past`, as all after it are. */
+function nth(values: Float64Array, past: (x: number) => boolean): number | undefined {
+  let [a, b] = [0, values.length];
+  while (a < b) {
+    const mid = (a + b) >>> 1;
+    if (past(values[mid]!)) b = mid;
+    else a = mid + 1;
+  }
+  return values[a];
+}
+/** The last of them that is `before`, as all in front of it are. */
+function last(values: Float64Array, before: (x: number) => boolean): number | undefined {
+  let [a, b] = [0, values.length];
+  while (a < b) {
+    const mid = (a + b) >>> 1;
+    if (before(values[mid]!)) a = mid + 1;
+    else b = mid;
+  }
+  return values[a - 1];
+}
 
 /** The row that a read is within: the value of the field of `.within()` among those that `eqs` gives. */
 export function withinValue(t: TableRuntime, index: string, eqs: readonly unknown[]): string | undefined {
@@ -159,18 +180,22 @@ export class ColdRun {
     return undefined;
   }
 
-  /** A scan of the shard's rows with those of the files. `segments`: in the order of the read. `start`: `source`'s. */
+  /** A scan of the shard's rows with those of the files. `start`: `source`'s. */
   private merged(d: Deps, t: TableRuntime, index: string, asc: boolean, segments: readonly Segment[], start?: Uint8Array): ColdScan {
     return (lo, hi, limit, filter) => {
       const hot = d.scan(t, index, lo, hi, asc, limit, filter);
-      const all = segments.filter((s) => compareBytes(s.lo, hi) < 0 && compareBytes(s.hi, lo) > 0);
+      const all = segments.flatMap(({ file, first }) => {
+        const key = first(lo, hi);
+        return key ? [{ file, first: key }] : [];
+      });
       if (!all.length) return { rows: hot };
+      all.sort((a, b) => (asc ? compareBytes(a.first, b.first) : compareBytes(b.first, a.first)));
       const order = (a: ScannedRow, b: ScannedRow) => (asc ? compareBytes(a.key, b.key) : compareBytes(b.key, a.key));
       let rows = hot;
       let cut: Uint8Array | undefined;
       for (let i = 0; i < all.length; i++) {
         // Every row before the first one that this file can have is known.
-        const first = asc ? all[i]!.lo : all[i]!.hi;
+        const { first } = all[i]!;
         const before = (r: ScannedRow) => (asc ? compareBytes(r.key, first) < 0 : compareBytes(r.key, first) >= 0);
         if (rows.length >= limit && before(rows[limit - 1]!)) break;
         if (!this.fits(all[i]!.file)) {
@@ -214,19 +239,41 @@ export class ColdRun {
     if (parent !== undefined) {
       const files = d.store.filesOf(parent, d.exec);
       if (!files.length) return undefined;
-      const { lo, hi } = rangeFor(eqs);
-      return this.merged(d, t, index, asc, files.map((file) => ({ file, lo, hi })));
+      return this.merged(d, t, index, asc, files.map((file) => ({ file, first: (lo, hi) => (asc ? lo : hi) })));
     }
     if (!start) return undefined;
-    const by = fields[eqs.length];
-    const files = d.store.readable().filter((f) => f.table === t.name && f.by === by && Object.entries(f.where ?? {}).every(([k, x]) => {
+    // (`by` may also be the last field with an `eq`.)
+    const by = fields.slice(Math.max(0, eqs.length - 1), eqs.length + 1);
+    const files = d.store.readable().filter((f) => f.table === t.name && by.includes(f.by) && Object.entries(f.where ?? {}).every(([k, x]) => {
       const at = fields.indexOf(k);
       return at < 0 || at >= eqs.length || compareBytes(encodeKey([eqs[at]]), encodeKey([x])) === 0;
     }));
     if (!files.length) return undefined;
-    // (SQLite gives no -0, whose key is before that of 0.)
-    const segments = files.map((file): Segment => ({ file, ...rangeFor(eqs, { op: "gte", value: file.lo || -0 }, { op: "lte", value: file.hi }) }));
-    segments.sort((a, b) => (asc ? compareBytes(a.lo, b.lo) : compareBytes(b.hi, a.hi)));
+    // The keys of a value of `by`. (SQLite gives no -0, whose key is before that of 0.)
+    const below = (at: number) => rangeFor(eqs, { op: "gte", value: at || -0 }).lo;
+    const above = (at: number) => rangeFor(eqs, undefined, { op: "lte", value: at || 0 }).hi;
+    const segments = files.map((file): Segment => {
+      const [from, to] = [file.lo!, file.hi!];
+      const times = () => d.store.times(file, d.exec);
+      if (file.by !== fields[eqs.length]) {
+        const x = Number(eqs.at(-1));
+        return { file, first: (lo, hi) => (from <= x && x <= to && times().some((at) => at === x) ? (asc ? lo : hi) : undefined) };
+      }
+      return {
+        file,
+        first: (lo, hi) => {
+          // What it has at the end where the read begins, or else the first value past that.
+          if (asc) {
+            if (compareBytes(above(to), lo) <= 0) return undefined;
+            const at = compareBytes(below(from), lo) >= 0 ? from : nth(times(), (x) => compareBytes(above(x), lo) > 0) ?? from;
+            return compareBytes(below(at), hi) < 0 ? below(at) : undefined;
+          }
+          if (compareBytes(below(from), hi) >= 0) return undefined;
+          const at = compareBytes(above(to), hi) <= 0 ? to : last(times(), (x) => compareBytes(below(x), hi) < 0) ?? to;
+          return compareBytes(above(at), lo) > 0 ? above(at) : undefined;
+        },
+      };
+    });
     return this.merged(d, t, index, asc, segments, start);
   }
 }

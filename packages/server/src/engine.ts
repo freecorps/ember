@@ -1581,6 +1581,8 @@ class EngineImpl implements Engine {
     const absent = (table: string, id: string): Doc | null => {
       if (!this.cold.archived(id, tx.exec)) return null;
       if (!tx.cold) throw notHere(table, id);
+      const read = tx.readSet?.at(-1);
+      if (read) read.archive = true;
       const found = tx.cold.document(coldDeps, id);
       if (!found) return null;
       tx.docs(1);

@@ -202,8 +202,15 @@ describe("a group that is not as its lines say ends the file there", () => {
     const a = archive(t, { groups });
     expect([a.ended, a.file.state, a.file.upto]).toEqual([true, "gone", 0]);
     expect(t.cold.holds("orders")).toBe(false);
+    const times = (file: typeof a.file) => [...t.cold.times(file, (s, ...p) => t.sql(s, ...p))];
+    expect(times(a.file)).toEqual([NOW - 40 * DAY]);
     t.cold.forget([a.file.id]);
     expect(t.cold.files("gone")).toEqual([]);
+    // Another file may get its number, and has times of its own.
+    expect(t.sql("SELECT * FROM _ember_cold_times")).toEqual([]);
+    order(t, 50 * DAY);
+    const b = archive(t);
+    expect([b.file.id, times(b.file)]).toEqual([a.file.id, [NOW - 50 * DAY]]);
   });
 });
 

@@ -276,6 +276,8 @@ export interface QueryStream {
   hi: Uint8Array;
   asc: boolean;
   filter: FilterExpr | undefined;
+  /** For its entry in the read set. */
+  archive?: true;
 }
 
 export class QueryImpl {
@@ -477,7 +479,7 @@ export class QueryImpl {
     const asc = this.direction === "asc";
     const archive = env.archive?.(t, index, eqs, asc);
     const scan: QueryEnv["scan"] | undefined = archive && ((_t, _index, lo, hi, _asc, limit, filter) => archive(lo, hi, limit, filter).rows);
-    return { env: scan ? { ...env, scan } : env, t, index, prefix: rangeFor(eqs.slice(0, at)).lo, ...rangeFor(eqs, this.lower, this.upper), asc, filter: andAll(this.filters) };
+    return { env: scan ? { ...env, scan } : env, t, index, prefix: rangeFor(eqs.slice(0, at)).lo, ...rangeFor(eqs, this.lower, this.upper), asc, filter: andAll(this.filters), ...(archive ? { archive: true } : {}) };
   }
 
   private consume() {
@@ -587,7 +589,7 @@ export class QueryImpl {
       let rlo = lo;
       let rhi = hi;
       if (stoppedAt) asc ? (rhi = keySuccessor(stoppedAt)) : (rlo = stoppedAt);
-      env.readSet.push({ table: t.name, index: this.index, lo: rlo, hi: rhi, kind: "db", ...(filter ? { filter } : {}) });
+      env.readSet.push({ table: t.name, index: this.index, lo: rlo, hi: rhi, kind: "db", ...(filter ? { filter } : {}), ...(archive ? { archive: true } : {}) });
     }
     return cut ? { docs, keyAt: (i) => matched[i]?.key, cut } : { docs, keyAt: (i) => matched[i]?.key };
   }

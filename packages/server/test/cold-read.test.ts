@@ -95,7 +95,9 @@ describe.each(FORMATS)("%s", (_, opts) => {
       files.add(archive(cold, { groups: groups.slice(0, 5 + Math.floor(rnd() * 15)), turn: 4, ...(round === 4 ? { stop: 1 } : {}) }));
     }
     expect(cold.cold.readable()).toHaveLength(5);
-    const seen = (q: any) => [q.value, q.readSet];
+    const at = [...files.texts.values()].flatMap((text) => [...new Set([...text.matchAll(/"closedAt":(\d+)/g)].map((m) => m[1]))]);
+    const most = Math.max(...at.map((x) => at.filter((y) => x === y).length));
+    const seen = (q: any) => [q.value, q.readSet.map(({ archive: _, ...e }: any) => e)];
     for (const id of ids) {
       expect(seen(files.run((db) => db.get(id as never)))).toEqual(seen(hot.run((db) => db.get(id as never))));
       const below = (db: any) => {
@@ -138,6 +140,8 @@ describe.each(FORMATS)("%s", (_, opts) => {
         some = pages(files.run, build, n).flat();
       } catch (e) {
         expect(e).toMatchObject({ code: "ArchiveTooWide" });
+        // Only since that many files have orders of one same time.
+        expect(most).toBeGreaterThan(COLD_READ.files);
       }
       if (some) expect([say, some]).toEqual([say, b.flat()]);
       Object.assign(COLD_READ, limits);
@@ -190,6 +194,40 @@ test("a run opens so many files and so many bytes: a page ends there, any other 
   COLD_READ.bytes = 1;
   expect(pages(files.run, (db) => db.query("orders").withIndex("by_closed"), 5).flat().map((d) => d._id)).toEqual(old);
   expect(error(() => files.run(get(2)))).toMatchObject({ code: "ArchiveTooWide" });
+});
+
+test.each(["desc", "asc"])("one late order in each file, whose times then reach over all the others, stops no list: %s", (dir) => {
+  const { cold: t, hot, both } = twins();
+  const files = shelf(t);
+  for (let m = 0; m < 12; m++) {
+    both({ closed: NOW - (400 - m) * DAY });
+    for (let i = 0; i < 5; i++) both({ closed: NOW - (200 - m * 10 - i) * DAY });
+    files.add(archive(t));
+  }
+  const build = (db: any) => db.query("orders").withIndex("by_closed").order(dir);
+  expect(pages(files.run, build, 5)).toEqual(pages(hot.run, build, 5));
+  // Nor is a file opened for what it does not have: here is one order, of one of the twelve.
+  files.memory.clear();
+  files.fetches.length = 0;
+  const one = (db: any) => db.query("orders").withIndex("by_closed", (q: any) => q.gt("closedAt", NOW - 399.5 * DAY).lt("closedAt", NOW - 398.5 * DAY)).order(dir).paginate({ numItems: 5, cursor: null });
+  expect([files.run(one).value, files.fetches]).toEqual([hot.run(one).value, [[2]]]);
+});
+
+test("a page of one time reads the files that have it", () => {
+  const { files, hot } = history(12, 3);
+  const at = (days: number) => (db: any) => db.query("orders").withIndex("by_closed", (q: any) => q.eq("closedAt", NOW - days * DAY)).paginate({ numItems: 5, cursor: null });
+  for (const days of [42.5, 44, 2, 50]) expect(files.run(at(days)).value).toEqual(hot.run(at(days)).value);
+  expect([files.run(at(44)).value.page.length, files.fetches.length]).toEqual([1, 2]);
+});
+
+test("a read set says where the archive had a part, which it may not have in memory the next time", () => {
+  const { files, old, recent } = history(2, 1, 2, { lines: 1 });
+  const says = (f: (db: any) => unknown) => files.run(f).readSet.map((e) => e.archive === true);
+  const lines = (id: unknown) => (db: any) => db.query("lines").withIndex("by_order_qty", (q: any) => q.eq("order", id).eq("qty", 0));
+  expect(says((db) => [db.get(recent[0]), db.get(old[0]), lines(recent[0])(db).collect(), lines(old[0])(db).collect()])).toEqual([false, true, false, true]);
+  expect(says((db) => [mergeStreams([lines(recent[0])(db), lines(old[0])(db)], ["_creationTime"]).collect(), db.query("orders").collect()])).toEqual([false, true, false]);
+  // Also when a page did not get to it.
+  expect(says(newest(1))).toEqual([true]);
 });
 
 test("files are asked for together only as far as the run may open them, and a query between two turns of a move sees what has left", () => {

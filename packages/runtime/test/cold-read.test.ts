@@ -159,6 +159,17 @@ describe("queries over HTTP", () => {
     expect((await stats(shard)).coldGets).toBe(0);
   });
 
+  it("a copy in the data centre that does not come, or cannot be read, is as none", async () => {
+    COLD_FILES.nearMs = 20;
+    for (const getObject of [() => new Promise(() => undefined), async () => new Uint8Array([1, 2, 3]).buffer]) {
+      const { shard } = await shop({ a: 40 });
+      let put = 0;
+      await inside(shard, (i) => void Object.assign(i, { replicasCache: () => ({ getObject, putObject: async () => void put++ }) }));
+      expect(await call("query", shard, "page", { n: 9 })).toMatchObject({ page: ["a"] });
+      expect([(await stats(shard)).coldGets, put]).toEqual([1, 1]);
+    }
+  });
+
   it("say that the archive cannot be read, and work again when it can", async () => {
     const { shard } = await shop({ a: 40, b: 1 });
     COLD_FILES.pauseMs = 1;
@@ -240,6 +251,83 @@ describe("over a socket", () => {
     c.close();
   });
 
+  it("who comes back is not told that nothing changed, when it was told nothing of a change", async () => {
+    const { shard, ids, rename } = await shop({ a: 40, b: 1 });
+    const open = async () => {
+      const c = await connect(shard);
+      c.send({ t: "hello", protocol: 1, clientId: "c1", features: ["ident"], token: "good:ada" });
+      return { c, epoch: (await c.waitFor<any>(is("ready"))).epoch };
+    };
+    const { c, epoch } = await open();
+    sub(c, 1, "page", { n: 9 });
+    const { ik } = await c.waitFor<any>(is("snap"));
+    sub(c, 2, "order", { id: ids.b });
+    const row = await c.waitFor<any>(is("snap"));
+    /** With what it has, over a socket and over HTTP. */
+    const back = async (version: number) => {
+      const { c } = await open();
+      const what = { args: { n: 9 }, resume: { version, epoch, ik } };
+      c.send({ t: "sub", qid: 1, fn: "t:page", ...what });
+      const s = await c.waitFor<any>(is("snap"));
+      c.close();
+      const r = await worker.fetch(new Request("http://ember/api/query", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer good:ada" }, body: JSON.stringify({ fn: "t:page", shard, ...what }) }), env, createExecutionContext());
+      const h: any = await r.json();
+      expect(h.unchanged ?? h.value.page).toEqual(s.unchanged ?? s.value.page);
+      return s.unchanged ?? s.value.page;
+    };
+    const change = async (name: string) => {
+      const r2 = gate();
+      await evicted(shardStub(shard));
+      await bucket(shard, r2.get);
+      await rename("b", name);
+      // The client takes all that it has for as new as this, also the page, of which it says nothing.
+      const p = await c.waitFor<any>(is("patch", (m) => m.changes.length > 0));
+      expect(p.changes.map((x: any) => x.qid)).toEqual([2]);
+      return { version: p.version, r2 };
+    };
+    // It comes back while the file is on its way, and after it came.
+    const one = await change("B");
+    const waits = back(one.version);
+    await vi.waitFor(() => expect(one.r2.asked.length).toBe(1));
+    one.r2.open();
+    expect(await waits).toEqual(["B", "a"]);
+    expect((await snap(c, 1)).page).toEqual(["B", "a"]);
+    const two = await change("C");
+    c.close();
+    await expect.poll(() => inside(shard, (_i, s) => s.getWebSockets().length)).toBe(0);
+    two.r2.open();
+    await expect.poll(() => inside(shard, (i) => (i.oldRows as unknown as { free: number }).free)).toBe(2);
+    expect(await back(two.version)).toEqual(["C", "a"]);
+    // Nor when the shard that knew it is gone.
+    await evicted(shardStub(shard));
+    expect(await back(two.version)).toEqual(["C", "a"]);
+    // One that has the newest, and was told so by this instance, downloads nothing.
+    await rename("b", "D");
+    expect([await back(two.version + 1), await back(two.version)]).toEqual([true, ["D", "a"]]);
+    // The same when the page needs no file any more: who had it before still waits, or this instance does not know that one did.
+    const { c: waits2 } = await open();
+    sub(waits2, 1, "page", { n: 9 });
+    await snap(waits2, 1);
+    const r2 = gate();
+    await evicted(shardStub(shard));
+    await bucket(shard, r2.get);
+    await rename("b", "E");
+    const names = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`n${i}`, i / 100]));
+    await call("mutation", shard, "seed", { org: shard.slice(4), days: names });
+    const newest = Object.keys(names);
+    expect(r2.asked.length).toBe(1);
+    expect(await back(two.version + 3)).toEqual(newest);
+    waits2.close();
+    r2.open();
+    await evicted(shardStub(shard));
+    expect(await back(two.version + 3)).toEqual(newest);
+    // What never reads the archive is as it was.
+    const { c: hot } = await open();
+    hot.send({ t: "sub", qid: 2, fn: "t:order", args: { id: ids.b }, resume: { version: two.version + 3, epoch, ik: row.ik } });
+    expect(await hot.waitFor(is("snap"))).toMatchObject({ unchanged: true });
+    hot.close();
+  });
+
   it("while R2 fails, its subscribers are told once, and get the value when it works", async () => {
     const { shard, rename } = await shop({ a: 40, b: 1 });
     Object.assign(COLD_FILES, { pauseMs: 1 });
@@ -256,6 +344,26 @@ describe("over a socket", () => {
     expect((await snapSoon(c, 1)).page).toEqual(["B", "a"]);
     expect(c.frames.filter((m) => m.t === "err")).toEqual([]);
     c.close();
+  });
+
+  it("who comes while R2 is given a pause does not wait for its end, nor takes a round from who waits", async () => {
+    Object.assign(COLD_FILES, { pauseMs: 1, rounds: 2, roundMs: 60_000 });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { shard } = await shop({ a: 40, b: 1 });
+    let works = false;
+    await bucket(shard, async (k) => (works ? real.get(k) : null));
+    const all = [await socket(shard), await socket(shard), await socket(shard)];
+    for (const c of all.slice(0, 2)) {
+      sub(c, 1, "page", { n: 9 });
+      expect(await c.waitFor(is("err"))).toMatchObject({ code: "Unavailable" });
+    }
+    works = true;
+    sub(all[2]!, 1, "page", { n: 9 });
+    for (const c of all) {
+      expect((await snap(c, 1)).page).toEqual(["b", "a"]);
+      expect(c.frames.filter((m) => m.t === "err")).toEqual([]);
+      c.close();
+    }
   });
 
   it("what is again as the subscriber has it is not sent, but to one who is somebody else by then", async () => {
@@ -307,6 +415,14 @@ describe("over a socket", () => {
       expect(await snap(c, qid)).toBe("in");
       c.send({ t: "unsub", qid });
     }
+    // Nobody holds a check whose handler is still waiting when its subscriber goes.
+    const none = gate();
+    await bucket(shard, none.get);
+    sub(c, 9, "door", { old: ids.a, hot: ids.b, checked: false });
+    await vi.waitFor(() => expect(none.asked.length).toBe(1));
+    expect(await inside(shard, (i) => (i as unknown as { gates: Map<string, unknown> }).gates.size)).toBe(0);
+    c.send({ t: "unsub", qid: 9 });
+    none.open();
     // Also when it changes while the file is on its way.
     const later = async (...names: string[]) => {
       const r2 = gate();
