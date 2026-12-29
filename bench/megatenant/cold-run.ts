@@ -51,6 +51,7 @@ export const seed = mutationGeneric({ args: { from: v.number(), count: v.number(
 } });
 export const page = queryGeneric({ args: { cursor: v.union(v.string(), v.null()), size: v.number() }, handler: (ctx, { cursor, size }) => ctx.db.query("orders").withIndex("by_status_closed", (q) => q.eq("status", "closed")).order("desc").paginate({ cursor, numItems: size }) });
 export const lines = queryGeneric({ args: { order: v.id("orders") }, handler: (ctx, { order }) => ctx.db.query("lines").withIndex("by_order", (q) => q.eq("order", order)).collect() });
+export const wake = mutationGeneric({ args: {}, handler: (ctx) => void ctx.db.insert("pings", { org: "acme" }) });
 export const ping = queryGeneric({ args: {}, handler: (ctx) => ctx.db.query("pings").first() });
 `;
 
@@ -84,7 +85,7 @@ const admin = async (path: string): Promise<any> => {
   if (r.ok === false) throw new Error(`${path}: ${r.error?.message}`);
   return r.value ?? r;
 };
-const stats = async (): Promise<Record<string, number>> => (await admin("inspect?")).stats;
+const stats = async (): Promise<Record<string, number>> => (await admin("inspect?")).shard.stats;
 const size = async (): Promise<number> => (await admin("status?")).shards[0].databaseSize;
 const round = (x: number, d = 1) => Math.round(x * 10 ** d) / 10 ** d;
 const at = (sorted: number[], p: number) => round(sorted[Math.min(sorted.length - 1, Math.ceil(p * sorted.length) - 1)]!);
@@ -150,7 +151,8 @@ try {
   await start(true);
   const meter = cpuMeter(workerdPids(process.pid));
   from = performance.now();
-  await call("query", "ping", {});
+  // A start alone sets no alarm: each commit does, and no commit has seen the bucket.
+  await call("mutation", "wake", {});
   let status: any;
   let said = "";
   const moving = await probe(async () => {
