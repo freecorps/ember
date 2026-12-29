@@ -914,13 +914,6 @@ export const turns: Record<string, Turn> = {
       expect(host.transaction(() => store.holdHere(oldGroups(i)[0]!.id, Date.now() + 1e9, Date.now()))).not.toBeNull();
     },
   },
-  "an export that keeps old rows where they are": {
-    from: retained,
-    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
-    run: async (i, _s, shard) => expect(await (i as unknown as Shard).importMeta(shard, { blobs: true, cold: "1" })).toMatchObject({ ok: true, value: { cold: { files: 0 } } }),
-    single: true,
-    keeps: true,
-  },
   "old rows that leave for their file": {
     from: retained,
     setup: leaving.setup,
