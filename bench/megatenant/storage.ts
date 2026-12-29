@@ -35,6 +35,7 @@ export const OPS = {
   unique: "`withIndex` on 2 fields, `.unique()`",
   take: "`withIndex` on 2 of 3 fields, `.take(50)`",
   page: "`paginate`, 50 per page, newest first",
+  live: "the same page again, by its `endCursor`, as a list on screen reads it after a change",
   patch: "`patch` that moves the row in 4 indexes",
 } as const;
 export type Op = keyof typeof OPS;
@@ -194,9 +195,22 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
       const r = query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor })) as { isDone: boolean; continueCursor: string };
       cursor = r.isDone ? null : r.continueCursor;
     });
+    // (Every page has rows on both sides, so both ends are cursors.)
+    const pages: Array<[string, string]> = [];
+    for (let at: string | null = null; pages.length < 200; ) {
+      const r = query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor: at })) as { isDone: boolean; continueCursor: string };
+      if (r.isDone) break;
+      if (at !== null) pages.push([at, r.continueCursor]);
+      at = r.continueCursor;
+    }
+    let turn = 0;
+    const live = time(Math.ceil(samples / 4), () => {
+      const [from, to] = pages[turn++ % pages.length]!;
+      return query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor: from, endCursor: to }));
+    });
     // Moves the row in the four indexes on `status` and `issuedAt`. Last: it changes the data.
     const patch = time(samples, () => { const d = any(); return mutate((ctx) => ctx.db.patch(d._id, { status: pick() < 0.5 ? "open" : "paid", issuedAt: d.issuedAt as number + 1 })); });
-    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, patch } };
+    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, live, patch } };
   } finally {
     driver.close();
   }

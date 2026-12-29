@@ -330,10 +330,10 @@ export type PlanOptions = {
   /** New (and rebuilt) tables use compact storage (ddl.ts): the server engine's default; local replicas stay classic. */
   compact?: boolean;
   /**
-   * The compact format of new (and rebuilt) tables. Default: 3 once the shard's classic tables were converted (the
-   * storage marker is "2" or "3") or when it has no table yet; 2 while a conversion is still pending (a marker of "3"
-   * would end it: `storageBehind()` reads the marker). 2 always applies; 3 is the default's ceiling, not a way past a
-   * pending conversion (it gives 2 until the conversion is done). Existing tables keep their format.
+   * The compact format of new (and rebuilt) tables. Default: 4 once the shard's classic tables were converted (the
+   * storage marker is "2" or later) or when it has no table yet; 2 while a conversion is still pending (a later marker
+   * would end it: `storageBehind()` reads the marker). 2 always applies; 3 and 4 are no way past a pending conversion
+   * (they give 2 until it is done). Existing tables keep their format.
    */
   compactFormat?: CompactFormat;
   /** Tables kept classic whatever `compact` says (imported tables: `classicTables`). */

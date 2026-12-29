@@ -13,7 +13,7 @@ const [SEED, WALKS] = [Number(process.env.SEED ?? 1), Number(process.env.WALKS ?
 
 const table = () =>
   defineTable({ s: v.string(), n: v.number(), x: v.optional(v.any()), o: v.optional(v.object({ deep: v.optional(v.union(v.string(), v.number(), v.null())) })), i: v.optional(v.int64()), b: v.optional(v.bytes()) });
-const INDEXES: Record<string, string[]> = { by_s: ["s"], by_n_s: ["n", "s"], by_x: ["x"], by_deep: ["o.deep", "n"], by_i: ["i"], by_b: ["b"], sparse_x: ["x", "s"] };
+const INDEXES: Record<string, string[]> = { by_s: ["s"], by_n_s: ["n", "s"], by_x: ["x"], by_deep: ["o.deep", "n"], by_i: ["i"], by_b: ["b"], sparse_x: ["x", "s"], by_time_s: ["_creationTime", "s"] };
 const schema = defineSchema({
   tables: {
     t: table()
@@ -23,7 +23,8 @@ const schema = defineSchema({
       .index("by_deep", ["o.deep", "n"])
       .index("by_i", ["i"])
       .index("by_b", ["b"])
-      .index("sparse_x", ["x", "s"], { sparse: true }),
+      .index("sparse_x", ["x", "s"], { sparse: true })
+      .index("by_time_s", ["_creationTime", "s"]),
   },
 });
 
@@ -47,9 +48,9 @@ const write = mutationGeneric({
   },
 });
 
-function shard(compactFormat: 3 | 4, seed: number) {
+function shard(compactFormat: 3 | 4, seed: number, now = 1_700_000_000_000) {
   const driver = createNodeSqliteDriver();
-  const clock = { now: 1_700_000_000_000 };
+  const clock = { now };
   const engine = createEngine({ schema, functions: { t: { read, write } }, driver, compactFormat, now: () => clock.now, random: seededRandom(seed) });
   engine.migrate();
   return { driver, engine, clock };
@@ -104,7 +105,7 @@ function walk(seed: number) {
   const range = (index: string): Op[] => {
     const docs = both((s) => s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc: false } }).value) as Row[];
     const out: Op[] = [];
-    for (const f of [...INDEXES[index]!, "_creationTime", "_id"]) {
+    for (const f of new Set([...INDEXES[index]!, "_creationTime", "_id"])) {
       const d = pick(docs);
       const x = f === "_creationTime" ? d._creationTime + pick([0, 0, 0.0004, -0.001, 1e9]) : f === "_id" ? d._id : pick(values(f));
       if (r() < 0.6) out.push(["eq", f, x]);
@@ -200,50 +201,80 @@ describe("what format 4 reads", () => {
     return s;
   };
 
-  test("a page after a cursor reads one row more than format 3, and two in the middle of a group of equal keys, in both directions", () => {
-    const [a, b] = [grouped(3), grouped(4)];
-    for (const desc of [false, true]) {
-      let cursor: string | null = null;
-      for (let k = 0; k < 12; k++) {
-        const spec: Spec = { index: "by_s", range: [["gte", "s", "a"]], desc, page: { numItems: 100, cursor } };
+  test("a page reads at most the rows of its cursors more than format 3, also in the middle of a group of equal keys, in both directions", () => {
+    const own = (format: 3 | 4) => {
+      const s = shard(format, 2);
+      s.engine.runMutation("t:write", { ops: Array.from({ length: 300 }, (_, i) => ({ insert: { s: String(i + 100), n: i } })) });
+      return s;
+    };
+    for (const make of [grouped, own]) {
+      const [a, b] = [make(3), make(4)];
+      const both = (spec: Spec) => {
         const [x, y] = [a, b].map((s) => s.engine.runQuery("t:read", { spec }));
         expect(y!.value).toEqual(x!.value);
-        expect(y!.usage!.rowsRead - x!.usage!.rowsRead).toBeLessThanOrEqual(2);
-        cursor = (y!.value as { continueCursor: string }).continueCursor;
-      }
-    }
-    // No two rows with one key: the cursor's own row at most. (Node's driver counts the rows that a statement gives, so not that one.)
-    const [c, d] = [shard(3, 2), shard(4, 2)];
-    for (const s of [c, d]) s.engine.runMutation("t:write", { ops: Array.from({ length: 300 }, (_, i) => ({ insert: { s: String(i + 100), n: i } })) });
-    for (const desc of [false, true]) {
-      let cursor: string | null = null;
-      for (let k = 0; k < 3; k++) {
-        const spec: Spec = { index: "by_s", range: [], desc, page: { numItems: 50, cursor } };
-        const [x, y] = [c, d].map((s) => s.engine.runQuery("t:read", { spec }));
-        expect(y!.value).toEqual(x!.value);
-        expect(y!.usage!.rowsRead - x!.usage!.rowsRead).toBeLessThanOrEqual(cursor === null ? 0 : 1);
-        cursor = (y!.value as { continueCursor: string }).continueCursor;
+        return { value: y!.value as { continueCursor: string }, more: y!.usage!.rowsRead - x!.usage!.rowsRead };
+      };
+      for (const desc of [false, true]) {
+        let cursor: string | null = null;
+        for (let k = 0; k < 5; k++) {
+          const page: Spec["page"] = { numItems: 40, cursor };
+          const next = both({ index: "by_s", range: [], desc, page });
+          expect(next.more).toBeLessThanOrEqual(cursor === null ? 0 : 1);
+          // The same page pinned, as a list that is on screen asks for it again.
+          expect(both({ index: "by_s", range: [], desc, page: { ...page, endCursor: next.value.continueCursor } }).more).toBeLessThanOrEqual(cursor === null ? 1 : 2);
+          cursor = next.value.continueCursor;
+        }
       }
     }
   });
 
-  test("every statement seeks in the index, by its key and `_rowid`, and sorts nothing", () => {
+  test("one statement for each read, which seeks in the index by its key and `_rowid`, and sorts nothing", () => {
     const s = grouped(4);
-    const seen = new Set<string>();
+    const asked: string[] = [];
     const exec = s.driver.exec.bind(s.driver);
     s.driver.exec = (q: string, ...p: any[]) => {
-      if (q.includes("INDEXED BY")) seen.add(q);
+      if (q.includes("INDEXED BY")) asked.push(q);
       return exec(q, ...p);
     };
-    const ct = (s.engine.runQuery("t:read", { spec: { index: "by_s", range: [["eq", "s", "b"]], desc: false, take: 1 } }).value as Row[])[0]!._creationTime;
+    const read = (spec: Spec): any => {
+      asked.length = 0;
+      const { value } = s.engine.runQuery("t:read", { spec });
+      expect(asked).toHaveLength(1);
+      const plan = (exec(`EXPLAIN QUERY PLAN ${asked[0]!}`, ...Array.from({ length: asked[0]!.split("?").length - 1 }, () => null)).rows as Array<{ detail: string }>).map((x) => x.detail);
+      expect(plan).toEqual([expect.stringMatching(/^SEARCH t USING INDEX t__\w+ \((_t_\w+>\?|\(_t_\w+,rowid\)>\(\?,\?\)) AND (_t_\w+<\?|\(_t_\w+,rowid\)<\(\?,\?\))\)$/)]);
+      // The pair, for each bound that says which `_rowid`.
+      expect(asked[0]!.split("COLLATE BINARY").length - 1).toBe(plan[0]!.split("rowid").length - 1);
+      pairs.add(plan[0]!.split("rowid").length - 1);
+      return value;
+    };
+    const pairs = new Set<number>();
+    const ct = (read({ index: "by_s", range: [["eq", "s", "b"]], desc: false, take: 1 }) as Row[])[0]!._creationTime;
     for (const desc of [false, true]) {
-      const p: any = s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc, page: { numItems: 5, cursor: null } } }).value;
-      s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc, page: { numItems: 5, cursor: p.continueCursor } } });
-      s.engine.runQuery("t:read", { spec: { index: "by_s", range: [["eq", "s", "b"], ["gt", "_creationTime", ct], ["lt", "_creationTime", ct + 1]], desc, take: 5 } });
+      const p = read({ index: "by_s", range: [], desc, page: { numItems: 5, cursor: null } });
+      const n = read({ index: "by_s", range: [], desc, page: { numItems: 5, cursor: p.continueCursor } });
+      read({ index: "by_s", range: [], desc, page: { numItems: 5, cursor: p.continueCursor, endCursor: n.continueCursor } });
+      read({ index: "by_s", range: [["eq", "s", "b"], ["gt", "_creationTime", ct], ["lt", "_creationTime", ct + 1]], desc, take: 5 });
+      for (const index of Object.keys(INDEXES)) read({ index, range: [], desc, take: 1 });
     }
-    const plans = [...seen].map((q) => (exec(`EXPLAIN QUERY PLAN ${q}`, ...Array.from({ length: q.split("?").length - 1 }, () => null)).rows as Array<{ detail: string }>).map((x) => x.detail).join("; "));
-    expect(plans.length).toBeGreaterThanOrEqual(4);
-    for (const p of plans) expect(p).toMatch(/^SEARCH t USING INDEX t__by_s \(_t_by_s(>\? AND _t_by_s<\?|=\? AND rowid>\? AND rowid<\?)\)$/);
+    expect([...pairs].sort()).toEqual([0, 1, 2]);
+  });
+
+  // From 2^42 ms on, the `_creationTime` made of a `_rowid` can round to the µs next to it.
+  test("a bound on `_creationTime` finds its row at any date that a clock can say", () => {
+    for (const now of [-5_000, 0, 1_700_000_000_000, 2 ** 41 - 1, 2 ** 41, 4_450_000_000_000]) {
+      for (const format of [3, 4] as const) {
+        const s = shard(format, 3, now);
+        s.engine.runMutation("t:write", { ops: Array.from({ length: 40 }, () => ({ insert: { s: "a", n: 1 } })) });
+        const all = s.engine.runQuery("t:read", { spec: { index: "by_s", range: [["eq", "s", "a"]], desc: false } }).value as Row[];
+        expect(all).toHaveLength(40);
+        for (const d of all) {
+          for (const [index, range] of [["by_s", [["eq", "s", "a"]]], ["by_creation_time", []]] as const) {
+            const got = s.engine.runQuery("t:read", { spec: { index, range: [...range, ["eq", "_creationTime", d._creationTime]], desc: false } }).value as Row[];
+            expect(got.map((x) => x._id), `format ${format}, ${index}, ${d._creationTime}`).toEqual(all.filter((x) => x._creationTime === d._creationTime).map((x) => x._id));
+          }
+        }
+      }
+    }
   });
 });
 

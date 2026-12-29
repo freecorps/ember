@@ -2,7 +2,8 @@
 // one place, `packages/server/src/storage.ts` (`keyColumn`, `indexOfKeyColumn`). What a column holds depends on the storage
 // of its table, so code that writes the name itself would read or write another table's form. The check fails on a string,
 // template or regular expression that names one (`_k_`, `_t_`, or `_k` and `_t` by themselves, to be put together), in packages/*/src, apps/*/src
-// and bench/*, anywhere else. Comments and tests may name it: a test says what a format is.
+// and bench/*, anywhere else. It sees names, against an accident: not one that is put together in another way, nor code that asks for the
+// column and then takes it for the whole key (#1027 had one, in the due indexes). Comments and tests may name it: a test says what a format is.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
