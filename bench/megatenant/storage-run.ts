@@ -1,0 +1,82 @@
+// Runs the storage benchmark (`storage.ts`, #251) and writes evidence/storage.{json,md}. Its header has the environment.
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { cpus } from "node:os";
+import { join } from "node:path";
+import { requireHeavyLock } from "./lock.ts";
+import type { spread } from "./stats.ts";
+import { FORMATS, OPS, runStorage, summarizeStorage, type Format, type Op, type StorageRun } from "./storage.ts";
+import { STORAGE_ROWS, STORAGE_SEED, storageSchema, TABLE } from "./storage-shape.ts";
+
+function fail(msg: string): never {
+  console.error(`storage: ${msg}`);
+  process.exit(2);
+}
+function int(k: string, d: number): number {
+  const raw = process.env[k];
+  if (raw === undefined || raw === "") return d;
+  const x = Number(raw);
+  if (!Number.isSafeInteger(x) || x < 1) fail(`${k}=${JSON.stringify(raw)} must be an integer >= 1`);
+  return x;
+}
+const rows = int("ROWS", STORAGE_ROWS);
+const runs = int("RUNS", 5);
+const seed = int("SEED", STORAGE_SEED);
+const formats = (process.env.FORMATS || Object.keys(FORMATS).join(",")).split(",").map((s) => s.trim()) as Format[];
+for (const f of formats) if (!Object.hasOwn(FORMATS, f)) fail(`FORMATS: ${JSON.stringify(f)} is not one of ${Object.keys(FORMATS).join(", ")}`);
+
+requireHeavyLock("storage");
+
+const done: StorageRun[] = [];
+for (let i = 0; i < runs; i++)
+  for (const f of formats) {
+    const r = runStorage(f, { rows, seed });
+    done.push(r);
+    console.log(`run ${i + 1}/${runs} ${f}: ${r.size.bytesPerDoc} B/doc, insert ${r.insertUs} µs/doc, get p50 ${r.times.get.p50} µs`);
+  }
+const summary = summarizeStorage(done);
+
+const git = (...a: string[]) => execFileSync("git", a, { cwd: import.meta.dirname, encoding: "utf8" }).trim();
+const commit = git("rev-parse", "HEAD");
+const root = git("rev-parse", "--show-toplevel");
+const dirty = execFileSync("git", ["status", "--porcelain", "--", "packages", "bench", ":(exclude)bench/megatenant/evidence"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean).map((l) => l.slice(3));
+
+const n = (x: number) => x.toLocaleString("en-US");
+const cell = (s: ReturnType<typeof spread>) => (s ? `${s.median} (${s.min}–${s.max})` : "–");
+const line = (name: string, f: (s: (typeof summary)[number]) => string) => `| ${name} | ${summary.map(f).join(" | ")} |`;
+const names = summary[0]!.size.indexes.map((i) => i.name);
+for (const s of summary) for (const i of s.size.indexes) if (!names.includes(i.name)) names.push(i.name);
+const md = [
+  `# Storage benchmark (#251): \`${TABLE}\`, ${n(rows)} rows, ${storageSchema.manifest.tables[TABLE]!.indexes.length} indexes`,
+  "",
+  `Commit \`${commit.slice(0, 10)}\`${dirty.length ? ` (uncommitted changes: ${dirty.join(", ")})` : ""}, ${new Date().toISOString().slice(0, 10)}; ${cpus()[0]?.model ?? "unknown CPU"}, Node ${process.version}, SQLite ${process.versions.sqlite}, in memory, 4 KiB pages. Seed ${seed}. Bytes are the same in every run; times are the median (min–max) of ${runs} runs' medians, in µs.`,
+  "",
+  `| | ${summary.map((s) => FORMATS[s.format]).join(" | ")} |`,
+  `|---|${summary.map(() => "---|").join("")}`,
+  line("**bytes per document**", (s) => `**${n(s.size.bytesPerDoc)}**`),
+  line("the table's B-tree", (s) => n(s.size.tablePerDoc)),
+  line("of that, the rows", (s) => n(s.size.rowPerDoc)),
+  line("of the rows, `_k_*` columns", (s) => n(s.size.keyColumnsPerDoc)),
+  line("of the table, left empty in its pages", (s) => n(s.size.tableUnusedPerDoc)),
+  line("the indexes' B-trees", (s) => n(s.size.indexesPerDoc)),
+  line("bytes per document without the empty space of pages", (s) => n(s.size.usedPerDoc)),
+  line("index bytes (both) ÷ the rest of the row", (s) => `${s.size.indexToDocument}×`),
+  line("**documents in 10 GB**", (s) => `**${n(s.size.docsIn10GB)}**`),
+  line("insert, per document (batches of 100)", (s) => cell(s.insertUs)),
+  ...(Object.keys(OPS) as Op[]).map((op) => line(OPS[op], (s) => cell(s.p50[op]))),
+  "",
+  "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only between the compact formats. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
+  "",
+  "Bytes per document of each index, as B-tree + column in the row:",
+  "",
+  `| index | ${summary.map((s) => s.format).join(" | ")} |`,
+  `|---|${summary.map(() => "---|").join("")}`,
+  ...names.map((name) => line(`\`${name}\``, (s) => { const i = s.size.indexes.find((x) => x.name === name); return i ? `${i.tree} + ${i.column}` : "–"; })),
+  "",
+].join("\n");
+const evidence = join(import.meta.dirname, "evidence");
+mkdirSync(evidence, { recursive: true });
+writeFileSync(join(evidence, "storage.json"), JSON.stringify({ commit, dirty, date: new Date().toISOString(), node: process.version, sqlite: process.versions.sqlite, cpu: cpus()[0]?.model, options: { rows, runs, seed, formats }, summary, runs: done }, null, 2) + "\n");
+writeFileSync(join(evidence, "storage.md"), md);
+console.log(md);
