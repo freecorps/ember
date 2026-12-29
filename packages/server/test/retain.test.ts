@@ -2,7 +2,7 @@
 // row that is old enough to leave the shard, nor a row of its group.
 import { describe, expect, test } from "vitest";
 import { compareBytes, encodeKey } from "@freecorps/ember-values";
-import { composeApp, createEngine, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineTriggers, v, type SchemaDefinition } from "../src/index.ts";
+import { composeApp, createEngine, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineProjection, defineTriggers, v, writeRetained, type SchemaDefinition } from "../src/index.ts";
 import { retainRule } from "../src/retain.ts";
 import { fieldOf } from "../src/layout.ts";
 import { fresh, prng } from "./fixtures.ts";
@@ -75,10 +75,12 @@ describe("a declaration", () => {
     ["a sparse index", one({ hot: "1d", by: "at" }, () => defineTable({ at: v.number(), x: v.optional(v.string()) }).index("x", ["at", "x"], { sparse: true })), /needs an index over \["at"\], not sparse/],
     ["an encrypted by", one({ hot: "1d", by: "at" }, () => defineTable({ org: v.string(), at: v.number() }).e2ee({ mode: "optional", scope: "org", fields: ["at"] })), /at is encrypted/],
     ["an encrypted where", one({ hot: "1d", by: "_creationTime", where: { s: "x" } }, () => defineTable({ org: v.string(), s: v.string() }).e2ee({ mode: "optional", scope: "org", fields: ["s"] })), /s is encrypted/],
+    ["a by inside an encrypted field", one({ hot: "1d", by: "secret.at" }, () => defineTable({ org: v.string(), secret: v.object({ at: v.number() }) }).e2ee({ mode: "optional", scope: "org", fields: ["secret"] })), /secret\.at is encrypted/],
     ["a replicated table", one({ hot: "1d", by: "at" }, () => T().replicated()), /replicated/],
     ["a table within another", () => defineSchema({ tables: { p: parent(), c: child().retain({ hot: "1d", by: "_creationTime" }) } }), /its rows are within p and leave with their group: declare it on p/],
     ["an aggregate", one({ hot: "1d", by: "at" }, () => T().aggregate("total", { by: [], count: true })), /the table has the aggregate total/],
     ["an aggregate further down", under({}, child().aggregate("total", { by: [], sum: ["n"] })), /c, in its group, has the aggregate total/],
+    ["a global index further down", under({ aggregates: "hot" }, child().index("by_n", ["n"], { global: true })), /c, in its group, has the index by_n with \{ global: true \}/],
     ["a body in R2 further down", under({}, defineTable({ p: v.id("p"), b: v.blob() }).within("p", "p")), /c, in its group, has a v\.blob\(\) field/],
     ["two of them", () => T().retain({ hot: "1d", by: "at" }).retain({ hot: "1d", by: "at" }), /set twice/],
   ])("%s is refused", (_, build, message) => expect(build).toThrow(message));
@@ -97,7 +99,14 @@ describe("a declaration", () => {
     // The time that every index ends in, and fields of `where` in another order than the index's.
     const wide = () => defineTable({ a: v.string(), b: v.string(), at: v.number() }).index("by_b_a", ["b", "a"]).index("by_b_a_at", ["b", "a", "at"]);
     expect([manifest({ hot: 1, by: "_creationTime", where: { a: "x", b: "y" } }, wide as never)!.index, manifest({ hot: 1, by: "at", where: { a: "x", b: "y" } }, wide as never)!.index]).toEqual(["by_b_a", "by_b_a_at"]);
-    expect(manifest({ hot: 1, by: "at", aggregates: "hot" }, (() => T().aggregate("total", { by: [], count: true })) as never)!.index).toBe("by_at");
+    expect(manifest({ hot: 1, by: "at", aggregates: "hot" }, (() => T().aggregate("total", { by: [], count: true })) as never)).toMatchObject({ index: "by_at", aggregates: "hot" });
+  });
+
+  test("a projection of the group needs aggregates: \"hot\" too", () => {
+    const p = defineProjection("open", { from: ["c"] as never, shard: "global", version: 1, value: v.object({ n: v.number() }), map: () => ({ n: 1 }) });
+    const compose = (o: object) => () => composeApp({ app: defineApp({ projections: [p] }), schema: under(o, child())(), functions: {} } as never);
+    expect(compose({})).toThrow(/Projection open: from: the rows of c leave the shard when they are old \(\.retain\(\) of p\)/);
+    expect(compose({ aggregates: "hot" })).not.toThrow();
   });
 
   test("a schema without it has no word of it, and it changes no DDL", () => {
@@ -199,6 +208,33 @@ describe("a row old enough to leave", () => {
     expect(code(() => t.patch(g.note, { text: "y" }))).toBe("written");
     expect(code(() => t.patch(g.note, { line: old.line }))).toBe(FROZEN);
     expect(code(() => t.del(g.note))).toBe("written");
+  });
+
+  test("goes by a field inside another one", () => {
+    const t = at(defineSchema({ tables: { t: defineTable({ paid: v.object({ at: v.number() }), n: v.number() }).index("by_paid", ["paid.at"]).retain({ hot: "30d", by: "paid.at" }) } }), { shardName: () => "global:main" });
+    const [old, young] = [30, 29].map((days) => t.insert("t", { paid: { at: NOW - days * DAY }, n: 1 }));
+    expect([code(() => t.patch(old!, { n: 2 })), code(() => t.patch(young!, { n: 2 }))]).toEqual([FROZEN, "written"]);
+  });
+
+  test("can be changed by what writeRetained runs, and by its triggers, and by nothing after it", () => {
+    let fired = 0;
+    const triggers = defineTriggers({ notes: (ctx: any, change: any) => void (change.operation === "delete" && ++fired && ctx.db.patch(change.oldDoc.line, { qty: 9 })) });
+    const t = at(shop, { triggers });
+    const g = group(t, 30 * DAY);
+    const other = group(t, 30 * DAY);
+    const write = (f: (db: any) => unknown) => code(() => t.tx((db) => writeRetained({ db }, () => f(db))));
+    expect(write((db) => (db.patch(g.order, { n: 2 }), db.replace(g.line, { org: "a", order: g.order, qty: 5 }), db.insert("lines", { org: "a", order: g.order, qty: 1 }), db.delete(g.note)))).toBe("written");
+    expect([fired, t.run((db) => (db.get(g.line as never) as any).qty).value]).toEqual([1, 9]);
+    expect(write((db) => db.delete(other.order))).toBe("written");
+    // Over with the call, also when it throws or is refused.
+    const after = (f: () => unknown) => code(() => t.tx((db) => (code(() => writeRetained({ db }, f)), db.patch(g.order as never, { n: 3 } as never))));
+    const no = () => {
+      throw new Error("no");
+    };
+    expect([after(() => 1), after(no)]).toEqual([FROZEN, FROZEN]);
+    expect(code(() => t.tx((db) => (writeRetained({ db }, () => Promise.resolve()), null)))).toBe("AsyncHandler");
+    // A `ctx.db` of the app's own, without it: the rule holds.
+    expect(code(() => t.tx((db) => writeRetained({ db: {} }, () => db.patch(g.order as never, { n: 3 } as never))))).toBe(FROZEN);
   });
 
   test("a trigger is refused as any write is, and undoes the mutation", () => {

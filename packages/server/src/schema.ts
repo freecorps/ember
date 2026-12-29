@@ -195,12 +195,14 @@ export class TableDefinition<
   }
 
   /**
-   * Old rows leave the shard for an archive in R2, `hot` after the time in `by` (docs/design/cold-tier.md): closed orders,
-   * paid invoices. `where` says which rows are finished, and an index over its fields and then `by` finds them. A row goes
-   * with every row `.within()` it, so this goes on the top table of a group.
+   * Says which rows are finished and old: `hot` after the time in `by`, closed orders or paid invoices. They are to leave the
+   * shard for an archive in R2 (docs/design/cold-tier.md); **so far none leaves**, and they only stop changing. `where` says
+   * which rows are finished, and an index over its fields and then `by` finds them. A row goes with every row `.within()` it,
+   * so this goes on the top table of a group.
    *
    * From the moment a row is old enough, a mutation cannot change it, delete it or put a row within it
-   * (`RetainedRowImmutable`), whether it has left yet or not.
+   * (`RetainedRowImmutable`), whether it has left yet or not. A data migration may, and so may what `writeRetained` runs, as
+   * long as the row is still there.
    */
   retain<const O extends RetainOptionsOf<DocFor<string, V>, FieldPathsOf<V> & string>>(options: O): TableDefinition<V, Indexes, Ext> {
     if (this.retainRef !== undefined) throw new Error(".retain() is set twice on one table");

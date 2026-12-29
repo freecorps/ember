@@ -21,11 +21,11 @@ export type RetainOptionsOf<Doc, Paths extends string> = {
   by: DueFieldOf<Doc, Paths[]>;
   /** What makes a row finished: the value of each of these fields. Rows with other values stay. */
   where?: { [K in Paths]?: DueWhereValue<Doc, K> };
-  /** Needed when the group has an `.aggregate()`: its totals are then of the rows in the shard, and go down as rows leave. */
+  /** Needed when the group has an `.aggregate()` or a projection reads it: both are then of the rows in the shard, and go down as rows leave. */
   aggregates?: "hot";
 };
 /** `index`: the db index whose fields begin with those of `where`, then `by`. `hot` in ms. */
-export type RetainManifest = { hot: number; by: string; where?: Record<string, JSONValue>; index: string };
+export type RetainManifest = { hot: number; by: string; where?: Record<string, JSONValue>; index: string; aggregates?: "hot" };
 
 const UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000, y: 365 * 86_400_000 };
 const OPTIONS: ReadonlySet<string> = new Set(["hot", "by", "where", "aggregates"]);
@@ -86,10 +86,27 @@ export function resolveRetain(tables: Record<string, TableManifest>, refs: Reado
       const the = member === name ? "the table" : `${member}, in its group,`;
       const [aggregate] = aggregatesOf(x);
       if (aggregate && o.aggregates !== "hot") bad(`${the} has the aggregate ${aggregate.name}, whose totals would go down as rows leave. Say aggregates: "hot" if they are of the rows in the shard, or keep the total in a row of its own`);
+      if (x.global?.length) bad(`${the} has the index ${x.global[0]!.index} with { global: true }, which does not find an archived row yet`);
       if (shapeHasBlobs(x.document)) bad(`${the} has a v.blob() field, which the archive does not take yet`);
     }
-    t.retain = { hot, by, ...(names.length ? { where: whereJson } : {}), index };
+    t.retain = { hot, by, ...(names.length ? { where: whereJson } : {}), index, ...(o.aggregates ? { aggregates: o.aggregates } : {}) };
   }
+}
+
+/** On the engine's `ctx.db`: runs a function whose writes may change rows that are old enough. */
+export const WRITE_RETAINED = Symbol.for("ember.writeRetained");
+
+/**
+ * Runs `write`, whose writes through `ctx` may change, delete and add to rows that are **old enough to leave the shard but still
+ * there**, which `.retain()` otherwise refuses (`RetainedRowImmutable`). For what is not the life of the row: a data migration
+ * (`@freecorps/ember-migrations` does it by itself), a correction, erasing a tenant.
+ *
+ * It does not reach the rows that have left: whether a row still can be changed then depends on when the archive took it.
+ */
+export function writeRetained<T>(ctx: { db: object }, write: () => T): T {
+  const run = (ctx.db as { [WRITE_RETAINED]?: (f: () => T) => T })[WRITE_RETAINED];
+  // Without it (a `ctx.db` that the app wrapped in one of its own), the rule holds and the refusal says so.
+  return run ? run(write) : write();
 }
 
 /** What the engine and the mover ask of a table with `.retain()`. */

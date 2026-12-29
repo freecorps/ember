@@ -53,7 +53,7 @@ It needs a db index led by the field that is not sparse. It uses the one the tab
 | A missing row at the top comes back | The same | Nothing |
 
 - **#225** has to store the token (in the id, or beside the row) before the first cut. For the rows that are there by then it works out the root once.
-- **#222** archives a group by its root of now. The rows left by a deleted middle row are then a group of their own, which may go to R2 before or after the rest.
+- **#222** archives a group by its root of now. The rows left by a deleted middle row have no root to say when they are old, so they stay in the shard.
 
 **`ember import convex`** sends a row `.within` a parent to the parent's shard, as `via: { child: field }` in `import.config.ts` did. `via` is deprecated: an entry overrides the schema, and `undefined` sends the table to `route`. A row whose parent was skipped or is not in the snapshot is left out and counted, as before. In delta mode, a parent whose `route` changes moves without its children, which follow when they are changed themselves: finish such moves before a split.
 

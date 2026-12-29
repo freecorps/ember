@@ -75,7 +75,7 @@ import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from
 import { checkAccess, resolveReference, scopesOf, TABLE_SEP, type ComponentScopes, type Scope } from "./components.ts";
 import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { deterministicSection } from "./env.ts";
-import { keepScope } from "./sync-value.ts";
+import { keepScope, syncValue } from "./sync-value.ts";
 import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
 import { NO_TXN, TxnFrame, type TxnState, type TxnStateSlot } from "./txn.ts";
 import {
@@ -91,7 +91,7 @@ import {
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
-import { retainRules, type RetainRule } from "./retain.ts";
+import { retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
 import { checkPlace } from "./shard-key.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -1456,7 +1456,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, writesRetained: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1842,7 +1842,7 @@ class EngineImpl implements Engine {
      */
     const checkRetained = (table: string, id: string | undefined, fields: Record<string, unknown>): void => {
       const rule = this.retain.get(table);
-      if (!rule) return;
+      if (!rule || tx.writesRetained) return;
       const w = this.manifest.tables[table]!.within;
       let root: Record<string, unknown> | undefined = w ? undefined : fields;
       if (w) groupRoot(this.manifest, table, fields, (_, parent) => (root = read(parent)?.doc));
@@ -2190,6 +2190,16 @@ class EngineImpl implements Engine {
     });
     const write = {
       ...db,
+      /** `writeRetained` (retain.ts). Of the transaction, so that the triggers and nested calls of `f` may too. */
+      [WRITE_RETAINED]<T>(f: () => T): T {
+        const was = tx.writesRetained;
+        tx.writesRetained = true;
+        try {
+          return syncValue(f()) as T;
+        } finally {
+          tx.writesRetained = was;
+        }
+      },
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
       // scheduled for the document), so it is written once instead of an insert and a patch. What the callback
       // writes (a job, a row pointing back at the id) and the row go in one savepoint (`atomic`): a callback that
