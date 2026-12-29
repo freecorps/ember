@@ -76,7 +76,8 @@ The check is the marker, and it also refuses a row at a wrong place, whoever wri
 | The app asks for `compactFormat` 2 or 3, or classic tables of the shard still wait for their conversion | Classic, as today: neither may write the marker `"4"` |
 | Missing or empty | Created in 1/4096 ms |
 | In 1/4096 ms already | Nothing |
-| Its columns are not those of the schema, it holds a document from after 2039, or it has no column left among 100 | Classic, as today |
+| Its columns are not those of the schema, or it holds a document from after 2039 | Classic, as today |
+| It has no column left among the 100 of a Durable Object for `_legacy` | Its index keys keep the shard key, if it has one, which frees that column. Else the import is refused, and names the table: classic storage has as many columns |
 | Compact in µs, with rows | Rewritten with the new rowids. Today it is rewritten too, into classic |
 | Classic, up to 100,000 rows | Converted, and no longer pinned |
 | Classic, more rows | Stays classic, and the import goes on as today |
@@ -98,11 +99,11 @@ The check is the marker, and it also refuses a row at a wrong place, whoever wri
 
 Sending a batch again writes the same rows, so an import that was killed goes on by repeating.
 
-**Moved documents** go into `_import_moved(table, id, time)`, with the time they came with.
+**Moved documents** go into `_import_moved(table, id, time, at)`: the time they came with, and the one they are stored with. An entry counts only for a document that stands at `at`, in any storage, so also after a table went back to classic.
 
 - The hash that `verify` compares uses that time, and the import's report counts these documents. `ctx.db` and `ember export` give the stored time.
 - A document sent again is compared with that time, or with the stored one when it has no entry. If it now comes with another time, its row is deleted and written again under the same id, and the entry is replaced or removed.
-- The importer's `delete` removes the entry. One that the app's own delete leaves behind says nothing of a new document with that id, and the next `finish()` of an import into the table removes it, also when a deploy has made the table anew in another storage since.
+- The importer's `delete` removes the entry. One that the app's own delete leaves behind says nothing of a new document with that id, which has another time. The next `finish()` of an import into the table removes it.
 - A split (#225) copies the entries with the documents.
 
 **Order of the file.** Documents, ids and references are right in any order. Two things are not the same:

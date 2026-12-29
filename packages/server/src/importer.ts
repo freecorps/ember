@@ -678,7 +678,7 @@ export class Importer {
     const t = this.appTable(table);
     const layout = tableLayout(table, t);
     const { rs, next } = this.pageOf(table, after, n);
-    const came = movedTimes(this.d.driver, table, rs.filter((r) => r._legacy != null).map((r) => String(r._id)));
+    const came = movedTimes(this.d.driver, table, new Map(rs.map((r) => [String(r._id), Number(r._creationTime)])));
     for (const r of rs) {
       const doc = decodeRow(layout, r);
       const time = came.get(doc._id);
@@ -790,8 +790,8 @@ export class Importer {
     // (Of two with one id the last one counts.)
     const docs = [...new Map(given.map((d) => [d._id, d])).values()].sort((a, b) => a._creationTime - b._creationTime || (a._id < b._id ? -1 : 1));
     const ids = docs.map((d) => d._id);
-    const had = this.found(table, storage, ids, `"_rowid", "_creationTime", "_legacy"`);
-    const came = movedTimes(this.d.driver, table, [...had].filter(([, r]) => r._legacy != null).map(([id]) => id));
+    const had = this.found(table, storage, ids, `"_rowid", "_creationTime"`);
+    const came = movedTimes(this.d.driver, table, new Map([...had].map(([id, r]) => [id, Number(r._creationTime)])));
     const at = new Map<string, number>();
     const old: number[] = [];
     const fresh = docs.filter((d) => {
@@ -808,7 +808,7 @@ export class Importer {
       for (const [id, rowid] of placesFor(this.d.driver, table, storage, fresh, this.runs)) at.set(id, rowid);
       // (An entry may be left of a document that the app deleted.)
       forgetMoved(this.d.driver, table, fresh.map((d) => d._id));
-      rememberMoved(this.d.driver, table, new Map(fresh.filter((d) => timeOf(storage, at.get(d._id)!) !== d._creationTime).map((d) => [d._id, d._creationTime])));
+      rememberMoved(this.d.driver, table, new Map(fresh.map((d) => [d._id, { time: d._creationTime, at: timeOf(storage, at.get(d._id)!) }] as const).filter(([, x]) => x.at !== x.time)));
     }
     this.upsert(table, layout, keys, docs, { storage, at });
     this.d.wrote(table);

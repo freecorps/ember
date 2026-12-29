@@ -17,7 +17,7 @@ import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { tableLayout, type Layout } from "./layout.ts";
 import { toFine } from "./fine.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { COMPACT_MAX_ROWS, fits, introspect, NO_ROOM, ownOf, rowsUpTo } from "./migrate.ts";
+import { COMPACT_MAX_ROWS, introspect, ownOf, rowsUpTo } from "./migrate.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { keyColumn, leftOut, legacyIdIndexSql, ownKeySql, readStorage, storageConverted, STORAGE_FORMAT_V4, type TableStorage } from "./storage.ts";
 import { keptOut, misplacedRows, newKeys, rows, sameOwn, tieLength, type NewKey } from "./rekey.ts";
@@ -79,8 +79,7 @@ function targetOf(driver: SqlDriver, table: string, t: TableManifest, from: Tabl
   if (!from.compact) {
     if (t.replicated) return { state: "skipped", note: "classic storage: a copy has the ids and times of its source" };
     if (rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) return { state: "skipped", note: `classic storage with more than ${COMPACT_MAX_ROWS} documents: only an import into an empty shard makes a new table of it` };
-    const to = fineStorage(keptOut(driver, table, t, from, shard, true).own);
-    return fits(table, t, to) ? { to } : { state: "skipped", note: NO_ROOM };
+    return { to: fineStorage(keptOut(driver, table, t, from, shard, true).own) };
   }
   const { own, whole } = keptOut(driver, table, t, from, shard, from.legacy);
   if (from.v4 && sameOwn(own, from.own)) return { state: "current", note: whole ?? "" };

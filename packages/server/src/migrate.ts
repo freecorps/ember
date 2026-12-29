@@ -416,7 +416,7 @@ export function ownOf(table: string, t: TableManifest, shard: string | null | un
 const MAX_COLUMNS = 100;
 /** Whether a table has a place for its columns: `_rowid`, `_id`, `_creationTime`, `_json`, the fields', the keys', `_legacy`, and the one that says what the keys leave out. */
 export const fits = (table: string, t: TableManifest, s: Pick<TableStorage, "legacy" | "v3" | "v4" | "own">): boolean => 4 + (s.legacy ? 1 : 0) + tableLayout(table, t).columns.length + storedKeys(t, s).length + (s.own ? 1 : 0) <= MAX_COLUMNS;
-/** Why a table that does not stays as it is. */
+/** What is said of one that has none. */
 export const NO_ROOM = `it has no column left among the ${MAX_COLUMNS} that Durable Objects allow`;
 
 /** The compact format of the tables a migration creates (`PlanOptions.compactFormat`). */
@@ -1401,6 +1401,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     stopUpgrade(driver, table, false);
     const have = introspect(driver).tables.get(table);
     if (!have || !have.storage.compact) return false;
+    if (!fits(table, t, CLASSIC_STORAGE)) throw new EmberError("ValidationError", `Table ${table} cannot take imported documents: ${NO_ROOM} (remove an index or a field)`);
     const layout = tableLayout(table, t);
     const [, tmp] = conversionTables(table);
     driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);

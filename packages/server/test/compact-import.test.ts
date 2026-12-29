@@ -230,31 +230,37 @@ describe("begin", () => {
     }
   });
 
-  test("a table with no column left for the mark of an old id: its keys stay whole, or it stays classic", () => {
+  // (The real limit, which node:sqlite does not have: packages/runtime/test/import.test.ts.)
+  test("a table with no column left for the mark of an old id: its keys stay whole, or the import is refused", () => {
     const org = defineShard({ key: v.string() });
-    const make = (fields: number, own: boolean) => {
+    const o = { shardName: () => "org:a" };
+    /** The first index is of the shard key alone, or not. */
+    const make = (fields: number, own: boolean, alone = false) => {
       let t: any = defineTable({ s: v.string(), ...Object.fromEntries(Array.from({ length: fields - 1 }, (_, i) => [`f${i}`, v.optional(v.number())])) });
       if (own) t = t.shard("org", "s");
-      for (let i = 0; i < 32; i++) t = t.index(i ? `by_${i}` : "by_s", ["s", `f${i}`]);
+      for (let i = 0; i < 32; i++) t = t.index(i ? `by_${i}` : "by_s", i || !alone ? ["s", `f${i}`] : ["s"]);
       return defineSchema({ shards: { org }, tables: { notes: t, other: defineTable({ n: v.number() }) } });
     };
     const columns = (s: S) => s.sql("SELECT count(*) AS n FROM pragma_table_xinfo('notes')")[0]!.n;
-    for (const upgrade of [false, true])
-      for (const [fields, own, fits] of [[63, true, true], [64, false, false]] as const) {
-        const schema = make(fields, own);
-        const o = { shardName: () => "org:a" };
-        const s = upgrade ? open(older(createNodeSqliteDriver(), make(fields, own), [doc(5, { n: undefined })]).driver, schema, o) : open(undefined, schema, o);
-        if (!upgrade) expect(columns(s)).toBe(100);
-        if (upgrade) {
-          s.engine.upgrade.queue();
-          s.engine.upgrade.step();
-          if (!fits) expect(s.engine.upgrade.plan(["notes"])).toMatchObject([{ state: "skipped", note: expect.stringMatching(/no column left/) }]);
-        } else expect(s.begin().converted).toEqual(["notes"]);
-        expect([s.storage().perMs, s.storage().own]).toEqual([fits ? FINE : undefined, undefined]);
-        if (fits) expect(columns(s)).toBe(100);
-        s.put([doc(T0, { n: undefined }), doc(T0, { n: undefined })]);
-        expect(s.ask("byS", { s: "a" })).toHaveLength(upgrade ? 3 : 2);
-      }
+    const read = (s: S) => [s.storage().perMs, s.storage().own, columns(s), s.ask("byS", { s: "a" }).length];
+    const s = open(undefined, make(63, true), o);
+    expect(columns(s)).toBe(100);
+    expect(s.begin().converted).toEqual(["notes"]);
+    s.put([doc(T0, { n: undefined }), doc(T0, { n: undefined })]);
+    expect(read(s)).toEqual([FINE, undefined, 100, 2]);
+    // One that is classic already.
+    const old = open(older(createNodeSqliteDriver(), make(63, true), [doc(5, { n: undefined })]).driver, make(63, true), o);
+    old.engine.upgrade.queue();
+    old.engine.upgrade.step();
+    expect(read(old)).toEqual([FINE, undefined, 100, 1]);
+    for (const schema of [make(64, false), make(64, true, true)]) {
+      const full = open(undefined, schema, o);
+      full.run("insert", { t: "notes", doc: { s: "a" } });
+      const before = read(full);
+      expect([before[2], before[3]]).toEqual([100, 1]);
+      expect(() => full.begin(["other", "notes"])).toThrow(/notes cannot take imported documents: it has no column left/);
+      expect([read(full), full.storage("other").perMs, full.sql(`SELECT 1 FROM _ember_meta WHERE key = 'classic_tables'`)]).toEqual([before, undefined, []]);
+    }
   });
 });
 
@@ -647,5 +653,104 @@ describe("documents that moved, and are gone", () => {
     expect(t.storage()).toMatchObject({ compact: false, legacy: false });
     t.put([doc(T0, { n: "x" })]);
     expect([(t.engine.importer.finish() as Row).moved, t.moved().size]).toEqual([undefined, 0]);
+  });
+
+  test("a table that goes back to classic storage keeps the times that its documents came with, and a delta counts them", () => {
+    const org = { shardName: () => "global:main" };
+    const make = (replicated: boolean) => defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: replicated ? notes().replicated() : notes(), other: defineTable({ n: v.number() }) } });
+    const s = open(undefined, make(false), org);
+    s.begin();
+    const docs = Array.from({ length: 5 }, () => doc(T0));
+    s.put(docs);
+    const t = open(s.driver, make(true), org);
+    expect([hashOf(t.engine), t.moved().size]).toEqual([hashed(docs), 4]);
+    t.begin();
+    expect([t.storage().compact, hashOf(t.engine)]).toEqual([false, hashed(docs)]);
+    const more = doc(T0 + 9);
+    t.put([more]);
+    expect([(t.engine.importer.finish() as Row).moved, hashOf(t.engine)]).toEqual([4, hashed([...docs, more])]);
+    // One that the app deletes there is not counted, nor one that comes again: it is at its time now.
+    const [gone, again] = [...t.moved().keys()];
+    t.run("remove", { id: gone });
+    t.put([docs.find((d) => d._id === again)!]);
+    expect([(t.engine.importer.finish() as Row).moved, hashOf(t.engine)]).toEqual([2, hashed([...docs.filter((d) => d._id !== gone), more])]);
+    // And back: those that move again have the time of the first.
+    const back = open(s.driver, make(false), org);
+    expect(back.begin().converted).toEqual(["notes"]);
+    expect([back.storage().perMs, hashOf(back.engine)]).toEqual([FINE, hashed([...docs.filter((d) => d._id !== gone), more])]);
+  });
+
+  test("one whose new place is by chance that of its own id", () => {
+    const s = open();
+    s.begin();
+    // Four before it, and the fifth step of 1/4096 ms has the time of the µs after T0.
+    const _id = makeIdMicros("notes", T0 * 1000 + 1, rnd);
+    const place = rowidOfId({ perMs: FINE }, _id)! - rowidOf({ perMs: FINE }, T0);
+    const docs = Array.from({ length: place }, () => doc(T0));
+    s.put(docs);
+    s.put([doc(T0, { _id })]);
+    expect(s.sql("SELECT _legacy AS x FROM notes WHERE _id = ?", _id)).toEqual([{ x: null }]);
+    expect([hashOf(s.engine), (s.engine.importer.finish() as Row).moved]).toEqual([hashed([...docs, doc(T0, { _id })]), place]);
+    s.put([doc(T0, { _id })]);
+    expect(s.sql("SELECT count(*) AS n FROM notes")).toEqual([{ n: place + 1 }]);
+  });
+
+  test("random imports, writes and deploys to and from classic storage: `verify` and the count are always those of the documents as they came", () => {
+    const org = { shardName: () => "global:main" };
+    const make = (replicated: boolean) => defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: replicated ? notes().replicated() : notes(), other: defineTable({ n: v.number() }) } });
+    let [classic, fine, counted] = [0, 0, 0];
+    for (let walk = 0; walk < 60; walk++) {
+      const r = seededRandom(9000 + walk);
+      const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
+      const driver = createNodeSqliteDriver();
+      let replicated = false;
+      let s = open(driver, make(replicated), org);
+      s.begin();
+      const came = new Map<string, Row>();
+      const gone: string[] = [];
+      const id = () => (r() < 0.4 ? makeIdMicros("notes", T0 * 1000 + Math.floor(r() * 4), r) : makeConvexId(1, r));
+      for (let k = 0; k < 40; k++) {
+        const x = r();
+        if (x < 0.5) {
+          const docs = Array.from({ length: 1 + Math.floor(r() * 6) }, () => doc(T0 + Math.floor(r() * 3) * STEP, { _id: came.size && r() < 0.3 ? pick([...came.keys()]) : gone.length && r() < 0.2 ? pick(gone) : id(), n: k }));
+          s.put(docs);
+          for (const d of docs) came.set(d._id, d);
+        } else if (x < 0.65 && came.size) {
+          const one = pick([...came.keys()]);
+          if (r() < 0.5) s.run("remove", { id: one });
+          else s.engine.importer.delete("notes", [one]);
+          came.delete(one);
+          gone.push(one);
+        } else if (x < 0.75) {
+          // One that the app writes under the id of a document that it deleted.
+          const at = NOW * 1000 + Math.floor(r() * 1000);
+          const mine = makeIdMicros("notes", at, r);
+          s.put([doc(T0, { _id: mine })]);
+          s.run("remove", { id: mine });
+          s.run("insert", { t: "notes", doc: { s: "a", n: 1 }, id: mine });
+          came.set(mine, s.ask("get", { id: mine }));
+        } else if (x < 0.9) {
+          if (r() < 0.5) replicated = !replicated;
+          s = open(driver, make(replicated), org);
+          s.begin();
+          s.fill();
+          if (s.storage().compact) fine++;
+          else classic++;
+        } else {
+          // (Only an import that wrote something counts.)
+          const last = doc(T0 + k);
+          s.put([last]);
+          came.set(last._id, last);
+          const stored = s.ask("all", { t: "notes" }) as Row[];
+          const moved = stored.filter((d) => d._creationTime !== came.get(d._id)!._creationTime).length;
+          expect((s.engine.importer.finish() as Row).moved ?? 0).toBe(moved);
+          expect(s.moved().size).toBe(moved);
+          if (moved) counted++;
+          s.fill();
+        }
+        expect([walk, k, ...hashOf(s.engine)]).toEqual([walk, k, ...hashed([...came.values()])]);
+      }
+    }
+    expect(Math.min(classic, fine, counted)).toBeGreaterThan(50);
   });
 });

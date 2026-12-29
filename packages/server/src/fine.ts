@@ -15,24 +15,23 @@ import { COMPACT_MAX_ROWS, conversionTables, fits, introspect, NO_ROOM, rowsUpTo
 import { jsonChunks, restageIndex, stageIndex } from "./rebuild.ts";
 import { keptOut, newKeys, rows } from "./rekey.ts";
 import type { TableManifest } from "./schema.ts";
-import { IMPORT_TIME_END, isKeyColumn, legacyIdIndex, legacyIdIndexSql, rowidOf, rowidSql, STORAGE_FORMAT_V4, timeOf, timeSql, type TableStorage, type Unit } from "./storage.ts";
+import { IMPORT_TIME_END, isKeyColumn, legacyIdIndexSql, rowidOf, rowidSql, STORAGE_FORMAT_V4, timeOf, timeSql, type TableStorage, type Unit } from "./storage.ts";
 import { stopUpgrade } from "./upgrade-state.ts";
 
 // ------------------------------------------------------------------------------------------------ times that moved
 
+/** A row says: this document came with `time`, and stands at `at`. One at another time is not that document any more, but one that the app wrote under its id later. */
 const MOVED_TABLE = "_import_moved";
-const MOVED_DDL = `CREATE TABLE IF NOT EXISTS "${MOVED_TABLE}" ("tbl" TEXT NOT NULL, "id" TEXT NOT NULL, "time" REAL NOT NULL, PRIMARY KEY ("tbl", "id")) STRICT, WITHOUT ROWID`;
+const MOVED_DDL = `CREATE TABLE IF NOT EXISTS "${MOVED_TABLE}" ("tbl" TEXT NOT NULL, "id" TEXT NOT NULL, "time" REAL NOT NULL, "at" REAL NOT NULL, PRIMARY KEY ("tbl", "id")) STRICT, WITHOUT ROWID`;
 const hasMoved = (driver: SqlDriver): boolean => rows(driver, `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, MOVED_TABLE).length > 0;
 const idChunks = (ids: Iterable<string>): Iterable<string> => jsonChunks([...ids].map((x) => JSON.stringify(x)));
 
-/**
- * Of `ids`, the documents that are not at the time they came with, and that time. (Only one whose id does not say its place can be such: ask for
- * those with `_legacy`. Another has the id of one that was deleted.)
- */
-export function movedTimes(driver: SqlDriver, table: string, ids: readonly string[]): Map<string, number> {
+/** Of these documents, each by its id with the time it is stored with, those that came with another time, and that time. In any storage. */
+export function movedTimes(driver: SqlDriver, table: string, stored: ReadonlyMap<string, number>): Map<string, number> {
   const out = new Map<string, number>();
-  if (!ids.length || !hasMoved(driver)) return out;
-  for (const chunk of idChunks(ids)) for (const r of rows(driver, `SELECT "id", "time" FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND "id" IN (SELECT value FROM json_each(?))`, table, chunk)) out.set(String(r.id), Number(r.time));
+  if (!stored.size || !hasMoved(driver)) return out;
+  for (const chunk of idChunks(stored.keys()))
+    for (const r of rows(driver, `SELECT "id", "time", "at" FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND "id" IN (SELECT value FROM json_each(?))`, table, chunk)) if (Number(r.at) === stored.get(String(r.id))) out.set(String(r.id), Number(r.time));
   return out;
 }
 
@@ -41,20 +40,20 @@ export function forgetMoved(driver: SqlDriver, table: string, ids: Iterable<stri
   if (hasMoved(driver)) for (const chunk of idChunks(ids)) driver.exec(`DELETE FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND "id" IN (SELECT value FROM json_each(?))`, table, chunk);
 }
 
-/** (One that has a time here keeps it: it is what the document came with, and `moved` what it was moved to before.) */
-export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyMap<string, number>): void {
+/** `moved`: the time that each document came with, and the one it is stored with. */
+export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyMap<string, { time: number; at: number }>): void {
   if (!moved.size) return;
   driver.exec(MOVED_DDL);
-  for (const [id, time] of moved) driver.exec(`INSERT INTO "${MOVED_TABLE}" ("tbl", "id", "time") VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, table, id, time);
+  for (const [id, { time, at }] of moved) driver.exec(`INSERT OR REPLACE INTO "${MOVED_TABLE}" ("tbl", "id", "time", "at") VALUES (?, ?, ?, ?)`, table, id, time, at);
 }
 
 /** How many documents of the shard are remembered. An entry of one that the app deleted since goes: `tables` are the ones written to. */
 export function countMoved(driver: SqlDriver, tables: ReadonlyArray<{ name: string; storage: TableStorage }>): number {
   if (!hasMoved(driver)) return 0;
   for (const { name, storage } of tables) {
-    // (A document that moved has `_legacy`. Without that index the table is another one than they were in.)
-    const there = storage.legacy ? ` AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d INDEXED BY ${q(legacyIdIndex(name, storage.alt))} WHERE d."_id" = "${MOVED_TABLE}"."id" AND d."_legacy" IS NOT NULL)` : "";
-    driver.exec(`DELETE FROM "${MOVED_TABLE}" WHERE "tbl" = ?${there}`, name);
+    const m = `"${MOVED_TABLE}"`;
+    const place = storage.compact ? `d."_rowid" = ${rowidSql(storage, `${m}."at"`)} AND d."_id" = ${m}."id"` : `d."_id" = ${m}."id" AND d."_creationTime" = ${m}."at"`;
+    driver.exec(`DELETE FROM ${m} WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d WHERE ${place})`, name);
   }
   return Number(rows(driver, `SELECT count(*) AS n FROM "${MOVED_TABLE}"`)[0]!.n);
 }
@@ -134,7 +133,7 @@ export function toFine(driver: SqlDriver, table: string, t: TableManifest, kinds
   driver.exec(createTableSql(tmp, layout, t, to));
   const columns = ["_rowid", "_creationTime", "_legacy", ...data, ...keys.map((k) => k.column)].map(q).join(", ");
   const values = [...data.map((c) => `s.${q(c)}`), ...keys.map((k) => k.sql("s."))].join(", ");
-  const moved = new Map<string, number>();
+  const moved = new Map<string, { time: number; at: number }>();
   if (have.hasData && from.compact) {
     // One document for each µs, in order: each has a place of its own.
     const at = rowidSql(to, `s."_creationTime"`);
@@ -147,9 +146,12 @@ export function toFine(driver: SqlDriver, table: string, t: TableManifest, kinds
     let last = -1;
     for (const x of all) {
       last = Math.max(last + 1, rowidOf(to, x.ct));
-      if (timeOf(to, last) !== x.ct) moved.set(x.id, x.ct);
+      if (timeOf(to, last) !== x.ct) moved.set(x.id, { time: x.ct, at: timeOf(to, last) });
       pairs.push(`[${x.r},${last}]`);
     }
+    // (One that an import moved before keeps the time it came with.)
+    const came = movedTimes(driver, table, new Map([...moved].map(([id, x]) => [id, x.time])));
+    for (const [id, x] of moved) x.time = came.get(id) ?? x.time;
     rememberMoved(driver, table, moved);
     // Every id is found by the index of ids: one that Ember made in classic storage has other digits in the place of its µs.
     for (const chunk of jsonChunks(pairs)) {

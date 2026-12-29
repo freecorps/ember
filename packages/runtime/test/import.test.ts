@@ -3,10 +3,11 @@
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { type Engine, defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, queryGeneric, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
+import { createEngine, type Engine, defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, queryGeneric, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
 import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -97,6 +98,25 @@ describe("import endpoints", () => {
     expect((await post("begin", { shard, foreignIds, tables: ["messages"] })).body.value).toEqual({ converted: ["messages"] });
     ids.push(await send("three"));
     expect(await read()).toEqual(["one", "two", "three"]);
+  });
+
+  it("tables of 100 columns, the limit of a Durable Object: one with a shard key keeps it in its index keys, and one with no room is refused by name", async () => {
+    await runInDurableObject(shardStub(`import-wide-${crypto.randomUUID()}`), (_i, state) => {
+      const make = (fields: number, own: boolean) => {
+        let t: any = defineTable({ s: v.string(), ...Object.fromEntries(Array.from({ length: fields - 1 }, (_, i) => [`f${i}`, v.optional(v.number())])) });
+        if (own) t = t.shard("org", "s");
+        for (let i = 0; i < 32; i++) t = t.index(`by_${i}`, ["s", `f${i}`]);
+        return t;
+      };
+      const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { room: make(63, true), full: make(64, false) } });
+      const engine = createEngine({ schema, functions: {}, driver: new DoSqlDriver(state.storage), shardName: () => "org:a" });
+      engine.migrate();
+      const columns = (t: string) => state.storage.sql.exec(`SELECT count(*) AS n FROM pragma_table_xinfo('${t}')`).one().n;
+      expect([columns("room"), columns("full")]).toEqual([100, 100]);
+      expect(engine.importer.begin({ tables: ["room"] })).toEqual({ converted: ["room"] });
+      expect(columns("room")).toBe(100);
+      expect(() => engine.importer.begin({ tables: ["full"] })).toThrow(/full cannot take imported documents: it has no column left/);
+    });
   });
 
   it("live subscribers are reset: new epoch and sockets closed (1012)", async () => {
