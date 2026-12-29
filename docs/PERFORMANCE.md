@@ -303,25 +303,26 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 `bench/megatenant/storage.ts`: one tenant's table of 50,000 rows with 14 indexes, 12 of them led by the shard field, loaded through the engine on `node:sqlite` in each storage format. SQLite's files are the same as in a Durable Object, so the bytes carry over. The times are the engine's alone, in memory: compare them with each other. Full table, per index: [evidence/storage.md](../bench/megatenant/evidence/storage.md).
 
-| 50k rows, commit `a7cec49f3`, Apple M3, median of 5 | compact 4 (new) | compact 4, without `.shard()` | compact 3 (older) | compact 2 (older still) | classic, Convex ids (imported) |
-|---|---|---|---|---|---|
-| **bytes per document** | **1,133.7** | **2,160.8** | **3,692.5** | **3,692.5** | **3,680.3** |
-| of that, the indexes' B-trees | 454.5 | 946.4 | 1,636.4 | 1,636.4 | 1,627.3 |
-| index key columns, in the row | 231.5 | 639.5 | 1,238.1 | 1,283.1 | 1,254.5 |
-| without the empty space of pages | 1,024.1 | 1,864.8 | 3,091.7 | 3,137.7 | 3,087.9 |
-| **documents in 10 GB** (10^10 bytes) | **8.82 M** | **4.63 M** | **2.71 M** | **2.71 M** | **2.72 M** |
-| insert, µs per document | 26.6 | 31.4 | 38.2 | 38.4 | 104.1 (importer) |
-| `db.get` / `.unique()`, µs | 6.5 / 19.7 | 6.5 / 19.1 | 6.5 / 18.8 | 6.5 / 18.6 | 7.6 / 18.5 |
-| `withIndex().take(50)`, µs | 125.4 | 125.2 | 123.8 | 123.6 | 121 |
-| `paginate(50)` / the same page by its `endCursor`, µs | 146.3 / 142.2 | 149.3 / 143.8 | 144 / 135.5 | 144.4 / 134.9 | 141.5 / 133.3 |
-| `patch` over 4 indexes, µs | 28.8 | 31.1 | 35.5 | 33.9 | 36.6 |
+| 50k rows, commit `b9d198025`, Apple M3, median of 5 | compact 4 (new) | compact 4, without `.shard()` | compact 3 (older) | compact 2 (older still) | imported from Convex | imported, without `.shard()` | classic, Convex ids (older imports) |
+|---|---|---|---|---|---|---|---|
+| **bytes per document** | **1,133.7** | **2,160.8** | **3,692.5** | **3,692.5** | **1,185.1** | **2,208.3** | **3,680.3** |
+| of that, the indexes' B-trees | 454.5 | 946.4 | 1,636.4 | 1,636.4 | 506.5 | 998.4 | 1,627.3 |
+| index key columns, in the row | 231.5 | 639.5 | 1,238.1 | 1,283.1 | 231.5 | 639.5 | 1,254.5 |
+| without the empty space of pages | 1,024.1 | 1,864.8 | 3,091.7 | 3,137.7 | 1,069.3 | 1,910 | 3,087.9 |
+| **documents in 10 GB** (10^10 bytes) | **8.82 M** | **4.63 M** | **2.71 M** | **2.71 M** | **8.44 M** | **4.53 M** | **2.72 M** |
+| insert, µs per document | 26 | 30.8 | 37.8 | 38.3 | 52.1 (importer) | 75.8 (importer) | 104.9 (importer) |
+| `db.get` / `.unique()`, µs | 5.5 / 19.5 | 5.7 / 19.1 | 5.5 / 18.6 | 5.6 / 18.3 | 6.6 / 19.3 | 7.1 / 19.2 | 6.8 / 18.8 |
+| `withIndex().take(50)`, µs | 122.8 | 122.5 | 121.4 | 121 | 122.7 | 122.8 | 119.1 |
+| `paginate(50)` / the same page by its `endCursor`, µs | 144.5 / 139.1 | 146.1 / 140 | 142 / 132.9 | 140.7 / 132 | 143.8 / 137.7 | 146.5 / 141 | 138.8 / 130.3 |
+| `patch` over 4 indexes, µs | 27.5 | 30.1 | 33 | 32.3 | 28.8 | 33.3 | 36 |
 
 - **Format 4 holds 3.26 times the documents of format 3** in a `.shard()` table, and 1.71 times in another ([key-format-4.md](design/key-format-4.md)). An index entry leaves out the creation time and the id, 45 B in the row and about as much again in the B-tree, and the shard key that leads it, here 34 B twice (an id of 32 characters). The index on nothing but the shard key takes no bytes.
+- **Imported documents take 3.1 times less room than before #216** in a `.shard()` table, 1.67 times less in another, and are imported in half the time and in 72% of it. Against new documents they cost 52 B more: the index of the ids that Convex made. `db.get` by such an id is as fast as in classic storage: 3% faster to 4% slower here, and 5% slower when the two take turns in one process. It takes 1.1 to 1.4 µs more than by an id of Ember, which says where its row is.
 - **A page after a cursor is a little dearer in format 4**: 2 to 4%, and 5 to 9% from run to run for the page that a list on screen reads again, which has a cursor at each end (7 to 12 µs for 50 documents). `.unique()` is 2 to 7% dearer (about 1 µs). SQLite compares two columns at a cursor instead of one, and gives the cursor's own row, which is left out by its whole key. In workerd a read bills at most one row more than in format 3 for each statement (one for a page of this size; two with a range on `_creationTime` that has both ends), and never a group of equal keys (`packages/runtime/test/format-4-rows.test.ts`).
 - **A table that `ember shards upgrade` took from format 3 to 4 is, byte for byte, as large as a new one**, and reads and writes at the same speed (commit `2a8d854c4`, columns "upgraded" of [the evidence](../bench/megatenant/evidence/storage.md)). The upgrade takes 18 to 20 µs per document in steps of at most 16 ms, writes 15 or 16 rows per document, and the database is at most 1.31 times as large meanwhile (1.59 without `.shard()`). `--dry-run` was within 5% of the real bytes.
 - **Index keys took 7.4 times the rest of the row** in format 3, and take 1.8 times in format 4 (4.2 without `.shard()`): 455 B in B-trees and 232 B more as copies in the row, against 372 B for everything else in it.
 - **Page fit hides small savings.** A 4 KiB page holds two of the older formats' rows, whether they have 1,624 or 1,670 bytes, so formats 2 and 3 cost the same here. Compare formats by the line without empty space too.
-- **Classic is not larger here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
+- **Classic was not larger than format 3 here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
 - **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
 
 ## Import from Convex (#223, local)
