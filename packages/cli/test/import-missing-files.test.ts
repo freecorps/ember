@@ -32,6 +32,7 @@ function shard(o: { on?: (path: string) => void; old?: boolean } = {}) {
   const statuses: string[] = [];
   const { importer } = engine;
   const answer = (path: string, b: { table: string; docs?: unknown[]; deletes?: string[]; rows: ImportFileRow[] }) => {
+    if (path === "load") return (b as unknown as { close?: boolean }).close ? importer.close(b as never) : importer.load({ ...(b as object), foreignIds } as never);
     if (path === "begin") return importer.begin({ foreignIds, tables: ["notes"] });
     if (path === "batch") return b.deletes?.length ? importer.delete(b.table, b.deletes) : importer.documents(b.table, b.docs ?? []);
     if (path === "files") return importer.files(b.rows);
@@ -44,6 +45,7 @@ function shard(o: { on?: (path: string) => void; old?: boolean } = {}) {
     adminToken: "t",
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input)).pathname.split("/").pop()!;
+      if (path === "capabilities") return Response.json({ features: o.old ? [] : ["import/load"] });
       o.on?.(path);
       try {
         const body = path === "blob" ? null : decodeJson(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array));
@@ -212,7 +214,7 @@ describe("the exit code of an import that lacks files", () => {
     expect(await ember(s, [from, zip.whole, ...(from === "convex" ? ["--only", "_storage"] : [])])).toEqual([0, []]);
     expect(s.has()).toEqual([file]);
     // The files alone: the documents, which the app may have changed since, are not sent again.
-    if (from === "convex") expect(s.statuses.filter((x) => x === "batch 200")).toHaveLength(1);
+    if (from === "convex") expect(s.statuses.filter((x) => x === "load 200")).toHaveLength(1);
     expect(await ember(s, [from, zip.bare])).toEqual([0, []]);
   });
 

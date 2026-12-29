@@ -89,7 +89,11 @@ function spied(t: ImportTarget): { target: ImportTarget; to: (table: string) => 
   const batches: Array<{ shard: string; table: string }> = [];
   return {
     target: { ...t, fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (new URL(String(input)).pathname.endsWith("/import/batch")) batches.push(JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)));
+      const path = new URL(String(input)).pathname;
+      if (/import\/(batch|load)$/.test(path)) {
+        const b = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table: string; tables?: Array<{ table: string }> };
+        for (const { table } of b.tables ?? [b]) batches.push({ shard: b.shard, table });
+      }
       return t.fetch!(input, init);
     }) as typeof fetch },
     to: (table) => [...new Set(batches.filter((b) => b.table === table).map((b) => b.shard))].sort(),
@@ -110,9 +114,10 @@ async function earlierRun<T>(run: () => Promise<T>): Promise<T> {
     configure(`"global:main"`);
   }
 }
-/** An environment that takes every batch for a copy, as an older runtime did, and tells of them: none of its rows is here. */
+/** An older runtime, which has no `import/load`: it takes every batch for a copy, and tells of them, and none of its rows is here. */
 const older = (t: ImportTarget): ImportTarget => ({ ...t, fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
   const path = new URL(String(input)).pathname;
+  if (path.endsWith("/capabilities")) return Response.json({ features: [] });
   if (!/import\/(begin|batch)$/.test(path)) return t.fetch!(input, init);
   const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table?: string; tables?: string[]; docs?: unknown[] };
   if (b.shard === "global:main" || !(b.table === "plans" || b.tables?.includes("plans"))) return t.fetch!(input, init);

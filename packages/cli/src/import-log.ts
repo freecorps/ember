@@ -5,12 +5,12 @@ import { closeSync, createReadStream, existsSync, fsync, fsyncSync, ftruncateSyn
 
 export type LogEntry =
   | { plan: string }
-  /** A request to shard `s`: the lines `from`..`to` of its table `t`, in the plan's order. */
-  | { s: string; t: string; from: number; to: number }
-  /** Its answer. */
-  | { a: string; t: string; to: number; written: number; invalid: number }
-  /** It wrote no document: the shard refused it, or it never got as far. */
-  | { a: string; t: string; no: true };
+  /** Request `n` to shard `s`: of each of its tables the lines `from`..`to`, in the plan's order. `old`: to a runtime that cannot be asked what became of it. */
+  | { s: string; n: number; d: Array<[table: string, from: number, to: number]>; old?: true }
+  /** Its answer, for each of those tables. */
+  | { a: string; n: number; r: Array<[written: number, invalid: number]> }
+  /** It wrote no document: the shard refused it, or closed it, or it never got as far. */
+  | { a: string; n: number; no: true };
 
 export class ImportLog {
   private size = 0;

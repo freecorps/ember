@@ -69,6 +69,8 @@ export type PlanMeta = {
   /** The SHA-256 of `refs.jsonl`, and of `places.jsonl`. */
   refs: string;
   places: string;
+  /** The ids of plans before this one that a request may still be on its way of. */
+  replaces?: string[];
 };
 
 /** A set of line numbers. */
@@ -173,7 +175,9 @@ export function importPaths(project: Project, zip: string, url: string) {
 }
 
 /** The lines of a shard and table of the plan, in its order: the first `done` have an answer, and `tried` were sent. */
-type Sent = { shard: string; table: string; done: number; tried: number; before: number };
+type Sent = { shard: string; table: string; done: number; tried: number };
+/** A request without an answer. `before`: what was `tried` of each of its tables. */
+type Pending = { n: number; d: Array<[table: string, from: number, to: number]>; old: boolean; before: number[] };
 
 /** The plan that is being loaded. */
 export class LivePlan {
@@ -184,6 +188,9 @@ export class LivePlan {
   used = false;
   readonly totals = new Map<string, { imported: number; invalid: number }>();
   private readonly sent = new Map<string, Sent>();
+  private readonly pending = new Map<string, Pending>();
+  /** The number of each shard's last request. */
+  private readonly last = new Map<string, number>();
   private readonly look: boolean;
 
   private constructor(dir: string, meta: PlanMeta, log: ImportLog, look = false) {
@@ -217,19 +224,41 @@ export class LivePlan {
 
   private apply(e: LogEntry): void {
     if ("plan" in e) return;
-    const shard = "s" in e ? e.s : e.a;
-    const k = `${shard} ${e.t}`;
-    let x = this.sent.get(k);
-    if (!x) this.sent.set(k, (x = { shard, table: e.t, done: 0, tried: 0, before: 0 }));
+    const of = (shard: string, table: string): Sent => {
+      let x = this.sent.get(`${shard} ${table}`);
+      if (!x) this.sent.set(`${shard} ${table}`, (x = { shard, table, done: 0, tried: 0 }));
+      return x;
+    };
     if ("s" in e) {
       this.used = true;
-      [x.before, x.tried] = [x.tried, Math.max(x.tried, e.to)];
-    } else if ("no" in e) x.tried = x.before;
-    else {
-      x.done = e.to;
-      const n = this.totals.get(e.t) ?? { imported: 0, invalid: 0 };
-      this.totals.set(e.t, { imported: n.imported + e.written, invalid: n.invalid + e.invalid });
+      const all = e.d.map(([t]) => of(e.s, t));
+      this.pending.set(e.s, { n: e.n, d: e.d, old: e.old === true, before: all.map((x) => x.tried) });
+      this.last.set(e.s, e.n);
+      for (const [i, x] of all.entries()) x.tried = Math.max(x.tried, e.d[i]![2]);
+      return;
     }
+    const p = this.pending.get(e.a);
+    if (p?.n !== e.n) throw new Error(`the import's log has an answer to a request that it does not have (${e.a}, ${e.n})`);
+    this.pending.delete(e.a);
+    for (const [i, [t, , to]] of p.d.entries()) {
+      const x = of(e.a, t);
+      if ("no" in e) x.tried = p.before[i]!;
+      else {
+        x.done = to;
+        const [n, [written, invalid]] = [this.totals.get(t) ?? { imported: 0, invalid: 0 }, e.r[i]!];
+        this.totals.set(t, { imported: n.imported + written, invalid: n.invalid + invalid });
+      }
+    }
+  }
+
+  /** The number of the next request to `shard`. */
+  next(shard: string): number {
+    return (this.last.get(shard) ?? 0) + 1;
+  }
+
+  /** The requests of the runs before this one whose shards can be asked what became of them. */
+  unanswered(): Array<{ shard: string; n: number }> {
+    return [...this.pending].flatMap(([shard, p]) => (p.old ? [] : [{ shard, n: p.n }]));
   }
 
   done(shard: string, table: string): number {
@@ -327,6 +356,8 @@ export type Opened = {
   live: LivePlan | null;
   /** Documents were sent and the record does not say where: `route` cannot be compared for them. */
   gap: boolean;
+  /** The id of the plan that the state names and that cannot be read (`--fresh`). */
+  lost?: string;
   /** The known set cannot be read (`--fresh` alone goes on from that). */
   unread: boolean;
   close(): Promise<void>;
@@ -421,7 +452,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
       places = withPlan(record, plan, await (fresh ? tried.catch(() => null) : tried));
     }
     const out: Opened = {
-      state, known, places, live, gap, unread,
+      state, known, places, live, gap, unread, ...(lost === undefined ? {} : { lost }),
       async close() {
         out.places?.close();
         await out.live?.log.close();
@@ -440,8 +471,9 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
  * Ends the plan of `o`: what was sent of it goes to the known set and the record, and then the state file no longer names it. A stop before
  * that finds the same plan again, and does the same. `done`: its tables are.
  *
- * `fresh`: a plan or a known set that cannot be read is no end. What was sent of it is then not known, which only `--fresh` can go on from:
- * so that is in the memory of this run alone, and the files, which stop every other run, stay as they are until `startPlan`.
+ * `fresh`: that is in the memory of this run alone, and the files stay as they are until `startPlan`: a stop before it leaves a plan with a
+ * request that nobody knows the end of to every later run, which has to ask for it too. A plan or a known set that cannot be read is no end
+ * then. It goes on to stop every run without `--fresh`.
  */
 export async function settle(at: ImportPaths, o: Opened, { done = false, fresh = false } = {}): Promise<void> {
   const { live, state } = o;
@@ -453,7 +485,7 @@ export async function settle(at: ImportPaths, o: Opened, { done = false, fresh =
     plan.close();
     throw e;
   });
-  if (!found || o.unread) {
+  if (!found || fresh) {
     o.places = withPlan(o.places, plan, found ? found.tried : null);
     state.open = [...new Set([...state.open, ...live.shards()])].sort();
     delete state.plan;
