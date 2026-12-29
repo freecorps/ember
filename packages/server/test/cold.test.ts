@@ -490,7 +490,16 @@ test("a group that is still in the shard is held by any of its rows, and one hel
   t.clock.now += 1.5 * DAY;
   t.patch(id, { n: 1 });
   expect(groupsNow(t)).toEqual([]);
+  // Open for a while, it is not old; it is held for longer all the same.
+  t.patch(id, { status: "open" });
+  expect(hold(note._id, NOW + 3 * DAY)).toBe(id);
+  t.patch(id, { status: "closed" });
   t.clock.now += DAY;
+  expect(groupsNow(t)).toEqual([]);
+  t.patch(id, { status: "open" });
+  t.clock.now += DAY;
+  expect(hold(id, NOW + 9 * DAY)).toBeNull();
+  t.patch(id, { status: "closed" });
   expect(groupsNow(t).map((g) => g.id)).toEqual([id]);
 });
 

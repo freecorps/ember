@@ -657,7 +657,7 @@ export class ColdStore {
   free(root: string, now: number, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): boolean {
     return this.hasTables() && exec(`SELECT 1 AS x FROM ${COLD_HELD} WHERE id = ? AND why = 'restored' AND until > ?`, root, now).length > 0;
   }
-  /** The group of a row that is old and still in the shard, or there again: held until `until`, as one that comes back is. Gives its root; null: no such row. */
+  /** The group of a row that is old and still in the shard, or there again (and open for a correction, maybe): held until `until`, as one that comes back is. Gives its root; null: no such row. */
   holdHere(id: string, until: number, now: number): string | null {
     this.d.ensureMigrated();
     const table = this.d.tableOfId(id);
@@ -666,7 +666,8 @@ export class ColdStore {
     if (!own) return null;
     let root: Doc | undefined = own;
     if (rule.table !== table) groupRoot(this.d.manifest, table!, own, (above, parent) => (root = typeof parent === "string" ? this.d.row(above, parent)?.doc : undefined));
-    if (!root || !rule.old(root, now)) return null;
+    // (One that was held may be edited, and is not old while it is open. It is again when it closes.)
+    if (!root || !(rule.old(root, now) || this.free(root._id, now, this.rows))) return null;
     this.hold(root._id, until, "restored");
     return root._id;
   }

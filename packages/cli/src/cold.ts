@@ -235,8 +235,9 @@ export async function coldRestore(o: ColdRestoreOptions): Promise<boolean> {
       log(`${o.shard} has no old rows of ${which.table} in R2`);
       return false;
     }
-    log(`${o.shard} has ${count(tables.reduce((n, t) => n + t.documents, 0), "document")} in R2 (${bytes(tables.reduce((n, t) => n + t.bytes, 0))} compressed; as rows they take several times that of the 10 GB a shard has). What comes back leaves again after ${time(until)} (UTC).`);
-    if (!(await (o.confirm ?? promptYesNo)(`Put ${what} back into ${o.shard}?`))) {
+    if (tables.length) log(`${o.shard} has ${count(tables.reduce((n, t) => n + t.documents, 0), "document")} in R2 (${bytes(tables.reduce((n, t) => n + t.bytes, 0))} compressed; as rows they take several times that of the 10 GB a shard has). What comes back leaves again after ${time(until)} (UTC).`);
+    else log(`${o.shard} has no old rows in R2. A group that has not left yet stays until ${time(until)} (UTC), and may be changed until then.`);
+    if (!(await (o.confirm ?? promptYesNo)(tables.length ? `Put ${what} back into ${o.shard}?` : `Hold ${what} in ${o.shard}?`))) {
       log("cancelled");
       return false;
     }

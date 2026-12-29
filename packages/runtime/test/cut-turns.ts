@@ -903,6 +903,17 @@ export const turns: Record<string, Turn> = {
     run: claims,
     keeps: true,
   },
+  "an old group that an operator holds": {
+    from: retained,
+    setup: async (i, s, shard) => {
+      const [a, b] = await twoFiles(i, s, shard);
+      await mutate(i, shard, "t:age", { files: [a, b, b] });
+    },
+    run: (i) => {
+      const { host, store } = moverOf(i);
+      expect(host.transaction(() => store.holdHere(oldGroups(i)[0]!.id, Date.now() + 1e9, Date.now()))).not.toBeNull();
+    },
+  },
   "old rows that leave for their file": {
     from: retained,
     setup: leaving.setup,

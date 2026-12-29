@@ -102,6 +102,7 @@ describe("ember cold restore", () => {
     expect(nothing.bodies).toMatchObject([{ id: "x" }]);
     const here = worker({ "cold org:a": none, "cold/restore org:a": some({ groups: 0, documents: 0, held: "orders_1" }) });
     expect([await restore(here, { which: { id: "x" }, confirm: async () => true }), here.out()]).toEqual([true, expect.stringContaining("orders_1 had not left org:a, or was back already: its group stays, and may be changed, until 2026-02-07")]);
+    expect(here.out()).toContain("org:a has no old rows in R2. A group that has not left yet stays until 2026-02-07");
   });
 
   it("says what is back when it fails on the way", async () => {

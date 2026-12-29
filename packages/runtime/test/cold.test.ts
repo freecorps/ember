@@ -609,6 +609,9 @@ describe("operators", () => {
   it("hold a group that has not left yet", async () => {
     const shard = fresh();
     const [order] = await seed(shard, { days: [31], lines: 1 });
+    await inside(shard, (i) => void (i.restoring = 1));
+    expect(await admin("POST", "cold/restore", { shard, id: order, holdMs: DAY })).toMatchObject({ status: 503, error: { code: "Unavailable" } });
+    await inside(shard, (i) => void (i.restoring = null));
     await expect(call("mutation", shard, "correct", { id: order, status: "open" })).rejects.toMatchObject({ code: "RetainedRowImmutable" });
     expect((await admin("POST", "cold/restore", { shard, id: order, holdMs: DAY })).value).toMatchObject({ documents: 0, held: order });
     await call("mutation", shard, "correct", { id: order, status: "open" });

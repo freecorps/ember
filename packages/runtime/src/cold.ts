@@ -531,7 +531,9 @@ export class ColdMover {
       const files = (id !== undefined ? store.filesNow(id) : store.readable().filter((f) => f.table === o.table && f.lo! < to && f.hi! >= from)).filter((f) => f.id > (o.after ?? 0));
       const [file] = files;
       if (!file) {
-        const held = id === undefined || o.after ? null : this.host.transaction(() => store.holdHere(id, Date.now() + o.holdMs, Date.now()));
+        if (id === undefined || o.after) return out;
+        this.command();
+        const held = this.host.transaction(() => store.holdHere(id, Date.now() + o.holdMs, Date.now()));
         return held === null ? out : { ...out, held };
       }
       const all = await this.groupsOf(this.bucket(), file);
