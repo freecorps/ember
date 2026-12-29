@@ -67,7 +67,7 @@ class Bucket {
   driver!: NodeSqliteDriver;
   registry!: GidxBucket;
   rows!: ProjectionBucket;
-  /** The object's alarm: `owed` brings it to the feed's next time, and never puts it off (the runtime's `IndexBucket`). */
+  /** The object's alarm: `owed` brings it to the feed's next time, and never puts it off. Simpler than the runtime's `arm`, which sets the time that it is given, also a later one. */
   alarm: number | null = null;
   constructor(readonly w: World) {
     this.wipe();
