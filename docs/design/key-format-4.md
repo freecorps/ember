@@ -98,7 +98,7 @@ Until step 4 only the old table is read, so `--stop` loses nothing. After it, go
 
 What an upgraded table is, byte for byte, is what a new one is. The indexes of the copy need other names, since SQLite does not rename an index: they end in `__b`, and a comment in the `CREATE TABLE` text says so (`TableStorage.alt`).
 
-**What it takes** (`bench:storage`, 14 indexes): 18 to 20 µs per document, no step over 14 ms, and one row written for the document and one for each index that keeps a key, 14 or 15 here, which Cloudflare bills. Over 20,000 rows, the deletion of the old ones adds one each. While it copies, the shard stores both tables: 1.3 times the old one with the shard key left out, 1.6 times without. A shard that would not have 100 MB left is told so, and keeps its table. So does one that grows to within 50 MB of the limit during the copy. This means that a shard over about 7.6 GB cannot be upgraded with the shard key left out, nor one over 6.2 GB without: it needs a split, or rows moved out, first.
+**What it takes** (`bench:storage`, 14 indexes): 18 to 20 µs per document, no step over 16 ms, and one row written for the document and one for each index that keeps a key, 14 or 15 here, which Cloudflare bills. Over 20,000 rows, the deletion of the old ones adds one each. While it copies, the shard stores both tables: 1.3 times the old one with the shard key left out, 1.6 times without. A shard that would not have 100 MB left is told so, and keeps its table. So does one that grows to within 50 MB of the limit during the copy. This means that a shard over about 7.6 GB cannot be upgraded with the shard key left out, nor one over 6.2 GB without: it needs a split, or rows moved out, first.
 
 **What ends it on the way:**
 
