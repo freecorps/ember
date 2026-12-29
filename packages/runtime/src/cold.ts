@@ -591,7 +591,8 @@ export class ColdMover {
       }
       for (const d of await digestsOf(left)) hash.addDigest(d);
     }
-    return hash.sum === file.sum;
+    // (The sum of none is written as 0.)
+    return !file.upto || hash.sum === file.sum;
   }
 
   /** The file's groups leave the shard, from `upto` on. */

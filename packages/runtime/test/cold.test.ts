@@ -236,6 +236,19 @@ describe("the shard dies, or R2 fails", () => {
     const shard = fresh();
     await seed(shard, { days: [40, 41, 42, 43, 44], lines: 9 });
     const before = await everything(shard);
+    // Before the first of them, too.
+    let died = 0;
+    await inside(shard, (i, s) => {
+      i.commitCold = () => {
+        died++;
+        void s.storage.sync().then(() => s.abort("test: the shard dies"));
+        throw new Error("test: dead");
+      };
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await runAlarm(shardStub(shard)).catch(() => undefined);
+    await expect.poll(() => died, { timeout: 10_000 }).toBe(1);
+    await expect.poll(() => filesOf(shard).catch(() => []), { timeout: 10_000 }).toMatchObject([{ state: "moving", rows: 50, upto: 0 }]);
     const turns = { n: 0 };
     for (let left = 50; left > 0; ) {
       await oneTurn(shard, turns);
