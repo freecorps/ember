@@ -297,6 +297,22 @@ export const dropSpare = (): void => buffers.drop();
 /** What `sortPart` takes of memory for a part while it sorts. */
 export const sortCost = (part: PlanPart, most = SORT_BYTES): number => (part.size > most ? most : part.docs ? Buffers.room(part.size) : 0);
 
+/** Fills `all` with the part. Where each of its lines begins and ends, in order: the keys go. */
+function readSorted(path: string, part: PlanPart, all: Buffer): Float64Array {
+  const fd = openSync(path, "r");
+  try {
+    for (let at = 0, n; at < part.size; at += n) if (!(n = readSync(fd, all, at, part.size - at, at))) throw damaged(path);
+  } finally {
+    closeSync(fd);
+  }
+  if (createHash("sha256").update(all).digest("hex") !== part.sha256) throw damaged(path);
+  const found: Array<Key & { from: number; to: number }> = [];
+  for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
+  const order = new Float64Array(found.length * 2);
+  for (const [i, x] of found.sort(compare).entries()) (order[2 * i] = x.from), (order[2 * i + 1] = x.to);
+  return order;
+}
+
 /**
  * Part `n` of a plan, sorted. One larger than `most` is sorted in pieces, in files in `scratch` until `close`, and merged as it is read. A
  * part that is not what `plan.json` says it is throws.
@@ -321,34 +337,22 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
       bodies: (refs ?? []).map(([body, size, text, from]) => ({ id: body, size, text: text === 1, table: null, createdAt: 0, content: () => readBody(`${path}.bodies`, from, size) })),
     };
   };
-  const hash = createHash("sha256");
   if (part.size <= most) {
-    const memory = buffers.take(part.size);
-    const all = memory.subarray(0, part.size);
-    let open = true;
+    // (Its reader may hold a closed part while it waits for the next one: nothing but this names the buffer, and `close` takes it away.)
+    let memory: Buffer | null = buffers.take(part.size);
+    const held = memory.length;
     const close = () => {
-      if (open) buffers.give(memory);
-      open = false;
+      if (memory) buffers.give(memory);
+      memory = null;
     };
     try {
-      const fd = openSync(path, "r");
-      try {
-        for (let at = 0, n; at < part.size; at += n) if (!(n = readSync(fd, all, at, part.size - at, at))) throw damaged(path);
-      } finally {
-        closeSync(fd);
-      }
-      if (hash.update(all).digest("hex") !== part.sha256) throw damaged(path);
-      const found: Array<Key & { from: number; to: number }> = [];
-      for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
-      // (The keys go: only where each line is stays in memory.)
-      const order = new Float64Array(found.length * 2);
-      for (const [i, x] of found.sort(compare).entries()) (order[2 * i] = x.from), (order[2 * i + 1] = x.to);
+      const order = readSorted(path, part, memory.subarray(0, part.size));
       return {
-        held: memory.length,
+        held,
         docs: async function* () {
           for (let i = 0; i < order.length; i += 2) {
-            if (!open) throw new Error(`${path} was closed while it was read`);
-            yield parse(all.subarray(order[i], order[i + 1]));
+            if (!memory) throw new Error(`${path} was closed while it was read`);
+            yield parse(memory.subarray(order[i], order[i + 1]));
           }
         },
         close,
@@ -358,6 +362,7 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
       throw e;
     }
   }
+  const hash = createHash("sha256");
   const pieces: string[] = [];
   // (Of this call alone.)
   const name = join(scratch, `${n}${SORTED}${randomBytes(4).toString("hex")}`);

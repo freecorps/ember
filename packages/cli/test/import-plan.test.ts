@@ -2,13 +2,15 @@
 // is repeated, and what a run says and does about a plan. The import as a whole: import-model.test.ts, import-convex-stops.test.ts.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { defineImport, defineSchema, defineShard, defineTable, makeConvexId, seededRandom, v } from "@freecorps/ember-server";
 import type { Project } from "../src/config.ts";
 import { AdminClient, hashTables, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
 import type { OutBody } from "../src/import-bodies.ts";
 import { Window } from "../src/import-load.ts";
-import { Buffers, partsFor, PlanWriter, readRefs, sortCost, sortPart, writeRefs, type PlannedDoc, type PlanPart, type SortedPart } from "../src/import-plan.ts";
+import { Buffers, dropSpare, partsFor, PlanWriter, readRefs, sortCost, sortPart, writeRefs, type PlannedDoc, type PlanPart, type SortedPart } from "../src/import-plan.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -163,6 +165,41 @@ describe("the files of a plan", () => {
     const s = await sortPart(dir, 0, part!);
     expect(s.held).toBe(sortCost(part!));
     s.close();
+  });
+
+  it("let go of their memory when they are closed, though somebody holds them, and when they are damaged", async () => {
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    const parts = write(1).map((p) => ({ ...p, bodies: 0 }));
+    dropSpare();
+    // (A spy keeps what it returned.)
+    const made: Array<WeakRef<ArrayBufferLike>> = [];
+    const real = Buffer.allocUnsafeSlow;
+    Buffer.allocUnsafeSlow = (size) => {
+      const b = real(size);
+      made.push(new WeakRef(b.buffer));
+      return b;
+    };
+    try {
+      const part = await sortPart(dir, 0, parts[0]!);
+      const reader = part.docs()[Symbol.asyncIterator]();
+      await reader.next();
+      part.close();
+      dropSpare();
+      await vi.waitFor(() => {
+        gc();
+        expect([made.length, made[0]!.deref() === undefined]).toEqual([1, true]);
+      });
+      await expect(reader.next()).rejects.toThrow(/closed/);
+      expect(part.held).toBe(sortCost(parts[0]!));
+      // A damaged one gives it back: the next one makes none.
+      await expect(sortPart(dir, 0, { ...parts[0]!, sha256: "0" })).rejects.toThrow(/is damaged/);
+      expect(made.length).toBe(2);
+      (await sortPart(dir, 0, parts[0]!)).close();
+      expect(made.length).toBe(2);
+    } finally {
+      Buffer.allocUnsafeSlow = real;
+    }
   });
 
   it("a piece that is gone when it is read is an error of the reader alone", async () => {
