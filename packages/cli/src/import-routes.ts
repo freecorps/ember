@@ -58,7 +58,7 @@ export class Routes {
 }
 
 /** Two hashes of 32 bits (cyrb53's). Nobody chooses the ids: a snapshot has those that Convex made. */
-function hash64(id: string): readonly [number, number] {
+export function hash64(id: string): readonly [number, number] {
   let a = 0xdeadbeef;
   let b = 0x41c6ce57;
   for (let i = 0; i < id.length; i++) {

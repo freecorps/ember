@@ -37,6 +37,7 @@ import { expoChannel, expoList, expoPause, expoPublish, expoRollback, expoRollou
 import { cancelMigration, exitCode, migrationStatus, runMigration } from "./migrations.ts";
 import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection } from "./e2ee.ts";
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
+import { parsePartition } from "./import-partition.ts";
 import { importConvex, importLacks, movedText, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { deltaKept, importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, exportLacks, importEmber, invalidLack } from "./export.ts";
@@ -299,7 +300,7 @@ Commands:
                                           Lists them (dry run) unless --delete; pages through the bucket. Exits 1
                                           when a shard could not answer
   import convex <snapshot.zip> [--env name | --url URL] [--admin-token T] [--dry-run] [--strict] [--only t1,t2] [--fresh]
-         [--allow-missing] [--concurrency 64]
+         [--allow-missing] [--concurrency 64] [--plan] [--digest d] [--partition i/N]
                                           Import a Convex snapshot ZIP keeping its ids, _creationTime and storage ids,
                                           routed into shards by ember/import.config.ts (defineImport). Reads the ZIP
                                           once into a plan on disk (.ember/import/, about 1.3 times the uncompressed
@@ -309,6 +310,11 @@ Commands:
                                           again, and names the copies that stay in the old shards;
                                           --dry-run reads, routes and validates without uploading, and with --fresh
                                           counts those copies. Dev by default.
+                                          --plan makes the plan, prints it and its digest (which document goes to which
+                                          shard), and sends nothing; the same command with --digest d instead sends it,
+                                          and stops when its plan is another one. --partition 1/4 --digest d loads one
+                                          of 4 parts of the shards: run 1/4 to 4/4 on 4 machines, each with the ZIP and
+                                          the project, and to go on after a stop the same one on the same machine
                                           Every import does all that it can, then exits 1 when the documents of a
                                           shard name files or v.blob() bodies that the shard does not have (a snapshot
                                           without its files); --allow-missing accepts that. The same command, or one
@@ -481,14 +487,15 @@ function exitWhole(lacks: string | null, allow = false): number {
 }
 
 function printImportReport(r: ConvexImportReport): void {
-  const rows = Object.entries(r.tables).map(([t, x]) => `  ${t.padEnd(24)} ${String(x.read).padStart(9)} read ${String(x.imported).padStart(9)} ${r.dryRun ? "valid" : "imported"} ${String(x.invalid).padStart(7)} invalid ${String(x.skipped + x.orphans).padStart(7)} skipped  ${Object.keys(x.shards).length} shard(s)`);
-  console.log(`${r.dryRun ? "Dry run (nothing uploaded)" : "Import"}: ${r.shards.length} shard(s)\n${rows.join("\n")}`);
+  const rows = Object.entries(r.tables).map(([t, x]) => `  ${t.padEnd(24)} ${String(x.read).padStart(9)} read ${String(x.imported).padStart(9)} ${r.dryRun ? "valid" : "imported"} ${String(x.invalid).padStart(7)} invalid ${String(x.skipped + x.orphans).padStart(7)} skipped ${x.elsewhere === undefined ? "" : `${String(x.elsewhere).padStart(9)} of other machines `} ${Object.keys(x.shards).length} shard(s)`);
+  console.log(`${r.dryRun ? "Dry run (nothing uploaded)" : r.planned !== undefined ? "Plan (nothing sent)" : "Import"}: ${r.shards.length} shard(s)\n${rows.join("\n")}`);
   const f = r.files;
   if (f.entries) console.log(`  _storage                 ${String(f.entries).padStart(9)} entries ${String(f.imported).padStart(6)} imported ${f.skipped} unreferenced, ${f.missingBytes} without bytes${f.shaMismatch ? `, ${f.shaMismatch} sha256 mismatches` : ""}`);
   for (const x of r.invalid.slice(0, 10)) console.log(`  invalid ${x.table} ${x.id ?? "?"}${x.shard ? ` (${x.shard})` : ""}: ${x.message}`);
   if (r.invalidFile && Object.values(r.tables).some((t) => t.invalid)) console.log(`  every invalid document: ${r.invalidFile}`);
   const moved = movedText(r.moved ?? 0);
   if (moved) console.log(`  ${moved}`);
+  if (r.planned !== undefined) console.log(`  ${r.planned} document(s) to send\n  digest: ${r.digest}\n  To send them: the same command with --digest ${r.digest} instead of --plan`);
   if (r.interrupted) console.log("  interrupted: run the same command again to resume");
 }
 
@@ -1504,12 +1511,19 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           watch: { type: "boolean" },
           interval: { type: "string" },
           concurrency: { type: "string" },
+          plan: { type: "boolean" },
+          digest: { type: "string" },
+          partition: { type: "string" },
         },
       });
       const [source, zip] = positionals;
       const project = loadProject();
       const only = values.only ? values.only.split(",").map((t) => t.trim()).filter(Boolean) : undefined;
       const log = (l: string) => console.error(l);
+      const snapshot = !verify && source === "convex" && !values["from-deployment"];
+      for (const k of ["plan", "digest", "partition"] as const) if (values[k] !== undefined && !snapshot) throw new Error(`--${k} is of \`ember import convex <snapshot.zip>\` only`);
+      if (values.digest !== undefined && !/^\d+-[0-9a-f]{16}$/.test(values.digest)) throw new Error(`--digest ${values.digest}: not a digest that \`ember import convex <snapshot.zip> --plan\` prints`);
+      const partition = values.partition === undefined ? undefined : parsePartition(values.partition);
       const url = () => resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) });
       /** null: none is named, and no `ember dev` runs. */
       const begun = () => {
@@ -1561,7 +1575,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : {}),
         // (A dry run sends nothing: its target only says which import `--fresh` starts over.)
         ...(!dryRun ? { target: target() } : values.fresh && begun() ? { target: { url: begun()!, adminToken: "" } } : {}),
-        ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}), log });
+        ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}),
+        ...(values.plan ? { plan: true } : {}), ...(values.digest === undefined ? {} : { digest: values.digest }), ...(partition ? { partition } : {}), log });
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
       return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);

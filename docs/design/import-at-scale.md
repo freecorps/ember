@@ -1,6 +1,6 @@
 # Import at scale: plan, load, verify (#223)
 
-> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented, over `import/load` (§9, the first two parts), files go up and verify asks many shards at once (the third part). `--plan`, `--partition` and `parallel: true` are not there yet. It ships in one release with format 4, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
+> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented, over `import/load` (§9, the first two parts), files go up and verify asks many shards at once (the third part), and several machines can share an import (`--plan`, `--digest`, `--partition`, the fourth). `parallel: true` is not there yet. It ships in one release with format 4, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
 
 `ember import convex` reads the snapshot once and sends as it reads. That is right and simple, and too slow for a large app: with 5,000 shards it sends 1.4 documents a request, one request after another ([measured](../spikes/import-at-scale/README.md)). A billion documents would take months.
 
@@ -21,7 +21,7 @@ finish   each shard, in parallel
 4. **A shard writes a request once.** Requests have numbers, and one that comes again or late is recognized. So a resumed import never writes over what the app changed since.
 5. **`import.config.ts` runs as today:** in one thread, line by line, in the same order of tables.
 
-Nothing changes in the command, `import.config.ts` or the result. New options, none of them needed (`--concurrency` is there; the others come with the fourth pull request):
+Nothing changes in the command, `import.config.ts` or the result. New options, none of them needed (all there but `parallel: true`):
 
 | Option | Default | |
 |---|---|---|
@@ -55,7 +55,7 @@ A config may keep state: a `transform` that fills a `Map` from `users`, and a `r
 
 The issue proposed a sample of 1%. The whole pass is needed for the sort, and gives exact numbers.
 
-**When a plan is used again.** When it was sent from, sends the same tables as this run, and the ZIP, the schema and the app's code are the same. Or when `--digest` names it. Then no pass is needed, and the run says when the plan was made. If the config reads a file that has changed since, that has no effect: every document goes where the plan says.
+**When a plan is used again.** When it was sent from, sends the same tables as this run, and the ZIP, the schema and the app's code are the same. Or, under the same conditions, when `--digest` names it: the plan of a `--plan` before it. With other code or another schema a new pass is made and its digest compared, since the digest says nothing of what is in a document. Else no pass is needed, and the run says when the plan was made. If the config reads a file that has changed since, that has no effect: every document goes where the plan says.
 
 In every other case a new pass makes a new plan, with what is left to send. So these need no `--fresh`: a `route` fixed after `--plan`, a new table, a comment, a `transform` fixed after a `--strict` stop, or `--only` before a full run. The same command after a finished import reads the ZIP, as today, and sends nothing.
 
@@ -124,9 +124,9 @@ While a plan is loaded, both follow from the plan and its log. When a plan ends 
 
 `--partition i/N` loads the shards with `hash(shard) mod N = i − 1`, for i from 1 to N. That does not depend on P or on the version of the CLI. Each machine makes the whole plan and keeps its own shards.
 
-They must agree. The digest is a count and a sum over (table, id, shard) of every document, whatever the order. `--plan` prints it, and a run with `--partition` needs it in `--digest`. A machine whose own plan has another digest stops before it sends anything, so a config that depends on the clock or on a local file is found.
+They must agree. The digest is a count and a sum of 64-bit hashes of (table, id, shard) over every document of the tables that the run sends, whatever the order and whatever was sent before (`src/import-partition.ts`). `--plan` prints it, and a run with `--partition` needs it in `--digest`. A machine whose own plan has another digest stops before it sends anything, so a `route` that depends on the clock or on a local file is found. A `transform` that does so and changes no shard is not: `verify` finds it.
 
-Each partition has its own state. A run stops when it finds the state of another division for the same snapshot and target: none, or another N. Each machine finishes its own shards.
+Each partition has its own state (`convex-<hash>-1of4.json`), so several can also go on side by side on one machine. A run stops when it finds that another division of the same snapshot and target has sent something: none, or another N. The files of one that only made a plan go. Each machine sends the files of its own shards, and finishes them. What a machine does not send is `elsewhere` in its report. `verify` is one run, for all.
 
 ## 6. Files, finish, verify
 
@@ -171,7 +171,7 @@ Four pull requests:
 1. **Plan, log and load** in the CLI, over today's `begin` and `batch`, with the state of §4 and the errors of §3. `finish` is parallel already. A request has one table, and each table of a shard one `begin` more: with 5,000 shards of 7 tables that is 15 requests a shard, against 25 before, and one round trip after another in each shard. The second pull request brings the two.
 2. **`import/load`, and `import/hash` for several tables,** in the runtime (done), and then, in a pull request of its own, the CLI using them (done).
 3. **Files and verify** in parallel, routes in a flat table, and the two warnings of §2 and §3 about large shards and D1 (done).
-4. **`parallel: true`, `--partition`, and `--plan` with `--digest`.**
+4. **`--partition`, and `--plan` with `--digest`** (done), and then, in a pull request of its own, **`parallel: true`.**
 
 Tests:
 

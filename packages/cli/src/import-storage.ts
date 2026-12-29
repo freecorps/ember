@@ -33,14 +33,15 @@ export async function unlistedByShard(snap: ConvexSnapshot, refs: FileRefs): Pro
 }
 
 /** The shards that `importFiles` is going to write to. */
-export async function fileShards(o: ConvexImportOptions, snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs, state: ImportState, again: ReadonlySet<string>): Promise<Set<string>> {
+export async function fileShards(o: ConvexImportOptions, snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs, state: ImportState, again: ReadonlySet<string>, mine: (shard: string) => boolean): Promise<Set<string>> {
   const out = new Set<string>();
   if (!snap.storage || (o.only?.length && !o.only.includes("_storage")) || (state.files.done && !again.size)) return out;
   let line = 0;
   for await (const text of snap.zip.lines(snap.storage)) {
     line++;
     const doc = JSON.parse(text) as ImportDoc;
-    if (snap.blobs.has(doc._id)) for (const shard of storageTargets(config, refs, doc)) if (line > state.files.line || again.has(shard)) out.add(shard);
+    if (snap.blobs.has(doc._id)) for (const shard of storageTargets(config, refs, doc)) if (!mine(shard)) continue;
+    else if (line > state.files.line || again.has(shard)) out.add(shard);
   }
   return out;
 }
@@ -72,6 +73,8 @@ export type FileTarget = {
   begin: (shard: string) => Promise<void>;
   /** The shards that get again what an earlier run sent them: they lack some of it. */
   again: ReadonlySet<string>;
+  /** Not a shard that another machine loads. */
+  mine: (shard: string) => boolean;
   /** The target has too much, or does not answer. */
   busy: (why: unknown) => void;
 };
@@ -104,11 +107,13 @@ export async function importFiles(o: ConvexImportOptions, snap: ConvexSnapshot, 
     line++;
     const doc = JSON.parse(text) as Upload["doc"];
     f.entries++;
-    const all = storageTargets(config, refs, doc);
-    if (!all.length) {
+    const every = storageTargets(config, refs, doc);
+    if (!every.length) {
       f.skipped++;
       continue;
     }
+    const all = to ? every.filter(to.mine) : every;
+    if (!all.length) continue;
     const blob = snap.blobs.get(doc._id);
     if (!blob) {
       f.missingBytes++;

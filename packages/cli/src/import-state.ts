@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { Partition } from "./import-partition.ts";
 import type { Project } from "./config.ts";
 import { replaceFile, syncFolder } from "./import-files.ts";
 import { ImportLog, type LogEntry } from "./import-log.ts";
@@ -26,6 +27,8 @@ export type ImportState = {
   files: { line: number; done: boolean; imported: number };
   /** Shards that something was written to since their last `import/finish`. */
   open: string[];
+  /** Something was sent by a plan before `plan`, also when `--fresh` started over since (`oneDivision`). */
+  sent?: boolean;
   /** The name of the file with the lines whose documents were sent. (One without a shard is not among them.) */
   known?: string;
   /** The id of the plan that is being loaded. */
@@ -53,7 +56,7 @@ type StateV1 = {
 };
 
 /** What a pass over the snapshot found of a table. */
-export type PassTable = { read: number; invalid: number; skipped: number; orphans: number; shards: Record<string, number> };
+export type PassTable = { read: number; invalid: number; skipped: number; orphans: number; /** That other machines send. */ elsewhere?: number; shards: Record<string, number> };
 
 /** `plan.json`. */
 export type PlanMeta = {
@@ -71,6 +74,8 @@ export type PlanMeta = {
   /** The SHA-256 of `refs.jsonl`, and of `places.jsonl`. */
   refs: string;
   places: string;
+  /** Which document goes to which shard (`PlanDigest`), those that other machines send too. */
+  digest: string;
   /** The ids of plans before this one that a request may still be on its way of. */
   replaces?: string[];
 };
@@ -149,14 +154,16 @@ function readKnown(path: string): Known {
 
 export type ImportPaths = ReturnType<typeof importPaths>;
 
-/** The files of the import of `zip` into `url`. */
-export function importPaths(project: Project, zip: string, url: string) {
+/** The files of the import of `zip` into `url`: of one machine of several, its own. */
+export function importPaths(project: Project, zip: string, url: string, partition?: Partition) {
   const st = statSync(zip);
-  const key = createHash("sha256").update(`${resolve(zip)}\n${st.size}\n${st.mtimeMs}\n${url}`).digest("hex").slice(0, 16);
+  const key = createHash("sha256").update(`${resolve(zip)}\n${st.size}\n${st.mtimeMs}\n${url}`).digest("hex").slice(0, 16) + (partition ? `-${partition.i}of${partition.n}` : "");
   const dir = join(project.stateDir, "import");
   const at = (what: string) => join(dir, `convex-${key}.${what}`);
   return {
     dir,
+    /** Without the partition. */
+    whole: `convex-${key.slice(0, 16)}`,
     lock: join(dir, `convex-${key}`),
     state: at("json"),
     invalid: at("invalid.jsonl"),
@@ -275,6 +282,13 @@ export class LivePlan {
     return parts.flatMap((p, n) => (done[n]! < p.docs ? [[n, p] as [number, PlanPart]] : []));
   }
 
+  /** How many of its lines have an answer. */
+  sentLines(): number {
+    let n = 0;
+    for (const x of this.sent.values()) n += x.done;
+    return n;
+  }
+
   /** Shards that a request was sent to. */
   shards(): Set<string> {
     return new Set([...this.sent.values()].map((x) => x.shard));
@@ -389,6 +403,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
       gap = !live;
       if (!live) {
         lost = raw.plan;
+        raw.sent = true;
         delete raw.plan;
       }
       // A stop between the state file and this.
@@ -420,7 +435,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
         for (let line = 1; line <= x.line; line++) if (place?.(line)?.[0] !== null) linesOf(known, t).add(line);
       }
       const over = new Set(finished);
-      state = { ...rest, version: 2, tables: Object.fromEntries(Object.entries(tables).map(([t, { line: _l, ...x }]) => [t, x])), open: begun.filter((s) => !over.has(s)) };
+      state = { ...rest, version: 2, tables: Object.fromEntries(Object.entries(tables).map(([t, { line: _l, ...x }]) => [t, x])), open: begun.filter((s) => !over.has(s)), ...(begun.length ? { sent: true } : {}) };
       gap = begun.length > 0 && !record;
       if (!look) {
         const id = "0";
@@ -489,6 +504,7 @@ export function swapInvalid(at: ImportPaths): void {
 export async function settle(at: ImportPaths, o: Opened, { done = false, fresh = false } = {}): Promise<void> {
   const { live, state } = o;
   if (!live || !state) return;
+  if (live.used) state.sent = true;
   const plan = await SentRecord.open(join(live.dir, "places.jsonl"), true);
   const next = `${at.sent}.tmp`;
   const found = await live.lines().catch((e: unknown) => {
