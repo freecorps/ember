@@ -293,13 +293,16 @@ Commands:
                                           Lists them (dry run) unless --delete; pages through the bucket. Exits 1
                                           when a shard could not answer
   import convex <snapshot.zip> [--env name | --url URL] [--admin-token T] [--dry-run] [--strict] [--only t1,t2] [--fresh]
-         [--allow-missing]
+         [--allow-missing] [--concurrency 64]
                                           Import a Convex snapshot ZIP keeping its ids, _creationTime and storage ids,
-                                          routed into shards by ember/import.config.ts (defineImport). Streams the ZIP,
-                                          uploads in batches, resumes from .ember/import/. A run whose route gives a
-                                          document another shard than an earlier one stops; --fresh sends all again,
-                                          and names the copies that stay in the old shards;
-                                          --dry-run reads, routes and validates without uploading. Dev by default.
+                                          routed into shards by ember/import.config.ts (defineImport). Reads the ZIP
+                                          once into a plan on disk (.ember/import/, about 1.3 times the uncompressed
+                                          tables, deleted at the end), then sends to many shards at once
+                                          (--concurrency). The same command goes on after a stop. A run whose route
+                                          gives a document another shard than an earlier one stops; --fresh sends all
+                                          again, and names the copies that stay in the old shards;
+                                          --dry-run reads, routes and validates without uploading, and with --fresh
+                                          counts those copies. Dev by default.
                                           Every import does all that it can, then exits 1 when the documents of a
                                           shard name files or v.blob() bodies that the shard does not have (a snapshot
                                           without its files); --allow-missing accepts that. The same command, or one
@@ -1467,16 +1470,27 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           since: { type: "string" },
           watch: { type: "boolean" },
           interval: { type: "string" },
+          concurrency: { type: "string" },
         },
       });
       const [source, zip] = positionals;
       const project = loadProject();
       const only = values.only ? values.only.split(",").map((t) => t.trim()).filter(Boolean) : undefined;
       const log = (l: string) => console.error(l);
+      const url = () => resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) });
+      /** null: none is named, and no `ember dev` runs. */
+      const begun = () => {
+        try {
+          return url();
+        } catch (e) {
+          if (values.url || values.env) throw e;
+          return null;
+        }
+      };
       const target = () => {
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
         if (!adminToken) throw new Error("ember import needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; `ember dev` reads EMBER_ADMIN_TOKEN too)");
-        return { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) }), adminToken };
+        return { url: url(), adminToken };
       };
       if (!verify && source === "ember") {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
@@ -1509,7 +1523,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return r.ok ? 0 : 1;
       }
       const dryRun = !!values["dry-run"];
-      const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : { target: target() }), ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), log });
+      const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
+      if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 1024)) throw new Error("--concurrency is a whole number from 1 to 1024: the requests under way at once");
+      const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : {}),
+        // (A dry run sends nothing: its target only says which import `--fresh` starts over.)
+        ...(!dryRun ? { target: target() } : values.fresh && begun() ? { target: { url: begun()!, adminToken: "" } } : {}),
+        ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}), log });
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
       return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);

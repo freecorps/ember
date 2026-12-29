@@ -456,6 +456,8 @@ export interface LoadedProject {
   authTodos?: AuthTodo[];
   /** The names given to `defineTxnState` as the app was evaluated, one for each call. */
   txnStates?: string[];
+  /** A hash of the code that was evaluated: another one after any change of it. */
+  codeHash?: string;
 }
 
 type EvalExports = { schema: unknown; crons: unknown[]; authConfig: unknown; app: unknown; http: unknown; triggers: unknown; importConfig: unknown; modules: LoadedProject["modules"] };
@@ -576,7 +578,7 @@ export async function loadProjectCode(project: Project, files = discover(project
   } finally {
     done();
   }
-  return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: evaluatedAuth(mod.authConfig, authTodos), authTodos, txnStates, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs };
+  return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: evaluatedAuth(mod.authConfig, authTodos), authTodos, txnStates, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs, codeHash: createHash("sha256").update(evaluated.code).digest("hex") };
 }
 
 /**

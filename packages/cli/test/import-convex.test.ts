@@ -2,7 +2,7 @@
 // ZIP built here: routing with `via`, ids / `_creationTime` / storage ids kept, invalid documents reported, dry run,
 // an interrupted run resumed, and `ember import verify` (match, then a mismatch after a write).
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Miniflare } from "miniflare";
@@ -372,12 +372,12 @@ describe("ember import convex", () => {
   });
 
   it("an interrupted run resumes from its checkpoint; ids, _creationTime and files are kept", async () => {
-    const first = await importConvex({ project, zip, target, log, batchDocs: 2, checkpointEvery: 4, stopAfterBatches: 3 });
+    const first = await importConvex({ project, zip, target, log, batchDocs: 2, stopAfterBatches: 3 });
     expect(first.interrupted).toBe(true);
     const saved = JSON.parse(readFileSync(first.stateFile!, "utf8"));
-    expect(saved.begun.length).toBeGreaterThan(0);
-    expect(saved.finished).toEqual([]);
-    const second = await importConvex({ project, zip, target, log, batchDocs: 2, checkpointEvery: 4 });
+    // The plan that it was sending, and its log beside it.
+    expect(existsSync(join(`${first.stateFile!.slice(0, -"json".length)}plan-${saved.plan}`, "log.jsonl"))).toBe(true);
+    const second = await importConvex({ project, zip, target, log, batchDocs: 2 });
     expect(second.interrupted).toBeUndefined();
     expect(logs.join("\n")).toMatch(/resuming the import/);
     expect(second.tables.orgs).toMatchObject({ imported: 2 });

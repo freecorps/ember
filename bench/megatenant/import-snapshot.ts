@@ -1,8 +1,8 @@
-// bench/megatenant's documents (#233) as a Convex snapshot: Convex ids, and each table in their order.
-import { makeConvexId, parseId, seededRandom } from "../../../packages/server/src/index.ts";
-import { ZipWriter } from "../../../packages/cli/src/zip.ts";
-import { FULL, LINES, megatenantData } from "../../../bench/megatenant/shape.ts";
-import schema from "../../../bench/megatenant/ember/schema.ts";
+// The documents of this workspace (#233) as a Convex snapshot (#223): Convex ids, and each table in their order, as Convex exports them.
+import { makeConvexId, parseId, seededRandom } from "@freecorps/ember-server";
+import { ZipWriter } from "../../packages/cli/src/zip.ts";
+import { FULL, LINES, megatenantData } from "./shape.ts";
+import schema from "./ember/schema.ts";
 
 const FULL_ROWS = Object.values(FULL).reduce((a, b) => a + b, 0) + (FULL.orders * (LINES.min + LINES.max)) / 2;
 

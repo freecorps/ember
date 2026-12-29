@@ -8,7 +8,7 @@ import { createReadStream } from "node:fs";
 import { createInflateRaw } from "node:zlib";
 import { openConvexSnapshot } from "../../../packages/cli/src/import-convex.ts";
 import { ZipWriter } from "../../../packages/cli/src/zip.ts";
-import { snapshot } from "./snapshot.ts";
+import { snapshot } from "../../../bench/megatenant/import-snapshot.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "ember-read-"));
 try {

@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
-import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { createDeflateRaw, createInflateRaw } from "node:zlib";
 
@@ -144,11 +143,12 @@ export class ZipReader {
   /** The entry's lines (JSON Lines), streamed; empty lines are skipped. Stopping early (`break`) closes the stream. */
   async *lines(entry: ZipEntry): AsyncGenerator<string> {
     const input = await this.stream(entry);
-    const rl = createInterface({ input, crlfDelay: Infinity });
     try {
-      for await (const line of rl) if (line.trim()) yield line;
+      for await (const line of splitLines(input as AsyncIterable<Buffer>)) {
+        const text = line.toString("utf8");
+        if (text.trim()) yield text.endsWith("\r") ? text.slice(0, -1) : text;
+      }
     } finally {
-      rl.close();
       input.destroy();
     }
   }
@@ -156,6 +156,21 @@ export class ZipReader {
   close(): Promise<void> {
     return this.fh.close();
   }
+}
+
+/** The lines of a stream, without their ends. (Not `readline`: it also ends one at U+2028 and U+2029, which JSON text may have.) */
+export async function* splitLines(input: AsyncIterable<Buffer>): AsyncGenerator<Buffer> {
+  let rest: Buffer[] = [];
+  for await (const b of input) {
+    let from = 0;
+    for (let end = b.indexOf(10); end >= 0; end = b.indexOf(10, from)) {
+      yield rest.length ? Buffer.concat([...rest, b.subarray(from, end)]) : b.subarray(from, end);
+      rest = [];
+      from = end + 1;
+    }
+    if (from < b.length) rest.push(b.subarray(from));
+  }
+  if (rest.length) yield Buffer.concat(rest);
 }
 
 // ------------------------------------------------------------------------------------------------ writer

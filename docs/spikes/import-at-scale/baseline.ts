@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProject } from "../../../packages/cli/src/config.ts";
 import { importConvex } from "../../../packages/cli/src/import-convex.ts";
-import { snapshot } from "./snapshot.ts";
+import { snapshot } from "../../../bench/megatenant/import-snapshot.ts";
 
 const ROWS = Number(process.env.ROWS ?? 100_000);
 const SHARDS = (process.env.SHARDS ?? "1,100,5000").split(",").map(Number);

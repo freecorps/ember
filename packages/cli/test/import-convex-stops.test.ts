@@ -26,7 +26,7 @@ vi.mock("../src/build.ts", async (original) => {
 });
 
 // (Nothing here cuts the power.)
-vi.mock("node:fs", async (original) => ({ ...(await original<typeof import("node:fs")>()), fsyncSync: () => {} }));
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof import("node:fs")>()), fsyncSync: () => {}, fsync: (_fd: number, done: (e: null) => void) => queueMicrotask(() => done(null)) }));
 
 const root = join(TMP, `import-stops-${process.pid}`);
 const zip = join(root, "snapshot.zip");
@@ -102,11 +102,11 @@ class World {
       const path = new URL(String(input)).pathname.split("/").at(-1)!;
       const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table: string; docs: Doc[]; deletes?: string[] };
       if (b.deletes) throw new Error("a delete");
-      this.requests.push(path);
+      const n = this.requests.push(path);
       const { during } = this;
       this.during = null;
       await during?.();
-      const stops = this.stopAt?.n === this.requests.length;
+      const stops = this.stopAt?.n === n;
       const value = stops && !this.stopAt!.done ? null : this.answer(path, b);
       return stops ? new Response("stopped", { status: 400 }) : Response.json({ ok: true, value });
     }) as typeof fetch,
@@ -123,7 +123,7 @@ class World {
   }
   run(o: Partial<ConvexImportOptions> = {}): Promise<ConvexImportReport> {
     this.requests = [];
-    return importConvex({ project, target: this.target, zip, batchDocs: 2, checkpointEvery: 4, ...o });
+    return importConvex({ project, target: this.target, zip, batchDocs: 2, ...o });
   }
   /** Where each document is. */
   state(): Record<string, string[]> {
@@ -220,14 +220,14 @@ describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
       configure({ to: "v3-" });
       const before = w.state();
       const e = await w.run().then(() => null, (x: Error) => x);
-      // (Stopped among the plans, which have one shard whatever the route says.)
+      // (Stopped when only the plans were sent, which have one shard whatever the route says.)
       if (!e) return void early++;
       expect(e.message, at).toMatch(/has changed since this import began: \d+ document\(s\) .* have another shard now .*Nothing was sent/);
       expect(w.requests, at).toEqual([]);
       expect(w.state(), at).toEqual(before);
       named(w, await w.run({ fresh: true }), at);
     });
-    expect(early).toBe(r.fresh ? 0 : 4);
+    expect(early).toBe(r.fresh ? 0 : 2);
   }, 60_000);
 
   it("--fresh with a third route, after one that was stopped too, names the copies of both", async () => {
@@ -311,7 +311,7 @@ it("a second run of the same import at the same time stops before it sends anyth
   const target: ImportTarget = { url: "http://127.0.0.1:2/", adminToken: "t", fetch: (async (u: RequestInfo | URL) => (sent.push(String(u)), Response.json({ ok: true, value: {} }))) as typeof fetch };
   let state = "";
   w.during = async () => {
-    const files = () => readdirSync(dir).filter((f) => !f.includes(".lock")).map((f) => [f, readFileSync(join(dir, f), "utf8")]);
+    const files = () => readdirSync(dir, { withFileTypes: true, recursive: true }).filter((f) => f.isFile() && !f.name.includes(".lock")).map((f) => [f.name, readFileSync(join(f.parentPath, f.name), "utf8")]);
     const before = files();
     for (const o of [{}, { fresh: true }]) await expect(importConvex({ project, target, zip, ...o })).rejects.toThrow(`another run of this import (${zip} into http://127.0.0.1:2/) is going on (process ${process.pid}, since `);
     expect(files()).toEqual(before);
@@ -319,7 +319,8 @@ it("a second run of the same import at the same time stops before it sends anyth
     await importConvex({ project, zip, dryRun: true });
     state = "looked";
   };
-  await w.run();
+  // (One request at a time: nothing else of the first run changes a file meanwhile.)
+  await w.run({ concurrency: 1 });
   expect([state, sent]).toEqual(["looked", []]);
   expect(w.state()).toEqual(want());
   // The lock went with the run, and with one that is stopped.
@@ -367,6 +368,7 @@ describe("what a run cannot compare with", () => {
   });
 });
 
+const cannotTell = expect.stringMatching(/^warning: an earlier run of this import left no whole record/);
 it("a run after one that left no record says that it cannot tell", async () => {
   configure();
   const w = new World();
@@ -376,12 +378,33 @@ it("a run after one that left no record says that it cannot tell", async () => {
   for (const f of readdirSync(dir)) if (f.includes(".sent")) rmSync(join(dir, f));
   const log: string[] = [];
   await w.run({ log: (l) => log.push(l) });
-  expect(log).toContainEqual(expect.stringMatching(/^warning: an earlier run of this import left no whole record/));
+  expect(log).toContainEqual(cannotTell);
   expect(w.state()).toEqual(want());
+});
+
+it("so does every later one, until --fresh sent all of it again", async () => {
+  configure();
+  const w = new World();
+  await w.run();
+  for (const f of readdirSync(dir)) if (f.includes(".sent")) rmSync(join(dir, f));
+  const run = async (o: Partial<ConvexImportOptions> = {}) => {
+    const log: string[] = [];
+    await w.run({ ...o, log: (l) => log.push(l) });
+    return log;
+  };
+  expect(await run()).toContainEqual(cannotTell);
+  configure(V2);
+  expect(await run()).toContainEqual(cannotTell);
+  expect(w.requests).toEqual([]);
+  expect(await run({ fresh: true })).toContainEqual(cannotTell);
+  expect(await run()).not.toContainEqual(cannotTell);
+  configure({ to: "v3-" });
+  await expect(run()).rejects.toThrow(/another shard now/);
 });
 
 describe("the record", () => {
   const path = join(root, "record.jsonl");
+  const upTo = (last: number) => ({ last, has: () => true });
   it("gives back the places it was given, across tables and runs, without an entry that was cut short", async () => {
     let r = SentRecord.create(path);
     for (let i = 1; i <= 12_000; i++) r.add("a", i, i % 7 ? [`org:${i % 3}`] : [null]);
@@ -392,7 +415,7 @@ describe("the record", () => {
     for (const cut of [1, 10, 25]) {
       writeFileSync(path, whole.subarray(0, whole.length - cut));
       r = await SentRecord.open(path);
-      expect([r.end("a"), r.end("b"), r.covers("a", 12_000)]).toEqual([12_000, 0, true]);
+      expect([r.end("a"), r.end("b"), r.lacks("a", upTo(12_000))]).toEqual([12_000, 0, false]);
       r.close();
     }
     writeFileSync(path, whole);
@@ -401,7 +424,7 @@ describe("the record", () => {
     const a = r.reader("a");
     for (const i of [1, 6, 7, 4999, 5000, 5001, 11_999, 12_001]) expect(a(i), String(i)).toEqual(i === 12_001 ? ["org:new"] : i % 7 ? [`org:${i % 3}`] : [null]);
     expect(a(12_002)).toBeUndefined();
-    expect([r.end("a"), r.end("b"), r.covers("b", 9)]).toEqual([12_001, 9, false]);
+    expect([r.end("a"), r.end("b"), r.lacks("b", upTo(9)), r.lacks("b", { last: 9, has: (l) => l > 4 }), r.lacks("b", upTo(10))]).toEqual([12_001, 9, true, false, true]);
     const b = r.reader("b");
     expect([4, 5, 9, 10].map((i) => b(i))).toEqual([undefined, ["org:1", "org:0"], ["org:1", "org:0"], undefined]);
     r.close();

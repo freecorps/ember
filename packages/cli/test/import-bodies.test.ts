@@ -472,7 +472,8 @@ describe("ember import convex", () => {
     const b = to.blobs("org:b");
     expect((await go()).warnings).toEqual([]);
     expect([to.calls.filter((c) => c === "POST batch"), to.calls.filter((c) => c === "POST finish"), to.calls.filter((c) => c === "PUT blob")]).toEqual([[], ["POST finish"], ["PUT blob"]]);
-    expect([to.texts("org:a").map((x) => x[0]), to.blobs("org:b")]).toEqual([[BIG, "new"], b]);
+    // (By `_creationTime` and then by id, as the shard got them.)
+    expect([to.texts("org:a").map((x) => x[0]).sort(), to.blobs("org:b")]).toEqual([["new", BIG], b]);
     expect(to.shard("org:a").driver.exec(`SELECT "refcount" AS n FROM "_files" WHERE "id" = ?`, file).rows).toEqual([{ n: 1 }]);
     to.calls.length = 0;
     await go();
