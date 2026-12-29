@@ -27,7 +27,7 @@ import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeValues, type Layout } from "./layout.ts";
-import { boundWithout, keyColumn, leftOut, type OwnKey } from "./storage.ts";
+import { boundWithout, indexObject, keyColumn, leftOut, type OwnKey } from "./storage.ts";
 import { checkPage, invalidCursor, pageBudget, Places, type PageBudget } from "./page.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import type { TableInfo, TableManifest } from "./schema.ts";
@@ -145,6 +145,8 @@ export interface TableRuntime {
   v4?: boolean;
   /** The shard key that the keys of indexes led by it leave out (storage.ts), only with `v4`. */
   own?: OwnKey | undefined;
+  /** `TableStorage.alt`: how the SQLite indexes of its keys are named. */
+  alt?: boolean | undefined;
 }
 
 /** A row read through an index: its encoded key and the decoded document. */
@@ -859,7 +861,7 @@ function cached(cache: WeakMap<TableRuntime, Map<string, string>>, t: TableRunti
 }
 
 function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean | "row", filter: PushedFilter | undefined, pairs: Pairs): string {
-  const k = `${index}\u0000${pairs}${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.own ? 3 : t.v4 ? 2 : t.compact ? 1 : 0}${filter ? `\u0000${filter.sql}` : ""}`;
+  const k = `${index}\u0000${pairs}${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.own ? 3 : t.v4 ? 2 : t.compact ? 1 : 0}${t.alt ? "b" : ""}${filter ? `\u0000${filter.sql}` : ""}`;
   return cached(scanSqlCache, t, k, () => {
     const kc = keyColumn(dbIndex(t.manifest, index), t)!;
     const col = q(kc);
@@ -873,7 +875,7 @@ function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean
     const rest =
       t.compact && index === "by_creation_time"
         ? `FROM ${q(t.name)} WHERE "_rowid" >= ? AND "_rowid" <= ? AND ${col} >= ? AND ${col} < ? ORDER BY "_rowid" ${dir} LIMIT ?`
-        : `FROM ${q(t.name)} INDEXED BY ${q(`${t.name}__${index}`)} WHERE ${sparse}${pairs & 1 ? `${pair} >= (?, ? COLLATE BINARY)` : `${col} >= ?`} AND ${pairs & 2 ? `${pair} <= (?, ? COLLATE BINARY)` : `${col} < ?`} ORDER BY ${col} ${dir}${t.v4 ? `, "_rowid" ${dir}` : ""} LIMIT ?`;
+        : `FROM ${q(t.name)} INDEXED BY ${q(indexObject(t.name, index, t.alt))} WHERE ${sparse}${pairs & 1 ? `${pair} >= (?, ? COLLATE BINARY)` : `${col} >= ?`} AND ${pairs & 2 ? `${pair} <= (?, ? COLLATE BINARY)` : `${col} < ?`} ORDER BY ${col} ${dir}${t.v4 ? `, "_rowid" ${dir}` : ""} LIMIT ?`;
     if (!dataOnly) return `SELECT * ${rest}`;
     return scanStatement(t, dataOnly === "row" ? ["_rowid", ...t.layout.dataColumns] : t.layout.dataColumns, [kc], filter, dataOnly === true, rest);
   });

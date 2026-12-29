@@ -37,6 +37,7 @@ import {
   type CompactFormat,
   type TableStorage,
 } from "./ddl.ts";
+import { hasUpgrades, stopUpgrade } from "./upgrade-state.ts";
 import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, storageConverted, type OwnKey } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
@@ -230,11 +231,12 @@ export function introspect(driver: SqlDriver): Introspection {
     tables.set(m.name, { columns, objects: new Map(), hasData, storage: storageOfSql(m.sql ?? "", false) });
   }
   for (const m of master) {
-    if (!m.sql || internal(m.name) || isShadow(m.name)) continue;
+    // (An index of a table that an upgrade has replaced keeps its name, upgrade.ts.)
+    if (!m.sql || internal(m.name) || internal(m.tbl_name) || isShadow(m.name)) continue;
     const i = m.name.indexOf("__");
     if (i <= 0) continue;
     const owner = tables.get(m.name.slice(0, i));
-    if (owner && m.name === legacyIdIndex(m.tbl_name) && owner.storage.compact) {
+    if (owner && m.name === legacyIdIndex(m.tbl_name, owner.storage.alt) && owner.storage.compact) {
       // Managed by the compact conversion (compactTables), not by the schema's indexes.
       owner.storage = { ...owner.storage, legacy: true };
       continue;
@@ -393,7 +395,7 @@ const stringsAlone = (s: Shape): boolean =>
  * The shard key that the index keys of a table leave out in `shard` when its rows all hold it (docs/design/key-format-4.md §2): one of a
  * `.shard(kind, field)` table, in a shard of that kind, of a type with one encoding per shard: a number or a union has more (`0` and `-0`, `5` and `"5"`).
  */
-function ownOf(table: string, t: TableManifest, shard: string | null | undefined): OwnKey | undefined {
+export function ownOf(table: string, t: TableManifest, shard: string | null | undefined): OwnKey | undefined {
   const s = t.shard;
   if (!s || !shard?.startsWith(`${s.name}:`)) return undefined;
   const f = shapeAtPath(t.document, s.field);
@@ -978,7 +980,7 @@ function planTable(
   // A table converted to compact storage has both (`convertTable`): without the index, ids from before the conversion are
   // not found. Only a conversion saved halfway leaves the column alone (docs/design/partial-writes.md §5, #493).
   if (have.storage.compact && !have.storage.legacy && have.columns.has("_legacy")) {
-    notes.push({ op: "createLegacyIndex", table, sql: [legacyIdIndexSql(table)] });
+    notes.push({ op: "createLegacyIndex", table, sql: [legacyIdIndexSql(table, have.storage.alt)] });
   }
   // Drops first (a column cannot be dropped while indexed), then columns, then creates. Of the columns too, so that a table at SQLite's
   // limit has at no moment more than before or after.
@@ -1000,6 +1002,9 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
   }
   driver.transaction(() => {
     for (const s of SYSTEM_DDL) driver.exec(s);
+    // An upgrade copies the table as it was: it starts again.
+    const changed = new Set(plan.steps.flatMap((step) => ("sql" in step && step.sql.length ? [step.table] : [])));
+    if (changed.size && hasUpgrades(driver)) for (const table of changed) stopUpgrade(driver, table, true, true);
     for (const step of plan.steps) {
       if (step.op === "dropIndex" || step.op === "rebuildTable" || step.op === "createIndex" || step.op === "dropTable") {
         if (step.op === "rebuildTable" || step.op === "dropTable") driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ?`, step.table);
@@ -1378,6 +1383,7 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
 export function toClassic(driver: SqlDriver, table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>): boolean {
   return driver.transaction(() => {
     pinClassic(driver, [table]);
+    stopUpgrade(driver, table, false);
     const have = introspect(driver).tables.get(table);
     if (!have || !have.storage.compact) return false;
     const layout = tableLayout(table, t);
@@ -1394,7 +1400,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
       if (keep.has(ownerIndex(table, o.name)) || o.name === tmp) continue;
       driver.exec(`DROP ${o.type.toUpperCase()} IF EXISTS ${q(o.name)}`);
     }
-    driver.exec(`DROP INDEX IF EXISTS ${q(legacyIdIndex(table))}`);
+    driver.exec(`DROP INDEX IF EXISTS ${q(legacyIdIndex(table, have.storage.alt))}`);
     driver.exec(`DROP TABLE ${q(table)}`);
     driver.exec(`ALTER TABLE ${q(tmp)} RENAME TO ${q(table)}`);
     for (const { index, objects } of ownedObjects(table, t, kinds, layout, CLASSIC_STORAGE)) {
