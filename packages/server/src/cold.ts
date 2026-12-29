@@ -8,7 +8,8 @@
 import { decodeJson, encodeJson, encodeJsonStable, fromJSONValue, keySuccessor, rangeFor, type Shape } from "@freecorps/ember-values";
 import { refsOf } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
-import { childrenOf, type WithinManifest } from "./groups.ts";
+import { EmberError } from "./errors.ts";
+import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
 import { stableHash } from "./hash.ts";
 import { DocSetHash } from "./importer.ts";
 import { fieldOf } from "./layout.ts";
@@ -192,8 +193,9 @@ export type ColdDeps = {
   isStaged(table: string, index: string): boolean;
   /** What a shard that woke knows of its tables is read by the first call that needs it. */
   ensureMigrated(): void;
-  /** Whether the shard has the row. */
+  /** Whether the shard has the row: not of a table that the schema has no more. */
   has(table: string, id: string): boolean;
+  tableOfId(id: string): string | undefined;
   /** A row by its id, as a scan of a mutation gives it. */
   row(table: string, id: string): GroupRow | undefined;
   /** Deletes these rows as a commit does, but for triggers and the references to files. */
@@ -553,11 +555,14 @@ export class ColdStore {
     const back = lines.filter((g) => there(g.id));
     const rows = back.flatMap((g) => g.lines);
     if (!rows.length) return { changes: [], groups: 0, rows: 0, moved: 0 };
-    this.list = undefined;
     const note: Returning = { back: file.back, in: {} };
     for (const { table, doc } of rows) (note.in[table] ??= []).push(doc._id);
+    // (A shape allows it: `archiveRefusals`.)
+    const dropped = Object.keys(note.in).find((table) => !Object.hasOwn(this.d.manifest.tables, table));
+    if (dropped !== undefined) throw new EmberError("ValidationError", `the schema has no table ${dropped} any more: its old rows cannot be rows of the shard`);
     const refs = new Map<string, number>();
     for (const x of rows) for (const id of refsOf(this.d.table(x.table).layout.document)(x.doc)) refs.set(id, (refs.get(id) ?? 0) + 1);
+    this.list = undefined;
     // (The note first, and gone last: saved halfway, all of it is undone, `undoReturn`.)
     this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify(note), file.id);
     for (const [id, n] of refs) this.rows(`INSERT INTO ${COLD_REFS} (id, file, at, n) VALUES (?, ?, ?, ?)`, id, file.id, returned(file.back), -n);
@@ -578,7 +583,25 @@ export class ColdStore {
   }
   /** The row goes too: its object was deleted. */
   forget(ids: readonly number[]): void {
-    for (const id of ids) if (this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id = ? RETURNING id`, id).length) this.rows(`DELETE FROM ${COLD_TIMES} WHERE file = ?`, id);
+    // (Its number may be another file's later. What it had of `_ember_cold_refs` adds up to nothing.)
+    for (const id of ids) if (this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id = ? RETURNING id`, id).length) for (const t of [COLD_TIMES, COLD_REFS]) this.rows(`DELETE FROM ${t} WHERE file = ?`, id);
+  }
+  /** Whether an operator put the group back, or held it: it may be written until then. */
+  free(root: string, now: number, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): boolean {
+    return this.hasTables() && exec(`SELECT 1 AS x FROM ${COLD_HELD} WHERE id = ? AND why = 'restored' AND until > ?`, root, now).length > 0;
+  }
+  /** The group of a row that is old and still in the shard, or there again: held until `until`, as one that comes back is. Gives its root; null: no such row. */
+  holdHere(id: string, until: number, now: number): string | null {
+    this.d.ensureMigrated();
+    const table = this.d.tableOfId(id);
+    const rule = table === undefined ? undefined : this.d.rules.get(table);
+    const own = rule && this.d.row(table!, id)?.doc;
+    if (!own) return null;
+    let root: Doc | undefined = own;
+    if (rule.table !== table) groupRoot(this.d.manifest, table!, own, (above, parent) => (root = typeof parent === "string" ? this.d.row(above, parent)?.doc : undefined));
+    if (!root || !rule.old(root, now)) return null;
+    this.hold(root._id, until, "restored");
+    return root._id;
   }
   /** Until then the group stays in the shard. */
   hold(id: string, until: number, why: "size" | "restored"): void {

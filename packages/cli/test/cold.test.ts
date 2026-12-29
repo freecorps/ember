@@ -55,6 +55,7 @@ describe("ember cold status", () => {
     await expect(coldStatus({ ...w.o, shard: "org:typo" })).rejects.toThrow("org:typo is not in the shard catalog");
     expect(w.sent).toEqual([]);
     await expect(coldStatus({ ...w.o, shard: "org:a" })).rejects.toThrow("admin API level 51");
+    await expect(coldVerify({ ...w.o, kind: "ogr" })).rejects.toThrow('no shard of kind "ogr"');
   });
 });
 
@@ -99,6 +100,8 @@ describe("ember cold restore", () => {
     const nothing = worker({ "cold/restore org:a": some({ groups: 0, documents: 0 }) });
     expect([await restore(nothing, { yes: true, which: { id: "x" } }), nothing.out()]).toEqual([false, expect.stringContaining("nothing of it is in R2")]);
     expect(nothing.bodies).toMatchObject([{ id: "x" }]);
+    const here = worker({ "cold org:a": none, "cold/restore org:a": some({ groups: 0, documents: 0, held: "orders_1" }) });
+    expect([await restore(here, { which: { id: "x" }, confirm: async () => true }), here.out()]).toEqual([true, expect.stringContaining("orders_1 had not left org:a, or was back already: its group stays, and may be changed, until 2026-02-07")]);
   });
 
   it("says what is back when it fails on the way", async () => {
@@ -115,6 +118,7 @@ describe("the command line", () => {
       const line = (s: string) => main(["cold", ...s.split(" ").filter(Boolean)]);
       for (const s of ["", "status", "status org:a --all", "status org:a --yes", "verify --kind= ", "restore", "restore org:a", "restore org:a --table t --from 2026-01-01", "restore org:a --id x --table t", "restore org:a --id x --all", "status --all --force", "erase org:a"]) await expect(line(s), s).rejects.toThrow("usage: ember cold");
       await expect(line("restore org:a --table t --from 2026-01-01T10:00 --to 2026-01-02")).rejects.toThrow("--from: expected a day");
+      await expect(line("restore org:a --table t --from 2026-01-01 --to 2026-02-31")).rejects.toThrow("--to: expected a day");
       await expect(line("restore org:a --table t --from 2026-01-02 --to 2026-01-02")).rejects.toThrow("--from has to be before --to");
       for (const s of ["status --all", "verify org:a --force", "restore org:a --table t --from 2026-01-01 --to 2026-01-02T00:00Z --for 2d"]) await expect(line(s), s).rejects.toThrow("set EMBER_ADMIN_TOKEN");
     } finally {

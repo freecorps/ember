@@ -38,6 +38,7 @@ const app: EmberConfig = {
           });
         }) as never,
       }),
+      correct: mutation({ args: { id: v.string(), status: v.string() }, handler: ((ctx: any, { id, status }: { id: string; status: string }) => void ctx.db.patch(id, { status })) as never }),
       all: query({ args: {}, handler: ((ctx: any) => ["orders", "lines"].flatMap((t) => ctx.db.query(t).collect())) as never }),
     },
   },
@@ -508,14 +509,23 @@ describe("operators", () => {
     // (It is the next one to leave. The one of 20 days does in 13.)
     expect(Math.round(((await admin("GET", `cold?shard=${shard}`)).value.next - Date.now()) / DAY)).toBe(10);
     expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 15, wrong: [] });
-    // Again: there is nothing of it left there.
-    expect((await admin("POST", "cold/restore", { shard, id: line._id, holdMs: 0 })).value).toMatchObject({ documents: 0 });
+    // Again: it is held for as long as is said now, and may be corrected until then.
+    expect((await admin("POST", "cold/restore", { shard, id: line._id, holdMs: 7 * DAY })).value).toEqual({ groups: 0, documents: 0, moved: 0, next: null, held: orders[1] });
+    for (const status of ["open", "closed"]) await call("mutation", shard, "correct", { id: orders[1], status });
     await moved(shard);
     expect((await filesOf(shard)).length).toBe(2);
     later(8);
     await moved(shard);
     expect((await everything(shard)).hash).toEqual(before.hash);
     expect((await filesOf(shard)).map((f) => [f.state, f.upto, f.back])).toEqual([["done", 10, 5], ["done", 10, 0], ["done", 5, 0]]);
+  });
+
+  it("hold a group that has not left yet", async () => {
+    const shard = fresh();
+    const [order] = await seed(shard, { days: [31], lines: 1 });
+    await expect(call("mutation", shard, "correct", { id: order, status: "open" })).rejects.toMatchObject({ code: "RetainedRowImmutable" });
+    expect((await admin("POST", "cold/restore", { shard, id: order, holdMs: DAY })).value).toMatchObject({ documents: 0, held: order });
+    await call("mutation", shard, "correct", { id: order, status: "open" });
   });
 
   it("get a time back, one file for a request", async () => {

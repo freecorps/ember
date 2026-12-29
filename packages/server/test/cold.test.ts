@@ -364,6 +364,66 @@ describe.each(FORMATS)("restored rows, %s", (name, opts) => {
   });
 });
 
+test("a restored group is written as any other until its time is over, and leaves as it is then; one that is too large for a file stays frozen", () => {
+  const t = at();
+  const [id, other] = [50, 40].map((d) => order(t, d * DAY)) as [string, string];
+  const a = archive(t);
+  back(t, a, (x) => x === id, NOW + DAY);
+  const [line, note] = [docs(t, "lines")[0]._id, docs(t, "notes")[1]._id];
+  const frozen = { code: "RetainedRowImmutable" };
+  t.patch(id, { n: 7 });
+  t.patch(line, { qty: 9 });
+  t.del(note);
+  const added = t.insert("lines", { org: "a", order: id, qty: 3 });
+  expect(error(() => t.insert("lines", { org: "a", order: other, qty: 3 }))).toMatchObject(frozen);
+  t.clock.now += DAY;
+  for (const write of [() => t.patch(id, { n: 8 }), () => t.del(line), () => t.insert("lines", { org: "a", order: id, qty: 3 })]) expect(error(write)).toMatchObject(frozen);
+  const b = archive(t);
+  expect(inFile(b).map((x) => x.doc)).toMatchObject([{ _id: id, n: 7 }, { _id: line, qty: 9 }, {}, { _id: added }, {}]);
+  const large = order(t, 40 * DAY);
+  t.driver.transaction(() => t.cold.hold(large, t.clock.now + DAY, "size"));
+  expect(error(() => t.patch(large, { n: 1 }))).toMatchObject(frozen);
+});
+
+test("a group that is still in the shard is held by any of its rows, and one held already for longer", () => {
+  const t = at();
+  const id = order(t, 40 * DAY);
+  const young = order(t, 0);
+  const [note] = docs(t, "notes");
+  const hold = (x: string, until: number) => t.driver.transaction(() => t.cold.holdHere(x, until, t.clock.now));
+  const cart = t.insert("carts", { org: "a" });
+  expect([hold(young, NOW + DAY), hold(cart, NOW + DAY), hold("orders_none", NOW + DAY), hold("x", NOW + DAY)]).toEqual([null, null, null, null]);
+  expect(error(() => t.patch(id, { n: 1 }))).toMatchObject({ code: "RetainedRowImmutable" });
+  expect([hold(note._id, NOW + DAY), hold(id, NOW + 2 * DAY)]).toEqual([id, id]);
+  t.clock.now += 1.5 * DAY;
+  t.patch(id, { n: 1 });
+  expect(groupsNow(t)).toEqual([]);
+  t.clock.now += DAY;
+  expect(groupsNow(t).map((g) => g.id)).toEqual([id]);
+});
+
+test("a table that the schema has no more: its files are checked as any other, and do not come back", () => {
+  const t = at();
+  order(t, 40 * DAY);
+  const a = archive(t);
+  const next = at(defineSchema({ shards, tables: { users: defineTable({ org: v.string() }).shard("org", "org") } }) as never, { driver: t.driver }) as T;
+  expect(next.cold.wrong(next.cold.file(a.file.id)!, inFile(a).map((x) => ({ table: x.table, id: x.doc._id })))).toBeUndefined();
+  expect(error(() => back(next, a))).toMatchObject({ code: "ValidationError" });
+  expect(next.cold.file(a.file.id)!.back).toBe(0);
+});
+
+test("a file whose number another one had before begins with nothing of it", () => {
+  const t = at();
+  const file = addFile(t.driver, 1);
+  order(t, 40 * DAY, 0, { scan: file });
+  const a = archive(t);
+  back(t, a, undefined, NOW);
+  t.driver.transaction(() => t.cold.forget([a.file.id]));
+  expect(t.sql(`SELECT * FROM _ember_cold_refs`)).toEqual([]);
+  const b = archive(t);
+  expect([b.file.id, b.file.upto, t.cold.refs(file)]).toEqual([a.file.id, 1, 1]);
+});
+
 test("no trigger hears of a restored row, and one whose place another has does not come back", () => {
   const seen: string[] = [];
   const triggers = defineTriggers({ orders: (_: any, c: any) => void seen.push(c.operation) } as never);
