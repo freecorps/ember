@@ -326,24 +326,25 @@ formats("DDL and storage marker", () => {
     expect(Object.keys(v3.sql(`SELECT * FROM notes LIMIT 1`)[0]!)).not.toContain("_k_by_creation_time");
     expect(v2.sql(`SELECT count(*) AS n FROM notes WHERE _k_by_creation_time IS NULL`)[0]!.n).toBe(0);
   });
+});
 
-  test("bytes: a format 3 row is smaller by the key it no longer stores", () => {
-    const sizes = (compactFormat: 2 | 3) => {
-      const s = shard({ compactFormat });
-      for (let i = 0; i < 20; i++) s.engine.runMutation("m:insert", { docs: Array.from({ length: 100 }, (_, k) => ({ text: `note ${i}-${k}`, n: k })) });
-      s.driver.exec("VACUUM");
-      const pages = Number(s.sql(`PRAGMA page_count`)[0]!.page_count) * Number(s.sql(`PRAGMA page_size`)[0]!.page_size);
-      const key = compactFormat === 2 ? Number(s.sql(`SELECT avg(length(_k_by_creation_time)) AS b FROM notes`)[0]!.b) : 0;
-      return { pages, key };
-    };
-    const v2 = sizes(2);
-    const v3 = sizes(3);
-    // [_creationTime, _id]: 1 + 8 (number) + 1 + 32 ("notes_" + 26) + 1 (string) = 43 bytes.
-    expect(v2.key).toBe(43);
-    expect(v3.pages).toBeLessThan(v2.pages);
-    // About the key and its record header byte per row (2000 rows), give or take page fill.
-    expect((v2.pages - v3.pages) / 2000).toBeGreaterThan(v2.key * 0.6);
-  });
+// Names both of its formats, so once is enough (format 4's sizes: `bun run bench:storage`).
+test("bytes: a format 3 row is smaller by the key it no longer stores", () => {
+  const sizes = (compactFormat: 2 | 3) => {
+    const s = shard({ compactFormat });
+    for (let i = 0; i < 20; i++) s.engine.runMutation("m:insert", { docs: Array.from({ length: 100 }, (_, k) => ({ text: `note ${i}-${k}`, n: k })) });
+    s.driver.exec("VACUUM");
+    const pages = Number(s.sql(`PRAGMA page_count`)[0]!.page_count) * Number(s.sql(`PRAGMA page_size`)[0]!.page_size);
+    const key = compactFormat === 2 ? Number(s.sql(`SELECT avg(length(_k_by_creation_time)) AS b FROM notes`)[0]!.b) : 0;
+    return { pages, key };
+  };
+  const v2 = sizes(2);
+  const v3 = sizes(3);
+  // [_creationTime, _id]: 1 + 8 (number) + 1 + 32 ("notes_" + 26) + 1 (string) = 43 bytes.
+  expect(v2.key).toBe(43);
+  expect(v3.pages).toBeLessThan(v2.pages);
+  // About the key and its record header byte per row (2000 rows), give or take page fill.
+  expect((v2.pages - v3.pages) / 2000).toBeGreaterThan(v2.key * 0.6);
 });
 
 formats("same results, cursors and read sets as format 2", () => {
