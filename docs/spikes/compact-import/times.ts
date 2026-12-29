@@ -10,16 +10,18 @@ const STEP = 2 ** -12;
 type Doc = { id: number; ct: number };
 
 /**
- * Mutations of `size` documents of the table, `gap` ms apart on average. `tied`: the share that starts at the same time as the one
+ * Mutations of `size` documents of the table (`mixed`: each of 1 to `size`), `gap` ms apart on average. `tied`: the share that starts at the same time as the one
  * before (two transactions at once, right after a commit: `CreationTime::for_transaction` then takes the next whole ms for both).
  */
-function documents(size: number, gap: number, tied: number): Doc[] {
+function documents(size: number, gap: number, tied: number, mixed: boolean): Doc[] {
   const r = seededRandom(size);
   const out: Doc[] = [];
-  let [now, start] = [1.767e12, 1.767e12];
+  let [now, start, last] = [1.767e12, 1.767e12, 0];
   while (out.length < N) {
-    if (r() >= tied) start = now = Math.max(now + Math.floor(r() * 2 * gap * 4096) / 4096, out.length ? out.at(-1)!.ct + STEP : 0);
-    for (let i = 0; i < size; i++) out.push({ id: out.length, ct: start + i * STEP });
+    if (r() >= tied) start = now = Math.max(now + Math.floor(r() * 2 * gap * 4096) / 4096, last + STEP);
+    last = Math.max(last, start);
+    const n = mixed ? 1 + Math.floor(r() * size) : size;
+    for (let i = 0; i < n; i++) out.push({ id: out.length, ct: (last = Math.max(last, start + i * STEP), start + i * STEP) });
   }
   // Ids are random: they say nothing of the order of the inserts.
   const ids = shuffled(out.map((_, i) => i));
@@ -43,21 +45,24 @@ function shuffled<T>(xs: T[], r = seededRandom(7)): T[] {
   return xs.map((x) => [r(), x] as const).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
 }
 
-console.log("| documents a mutation, ms between, tied starts | unit | file | moved | farthest, µs | neighbours out of order |\n|---|---|---|---|---|---|");
-for (const [size, gap, tied] of [[1, 50, 0], [5, 50, 0], [100, 50, 0], [1000, 50, 0], [1, 50, 0.01], [5, 50, 0.01], [100, 50, 0.01]] as const) {
-  const docs = documents(size, gap, tied);
+console.log("| documents a mutation, ms between, tied starts | unit | file | moved | moved, its time is its own | farthest, µs | neighbours out of order |\n|---|---|---|---|---|---|---|");
+for (const [size, gap, tied, mixed = false] of [[1, 50, 0], [5, 50, 0], [100, 50, 0], [1000, 50, 0], [1, 50, 0.01], [5, 50, 0.01], [100, 50, 0.01], [100, 50, 0.01, true]] as const) {
+  const docs = documents(size, gap, tied, mixed);
+  const times = new Map<number, number>();
+  for (const d of docs) times.set(d.ct, (times.get(d.ct) ?? 0) + 1);
   for (const [unit, units] of [["1 µs", 1000], ["1/4096 ms", 4096]] as const) {
     for (const [name, file] of [["by time", docs], ["by id", [...docs].sort((a, b) => a.id - b.id)]] as const) {
-      let [moved, far, wrong, prev] = [0, 0, 0, null as Doc | null];
+      let [moved, alone, far, wrong, prev] = [0, 0, 0, 0, null as Doc | null];
       for (const [at, d] of [...place(file, units)].sort((a, b) => a[0] - b[0])) {
         const own = Math.round(d.ct * units);
         if (at !== own) moved++;
+        if (at !== own && times.get(d.ct) === 1) alone++;
         far = Math.max(far, ((at - own) * 1000) / units);
         if (prev && (d.ct < prev.ct || (d.ct === prev.ct && d.id < prev.id))) wrong++;
         prev = d;
       }
       const pct = (n: number) => `${((100 * n) / docs.length).toFixed(1)}%`;
-      console.log(`| ${size}, ${gap}, ${tied * 100}% | ${unit} | ${name} | ${pct(moved)} | ${far.toFixed(1)} | ${pct(wrong)} |`);
+      console.log(`| ${mixed ? "1 to " : ""}${size}, ${gap}, ${tied * 100}% | ${unit} | ${name} | ${pct(moved)} | ${pct(alone)} | ${far.toFixed(1)} | ${pct(wrong)} |`);
     }
   }
 }

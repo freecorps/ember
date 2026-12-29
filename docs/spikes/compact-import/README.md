@@ -32,6 +32,10 @@ Read in the source of `get-convex/convex-backend` at `4a4efc08`, on 2026-12-29. 
 | 5, 1% | 1/4096 ms | time | 1.8% | 2.4 µs | 0 |
 | 100, 1% | 1/4096 ms | id | 1.2% | 48.3 µs | 0.6% |
 | 100, 1% | 1/4096 ms | time | 1.6% | 24.4 µs | 0 |
+| 1 to 100, 1% | 1/4096 ms | id | 1.0% | 45.4 µs | 0.6% |
+| 1 to 100, 1% | 1/4096 ms | time | 1.7% | 23.2 µs | 0 |
+
+In the last row, 0.6% of all documents moved although nothing shares their time: a tie right before pushed them. The neighbours out of order have different times.
 
 How often starts tie in a real deployment is not known: 1% is an assumption.
 
@@ -63,4 +67,4 @@ The same documents, 500 a transaction through `json_each`. Two runs of each; the
 
 In the order of the ids, the 500 documents of a batch go to about 500 pages of the table, and each page is written whole. Pages also stay half full. In the order of the time, both go away. Not measured: a shard of several GB, and tables with the app's own indexes, whose pages are written at random in either layout.
 
-`rows.ts` also writes, finds and reads rowids above 2^53, which the unit of 1/4096 ms reaches in 2039: workerd keeps the even ones exactly, and those are all that a float64 time can give.
+`rows.ts` also writes, finds and reads rowids above 2^53, which the unit of 1/4096 ms reaches in 2039: workerd keeps the even ones exactly, and those are all that a float64 time can give. `node:sqlite` refuses to read them, so the design stops there.
