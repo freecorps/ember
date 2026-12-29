@@ -1,4 +1,4 @@
-// Old rows of one large shard on their way to R2 (`.retain()`, #222, docs/design/cold-tier.md), on Miniflare with SQLite and R2 on disk: what the
+// Old rows of one large shard on their way to R2 (`.retain()`, #222, docs/design/cold-tier.md), on Miniflare: what the
 // shard loses, how long the mover keeps it from answering, and that every document is there after it, in the order it had.
 //
 //   ROWS=1000000 node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings cold-run.ts   (under the heavy lock)
@@ -6,10 +6,11 @@
 // ROWS is a multiple of 5: orders with four lines each, closed evenly over two years, of which 30 days stay. The rows are written while the Worker
 // has no bucket, so none leaves before all of them are there and were counted; then it starts again with one. How long a turn takes is seen from
 // outside, as an app sees it: a query of one row is asked every few ms, at rest and then while rows leave, and the slowest answer is no
-// faster than the longest turn it waited for. Writes evidence/cold.{json,md}.
+// faster than the longest turn it waited for. It also waits for the disk, which confirms each turn's rows before an answer leaves: STATE is a new
+// directory for SQLite and R2, and one in memory (/dev/shm) leaves that out. Writes evidence/cold.{json,md}.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { join } from "node:path";
 import { buildWorker } from "../../packages/cli/src/build.ts";
@@ -57,6 +58,13 @@ export const ping = queryGeneric({ args: {}, handler: (ctx) => ctx.db.query("pin
 
 const root = join(import.meta.dirname, ".tmp", `cold-${process.pid}`);
 mkdirSync(join(root, "ember"), { recursive: true });
+const STATE = process.env.STATE;
+if (STATE) {
+  mkdirSync(join(root, ".ember"));
+  // (Not `recursive`: it is deleted at the end, so it cannot be one that was there.)
+  mkdirSync(STATE);
+  symlinkSync(STATE, join(root, ".ember", "state"));
+}
 writeFileSync(join(root, "ember.json"), JSON.stringify({ project: "bench-cold", compatibilityDate: "2026-10-01", environments: { prod: {} }, resources: { files: true } }));
 writeFileSync(join(root, "ember", "schema.ts"), SCHEMA);
 writeFileSync(join(root, "ember", "t.ts"), FUNCTIONS);
@@ -169,9 +177,12 @@ try {
   if (JSON.stringify(after.hashes) !== JSON.stringify(before.hashes)) throw new Error(`the documents are not those of before: ${JSON.stringify([before.hashes, after.hashes])}`);
   if (after.history.hash !== before.history.hash || after.history.orders !== orders) throw new Error(`the history is not that of before: ${JSON.stringify([before.history, after.history])}`);
 
-  // One page, a year back: from R2, and again.
+  // One page, a year back: from R2, again, and after another start, which has nothing in memory but finds the file in the cache of the data center.
   let cursor: string | null = null;
   for (let left = Math.floor(orders / PAGE / 2); left > 0; left--) cursor = (await call("query", "page", { cursor, size: PAGE })).continueCursor;
+  await stop();
+  stop = async () => {};
+  rmSync(join(root, ".ember", "state", "cache"), { recursive: true });
   await start(true);
   await call("query", "ping", {});
   const gets = [(await stats()).coldGets!];
@@ -185,14 +196,21 @@ try {
   const [ofOrder, linesMs] = await timed(() => call("query", "lines", { order: page.page[0]._id }));
   if (ofOrder.length !== 4) throw new Error("an archived order has not its lines");
   gets.push((await stats()).coldGets!);
+  await start(true);
+  await call("query", "ping", {});
+  const fresh = (await stats()).coldGets!;
+  const [, cachedMs] = await timed(() => call("query", "page", { cursor, size: 50 }));
+  const getsCached = (await stats()).coldGets! - fresh;
+  if (gets[1] === gets[0]) throw new Error("the first page did not read R2, so the next ones say nothing");
   Object.assign(out, {
     before: { size: before.size, page: before.history }, after: { size: after.size, page: after.history }, hashes: after.hashes,
     archived: { files, documents, bytes, share: round(documents / ROWS, 4) }, move: { seconds: round(moveS), cpuUsPerRow: cpu.cpu === null ? null : round((cpu.cpu * 1e6) / documents), rest, moving },
-    page: { getsFirst: gets[1]! - gets[0]!, getsAgain: gets[2]! - gets[1]!, getsLines: gets[3]! - gets[2]!, firstMs: round(first[0]!), againMs: at(again.sort((a, b) => a - b), 0.5), linesMs: round(linesMs) },
+    page: { getsFirst: gets[1]! - gets[0]!, getsAgain: gets[2]! - gets[1]!, getsLines: gets[3]! - gets[2]!, getsCached, cachedMs: round(cachedMs), firstMs: round(first[0]!), againMs: at(again.sort((a, b) => a - b), 0.5), linesMs: round(linesMs) },
   });
 } finally {
   await stop();
   rmSync(root, { recursive: true, force: true });
+  if (STATE) rmSync(STATE, { recursive: true, force: true });
 }
 console.log(JSON.stringify(out, null, 1));
 
@@ -203,12 +221,12 @@ const mb = (x: number) => `${n(x / 1e6, 1)} MB`;
 const { before, after, archived, move, page } = out;
 const md = `# Old rows to R2 (#222): one shard of ${n(ROWS)} rows, \`hot: "${HOT}d"\`
 
-Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted changes)" : ""}, ${new Date().toISOString().slice(0, 10)}; ${cpus()[0]?.model ?? "unknown CPU"}, Miniflare with SQLite and R2 on disk. One run. ${n(ROWS / 5)} orders with four lines each, closed evenly over ${DAYS} days.
+Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted changes)" : ""}, ${new Date().toISOString().slice(0, 10)}; ${cpus()[0]?.model ?? "unknown CPU"}, Miniflare with SQLite and R2 ${STATE?.startsWith("/dev/shm") ? "in memory" : "on disk"}. One run. ${n(ROWS / 5)} orders with four lines each, closed evenly over ${DAYS} days.
 
 | | |
 |---|---:|
 | Rows that left | ${n(archived.documents)} (${n(100 * archived.share, 1)}%), in ${n(archived.files)} files |
-| The shard before / after | ${mb(before.size)} / ${mb(after.size)} (${n(100 * (1 - after.size / before.size), 1)}% less) |
+| The shard before / after | ${mb(before.size)} / ${mb(after.size)} (${n(Math.abs(100 * (1 - after.size / before.size)), 1)}% ${after.size > before.size ? "more" : "less"}) |
 | In R2 | ${mb(archived.bytes)}, ${n(archived.bytes / archived.documents)} bytes a row |
 | The move | ${n(move.seconds)} s, ${move.cpuUsPerRow} µs of workerd's CPU a row |
 | A query of one row meanwhile, p50 / p99 / p99.9 / slowest of ${n(move.moving.asked)} | ${move.moving.p50} / ${move.moving.p99} / ${move.moving.p999} / ${move.moving.max} ms |
@@ -219,6 +237,7 @@ Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted chan
 | Such a page before / after, p99 | ${before.page.p99} / ${after.page.p99} ms |
 | A page of 50 orders of a year ago, just started: reads of R2, time | ${page.getsFirst}, ${page.firstMs} ms |
 | The same page again: reads of R2, time (p50 of 20) | ${page.getsAgain}, ${page.againMs} ms |
+| And once more after another start: reads of R2, time | ${page.getsCached}, ${page.cachedMs} ms |
 | The lines of one of its orders: reads of R2, time | ${page.getsLines}, ${page.linesMs} ms |
 `;
 mkdirSync(join(import.meta.dirname, "evidence"), { recursive: true });
