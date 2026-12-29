@@ -76,8 +76,11 @@ export type ImportLoadSteps = {
 /** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
 export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[]; /** Files that these documents name and that the app deleted (`DeleteInUse`): in no `refs`. */ deleted?: string[] };
 export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[]; /** Copies that have rows here (replica tables, and `.replicated()` tables outside `global:main`): left out too. */ copies?: string[]; /** Its archive of old rows (`.retain()`), whose documents are not among `rows`; absent: the shard has none, or the caller did not ask. */ cold?: ColdMark };
-/** A page of the old rows that are in R2, for an export. `without`: tables that the schema has no more, whose documents are left out. */
-export type ImportColdPage = { docs: ColdLine[]; refs: string[]; deleted?: string[]; without?: string[] };
+/**
+ * A page of the old rows that are in R2, for an export. `without`: tables that the schema has no more, whose documents are left out, and
+ * `withoutFields` the same of fields (only in the archive can a document have one still): no import would take them.
+ */
+export type ImportColdPage = { docs: ColdLine[]; refs: string[]; deleted?: string[]; without?: string[]; withoutFields?: Array<{ table: string; field: string; documents: number }> };
 /**
  * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
  * stored; a document written again unchanged is left out), when there is one. A throw rolls the whole batch back. The
@@ -851,18 +854,25 @@ export class Importer {
   /** Documents of the archive, as `page` gives those of a table. */
   archivePage(lines: readonly ColdLine[]): ImportColdPage {
     this.d.ensureMigrated();
-    const named = new Map<string, ((doc: Record<string, unknown>) => string[]) | null>();
+    const known = new Map<string, { refs: (doc: Record<string, unknown>) => string[]; fields: ReadonlySet<string>; gone: Map<string, number> } | null>();
     const docs: ColdLine[] = [];
     const refs: string[] = [];
-    for (const line of lines) {
-      let of = named.get(line.table);
-      if (of === undefined) named.set(line.table, (of = Object.hasOwn(this.d.manifest.tables, line.table) ? refsOf(tableLayout(line.table, this.appTable(line.table)).document) : null));
-      if (!of) continue;
-      docs.push(line);
-      for (const id of of(line.doc)) refs.push(id);
+    for (const { table, doc } of lines) {
+      let t = known.get(table);
+      if (t === undefined) {
+        const m = Object.hasOwn(this.d.manifest.tables, table) ? this.appTable(table) : null;
+        const fields = m && (m.e2ee ? storedDocument(m.document, m.e2ee) : m.document).fields;
+        known.set(table, (t = m && { refs: refsOf(tableLayout(table, m).document), fields: new Set(["_id", "_creationTime", ...Object.keys(fields!)]), gone: new Map() }));
+      }
+      if (!t) continue;
+      const { fields, gone } = t;
+      const kept = Object.entries(doc).filter(([k]) => fields.has(k) || void gone.set(k, (gone.get(k) ?? 0) + 1));
+      docs.push({ table, doc: kept.length === Object.keys(doc).length ? doc : (Object.fromEntries(kept) as ColdLine["doc"]) });
+      for (const id of t.refs(doc)) refs.push(id);
     }
-    const without = [...named].filter(([, of]) => !of).map(([table]) => table);
-    return { docs, ...this.namedBy(refs), ...(without.length ? { without } : {}) };
+    const without = [...known].filter(([, t]) => !t).map(([table]) => table);
+    const withoutFields = [...known].flatMap(([table, t]) => [...(t?.gone ?? [])].map(([field, documents]) => ({ table, field, documents })));
+    return { docs, ...this.namedBy(refs), ...(without.length ? { without } : {}), ...(withoutFields.length ? { withoutFields } : {}) };
   }
   /** Documents of the archive with the times that they were imported with, as `hash` takes them. */
   asTheyCame(lines: readonly ColdLine[]): ColdLine[] {

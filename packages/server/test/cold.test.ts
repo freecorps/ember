@@ -1,7 +1,7 @@
 // The archive's side in the shard (`src/cold.ts`, #222, docs/design/cold-tier.md §7): which groups go, that a row is on one side at any
 // moment, and what is said of a row that has left. The files are strings here; R2 and the turns are the runtime's (runtime `test/cold.test.ts`).
 import { describe, expect, test } from "vitest";
-import { countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
+import { checkImportDoc, countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
 import { decodeJson } from "@freecorps/ember-values";
 import { COLD_LIMITS, idHash } from "../src/cold.ts";
 import { countMoved } from "../src/fine.ts";
@@ -552,6 +552,12 @@ test("a table that was stored anew since gives a row the place of its time, or t
   while (!t.engine.upgrade.step().done);
   // One of them finds another document at its time.
   const [first] = a.text.split("\n").map((l) => l && readLine(l).doc) as any[];
+  // One came by an import at another time than it has, and one at the time that it gets now.
+  const all = a.text.trimEnd().split("\n").map(readLine);
+  const [line, note] = ["lines", "notes"].map((x) => all.find((l) => l.table === x)!.doc);
+  t.sql(`CREATE TABLE IF NOT EXISTS _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
+  t.sql(`INSERT OR REPLACE INTO _import_moved VALUES ('lines', '${line!._id}', 5, ${line!._creationTime}), ('notes', '${note!._id}', ${Math.round((note!._creationTime as number) * 4096) / 4096}, ${note!._creationTime})`);
+  const came = new Map(t.engine.importer.asTheyCame(all).map((l) => [l.doc._id, l.doc]));
   t.driver.exec(`UPDATE "orders" SET "_rowid" = ?, "_creationTime" = ? WHERE "_id" = ?`, Math.round(first._creationTime * 4096), Math.round(first._creationTime * 4096) / 4096, stay);
   const r = back(t, a);
   expect(r.rows).toBe(9);
@@ -564,6 +570,9 @@ test("a table that was stored anew since gives a row the place of its time, or t
     expect({ ...value, _creationTime: 0 }).toEqual({ ...d, _creationTime: 0 });
   }
   expect([r.moved, moved > 0]).toEqual([moved, true]);
+  // What compares them with a snapshot knows them by the time that they came with.
+  for (const { table, doc } of all) expect(t.engine.importer.asTheyCame([{ table, doc: t.run((db) => db.get(doc._id as never)).value as never }])[0]!.doc).toEqual(came.get(doc._id));
+  expect(came.get(line!._id)!._creationTime).toBe(5);
   expect(t.run((db: any) => ids.map((id) => db.query("lines").withIndex("by_order", (q: any) => q.eq("order", id)).collect().length)).value).toEqual([1, 1, 1]);
   expect(new Set(t.sql(`SELECT "_rowid" AS r FROM "orders"`).map((x) => x.r)).size).toBe(4);
 });
@@ -795,6 +804,21 @@ describe("what an export and `ember import verify` read", () => {
     expect(page).toEqual({ docs: lines(a), refs: [kept], deleted: [gone] });
     const next = at(defineSchema({ shards, tables: { orders: orders({}, true) } }) as never, { driver: t.driver }) as T;
     expect(next.engine.importer.archivePage(lines(a))).toMatchObject({ docs: lines(a).filter((l) => l.table === "orders"), without: ["lines", "notes"] });
+  });
+
+  test("old rows come without a field that the schema has no more, which an import would refuse", () => {
+    const t = at();
+    order(t, 41 * DAY, 1, { text: "a note" });
+    order(t, 40 * DAY, 0);
+    const a = archive(t);
+    const { text: _text, ...less } = ORDER;
+    const next = at(defineSchema({ shards, tables: { ...shop.tables, orders: defineTable(less).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) } }) as never, { driver: t.driver }) as T;
+    const page = next.engine.importer.archivePage(lines(a));
+    expect(page.withoutFields).toEqual([{ table: "orders", field: "text", documents: 1 }]);
+    expect(page.docs).toEqual(lines(a).map(({ table, doc: { text: _t, ...doc } }) => ({ table, doc })));
+    const [first] = page.docs;
+    expect(checkImportDoc("orders", next.engine.manifest.tables.orders!, first!.doc, { tableOfId: () => "orders", documentSize: 1e6 })).toEqual(first!.doc);
+    expect(checkImportDoc("orders", next.engine.manifest.tables.orders!, lines(a)[0]!.doc, { tableOfId: () => "orders", documentSize: 1e6 })).toBe("text: Unexpected field");
   });
 
   test("a document whose time an import moved is compared by the one it came with, also after another import", () => {

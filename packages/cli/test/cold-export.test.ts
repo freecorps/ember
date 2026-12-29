@@ -46,17 +46,21 @@ let mf: Miniflare;
 let target: ImportTarget;
 const lines: string[] = [];
 const log = (l: string) => void lines.push(l);
+/** The app in `dir`, which `project`, `mf` and `target` are then. */
+const start = async (dir: string, schema: string, functions: string, persist: boolean) => {
+  mkdirSync(join(dir, "ember"), { recursive: true });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "cold", compatibilityDate: "2026-10-01", environments: { prod: {} }, resources: { files: true } }));
+  writeFileSync(join(dir, "ember", "schema.ts"), schema);
+  writeFileSync(join(dir, "ember", "t.ts"), functions);
+  writeFileSync(join(dir, "ember", "import.config.ts"), `import { defineImport } from "@freecorps/ember-server";\nexport default defineImport({ route: (_t, doc) => "org:" + doc.org });\n`);
+  project = loadProject(dir);
+  await codegen(project);
+  ({ mf } = await startLocal(project, await buildWorker(project), { persist, vars: { EMBER_ADMIN_TOKEN: "local-admin" } }));
+  target = { url: (await mf.ready).href, adminToken: "local-admin", fetch: ((input: RequestInfo | URL, init?: RequestInit) => mf.dispatchFetch(String(input), init as never)) as unknown as typeof fetch };
+};
 beforeAll(async () => {
   rmSync(root, { recursive: true, force: true });
-  mkdirSync(join(root, "ember"), { recursive: true });
-  writeFileSync(join(root, "ember.json"), JSON.stringify({ project: "cold", compatibilityDate: "2026-10-01", environments: { prod: {} }, resources: { files: true } }));
-  writeFileSync(join(root, "ember", "schema.ts"), SCHEMA);
-  writeFileSync(join(root, "ember", "t.ts"), FUNCTIONS);
-  writeFileSync(join(root, "ember", "import.config.ts"), `import { defineImport } from "@freecorps/ember-server";\nexport default defineImport({ route: (_t, doc) => "org:" + doc.org });\n`);
-  project = loadProject(root);
-  await codegen(project);
-  ({ mf } = await startLocal(project, await buildWorker(project), { persist: false, vars: { EMBER_ADMIN_TOKEN: "local-admin" } }));
-  target = { url: (await mf.ready).href, adminToken: "local-admin", fetch: ((input: RequestInfo | URL, init?: RequestInit) => mf.dispatchFetch(String(input), init as never)) as unknown as typeof fetch };
+  await start(root, SCHEMA, FUNCTIONS, false);
 }, 120_000);
 afterAll(async () => {
   await mf?.dispose();
@@ -172,3 +176,25 @@ describe("a shard whose old rows are in R2", () => {
     expect((await exportEmber({ project, target: { ...target, fetch: without }, shards: ["org:lost"], out, log })).shards).toMatchObject([{ missing: [scan] }]);
   }, 60_000);
 });
+
+it("an export with old rows is imported into an empty app of the same schema, also when one of their fields is not in it any more", async () => {
+  await mf.dispose();
+  const dir = join(root, "again");
+  await start(dir, SCHEMA.replace("status: v.string(),", "status: v.string(), note: v.optional(v.string()),"), FUNCTIONS.replace('status: "open"', 'status: "open", ...(days.length > 1 ? { note: "n" } : {})'), true);
+  const { docs, scan } = await shop("org:again");
+  expect(docs.orders.filter((d) => "note" in d).length).toBe(2);
+  await mf.dispose();
+  await start(dir, SCHEMA, FUNCTIONS, true);
+  const [out, back] = [join(root, "again.zip"), join(root, "back.zip")];
+  const m = await exportEmber({ project, target, shards: ["org:again"], out, log });
+  expect(m.shards).toMatchObject([{ tables: { orders: 4, lines: 12 }, archived: 12, files: 1 }]);
+  expect(lines.join("\n")).toContain("warning: org:again: orders.note left out of 2 old rows: the schema has no such field any more");
+  await mf.dispose();
+  await start(dir, SCHEMA, FUNCTIONS, false);
+  expect(await importEmber({ project, target, zip: out, log })).toMatchObject({ shards: [{ documents: 16, invalid: 0 }] });
+  await exportEmber({ project, target, shards: ["org:again"], out: back, log });
+  const [a, b] = [await inZip(out, "org:again"), await inZip(back, "org:again")];
+  for (const x of ["orders", "lines"]) expect(byId(b[x]!)).toEqual(byId(a[x]!));
+  expect(byId(a.orders!)).toEqual(byId(docs.orders.map(({ note: _n, ...d }: Doc & { note?: string }) => d)));
+  expect(b._storage).toMatchObject([{ id: scan }]);
+}, 90_000);
