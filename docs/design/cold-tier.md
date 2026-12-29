@@ -132,15 +132,16 @@ A row is **old enough** when it has the values of `where` and `by + hot <= now`.
 
 `writeRetained(ctx, () => …)` lets writes through while the row is still in the shard. After that nobody writes it but the operators' commands (§7.6): `patch`, `replace`, `delete` and an insert below it are `RetainedRowImmutable`, an insert with its id is `DocumentExists`, and `get` in a mutation is `ArchivedDocument`. All of them ask `_ember_cold_ids`.
 
-Two kinds of rows never leave: those whose parent is gone, and those of a table that was put `.within()` this one after their parent left. The second kind cannot be written either, as its parent is archived.
+Two kinds of rows never leave: those whose parent is gone, and those of a table that was put `.within()` this one after their parent left. The second kind is refused as the rows of an archived group are, but it is in the shard, so `writeRetained` changes and deletes it. Nothing is inserted below an archived parent, whoever asks.
 
 ### 7.3 What the shard keeps
 
 | Table | A row for each | Holds |
 |---|---|---|
-| `_ember_cold` | file | Its table, `by` and `where` as they were, its key, its state, the first and last value of `by`, its number of rows, `upto`, the `DocSetHash` of the rows up to there, and since when nothing names it |
-| `_ember_cold_ids` | archived document | 53 bits of a hash of its id, and its file. **A line of a file counts only if the row of its id names that file** |
-| `_ember_cold_held` | group that has to stay | Until when, and why: it was restored, or it is too big for a file |
+| `_ember_cold` | file | Its table, `by` and `where` as they were, its key, its state, the shape that its documents had, the first and last value of `by`, its number of rows, `upto`, the `DocSetHash` of the rows up to there, and since when nothing names it |
+| `_ember_cold_ids` | archived document | 53 bits of a hash of its id, and its file. **A line of a file counts only if there is a row with its hash and that file** |
+| `_ember_cold_held` | group that has to stay | Until when, and why. `restored`: it may be written until then. `size`: it does not fit in a file. It is as frozen as before, and is measured again after 30 days |
+| `_ember_cold_shapes` | shape of a group's documents | The document shape of each of its tables, once for all the files that have it |
 | `_ember_cold_refs` | stored file that archived documents name | How often. A recount of files adds it |
 
 A file is `cold/<shard>/<table>/<file>.ndjson.gz`: a line for each document, group after group, as `encodeJson` writes it. Up to 2,000 documents or 8 million characters, and a group is never divided. One that is larger than a file by itself stays in the shard, and `ember cold status` counts it. Files are read by what `_ember_cold` says of them and not by the schema, so a table that loses its `.retain()`, or gets another `by`, keeps its archive.
@@ -153,13 +154,14 @@ A query stays synchronous (D6). It reads files from a cache in memory. When a fi
 - **What does not:** `collect`, `take`, `first`, `unique`, search, aggregates, and pages in another order. They see the shard's rows, as §3 says. Neither does anything in a mutation.
 - **Newest first costs nothing more** until the page reaches the archive: the ranges are compared in memory.
 - **A bound:** a run opens at most 8 files, and 16 million characters of them, but always one. Their sizes are in `_ember_cold`, so it is known before the first fetch. A page that would need more ends early, with a cursor, as at `maximumRowsRead`. Any other read is `ArchiveTooWide`.
-- **A run always gets further:** its files are held, outside the cache, until the query is over, so a fetch never pushes out what the next run needs. Each run needs one more than the run before, or is the last. The queries that wait for files share a budget of 32 million characters; more of them wait in line.
+- **A run always gets further:** its files are held, outside the cache, until the query is over, so a fetch never pushes out what the next run needs. Each run needs one more than the run before, or is the last. A query that waits for files first sets aside all that a run may hold, 16 million characters, of the 32 million that a shard has for this. So two of them fetch at a time, the others wait in line, and none waits for room while it holds some.
 - **`ColdMiss` cannot be caught.** The run is marked as failed when it is thrown, and its answer is thrown away whatever the function does with the error (as `syncValue` does).
 - **A mutation never gets less than there is without being told.** `get` of an archived id throws `ArchivedDocument`, and so does a read by the field of `.within()` whose value is an archived id. A mutation that adds up the lines of an archived order would otherwise store a wrong total.
 - **A subscriber** gets its answer when the file is there. It stays subscribed as any other, and a move changes nothing for it: the same rows come from the other side.
 - **An action** can ask for `{ cold: true }`: then `collect` and the others read both sides too, within a bound of 64 files. They are read one after the other, and only the rows that match are kept, within the bounds of a query's answer.
 - **The cache** is of 16 million characters in the shard. Behind it is the data centre's cache, where the platform has one (not on workers.dev), so another page of the same file reads nothing from R2.
-- **The schema of then.** An archived document is given as it was stored. A change that archived rows may not fit, such as a new required field or a narrower type, is `MigrationRefused` while the table has an archive: the types would promise what a query does not give. Rewriting the files of an archive for a schema is a follow-up.
+- **The schema of then.** An archived document is given as it was stored. A change that archived rows may not fit, such as a new required field or a narrower type, is `MigrationRefused` while the table has an archive: the types would promise what a query does not give. The new schema is compared with the shape of every file (`_ember_cold_shapes`), and not with the schema before: a field may have gone and come back as something else, and so may a table. Rewriting the files of an archive for a schema is a follow-up.
+- **Encrypted rows** (`.e2ee()`) are archived as they are stored. A migration that encrypts a table, or seals it under a new key, does not reach the archive: what left in clear stays in clear in R2, and what left under an old key needs that key. Turn encryption on before `.retain()`, or `restore` first.
 
 ### 7.5 Moving
 
@@ -173,7 +175,7 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 
 **When it runs.** Not at the ms at which a row is old: that would make a file for each row. It wakes when the oldest row that is not held is `linger` older than it has to be (a tenth of `hot`, at most 30 days), and then moves everything that is old. A held group counts from the end of its hold.
 
-**When it waits:** while an import runs; while the shard is not in the catalog; while the index it finds the rows by, or that of a `.within()` in the group, is being built, since it would leave rows behind; during an export of the shard; and with a growing pause after a failure.
+**When it waits:** while an import runs; while the shard is not in the catalog; while the index it finds the rows by, or that of a `.within()` in the group, is being built, since it would leave rows behind; during an export of the shard, but for the file that is open, which it finishes; and with a growing pause after a failure.
 
 **After a crash:** a file that was `writing` is given up, and one that was `moving` is read again and goes on from `upto`.
 
@@ -182,9 +184,9 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 ### 7.6 Operators
 
 - **`ember cold status`** and **`ember cold verify`** (every file against its hash).
-- **`ember cold restore --table --id | --from --to [--for 7d]`** puts groups back. In one transaction for each group, its rows come, its ids go from `_ember_cold_ids`, and it is held. So its lines in the old file count no more, and when it leaves again they do not come twice.
-- **`ember cold erase --table --id`** takes a group out of the archive: it writes the file again without it. The transaction that changes the file's name also removes the ids, lowers the references to stored files, and tells the subscribers who had read the group. The old file stays for 30 days, for a recovery, and `--now` deletes it at once.
-- **`ember export`** includes the archive. The mover waits while an export of the shard runs, and an export that finds an open file waits for it, so no row is missed or given twice.
+- **`ember cold restore --table --id | --from --to [--for 7d]`** puts groups back. In one transaction for each group, its rows come, its ids go from `_ember_cold_ids`, and it is held. So its lines in the old file count no more, and when it leaves again they do not come twice. If another line of that file has the same 53 bits as one of them (1 in 10^12 for a file of 2,000 and a group of 5), taking its row away would hide that line, so the file is written again without the group, as `erase` does.
+- **`ember cold erase --table --id`** takes a group out of the archive: it writes the file again without it. The transaction that changes the file's name also removes the ids, lowers the references to stored files, and tells the subscribers who had read the group. The old file stays for 30 days, for a recovery. `--now` writes the name of the new file over it at once: a shard that recovers to a day before names the old one, reads that, and finds the groups that were not erased.
+- **`ember export`** includes the archive. The mover waits while an export of the shard runs, and an export that finds an open file waits for it, so no row is missed or given twice. What holds the mover is each page of the export, for 10 minutes: one that died holds nothing for longer.
 - **An import** into any table of a group that has an archive is refused: a document could be on both sides, and a line would have an archived order above it.
 
 ### 7.7 Steps

@@ -712,7 +712,7 @@ export function createEngine(options: CreateEngineOptions): Engine {
 const txnOf = (st: MutationState): TxnState => ({
   get: (slot) => {
     alive(st.tx);
-    return st.txn.get(slot);
+    return st.txn.get(slot, (st.appTx ?? st.tx).writesRetained);
   },
 });
 
@@ -2932,10 +2932,18 @@ class EngineImpl implements Engine {
     this.renewApp(st);
     st.txn.flush(
       () => this.triggerCtx(st, "flushCtx"),
-      (slot) => {
-        const { triggerRuns } = (st.appTx ?? st.tx).limits;
+      (slot, retained, flush) => {
+        const tx = st.appTx ?? st.tx;
+        const { triggerRuns } = tx.limits;
         if (++st.runs.n > triggerRuns) {
           throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
+        }
+        const was = tx.writesRetained;
+        tx.writesRetained ||= retained;
+        try {
+          flush();
+        } finally {
+          tx.writesRetained = was;
         }
       },
     );

@@ -2,7 +2,7 @@
 // row that is old enough to leave the shard, nor a row of its group.
 import { describe, expect, test } from "vitest";
 import { compareBytes, encodeKey } from "@freecorps/ember-values";
-import { composeApp, createEngine, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineProjection, defineTriggers, v, writeRetained, type SchemaDefinition } from "../src/index.ts";
+import { composeApp, createEngine, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineProjection, defineTriggers, defineTxnState, v, writeRetained, type SchemaDefinition } from "../src/index.ts";
 import { retainRule } from "../src/retain.ts";
 import { fieldOf } from "../src/layout.ts";
 import { fresh, prng } from "./fixtures.ts";
@@ -233,6 +233,15 @@ describe("a row old enough to leave", () => {
     };
     expect([after(() => 1), after(no)]).toEqual([FROZEN, FROZEN]);
     expect(code(() => t.tx((db) => (writeRetained({ db }, () => Promise.resolve()), null)))).toBe("AsyncHandler");
+    // What it filled is written out after the handler, and what others filled is not let through.
+    const sums = defineTxnState("sums", { create: () => new Set<string>(), flush: (ctx, ids) => ids.forEach((id) => ctx.db.patch(id as never, { n: 7 } as never)) });
+    const s = at(shop, { triggers: defineTriggers({ lines: (ctx: any, change: any) => void ctx.txn.get(sums).add((change.newDoc ?? change.oldDoc).order) }) });
+    const summed = group(s, 30 * DAY);
+    expect(code(() => s.tx((db) => writeRetained({ db }, () => db.patch(summed.line as never, { qty: 3 } as never))))).toBe("written");
+    expect((s.run((db) => db.get(summed.order as never)).value as any).n).toBe(7);
+    const strict = at(shop, { triggers: defineTriggers({ orders: (ctx: any, change: any) => void ctx.txn.get(sums).add(change.id) }) });
+    const open = strict.insert("orders", { org: "a", status: "open" });
+    expect(code(() => strict.patch(open, closed(30 * DAY)))).toBe(FROZEN);
     // A `ctx.db` of the app's own, without it: the rule holds.
     expect(code(() => t.tx((db) => writeRetained({ db: {} }, () => db.patch(g.order as never, { n: 3 } as never))))).toBe(FROZEN);
   });

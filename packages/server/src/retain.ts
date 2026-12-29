@@ -103,7 +103,7 @@ export const WRITE_RETAINED = Symbol.for("ember.writeRetained");
  *
  * It does not reach the rows that have left: whether a row still can be changed then depends on when the archive took it.
  */
-export function writeRetained<T>(ctx: { db: object }, write: () => T): T {
+export function writeRetained<T>(ctx: { db: unknown }, write: () => T): T {
   const run = (ctx.db as { [WRITE_RETAINED]?: (f: () => T) => T })[WRITE_RETAINED];
   // Without it (a `ctx.db` that the app wrapped in one of its own), the rule holds and the refusal says so.
   return run ? run(write) : write();

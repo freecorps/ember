@@ -81,6 +81,8 @@ type Entry = {
   stale: boolean;
   /** Its flush has run, or is running: it is there still because its slot has `keep`. */
   flushed: boolean;
+  /** It was used inside `writeRetained` (retain.ts), so its flush writes as if it were: it ends what began there. */
+  retained: boolean;
 };
 
 /** What the calls of one mutation share: a savepoint of any of them may undo what triggers filled for another. */
@@ -124,7 +126,8 @@ export class TxnFrame {
     return new TxnFrame(this.names, this.clock);
   }
 
-  get<S>(slot: TxnStateSlot<S>): S {
+  /** `retained`: asked for inside `writeRetained`. */
+  get<S>(slot: TxnStateSlot<S>, retained = false): S {
     const def = defOf(slot);
     if (!this.open) {
       throw new EmberError("TxnStateFlushed", `ctx.txn.get(${slot.name}): the mutation this ctx belongs to has ended and flushed its state`, { slot: slot.name });
@@ -142,12 +145,13 @@ export class TxnFrame {
       }
       const known = this.names.get(slot.name);
       if (known && known !== slot) throw new EmberError("InvalidTxnState", `Two transaction states are named ${JSON.stringify(slot.name)}: give each its own name`);
-      e = { value: created(slot), touched: 0, stale: false, flushed: false };
+      e = { value: created(slot), touched: 0, stale: false, flushed: false, retained };
       this.names.set(slot.name, slot);
       (this.slots ??= new Map()).set(slot, e);
       (this.clock.used ??= new Set()).add(this);
     }
     e.touched = ++this.clock.gets;
+    e.retained ||= retained;
     return e.value as S;
   }
 
@@ -158,20 +162,19 @@ export class TxnFrame {
     for (const frame of used) for (const e of frame.slots?.values() ?? []) if (e.touched > mark) e.stale = true;
   }
 
-  /** Flushes every used slot. `run`: counts the run against the mutation's limit. */
-  flush(ctx: () => unknown, run: (slot: string) => void): void {
+  /** Flushes every used slot. `run`: counts the run against the mutation's limit, and runs `flush` with what `retained` allows it. */
+  flush(ctx: () => unknown, run: (slot: string, retained: boolean, flush: () => void) => void): void {
     const slots = this.slots;
     if (!slots) return;
     try {
       for (let slot = next(slots); slot; slot = next(slots)) {
         const e = slots.get(slot)!;
         if (e.stale) throw rolledBack(slot);
-        run(slot.name);
         this.flushing = slot;
         // Out first: a `get` during its own flush starts a new round, with a new value. (With `keep`: the same value, and no new round.)
         if (slot[TXN_STATE].keep) e.flushed = true;
         else slots.delete(slot);
-        refuseAsync(slot[TXN_STATE].flush!(ctx(), e.value as never), `flush of the transaction state ${slot.name}`);
+        run(slot.name, e.retained, () => refuseAsync(slot![TXN_STATE].flush!(ctx(), e.value as never), `flush of the transaction state ${slot!.name}`));
       }
       // One that was kept has no turn left in which a part that rolled back since would be noticed. And it ends here: a replica's delivery
       // goes on after a flush, and what its next rows fill has a flush of its own.
