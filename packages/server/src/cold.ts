@@ -259,8 +259,8 @@ export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Archiv
   if (!mayComeBack(driver)) return [];
   const out = new Map<string, ArchiveRefusal>();
   const refuse = (table: string, field: string | undefined, reason: string, e2ee?: ArchiveRefusal["e2ee"]) =>
-    // (One that a flag relaxes does not stand for one that none does.)
-    out.set(`${table}.${field ?? ""}.${e2ee ?? ""}`, { archive: true, table, ...(field === undefined ? {} : { field }), ...(e2ee ? { e2ee } : {}), reason });
+    // (One of encrypted documents for each thing it says, of any file: an operator may have allowed one and not the other.)
+    out.set(`${table}.${field ?? ""}.${e2ee ? `${e2ee}.${reason}` : ""}`, { archive: true, table, ...(field === undefined ? {} : { field }), ...(e2ee ? { e2ee } : {}), reason });
   const until = "as long as the archive of .retain() has documents of this table";
   for (const r of driver.exec(`SELECT DISTINCT s.id AS id, s.shape AS shape ${NAMED_SHAPES}`).rows) {
     const namesFiles = () => driver.exec(`SELECT 1 AS x FROM ${COLD_REFS} AS r JOIN ${COLD_FILES} AS f ON f.id = r.file WHERE f.shape = ? AND f.state != 'gone' LIMIT 1`, Number(r.id)).rows.length > 0;
@@ -300,8 +300,7 @@ function sealedRefusals(was: Sealed, now: Sealed, from: ObjectShape, to: ObjectS
   for (const field of Object.keys(was.fields))
     if (!Object.hasOwn(now.fields, field) && Object.hasOwn(to.fields, field)) refuse(field, `encrypted documents of the archive have ${field} sealed in _e2ee: it has to stay an encrypted field`, "downgrade");
   if (encodeJsonStable(was.scope) !== encodeJsonStable(now.scope)) refuse("_e2ee", "encrypted documents of the archive are sealed under the scope of before: .e2ee({ scope }) cannot change", "scope");
-  const gone = was.wkms.filter((w) => !now.wkms.includes(w));
-  if (gone.length) refuse("_e2ee", `encrypted documents of the archive may be sealed with ${gone.join(", ")}: .e2ee({ wkms }) has to list it`, "wkm");
+  for (const w of was.wkms) if (!now.wkms.includes(w)) refuse("_e2ee", `encrypted documents of the archive may be sealed with ${w}: .e2ee({ wkms }) has to list it`, "wkm");
   if (was.mode === "required" && now.mode === "optional") refuse("_e2ee", `the archive has encrypted documents: .e2ee({ mode }) has to stay "required"`, "downgrade");
   if (was.files && !now.files && namesFiles()) refuse("_e2ee", "documents of the archive name files, which encrypted ones do in _e2ee: a file field has to stay", "files");
   for (const [field, f] of Object.entries(now.fields)) {

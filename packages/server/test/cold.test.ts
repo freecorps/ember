@@ -918,6 +918,30 @@ describe("a schema that archived documents may not fit", () => {
     }
   });
 
+  test("encrypted documents: what was allowed for one file does not hide what another refuses", () => {
+    const [A, B, C] = ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"];
+    const t = at(schemaOf(table("optional", { wkms: [A, B, C] }, {}, true))) as T;
+    const old = (x: T) => {
+      const id = x.insert("orders", { org: "a", status: "open" });
+      x.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+      archive(x);
+    };
+    const allowed = (wkms: unknown[]) => {
+      const schema = schemaOf(table("optional", { wkms }, {}, true)) as any;
+      return at(schema, { driver: t.driver, e2eeAllow: { downgrade: true, version: schema.manifest.version } }) as T;
+    };
+    const says = (wkms: unknown[]) => refused(t, { orders: table("optional", { wkms }) });
+    old(t);
+    old(allowed([A, B]));
+    allowed([A, C]);
+    // Of the first file, C was never given up together with B.
+    expect(says([A])).toEqual(["orders._e2ee"]);
+    allowed([A]);
+    expect(says([A])).toEqual([]);
+    // Fewer documents that nobody can open: nothing to allow.
+    expect(says([A, B])).toEqual([]);
+  });
+
   test("encrypted documents: a downgrade that the operator allowed is not asked for again", () => {
     const one = { wkms: ["scope-aes-gcm"] };
     for (const [from, to, further] of [
