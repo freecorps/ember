@@ -29,7 +29,7 @@ A compact row has one `_rowid` for each step of time, and today a step is 1 µs.
 - **Order.** A list by `_creationTime` would show the messages of one mutation shuffled.
 - **Times stored elsewhere.** An app that keeps "read up to `message._creationTime`" in another document would find the message a few µs later than that, and show it as unread.
 
-In 1/4096 ms neither happens. `_creationTime × 4096` is a whole number for every float64 from 2004 to 2039, and the product and its inverse are exact, with no rounding. The simulation moves no document unless two have the same time.
+In 1/4096 ms neither happens. `_creationTime × 4096` is a whole number for every float64 from 2004 to 2039, and the product and its inverse are exact, with no rounding. Where no two transactions start at the same time, the simulation moves no document at all. With 1% of such starts, 1.0% to 1.8% move, by at most 48 µs (§4).
 
 **Native inserts** keep ids in µs. A new document takes a µs `m`, its row is at `rowidOf(m / 1000)`, and its `_creationTime` is that of the row: `m / 1000`, as today. The id still says where the row is, with one multiplication more.
 

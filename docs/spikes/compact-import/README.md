@@ -35,7 +35,7 @@ Read in the source of `get-convex/convex-backend` at `4a4efc08`, on 2026-12-29. 
 | 1 to 100, 1% | 1/4096 ms | id | 1.0% | 45.4 µs | 0.6% |
 | 1 to 100, 1% | 1/4096 ms | time | 1.7% | 23.2 µs | 0 |
 
-In the last row, 0.6% of all documents moved although nothing shares their time: a tie right before pushed them. The neighbours out of order have different times.
+Of the 1.7% that moved in the last row, about a third (0.6% of all documents) share their time with no other document: a tie right before pushed them. The neighbours out of order in the files by id have different times.
 
 How often starts tie in a real deployment is not known: 1% is an assumption.
 
