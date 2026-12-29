@@ -108,7 +108,8 @@ it("a mutation writes as many rows while its table is copied as before, and a po
     for (let i = 0; i < 13; i++) run(old, insert(20));
     const e = open();
     e.upgrade.queue(["t"]);
-    e.upgrade.step({ limit: 5 });
+    // (Begun, and every row copied: a trigger writes nothing for one that is not.)
+    for (const phase of ["queued", "copy"]) expect(e.upgrade.step({ limit: 1000 })).toMatchObject({ phase, done: false });
     // Also for an object that starts in the middle.
     for (const x of [e, open()]) {
       run(x, insert(20));
