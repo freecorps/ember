@@ -4,23 +4,29 @@
 //   ROWS=1000000 node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings cold-run.ts   (under the heavy lock)
 //
 // ROWS is a multiple of 5: orders with four lines each, closed evenly over two years, of which 30 days stay. The rows are written while the Worker
-// has no bucket, so none leaves before all of them are there and were counted; then it starts again with one. How long a turn of the mover is comes
-// from V8's profiler inside workerd, whose clocks stand still in a turn. What an app sees is asked from outside: a query of one row every few ms,
-// at rest and then while rows leave, which waits for the turns before it and for the disk, since each turn's rows are confirmed before an answer
-// leaves. STATE is a new directory for SQLite and R2; one in memory (/dev/shm) leaves the disk out. Writes evidence/cold.{json,md}.
+// has no bucket, so none leaves before all of them are there and were counted; then it starts again with one.
+//
+// No clock of workerd moves inside a turn, so how long one is cannot be read there. But the mover gives the shard back by a timer after each piece of
+// work, and a timer starts a turn: the time from one timer to the next holds every turn of the mover between them whole, and whatever else ran or was
+// waited for. So the longest such time is an upper bound for the longest turn (but for what the mover does before its first timer and after its last).
+//
+// What an app sees is asked from outside: a query of one row every few ms, at rest and then while rows leave, which waits for the turns before it and
+// for the disk, since each turn's rows are confirmed before an answer leaves. No client is subscribed. STATE is a new directory for SQLite and R2;
+// one in memory (/dev/shm) leaves the disk out. Writes evidence/cold.{json,md}, or cold-disk.{json,md} without STATE.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { EmberClient, unsafeRef, watchPaginatedQuery } from "@freecorps/ember-client";
 import { buildWorker } from "../../packages/cli/src/build.ts";
 import { codegen } from "../../packages/cli/src/codegen/index.ts";
 import { loadProject, type Project } from "../../packages/cli/src/config.ts";
 import { AdminClient, hashTables } from "../../packages/cli/src/import-convex.ts";
-import { miniflareOptions, startLocal } from "../../packages/cli/src/local.ts";
+import { startLocal } from "../../packages/cli/src/local.ts";
 import { cpuMeter, workerdPids } from "./cpu.ts";
 import { requireHeavyLock } from "./lock.ts";
-import { longestTurns, profiler } from "./turns.ts";
 
 const ROWS = Number(process.env.ROWS || 1_000_000);
 if (!Number.isSafeInteger(ROWS) || ROWS < 5 || ROWS % 5) throw new Error("ROWS must be a multiple of 5");
@@ -51,10 +57,26 @@ export const seed = mutationGeneric({ args: { from: v.number(), count: v.number(
     ctx.db.patch(order, { status: "closed", closedAt: end - Math.floor(((of - n) / of) * ${DAYS * DAY}) });
   }
 } });
-export const page = queryGeneric({ args: { cursor: v.union(v.string(), v.null()), size: v.number() }, handler: (ctx, { cursor, size }) => ctx.db.query("orders").withIndex("by_status_closed", (q) => q.eq("status", "closed")).order("desc").paginate({ cursor, numItems: size }) });
+const history = (ctx, o) => ctx.db.query("orders").withIndex("by_status_closed", (q) => q.eq("status", "closed")).order("desc").paginate(o);
+export const page = queryGeneric({ args: { cursor: v.union(v.string(), v.null()), size: v.number() }, handler: (ctx, { cursor, size }) => history(ctx, { cursor, numItems: size }) });
+export const list = queryGeneric({ args: { paginationOpts: v.any() }, handler: (ctx, { paginationOpts }) => history(ctx, paginationOpts) });
 export const lines = queryGeneric({ args: { order: v.id("orders") }, handler: (ctx, { order }) => ctx.db.query("lines").withIndex("by_order", (q) => q.eq("order", order)).collect() });
 export const wake = mutationGeneric({ args: {}, handler: (ctx) => void ctx.db.insert("pings", { org: "acme" }) });
 export const ping = queryGeneric({ args: {}, handler: (ctx) => ctx.db.query("pings").first() });
+
+/** When each timer of 0 ms began its turn. */
+let began = [];
+const timer = globalThis.setTimeout;
+globalThis.setTimeout = (f, ms, ...a) => timer(ms === 0 ? () => (began.push(Date.now()), f(...a)) : f, ms, ...a);
+export const timers = queryGeneric({ args: {}, handler: () => began });
+/** A turn as long as that, between two timers. */
+export const burn = mutationGeneric({ args: { times: v.number() }, handler: (_, { times }) => {
+  began = [];
+  setTimeout(() => {
+    for (let i = 0; i < times; i++) globalThis.burnt = Math.sqrt(i + (globalThis.burnt ?? 0));
+    setTimeout(() => {}, 0);
+  }, 0);
+} });
 `;
 
 const root = join(import.meta.dirname, ".tmp", `cold-${process.pid}`);
@@ -76,17 +98,11 @@ await codegen(project);
 const build = await buildWorker(project);
 let base = "";
 let stop = async () => {};
-/** Of the Worker that runs: where its debugger is. */
-let inspector = async (): Promise<URL> => Promise.reject(new Error("not started"));
-const start = async (files: boolean, debug = false) => {
+const start = async (files: boolean) => {
   await stop();
   const { resources: _r, ...config } = project.config;
-  const p: Project = files ? project : { ...project, config };
-  const opts = { vars: { EMBER_ADMIN_TOKEN: "bench" } };
-  const { mf, url } = await startLocal(p, build, opts);
-  if (debug) await mf.setOptions({ ...miniflareOptions(p, build, opts), inspectorPort: 0 } as Parameters<typeof mf.setOptions>[0]);
-  base = (debug ? await mf.ready : url).href;
-  inspector = () => mf.getInspectorURL();
+  const { mf, url } = await startLocal(files ? project : { ...project, config }, build, { vars: { EMBER_ADMIN_TOKEN: "bench" } });
+  base = url.href;
   stop = () => mf.dispose();
 };
 const call = async (kind: "query" | "mutation", fn: string, args: object): Promise<any> => {
@@ -133,7 +149,7 @@ async function history() {
   let [orders, cursor] = [0, null as string | null];
   for (;;) {
     const [p, ms] = await timed(() => call("query", "page", { cursor, size: PAGE }));
-    for (const d of p.page) hash.update(JSON.stringify([d._id, d._creationTime, d.closedAt, d.note]));
+    hashOf(p.page, hash);
     orders += p.page.length;
     took.push(ms);
     if (p.isDone) break;
@@ -141,6 +157,56 @@ async function history() {
   }
   const sorted = [...took].sort((a, b) => a - b);
   return { orders, pages: took.length, hash: hash.digest("hex"), p50: at(sorted, 0.5), p99: at(sorted, 0.99), max: at(sorted, 1) };
+}
+const hashOf = (orders: readonly any[], hash = createHash("sha256")) => {
+  for (const d of orders) hash.update(JSON.stringify([d._id, d._creationTime, d.closedAt, d.note]));
+  return hash;
+};
+/** The same through the client, as `usePaginatedQuery` does it: every page is a live query, and stays one. */
+async function listed() {
+  const client = new EmberClient({ url: base });
+  try {
+    const pages = watchPaginatedQuery<any>(client, unsafeRef("t:list"), {}, { initialNumItems: PAGE, shard: SHARD });
+    return await new Promise<{ orders: number; hash: string }>((ok, no) => {
+      const see = () => {
+        const { status, results, error } = pages.getSnapshot();
+        if (error) no(error);
+        else if (status === "CanLoadMore") pages.loadMore(PAGE);
+        else if (status === "Exhausted") ok({ orders: results.length, hash: hashOf(results).digest("hex") });
+      };
+      pages.subscribe(see);
+      see();
+    });
+  } finally {
+    client.close();
+  }
+}
+/** From each to the next, the shortest first. */
+const between = (times: readonly number[]) => times.slice(1).map((t, i) => t - times[i]!).sort((a, b) => a - b);
+/** That a long turn is seen between two timers: one that keeps a query waiting for over 100 ms. */
+async function checkTimers() {
+  for (let times = 1 << 20; ; times *= 2) {
+    const [, ms] = await timed(async () => (await call("mutation", "burn", { times }), await call("query", "ping", {})));
+    if (ms < 100) continue;
+    const longest = between(await call("query", "timers", {})).at(-1) ?? 0;
+    if (longest < ms / 2) throw new Error(`a turn that kept a query waiting for ${round(ms)} ms is one of ${longest} by the timers`);
+    return { outsideMs: round(ms), timersMs: longest };
+  }
+}
+/** The bytes of each table of the shard's file, with its indexes. While the Worker is stopped. */
+function tableSizes(): Record<string, number> {
+  const dir = join(root, ".ember", "state");
+  const files = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".sqlite"));
+  for (const f of files) {
+    const db = new DatabaseSync(join(dir, f), { readOnly: true });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = '_ember_cold_ids'").get() || !db.prepare("SELECT 1 FROM _ember_cold_ids LIMIT 1").get()) continue;
+      return Object.fromEntries(db.prepare("SELECT coalesce(m.tbl_name, d.name) AS t, sum(d.pgsize) AS n FROM dbstat d LEFT JOIN sqlite_master m ON m.name = d.name GROUP BY 1 HAVING n >= 100000 ORDER BY 2 DESC").all().map((r) => [r.t, r.n])) as Record<string, number>;
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error(`no file of a shard with old rows in ${dir}`);
 }
 /** `archive`: with what is in R2, for which the mover then waits 10 minutes. */
 const hashes = async (archive: boolean) => {
@@ -162,12 +228,16 @@ try {
   const rest = await probe(async () => performance.now() > until);
   console.log(JSON.stringify({ size: before.size, rest, page: before.history }));
 
-  await start(true, true);
-  const profile = await profiler(await inspector());
+  await start(true);
+  const check = await checkTimers();
+  console.log(JSON.stringify(check));
+  /** At least so many rows are old enough by now. */
+  const due = 5 * Array.from({ length: orders }, (_, i) => end - Math.floor(((orders - i) / orders) * DAYS * DAY)).filter((at) => at < Date.now() - HOT * DAY).length;
   const meter = cpuMeter(workerdPids(process.pid));
   from = performance.now();
   // A start alone sets no alarm: each commit does, and no commit has seen the bucket.
   await call("mutation", "wake", {});
+  const woken = Date.now();
   let status: any;
   let said = "";
   const moving = await probe(async () => {
@@ -175,21 +245,26 @@ try {
     if (status.lastError) throw new Error(status.lastError);
     const now = `${Math.floor((10 * (status.tables[0]?.documents ?? 0)) / ROWS) * 10}% of the rows in R2${status.waitsFor === null ? "" : `, waits for ${status.waitsFor}`}`;
     if (now !== said) console.log(`${round((performance.now() - from) / 1000)} s: ${(said = now)}`);
-    return status.next !== null && status.next > Date.now() && status.waitsFor === null && status.tables.length > 0;
+    return (status.tables[0]?.documents ?? 0) >= due && status.waitsFor === null;
   });
   const cpu = meter();
   const moveS = (performance.now() - from) / 1000;
-  const turns = longestTurns(await profile());
+  const began = ((await call("query", "timers", {})) as number[]).filter((t) => t >= woken);
+  const took = between(began);
+  const turns = { check, timers: began.length, p50: at(took, 0.5), p99: at(took, 0.99), p999: at(took, 0.999), max: at(took, 1) };
   const { files, documents, bytes } = status.tables[0];
-  const after = { size: await size(), hashes: await hashes(true), history: await history() };
+  const after = { size: await size(), hashes: await hashes(true), history: await history(), listed: await listed() };
   if (JSON.stringify(after.hashes) !== JSON.stringify(before.hashes)) throw new Error(`the documents are not those of before: ${JSON.stringify([before.hashes, after.hashes])}`);
   if (after.history.hash !== before.history.hash || after.history.orders !== orders) throw new Error(`the history is not that of before: ${JSON.stringify([before.history, after.history])}`);
+
+  if (after.listed.hash !== before.history.hash) throw new Error(`the client's list is not the history of before: ${JSON.stringify([before.history, after.listed])}`);
 
   // One page, a year back: from R2, again, and after another start, which has nothing in memory but finds the file in the cache of the data center.
   let cursor: string | null = null;
   for (let left = Math.floor(orders / PAGE / 2); left > 0; left--) cursor = (await call("query", "page", { cursor, size: PAGE })).continueCursor;
   await stop();
   stop = async () => {};
+  const tables = tableSizes();
   rmSync(join(root, ".ember", "state", "cache"), { recursive: true });
   await start(true);
   await call("query", "ping", {});
@@ -211,7 +286,7 @@ try {
   const getsCached = (await stats()).coldGets! - fresh;
   if (gets[1] === gets[0]) throw new Error("the first page did not read R2, so the next ones say nothing");
   Object.assign(out, {
-    before: { size: before.size, page: before.history }, after: { size: after.size, page: after.history }, hashes: after.hashes,
+    before: { size: before.size, page: before.history }, after: { size: after.size, tables, page: after.history, listed: after.listed }, hashes: after.hashes,
     archived: { files, documents, bytes, share: round(documents / ROWS, 4) }, move: { seconds: round(moveS), cpuUsPerRow: cpu.cpu === null ? null : round((cpu.cpu * 1e6) / documents), turns, rest, moving },
     page: { getsFirst: gets[1]! - gets[0]!, getsAgain: gets[2]! - gets[1]!, getsLines: gets[3]! - gets[2]!, getsCached, cachedMs: round(cachedMs), firstMs: round(first[0]!), againMs: at(again.sort((a, b) => a - b), 0.5), linesMs: round(linesMs) },
   });
@@ -235,13 +310,16 @@ Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted chan
 |---|---:|
 | Rows that left | ${n(archived.documents)} (${n(100 * archived.share, 1)}%), in ${n(archived.files)} files |
 | The shard before / after | ${mb(before.size)} / ${mb(after.size)} (${n(Math.abs(100 * (1 - after.size / before.size)), 1)}% ${after.size > before.size ? "more" : "less"}) |
+| Of it, by table with its indexes | ${Object.entries(after.tables as Record<string, number>).map(([t, b]) => `\`${t}\` ${mb(b)}`).join(", ")} |
 | In R2 | ${mb(archived.bytes)}, ${n(archived.bytes / archived.documents)} bytes a row |
-| The move | ${n(move.seconds)} s, ${move.cpuUsPerRow} µs of workerd's CPU a row |
-${Object.entries(move.turns as ReturnType<typeof longestTurns>).map(([what, t]) => `| Turns that ${what}, p50 / p99 / longest of ${n(t.turns)} | ${t.p50} / ${t.p99} / ${t.max} ms |`).join("\n")}
+| The move | ${n(move.seconds)} s, ${move.cpuUsPerRow} µs of workerd's CPU a row, with that of the queries below |
+| From one timer of the mover to the next, p50 / p99 / p99.9 / longest of ${n(move.turns.timers - 1)}: no turn is longer | ${move.turns.p50} / ${move.turns.p99} / ${move.turns.p999} / ${move.turns.max} ms |
+| (A turn made to keep a query waiting for ${move.turns.check.outsideMs} ms, by the same timers) | ${move.turns.check.timersMs} ms |
 | A query of one row meanwhile, p50 / p99 / p99.9 / slowest of ${n(move.moving.asked)} | ${move.moving.p50} / ${move.moving.p99} / ${move.moving.p999} / ${move.moving.max} ms |
 | The same at rest, of ${n(move.rest.asked)} | ${move.rest.p50} / ${move.rest.p99} / ${move.rest.p999} / ${move.rest.max} ms |
 | \`DocSetHash\` of shard and archive together | as before the move, in both tables |
 | All ${n(after.page.orders)} orders by \`paginate\`, ${PAGE} a page | the same, in the same order |
+| And by the client's \`watchPaginatedQuery\`, which \`usePaginatedQuery\` is made of, every page live | the same, in the same order |
 | Such a page before / after, p50 | ${before.page.p50} / ${after.page.p50} ms |
 | Such a page before / after, p99 | ${before.page.p99} / ${after.page.p99} ms |
 | A page of 50 orders of a year ago, just started: reads of R2, time | ${page.getsFirst}, ${page.firstMs} ms |
@@ -250,5 +328,5 @@ ${Object.entries(move.turns as ReturnType<typeof longestTurns>).map(([what, t]) 
 | The lines of one of its orders: reads of R2, time | ${page.getsLines}, ${page.linesMs} ms |
 `;
 mkdirSync(join(import.meta.dirname, "evidence"), { recursive: true });
-if (!process.env.DRY) for (const [f, text] of [["cold.json", `${JSON.stringify(out, null, 2)}\n`], ["cold.md", md]] as const) writeFileSync(join(import.meta.dirname, "evidence", f), text);
+if (!process.env.DRY) for (const [f, text] of [["json", `${JSON.stringify(out, null, 2)}\n`], ["md", md]] as const) writeFileSync(join(import.meta.dirname, "evidence", `cold${STATE ? "" : "-disk"}.${f}`), text);
 console.log(md);
