@@ -45,5 +45,6 @@ For the files of the codemod and codegen Node loads the sources that a test impo
 ## Operating
 
 - `ember shards upgrade` ([key-format-4.md](../design/key-format-4.md) §6) in `src/shards-upgrade.ts`, over the walk of `src/shard-walk.ts` (`test/shards-upgrade.test.ts`).
+- `ember cold status|verify|restore` ([cold-tier.md](../design/cold-tier.md) §7.6), the archive of old rows, in `src/cold.ts`, over the same walk (`test/cold.test.ts`).
 - `ember shards ls` (the live catalog with the admin token, else a "registry snapshot") in `src/shards-ls.ts` (`test/shards-ls.test.ts`), `ember shards accept` (#493) in `src/shards-accept.ts` (`test/shards-accept.test.ts`).
 - `ember dev --dashboard` in `src/dev-dashboard.ts`, `ember expo` in `src/expo.ts`, `ember sentry` in `src/sentry.ts`.

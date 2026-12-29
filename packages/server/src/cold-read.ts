@@ -110,7 +110,7 @@ type Deps = {
 type Segment = { file: ColdFile; first(lo: Uint8Array, hi: Uint8Array): Uint8Array | undefined };
 
 const tooWide = (): EmberError =>
-  new EmberError("ArchiveTooWide", `The query needs more than ${COLD_READ.files} files of old rows (.retain()), or more than ${COLD_READ.bytes} bytes of them: read less in one query`, { files: COLD_READ.files, bytes: COLD_READ.bytes });
+  new EmberError("ArchiveTooWide", `The query needs more than ${COLD_READ.files} files of old rows (.retain()), or of ${COLD_READ.tied} that have rows where the page starts, or more than ${COLD_READ.bytes} bytes of them: read less in one query`, { files: COLD_READ.files, bytes: COLD_READ.bytes });
 
 /** The first of these values that is `past`, as all after it are. */
 function nth(values: Float64Array, past: (x: number) => boolean): number | undefined {

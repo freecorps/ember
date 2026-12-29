@@ -7,7 +7,7 @@
 //
 // The work runs behind the alarm, in slices with other work between them. All it needs to go on after a kill is in the shard.
 
-import { COLD_LIMITS, coldPrefix, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStore, type RetainRule, type RowChange } from "@freecorps/ember-server";
+import { COLD_LIMITS, DocSetHash, EmberError, coldPrefix, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStatus, type ColdStore, type RetainRule, type RowChange } from "@freecorps/ember-server";
 import { encodeJsonStable } from "@freecorps/ember-values";
 import { Backoff } from "./blobs.ts";
 import { withTimeout } from "./directory-merge.ts";
@@ -38,6 +38,9 @@ export const COLD_MOVER = {
   /** How much older than it has to be the oldest row is when the mover starts: a part of `hot`, up to this. It moves all that is old then. */
   lingerMaxMs: 30 * DAY_MS,
   lingerPart: 0.1,
+  /** What one request of `ember cold verify` reads: so many files, or more than so many bytes of text. */
+  verifyFiles: 16,
+  verifyBytes: 16_000_000,
   /** How long a group that does not fit in a file is left alone. */
   tooBigMs: 30 * DAY_MS,
   /** From when nothing names a file until its object is deleted, and at least as long after a restore. */
@@ -71,6 +74,15 @@ export interface ColdHost {
   background(p: Promise<void>): void;
   readonly stats: { coldRows: number; coldFiles: number };
 }
+
+/** `GET cold`. `next`: when rows are to leave; `waitsFor`, `lastError`: why they do not, as in the shard's status. */
+export type ColdStatusAnswer = ColdStatus & { next: number | null; waitsFor: string | null; lastError: string | null };
+/** A page of `GET cold/verify`. `next`: the file to go on after. */
+export type ColdVerifyAnswer = { files: number; documents: number; bytes: number; wrong: Array<{ file: number; key: string; table: string; problem: string }>; next: number | null };
+/** Which groups: that of a document, or those of a table whose `by` is in `[from, to)`. `after`: the answer's `next` of the request before. */
+export type ColdRestoreRequest = { id?: string; table?: string; from?: number; to?: number; holdMs: number; after?: number };
+/** `moved`: documents that got another `_creationTime`, less than a µs away or so, as their place was taken. `held`: the root of a group that was still in the shard, or there again, and stays until then. */
+export type ColdRestoreAnswer = { groups: number; documents: number; moved: number; next: number | null; held?: string };
 
 /** Rows may not leave now, and why. Not a failure: the mover looks again later. */
 class NotNow extends Error {}
@@ -111,10 +123,30 @@ export async function linesOfFile(body: ArrayBuffer): Promise<string[]> {
   return lines;
 }
 
+/** Groups that go in one transaction, and the next ones. */
+function* slices(groups: readonly ColdGroup[]): Generator<ColdGroup[]> {
+  for (let i = 0; i < groups.length; ) {
+    const from = i;
+    for (let rows = 0, chars = 0; i < groups.length; i++) {
+      rows += groups[i]!.lines.length;
+      for (const l of groups[i]!.lines) chars += l.length;
+      if (i > from && (rows > COLD_MOVER.slice || chars > COLD_MOVER.chars)) break;
+    }
+    yield groups.slice(from, i);
+  }
+}
+/** `docDigest` of each, off the thread. */
+const digestsOf = (docs: ReadonlyArray<Record<string, unknown>>): Promise<Uint8Array[]> =>
+  Promise.all(docs.map(async (d) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encodeJsonStable(d))))));
+
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 
 export class ColdMover {
   private running = false;
+  /** Settles when what runs has ended. */
+  private work: Promise<unknown> = Promise.resolve();
+  /** Operators' commands that wait for the run to end, or are at work. */
+  private commands = 0;
   /** The alarm behind a run. It stays where it is until it has fired. */
   private net: number | null = null;
   private readonly retry = new Backoff(() => COLD_MOVER.retryMs, () => COLD_MOVER.retryMaxMs);
@@ -224,8 +256,7 @@ export class ColdMover {
     if (this.net !== null && this.net <= now) this.net = null;
     if (this.running || !this.nextAt(now).some((at) => at <= now)) return;
     this.running = true;
-    this.host.background(
-      this.run(now)
+    const work = (this.work = this.run(now)
         .then(
           () => {
             this.retry.went();
@@ -244,14 +275,36 @@ export class ColdMover {
           this.net = null;
           this.changed();
           this.host.arm();
-        }),
-    );
+        }));
+    this.host.background(work);
+  }
+
+  /** Runs `f` while no row leaves: a run that goes on stops at its next step, and is taken up again after. */
+  private async alone<T>(f: () => Promise<T>): Promise<T> {
+    this.commands++;
+    try {
+      while (this.running) await this.work;
+      this.running = true;
+      const work = f();
+      this.work = work.catch(() => undefined);
+      try {
+        return await work;
+      } finally {
+        this.running = false;
+      }
+    } finally {
+      this.commands--;
+      this.wait.went();
+      this.waitsFor = this.net = null;
+      this.changed();
+      this.host.arm();
+    }
   }
 
   /** After each wait: what stops the mover may have begun. */
   private check(top?: string): ColdBucket {
     const bucket = this.host.bucket();
-    const why = !bucket || !this.host.runs() ? "the shard stopped" : this.importHold() > Date.now() ? "an import" : top !== undefined && !this.host.store().ready(top) ? "an index that is being built" : this.host.blocked();
+    const why = !bucket || !this.host.runs() ? "the shard stopped" : this.commands ? "an operator's command" : this.importHold() > Date.now() ? "an import" : top !== undefined && !this.host.store().ready(top) ? "an index that is being built" : this.host.blocked();
     if (why !== null) throw new NotNow(why);
     return bucket!;
   }
@@ -317,9 +370,12 @@ export class ColdMover {
   }
 
   /** A file that was left open, from R2. */
-  private async fetch(file: ColdFile): Promise<ColdGroup[]> {
-    const body = await this.get(this.check(file.table), file.key);
-    if (!body) throw new Error(`R2 does not have ${file.key}, whose first ${file.upto} rows have left the shard`);
+  private fetch(file: ColdFile): Promise<ColdGroup[]> {
+    return this.groupsOf(this.check(file.table), file);
+  }
+  private async groupsOf(bucket: ColdBucket, file: ColdFile): Promise<ColdGroup[]> {
+    const body = await this.get(bucket, file.key);
+    if (!body) throw new EmberError("StorageError", `R2 does not have ${file.key}, whose first ${file.upto} rows have left the shard`);
     const lines = await linesOfFile(body);
     const out: ColdGroup[] = [];
     for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) groupsOfLines(lines.slice(i, i + COLD_MOVER.lines), file.table, file.by, out);
@@ -332,15 +388,9 @@ export class ColdMover {
     let i = 0;
     for (let n = 0; n < file.upto; i++) n += groups[i]!.lines.length;
     let ended = false;
-    while (i < groups.length && !ended) {
-      const from = i;
-      for (let rows = 0, chars = 0; i < groups.length; i++) {
-        rows += groups[i]!.lines.length;
-        for (const l of groups[i]!.lines) chars += l.length;
-        if (i > from && (rows > COLD_MOVER.slice || chars > COLD_MOVER.chars)) break;
-      }
-      const slice = groups.slice(from, i);
-      const digests = await Promise.all(slice.flatMap((g) => g.lines).map(async (l) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encodeJsonStable(readLine(l).doc))))));
+    for (const slice of slices(groups.slice(i))) {
+      if (ended) break;
+      const digests = await digestsOf(slice.flatMap((g) => g.lines.map((l) => readLine(l).doc)));
       await breathe();
       this.check(file.table);
       let moved = 0;
@@ -355,6 +405,88 @@ export class ColdMover {
     this.host.transaction(() => store.end(file, Date.now()));
     this.files = undefined;
     if (!file.upto) throw new Error(`no row of ${file.key} could leave: its first group, ${groups[0]?.id}, is not as it was read`);
+  }
+
+  // ---------------------------------------------------------------------------------------------- for operators
+
+  status(): ColdStatusAnswer {
+    const now = Date.now();
+    const next = this.idle ? null : this.moveAt(now);
+    return { ...this.host.store().status(now), next: next === null ? null : Math.max(next, this.importHold(), this.retry.until, this.wait.until), waitsFor: null, lastError: null, ...this.trouble().oldRows };
+  }
+
+  /** The next files after `after`, each read from R2 and compared with what the shard says of it. */
+  async verify(after: number): Promise<ColdVerifyAnswer> {
+    const out: ColdVerifyAnswer = { files: 0, documents: 0, bytes: 0, wrong: [], next: null };
+    const store = this.host.store();
+    for (const { id } of store.readable().filter((f) => f.id > after)) {
+      if (out.files === COLD_MOVER.verifyFiles || out.bytes >= COLD_MOVER.verifyBytes) return out;
+      const f = store.file(id);
+      out.next = id;
+      if (!f) continue;
+      out.files++;
+      out.bytes += f.size;
+      const problem = await this.problem(f);
+      const now = store.file(id);
+      if (now) out.documents += now.upto - now.back;
+      if (problem !== undefined && now) out.wrong.push({ file: id, key: f.key, table: f.table, problem });
+    }
+    out.next = null;
+    return out;
+  }
+  private async problem(f: ColdFile): Promise<string | undefined> {
+    const body = await this.get(this.bucket(), f.key);
+    if (!body) return "R2 does not have it";
+    const lines = await linesOfFile(body).catch(() => null);
+    if (!lines) return "it cannot be unpacked";
+    const ids: Array<{ table: string; id: string }> = [];
+    // (Of the lines that counted when it was asked for: more may since.)
+    const hash = new DocSetHash();
+    for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
+      const some = lines.slice(i, i + COLD_MOVER.lines).map(readLine);
+      ids.push(...some.map(({ table, doc }) => ({ table, id: doc._id })));
+      for (const d of await digestsOf(some.slice(0, Math.max(0, f.upto - i)).map((x) => x.doc))) hash.addDigest(d);
+    }
+    if (hash.sum !== f.sum) return "its documents are not those that left the shard";
+    const now = this.host.store().file(f.id);
+    return now && this.host.store().wrong(now, ids);
+  }
+  private bucket(): ColdBucket {
+    const bucket = this.host.bucket();
+    if (!bucket) throw new EmberError("StorageError", "the shard has no files bucket (resources.files in ember.json)");
+    return bucket;
+  }
+
+  /** Puts groups of one file back into the shard; `next`: there may be more in the files after it. */
+  restore(o: ColdRestoreRequest): Promise<ColdRestoreAnswer> {
+    return this.alone(async () => {
+      const store = this.host.store();
+      const out: ColdRestoreAnswer = { groups: 0, documents: 0, moved: 0, next: null };
+      const { id, from = -Infinity, to = Infinity } = o;
+      const files = (id !== undefined ? store.filesNow(id) : store.readable().filter((f) => f.table === o.table && f.lo! < to && f.hi! >= from)).filter((f) => f.id > (o.after ?? 0));
+      const [file] = files;
+      if (!file) {
+        const held = id === undefined || o.after ? null : this.host.transaction(() => store.holdHere(id, Date.now() + o.holdMs, Date.now()));
+        return held === null ? out : { ...out, held };
+      }
+      const all = await this.groupsOf(this.bucket(), file);
+      const groups = all.filter((g) => (id !== undefined ? g.lines.some((l) => readLine(l).doc._id === id) : g.by >= from && g.by < to));
+      for (const slice of slices(groups)) {
+        // (R2 took its time: the shard may have been stopped since.)
+        const blocked = this.host.runs() ? this.host.blocked() : "the shard stopped";
+        if (blocked !== null) throw new EmberError("Unavailable", `old rows cannot come back now, since ${blocked} goes first: try again`);
+        this.host.commit(() => {
+          const r = store.restore(file, slice, Date.now() + o.holdMs, Date.now());
+          out.groups += r.groups;
+          out.documents += r.rows;
+          out.moved += r.moved;
+          return r.changes;
+        });
+        await breathe();
+      }
+      if (files.length > 1) out.next = file.id;
+      return out;
+    });
   }
 
   private async deleteGone(): Promise<void> {

@@ -92,7 +92,7 @@ import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated
 import { idMicros } from "./ids.ts";
 import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
 import { READ_SHARD, retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
-import { ColdStore, type GroupRow } from "./cold.ts";
+import { ColdStore, type ColdLine, type GroupRow } from "./cold.ts";
 import { ColdRun, withinValue, type ColdReader } from "./cold-read.ts";
 import { checkPlace } from "./shard-key.ts";
 
@@ -820,6 +820,8 @@ const LOSSY_TEXT = /[\u0000]|\p{Cs}/u;
 const storesAsIs = (s: string): boolean => !LOSSY_TEXT.test(s);
 /** The engine's own delete of a row that went to the archive (`takeOut`). */
 const TAKE_OUT = Symbol("ember.takeOut");
+/** And of one that comes back (`putBack`): whether it got another time. */
+const PUT_BACK = Symbol("ember.putBack");
 /** How many children of a deleted parent are read at a time. */
 const CASCADE_BATCH = 100;
 /** What a lossy string (`storesAsIs`) may have read back as: its key was written from what it was before. */
@@ -995,7 +997,10 @@ class EngineImpl implements Engine {
         const row = selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, t.storage, id, t.rowColumnsSql);
         return row && { table, row, doc: t.decode(row) };
       },
+      tableOfId: (id) => this.tableOfId(id),
+      has: (table, id) => this.tables.has(table) && selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, this.table(table).storage, id, "1") !== undefined,
       takeOut: (rows, now) => this.takeOut(rows, now),
+      putBack: (rows, now) => this.putBack(rows, now),
     });
     this.importer = new Importer({
       driver: this.driver,
@@ -1921,6 +1926,7 @@ class EngineImpl implements Engine {
       if (tx.writesRetained) return;
       // (`undefined`: a row above is gone, so nothing says when this one goes.)
       if (!root || !rule.old(root, now)) return;
+      if (typeof root._id === "string" && this.cold.free(root._id, now, tx.exec)) return;
       const what = id === undefined ? `${table}: nothing can be inserted within ${String(root._id)}` : `${id} cannot change`;
       throw new EmberError("RetainedRowImmutable", `${what}: ${root._id === id ? "it" : String(root._id)} is old enough to leave the shard (.retain() of ${rule.table}: ${rule.spec.by})`, { table, id: id ?? null, root: root._id as string });
     };
@@ -2276,6 +2282,30 @@ class EngineImpl implements Engine {
       [TAKE_OUT]: ({ table, row, doc }: GroupRow): void => {
         tx.exec(`DELETE FROM ${q(table)} WHERE "_rowid" = ?`, Number(row._rowid));
         record(table, doc._id, doc, null, Number(row._rowid), undefined, true);
+      },
+      [PUT_BACK]: ({ table, doc: was }: ColdLine): boolean => {
+        const t = this.table(table);
+        const { storage } = t;
+        let doc = was;
+        let at: number | undefined;
+        if (storage.compact) {
+          // Its place is its time's. The table may have been stored anew since, with other places: then the next one that is free, as an import gives.
+          at = rowidOf(storage, was._creationTime);
+          while (tx.exec(`SELECT 1 AS x FROM ${q(table)} WHERE "_rowid" = ?`, at).length) at++;
+          const time = timeOf(storage, at);
+          if (time !== was._creationTime) doc = { ...was, _creationTime: time };
+          if (rowidOfId(storage, was._id) !== at && !storage.legacy) throw new EmberError("DocumentExists", `${was._id} cannot come back: ${table} has no place for it any more`, { table, id: was._id });
+        }
+        const own: Array<[string, SqlValue]> = at === undefined ? [] : [["_rowid", at], ...(rowidOfId(storage, doc._id) === at ? [] : [["_legacy", 1] as [string, SqlValue]])];
+        const values: Array<[string, SqlValue]> = [["_id", doc._id], ["_creationTime", doc._creationTime], ...rowValues(t, doc)];
+        // (Not `insertRow`, whose statement is that of new rows.)
+        const all = [...own, ...values];
+        const first = all.slice(0, CHUNK);
+        const rowid = Number(tx.exec(`INSERT INTO ${q(table)} (${first.map(([c]) => q(c)).join(", ")}) VALUES (${first.map(() => "?").join(", ")}) RETURNING "_rowid"`, ...first.map(([, x]) => x))[0]!._rowid);
+        if (all.length > CHUNK) update(table, rowid, all.slice(CHUNK));
+        if (at !== undefined) this.placed(table, at);
+        record(table, doc._id, null, doc, rowid, undefined, true);
+        return doc !== was;
       },
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
       // scheduled for the document), so it is written once instead of an insert and a patch. What the callback
@@ -2939,6 +2969,13 @@ class EngineImpl implements Engine {
     };
   }
 
+  /** Documents of the archive that are rows again (cold.ts): in every index as by an insert. No trigger runs, and their files have their references already. */
+  private putBack(rows: readonly ColdLine[], now: number): { changes: RowChange[]; moved: number } {
+    const changes = new ChangeMap();
+    const put = this.writer(this.tx(null, uncounted(this.limits)), now, this.random, changes)[PUT_BACK];
+    const moved = rows.filter((r) => put(r)).length;
+    return { changes: this.changesOf({ changes }), moved };
+  }
   /** Rows that go to the archive (cold.ts): gone from every index as by a delete. No trigger runs, and their files keep their references. */
   private takeOut(rows: readonly GroupRow[], now: number): RowChange[] {
     const changes = new ChangeMap();

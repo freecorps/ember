@@ -53,6 +53,7 @@ import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
 import { readDirectoryEnv } from "./directory-registry.ts";
 import { acceptCommand } from "./shards-accept.ts";
 import { upgradeCommand } from "./shards-upgrade.ts";
+import { coldRestore, coldStatus, coldVerify } from "./cold.ts";
 import { formatShardListing, LOSSY_NOTE, shardListing, snapshotLabel, type ShardListing } from "./shards-ls.ts";
 import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
@@ -200,6 +201,13 @@ Commands:
                                           Store the tables of shards that exist in key format 4 (about a third to
                                           two thirds of the bytes), while they serve. --dry-run: what it would save
                                           and write; --stop: end the upgrades that have not switched yet
+  cold status|verify <kind:key> | --kind k | --all [--rate N] [--json]
+       [--env name | --url URL] [--admin-token T] [--force]
+                                          The old rows that .retain() moved to R2: how many, from when, and why
+                                          more do not leave. verify: read every file and compare it with the shard
+  cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json]
+       [--env name | --url URL] [--admin-token T] [--force]
+                                          Put old rows back into their shard, with their group, for so long
   shards directory status [--env name | --url URL] [--json] [--quarantine]
                                           The bucketed shard catalog's layout (the directory root's record, the
                                           legacy catalog's extent; read-only); --quarantine: the names the migration
@@ -1050,6 +1058,43 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           for (const e of p.envs) console.log(`  ${e.env.padEnd(10)} ${e.worker.padEnd(36)} ${e.url ?? "-"}  schema ${e.schemaVersion?.slice(0, 12) ?? "-"}  ${e.lastDeploy ? new Date(e.lastDeploy).toISOString() : ""}`);
         }
       return 0;
+    }
+    case "cold": {
+      const flag = { type: "boolean" } as const;
+      const text = { type: "string" } as const;
+      const { values: v, positionals: at } = parseArgs({ args: rest, allowPositionals: true, options: { env: text, url: text, "admin-token": text, registry: text, json: flag, kind: text, all: flag, rate: text, force: flag, id: text, table: text, from: text, to: text, for: text, yes: flag } });
+      const [sub, shard] = at;
+      const restore = sub === "restore";
+      const own: ReadonlyArray<keyof typeof v> = restore ? ["id", "table", "from", "to", "for", "yes"] : ["kind", "all", "rate"];
+      const usage = "usage: ember cold status|verify <kind:key> | --kind k | --all [--rate N] [--json] [--env name | --url URL] [--force] | ember cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json] [--env name | --url URL] [--force]";
+      const range = [v.table, v.from, v.to];
+      if ((sub !== "status" && sub !== "verify" && !restore) || at.length > 2 || (["id", "table", "from", "to", "for", "yes", "kind", "all", "rate"] as const).some((k) => v[k] !== undefined && !own.includes(k)) || (v.force && !shard) || v.kind === "") throw new Error(usage);
+      if (restore ? !shard || (v.id ? range.some((x) => x !== undefined) : range.some((x) => !x)) : [shard !== undefined, v.kind !== undefined, !!v.all].filter(Boolean).length !== 1) throw new Error(usage);
+      const date = (s: string, what: string) => {
+        const t = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/.test(s) ? Date.parse(s) : NaN;
+        // (2026-02-31 parses, as 3 March.)
+        const day = Date.parse(s.slice(0, 10));
+        if (Number.isNaN(t) || Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== s.slice(0, 10)) throw new Error(`${what}: expected a day (2026-01-31, from 00:00 UTC) or a time with its zone (2026-01-31T12:00Z), got ${JSON.stringify(s)}`);
+        return t;
+      };
+      const which = !restore ? null : v.id ? { id: v.id } : { table: v.table!, from: date(v.from!, "--from"), to: date(v.to!, "--to") };
+      if (which && which.from !== undefined && which.from >= which.to) throw new Error("--from has to be before --to, which is not in the range itself");
+      const holdMs = v.for === undefined ? undefined : parseDuration(v.for, "--for");
+      const rate = shardsPerSecond(v.rate, "--rate");
+      const adminToken = v["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      if (!adminToken) throw new Error("ember cold uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      const project = loadProject();
+      const env = v.env ? resolveEnv(project, v.env).name : undefined;
+      const target = { url: resolveBaseUrl(project, { ...(v.url ? { url: v.url } : {}), ...(env !== undefined ? { env } : {}) }), adminToken, ...(env !== undefined ? { headers: { "x-ember-env": env } } : {}) };
+      // Without --env there is no registry to ask what the catalog may miss: `ember dev`, or a URL.
+      const reg = env !== undefined && !shard ? await D1Registry.open(accountClient(project, undefined, env), registryName(v.registry), { create: false }) : undefined;
+      const o = {
+        target,
+        ...(reg ? environmentShards({ exec: (sql: string, ...p: unknown[]) => reg.exec(sql, ...p), project: project.config.project, env: env!, target }) : { catalog: () => runtimeCatalog(target) }),
+        ...(rate !== undefined ? { rate } : {}), ...(v.force ? { force: true } : {}), ...(v.json ? { json: true } : {}),
+      };
+      if (which) return (await coldRestore({ ...o, shard: shard!, which, ...(holdMs !== undefined ? { holdMs } : {}), ...(v.yes ? { yes: true } : {}) })) ? 0 : 1;
+      return (await (sub === "verify" ? coldVerify : coldStatus)({ ...o, ...(shard ? { shard } : { kind: v.kind ?? null }) })) ? 0 : 1;
     }
     case "shards": {
       // `--kind` belongs to `shards ls` only: no directory command scopes by kind, so it refuses `--kind` rather than
