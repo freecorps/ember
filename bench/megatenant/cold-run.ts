@@ -64,15 +64,19 @@ export const lines = queryGeneric({ args: { order: v.id("orders") }, handler: (c
 export const wake = mutationGeneric({ args: {}, handler: (ctx) => void ctx.db.insert("pings", { org: "acme" }) });
 export const ping = queryGeneric({ args: {}, handler: (ctx) => ctx.db.query("pings").first() });
 
-/** When each timer of 0 ms began its turn. */
+/** When each timer of 0 ms began its turn, and the method and line that waited for it. */
 let began = [];
 const timer = globalThis.setTimeout;
-globalThis.setTimeout = (f, ms, ...a) => timer(ms === 0 ? () => (began.push(Date.now()), f(...a)) : f, ms, ...a);
+globalThis.setTimeout = (f, ms, ...a) => {
+  if (ms !== 0) return timer(f, ms, ...a);
+  const [, method = "", line = "0"] = /\\.(\\w+) \\(.*:(\\d+):\\d+\\)$/m.exec(new Error().stack.split("\\n").filter((l) => /\\.(collect|pull|move) /.test(l))[0] ?? "") ?? [];
+  return timer(() => (began.push([Date.now(), method, Number(line)]), f(...a)), ms, ...a);
+};
 export const timers = queryGeneric({ args: {}, handler: () => began });
 /** A turn as long as that, between two timers. */
 export const burn = mutationGeneric({ args: { times: v.number() }, handler: (_, { times }) => {
-  began = [];
   setTimeout(() => {
+    began = began.slice(-1);
     for (let i = 0; i < times; i++) globalThis.burnt = Math.sqrt(i + (globalThis.burnt ?? 0));
     setTimeout(() => {}, 0);
   }, 0);
@@ -181,16 +185,33 @@ async function listed() {
     client.close();
   }
 }
-/** From each to the next, the shortest first. */
-const between = (times: readonly number[]) => times.slice(1).map((t, i) => t - times[i]!).sort((a, b) => a - b);
+type Began = [at: number, method: string, line: number];
+/** What the mover did before it waited there (`collect`, `zipped` and `move` of packages/runtime/src/cold.ts). */
+function workOf([, method, line]: Began, moves: readonly number[]): string {
+  if (method === "collect") return "read rows";
+  if (method === "pull") return "read the last ones of a file, or pack them";
+  if (method === "move") return line === moves[0] ? "write a file to R2 and compare it, or hash rows" : "take rows out";
+  return "something else";
+}
+/** From each timer to the next, by the work between them. */
+function byWork(began: readonly Began[]) {
+  const moves = [...new Set(began.filter(([, m]) => m === "move").map(([, , line]) => line))].sort((a, b) => a - b);
+  if (moves.length !== 2) throw new Error(`move() waits at ${moves.length} places, and not before and after its commit`);
+  const took: Record<string, number[]> = {};
+  for (const [i, to] of began.slice(1).entries()) (took[workOf(to, moves)] ??= []).push(to[0] - began[i]![0]);
+  return Object.fromEntries(Object.entries(took).map(([work, t]) => {
+    t.sort((a, b) => a - b);
+    return [work, { n: t.length, p50: at(t, 0.5), p99: at(t, 0.99), max: at(t, 1), over50: t.filter((x) => x > 50) }];
+  }));
+}
 /** That a long turn is seen between two timers: one that keeps a query waiting for over 100 ms. */
 async function checkTimers() {
   for (let times = 1 << 20; ; times *= 2) {
     const [, ms] = await timed(async () => (await call("mutation", "burn", { times }), await call("query", "ping", {})));
     if (ms < 100) continue;
-    const longest = between(await call("query", "timers", {})).at(-1) ?? 0;
-    if (longest < ms / 2) throw new Error(`a turn that kept a query waiting for ${round(ms)} ms is one of ${longest} by the timers`);
-    return { outsideMs: round(ms), timersMs: longest };
+    const [[from], [to]] = (await call("query", "timers", {})) as [Began, Began];
+    if (to - from < ms / 2) throw new Error(`a turn that kept a query waiting for ${round(ms)} ms is one of ${to - from} by the timers`);
+    return { outsideMs: round(ms), timersMs: to - from };
   }
 }
 /** The bytes of each table of the shard's file, with its indexes. While the Worker is stopped. */
@@ -249,9 +270,7 @@ try {
   });
   const cpu = meter();
   const moveS = (performance.now() - from) / 1000;
-  const began = ((await call("query", "timers", {})) as number[]).filter((t) => t >= woken);
-  const took = between(began);
-  const turns = { check, timers: began.length, p50: at(took, 0.5), p99: at(took, 0.99), p999: at(took, 0.999), max: at(took, 1) };
+  const turns = { check, work: byWork(((await call("query", "timers", {})) as Began[]).filter(([t]) => t >= woken)) };
   const { files, documents, bytes } = status.tables[0];
   const after = { size: await size(), hashes: await hashes(true), history: await history(), listed: await listed() };
   if (JSON.stringify(after.hashes) !== JSON.stringify(before.hashes)) throw new Error(`the documents are not those of before: ${JSON.stringify([before.hashes, after.hashes])}`);
@@ -313,7 +332,8 @@ Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted chan
 | Of it, by table with its indexes | ${Object.entries(after.tables as Record<string, number>).map(([t, b]) => `\`${t}\` ${mb(b)}`).join(", ")} |
 | In R2 | ${mb(archived.bytes)}, ${n(archived.bytes / archived.documents)} bytes a row |
 | The move | ${n(move.seconds)} s, ${move.cpuUsPerRow} µs of workerd's CPU a row, with that of the queries below |
-| From one timer of the mover to the next, p50 / p99 / p99.9 / longest of ${n(move.turns.timers - 1)}: no turn is longer | ${move.turns.p50} / ${move.turns.p99} / ${move.turns.p999} / ${move.turns.max} ms |
+| The mover's work from one timer to the next, and no turn is longer: | |
+${Object.entries(move.turns.work as ReturnType<typeof byWork>).map(([work, t]) => `| … to ${work}, p50 / p99 / longest of ${n(t.n)} | ${t.p50} / ${t.p99} / ${t.max} ms${t.over50.length ? `; over 50: ${t.over50.join(", ")}` : ""} |`).join("\n")}
 | (A turn made to keep a query waiting for ${move.turns.check.outsideMs} ms, by the same timers) | ${move.turns.check.timersMs} ms |
 | A query of one row meanwhile, p50 / p99 / p99.9 / slowest of ${n(move.moving.asked)} | ${move.moving.p50} / ${move.moving.p99} / ${move.moving.p999} / ${move.moving.max} ms |
 | The same at rest, of ${n(move.rest.asked)} | ${move.rest.p50} / ${move.rest.p99} / ${move.rest.p999} / ${move.rest.max} ms |

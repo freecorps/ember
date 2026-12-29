@@ -106,15 +106,16 @@ Heitor left these to the manager of #251 on 2026-12-28. The recommendations stan
 | | NDJSON, gzip | Parquet, snappy | Parquet, gzip | Iceberg |
 |---|---:|---:|---:|---:|
 | Bytes a document | 165 | 202 | 127 | as its Parquet files, and 6 to 9 more of metadata |
-| Writing 2,000 / reading them, ms | 9.2 / 3.2 | 9.6 / 3.3 | 13.3 / 3.5 | |
+| Writing 2,000 / reading them, ms | 9.2 / 3.2 | 9.6 / 3.3 | 13.3 / 3.5 | 13 to 28 for a commit and a read of it |
 | Objects written for a file of rows | 1 | 1 for each table of the group | the same | 5 |
-| Reads of R2 for a page of 50 rows, of 1 file / of 20 | 1 / 1 | 1 / 1 | 1 / 1 | 5 / 24 |
+| Reads of R2 for a page of 50 rows, of 1 file / of 20 | 1 / 1, by the shard's list | the same | the same | 5 / 24, by its own metadata |
 | Code in the Worker, minified and gzip | 0 | 37 KB | 37 KB | 146 KB |
 
 - **Parquet with gzip is 23% smaller**, at 45% more time to write. In R2 that is $0.0006 a month for a million documents. It is made to read a few columns of many rows, and a page needs every column of a few.
 - **A Parquet file has one schema.** A group has several tables, so it would be several files, and what makes a move safe is that one file has whole groups in order. What a column cannot say would be JSON inside it: a field that may be absent or null, `v.any()`, unions, int64 beside numbers.
 - **Iceberg adds a second truth.** The shard's own list (`_ember_cold`) already says which files count and up to which line, in the transaction that takes the rows out. A catalog would have to be kept the same without one. Without that list a page reads one more object for each commit (icebird 0.10.9 reads every manifest).
-- **SQL over many shards is not what this is for.** An export (§7.6) has the old rows, from which a job can make Parquet or an Iceberg table for such a tool.
+- **SQL over many shards is not what this is for**, and was not measured. An export (§7.6) has the old rows, from which a job can make Parquet or an Iceberg table for such a tool.
+- **Not measured:** the reads of NDJSON and Parquet follow from the shard's list, which names the one file of a page; only those of Iceberg were counted. Its catalog was icebird's own, on a store in memory, and not Basin Catalog, whose service would add its requests to each commit.
 
 ## 7. How it is built (#222)
 
