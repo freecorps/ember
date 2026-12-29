@@ -1,5 +1,5 @@
 // Several machines load one snapshot (docs/design/import-at-scale.md §5): each its own shards, all by the same plan.
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { onlyRun } from "./import-files.ts";
 import { readPlan, shardHash } from "./import-plan.ts";
@@ -54,8 +54,16 @@ function hasSent(dir: string, name: string, state: Partial<ImportState> & { begu
   if (!state.plan) return false;
   const plan = join(dir, `${name}.plan-${state.plan}`);
   const log = join(plan, "log.jsonl");
-  // (Its first line names the plan. The next one is a request.)
-  return !readPlan(plan) || !existsSync(log) || readFileSync(log, "utf8").trimEnd().includes("\n");
+  if (!readPlan(plan) || !existsSync(log)) return true;
+  // (Its first line names the plan. What comes after it is a request. A log may have some millions of them.)
+  const fd = openSync(log, "r");
+  try {
+    const start = Buffer.alloc(4096);
+    const end = start.subarray(0, readSync(fd, start)).indexOf(10);
+    return end < 0 || fstatSync(fd).size > end + 1;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
