@@ -1,6 +1,6 @@
 # Old rows leave the shard: time partitions or an archive (#215)
 
-> **Status:** decided on 2026-12-28 (§6). Not implemented yet: that is #222, after #216, #224 and format 4 (#212, #213).
+> **Status:** decided on 2026-12-28 (§6). #222 implements it in the four steps of §7.7. §7 is how it is built, and where it changes §3 and §4 it says so.
 
 A tenant's shard only grows, and a Durable Object holds 10 GB. Splitting (#225) spreads the rows that are in use. This is about the rows that nobody changes any more: closed orders, paid invoices, last year's events.
 
@@ -102,3 +102,74 @@ Heitor left these to the manager of #251 on 2026-12-28. The recommendations stan
 | **D. Aggregates** | Refused unless `aggregates: "hot"` | Kept over all time: their entries would stay in the shard for ever |
 
 The file format (NDJSON, Parquet or Iceberg) is left to #222, which compares them. NDJSON is the one to start with.
+
+## 7. How it is built (#222)
+
+### 7.1 What changed from §3 and §4
+
+| | Decided before | Now | Why |
+|---|---|---|---|
+| `ctx.db.get(id)` of an archived row, in a query | Throws `ArchivedDocument` | Answers the document. In a mutation it still throws | The page of an old order has to work without a second path in the app. §7.4 says how a synchronous query can |
+| Children of an archived row, read by the field of `.within()` | Not said | Answered in a query | An order without its lines would be a wrong answer, not a missing one |
+| `usePaginatedQuery` | Goes on over a second endpoint of the client | The same subscription goes on. No client changes | Old clients, HTTP and server rendering read the archive too |
+| What wakes the mover | A due binding, with a lease for each row | The first key of the same index range (`dueKeys`), and one record for each segment | A lease writes a row for each archived row, and a batch of a binding is no contiguous range |
+| A segment's ids | 8 bytes each in the segment | A row of `_ember_cold_ids` each | `get` finds one with one read, whatever the number of segments. It costs about 14 bytes and one row written for each document |
+
+### 7.2 The declaration
+
+`.retain({ hot, by, where?, aggregates? })`. `hot` is a time: `"30d"`, `"12h"`, `"2y"` (365 days a year) or milliseconds. The manifest has `retain: { hot, by, where?, index }`, where `index` is a db index whose fields begin with those of `where`, and then `by`. `by` may be `_creationTime`.
+
+Refused by `defineSchema`, each with its own message:
+
+- no such index; `by` that is not a number, may be missing without an index over it, or is encrypted; a value of `where` that its field cannot have;
+- a table `.within()` another (the declaration goes on the top table), and `.replicated()`, replica and projection tables;
+- an aggregate index in the group, without `aggregates: "hot"`;
+- `v.blob()` in the group, and a component's table: **not yet** (follow-up issues).
+
+A row is **old enough** when it has the values of `where` and `by + hot <= now`. A row whose top row is old enough is too. A stored row that is old enough refuses `patch`, `replace` and `delete` with `RetainedRowImmutable`, and an insert below it. Inserting a top row that is old enough already is allowed: it goes with the next move. The importer is not refused, as it is not by `.within()`.
+
+### 7.3 What the shard keeps
+
+| Table | A row for each | Holds |
+|---|---|---|
+| `_ember_cold` | file | Its table, `by` and `where` as they were, its key, its state, the first and last value of `by`, its number of rows, `upto`, and the `DocSetHash` of the rows up to there |
+| `_ember_cold_ids` | archived document | 63 bits of a hash of its id, and its file |
+| `_ember_cold_held` | restored group | Until when it may be written |
+| `_ember_cold_refs` | stored file that archived documents name | How often. A recount of files adds it |
+
+A file is `cold/<shard>/<table>/<file>.ndjson.gz`: a line for each document, group after group, as `encodeJson` writes it. Up to 2,000 documents or 8 MB, and a group is never divided. Files are read by what `_ember_cold` says of them and not by the schema, so a table that loses its `.retain()`, or gets another `by`, keeps its archive.
+
+### 7.4 Reading
+
+A query stays synchronous (D6). It reads files from a cache in memory. When a file it needs is not there, the run ends with `ColdMiss`, the shard fetches the file, and the query **runs again** from the start. A query has no effects, so nobody can tell.
+
+- **What needs a file:** `get` of an archived id; a read by the field of `.within()` whose value is an archived id; and `paginate` over an index that has `by` right after its `eq` fields, where the range that the page covers meets the file's. Its rows are merged with the shard's by index key, so order, filters, cursors and read sets are those of any page.
+- **What does not:** `collect`, `take`, `first`, `unique`, search, aggregates, and pages in another order. They see the shard's rows, as §3 says. Neither does anything in a mutation.
+- **Newest first costs nothing more** until the page reaches the archive: the ranges are compared in memory.
+- **A bound:** a run opens at most 8 files. A page that would need more ends early, with a cursor, as at `maximumRowsRead`. Any other read is `ArchiveTooWide`.
+- **A subscriber** gets its answer when the file is there. It stays subscribed as any other, and a move changes nothing for it: the same rows come from the other side.
+- **An action** can ask for `{ cold: true }`: then `collect` and the others read both sides too, within a bound of 64 files.
+- **The cache** is of 16 MB in the shard. Behind it is the data centre's cache, where the platform has one (not on workers.dev), so another page of the same file reads nothing from R2.
+
+### 7.5 Moving
+
+One file at a time for each shard. Every step is safe to be cut, and to be done twice.
+
+1. **Read** the groups in the order of `by`, 250 rows at a time, with other work between.
+2. **Claim:** a row of `_ember_cold`, `writing`, with the file's name. The name is random, so no two attempts share a file.
+3. **Write** the file, and read it back. It must have the same bytes.
+4. **Delete** 250 rows at a time, whole groups. The transaction reads each group again and compares it with its lines. In the same transaction: the rows go, their ids come, `upto` moves, and subscribers and indexes hear of it as of any commit. Triggers do not run, and references to files stay.
+5. **A group that is not as its lines say** (an operator, a restore, a longer `hot` since) ends the file there. What was moved stays moved.
+
+After a crash: a file that was `writing` is given up, and one that was `moving` is read again and goes on from `upto`. A file that nothing names any more is deleted after 30 days. The mover waits while an import runs, while the shard is not in the catalog, and with a growing pause after a failure.
+
+### 7.6 Operators
+
+`ember cold status`, `ember cold restore --table --id | --from --to [--for 7d]`, `ember cold erase --table --id` (writes the file again without the group), and `ember cold verify` (every file against its hash). `ember export` includes the archive. An import into a shard with an archive of the same table is refused: a document could be on both sides.
+
+### 7.7 Steps
+
+1. The declaration and the rule for writes. ✅
+2. The mover, with a crash at every step, and `get` of an archived id in a mutation.
+3. Reading.
+4. Operators, `export`, erasing a tenant, the comparison of formats and the case of 1 million rows.

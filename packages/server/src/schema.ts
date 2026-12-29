@@ -47,6 +47,7 @@ import type { ComponentManifest } from "./components.ts";
 import { resolveDue, type CheckDueHandlers, type DueFieldOf, type DueHandlerCheck, type DueOptionsArg, type DuePrefixOf, type DueSpec, type PendingDue } from "./due.ts";
 import { checkGlobalIndexes, resolveGlobal, type GlobalIndexSpec, type WithGlobal } from "./global-index.ts";
 import { resolveWithin, SYSTEM_INDEXES, type OnParentDelete, type WithinManifest, type WithinRef } from "./groups.ts";
+import { resolveRetain, type RetainManifest, type RetainOptions, type RetainOptionsOf } from "./retain.ts";
 import { canonicalJson } from "./canonical-json.ts";
 
 export type GenericIndexes = Record<string, string[]>;
@@ -82,6 +83,7 @@ export class TableDefinition<
   /** @internal */ readonly pending: PendingIndex[] = [];
   /** @internal */ shardRef: { name: string; field: string } | undefined;
   /** @internal */ withinRef: WithinRef | undefined;
+  /** @internal */ retainRef: RetainOptions | null | undefined;
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
   /** @internal */ e2eeConfig: unknown;
   /** @internal */ readonly pendingDue: PendingDue[] = [];
@@ -189,6 +191,20 @@ export class TableDefinition<
     const onDelete = options.onDelete;
     if (onDelete !== undefined && onDelete !== "none" && onDelete !== "restrict" && onDelete !== "cascade") throw new Error('.within(): onDelete is "none", "restrict" or "cascade"');
     this.withinRef = { table: parent, field, ...(onDelete ? { onDelete } : {}) };
+    return this;
+  }
+
+  /**
+   * Old rows leave the shard for an archive in R2, `hot` after the time in `by` (docs/design/cold-tier.md): closed orders,
+   * paid invoices. `where` says which rows are finished, and an index over its fields and then `by` finds them. A row goes
+   * with every row `.within()` it, so this goes on the top table of a group.
+   *
+   * From the moment a row is old enough, a mutation cannot change it, delete it or put a row within it
+   * (`RetainedRowImmutable`), whether it has left yet or not.
+   */
+  retain<const O extends RetainOptionsOf<DocFor<string, V>, FieldPathsOf<V> & string>>(options: O): TableDefinition<V, Indexes, Ext> {
+    if (this.retainRef !== undefined) throw new Error(".retain() is set twice on one table");
+    this.retainRef = (options as unknown as RetainOptions | undefined) ?? null;
     return this;
   }
 
@@ -336,7 +352,7 @@ export function defineTable<V extends Validator<Record<string, unknown>, "requir
   union: V & ([NonNullable<V["fieldPaths"]>] extends [never] ? "defineTable: v.object() or a union of v.object()" : unknown),
   options?: { idPrefix?: string },
 ): TableDefinition<V>;
-export function defineTable(fields: unknown, options?: { idPrefix?: string }): TableDefinition<GenericValidator> {
+export function defineTable(fields: unknown, options?: { idPrefix?: string }): unknown {
   const validator = (isValidatorLike(fields) ? fields : v.object(fields as PropertyValidators)) as GenericValidator;
   const kind = validator.shape.kind;
   if (kind === "union") {
@@ -466,6 +482,8 @@ export type TableManifest = {
   shard?: { name: string; field: string };
   /** `.within()` (groups.ts, docs/design/within.md). Absent without it (so those schemas hash as before). */
   within?: WithinManifest;
+  /** `.retain()` (retain.ts, docs/design/cold-tier.md). Absent without it (so those schemas hash as before). */
+  retain?: RetainManifest;
   indexes: IndexSpec[];
   /** A replica table (replica.ts): written only by its source's deliveries, read-only for app code. */
   replica?: { source: string };
@@ -633,6 +651,7 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       if (global.length) tableManifests[name]!.global = global;
     }
     resolveWithin(tableManifests, new Map(Object.entries(tables).flatMap(([name, def]) => (def.withinRef ? [[name, def.withinRef]] : []))));
+    resolveRetain(tableManifests, new Map(Object.entries(tables).flatMap(([name, def]) => (def.retainRef === undefined ? [] : [[name, def.retainRef]]))));
     checkGlobalIndexes(tableManifests);
 
     if (options.privateSql) {

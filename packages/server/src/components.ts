@@ -995,6 +995,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         const indexes = omit.size ? tm.indexes.filter((i) => !omit.has(`${t}.${i.name}`)) : tm.indexes;
         const where = `Component ${key}: table ${t}`;
         if (tm.within && omit.has(`${t}.${tm.within.index}`)) throw new Error(`Component ${key}: omitIndexes names ${t}.${tm.within.index}, which .within() needs`);
+        if (tm.retain) throw new Error(`${where}: .retain() is for the app's tables: a component's do not go to the archive yet`);
         tables[physical] = {
           ...tm,
           idPrefix,

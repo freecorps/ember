@@ -18,6 +18,7 @@ export {
   type DueResult,
   type DueSpec,
 } from "./due.ts";
+export type { RetainManifest, RetainOptions, RetainOptionsOf, RetainTime } from "./retain.ts";
 export {
   GLOBAL_INDEXES_MAX,
   globalIndexId,

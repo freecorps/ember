@@ -104,6 +104,8 @@ export type ErrorCode =
   | "ParentNotFound"
   /** A delete of a row that others are within (`onDelete: "restrict"`) */
   | "ChildrenExist"
+  /** A write to a row that is old enough to leave the shard (`.retain()`), or an insert within one */
+  | "RetainedRowImmutable"
   | "SchemaError"
   | "MigrationRefused"
   | "StorageFormatTooNew"
