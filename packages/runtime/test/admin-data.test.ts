@@ -3,7 +3,7 @@
 // callable by clients.
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
+import { defineApp, defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
 import { ADMIN_MODULE, adminDataFunctions } from "../src/admin-data.ts";
 import { setEmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
@@ -75,7 +75,7 @@ describe("dashboard data endpoints", () => {
     sub.close();
   });
 
-  it("a row in another shard than its key's, or away from its parent, is the caller's mistake; a parent with children is a conflict", async () => {
+  it("a row in another shard than its key's, or away from its parent, is the caller's mistake; a parent with children is a conflict; too many are over a limit", async () => {
     const { crons: _c, triggers: _t, ...base } = config;
     const org = { org: v.string() };
     const tables = {
@@ -85,7 +85,7 @@ describe("dashboard data endpoints", () => {
     };
     const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables });
     // (`createEmberWorker` adds these to an app's own.)
-    setEmberConfig({ ...base, schema, functions: { [ADMIN_MODULE]: adminDataFunctions(() => schema.manifest) } } as never);
+    setEmberConfig({ ...base, app: defineApp({ limits: { documentsRead: 9 } }), schema, functions: { [ADMIN_MODULE]: adminDataFunctions(() => schema.manifest) } } as never);
     try {
       const shard = "org:dash";
       const insert = (table: string, doc: object) => admin("data/insert", { shard, table, doc: { org: "dash", ...doc } });
@@ -102,6 +102,10 @@ describe("dashboard data endpoints", () => {
       const parts = async () => (await admin(`data/list?shard=${shard}&table=parts`)).body.value.page.length;
       expect(await parts()).toBe(3);
       expect([await remove("lines", line), await parts(), await remove("orders", order)]).toEqual([[200, undefined], 0, [200, undefined]]);
+      // Too many children for one transaction: the caller's too, and no failure of the server.
+      const long = (await insert("lines", { order: (await insert("orders", {})).body.value })).body.value;
+      for (let i = 0; i < 9; i++) await insert("parts", { line: long });
+      expect([await remove("lines", long), await parts()]).toEqual([[400, "TooManyDocumentsRead"], 9]);
     } finally {
       setEmberConfig(config);
     }

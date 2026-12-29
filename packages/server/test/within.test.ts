@@ -49,12 +49,16 @@ describe("a declaration", () => {
     ["another kind of shard", schema({ orders: parent().shard("org", "org"), lines: child().shard("team", "org").within("orders", "order") }), /lines has "team" shards while orders has "org" shards/],
     ["a parent without .shard()", schema({ orders: parent(), lines: child().shard("org", "org").within("orders", "order") }), /orders has no \.shard\(\)/],
     ["a replicated parent", schema({ orders: parent().replicated(), lines: child().within("orders", "order") }), /replicated/],
+    ["a replicated child", schema({ orders: parent(), lines: child().replicated().within("orders", "order") }), /replicated/],
     ["an encrypted field", schema({ orders: parent(), lines: child().e2ee({ mode: "optional", scope: "org", fields: ["order"] }).within("orders", "order") }), /encrypted/],
     ["a row within itself", schema({ orders: defineTable({ order: v.id("orders") }).within("orders", "order") }), /cycle: orders -> orders/],
     ["a cycle", schema({ a: defineTable({ p: v.id("b") }).within("b", "p"), b: defineTable({ p: v.id("a") }).within("a", "p") }), /cycle: a -> b -> a/],
     ["two parents", () => child().within("orders", "order").within("orders", "order"), /set twice/],
     ["an unknown onDelete", () => child().within("orders", "order", { onDelete: "setNull" as never }), /onDelete is/],
     ["a name taken by another index", schema({ orders: parent(), lines: child().index("by_order", ["org"]).within("orders", "order") }), /cannot name it by_order: declare one/],
+    ["a name taken but for its case", schema({ orders: parent(), lines: defineTable({ org: v.string(), orderId: v.id("orders") }).index("by_orderid", ["org"]).within("orders", "orderId") }), /cannot name it by_orderId: declare one/],
+    ["the name of the index by id", schema({ orders: parent(), lines: defineTable({ id: v.id("orders") }).within("orders", "id") }), /cannot name it by_id: declare one/],
+    ["the name of the index by time", schema({ orders: parent(), lines: defineTable({ creation_time: v.id("orders") }).within("orders", "creation_time") }), /cannot name it by_creation_time: declare one/],
   ])("%s is refused", (_, build, message) => expect(build).toThrow(message));
 
   test("at most four levels", () => {
@@ -104,6 +108,24 @@ describe("a child", () => {
         }),
       ),
     ).toBe("written");
+    // The parent's own callback runs before its row is there.
+    expect(code(() => t.tx((db) => db.insert("orders", ((id: string) => (db.insert("lines", { org: "a", order: id, qty: 1 } as never), { org: "a", n: 4 })) as never)))).toBe("ParentNotFound");
+  });
+
+  test("costs a read of its parent, but for one written in the same transaction", () => {
+    const t = at(shop());
+    const { order: id } = order(t);
+    const reads = (f: (db: any) => unknown) => (t.tx(f as never) as unknown as { usage: { documentsRead: number } }).usage.documentsRead;
+    const line = (order: string) => ({ org: "a", order, qty: 1 });
+    expect(reads((db) => db.insert("lines", line(id)))).toBe(1);
+    expect(reads((db) => db.insert("lines", line(db.insert("orders", { org: "a", n: 1 }))))).toBe(0);
+  });
+
+  test("has a parent of the right table also without schema validation", () => {
+    const tables = { orders: defineTable({}), carts: defineTable({}), lines: defineTable({ order: v.id("orders") }).within("orders", "order") };
+    const t = fresh({ schema: defineSchema({ tables, schemaValidation: false }) } as never);
+    const insert = (order: (db: any) => unknown) => code(() => t.tx((db: any) => db.insert("lines", { order: order(db) })));
+    expect([insert((db) => db.insert("orders", {})), insert((db) => db.insert("carts", {})), insert(() => 7)]).toEqual(["written", "ParentNotFound", "ParentNotFound"]);
   });
 
   test("keeps its parent", () => {
@@ -166,6 +188,65 @@ describe("deleting a parent", () => {
     expect(r.value).toBe("ChildrenExist");
     expect(["orders", "lines", "notes"].map((x) => count(t, x))).toEqual([1, 3, 4]);
     expect(r.changes.length).toBe(2);
+  });
+
+  /** Two tables within one parent. */
+  const two = (lines: OnDelete, pays: OnDelete) => {
+    const child = (onDelete: OnDelete) => defineTable({ org: v.string(), order: v.id("orders") }).shard("org", "org").within("orders", "order", { onDelete });
+    return defineSchema({ shards, tables: { orders: defineTable({ org: v.string() }).shard("org", "org"), lines: child(lines), pays: child(pays) } });
+  };
+  const left = (t: any) => ["orders", "lines", "pays"].map((x) => count(t, x));
+
+  test.each<[OnDelete, OnDelete, string, number[]]>([
+    ["cascade", "cascade", "written", [0, 0, 0]],
+    ["cascade", "none", "written", [0, 0, 1]],
+    ["none", "cascade", "written", [0, 1, 0]],
+    ["cascade", "restrict", "ChildrenExist", [1, 1, 1]],
+    ["restrict", "cascade", "ChildrenExist", [1, 1, 1]],
+    ["none", "restrict", "ChildrenExist", [1, 1, 1]],
+  ])("two tables within it, %s and %s", (lines, pays, outcome, rows) => {
+    const t = at(two(lines, pays));
+    const id = t.insert("orders", { org: "a" });
+    for (const table of ["lines", "pays"]) t.insert(table, { org: "a", order: id });
+    expect([code(() => t.tx((db) => db.delete(id as never))), left(t)]).toEqual([outcome, rows]);
+  });
+
+  test.each<[OnDelete, OnDelete, string, string, string, number[]]>([
+    ["cascade", "cascade", "pays", "lines", "written", [0, 0, 0]],
+    ["restrict", "cascade", "pays", "lines", "ChildrenExist", [1, 0, 1]],
+    ["cascade", "restrict", "lines", "pays", "ChildrenExist", [1, 1, 0]],
+  ])("two tables within it, %s and %s, when a trigger on %s inserts one in %s", (lines, pays, from, into, outcome, rows) => {
+    const triggers = defineTriggers({
+      [from]: (ctx: any, { operation, oldDoc }: any) => void (operation === "delete" && ctx.db.insert(into, { org: "a", order: oldDoc.order })),
+    } as never);
+    const t = fresh({ schema: two(lines, pays), shardName: () => "org:a", triggers } as never);
+    const id = t.insert("orders", { org: "a" });
+    t.insert(from, { org: "a", order: id });
+    expect([code(() => t.tx((db) => db.delete(id as never))), left(t)]).toEqual([outcome, rows]);
+  });
+
+  test("started by a trigger: the children's triggers run after it, when the parent is gone", () => {
+    const schema = defineSchema({
+      tables: {
+        customers: defineTable({}),
+        orders: defineTable({ customer: v.id("customers") }),
+        lines: defineTable({ order: v.id("orders") }).within("orders", "order", { onDelete: "cascade" }),
+      },
+    });
+    const seen: unknown[] = [];
+    const triggers = defineTriggers({
+      customers: (ctx: any, { operation }: any) => {
+        if (operation === "delete") for (const o of ctx.db.query("orders").collect()) ctx.db.delete(o._id);
+      },
+      lines: (ctx: any, { operation, oldDoc }: any) => void (operation === "delete" && seen.push(ctx.db.get(oldDoc.order))),
+    } as never);
+    const t = fresh({ schema, triggers } as never) as unknown as ReturnType<typeof at>;
+    const customer = t.insert("customers", {});
+    const id = t.insert("orders", { customer });
+    for (let i = 0; i < 2; i++) t.insert("lines", { order: id });
+    t.tx((db) => db.delete(customer as never));
+    expect(seen).toEqual([null, null]);
+    expect(["customers", "orders", "lines"].map((x) => count(t, x))).toEqual([0, 0, 0]);
   });
 
   test("counts against the limits of the transaction", () => {
@@ -266,10 +347,10 @@ describe("the split planner", () => {
         weights.set(root, (weights.get(root) ?? 0) + 1 + Math.floor(random() * 5));
       }
       const parts = 1 + Math.floor(random() * 8);
-      const cuts = planCuts(weights, parts);
+      const cuts = planCuts([...weights].map(([root, w]) => [groupToken(root), w] as const), parts);
       expect(cuts.length).toBeLessThan(parts);
       expect(cuts).toEqual([...new Set(cuts)].sort((a, b) => a - b));
-      const range = (table: string, doc: Record<string, unknown>) => rangeOf(cuts, groupRoot(manifest, table, doc, get));
+      const range = (table: string, doc: Record<string, unknown>) => rangeOf(cuts, groupToken(groupRoot(manifest, table, doc, get)));
       for (const { table, doc } of rows.values()) {
         const parent = rows.get(String(doc.order ?? doc.line));
         if (parent) expect(range(table, doc), `seed ${seed}`).toBe(range(parent.table, parent.doc));
@@ -282,19 +363,42 @@ describe("the split planner", () => {
       }
       for (const ranges of orphans.values()) expect(ranges.size).toBe(1);
       const load = Array.from({ length: cuts.length + 1 }, () => 0);
-      for (const [root, w] of weights) load[rangeOf(cuts, root)]! += w;
+      for (const [root, w] of weights) load[rangeOf(cuts, groupToken(root))]! += w;
       const [total, heaviest] = [load.reduce((a, b) => a + b, 0), Math.max(...weights.values())];
       expect(Math.max(...load), `seed ${seed}`).toBeLessThanOrEqual(total / parts + 2 * heaviest);
       expect(Math.min(...load)).toBeGreaterThan(0);
     }
   });
 
-  test("one group is never cut, however heavy", () => {
-    expect(planCuts([["orders_1", 1e9]], 8)).toEqual([]);
+  test("one token is never cut, however heavy", () => {
+    expect(planCuts([[5, 1e9]], 8)).toEqual([]);
+    expect(planCuts([[5, 5e8], [5, 5e8]], 8)).toEqual([]);
     expect(planCuts([], 8)).toEqual([]);
-    const cuts = planCuts([["orders_1", 1e9], ["orders_2", 1]], 8);
-    expect(cuts).toEqual([Math.max(groupToken("orders_1"), groupToken("orders_2"))]);
-    expect(() => planCuts([["a", 1]], 0)).toThrow(/parts/);
-    expect(() => planCuts([["a", NaN]], 2)).toThrow(/weight/);
+    expect(planCuts([[9, 1], [5, 1e9]], 8)).toEqual([9]);
+    expect(planCuts([[1, 1], [2, 1], [3, 1], [1, 1]], 2)).toEqual([2]);
+    expect(() => planCuts([[1, 1]], 0)).toThrow(/parts/);
+    expect(() => planCuts([[1, NaN]], 2)).toThrow(/weight/);
+  });
+
+  test("many small groups are shared out evenly", () => {
+    for (const parts of [2, 3, 7, 8]) {
+      const cuts = planCuts(Array.from({ length: 1000 }, (_, token) => [token, 1] as const), parts);
+      const load = Array.from({ length: parts }, () => 0);
+      for (let token = 0; token < 1000; token++) load[rangeOf(cuts, token)]!++;
+      expect(Math.max(...load) - Math.min(...load), `${parts} parts: ${load}`).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("a deleted row in the middle gives the rows below another root, so they are found by the token of their insert", () => {
+    const docs = new Map<string, Record<string, unknown>>([["o1", { _id: "o1" }], ["l1", { _id: "l1", order: "o1" }], ["n1", { _id: "n1", line: "l1" }]]);
+    const root = () => groupRoot(manifest, "notes", docs.get("n1")!, (_, id) => docs.get(id));
+    const given = groupToken(root());
+    expect([root(), given]).toEqual(["o1", groupToken("o1")]);
+    docs.delete("l1");
+    expect(root()).toBe("l1");
+    expect(groupToken(root())).not.toBe(given);
+    // A cut between the two would lose a note that is looked for by its root of now.
+    const cuts = [Math.max(given, groupToken(root()))];
+    expect(rangeOf(cuts, groupToken(root()))).not.toBe(rangeOf(cuts, given));
   });
 });

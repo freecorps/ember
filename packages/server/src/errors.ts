@@ -343,6 +343,8 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "MigrationRefused",
   "ReadOnlyTable",
   "DocumentExists",
+  "ParentNotFound",
+  "ChildrenExist",
   "bad_shard",
 ]);
 

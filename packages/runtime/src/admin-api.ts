@@ -503,7 +503,7 @@ const IMPORT_HEAD_CONCURRENCY = 16;
 function statusOf(code: string): number {
   if (code === "NotFound" || code === "FunctionNotFound") return 404;
   if (code === "Forbidden" || code === "ReadOnlyTable") return 403;
-  if (code === "ValidationError" || code === "QueryError" || code === "InvalidCursor" || code === "SchemaError" || code === "DocumentTooLarge" || code === "BlobTooLarge" || code === "BlobRefUnknown" || code === "WrongShard" || code === "ParentNotFound") return 400;
+  if (code === "ValidationError" || code === "QueryError" || code === "InvalidCursor" || code === "SchemaError" || code === "DocumentTooLarge" || code === "BlobTooLarge" || code === "BlobRefUnknown" || code === "WrongShard" || code === "ParentNotFound" || code.startsWith("TooMany")) return 400;
   if (code === "IndexNotReady" || code === "DocumentExists" || code === "ChildrenExist" || code === "E2eeBodyConflict" || REFUSED_CODES.includes(code)) return 409;
   return 500;
 }

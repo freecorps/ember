@@ -11,6 +11,9 @@ export type WithinRef = { table: string; field: string; onDelete?: OnParentDelet
 /** `index`: the db index led by `field`, which finds the children of a parent. `onDelete` is absent for `none`. */
 export type WithinManifest = { table: string; field: string; index: string; onDelete?: Exclude<OnParentDelete, "none"> };
 
+/** The indexes that every table has: no declared one takes their names. */
+export const SYSTEM_INDEXES: ReadonlySet<string> = new Set(["by_id", "by_creation_time"]);
+
 /** How many parents a row may have above it. */
 export const MAX_WITHIN_DEPTH = 4;
 
@@ -50,7 +53,9 @@ export function resolveWithin(tables: Record<string, TableManifest>, refs: Reado
     let index = t.indexes.find((i) => i.kind === "db" && i.sparse !== true && i.fields[0] === w.field)?.name;
     if (index === undefined) {
       index = `by_${w.field}`;
-      if (index.includes("__") || index.length > 64 || t.indexes.some((i) => i.name === index)) {
+      // (SQLite has one name for `by_orderid` and `by_orderId`.)
+      const taken = index.toLowerCase();
+      if (index.includes("__") || index.length > 64 || SYSTEM_INDEXES.has(taken) || t.indexes.some((i) => i.name.toLowerCase() === taken)) {
         throw new Error(`Table ${name}: .within(${JSON.stringify(w.table)}, ${JSON.stringify(w.field)}) needs an index led by ${w.field}, and cannot name it ${index}: declare one`);
       }
       t.indexes.push({ kind: "db", name: index, fields: [w.field] });
@@ -72,8 +77,9 @@ export function childrenOf(m: Pick<SchemaManifest, "tables">): Map<string, Array
 }
 
 /**
- * The `_id` of the root of `doc`'s group: its own, or that of the topmost row it is within. `get` reads a row by id. A
- * row whose parent is gone belongs with the others that name the same parent, so the missing id is the root.
+ * The `_id` of the root of `doc`'s group as the rows are now: its own, or that of the topmost row it is within. `get`
+ * reads a row by id. A row whose parent is gone belongs with the others that name the same parent, so the missing id is
+ * the root: deleting a row in the middle (`onDelete: "none"`) gives the rows below it another root.
  */
 export function groupRoot(m: Pick<SchemaManifest, "tables">, table: string, doc: Record<string, unknown>, get: (table: string, id: string) => Record<string, unknown> | null | undefined): string {
   for (let at: Record<string, unknown> | null | undefined = doc, name = table; ; ) {
@@ -86,21 +92,23 @@ export function groupRoot(m: Pick<SchemaManifest, "tables">, table: string, doc:
   }
 }
 
-/** Where a group is among the ranges of a shard: 0 to 65,535, the same for every row of the group. */
+/**
+ * Where a group is among the ranges of a shard: 0 to 65,535. A row is given its parent's when it is inserted, and is found
+ * by that one: working it out again from `groupRoot` may give another (docs/design/within.md §3).
+ */
 export const groupToken = (root: string): number => stableHash(root) >>> 16;
 
 /**
- * Where to cut a shard into at most `parts` ranges of about the same weight (bytes, rows). `groups`: the weight of each
- * group, by its root. Answers the first token of every range but the first, ascending. A cut is between two tokens, and a
- * group has one token, so no cut separates a group. Fewer ranges come out when a single token weighs more than a part.
+ * Where to cut a shard into at most `parts` ranges of about the same weight. `weights`: what rows weigh (bytes, or 1 each),
+ * by their token, which may come up again. Answers the first token of every range but the first, ascending. A cut is
+ * between two tokens, so rows with one token stay together. Fewer ranges come out when a token weighs more than a part.
  */
-export function planCuts(groups: Iterable<readonly [root: string, weight: number]>, parts: number): number[] {
+export function planCuts(weights: Iterable<readonly [token: number, weight: number]>, parts: number): number[] {
   if (!Number.isInteger(parts) || parts < 1) throw new Error("planCuts: parts is a whole number of ranges, at least 1");
   const byToken = new Map<number, number>();
   let left = 0;
-  for (const [root, weight] of groups) {
-    if (!(weight >= 0 && weight < Infinity)) throw new Error(`planCuts: the weight of ${root} is not a finite number >= 0`);
-    const token = groupToken(root);
+  for (const [token, weight] of weights) {
+    if (!(weight >= 0 && weight < Infinity)) throw new Error(`planCuts: the weight of ${token} is not a finite number >= 0`);
     byToken.set(token, (byToken.get(token) ?? 0) + weight);
     left += weight;
   }
@@ -119,9 +127,8 @@ export function planCuts(groups: Iterable<readonly [root: string, weight: number
   return cuts;
 }
 
-/** The range (0 to `cuts.length`) that holds the group of `root`. */
-export function rangeOf(cuts: readonly number[], root: string): number {
-  const token = groupToken(root);
+/** The range (0 to `cuts.length`) that holds `token`. */
+export function rangeOf(cuts: readonly number[], token: number): number {
   let i = 0;
   while (i < cuts.length && token >= cuts[i]!) i++;
   return i;

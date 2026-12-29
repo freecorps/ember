@@ -1756,16 +1756,22 @@ class EngineImpl implements Engine {
         return child;
       });
     };
-    /** Deletes the children of `id`, or refuses. Before the parent goes, so that a child's triggers still find it. */
+    /**
+     * Deletes the children of `id`, or refuses. Before the parent goes, so that a child's triggers still find it. Again until
+     * a pass finds none: the triggers may have inserted children in a table that was done with.
+     */
     const deleteChildren = (id: string, of: ReadonlyArray<WithinManifest & { child: string }>): void => {
-      for (const c of of) {
-        if (c.onDelete === "restrict" && childrenIn(c, id, 1).length) {
-          throw new EmberError("ChildrenExist", `${id} cannot be deleted: ${c.child} has documents within it (onDelete: "restrict")`, { table: c.table, id, child: c.child });
+      for (let found = true; found; ) {
+        found = false;
+        for (const c of of) {
+          if (c.onDelete === "restrict" && childrenIn(c, id, 1).length) {
+            throw new EmberError("ChildrenExist", `${id} cannot be deleted: ${c.child} has documents within it (onDelete: "restrict")`, { table: c.table, id, child: c.child });
+          }
         }
-      }
-      for (const c of of) {
-        if (c.onDelete !== "cascade") continue;
-        for (let ids; (ids = childrenIn(c, id, CASCADE_BATCH)).length; ) for (const child of ids) if (read(child)) deleteOne(child);
+        for (const c of of) {
+          if (c.onDelete !== "cascade") continue;
+          for (let ids; (ids = childrenIn(c, id, CASCADE_BATCH)).length; found = true) for (const child of ids) if (read(child)) deleteOne(child);
+        }
       }
     };
     /**

@@ -46,7 +46,7 @@ import type { IndexSpec } from "./types.ts";
 import type { ComponentManifest } from "./components.ts";
 import { resolveDue, type CheckDueHandlers, type DueFieldOf, type DueHandlerCheck, type DueOptionsArg, type DuePrefixOf, type DueSpec, type PendingDue } from "./due.ts";
 import { checkGlobalIndexes, resolveGlobal, type GlobalIndexSpec, type WithGlobal } from "./global-index.ts";
-import { resolveWithin, type OnParentDelete, type WithinManifest, type WithinRef } from "./groups.ts";
+import { resolveWithin, SYSTEM_INDEXES, type OnParentDelete, type WithinManifest, type WithinRef } from "./groups.ts";
 import { canonicalJson } from "./canonical-json.ts";
 
 export type GenericIndexes = Record<string, string[]>;
@@ -63,7 +63,6 @@ export type FieldPathsOf<V extends GenericValidator> = NonNullable<V["fieldPaths
 export interface IndexKindMethods<V extends GenericValidator, Indexes extends GenericIndexes, Ext extends GenericExt> {}
 
 const NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const SYSTEM_INDEXES = new Set(["by_id", "by_creation_time"]);
 const PLUGIN_METHOD = /^[a-z][A-Za-z0-9]*Index$/;
 
 type PendingIndex = { method: string; name: string; config: unknown };
