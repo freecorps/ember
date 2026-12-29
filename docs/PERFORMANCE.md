@@ -329,18 +329,20 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 `bench/megatenant/import-run.ts`: `ember import convex` with 100,000 documents of the scale harness as a Convex snapshot, against a target that answers after 30 ms and stores nothing, up to 64 requests at once. Full table: [evidence/import.md](../bench/megatenant/evidence/import.md).
 
-| Commit `471ab3005c`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards | 4 M documents, 50,000 shards |
-|---|---|---|---|---|
-| requests | 202 | 357 | 10,001 | 100,001 |
-| documents a request | 498 | 392 | 22.9 | 80 |
-| load, documents/s | 13,487 | 300,246 | 35,575 | 121,098 |
-| the import as a whole | 7.9 s | 0.9 s | 6.5 s | 75 s |
-| `verify` | 0.8 s | 0.9 s | 3.6 s | 54 s |
-| largest RSS of the import | 380 MB | 418 MB | 449 MB | 1,384 MB |
+| Commit `d481212407`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards | 4 M documents, 50,000 shards | 4 M documents, 2,000 shards of very different sizes |
+|---|---|---|---|---|---|
+| requests | 202 | 357 | 10,001 | 100,001 | 10,959 |
+| documents a request | 498 | 392 | 22.9 | 80 | 447 |
+| load, documents/s | 13,454 | 295,817 | 36,552 | 129,773 | 121,921 |
+| the import as a whole | 8.0 s | 0.9 s | 6.4 s | 73 s | 49 s |
+| `verify` | 0.8 s | 0.9 s | 3.6 s | 54 s | 30 s |
+| largest RSS of the import | 377 MB | 420 MB | 450 MB | 1,111 MB | 1,280 MB |
 
-Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 35,224 documents/s, 647 ms a request with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard, in 1.8 s.
+In the last case one shard has 8% of the documents, and half of the shards have 21% of them together.
 
-- **Memory levels off.** 12 million documents in 50,000 shards took 1.73 GB, in one run apart with a target that answers at once (72 s). What grows with the documents is what finds the shard of a parent, 17 to 34 bytes for each, while the plan is made: 3 million of them there. A snapshot with many times more was not tried.
+Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 35,027 documents/s, 635 ms a request with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard, in 1.8 s.
+
+- **Memory levels off.** 12 million documents in 50,000 shards took 1.73 GB, in one run apart with a target that answers at once (72 s, commit `471ab3005c`, whose case of 4 million took 1,384 MB). What grows with the documents is what finds the shard of a parent, 17 to 34 bytes for each, while the plan is made: 3 million of them there. A snapshot with many times more was not tried.
 
 - **One shard is bound by the round trip**: its requests go one after another, 500 documents each.
 - **A small shard gets two requests**: its documents, of all its tables (`import/load`), and `finish`. With `begin` and one table in each request (commit `634a520ec2`) it was 15 a shard: 75,000 for the 5,000 shards, 3,007 documents/s, and 116,607 documents/s with 100 shards. The importer before that sent 123,159, one after another ([spike](spikes/import-at-scale/README.md)): an hour at 30 ms each, against 3.2 s here and 2.7 s for `finish`.

@@ -130,7 +130,7 @@ Each partition has its own state. A run stops when it finds the state of another
 
 ## 6. Files, finish, verify
 
-**Files** (`src/import-storage.ts`) go up after the documents, in blocks of 1,000 files or 1 GB in the order of the snapshot's list. The bytes of a block go through a window like that of the load, many at once also for one shard, since they go to R2 and not through the shard. When all of them are there, each shard gets the rows that name them. Then the state file says how far the files are, so a stop has one block at most sent again.
+**Files** (`src/import-storage.ts`) go up after the documents, in blocks of 1,000 files or 1 GB in the order of the snapshot's list. The bytes of a block go through a window like that of the load, many at once also for one shard, since they go to R2 and not through the shard. At most 64 MB of them are under way, or one larger file: the Worker holds each one whole, and its isolate, with 128 MB, may be serving the app too. When all of them are there, each shard gets the rows that name them. Then the state file says how far the files are, so a stop has one block at most sent again.
 
 Decided otherwise than planned at first:
 
@@ -145,7 +145,7 @@ Decided otherwise than planned at first:
 
 | | |
 |---|---|
-| Memory | Under 2 GB ([measured](../PERFORMANCE.md#import-from-convex-223-local)). While it plans: 128 MB of write buffers, and 17 to 34 bytes for each parent, which go when the plan is whole. While it loads: 192 MB of open parts, in memory that the next ones use again, and 384 MB of requests that wait or are under way. All the time: the lists of files. Node keeps some of what is freed, so the process is larger than their sum |
+| Memory | Under 2 GB ([measured](../PERFORMANCE.md#import-from-convex-223-local)). While it plans: 128 MB of write buffers, and 17 to 34 bytes for each parent, which go when the plan is whole. While it loads: 192 MB of open parts, with the buffers that are kept for the next ones, and 384 MB of requests that wait or are under way. All the time: the lists of files. Node keeps some of what is freed, so the process is larger than their sum |
 | Disk | 1.3 times the uncompressed tables, and more for parts above 64 MB |
 | One shard | One request after another: about 500 documents for each round trip and write. A shard of 10 GB is bound by that, and only splitting it helps |
 | 1 billion documents in 1.5 hours | With `parallel: true`: plan 15 to 20 minutes, load 70 minutes at 240,000 documents/s. In one thread the plan alone takes about an hour with Bun, and almost twice that with Node. What the network and shards do at that rate is unknown |
