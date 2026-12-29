@@ -67,6 +67,7 @@ const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slo
   "@freecorps/ember-agent": { weight: 41, workerd: true },
   "@freecorps/ember-sentry": { weight: 12, workerd: true },
   "@freecorps/ember-bench-megatenant": { weight: 37 },
+  "@freecorps/ember-simulation": { weight: 8 },
   "@freecorps/ember-example-todo": { weight: 12, workerd: true },
   "@freecorps/ember-testing": { weight: 10, workerd: true },
   "@freecorps/ember-example-chat": { weight: 8, workerd: true },
@@ -179,6 +180,7 @@ const UNITS: Record<string, string> = {
   "@freecorps/ember-auth": "test_auth",
   "@freecorps/ember-e2ee": "test_e2ee",
   "@freecorps/ember-example-e2ee": "test_e2ee_example",
+  "@freecorps/ember-simulation": "test_simulation",
 };
 const unitOf = (name: string) => UNITS[name] ?? `${BROWSER_PACKAGES.includes(name) ? "test_browser" : "test_rest"}:${name}`;
 

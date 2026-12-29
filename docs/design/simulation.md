@@ -1,0 +1,118 @@
+# The simulation and its checker (#234)
+
+Status: **first slice implemented** (`bench/simulation`): one shard, one range. Each protocol of epic #252 adds its part when it lands (§6),
+and #234 stays open until the last one has.
+
+## 1. The decision
+
+**Simulate the platform, not Ember.** What runs is the shipped code: `Shard`, the Worker of `createEmberWorker`, `EmberClient`. What is
+simulated is Cloudflare below them and the network between them. A model of a protocol (`packages/*/test/*-model`) proves the protocol
+and says nothing of the code. The simulation is the other half: it proves nothing for all orders, and it runs the code itself.
+
+**Judge from outside.** The checker (§4) reads only what clients called and what they were answered or shown. It knows no version, no change
+log and no range. So the same checker holds one object, four ranges and a split under load to the same rule.
+
+**A seed is a run.** Time, randomness, timers, ids, the network and the storage's flushes come from the seed. The same seed gives the same
+events on the same commit, so a failure in CI is run again on a laptop with its trace.
+
+## 2. How it runs
+
+| File of `src/` | What it is |
+|---|---|
+| `world.ts` | One queue of events in virtual time. After each event all microtasks run. A digest of the events tells two runs apart |
+| `isolate.ts` | One evaluation of a built file, as a function whose parameters are named `Date`, `Math`, `setTimeout`, `crypto`, ... Nothing of the process is replaced. An object that restarts, or a client's app, gets a new one: no memory survives |
+| `storage.ts` | DO SQLite over `node:sqlite`: what was not flushed is one open transaction, which a crash rolls back |
+| `platform.ts` | Objects (input order, output gate, alarms with retries, hibernating sockets, eviction, crash), sockets, RPC, Workers |
+| `device.ts` | A client's device: its app starts and is killed, its storage stays, its network comes and goes |
+| `app.ts` | The app under test: transactions of small steps over lists and registers |
+| `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
+| `checker.ts` | §4 |
+| `build.ts`, `faults.ts` | The bundles from the sources, with a planted bug when one is asked for (§5) |
+| `run.ts` | Seeds over all cores |
+
+```
+cd bench/simulation
+bun run sim --seeds 10000 [--from N]   # a range of seeds
+bun run sim --seed 42                  # one, with its trace
+bun run sim --faults                   # each planted bug has to be found
+```
+
+**A run** draws its own kind first: few clients or several, a quick network or a slow one, a change log of 1, 2, 5 or 256 versions, which
+faults happen at all. With every fault in every run, nothing would get far enough to meet the rare ones. Then the clients act and the
+faults happen, for 0.2 to 60 virtual seconds. Then the faults stop, and within 15 virtual minutes every mutation must have its answer,
+every job that is owed must have run, and every subscription must show what a fresh client reads.
+
+**The faults:** an object crashes (idle, or with writes that are not durable), a flush fails, an object is evicted, starts slowly or has a clock
+of its own; an alarm is late, or comes again after its turn was lost; a socket breaks and each side learns of it at a time of its own, and
+frames sent before may still arrive later; a request or its answer is lost; an app is killed with mutations pending and starts
+again; a device is offline; a Worker starts anew.
+
+## 3. What is modelled, and what is not
+
+It is only as good as its idea of Cloudflare. These are the places where it is wrong on purpose:
+
+- **Kinder to nobody.** While an object awaits `storage.sync()`, other events may run in it. On the platform fewer may. A bug found only
+  there needs a look at whether the platform allows it.
+- **One object per isolate.** On Cloudflare several may share one, and with it module state.
+- **A turn does not stop half-way.** Kills by the CPU or memory limit inside a turn are `test/cut-turns.ts`'s
+  ([partial-writes.md](partial-writes.md)).
+- **Refused by name** when the code asks for it: point-in-time recovery, the KV storage API, `deleteAll`, compressed frames, and WebCrypto
+  but digests and HMAC. Bookmarks come with #226's coordinated restore.
+- **Not bound:** R2, D1, Queues, `Auth`, `System`. The client is signed out, and has no offline engine and no second tab.
+- **Two copies of one mutation in one group commit** are not met: a planted bug there was not found in 10,000 seeds. The simulation
+  is no evidence for that path.
+- SQLite is Node's, not workerd's.
+
+## 4. The checker
+
+Every value is written once. A list then tells who appended to it and in what order, and a write to a register answers with what it
+overwrote. That gives the dependencies between transactions without a search (as Elle does; Adya's ww, wr and rw edges). An operation that
+ended before another began is before it. A cycle in that graph is a history that no serial order explains: **not strictly
+serializable**.
+
+Beside the cycle, it refuses: a value twice (a mutation ran twice), a value of a mutation that failed or that nobody wrote, a part of
+what one mutation wrote, two orders of one list, an answered write that is gone, a job that never ran though its mutation was answered.
+
+**A mutation without an answer** may have run or not. Its values count only where somebody saw them.
+
+**A subscription's value** is a read transaction. It may be old, so nothing that ended before it was shown has to be in it. It never goes back,
+and it shows nothing of an operation that began after it was shown.
+
+**What it cannot see:** an anomaly that no read observed. The mix therefore reads in most transactions, and all keys are read at the end.
+
+## 5. Planted bugs
+
+A simulation that finds nothing says nothing until it has been seen to find something. `faults.ts` breaks the shipped code in one place at a
+time (a text that must be there exactly once, so a fault that no longer fits fails the run), and CI requires each to be found within
+10,000 seeds:
+
+| Fault | What is broken |
+|---|---|
+| `no-dedup` | A mutation that comes again runs again |
+| `missed-publish` | Subscriptions hear of a commit's first change only |
+| `stale-resume` | A client that comes back is told that nothing changed |
+| `log-gap` | A resume from before the change log's start is answered from what is left of it |
+| `lost-outcome` | An outcome that was not acknowledged goes with its slot of the change log |
+| `lost-alarm` | A commit that schedules a job sets no alarm |
+| `no-output-gate` | An answer leaves before its writes are durable |
+
+## 6. What each protocol adds
+
+| Issue | To the scenario | To the planted bugs |
+|---|---|---|
+| #225 routing | The same runs with 4 forced ranges; stale maps | A range that does not check its map's version |
+| #226 split and move | Splits, moves and a coordinated restore under load | A missing fence, a skipped validation, dedup that does not move |
+| #227 fan-out reads | Pages and subscriptions over ranges, a split between two pages | A range that is left out of a merge |
+| #228 async indexes | Index reads, which may be late and never wrong or lost | A lost and a repeated entry |
+
+The checker does not change for #225 and #226: a range is nothing a client may notice.
+
+## 7. In CI
+
+`test (simulation)` runs 10,000 seeds and the planted bugs on each pull request that touches the runtime, the client, or what they depend on.
+`nightly.yml` runs a million seeds that no night has run before (`run_number` × 1,000,000) and opens an issue when one finds something.
+Each run prints how often each kind of frame and fault was met. #254 keeps the nights' history: thirty green ones in a row are one of the
+conditions for range splitting to leave preview.
+
+**A seed is no regression test.** It means another run as soon as the scenario or the code changes. A bug that a seed finds gets a test of its
+own, in the package it is in.

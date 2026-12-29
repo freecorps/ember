@@ -1,0 +1,44 @@
+// The simulation itself, on few seeds: CI's own row runs ten thousand, and looks for the planted bugs (`--faults`).
+import { beforeAll, expect, test } from "vitest";
+import { buildCode } from "../src/build.ts";
+import { FAULTS } from "../src/faults.ts";
+import { programsOf, simulate, unhandled, type Outcome, type Programs } from "../src/scenario.ts";
+
+let programs: Programs;
+beforeAll(async () => {
+  process.on("unhandledRejection", unhandled);
+  programs = programsOf(await buildCode());
+});
+
+test("a seed gives the same run each time, event by event", async () => {
+  for (const seed of [1, 2, 3]) {
+    const runs: Outcome[] = [];
+    // (From one line: an error's stack is in the log.)
+    while (runs.length < 2) runs.push(await simulate(seed, programs, true));
+    const [a, b] = runs as [Outcome, Outcome];
+    expect(a.log.length).toBeGreaterThan(20);
+    expect(b.log).toEqual(a.log);
+    expect(b.digest).toBe(a.digest);
+  }
+});
+
+test("seeds differ, and find nothing", async () => {
+  const digests = new Set<number>();
+  for (let seed = 0; seed < 100; seed++) {
+    const o = await simulate(seed, programs);
+    expect(o.violation, `seed ${seed}`).toBeNull();
+    digests.add(o.digest);
+  }
+  expect(digests.size).toBe(100);
+});
+
+test("a planted bug is found", async () => {
+  const broken = programsOf(await buildCode(FAULTS["stale-resume"]!.planted));
+  let found: string | null = null;
+  for (let seed = 0; seed < 100 && !found; seed++) found = (await simulate(seed, broken)).violation;
+  expect(found).toMatch(/never came to/);
+});
+
+test("a fault that no longer fits the code fails the build", async () => {
+  await expect(buildCode([{ file: "runtime/src/shard.ts", was: "no such line", is: "" }])).rejects.toThrow(/0 times, not once/);
+});

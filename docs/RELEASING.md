@@ -11,7 +11,7 @@ So is `@freecorps/ember-e2ee` (entry points `.`, `/envelope`, `/seal`, `/crypto`
 Those three and `@freecorps/ember-agent` have `/test` (#242), which registers the component with `convexTest`; it imports neither `@freecorps/ember-testing` nor, in the agent's, `ai`.
 `@freecorps/ember-auth/test` (#242) is the same for Better Auth. It runs in Node only, and imports its optional peer `@freecorps/ember-runtime`, by the entry `/auth-replicas` that is there for it alone (internal: no user imports it).
 `@freecorps/ember-agent` has an entry point `/convex` (#239), which imports its optional peer `ai` (types and code): its users install `ai` themselves, also those that only read threads, and the other entries never import it. Its hooks are in `/convex/react`, which takes from `ai` only types. `verify:pack` installs it at the version this repository tests with.
-`apps/*`, `examples/*` and `bench/*` (the megatenant harness) are private and never published (the CLI ships a prebuilt copy of the dashboard).
+`apps/*`, `examples/*` and `bench/*` (the megatenant harness, the simulation) are private and never published (the CLI ships a prebuilt copy of the dashboard).
 
 ## How the packages are built
 

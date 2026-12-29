@@ -21,6 +21,7 @@ cause: they counted on a fast machine. These are the rules that keep both from c
 | A pure function in Node | 1 ms | parsers, planners, SQL text, encodings, decisions |
 | The engine in Node (`emberTest` of `@freecorps/ember-testing`, `node:sqlite`) | 5 to 50 ms | what an app's functions do, components, rules of the schema |
 | A model or an order walk (`test/*-model`, `packages/auth/test/order-walk.ts`) | seconds to minutes; the large ones have CI jobs of their own | protocols: every order of steps, crashes, lost and repeated messages |
+| A simulated run (`bench/simulation`, [`docs/design/simulation.md`](design/simulation.md)) | 15 ms a seed; its own CI job | what clients see of the real runtime and client under crashes, cuts, restarts and retries, in orders nobody thought of |
 | workerd (`@cloudflare/vitest-plugin`) | 50 ms to seconds, and 1 to 5 s for each new **file** | what only the platform does: alarms, hibernation, the output gate, eviction, real WebSockets, R2, D1, Queues |
 | A browser | many seconds | IndexedDB, OPFS, Web Locks, several tabs |
 

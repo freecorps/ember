@@ -74,6 +74,17 @@
         "@freecorps/ember-testing": "workspace:*",
       },
     },
+    "bench/simulation": {
+      "name": "@freecorps/ember-simulation",
+      "version": "0.0.0",
+      "dependencies": {
+        "@freecorps/ember-server": "workspace:*",
+      },
+      "devDependencies": {
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-runtime": "workspace:*",
+      },
+    },
     "examples/_testing": {
       "name": "@freecorps/ember-example-testing",
       "version": "0.0.0",
@@ -1373,6 +1384,8 @@
     "@freecorps/ember-sentry": ["@freecorps/ember-sentry@workspace:packages/sentry"],
 
     "@freecorps/ember-server": ["@freecorps/ember-server@workspace:packages/server"],
+
+    "@freecorps/ember-simulation": ["@freecorps/ember-simulation@workspace:bench/simulation"],
 
     "@freecorps/ember-testing": ["@freecorps/ember-testing@workspace:packages/testing"],
 

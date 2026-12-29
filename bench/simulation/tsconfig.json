@@ -1,0 +1,7 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "composite": false, "noEmit": true, "types": ["node"] },
+  "include": ["src", "test"],
+  // (It needs the types of Workers, which are not Node's. The build reads it.)
+  "exclude": ["src/entry-runtime.ts"]
+}
