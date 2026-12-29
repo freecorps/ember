@@ -195,7 +195,7 @@ describe("mutation read cache: writes (PR 4B-3b)", () => {
     expect(fresh).toEqual(d3);
   });
 
-  test("no `SELECT *` and no `_k_*` column read by a mutation (by id or by a scan)", () => {
+  test("no `SELECT *` and no key column read by a mutation (by id or by a scan)", () => {
     const s = keyedSetup();
     const id = s.run((ctx) => ctx.db.insert("t", { a: "x", n: 1 })).value as string;
     s.statements.length = 0;
@@ -210,7 +210,7 @@ describe("mutation read cache: writes (PR 4B-3b)", () => {
       expect(x).not.toMatch(/SELECT \*/);
       // Only the scanned index's own key column (its range filter and order), never another. Except where the
       // driver cuts TEXT at a NUL (node:sqlite on Node 22): there the stored key of a TEXT field is read.
-      if (!s.driver.truncatesTextAtNul) expect(x.match(/"_k_[a-z_]+"/g)?.filter((k) => k !== `"_k_by_n_a"`) ?? []).toEqual([]);
+      if (!s.driver.truncatesTextAtNul) expect(x.match(/"_[kt]_[a-z_]+"/g)?.filter((k) => k !== `"_t_by_n_a"`) ?? []).toEqual([]);
     }
     expect(s.engine.runQuery(queryGeneric({ handler: (ctx: any) => ctx.db.query("t").withIndex("by_n_a", (q: any) => q.eq("n", 5)).collect() }) as any).value).toHaveLength(1);
   });
@@ -255,16 +255,17 @@ describe("mutation read cache: writes (PR 4B-3b)", () => {
     const [id, a] = r.value as [string, string];
     // What SQLite gives back, not what was written (as a read after the write always gave).
     expect(a).toBe("z\ufffd");
-    const keyBefore = s.rows()[0]!._k_by_a;
+    const keyBefore = s.rows()[0]!._t_by_a;
     // The key was written from the lone surrogate; the document now holds U+FFFD: rewritten to match it.
     const p = s.run((ctx) => ctx.db.patch(id, { a: "z\ufffd" }));
     expect(p.changes).toHaveLength(1);
-    expect(s.rows()[0]!._k_by_a).not.toEqual(keyBefore);
+    expect(s.rows()[0]!._t_by_a).not.toEqual(keyBefore);
     expect(s.run((ctx) => ctx.db.patch(id, { a: "z\ufffd" })).usage!.rowsWritten).toBe(0);
   });
 
   test("random writes: every stored key is its document's key, and a no-op write writes nothing", () => {
-    for (const compactFormat of [2, 3] as const) {
+    for (const compactFormat of [2, 3, 4] as const) {
+      const [prefix, ties] = compactFormat === 4 ? ["_t_", []] : ["_k_", ["_creationTime", "_id"]];
       const s = keyedSetup({ compactFormat });
       let seed = 7;
       const r = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
@@ -294,15 +295,16 @@ describe("mutation read cache: writes (PR 4B-3b)", () => {
       }
       for (const row of s.rows()) {
         const d = decodeRow(layoutOf("t", keyed.manifest.tables.t!.document), row as any);
-        expect(row._k_by_a).toEqual(docKey(d, ["a", "_creationTime", "_id"]));
-        expect(row._k_by_n_a).toEqual(docKey(d, ["n", "a", "_creationTime", "_id"]));
-        expect(row._k_by_e).toEqual(docKey(d, ["meta.e", "_creationTime", "_id"]));
+        expect(row[`${prefix}by_a`]).toEqual(docKey(d, ["a", ...ties]));
+        expect(row[`${prefix}by_n_a`]).toEqual(docKey(d, ["n", "a", ...ties]));
+        expect(row[`${prefix}by_e`]).toEqual(docKey(d, ["meta.e", ...ties]));
       }
     }
   });
 
   test("a row in a staged backfill window: its key is left to the backfill, lossy TEXT or not", () => {
-    for (const compactFormat of [2, 3] as const) {
+    for (const compactFormat of [2, 3, 4] as const) {
+      const [prefix, ties] = compactFormat === 4 ? ["_t_", []] : ["_k_", ["_creationTime", "_id"]];
       const plain = defineSchema({ tables: { t: defineTable({ a: v.string(), n: v.number() }) } });
       const indexed = defineSchema({ tables: { t: defineTable({ a: v.string(), n: v.number() }).index("by_a", ["a"]) } });
       const driver = createNodeSqliteDriver();
@@ -311,7 +313,7 @@ describe("mutation read cache: writes (PR 4B-3b)", () => {
       const ids = first.runMutation(M((ctx) => [ctx.db.insert("t", { a: "z\ud800", n: 1 }), ctx.db.insert("t", { a: "y", n: 1 })]), {}).value as string[];
       const engine = createEngine({ schema: indexed, driver, compactFormat } as any);
       expect(engine.migrate().staged.length).toBeGreaterThan(0);
-      const keys = () => driver.exec(`SELECT "_k_by_a" AS k FROM "t" ORDER BY "_rowid"`).rows.map((r) => r.k);
+      const keys = () => driver.exec(`SELECT "${prefix}by_a" AS k FROM "t" ORDER BY "_rowid"`).rows.map((r) => r.k);
       expect(keys()).toEqual([null, null]);
       // Rewrites that keep `a` (U+FFFD as read back, and a plain string): the key column stays the backfill's.
       for (const id of ids) {
@@ -325,14 +327,14 @@ describe("mutation read cache: writes (PR 4B-3b)", () => {
       while (!engine.backfillStep(1).done);
       const layout = layoutOf("t", indexed.manifest.tables.t!.document);
       for (const row of driver.exec(`SELECT * FROM "t" ORDER BY "_rowid"`).rows) {
-        expect(row._k_by_a).toEqual(docKey(decodeRow(layout, row as any), ["a", "_creationTime", "_id"]));
+        expect(row[`${prefix}by_a`]).toEqual(docKey(decodeRow(layout, row as any), ["a", ...ties]));
       }
     }
   });
 
   test("a \"__proto__\" key: data inside a value (insert, patch, replace read it back the same), refused at the top", () => {
     const anySchema = defineSchema({ tables: { t: defineTable({ a: v.string(), x: v.any() }).index("by_a", ["a"]) } });
-    for (const compactFormat of [undefined, 2, 3] as const) {
+    for (const compactFormat of [undefined, 2, 3, 4] as const) {
       const driver = createNodeSqliteDriver();
       const engine = createEngine({ schema: anySchema, driver, compactFormat } as any);
       engine.migrate();

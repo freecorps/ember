@@ -36,6 +36,14 @@ describe("storage benchmark", () => {
     expect(runs.compact2.size.keyColumnsPerDoc - runs.compact3.size.keyColumnsPerDoc).toBeCloseTo(45, 1);
   });
 
+  it("format 4 holds the same documents, and leaves the creation time and the id out of every key", () => {
+    expect(runs.compact4.hash).toBe(runs.compact3.hash);
+    const columns = (f: Format) => new Map(runs[f].size.indexes.map((i) => [i.name, i.column]));
+    const [three, four] = [columns("compact3"), columns("compact4")];
+    expect([...four.keys()].sort()).toEqual([...three.keys()].sort());
+    for (const [name, bytes] of four) if (name !== "by_external") expect(three.get(name)! - bytes, name).toBeCloseTo(45, 1);
+  });
+
   it("only classic storage has an index of ids and one of creation times", () => {
     const names = (f: Format) => runs[f].size.indexes.filter((i) => i.tree > 0).map((i) => i.name);
     expect(names("compact3")).toHaveLength(14);

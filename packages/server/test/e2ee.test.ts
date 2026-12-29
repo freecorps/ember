@@ -343,7 +343,7 @@ describe("engine: optional mode", () => {
     const e = fresh();
     e.tx((db) => db.insert("mixed", plainDoc));
     const b = e.tx((db) => db.insert("mixed", sealedDoc()));
-    expect(e.sql(`SELECT "_k_by_subject" AS k FROM "mixed" WHERE "_id" = ?`, b)[0]!.k).toBeNull();
+    expect(e.sql(`SELECT "_t_by_subject" AS k FROM "mixed" WHERE "_id" = ?`, b)[0]!.k).toBeNull();
     expect(e.run((db) => db.query("mixed").withIndex("by_subject").collect()).map((d: any) => d.subject)).toEqual(["Hello"]);
     expect(e.run((db) => db.query("mixed").withIndex("by_folder", (q: any) => q.eq("folder", "in")).collect())).toHaveLength(2);
   });

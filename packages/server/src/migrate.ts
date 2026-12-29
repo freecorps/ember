@@ -37,7 +37,7 @@ import {
   type CompactFormat,
   type TableStorage,
 } from "./ddl.ts";
-import { CLASSIC_STORAGE, indexOfKeyColumn, isCompactV3Sql, keyColumn, readStorage, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
+import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, markerOfSql, readStorage, storageConverted } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
@@ -387,7 +387,7 @@ export function pinClassic(driver: SqlDriver, tables: Iterable<string>): void {
 export function newTableFormat(cur: Introspection, opts: PlanOptions): CompactFormat {
   if (opts.compactFormat === 2) return 2;
   // Even when 3 is asked for: its marker would end a pending conversion, leaving the classic tables classic.
-  return storageConverted(cur.storageMarker) || cur.tables.size === 0 ? 3 : 2;
+  return storageConverted(cur.storageMarker) || cur.tables.size === 0 ? (opts.compactFormat ?? 4) : 2;
 }
 
 export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, opts: PlanOptions = {}): MigrationPlan {
@@ -885,7 +885,9 @@ function planTable(
   // Indexes: compare each wanted index with what exists (objects by SQL text, key column, stored spec).
   const dropSteps: MigrationStep[] = [];
   const createSteps: MigrationStep[] = [];
-  const wanted = ownedObjects(table, t, kinds, layout, have.storage);
+  // An index takes the form of the table's others. The first one of a table without any is of the format of new tables (storage.ts `v4`).
+  const storage = have.storage.v4 && format !== 4 && ![...have.columns.keys()].some((c) => indexOfKeyColumn(c) !== undefined) ? { ...have.storage, v4: false } : have.storage;
+  const wanted = ownedObjects(table, t, kinds, layout, storage);
   const wantedNames = new Set(wanted.map((w) => w.index.name));
   const prevSpecs = new Map<string, IndexSpec>((prev ? [...dbIndexesOf(prev), ...prev.indexes.filter((i) => i.kind !== "db")] : []).map((i) => [i.name, i]));
   const existingByIndex = new Map<string, OwnedObject[]>();
@@ -912,7 +914,7 @@ function planTable(
     const objectsSame =
       existing.length === objects.length && objects.every((o) => existing.some((e) => e.name === o.name && norm(e.sql) === norm(o.sql)));
     // (An index whose key this storage keeps in no column has its order from `_rowid`: storage.ts.)
-    const column = index.kind === "db" ? keyColumn(index.name, have.storage) : undefined;
+    const column = index.kind === "db" ? keyColumn(index.name, storage) : undefined;
     const keyOk = column === undefined || have.columns.has(column);
     const kindOf = index.kind === "db" ? undefined : kinds.get(index.kind);
     const ident = (x: IndexSpec | undefined) => (x && kindOf?.identity ? kindOf.identity(x) : x);
@@ -987,9 +989,11 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
     put("manifest", JSON.stringify(next));
     put("version", next.version);
     if (dropped !== was) put(DROPPED_TABLES_META, dropped);
-    // Format 3 tables: older runtimes must refuse the shard (storage.ts), from the same transaction that creates them.
+    // Tables of format 3 and 4: older runtimes must refuse the shard (storage.ts), from the same transaction that creates them.
     // Asked of the tables, not of the plan: one that a transaction saved halfway left has no marker yet (#493).
-    if (rows(driver, `SELECT name, sql FROM sqlite_master WHERE type = 'table'`).some((r) => Object.hasOwn(next.tables, String(r.name)) && typeof r.sql === "string" && isCompactV3Sql(r.sql))) put("storage", STORAGE_FORMAT_V3);
+    const needs = rows(driver, `SELECT name, sql FROM sqlite_master WHERE type = 'table'`).flatMap((r) => (Object.hasOwn(next.tables, String(r.name)) && typeof r.sql === "string" ? (markerOfSql(r.sql) ?? []) : []));
+    const marker = Math.max(0, ...needs.map(Number));
+    if (marker > Number(readStorageMarker(driver) ?? 0)) put("storage", String(marker));
   });
   return { changed: true, fromVersion: plan.fromVersion, toVersion: next.version, steps: plan.steps, staged: stagedIndexes(driver) };
 }
@@ -1304,7 +1308,7 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   }
   driver.exec(`DROP TABLE ${q(table)}`);
   driver.exec(`ALTER TABLE ${q(tmp)} RENAME TO ${q(table)}`);
-  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy: hasData, v3: false })) {
+  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy: hasData, v3: false, v4: false })) {
     if (keep.has(index.name)) continue;
     for (const o of objects) driver.exec(o.sql);
     // Rowid-keyed objects (FTS5 external content) are refilled; kinds without local objects keep their state.
@@ -1332,7 +1336,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     const cols = (rows(driver, `SELECT name FROM pragma_table_xinfo(?)`, tmp) as Array<{ name: string }>).map((c) => c.name);
     const shared = cols.filter((c) => have.columns.has(c));
     if (have.hasData && !have.storage.v3) driver.exec(`INSERT INTO ${q(tmp)} (${shared.map(q).join(", ")}) SELECT ${shared.map(q).join(", ")} FROM ${q(table)}`);
-    if (have.hasData && have.storage.v3) copyComputingCreationKey(driver, table, tmp, shared, indexFields(t, "by_creation_time")!);
+    if (have.hasData && have.storage.v3) copyCompletingKeys(driver, table, tmp, shared, t, have);
     const keep = new Set(t.indexes.filter((i) => i.kind === AGGREGATE_KIND).map((i) => i.name));
     const order = { trigger: 0, index: 1, table: 2 } as const;
     for (const o of [...have.objects.values()].sort((a, b) => order[a.type] - order[b.type])) {
@@ -1356,18 +1360,21 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
   });
 }
 
-/** Rows per statement of `copyComputingCreationKey`: two bound parameters each (DO SQLite allows 100). */
+/** Rows per statement of `copyCompletingKeys`: two bound parameters each (DO SQLite allows 100). */
 export const CREATION_KEY_CHUNK = 45;
 
 /**
- * `toClassic` of a compact format 3 table: copies its rows to `tmp` with the `by_creation_time` key column the format
- * does not store, computed from `_creationTime` and `_id`. In `_rowid` order, CREATION_KEY_CHUNK rows per INSERT,
+ * `toClassic` of a compact table of format 3 or 4: copies its rows to `tmp` with what the format does not store: the `by_creation_time` key,
+ * computed from `_creationTime` and `_id`, and in format 4 the same two at the end of every other key, after the bytes that are
+ * stored (never computed again from the document: a string with half a surrogate pair does not read back as it was written). In `_rowid` order, CREATION_KEY_CHUNK rows per INSERT,
  * each row written once (with its key) and only one chunk of `_rowid`s held at a time. Inside the caller's transaction.
  */
-function copyComputingCreationKey(driver: SqlDriver, table: string, tmp: string, shared: readonly string[], fields: readonly string[]): void {
+function copyCompletingKeys(driver: SqlDriver, table: string, tmp: string, shared: readonly string[], t: TableManifest, have: IntrospectedTable): void {
+  const fields = indexFields(t, "by_creation_time")!;
+  const tied = have.storage.v4 ? storedKeys(t, have.storage).filter((k) => have.columns.has(k.column)) : [];
   const first = `SELECT "_rowid", "_id", "_creationTime" FROM ${q(table)} ORDER BY "_rowid" LIMIT ${CREATION_KEY_CHUNK}`;
   const next = `SELECT "_rowid", "_id", "_creationTime" FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ${CREATION_KEY_CHUNK}`;
-  const into = `INSERT INTO ${q(tmp)} (${[...shared, keyColumn("by_creation_time", CLASSIC_STORAGE)!].map(q).join(", ")}) SELECT ${shared.map((c) => `s.${q(c)}`).join(", ")}, v."column2"`;
+  const into = `INSERT INTO ${q(tmp)} (${[...shared, ...["by_creation_time", ...tied.map((k) => k.name)].map((i) => keyColumn(i, CLASSIC_STORAGE)!)].map(q).join(", ")}) SELECT ${[...shared.map((c) => `s.${q(c)}`), `v."column2"`, ...tied.map((k) => `CAST(s.${q(k.column)} || v."column2" AS BLOB)`)].join(", ")}`;
   let last: number | undefined;
   for (;;) {
     const batch = last === undefined ? rows(driver, first) : rows(driver, next, last);

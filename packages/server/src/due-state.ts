@@ -256,8 +256,8 @@ export class DueStore {
     const table = this.hasTable();
     const first = this.exec(
       table
-        ? `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} t WHERE ${column} >= ? AND ${column} < ? AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id") ORDER BY ${column} LIMIT 1`
-        : `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column} LIMIT 1`,
+        ? `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} t WHERE ${column} >= ? AND ${column} < ? AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id") ORDER BY ${column}, "_rowid" LIMIT 1`
+        : `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column}, "_rowid" LIMIT 1`,
       lo, hiAll, ...(table ? [b.key] : []),
     )[0];
     let at: number | null = first && first.k instanceof Uint8Array ? dueTimeOfKey(b, first.k) : null;
@@ -286,12 +286,12 @@ export class DueStore {
     this.reads++;
     const { lo, hiNow } = dueKeys(b, t);
     if (!this.hasTable()) {
-      return this.exec(`SELECT "_id" AS id FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column} LIMIT ?`, lo, hiNow, limit).map((r) => r.id as string);
+      return this.exec(`SELECT "_id" AS id FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column}, "_rowid" LIMIT ?`, lo, hiNow, limit).map((r) => r.id as string);
     }
     const rows = this.exec(
       `SELECT t."_id" AS id, d.cap AS cap FROM ${q(b.table)} t LEFT JOIN ${DUE_TABLE} d ON d.binding = ? AND d.id = t."_id"
         WHERE t.${column} >= ? AND t.${column} < ? AND (d.id IS NULL OR (d.state = 'retry' AND d.next_at <= ?))
-        ORDER BY t.${column} LIMIT ?`,
+        ORDER BY t.${column}, t."_rowid" LIMIT ?`,
       b.key, lo, hiNow, t, limit,
     );
     const out: string[] = [];

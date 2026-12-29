@@ -1,6 +1,6 @@
 # Key format 4: index keys without their tiebreakers and without the shard key (#212, #213, #214)
 
-> **Status:** decided on 2026-12-28 (§9). Not implemented yet. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
+> **Status:** decided on 2026-12-28 (§9). Built: the helper, and `_t_*` for new tables. Next: `_s_*`, then the upgrade. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
 
 ## 1. The format
 
@@ -21,7 +21,7 @@ The target of #251 is about 2×. The issues propose telling clients the key form
 
 ## 2. What is stored
 
-The column's name says what is in it, so the `CREATE TABLE` text is still the only record of a table's format. It cannot disagree with the data after a half-saved transaction (#493), which a second record could. `inspect` and the admin API report it for each table.
+The column's name says what is in it, so the `CREATE TABLE` text is still the only record of a table's format. It cannot disagree with the data after a half-saved transaction (#493), which a second record could. `inspect` and the admin API are to report it for each table (with the upgrade).
 
 | Column | Holds | Used by |
 |---|---|---|
@@ -112,7 +112,7 @@ Live subscriptions see nothing: read sets, versions and cursors are logical, and
 - **Order and ranges:** random schemas, documents and bounds, format 4 against today's encoding on the same data, for keys, scans in both directions, pages and `matchIndex`. Values include int64, NaN, infinities, -0, absent against null, unions, nested paths, NUL, half surrogate pairs, and groups of equal keys larger than a page.
 - **Upgrade:** a model that writes, pages and stops at every transaction, with a live subscription whose result is compared with a fresh query after each step; and a kind of turn in `test/cut-turns.ts`.
 - **Old and new together:** cursors made by format 3 read on format 4 and back, and the published client of the last release against the new runtime.
-- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row, for each index of the fixture and inside a group of equal keys.
+- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row (the cursor's own), and by 2 inside a group of equal keys. (The design said 1 there too. But the statement for the rest of a cursor's group cost 18 µs in workerd even when it found nothing, for its columns, and made a page 12% slower. So one row of one column is asked for first, that is not the cursor's own, and the statement only runs when there is one.)
 - **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower.
 - One independent review of each pull request. No other storage change merges while this one is open.
 

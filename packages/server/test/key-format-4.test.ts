@@ -1,0 +1,316 @@
+// Compact format 4 (storage.ts `v4`, docs/design/key-format-4.md): index keys stored without `_creationTime` and `_id`. The same writes and
+// reads on a format 3 shard, whose columns hold the whole key, are the oracle: same documents, cursors and read sets. `SEED=n` starts the
+// walks there, `WALKS=n` sets how many.
+import { bytesToBase64, compareBytes, concatBytes, decodeKey, elementsEnd, encodeKey, keySuccessor, prefixEnd } from "@freecorps/ember-values";
+import { describe, expect, test } from "vitest";
+import { createEngine, defineSchema, defineTable, mutationGeneric, queryGeneric, v } from "../src/index.ts";
+import { sqlScan, type ScannedRow } from "../src/query.ts";
+import { seededRandom } from "../src/ids.ts";
+import { createNodeSqliteDriver } from "../src/testing.ts";
+
+type Row = Record<string, any>;
+const [SEED, WALKS] = [Number(process.env.SEED ?? 1), Number(process.env.WALKS ?? 25)];
+
+const table = () =>
+  defineTable({ s: v.string(), n: v.number(), x: v.optional(v.any()), o: v.optional(v.object({ deep: v.optional(v.union(v.string(), v.number(), v.null())) })), i: v.optional(v.int64()), b: v.optional(v.bytes()) });
+const INDEXES: Record<string, string[]> = { by_s: ["s"], by_n_s: ["n", "s"], by_x: ["x"], by_deep: ["o.deep", "n"], by_i: ["i"], by_b: ["b"], sparse_x: ["x", "s"] };
+const schema = defineSchema({
+  tables: {
+    t: table()
+      .index("by_s", ["s"])
+      .index("by_n_s", ["n", "s"])
+      .index("by_x", ["x"])
+      .index("by_deep", ["o.deep", "n"])
+      .index("by_i", ["i"])
+      .index("by_b", ["b"])
+      .index("sparse_x", ["x", "s"], { sparse: true }),
+  },
+});
+
+type Op = ["eq" | "gt" | "gte" | "lt" | "lte", string, unknown];
+type Spec = { index: string; range: Op[]; desc: boolean; filter?: number; page?: { numItems: number; cursor: string | null; endCursor?: string }; take?: number };
+const read = queryGeneric({
+  args: { spec: v.any() },
+  handler: (ctx, a) => {
+    const spec = a.spec as Spec;
+    let q = (ctx.db as any).query("t").withIndex(spec.index, (b: any) => spec.range.reduce((r, [op, f, x]) => r[op](f, x), b)).order(spec.desc ? "desc" : "asc");
+    if (spec.filter !== undefined) q = q.filter((f: any) => f.gte(f.field("n"), spec.filter));
+    return spec.page ? q.paginate(spec.page) : spec.take === undefined ? q.collect() : q.take(spec.take);
+  },
+});
+const write = mutationGeneric({
+  args: { ops: v.any() },
+  handler: (ctx, a) => {
+    const ops = a.ops as Array<{ insert?: Row; patch?: [string, Row]; replace?: [string, Row]; delete?: string }>;
+    const db = ctx.db as any;
+    return ops.map((o) => (o.insert ? db.insert("t", o.insert) : o.patch ? db.patch(...o.patch) : o.replace ? db.replace(...o.replace) : db.delete(o.delete)));
+  },
+});
+
+function shard(compactFormat: 3 | 4, seed: number) {
+  const driver = createNodeSqliteDriver();
+  const clock = { now: 1_700_000_000_000 };
+  const engine = createEngine({ schema, functions: { t: { read, write } }, driver, compactFormat, now: () => clock.now, random: seededRandom(seed) });
+  engine.migrate();
+  return { driver, engine, clock };
+}
+type Shard = ReturnType<typeof shard>;
+const outcome = (fn: () => unknown): unknown => {
+  try {
+    return fn();
+  } catch (e) {
+    return { error: (e as { code?: string }).code ?? String(e) };
+  }
+};
+
+/** Few of each, so that groups of equal keys are larger than a page, and one that is a prefix of another. */
+const STRINGS = ["", "a", "a", "a", "ab", "a\0", "a\0b", "\0", "é", "\ud800", "z"];
+const NUMBERS = [0, -0, 1, 1, 1, -1, NaN, Infinity, -Infinity, 1.5, Number.MAX_VALUE, Number.MIN_VALUE];
+const ANY: unknown[] = [undefined, null, 1, 1, 1n, -(2n ** 63n), true, false, "a", "a\0", new Uint8Array([0, 255]), [], ["a"], ["a", 1], {}, { k: "a" }, { k: [1, { z: null }] }, NaN];
+
+/** What each read of a walk gave, so that a model whose reads all fail alike is no proof. */
+const seen: string[] = [];
+
+function walk(seed: number) {
+  const r = seededRandom(seed);
+  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
+  const [a, b] = [shard(3, seed), shard(4, seed)];
+  const both = <T,>(what: (s: Shard) => T): T => {
+    const [x, y] = [outcome(() => what(a)), outcome(() => what(b))];
+    expect(y, `SEED=${seed}`).toEqual(x);
+    return y as T;
+  };
+  const opt = (k: string, x: unknown): Row => (x === undefined ? {} : { [k]: x });
+  const doc = (): Row => ({ s: pick(STRINGS), n: pick(NUMBERS), ...opt("x", pick(ANY)), ...(r() < 0.7 ? { o: opt("deep", pick([undefined, null, "a", "ab", 1, NaN])) } : {}), ...opt("i", pick([undefined, 0n, -1n, 2n ** 62n])), ...opt("b", pick([undefined, new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 255, 1])])) });
+  let ids: string[] = [];
+  const mutate = (n: number) => {
+    const ops = Array.from({ length: n }, () => {
+      const k = r();
+      if (!ids.length || k < 0.7) return { insert: doc() };
+      const id = pick(ids);
+      if (k < 0.8) return { patch: [id, r() < 0.5 ? { s: pick(STRINGS) } : { x: pick(ANY), n: pick(NUMBERS) }] };
+      if (k < 0.9) return { replace: [id, doc()] };
+      ids = ids.filter((x) => x !== id);
+      return { delete: id };
+    });
+    // Two in one µs stay apart, a gap between others.
+    for (const s of [a, b]) s.clock.now += seed % 3 ? 0 : 2;
+    const { value, error } = both((s) => ({ value: s.engine.runMutation("t:write", { ops }).value })) as { value: unknown[]; error?: string };
+    expect(error).toBeUndefined();
+    ids.push(...(value.filter((x) => typeof x === "string") as string[]));
+  };
+  mutate(60);
+  const values = (f: string): readonly unknown[] => (f === "s" ? STRINGS : f === "n" ? NUMBERS : f === "o.deep" ? [undefined, null, "a", 1, NaN] : f === "i" ? [undefined, 0n, -1n] : f === "b" ? [undefined, new Uint8Array([0])] : ANY);
+  const range = (index: string): Op[] => {
+    const docs = both((s) => s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc: false } }).value) as Row[];
+    const out: Op[] = [];
+    for (const f of [...INDEXES[index]!, "_creationTime", "_id"]) {
+      const d = pick(docs);
+      const x = f === "_creationTime" ? d._creationTime + pick([0, 0, 0.0004, -0.001, 1e9]) : f === "_id" ? d._id : pick(values(f));
+      if (r() < 0.6) out.push(["eq", f, x]);
+      else {
+        if (r() < 0.6) out.push([pick(["gt", "gte"] as const), f, x]);
+        if (r() < 0.6) out.push([pick(["lt", "lte"] as const), f, f === "_creationTime" ? pick(docs)._creationTime : f === "_id" ? pick(docs)._id : pick(values(f))]);
+        break;
+      }
+    }
+    return out;
+  };
+  const look = (spec: Spec) => {
+    const out = both((s) => {
+      const q = s.engine.runQuery("t:read", { spec });
+      return { value: q.value, readSet: q.readSet, documents: q.usage!.documentsRead };
+    }) as { value: any; error?: string };
+    seen.push(out.error ?? ((out.value.page ?? out.value).length ? "rows" : "none"));
+    return out;
+  };
+  const cursors: string[] = [];
+  for (let step = 0; step < 40; step++) {
+    if (step % 4 === 0) mutate(8);
+    const index = pick(Object.keys(INDEXES));
+    const spec: Spec = { index, range: range(index), desc: r() < 0.5, ...(r() < 0.3 ? { filter: pick([0, 1, NaN]) } : {}) };
+    if (r() < 0.3) look(r() < 0.5 ? spec : { ...spec, take: 1 + Math.floor(r() * 12) });
+    else {
+      const numItems = 1 + Math.floor(r() * 9);
+      let cursor: string | null = null;
+      for (let k = 0; k < 40; k++) {
+        const { value } = look({ ...spec, page: { numItems, cursor } });
+        if (!value?.page || value.isDone) break;
+        cursors.push(value.continueCursor);
+        // The same page again, by where it ended, and now and then a write in between.
+        if (r() < 0.2) look({ ...spec, page: { numItems, cursor, endCursor: value.continueCursor } });
+        if (r() < 0.1) mutate(2);
+        cursor = value.continueCursor;
+      }
+    }
+  }
+  // Below the cursors, whose digest refuses most bytes that nobody made: any bounds, and every key as it is.
+  const t3 = (a.engine as any).table("t");
+  const t4 = (b.engine as any).table("t");
+  const scan = (s: Shard, t: any, index: string, lo: Uint8Array, hi: Uint8Array, asc: boolean, limit: number, mode: boolean | "row", raw: boolean) =>
+    sqlScan((q, ...p) => s.driver.exec(q, ...p).rows, t, index, lo, hi, asc, limit, mode, raw ? { raw: (q, ...p) => s.driver.exec(q, ...p).rows.map((x) => Object.values(x)) } : {}).map((x: ScannedRow) => [bytesToBase64(x.key), x.doc._id]);
+  for (const index of Object.keys(INDEXES)) {
+    const whole = scan(a, t3, index, new Uint8Array(0), Uint8Array.of(0xff), true, 1e6, false, false).map(([k]) => Uint8Array.from(Buffer.from(k as string, "base64")));
+    const bound = (): Uint8Array => {
+      if (!whole.length || r() < 0.05) return pick([new Uint8Array(0), Uint8Array.of(0xff), Uint8Array.of(0)]);
+      const key = pick(whole);
+      const cut = elementsEnd(key, 1 + Math.floor(r() * (INDEXES[index]!.length + 2)));
+      const at = key.slice(0, cut);
+      return pick([() => key, () => keySuccessor(key), () => at, () => prefixEnd(at), () => keySuccessor(at), () => key.slice(0, Math.floor(r() * key.length)), () => concatBytes(at, Uint8Array.of(pick([0, 1, 3, 4, 5, 7, 255]), pick([0, 255])))])();
+    };
+    for (let k = 0; k < 12; k++) {
+      const [x, y] = [bound(), bound()];
+      const [lo, hi] = compareBytes(x, y) <= 0 || r() < 0.05 ? [x, y] : [y, x];
+      const args = [index, lo, hi, r() < 0.5, pick([0, 1, 2, 5, 1000]), pick([true, false, "row"] as const), r() < 0.5] as const;
+      expect(scan(b, t4, ...args), `SEED=${seed} ${index} ${bytesToBase64(lo)} ${bytesToBase64(hi)} ${args.slice(3).join()}`).toEqual(scan(a, t3, ...args));
+    }
+  }
+}
+
+describe("format 4 against format 3", () => {
+  test("random writes, ranges, pages, cursors and bounds", () => {
+    for (let i = 0; i < WALKS; i++) walk(SEED + i);
+    expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
+  }, 600_000);
+
+  test("a cursor made on one goes on in the other", () => {
+    const [a, b] = [shard(3, 1), shard(4, 1)];
+    const ops = Array.from({ length: 30 }, (_, i) => ({ insert: { s: i % 10 ? "a" : "b", n: 1 } }));
+    for (const s of [a, b]) s.engine.runMutation("t:write", { ops });
+    for (const desc of [false, true]) {
+      let cursor: string | null = null;
+      const got: string[] = [];
+      for (let k = 0; ; k++) {
+        const p: any = (k % 2 ? a : b).engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc, page: { numItems: 4, cursor } } }).value;
+        got.push(...p.page.map((d: Row) => d._id));
+        if (p.isDone) break;
+        cursor = p.continueCursor;
+      }
+      expect(got).toEqual((a.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc } }).value as Row[]).map((d) => d._id));
+    }
+  });
+});
+
+describe("what format 4 reads", () => {
+  /** 3,000 documents with one key, and some around them. */
+  const grouped = (format: 3 | 4) => {
+    const s = shard(format, 2);
+    s.engine.runMutation("t:write", { ops: [..."ac"].map((x) => ({ insert: { s: x, n: 0 } })) });
+    for (let k = 0; k < 6; k++) s.engine.runMutation("t:write", { ops: Array.from({ length: 500 }, () => ({ insert: { s: "b", n: 1 } })) });
+    return s;
+  };
+
+  test("a page after a cursor reads one row more than format 3, and two in the middle of a group of equal keys, in both directions", () => {
+    const [a, b] = [grouped(3), grouped(4)];
+    for (const desc of [false, true]) {
+      let cursor: string | null = null;
+      for (let k = 0; k < 12; k++) {
+        const spec: Spec = { index: "by_s", range: [["gte", "s", "a"]], desc, page: { numItems: 100, cursor } };
+        const [x, y] = [a, b].map((s) => s.engine.runQuery("t:read", { spec }));
+        expect(y!.value).toEqual(x!.value);
+        expect(y!.usage!.rowsRead - x!.usage!.rowsRead).toBeLessThanOrEqual(2);
+        cursor = (y!.value as { continueCursor: string }).continueCursor;
+      }
+    }
+    // No two rows with one key: the cursor's own row at most. (Node's driver counts the rows that a statement gives, so not that one.)
+    const [c, d] = [shard(3, 2), shard(4, 2)];
+    for (const s of [c, d]) s.engine.runMutation("t:write", { ops: Array.from({ length: 300 }, (_, i) => ({ insert: { s: String(i + 100), n: i } })) });
+    for (const desc of [false, true]) {
+      let cursor: string | null = null;
+      for (let k = 0; k < 3; k++) {
+        const spec: Spec = { index: "by_s", range: [], desc, page: { numItems: 50, cursor } };
+        const [x, y] = [c, d].map((s) => s.engine.runQuery("t:read", { spec }));
+        expect(y!.value).toEqual(x!.value);
+        expect(y!.usage!.rowsRead - x!.usage!.rowsRead).toBeLessThanOrEqual(cursor === null ? 0 : 1);
+        cursor = (y!.value as { continueCursor: string }).continueCursor;
+      }
+    }
+  });
+
+  test("every statement seeks in the index, by its key and `_rowid`, and sorts nothing", () => {
+    const s = grouped(4);
+    const seen = new Set<string>();
+    const exec = s.driver.exec.bind(s.driver);
+    s.driver.exec = (q: string, ...p: any[]) => {
+      if (q.includes("INDEXED BY")) seen.add(q);
+      return exec(q, ...p);
+    };
+    const ct = (s.engine.runQuery("t:read", { spec: { index: "by_s", range: [["eq", "s", "b"]], desc: false, take: 1 } }).value as Row[])[0]!._creationTime;
+    for (const desc of [false, true]) {
+      const p: any = s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc, page: { numItems: 5, cursor: null } } }).value;
+      s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc, page: { numItems: 5, cursor: p.continueCursor } } });
+      s.engine.runQuery("t:read", { spec: { index: "by_s", range: [["eq", "s", "b"], ["gt", "_creationTime", ct], ["lt", "_creationTime", ct + 1]], desc, take: 5 } });
+    }
+    const plans = [...seen].map((q) => (exec(`EXPLAIN QUERY PLAN ${q}`, ...Array.from({ length: q.split("?").length - 1 }, () => null)).rows as Array<{ detail: string }>).map((x) => x.detail).join("; "));
+    expect(plans.length).toBeGreaterThanOrEqual(4);
+    for (const p of plans) expect(p).toMatch(/^SEARCH t USING INDEX t__by_s \(_t_by_s(>\? AND _t_by_s<\?|=\? AND rowid>\? AND rowid<\?)\)$/);
+  });
+});
+
+describe("which tables are of format 4", () => {
+  const engine = (driver: ReturnType<typeof createNodeSqliteDriver>, t: any, compactFormat?: 3 | 4) => {
+    const e = createEngine({ schema: defineSchema({ tables: { t } }), driver, ...(compactFormat ? { compactFormat } : {}) });
+    e.migrate();
+    while (!e.backfillStep(100).done);
+    return e;
+  };
+  const columns = (d: ReturnType<typeof createNodeSqliteDriver>) => (d.exec(`SELECT name FROM pragma_table_info('t') WHERE name GLOB '_[a-z]_*'`).rows as Array<{ name: string }>).map((x) => x.name);
+  const marker = (d: ReturnType<typeof createNodeSqliteDriver>) => d.exec(`SELECT value FROM _ember_meta WHERE key = 'storage'`).rows[0]?.value;
+  const plain = () => defineTable({ s: v.string() });
+
+  test("a new one; an index that is added takes the form of the others, and a deploy never moves a table", () => {
+    const old = createNodeSqliteDriver();
+    engine(old, plain().index("by_s", ["s"]), 3);
+    engine(old, plain().index("by_s", ["s"]).index("two", ["s", "s2" as "s"].slice(0, 1) as ["s"]));
+    expect([columns(old), marker(old)]).toEqual([["_k_by_s", "_k_two"], "3"]);
+    const now = createNodeSqliteDriver();
+    engine(now, plain().index("by_s", ["s"]));
+    engine(now, plain().index("by_s", ["s"]).index("two", ["s"]), 3);
+    expect([columns(now), marker(now)]).toEqual([["_t_by_s", "_t_two"], "4"]);
+  });
+
+  test("the first index of a table without any is of the new format, and the marker comes with it: an older runtime may use the shard until then", () => {
+    const d = createNodeSqliteDriver();
+    const e = engine(d, plain());
+    e.runMutation(mutationGeneric({ handler: (ctx) => [1, 2].map((x) => (ctx.db as any).insert("t", { s: `${x}` })) }) as any);
+    expect(marker(d)).toBe("3");
+    const pinned = createNodeSqliteDriver();
+    engine(pinned, plain());
+    engine(pinned, plain().index("by_s", ["s"]), 3);
+    expect([columns(pinned), marker(pinned)]).toEqual([["_k_by_s"], "3"]);
+    const after = engine(d, plain().index("by_s", ["s"]));
+    expect([columns(d), marker(d)]).toEqual([["_t_by_s"], "4"]);
+    expect((after.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex("by_s", (q: any) => q.eq("s", "2")).collect() }) as any).value as Row[]).map((x) => x.s)).toEqual(["2"]);
+  });
+
+  test("an import takes one back to classic storage with every key whole, also those that the document no longer gives", () => {
+    const [a, b] = [shard(3, 5), shard(4, 5)];
+    const ops = [...STRINGS.map((s, i) => ({ insert: { s, n: i, ...(i % 2 ? { x: ANY[i] ?? null } : {}) } }))];
+    const keys = (s: Shard) => {
+      s.engine.runMutation("t:write", { ops });
+      s.engine.importer.begin({ tables: ["t"] });
+      const names = (s.driver.exec(`SELECT name FROM pragma_table_info('t') WHERE name GLOB '_k_*' ORDER BY name`).rows as Array<{ name: string }>).map((c) => c.name);
+      return s.driver.exec(`SELECT _id, ${names.map((c) => `"${c}", typeof("${c}") AS "is ${c}"`).join(", ")} FROM t ORDER BY _rowid`).rows;
+    };
+    const got = keys(b);
+    expect(got).toEqual(keys(a));
+    // (The half of a pair, which the column gives back as U+FFFD.)
+    expect(decodeKey(got[STRINGS.indexOf("\ud800")]!._k_by_s as Uint8Array)[0]).toBe("\ud800");
+  });
+});
+
+describe("elementsEnd", () => {
+  test("is where the elements end, and -1 when they do not", () => {
+    for (const x of [...ANY, ...STRINGS, ...NUMBERS, { a: { b: ["\0", { c: 1 }] }, d: 2 }]) {
+      const [one, rest] = [encodeKey([x]), encodeKey([5, "t"])];
+      const all = concatBytes(one, rest);
+      expect(elementsEnd(all, 1)).toBe(one.length);
+      expect(elementsEnd(all, 3)).toBe(all.length);
+      expect(elementsEnd(all, 4)).toBe(-1);
+      // (Cut within an escaped NUL, what is left reads as a whole string.)
+      for (let n = 0; n < one.length; n++) if (one[n] !== 0xff) expect(elementsEnd(one.slice(0, n), 1)).toBe(-1);
+    }
+    expect(elementsEnd(Uint8Array.of(0xff), 1)).toBe(-1);
+    expect(elementsEnd(new Uint8Array(0), 0)).toBe(0);
+  });
+});

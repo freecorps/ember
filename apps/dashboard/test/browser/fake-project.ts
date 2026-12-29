@@ -422,7 +422,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
               indexes: [{ name: "by_author", kind: "db", fields: ["author"] }, { name: "search_body", kind: "search", fields: ["body"], searchField: "body", filterFields: [] }],
               shard: null,
               replicated: { to: ["org"] },
-              sql: { table: "messages", columns: ["_rowid", "_id", "_creationTime", "author", "pinned", "replyTo", "attachment", "_json", "_k_by_author"] },
+              sql: { table: "messages", columns: ["_rowid", "_id", "_creationTime", "author", "pinned", "replyTo", "attachment", "_json"] },
             },
             {
               name: "projection:orgSummary",

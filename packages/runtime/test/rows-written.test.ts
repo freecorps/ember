@@ -166,10 +166,10 @@ describe("rows written per operation", () => {
     expect(sched).toBeCloseTo(8.13 + ROW + RECORDED, 1);
   }, 240_000);
 
-  it("compact format 3 in a Durable Object: no `_k_by_creation_time` column, marker 3, same rows written", async ({ annotate }) => {
-    const shard = "rows:format3";
+  it("compact format 4 in a Durable Object: no `_k_*` column, marker 4, same rows written", async ({ annotate }) => {
+    const shard = "rows:format4";
     const c = await connect(shard);
-    await hello(c, "format3-client");
+    await hello(c, "format4-client");
     for (let i = 0; i < 270; i++) await mut(c, "runs:add", { label: `warm${i}` });
     const insert = await perOp(shard, 20, (i) => mut(c, "runs:add", { label: `r${i}` }));
     c.close();
@@ -182,9 +182,9 @@ describe("rows written per operation", () => {
         keyBytes: Number(one(`SELECT avg(1 + 8 + 1 + length(CAST("_id" AS BLOB)) + 1) AS b FROM runs`).b),
       };
     });
-    expect(info.ddl).not.toContain("_k_by_creation_time");
-    expect(info.marker).toBe("3");
-    const report = `compact format 3 (shard ${shard}): insert (WS, dedup) ${Math.round(insert * 100) / 100} rows written; ${info.keyBytes} bytes of by_creation_time key no longer stored per document`;
+    expect(info.ddl).not.toContain("_k_");
+    expect(info.marker).toBe("4");
+    const report = `compact format 4 (shard ${shard}): insert (WS, dedup) ${Math.round(insert * 100) / 100} rows written; ${info.keyBytes} bytes of by_creation_time key no longer stored per document`;
     console.error(report);
     await annotate(report);
     // The column was never indexed: rows written are the format 2 budget (insert test above, with the guard's row).

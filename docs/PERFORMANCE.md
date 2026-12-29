@@ -299,12 +299,12 @@ cd bench/megatenant && RUNS=3 bun run bench    # the baseline above: 3 runs per 
 
 Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with your shell's pid in it). `run.ts` warns when no lock is held, and refuses to start while the lock is held by a process that is not one of its ancestors.
 
-## Storage: bytes per document (#251, local): baseline
+## Storage: bytes per document (#251, local)
 
 `bench/megatenant/storage.ts`: one tenant's table of 50,000 rows with 14 indexes, 12 of them led by the shard field, loaded through the engine on `node:sqlite` in each storage format. SQLite's files are the same as in a Durable Object, so the bytes carry over. The times are the engine's alone, in memory: compare them with each other. Full table, per index: [evidence/storage.md](../bench/megatenant/evidence/storage.md).
 
-| 50k rows, commit `3e3bbe939a`, Apple M3, median of 5 | compact 3 (new) | compact 2 (older) | classic, Convex ids (imported) |
-|---|---|---|---|
+| 50k rows, commit `d8ba1e9e88`, Apple M3, median of 3 | compact 4 (new) | compact 3 (older) | compact 2 (older still) | classic, Convex ids (imported) |
+|---|---|---|---|---|
 | **bytes per document** | **3,692.5** | **3,692.5** | **3,680.3** |
 | of that, the indexes' B-trees | 1,636.4 | 1,636.4 | 1,627.3 |
 | `_k_*` columns, in the row | 1,238.1 | 1,283.1 | 1,254.5 |

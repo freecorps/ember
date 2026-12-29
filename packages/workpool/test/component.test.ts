@@ -260,7 +260,7 @@ describe("workpool: parallelism and order", () => {
     const { h, enqueue, drain } = setup();
     enqueue({ labels: ["x", "y", "z"], batch: true });
     const [a] = enqueue({ labels: ["k"], item: { key: "doc-1" } });
-    const entries = () => h.sql(`SELECT count(*) AS n FROM "aiPool$work" WHERE "_k_by_key" IS NOT NULL`)[0]!.n;
+    const entries = () => h.sql(`SELECT count(*) AS n FROM "aiPool$work" WHERE "_t_by_key" IS NOT NULL`)[0]!.n;
     // Before (plain index): 4 index entries, one per item; now only the keyed one (one index row less per insert).
     expect(h.sql(`SELECT count(*) AS n FROM "aiPool$work"`)[0]!.n).toBe(4);
     expect(entries()).toBe(1);

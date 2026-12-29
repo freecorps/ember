@@ -2,12 +2,19 @@
 // a range scan over the index's encoded key column:
 //
 //   SELECT * FROM t INDEXED BY "t__idx" WHERE "_k_idx" >= ? AND "_k_idx" < ? ORDER BY "_k_idx" ASC|DESC LIMIT ?
+// (`_t_idx`, then `_rowid`, on storage format 4: `tieScan`)
+//
+// Everything here but `sqlScan` knows an index's whole key alone, `[fields..., _creationTime, _id]`: cursors, read sets and ranges.
+// What a table's columns hold of it is for `sqlScan` to know (storage.ts).
 //
 // Rows stream in batches (keyset continuation) so `.filter()` (evaluated in JS) can stop after n matches. Every
 // read records the key range it actually covered: when it stopped early, only up to the last row examined.
 
 import {
   compareBytes,
+  concatBytes,
+  decodeKey,
+  elementsEnd,
   encodeKey,
   keySuccessor,
   rangeFor,
@@ -135,6 +142,8 @@ export interface TableRuntime {
    * `_rowid` and computes each row's key from `_creationTime` and `_id` (`creationScan`).
    */
   v3?: boolean;
+  /** Compact format 4 (storage.ts, implies `v3`): the key columns hold the fields alone, read by `tieScan`. */
+  v4?: boolean;
 }
 
 /** A row read through an index: its encoded key and the decoded document. */
@@ -613,9 +622,26 @@ export function sqlScan(
   dataOnly: boolean | "row" = false,
   opts?: ScanOptions,
 ): ScannedRow[] {
-  const filter = dataOnly === false ? undefined : fitFilter(opts?.filter, 5);
+  const filter = dataOnly === false ? undefined : fitFilter(opts?.filter, 6);
   const raw = dataOnly === true ? opts?.raw : undefined;
   if (t.v3 && index === "by_creation_time") return creationScan(exec, t, lo, hi, asc, limit, dataOnly, filter, raw);
+  if (t.v4) return tieScan(exec, t, index, lo, hi, asc, limit, dataOnly, filter, raw);
+  return keyScan(exec, t, index, lo, hi, asc, limit, dataOnly, filter, raw);
+}
+
+/** The rows whose stored key (`keyColumn`) is in `[lo, hi)`, in its order and then that of `_rowid`. */
+function keyScan(
+  exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
+  t: TableRuntime,
+  index: string,
+  lo: Uint8Array,
+  hi: Uint8Array,
+  asc: boolean,
+  limit: number,
+  dataOnly: boolean | "row",
+  filter: PushedFilter | undefined,
+  raw: RawExec | undefined,
+): ScannedRow[] {
   const sql = scanSql(t, index, asc, dataOnly, filter);
   const range: SqlValue[] = t.compact && index === "by_creation_time" ? [rowidBound(lo, false), rowidBound(hi, true), lo, hi, limit] : [lo, hi, limit];
   const params = filter ? [...filter.params, ...range] : range;
@@ -625,7 +651,7 @@ export function sqlScan(
     const out: ScannedRow[] = new Array(rows.length);
     for (let i = 0; i < rows.length; i++) {
       const vals = rows[i]!;
-      out[i] = new RawScannedRow(asBytes(vals[n]), t, vals, 0, filter ? verdict(vals[n + 1]) : undefined);
+      out[i] = new RawScannedRow(asBytes(vals[n]), t, vals, 0, filter ? verdict(vals[n + 1]) : undefined, t.v4);
     }
     return out;
   }
@@ -634,9 +660,93 @@ export function sqlScan(
   const out: ScannedRow[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    out[i] = new SqlScannedRow(asBytes(row[kc]), t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined);
+    out[i] = new SqlScannedRow(asBytes(row[kc]), t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined, t.v4);
   }
   return out;
+}
+
+/**
+ * A bound of a format 4 scan, on the columns that a row has: `at` on the stored key and, when there is a `tail`, `tail` on
+ * `[_creationTime, _id]` of the rows whose stored key is `at`.
+ */
+type TieBound = { at: Uint8Array; tail?: Uint8Array };
+
+/**
+ * A row's whole key is its stored key and then a tag of 0x04 (the number `_creationTime`). So of the rows with the fields of a bound, the
+ * bound parts those of one group only when it goes on with that tag too. With a lower one it is before the whole group, which is
+ * where its fields alone are; with a higher one, or fewer fields, comparing it with the stored key as it is says the same.
+ */
+function tieBound(key: Uint8Array, fields: number): TieBound {
+  const end = elementsEnd(key, fields);
+  if (end < 0 || end === key.length || key[end]! > 0x04) return { at: key };
+  const at = key.subarray(0, end);
+  return key[end] === 0x04 ? { at, tail: key.subarray(end) } : { at };
+}
+
+const NO_BYTES = new Uint8Array(0);
+/** After every `[_creationTime, _id]`. */
+const PAST_ALL = Uint8Array.of(0xff);
+
+/**
+ * A `db` index of format 4 (storage.ts): the rows whose whole key `[fields..., _creationTime, _id]` is in `[lo, hi)`. A bound within a group
+ * of equal stored keys (a cursor, the next batch of a read, a range on `_creationTime`) gives that group a statement of its own, a range of
+ * `_rowid`: SQLite would read the group from its start for `(key, _rowid) > (?, ?)`. So at most three, and each runs only while the
+ * ones before it left room.
+ */
+function tieScan(
+  exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
+  t: TableRuntime,
+  index: string,
+  lo: Uint8Array,
+  hi: Uint8Array,
+  asc: boolean,
+  limit: number,
+  dataOnly: boolean | "row",
+  filter: PushedFilter | undefined,
+  raw: RawExec | undefined,
+): ScannedRow[] {
+  if (!(limit > 0) || compareBytes(lo, hi) >= 0) return [];
+  const fields = t.manifest.indexes.find((i) => i.name === index && i.kind === "db")!.fields.length;
+  const from = tieBound(lo, fields);
+  const to = tieBound(hi, fields);
+  const group = (key: Uint8Array, a: Uint8Array, b: Uint8Array, n: number, past?: number) => creationScan(exec, t, a, b, asc, n, dataOnly, filter, raw, { index, key, past });
+  if (from.tail && to.tail && compareBytes(from.at, to.at) === 0) return group(from.at, from.tail, to.tail, limit);
+  // The rest of the group of a cursor is mostly empty: the group has the cursor's own row and no other. So first whether there is one, which
+  // costs a tenth of the whole statement: that is dear for its columns even when it finds nothing.
+  const rest = (key: Uint8Array, a: Uint8Array, b: Uint8Array, n: number, own: readonly [ct: number, id: string]): ScannedRow[] => {
+    const first = exec(nearSql(t, index, asc), key, rowidBound(a, false), rowidBound(b, true), ...own)[0];
+    return first ? group(key, a, b, n, Number(first._rowid) + (asc ? -1 : 1)) : [];
+  };
+  const parts: Array<(n: number) => ScannedRow[]> = [];
+  if (from.tail) parts.push((n) => rest(from.at, from.tail!, PAST_ALL, n, leftOut(from.tail!, false)));
+  // (No stored key is another one and more: its successor is past that one alone.)
+  const start = from.tail ? keySuccessor(from.at) : from.at;
+  if (compareBytes(start, to.at) < 0) parts.push((n) => keyScan(exec, t, index, start, to.at, asc, n, dataOnly, filter, raw));
+  if (to.tail) parts.push((n) => rest(to.at, NO_BYTES, to.tail!, n, leftOut(to.tail!, true)));
+  if (!asc) parts.reverse();
+  let out: ScannedRow[] = [];
+  for (const part of parts) {
+    if (out.length >= limit) break;
+    const rows = part(limit - out.length);
+    out = out.length ? out.concat(rows) : rows;
+  }
+  return out;
+}
+
+const NO_ROW = [0, ""] as const;
+
+/** `_creationTime` and `_id` of the row that a bound names and leaves out, as a cursor does (a lower one is what comes after its row). */
+function leftOut(tail: Uint8Array, upper: boolean): readonly [ct: number, id: string] {
+  const end = elementsEnd(tail, 2);
+  if (end < 0 || (end === tail.length) !== upper) return NO_ROW;
+  const [ct, id] = decodeKey(tail.subarray(0, end));
+  return typeof ct === "number" && typeof id === "string" ? [ct, id] : NO_ROW;
+}
+
+/** The first row of a part of a group that is not the one that the bound leaves out (`leftOut`). */
+function nearSql(t: TableRuntime, index: string, asc: boolean): string {
+  return cached(creationSqlCache, t, `${asc ? 1 : 0}\u0000${index}`, () =>
+    `SELECT "_rowid" FROM ${q(t.name)} INDEXED BY ${q(`${t.name}__${index}`)} WHERE ${q(keyColumn(index, t)!)} = ? AND "_rowid" >= ? AND "_rowid" <= ? AND NOT ("_creationTime" = ? AND "_id" = ?) ORDER BY "_rowid" ${asc ? "ASC" : "DESC"} LIMIT 1`);
 }
 
 /** The column a pushed filter's verdict is read as (fields cannot start with "_"). */
@@ -671,7 +781,8 @@ const HEAVY = new Set(["text", "bytes", "int64"]);
  * A scanned SQL row whose document is decoded on first use: a `.filter()` scan that stops at its n-th match never
  * decodes the rest of the batch. Decoded once (the same object on every read of `doc`). The key of a compact format 3
  * `by_creation_time` row (`creationScan`) is computed on first use too, from `_creationTime` and `_id`: a scan reads
- * only the last one (where it continues or stops) and a cursor's.
+ * only the last one (where it continues or stops) and a cursor's. `tied`: `k` is the key as format 4 stores it, and the whole one is
+ * that and those two.
  */
 class SqlScannedRow implements ScannedRow {
   private decoded: Doc | undefined;
@@ -681,8 +792,10 @@ class SqlScannedRow implements ScannedRow {
     private readonly raw: SqlRow,
     readonly row: SqlRow | undefined,
     readonly match: boolean | undefined,
+    private tied = false,
   ) {}
   get key(): Uint8Array {
+    if (this.tied) (this.k = concatBytes(this.k!, creationKey(this.raw))), (this.tied = false);
     return (this.k ??= creationKey(this.raw));
   }
   get doc(): Doc {
@@ -703,9 +816,14 @@ class RawScannedRow implements ScannedRow {
     private readonly vals: SqlValue[],
     private readonly base: number,
     readonly match: boolean | undefined,
+    private tied = false,
   ) {}
   get key(): Uint8Array {
-    return (this.k ??= encodeKey([Number(this.vals[this.base + 1]), String(this.vals[this.base])]));
+    if (this.k && !this.tied) return this.k;
+    const own = encodeKey([Number(this.vals[this.base + 1]), String(this.vals[this.base])]);
+    this.k = this.tied ? concatBytes(this.k!, own) : own;
+    this.tied = false;
+    return this.k;
   }
   get doc(): Doc {
     return (this.decoded ??= decodeValues(this.t.layout, this.vals, this.base));
@@ -740,7 +858,7 @@ function cached(cache: WeakMap<TableRuntime, Map<string, string>>, t: TableRunti
 }
 
 function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean | "row", filter: PushedFilter | undefined): string {
-  const k = `${index}\u0000${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.compact ? 1 : 0}${filter ? `\u0000${filter.sql}` : ""}`;
+  const k = `${index}\u0000${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.v4 ? 2 : t.compact ? 1 : 0}${filter ? `\u0000${filter.sql}` : ""}`;
   return cached(scanSqlCache, t, k, () => {
     const kc = keyColumn(index, t)!;
     const col = q(kc);
@@ -749,7 +867,7 @@ function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean
     const rest =
       t.compact && index === "by_creation_time"
         ? `FROM ${q(t.name)} WHERE "_rowid" >= ? AND "_rowid" <= ? AND ${col} >= ? AND ${col} < ? ORDER BY "_rowid" ${asc ? "ASC" : "DESC"} LIMIT ?`
-        : `FROM ${q(t.name)} INDEXED BY ${q(`${t.name}__${index}`)} WHERE ${col} >= ? AND ${col} < ? ORDER BY ${col} ${asc ? "ASC" : "DESC"} LIMIT ?`;
+        : `FROM ${q(t.name)} INDEXED BY ${q(`${t.name}__${index}`)} WHERE ${col} >= ? AND ${col} < ? ORDER BY ${col} ${asc ? "ASC" : "DESC"}${t.v4 ? `, "_rowid" ${asc ? "ASC" : "DESC"}` : ""} LIMIT ?`;
     if (!dataOnly) return `SELECT * ${rest}`;
     return scanStatement(t, dataOnly === "row" ? ["_rowid", ...t.layout.dataColumns] : t.layout.dataColumns, [kc], filter, dataOnly === true, rest);
   });
@@ -760,8 +878,9 @@ const MAX_ROWID = Number.MAX_SAFE_INTEGER;
 const boundView = new DataView(new ArrayBuffer(8));
 
 /**
- * A `_rowid` (µs) bound that contains every row whose `by_creation_time` key is past `key` (`upper`: before it),
- * widened by 2 µs: the key column filters exactly. Keys are `[_creationTime, _id]`; a bound that does not start with
+ * A `_rowid` (µs) bound that contains every row whose `by_creation_time` key is past `key` (`upper`: before it), and of the rows
+ * beyond it at most the one in the same µs: the key filters exactly. A row's `_rowid` is its `_creationTime` rounded to µs
+ * (an insert, an id of the caller, a conversion from classic storage), and rounding keeps the order. Keys are `[_creationTime, _id]`; a bound that does not start with
  * a full number is before (or after) every number.
  */
 function rowidBound(key: Uint8Array, upper: boolean): number {
@@ -777,7 +896,8 @@ function rowidBound(key: Uint8Array, upper: boolean): number {
   for (let i = 1; i < 8; i++) boundView.setUint8(i, negative ? key[i + 1]! ^ 0xff : key[i + 1]!);
   const ms = boundView.getFloat64(0);
   if (Number.isNaN(ms)) return upper ? MAX_ROWID : MIN_ROWID;
-  const us = upper ? Math.ceil(ms * 1000) + 2 : Math.floor(ms * 1000) - 2;
+  // (SQLite, which rounded for the conversion, takes a half away from zero, and JS up.)
+  const us = Math.round(ms * 1000) - (!upper && ms < 0 ? 1 : 0);
   return Math.min(MAX_ROWID, Math.max(MIN_ROWID, us));
 }
 
@@ -840,12 +960,12 @@ function creationBound(key: Uint8Array, upper: boolean): CreationBound {
 
 const creationSqlCache = new WeakMap<TableRuntime, Map<string, string>>();
 
-function creationSql(t: TableRuntime, asc: boolean, dataOnly: boolean | "row", lo: CreationBound, hi: CreationBound, filter: PushedFilter | undefined): string {
+function creationSql(t: TableRuntime, asc: boolean, dataOnly: boolean | "row", lo: CreationBound, hi: CreationBound, filter: PushedFilter | undefined, index: string | undefined): string {
   // "row" selects what `true` does (`_rowid` is there already), unless a pushed filter hides rejected rows' columns.
-  const k = `${asc ? 1 : 0}${dataOnly ? 1 : 0}${lo.strict ? 1 : 0}${hi.strict ? 1 : 0}${filter ? `${dataOnly === true ? 1 : 0}\u0000${filter.sql}` : ""}`;
+  const k = `${asc ? 1 : 0}${dataOnly ? 1 : 0}${lo.strict ? 1 : 0}${hi.strict ? 1 : 0}${index ?? ""}${filter ? `\u0000${dataOnly === true ? 1 : 0}\u0000${filter.sql}` : ""}`;
   return cached(creationSqlCache, t, k, () => {
     const rest =
-      `FROM ${q(t.name)} WHERE "_rowid" >= ? AND "_rowid" <= ? ` +
+      `FROM ${q(t.name)} ${index === undefined ? "WHERE" : `INDEXED BY ${q(`${t.name}__${index}`)} WHERE ${q(keyColumn(index, t)!)} = ? AND`} "_rowid" >= ? AND "_rowid" <= ? ` +
       `AND "_creationTime" ${lo.strict ? ">" : ">="} ? AND "_creationTime" ${hi.strict ? "<" : "<="} ? ORDER BY "_rowid" ${asc ? "ASC" : "DESC"} LIMIT ?`;
     // `_rowid` (the loop below continues from the last one) and what the document needs: no `_k_*` BLOBs.
     return dataOnly ? scanStatement(t, ["_rowid", ...t.layout.dataColumns], [], filter, dataOnly === true, rest) : `SELECT * ${rest}`;
@@ -859,6 +979,10 @@ function creationSql(t: TableRuntime, asc: boolean, dataOnly: boolean | "row", l
  * can only be one in the same `_creationTime` as a bound (a cursor's own row): the first statement asks for one more
  * row then, and the scan goes on from the last `_rowid` whenever skipped rows left it short, so the result is exact
  * however many rows a bound skips. With `raw`, rows are arrays: `_rowid`, then `layout.dataColumns`, then the verdict.
+ *
+ * `group` (`tieScan`): the same over the rows whose stored key of a format 4 index is `key`, which SQLite has in the order of
+ * `_rowid` too. `lo` and `hi` stay bounds on `[_creationTime, _id]`; the rows' keys are the index's. `past`: the scan starts after this
+ * `_rowid`: no row up to it is in range.
  */
 function creationScan(
   exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
@@ -870,17 +994,21 @@ function creationScan(
   dataOnly: boolean | "row",
   filter: PushedFilter | undefined,
   raw: RawExec | undefined,
+  group?: { index: string; key: Uint8Array; past: number | undefined },
 ): ScannedRow[] {
   const out: ScannedRow[] = [];
   if (!(limit > 0) || compareBytes(lo, hi) >= 0) return out;
   const cLo = creationBound(lo, false);
   const cHi = creationBound(hi, true);
-  const sql = creationSql(t, asc, dataOnly, cLo, cHi, filter);
-  const ahead = filter ? filter.params : [];
+  const sql = creationSql(t, asc, dataOnly, cLo, cHi, filter, group?.index);
+  const ahead: SqlValue[] = [...(filter ? filter.params : []), ...(group ? [group.key] : [])];
+  const tied = group !== undefined;
   const n = t.layout.dataColumns.length;
   let rLo = rowidBound(lo, false);
   let rHi = rowidBound(hi, true);
-  let want = limit + ((asc ? cLo : cHi).exact ? 0 : 1);
+  const past = group?.past;
+  if (past !== undefined) asc ? (rLo = past + 1) : (rHi = past - 1);
+  let want = limit + ((asc ? cLo : cHi).exact || past !== undefined ? 0 : 1);
   // A row strictly between these numbers is in range without its key: only rows at a bound's own number are encoded
   // and compared (their keys are kept, the others computed on use).
   const fLo = fastBound(lo, false);
@@ -900,7 +1028,7 @@ function creationScan(
           key = encodeKey([ct, String(vals[1])]);
           if (compareBytes(key, lo) < 0 || compareBytes(key, hi) >= 0) continue;
         }
-        out.push(new RawScannedRow(key, t, vals, 1, filter ? verdict(vals[1 + n]) : undefined));
+        out.push(new RawScannedRow(group?.key ?? key, t, vals, 1, filter ? verdict(vals[1 + n]) : undefined, tied));
         if (out.length >= limit) return out;
       }
     } else {
@@ -915,7 +1043,7 @@ function creationScan(
           key = creationKey(row);
           if (compareBytes(key, lo) < 0 || compareBytes(key, hi) >= 0) continue;
         }
-        out.push(new SqlScannedRow(key, t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined));
+        out.push(new SqlScannedRow(group?.key ?? key, t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined, tied));
         if (out.length >= limit) return out;
       }
     }

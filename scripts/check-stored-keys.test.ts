@@ -20,6 +20,7 @@ describe("check-stored-keys", () => {
     expect(lines("if (/^_k_/.test(c)) skip();")).toEqual([1]);
     expect(lines('for (const c in row) if (c.startsWith("_k_")) skip();')).toEqual([1]);
     expect(lines("const x = row._k_by_org;")).toEqual([1]);
+    expect(lines("const x = row._t_by_org, c = `_t_${name}`;")).toEqual([1, 1]);
     expect(lines('const c = "_k" + "_" + name;')).toEqual([1]);
     expect(lines('const c = ["_k", name].join("_");')).toEqual([1]);
     expect(lines("if (/^_k[_]/.test(c)) skip();")).toEqual([1]);
@@ -30,7 +31,7 @@ describe("check-stored-keys", () => {
   test("comments and names with `_k_` inside are fine", () => {
     expect(lines("// `_k_by_org` holds the key\n/** \"_k_x\" */\nconst a = 1;")).toEqual([]);
     expect(lines("const risk_k_factor = 1;")).toEqual([]);
-    expect(lines('const a = "top_k_results", b = "top_k";')).toEqual([]);
+    expect(lines('const a = "top_k_results", b = "top_k", c = "last_t_x";')).toEqual([]);
   });
 
   test("the files that may name it exist, and their code still does", () => {

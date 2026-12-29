@@ -332,7 +332,7 @@ describe("GET /api/_ember/data (admin data browser)", () => {
     const p1 = await get(`shard=${shard}&table=messages&limit=2`);
     expect(p1.body).toMatchObject({ ok: true, table: "messages", done: false });
     expect(p1.body.rows.map((r: any) => r.body)).toEqual(["m0", "m1"]);
-    expect(Object.keys(p1.body.rows[0]).some((k) => k.startsWith("_k_"))).toBe(false);
+    expect(Object.keys(p1.body.rows[0]).some((k) => /^_[kt]_/.test(k))).toBe(false);
     const p2 = await get(`shard=${shard}&table=messages&limit=2&cursor=${p1.body.cursor}`);
     expect(p2.body.rows.map((r: any) => r.body)).toEqual(["m2", "m3"]);
     const p3 = await get(`shard=${shard}&table=messages&limit=2&cursor=${p2.body.cursor}`);

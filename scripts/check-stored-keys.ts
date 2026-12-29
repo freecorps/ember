@@ -1,7 +1,7 @@
 // `bun run lint:stored-keys` (docs/design/key-format-4.md §5): the column of a row that holds an index's key is named in
 // one place, `packages/server/src/storage.ts` (`keyColumn`, `indexOfKeyColumn`). What a column holds depends on the storage
 // of its table, so code that writes the name itself would read or write another table's form. The check fails on a string,
-// template or regular expression that names one (`_k_`, or `_k` by itself, to be put together), in packages/*/src, apps/*/src
+// template or regular expression that names one (`_k_`, `_t_`, or `_k` and `_t` by themselves, to be put together), in packages/*/src, apps/*/src
 // and bench/*, anywhere else. Comments and tests may name it: a test says what a format is.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -19,14 +19,14 @@ export const KEY_COLUMN_FILES: Record<string, string> = {
   "packages/offline/src/indexeddb.ts": "a property of its own IndexedDB records, which hold the whole key in every format",
 };
 
-/** `_k_by_org`, and `_k` alone (`"_k" + "_"`, `LIKE '\\_k\\_%'`, `/^_k[_]/`); not `top_k_results`. */
-const NAME = /(?<![A-Za-z0-9])_k(?![A-Za-z0-9])/;
+/** `_k_by_org`, `_t_by_org`, and `_k` alone (`"_k" + "_"`, `LIKE '\\_k\\_%'`, `/^_k[_]/`); not `top_k_results`. */
+const NAME = /(?<![A-Za-z0-9])_[kt](?![A-Za-z0-9])/;
 
 const holdsName = (node: ts.Node): boolean => {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node)) return NAME.test(node.text);
   if (ts.isRegularExpressionLiteral(node) || ts.isJsxText(node)) return NAME.test(node.text);
-  // (`_k` is what a destructuring calls a name it throws away.)
-  return ts.isIdentifier(node) && node.text.startsWith("_k_");
+  // (`_k` or `_t` is what a destructuring calls a name it throws away.)
+  return ts.isIdentifier(node) && /^_[kt]_/.test(node.text);
 };
 
 /** The places of one file (`path` relative to the repo root) that name a key column where it may not. */

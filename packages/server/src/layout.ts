@@ -8,6 +8,7 @@
 //   "_json"           TEXT NOT NULL        every other field, plus values a column cannot hold (NaN, -0, ...)
 //   "_k_<index>"      BLOB                 encoded key [fields..., _creationTime, _id] per db index (and by_creation_time,
 //                                          except in compact format 3: storage.ts)
+//   "_t_<index>"      BLOB                 its place on compact format 4: encoded key [fields...]
 //   "_legacy"         INTEGER              compact tables converted from classic ones: 1 on rows written before
 //   "_e2ee"           TEXT                 `.e2ee()` tables only (e2ee.ts): the envelope as tagged JSON, NULL in clear
 //   "_bi_<name>"      TEXT                 `.e2ee()` blind indexes (base64url HMACs written by the client)

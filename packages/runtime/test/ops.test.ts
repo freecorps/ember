@@ -283,8 +283,8 @@ describe("migration status", () => {
     const marker = async () => (await sql(`SELECT value FROM _ember_meta WHERE key = 'storage'`))[0]?.value;
     // As if a newer runtime had converted this shard and the Worker was then rolled back (and the schema with it).
     const original = await marker();
-    expect(original).toBe("3");
-    await sql(`UPDATE _ember_meta SET value = '4' WHERE key = 'storage'`);
+    expect(original).toBe("4");
+    await sql(`UPDATE _ember_meta SET value = '5' WHERE key = 'storage'`);
     const tables = await sql(`SELECT name FROM sqlite_master ORDER BY name`);
     try {
       setEmberConfig({ ...config, schema: schemaV2 });
@@ -295,11 +295,11 @@ describe("migration status", () => {
         schemaVersion: config.schema.manifest.version,
         migrationError: { code: "StorageFormatTooNew", message: expect.stringContaining("newer Ember runtime") },
       });
-      expect(st.migrationError?.message).toContain("storage format 4");
+      expect(st.migrationError?.message).toContain("storage format 5");
       const q = await api("query", { fn: "messages:list", args: { channel: "s" }, shard });
       expect(q.body.error.code).toBe("StorageFormatTooNew");
       expect((await api("mutation", { fn: "messages:send", args: { channel: "s", body: "x" }, shard })).body.error.code).toBe("StorageFormatTooNew");
-      expect(await marker()).toBe("4");
+      expect(await marker()).toBe("5");
       expect(await sql(`SELECT name FROM sqlite_master ORDER BY name`)).toEqual(tables);
     } finally {
       await sql(`UPDATE _ember_meta SET value = '${original}' WHERE key = 'storage'`);

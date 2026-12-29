@@ -439,11 +439,11 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
 /** `defineApp({ storage })`. */
 export interface AppStorage {
   /**
-   * The compact format of the tables migrations create from now on (contracts.md "Compact storage"). Default 3;
-   * 2 is the way back if format 3 shows a problem. Existing tables keep their format (format 3 tables stay readable),
-   * and 3 never skips a pending classic → compact conversion.
+   * The compact format of the tables migrations create from now on (contracts.md "Compact storage"). Default 4;
+   * 3 is the way back if format 4 shows a problem. Existing tables keep their format (all of them stay readable),
+   * and neither 3 nor 4 skips a pending classic → compact conversion.
    */
-  compactFormat?: 2 | 3;
+  compactFormat?: 2 | 3 | 4;
   /**
    * What `ctx.storage.store` answers for bytes that the shard has already, and `generateUploadUrl({ sha256 })` of them.
    * "shared" (default): the id of the file that has them. "unique": a new id each time, as Convex does, with its own
@@ -476,10 +476,10 @@ export interface AppStorage {
 
 function checkStorage(storage: unknown): Readonly<AppStorage> {
   if (storage === undefined) return Object.freeze({});
-  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3, fileIds?: \"shared\" | \"unique\", unreferenced?: \"collect\" | \"keep\", deleteInUse?: \"refuse\" | \"allow\", knownUploads?: \"send\" | \"skip\" })");
+  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3 | 4, fileIds?: \"shared\" | \"unique\", unreferenced?: \"collect\" | \"keep\", deleteInUse?: \"refuse\" | \"allow\", knownUploads?: \"send\" | \"skip\" })");
   for (const k of Object.keys(storage)) if (k !== "compactFormat" && k !== "fileIds" && k !== "unreferenced" && k !== "deleteInUse" && k !== "knownUploads") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat, fileIds, unreferenced, deleteInUse, knownUploads)`);
   const { compactFormat: f, fileIds, unreferenced, deleteInUse, knownUploads } = storage as AppStorage;
-  if (f !== undefined && f !== 2 && f !== 3) throw new Error(`defineApp: storage.compactFormat must be 2 or 3 (got ${JSON.stringify(f) ?? String(f)})`);
+  if (f !== undefined && f !== 2 && f !== 3 && f !== 4) throw new Error(`defineApp: storage.compactFormat must be 2, 3 or 4 (got ${JSON.stringify(f) ?? String(f)})`);
   if (fileIds !== undefined && fileIds !== "shared" && fileIds !== "unique") throw new Error(`defineApp: storage.fileIds must be "shared" or "unique" (got ${JSON.stringify(fileIds) ?? String(fileIds)})`);
   if (unreferenced !== undefined && unreferenced !== "collect" && unreferenced !== "keep") throw new Error(`defineApp: storage.unreferenced must be "collect" or "keep" (got ${JSON.stringify(unreferenced) ?? String(unreferenced)})`);
   if (deleteInUse !== undefined && deleteInUse !== "refuse" && deleteInUse !== "allow") throw new Error(`defineApp: storage.deleteInUse must be "refuse" or "allow" (got ${JSON.stringify(deleteInUse) ?? String(deleteInUse)})`);
@@ -493,8 +493,8 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
  * Declared vars are typed in actions' `ctx.env` and in the module-level `env` of `./_generated/server`; reading one that
  * is missing (or invalid) throws `EnvMissing` with the `ember env set` to run, and `ember dev` warns when `.dev.vars`
  * lacks a required one. `publicEnv`: the declared vars queries and mutations may read (`EnvNotPublic` otherwise). `limits`: the project's per-transaction
- * limits (`DEFAULT_LIMITS` otherwise; each function may set its own), at most `MAX_LIMITS`. `storage.compactFormat`: 2 makes
- * migrations create format 2 compact tables from now on (the rollback lever for format 3; default 3); `storage.fileIds`:
+ * limits (`DEFAULT_LIMITS` otherwise; each function may set its own), at most `MAX_LIMITS`. `storage.compactFormat`: 3 makes
+ * migrations create format 3 compact tables from now on (the rollback lever for format 4; default 4); `storage.fileIds`:
  * "unique" gives each stored file an id of its own, also for bytes that are there (default "shared"); `storage.unreferenced`:
  * "keep" leaves a file that no `v.file()` names until it is deleted (default "collect": it goes after 24 h); `storage.deleteInUse`: "allow" lets `ctx.storage.delete` take a file
  * that documents name (default "refuse": `FileInUse`); `storage.knownUploads`: "skip" spares a client the upload of bytes that the

@@ -19,9 +19,10 @@ export { CLASSIC_STORAGE, isCompactSql, isCompactV3Sql, legacyIdIndex, legacyIdI
 
 /**
  * Storage of a new table: "classic", or compact (storage.ts) in format 2 (with the `_k_by_creation_time` column) or 3
- * (without it: `by_creation_time` is read from `_rowid`, its key computed from `_creationTime` and `_id`).
+ * (without it: `by_creation_time` is read from `_rowid`, its key computed from `_creationTime` and `_id`), or 4 (the same, and the
+ * columns of the other indexes hold their fields without those two).
  */
-export type CompactFormat = 2 | 3;
+export type CompactFormat = 2 | 3 | 4;
 
 // `_jobs` belongs to the runtime: the engine returns scheduled jobs and the runtime persists them.
 export const SYSTEM_TABLES = new Set(["_ember_meta", "_ember_indexes"]);
@@ -86,8 +87,8 @@ export const readSetSparse = (m: SchemaManifest, table: string, index: string): 
 /**
  * The stored key of a db index: `docKey`, or null for a sparse index when one of `fields` is absent (`undefined`): the
  * document is not in the index (the key column holds NULL, outside the partial SQLite index and every key range).
- * Callers pass `indexFields` (the declared fields plus the `_creationTime`/`_id` tiebreakers): every document has those,
- * so the test is the declared fields' presence, the same in the engine, migrations, the importer, matchIndex, offline.
+ * Callers pass `indexFields` (the declared fields plus the `_creationTime`/`_id` tiebreakers), or the declared fields alone
+ * (`storedKeys` of a format 4 table): every document has the two, so the test is the declared fields' presence, the same in the engine, migrations, the importer, matchIndex, offline.
  */
 export function indexKey(doc: Doc, fields: readonly string[], sparse: boolean | undefined): Uint8Array | null {
   if (sparse) for (const f of fields) if (fieldOf(doc, f) === undefined) return null;
@@ -98,21 +99,21 @@ export function indexKey(doc: Doc, fields: readonly string[], sparse: boolean | 
 export type StoredKey = { name: string; column: string; fields: string[]; sparse: boolean };
 
 /** The keys that the rows of a table of this storage hold, in the order of its columns (`by_creation_time` first, where it has one). */
-export const storedKeys = (t: TableManifest, storage: Pick<TableStorage, "v3">): StoredKey[] =>
+export const storedKeys = (t: TableManifest, storage: Pick<TableStorage, "v3" | "v4">): StoredKey[] =>
   dbIndexesOf(t).flatMap((i) => {
     const column = keyColumn(i.name, storage);
-    return column === undefined ? [] : [{ name: i.name, column, fields: indexFields(t, i.name)!, sparse: i.sparse === true }];
+    return column === undefined ? [] : [{ name: i.name, column, fields: storage.v4 ? i.fields : indexFields(t, i.name)!, sparse: i.sparse === true }];
   });
 
 /** What `key.column` holds for a document: null when it is not in the index (sparse). */
 export const storedKeyOf = (key: StoredKey, doc: Doc): Uint8Array | null => indexKey(doc, key.fields, key.sparse);
 
 /** The storage a new table of this format has. */
-const storageOf = (compact: CompactFormat | false): TableStorage => (compact ? { compact: true, legacy: false, v3: compact === 3 } : CLASSIC_STORAGE);
+const storageOf = (compact: CompactFormat | false): TableStorage => (compact ? { compact: true, legacy: false, v3: compact !== 2, v4: compact === 4 } : CLASSIC_STORAGE);
 
 /**
  * CREATE TABLE of a user table. `compact`: the compact format (storage.ts), or false for classic storage. No default
- * format: a format 3 table needs the shard's storage marker set with it (migrate.ts `applyMigration`), so callers
+ * format: a table of format 3 or 4 needs the shard's storage marker set with it (migrate.ts `applyMigration`), so callers
  * say which one they create. `legacy`: the `_legacy` column of a table converted from classic storage.
  */
 export function createTableSql(table: string, layout: Layout, t: TableManifest, compact: CompactFormat | false = false, legacy = false): string {
@@ -166,7 +167,7 @@ export function createTableDdl(table: string, t: TableManifest, kinds: ReadonlyM
 
 /**
  * Full DDL for an empty database (`compact`: createTableSql). It does not write the storage marker: a database made
- * with format 3 tables from it is one only runtimes that read format 3 must open (`migrate()` marks it).
+ * with tables of format 3 or 4 from it is one only runtimes that read them must open (`migrate()` marks it).
  */
 export function compileSchema(m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, compact: CompactFormat | false = false): string[] {
   return [...SYSTEM_DDL, ...Object.entries(m.tables).flatMap(([name, t]) => createTableDdl(name, t, kinds, compact))];

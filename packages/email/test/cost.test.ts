@@ -402,10 +402,10 @@ describe("email: writes per send and per inbound (PR 4A-5a)", () => {
 // entries; the DO bills both (one row per index entry an INSERT/UPDATE touches), so the index entries an email row
 // holds are counted from its key columns. Numbers before → after in the comments (main at c95ae510).
 describe("email: sparse indexes and one write per email (PR 3a)", () => {
-  /** Index entries of an email row: its non-NULL `_k_*` key columns (a sparse index's NULL is no entry). */
+  /** Index entries of an email row: its non-NULL key columns, `_t_*` (a sparse index's NULL is no entry). */
   const entries = (h: H, id: string) => {
     const row = h.driver.exec(`SELECT * FROM "email$emails" WHERE "_id" = ?`, id).rows[0]!;
-    return Object.keys(row).filter((c) => c.startsWith("_k_") && c !== "_k_by_creation_time" && row[c] !== null).length;
+    return Object.keys(row).filter((c) => c.startsWith("_t_") && row[c] !== null).length;
   };
   const sendArgs = { from: "x@acme.test", to: "a@b.io", subject: "s", text: "t" };
 

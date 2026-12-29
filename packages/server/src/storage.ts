@@ -15,21 +15,28 @@ import { idMicros } from "./ids.ts";
  * (`[_creationTime, _id]`) is computed from those two columns when a scan needs it (query.ts `creationScan`), and the
  * scan's bounds are filtered exactly on it. Format 2 tables (with the column) keep working as they are. The table's
  * CREATE TABLE text tells them apart (the column is there or not), so nothing else records which tables are v3.
+ *
+ * Compact format 4 (`v4`, implies `v3`; docs/design/key-format-4.md): the columns of the other indexes hold the declared
+ * fields alone (`_t_<index>`), without `[_creationTime, _id]`. Rows with equal keys are in the order of `_rowid`, which is that
+ * of the two, and query.ts `tieScan` gives each row its whole key. A compact table without the column of any key is of this
+ * format too, whoever made it: it has nothing of format 3 yet, and its first index is made in format 4.
  */
-export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean };
-export const CLASSIC_STORAGE: TableStorage = { compact: false, legacy: false, v3: false };
+export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean };
+export const CLASSIC_STORAGE: TableStorage = { compact: false, legacy: false, v3: false, v4: false };
 /**
  * `_ember_meta.storage`, compared as numbers (`storageAhead`). "2": every classic table that can be compact
  * was converted (`migrate()` `compactTables`). "3": the same, and the shard has compact format 3 tables, written in the
  * transaction that creates the first one: a runtime that knows only "2" refuses the shard (`StorageFormatTooNew`)
  * instead of reading or writing a column that is not there. A shard that never had a format 3 table keeps "2", so
- * rolling the runtime back is refused only where it would break. A high-water mark: nothing lowers "3" (not `toClassic`
- * of the last format 3 table, not a rebuild as classic), so such a shard keeps refusing a runtime that knows only "2".
+ * rolling the runtime back is refused only where it would break. "4": the same for the first `_t_*` column. A high-water mark:
+ * nothing lowers it (not `toClassic` of the last format 3 table, not a rebuild as classic), so such a shard keeps refusing a
+ * runtime that knows only "2".
  */
 export const STORAGE_FORMAT_CONVERTED = "2";
 export const STORAGE_FORMAT_V3 = "3";
+export const STORAGE_FORMAT_V4 = "4";
 /** The highest `_ember_meta.storage` this runtime reads. */
-export const STORAGE_FORMAT_SUPPORTED = STORAGE_FORMAT_V3;
+export const STORAGE_FORMAT_SUPPORTED = STORAGE_FORMAT_V4;
 /**
  * The storage marker was written by a newer runtime (a format greater than STORAGE_FORMAT_SUPPORTED, or one this
  * runtime cannot read as a number): this runtime may misread the data, and converting would overwrite the marker.
@@ -50,8 +57,8 @@ export function storageTooNew(stored: string): EmberError {
   );
 }
 
-/** The marker says the classic -> compact conversion is done (format 2 or 3). */
-export const storageConverted = (stored: string | undefined): boolean => stored === STORAGE_FORMAT_CONVERTED || stored === STORAGE_FORMAT_V3;
+/** The marker says the classic -> compact conversion is done (format 2 or later). */
+export const storageConverted = (stored: string | undefined): boolean => stored === STORAGE_FORMAT_CONVERTED || stored === STORAGE_FORMAT_V3 || stored === STORAGE_FORMAT_V4;
 
 /** The partial `_id` index of a table converted to compact storage (rows written before the conversion). */
 export const legacyIdIndex = (table: string): string => `${table}__by_id`;
@@ -61,23 +68,29 @@ export const isCompactSql = (sql: string): boolean => !CLASSIC_ID.test(sql);
 
 /**
  * The columns that hold the keys of a table's `db` indexes, named here and nowhere else (`bun run lint:stored-keys`):
- * `_k_<index>` = the encoded key `[fields..., _creationTime, _id]`. What reads or writes a key by SQL asks `keyColumn`,
+ * `_k_<index>` = the encoded key `[fields..., _creationTime, _id]`; `_t_<index>` = `[fields...]` (format 4). What reads or writes a key by SQL asks `keyColumn`,
  * or `storedKeys` (ddl.ts) when it needs the fields too, with the storage of the table it has before it:
  * what a column holds may differ from one table to the next (docs/design/key-format-4.md).
  */
 const KEY_PREFIX = "_k_";
-/** Which column holds the key of `index` in a table of this storage; undefined: none does (format 3's `by_creation_time`). */
-export const keyColumn = (index: string, storage: { readonly v3?: boolean | undefined }): string | undefined =>
-  storage.v3 && index === "by_creation_time" ? undefined : `${KEY_PREFIX}${index}`;
+const TIED_PREFIX = "_t_";
+/** Which column holds the key of `index` in a table of this storage; undefined: none does (`by_creation_time` from format 3 on). */
+export const keyColumn = (index: string, storage: { readonly v3?: boolean | undefined; readonly v4?: boolean | undefined }): string | undefined =>
+  storage.v3 && index === "by_creation_time" ? undefined : `${storage.v4 ? TIED_PREFIX : KEY_PREFIX}${index}`;
 /** The index whose key a column holds; undefined for any other column. */
-export const indexOfKeyColumn = (column: string): string | undefined => (column.startsWith(KEY_PREFIX) ? column.slice(KEY_PREFIX.length) : undefined);
+export const indexOfKeyColumn = (column: string): string | undefined => (column.startsWith(KEY_PREFIX) || column.startsWith(TIED_PREFIX) ? column.slice(KEY_PREFIX.length) : undefined);
 
 const CREATION_KEY = new RegExp(`"${KEY_PREFIX}by_creation_time"\\s+BLOB`, "i");
 /** Whether a user table's CREATE TABLE text is compact storage format 3 (compact, no `_k_by_creation_time` column). */
 export const isCompactV3Sql = (sql: string): boolean => isCompactSql(sql) && !CREATION_KEY.test(sql);
+const WHOLE_KEY = new RegExp(`"${KEY_PREFIX}[^"]*"\\s+BLOB`, "i");
+const TIED_KEY = new RegExp(`"${TIED_PREFIX}[^"]*"\\s+BLOB`, "i");
 /** The storage a user table's CREATE TABLE text describes (`legacy`: whether its `<table>__by_id` index exists). */
 export const storageOfSql = (sql: string, legacy: boolean): TableStorage =>
-  isCompactSql(sql) ? { compact: true, legacy, v3: isCompactV3Sql(sql) } : CLASSIC_STORAGE;
+  isCompactSql(sql) ? { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql) } : CLASSIC_STORAGE;
+
+/** The storage marker that a table with this CREATE TABLE text needs; undefined: every runtime that knows compact tables reads it. */
+export const markerOfSql = (sql: string): string | undefined => (!isCompactSql(sql) ? undefined : TIED_KEY.test(sql) ? STORAGE_FORMAT_V4 : isCompactV3Sql(sql) ? STORAGE_FORMAT_V3 : undefined);
 
 /** The SQL of the legacy-id index (compact tables converted from classic ones). */
 export const legacyIdIndexSql = (table: string): string =>
@@ -94,7 +107,7 @@ export function readStorage(exec: (sql: string, ...params: SqlValue[]) => SqlRow
 /**
  * The row of document `id` in `table` (classic: the `_id` index; compact: a rowid read, then the legacy index).
  * `columns`: the select list (default every column; a read that only decodes the document passes its data columns,
- * so the `_k_*` index BLOBs are not copied out).
+ * so the index key BLOBs are not copied out).
  */
 export function selectById<R = SqlRow>(exec: (sql: string, ...params: SqlValue[]) => R[], table: string, storage: TableStorage, id: string, columns = "*"): R | undefined {
   if (!storage.compact) return exec(`SELECT ${columns} FROM ${q(table)} WHERE "_id" = ?`, id)[0];

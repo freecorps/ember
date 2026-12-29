@@ -111,7 +111,7 @@ export class TableDefinition<
    * A b-tree index over `fields` (then `_creationTime`, `_id`), stored as an order-preserving BLOB key.
    *
    * `{ sparse: true }`: only documents where **every** one of `fields` is present (not `undefined`; `null` counts as
-   * present) are in the index, an SQLite partial index (`WHERE "_k_<index>" IS NOT NULL`): the others cost no index
+   * present) are in the index, an SQLite partial index (`WHERE <key column> IS NOT NULL`): the others cost no index
    * row on insert or patch. For an index on an optional field most documents leave out (an idempotency key, a provider
    * id). `withIndex` on it sees only the documents in it: `eq`/range bounds on present values give what a full index
    * would, but a scan without bounds (or one whose range includes `undefined`) leaves the other documents out.

@@ -192,8 +192,9 @@ Rules and reasons: [`blob-fields.md`](https://github.com/freecorps/ember/blob/ma
 - `ctx.db.insert(table, (id) => doc)` builds the document from its new id (a job scheduled for it, a row that points
   back at it): one write instead of an insert and a patch. The callback and the row are one savepoint: if it throws,
   or the document it returns is refused, none of what it wrote or scheduled stays, even when the caller catches.
-- `defineApp({ storage: { compactFormat: 2 } })` makes migrations create format 2 compact tables from then on (the
-  rollback lever for format 3, the default); existing tables keep their format.
+- `defineApp({ storage: { compactFormat: 3 } })` makes migrations create format 3 compact tables from then on (the
+  way back from format 4, the default); existing tables keep their format. The first table with an index that a shard
+  makes in format 4 closes that shard to an Ember from before it: set this first if you may roll a deploy back that far.
 - `defineApp({ storage: { fileIds: "unique" } })` gives each stored file an id of its own, also when the shard has the
   same bytes (Convex's behaviour; the bytes are kept once). The default, `"shared"`, answers the id of the file that has them.
 - `defineApp({ storage: { unreferenced: "keep" } })` leaves a stored file until `ctx.storage.delete` (Convex's behaviour). The

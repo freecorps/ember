@@ -3,7 +3,7 @@
 // the same operations on a format 2 and a format 3 table must give the same documents, cursors and read sets.
 
 import { bytesToBase64, compareBytes, encodeKey, inKeyRange } from "@freecorps/ember-values";
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
 import { seededRandom } from "../src/ids.ts";
 import { CREATION_KEY_CHUNK } from "../src/migrate.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
@@ -84,7 +84,15 @@ const functions = {
 };
 
 /** A shard on its own driver, with a settable clock and a seeded id source (same seed: same ids). */
-function shard(o: { compactFormat?: 2 | 3; tableStorage?: "compact" | "classic"; driver?: Driver; schema?: SchemaDefinition; seed?: number; shardName?: string } = {}) {
+/** The format that a test is about: every test runs for 3 and for 4, which keeps what 3 changed. */
+let format: 3 | 4 = 3;
+const formats = (title: string, tests: () => void) =>
+  describe.each([3, 4] as const)(`compact format %i: ${title}`, (f) => {
+    beforeEach(() => void (format = f));
+    tests();
+  });
+
+function shard(o: { compactFormat?: 2 | 3 | 4; tableStorage?: "compact" | "classic"; driver?: Driver; schema?: SchemaDefinition; seed?: number; shardName?: string } = {}) {
   const driver = o.driver ?? createNodeSqliteDriver();
   const clock = { now: 1_700_000_000_000 };
   const engine = createEngine({
@@ -93,7 +101,7 @@ function shard(o: { compactFormat?: 2 | 3; tableStorage?: "compact" | "classic";
     driver,
     now: () => clock.now,
     random: seededRandom(o.seed ?? 7),
-    ...(o.compactFormat ? { compactFormat: o.compactFormat } : {}),
+    compactFormat: o.compactFormat ?? format,
     ...(o.tableStorage ? { tableStorage: o.tableStorage } : {}),
     ...(o.shardName ? { shardName: () => o.shardName } : {}),
   });
@@ -273,14 +281,14 @@ function walk(a: Shard, b: Shard, base: Omit<Spec, "mode" | "n" | "cursor">, n: 
   return cursors;
 }
 
-describe("compact format 3: DDL and storage marker", () => {
-  test("a new shard creates format 3 tables (no key column, no index) and marks the shard 3", () => {
+formats("DDL and storage marker", () => {
+  test("a new shard creates tables of it (no key column, no index) and marks the shard", () => {
     const s = shard();
     expect(isV3(s.ddl())).toBe(true);
     expect(s.sql(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notes' AND sql IS NOT NULL`).map((r: any) => r.name)).toEqual(["notes__by_n"]);
-    expect(s.marker()).toBe("3");
+    expect(s.marker()).toBe(String(format));
     const createStep = (s.report.steps as any[]).find((x) => x.op === "createTable");
-    expect(createStep.compact).toBe(3);
+    expect(createStep.compact).toBe(format);
     // Same schema again: nothing planned (no key column to add back, no staged by_creation_time).
     expect(s.engine.planMigration().steps.filter((x) => x.op !== "noop")).toEqual([]);
   });
@@ -320,12 +328,12 @@ describe("compact format 3: DDL and storage marker", () => {
   });
 
   test("bytes: a format 3 row is smaller by the key it no longer stores", () => {
-    const sizes = (format: 2 | 3) => {
-      const s = shard({ compactFormat: format });
+    const sizes = (compactFormat: 2 | 3) => {
+      const s = shard({ compactFormat });
       for (let i = 0; i < 20; i++) s.engine.runMutation("m:insert", { docs: Array.from({ length: 100 }, (_, k) => ({ text: `note ${i}-${k}`, n: k })) });
       s.driver.exec("VACUUM");
       const pages = Number(s.sql(`PRAGMA page_count`)[0]!.page_count) * Number(s.sql(`PRAGMA page_size`)[0]!.page_size);
-      const key = format === 2 ? Number(s.sql(`SELECT avg(length(_k_by_creation_time)) AS b FROM notes`)[0]!.b) : 0;
+      const key = compactFormat === 2 ? Number(s.sql(`SELECT avg(length(_k_by_creation_time)) AS b FROM notes`)[0]!.b) : 0;
       return { pages, key };
     };
     const v2 = sizes(2);
@@ -338,7 +346,7 @@ describe("compact format 3: DDL and storage marker", () => {
   });
 });
 
-describe("compact format 3: same results, cursors and read sets as format 2", () => {
+formats("same results, cursors and read sets as format 2", () => {
   for (const seed of [1, 2, 3, 4, 5, 6]) {
     test(`random writes and queries (seed ${seed})`, () => {
       const a = shard({ compactFormat: 2, seed });
@@ -523,18 +531,10 @@ describe("compact format 3: same results, cursors and read sets as format 2", ()
     expect(reads(b, spec)).toBe(reads(a, spec));
   });
 
-  test("a scan that skips more rows than its slack still returns exact results (it goes on from the last _rowid)", () => {
-    // Several rows at one `_creationTime` (the engine never writes that: each `_rowid` is its own µs), so the
-    // `_creationTime` superset lets more than one row below a cursor through. Written directly, keeping key order =
-    // `_rowid` order (same time, ids increasing with the rowid).
+  test("a cursor that no row can be told from by its time (NaN) skips every row, over several statements, and gives none", () => {
+    // Only a forged one has it. Every other bound lets at most the row of its own µs through.
     const b = shard();
     b.engine.runMutation("m:insert", { docs: Array.from({ length: 5 }, (_, k) => ({ text: "x", n: k })) });
-    const rows = b.sql(`SELECT _rowid, _id, _creationTime FROM notes ORDER BY _rowid`) as any[];
-    const ct = rows[0]._creationTime as number;
-    b.driver.exec(`UPDATE notes SET _creationTime = ? WHERE _rowid <= ?`, ct, rows[2]._rowid);
-    const docs = oracle(b);
-    expect(docs.map((d) => d._id)).toEqual(rows.map((x) => x._id));
-    const cursor = "k" + bytesToBase64(keyOf(docs[1]!), true);
     const statements: string[] = [];
     const exec = b.driver.exec.bind(b.driver);
     b.driver.exec = (q: string, ...p: any[]) => {
@@ -542,27 +542,20 @@ describe("compact format 3: same results, cursors and read sets as format 2", ()
       return exec(q, ...p);
     };
     try {
-      // Peeks 2 rows: the first statement asks for 3 (one of slack), gets docs[0..2] and keeps only docs[2].
-      const p = b.engine.runQuery("q:run", { spec: { order: "asc", mode: "paginate", n: 1, cursor } }).value as any;
-      expect(p.page.map((d: Doc) => d._id)).toEqual([docs[2]!._id]);
-      expect(p.isDone).toBe(false);
-      expect(statements.length).toBe(2);
-      statements.length = 0;
-      const rest = b.engine.runQuery("q:run", { spec: { order: "asc", mode: "paginate", n: 10, cursor } }).value as any;
-      expect(rest.page.map((d: Doc) => d._id)).toEqual(docs.slice(2).map((d) => d._id));
-      // desc from the last of the three: docs[1] skipped... and docs[0] returned.
-      const down = b.engine.runQuery("q:run", { spec: { order: "desc", mode: "paginate", n: 5, cursor: "k" + bytesToBase64(keyOf(docs[2]!), true) } }).value as any;
-      expect(down.page.map((d: Doc) => d._id)).toEqual([docs[1]!._id, docs[0]!._id]);
-      const eq = b.engine.runQuery("q:run", { spec: { order: "desc", range: [{ op: "eq", field: "_creationTime", value: ct }, { op: "lt", field: "_id", value: docs[2]!._id }], mode: "take", n: 1 } }).value as Doc[];
-      expect(eq.map((d) => d._id)).toEqual([docs[1]!._id]);
+      const cursor = "k" + bytesToBase64(encodeKey([NaN, "x"]), true);
+      expect(b.engine.runQuery("q:run", { spec: { order: "asc", mode: "paginate", n: 1, cursor } }).value).toMatchObject({ page: [], isDone: true });
+      // Three rows, two, and none.
+      expect(statements.length).toBe(3);
+      const up = b.engine.runQuery("q:run", { spec: { order: "desc", mode: "paginate", n: 10, cursor } }).value as any;
+      expect(up.page).toHaveLength(5);
     } finally {
       b.driver.exec = exec;
     }
   });
 });
 
-describe("compact format 3: deploys, migrations and rollbacks", () => {
-  test("an existing format 2 shard keeps its tables; a new table is format 3 and the marker becomes 3 with it", () => {
+formats("deploys, migrations and rollbacks", () => {
+  test("an existing format 2 shard keeps its tables; a new table is of the new one, and the marker with it", () => {
     const driver = createNodeSqliteDriver();
     const old = shard({ driver, compactFormat: 2 });
     old.engine.runMutation("m:insert", { docs: [{ text: "a", n: 1 }, { text: "b", n: 2 }] });
@@ -581,11 +574,11 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
     expect((s2.report.steps as any[]).filter((x) => x.op === "createIndex" || x.op === "dropIndex")).toEqual([]);
     expect(s2.marker()).toBe("2");
     // A new table: format 3, and the marker, in the migration's transaction.
-    const more = defineSchema({ tables: { notes: widerNotes, extra: defineTable({ a: v.string() }) } }) as unknown as SchemaDefinition;
+    const more = defineSchema({ tables: { notes: widerNotes, extra: defineTable({ a: v.string() }).index("by_a", ["a"]) } }) as unknown as SchemaDefinition;
     const s3 = shard({ driver, schema: more });
     expect(isV2(s3.ddl("notes"))).toBe(true);
     expect(isV3(s3.ddl("extra"))).toBe(true);
-    expect(s3.marker()).toBe("3");
+    expect(s3.marker()).toBe(String(format));
     expect((s3.engine.runQuery("q:run", { spec: { order: "asc", mode: "collect" } }).value as Doc[]).map((d) => d.text)).toEqual(["a", "b", "c"]);
     // A later boot: nothing left to do, both formats served.
     const s4 = shard({ driver, schema: more });
@@ -593,21 +586,21 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
     expect(s4.engine.planMigration().steps.filter((x) => x.op !== "noop")).toEqual([]);
   });
 
-  test("the marker and the format 3 table commit together: a failing migration leaves neither", () => {
+  test("the marker and the new table commit together: a failing migration leaves neither", () => {
     const driver = createNodeSqliteDriver();
     const old = shard({ driver, compactFormat: 2 });
     old.engine.runMutation("m:insert", { docs: [{ text: "a", n: 1 }] });
     // The same migration, with a step that fails after the new table is created.
-    const more = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }) } }) as unknown as SchemaDefinition;
-    const e = createEngine({ schema: more, functions, driver });
+    const more = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }).index("by_a", ["a"]) } }) as unknown as SchemaDefinition;
+    const e = createEngine({ schema: more, functions, driver, compactFormat: format });
     const plan = e.planMigration();
-    // Fails at the end of the migration's transaction, once both the table and the marker "3" are written in it.
+    // Fails at the end of the migration's transaction, once both the table and its marker are written in it.
     const transaction = driver.transaction.bind(driver);
     let seen = false;
     driver.transaction = <T,>(fn: () => T): T =>
       transaction(() => {
         const out = fn();
-        if (!seen && driver.exec(`SELECT name FROM sqlite_master WHERE name = 'extra'`).rows.length && old.marker() === "3") {
+        if (!seen && driver.exec(`SELECT name FROM sqlite_master WHERE name = 'extra'`).rows.length && old.marker() === String(format)) {
           seen = true;
           throw new Error("boom");
         }
@@ -619,7 +612,7 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
       driver.transaction = transaction;
     }
     expect(seen).toBe(true);
-    expect(plan.steps.find((x) => x.op === "createTable")).toMatchObject({ table: "extra", compact: 3 });
+    expect(plan.steps.find((x) => x.op === "createTable")).toMatchObject({ table: "extra", compact: format });
     expect(driver.exec(`SELECT name FROM sqlite_master WHERE name = 'extra'`).rows).toEqual([]);
     expect(old.marker()).toBe("2");
   });
@@ -631,7 +624,7 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
     expect(classic.marker()).toBeUndefined();
     // Holding the conversion back (an index backfill in progress): new tables are format 2, no marker yet.
     driver.exec(`INSERT INTO _ember_indexes (tbl, name, kind, cursor, until) VALUES ('notes', 'by_n', 'db', 0, 0)`);
-    const more = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }) } }) as unknown as SchemaDefinition;
+    const more = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }).index("by_a", ["a"]) } }) as unknown as SchemaDefinition;
     const s = shard({ driver, schema: more });
     expect(s.report.compacted).toBeUndefined();
     expect(isV2(s.ddl("extra"))).toBe(true);
@@ -643,20 +636,20 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
     expect(isV2(s.ddl("notes"))).toBe(true);
     expect(s.sql(`SELECT count(*) AS n FROM notes WHERE _legacy = 1`)[0]!.n).toBe(2);
     // The next table is format 3.
-    const most = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }), third: defineTable({ b: v.string() }) } }) as unknown as SchemaDefinition;
+    const most = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }).index("by_a", ["a"]), third: defineTable({ b: v.string() }).index("by_b", ["b"]) } }) as unknown as SchemaDefinition;
     const s2 = shard({ driver, schema: most });
     expect(isV3(s2.ddl("third"))).toBe(true);
     expect(isV2(s2.ddl("extra"))).toBe(true);
-    expect(s2.marker()).toBe("3");
+    expect(s2.marker()).toBe(String(format));
   });
 
-  test("compactFormat: 3 cannot skip a pending conversion: format 2 tables until it is done, then format 3", () => {
+  test("compactFormat: 3 or 4 cannot skip a pending conversion: format 2 tables until it is done, then format 3", () => {
     const driver = createNodeSqliteDriver();
     const classic = shard({ driver, tableStorage: "classic" });
     classic.engine.runMutation("m:insert", { docs: [{ text: "a", n: 1 }] });
     driver.exec(`INSERT INTO _ember_indexes (tbl, name, kind, cursor, until) VALUES ('notes', 'by_n', 'db', 0, 0)`);
-    const more = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }) } }) as unknown as SchemaDefinition;
-    const s = shard({ driver, schema: more, compactFormat: 3 });
+    const more = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }).index("by_a", ["a"]) } }) as unknown as SchemaDefinition;
+    const s = shard({ driver, schema: more, compactFormat: format });
     expect(isV2(s.ddl("extra"))).toBe(true);
     expect(s.marker()).toBeUndefined();
     expect(s.engine.storageBehind()).toBe(true);
@@ -664,10 +657,10 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
     while (!s.engine.backfillStep(100).done);
     expect(isV2(s.ddl("notes"))).toBe(true);
     expect(s.marker()).toBe("2");
-    const most = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }), third: defineTable({ b: v.string() }) } }) as unknown as SchemaDefinition;
-    const s2 = shard({ driver, schema: most, compactFormat: 3 });
+    const most = defineSchema({ tables: { ...tables, extra: defineTable({ a: v.string() }).index("by_a", ["a"]), third: defineTable({ b: v.string() }).index("by_b", ["b"]) } }) as unknown as SchemaDefinition;
+    const s2 = shard({ driver, schema: most, compactFormat: format });
     expect(isV3(s2.ddl("third"))).toBe(true);
-    expect(s2.marker()).toBe("3");
+    expect(s2.marker()).toBe(String(format));
   });
 
   test("a format 3 table with data: a new index is staged and backfilled, by_creation_time is never touched", () => {
@@ -685,18 +678,18 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
 
   test("an empty format 3 table rebuilt for a type change is format 3 again, and the marker stays 3", () => {
     const driver = createNodeSqliteDriver();
-    expect(shard({ driver }).marker()).toBe("3");
+    expect(shard({ driver }).marker()).toBe(String(format));
     const next = defineSchema({ tables: { notes: defineTable({ text: v.number(), n: v.number(), tag: v.optional(v.string()) }).index("by_n", ["n"]) } }) as unknown as SchemaDefinition;
     const s = shard({ driver, schema: next });
-    expect((s.report.steps as any[]).find((x) => x.op === "rebuildTable")).toMatchObject({ compact: 3 });
+    expect((s.report.steps as any[]).find((x) => x.op === "rebuildTable")).toMatchObject({ compact: format });
     expect(isV3(s.ddl())).toBe(true);
-    expect(s.marker()).toBe("3");
+    expect(s.marker()).toBe(String(format));
     // Rebuilt again as classic (it becomes .replicated()): the marker is never lowered (other format 3 tables may exist).
     const replicated = defineSchema({ tables: { notes: defineTable({ text: v.number(), n: v.number(), tag: v.optional(v.string()) }).index("by_n", ["n"]).replicated() } }) as unknown as SchemaDefinition;
     const s2 = shard({ driver, schema: replicated, shardName: "global:main" });
     expect((s2.report.steps as any[]).find((x) => x.op === "rebuildTable")?.compact).toBeUndefined();
     expect(/"_id" TEXT NOT NULL UNIQUE/.test(s2.ddl())).toBe(true);
-    expect(s2.marker()).toBe("3");
+    expect(s2.marker()).toBe(String(format));
   });
 
   test("an empty format 2 table rebuilt in a converted shard becomes format 3, with the marker, in the same migration", () => {
@@ -704,9 +697,9 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
     expect(shard({ driver, compactFormat: 2 }).marker()).toBe("2");
     const next = defineSchema({ tables: { notes: defineTable({ text: v.number(), n: v.number(), tag: v.optional(v.string()) }).index("by_n", ["n"]) } }) as unknown as SchemaDefinition;
     const s = shard({ driver, schema: next });
-    expect((s.report.steps as any[]).find((x) => x.op === "rebuildTable")).toMatchObject({ compact: 3 });
+    expect((s.report.steps as any[]).find((x) => x.op === "rebuildTable")).toMatchObject({ compact: format });
     expect(isV3(s.ddl())).toBe(true);
-    expect(s.marker()).toBe("3");
+    expect(s.marker()).toBe(String(format));
   });
 
   test("import begin turns a format 3 table with data into classic storage with every key computed", () => {
@@ -766,7 +759,7 @@ describe("compact format 3: deploys, migrations and rollbacks", () => {
   });
 });
 
-describe("compact format 3: offline (local query execution over a classic replica)", () => {
+formats("offline (local query execution over a classic replica)", () => {
   test("the same query code gives the same results and cursors locally as on the server", () => {
     const s = shard();
     randomOps([s], 42, 50);

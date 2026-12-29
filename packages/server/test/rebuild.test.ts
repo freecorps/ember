@@ -9,7 +9,7 @@ import { createNodeSqliteDriver } from "../src/testing.ts";
 import { FileStore } from "../src/files.ts";
 import { forgetReplicas, readReplicaStatus, replicaApplyFunction, withReplicas, type ReplicaTableSpec } from "../src/replica.ts";
 import { rebuildDerived } from "../src/rebuild.ts";
-import { isCompactV3Sql } from "../src/storage.ts";
+import { markerOfSql } from "../src/storage.ts";
 import { createEngine, defineSchema, defineTable, mutationGeneric, queryGeneric, v, type CreateEngineOptions, type SqlDriver } from "../src/index.ts";
 
 type Driver = ReturnType<typeof createNodeSqliteDriver>;
@@ -54,7 +54,7 @@ const addFiles = (d: Driver, n: number) => {
 };
 const refcounts = (d: Driver) => Object.fromEntries(d.exec(`SELECT "id", "refcount" AS n FROM "_files"`).rows.map((r) => [r.id, Number(r.n)]));
 
-/** A table's columns in no order (one added again comes last), and compact formats 2 and 3 alike: what is left of a new shard's first migration is not empty, so the rest is made in format 2. */
+/** A table's columns in no order (one added again comes last), and the compact formats alike: what is left of a new shard's first migration is not empty, so the rest is made in format 2. */
 const table = (sql: string): string => {
   const [head, cols] = [sql.slice(0, sql.indexOf("(") + 1), sql.slice(sql.indexOf("(") + 1, sql.lastIndexOf(")")).split(", ")];
   return /"_id" TEXT NOT NULL UNIQUE/.test(sql) ? sql : head + cols.filter((c) => c !== `"_k_by_creation_time" BLOB`).sort().join(", ");
@@ -65,7 +65,7 @@ const objects = (d: Driver, schema: { manifest: { tables: object } }) => ({
     .exec(`SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE '\\_ember%' ESCAPE '\\' ORDER BY name`)
     // A table the schema no longer has keeps its rows; its indexes are made again when it comes back.
     .rows.filter((r) => /^_/.test(String(r.name)) || Object.hasOwn(schema.manifest.tables, String(r.name).split("__")[0]!))
-    .map((r) => `${String(r.name)}: ${/^CREATE TABLE/.test(String(r.sql)) ? table(String(r.sql)) : String(r.sql)}`),
+    .map((r) => `${String(r.name)}: ${/^CREATE TABLE/.test(String(r.sql)) ? table(String(r.sql)) : String(r.sql)}`.replaceAll('"_t_', '"_k_')),
   meta: d.exec(`SELECT key, value FROM _ember_meta WHERE key IN ('version', 'manifest', 'storage', 'classic_tables') ORDER BY key`).rows,
   staged: d.exec(`SELECT * FROM _ember_indexes`).rows,
 });
@@ -132,7 +132,7 @@ const scenarios: Record<string, Scenario> = {
   "the first migration of a new shard": { from: null, to: base, fill: () => undefined },
   "classic storage to compact": { from: base, to: base, start: { tableStorage: "classic" } },
   "classic storage to compact, with a new schema": { from: base, to: next, start: { tableStorage: "classic" } },
-  "the first format 3 table of a format 2 shard": { from: base, to: next, start: { compactFormat: 2 } },
+  "the first format 4 table of a format 2 shard": { from: base, to: next, start: { compactFormat: 2 } },
   "a table leaves the schema and its data stays": { from: base, to: without },
   "the tables that copy other shards' rows are rebuilt": { from: copies(COPIED), to: copies({ ...COPIED, fields: [{ name: "role", type: "number", optional: false }] }, true), fill: fillCopies },
   "an import takes a table back to classic storage": { from: base, to: base, run: (e) => void e.importer.begin({ tables: ["docs"], foreignIds: { convex: { 1: "docs" } } }) },
@@ -248,9 +248,9 @@ describe("a migration saved halfway, accepted", () => {
       if (which === "next") expect(objects(d, s.to), at).toEqual(want.next.objects);
       else expect(objects(d, s.from).staged, at).toEqual([]);
       const tables = versions[which].schema.manifest.tables;
-      // An older runtime must refuse a shard with a format 3 table.
-      const v3 = d.exec("SELECT name, sql FROM sqlite_master WHERE type = 'table'").rows.filter((r) => Object.hasOwn(tables, String(r.name)) && isCompactV3Sql(String(r.sql)));
-      if (v3.length) expect(d.exec("SELECT value FROM _ember_meta WHERE key = 'storage'").rows, at).toEqual([{ value: "3" }]);
+      // An older runtime must refuse a shard with a table of a format that it does not know.
+      const needs = d.exec("SELECT name, sql FROM sqlite_master WHERE type = 'table'").rows.filter((r) => Object.hasOwn(tables, String(r.name))).map((r) => Number(markerOfSql(String(r.sql)) ?? 0));
+      expect(Number(d.exec("SELECT value FROM _ember_meta WHERE key = 'storage'").rows[0]?.value ?? 0), at).toBeGreaterThanOrEqual(Math.max(...needs));
       if (d.exec("SELECT 1 AS x FROM sqlite_master WHERE name = 'docs'").rows.length) {
         if (s.from && !copied) expect(got.files, at).toEqual(wantFiles(d));
         const id = write(e, (ctx) => ctx.db.insert(Object.hasOwn(tables, "docs") ? "docs" : "other", Object.hasOwn(tables, "docs") ? { title: "text new", n: 1 } : { at: 9 }));
@@ -332,7 +332,7 @@ describe("an index that a migration made again and never filled", () => {
     const e = createEngine({ schema, driver: d, tableStorage });
     e.migrate();
     fill(e, d);
-    d.exec(`UPDATE "${table}" SET "_k_${index}" = NULL`);
+    d.exec(`UPDATE "${table}" SET "${index === "by_creation_time" ? "_k_" : "_t_"}${index}" = NULL`);
     return { d, e };
   };
   const found = (e: ReturnType<typeof createEngine>, index: string) => (read(e, (ctx) => ctx.db.query("docs").withIndex(index).collect()) as unknown[]).length;
@@ -347,15 +347,15 @@ describe("an index that a migration made again and never filled", () => {
     while (!after.backfillStep(2).done);
     expect([found(after, "by_n"), found(after, "by_file")]).toEqual([6, 3]);
     // Also when no document is outside it: nothing but a scan of the table would tell.
-    d.exec(`DELETE FROM "docs" WHERE "_k_by_file" IS NULL`);
+    d.exec(`DELETE FROM "docs" WHERE "_t_by_file" IS NULL`);
     expect(rebuildDerived(d, keyed2.indexKinds, { shard: SHARD }).staged).toEqual([{ table: "docs", index: "by_file", kind: "db" }]);
   });
 
   test("one document without its key is enough, and is looked for in the index, not in the documents", () => {
     const { d, e } = emptied("by_n");
-    d.exec(`UPDATE "docs" SET "_k_by_n" = x'01' WHERE "_rowid" != (SELECT max("_rowid") FROM "docs")`);
+    d.exec(`UPDATE "docs" SET "_t_by_n" = x'01' WHERE "_rowid" != (SELECT max("_rowid") FROM "docs")`);
     expect(rebuildDerived(d, keyed2.indexKinds, { shard: SHARD }).staged.map((s) => s.index)).toContain("by_n");
-    expect(d.exec(`EXPLAIN QUERY PLAN SELECT 1 AS x FROM "docs" WHERE "_k_by_n" IS NULL LIMIT 1`).rows[0]!.detail).toMatch(/^SEARCH docs USING COVERING INDEX docs__by_n/);
+    expect(d.exec(`EXPLAIN QUERY PLAN SELECT 1 AS x FROM "docs" WHERE "_t_by_n" IS NULL LIMIT 1`).rows[0]!.detail).toMatch(/^SEARCH docs USING COVERING INDEX docs__by_n/);
     while (!e.backfillStep(100).done);
     expect(found(e, "by_n")).toBe(6);
   });
