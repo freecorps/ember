@@ -168,6 +168,8 @@ describe("import endpoints", () => {
     expect([refused.status, refused.body.error.code]).toEqual([409, "ImportReplaced"]);
     expect(await bodies()).toEqual(["mine", "one", "two"]);
     c.ws.close();
+    expect((await load(1, [], { plan: "p4", replaces: ["p2"], close: true })).body.value).toEqual({ state: "closed" });
+    expect((await load(2, [message("late")], { plan: "p2" })).body.error.code).toBe("ImportReplaced");
 
     for (const [body, status, code] of [[{ plan: "p 1" }, 400, "ValidationError"], [{ tables: "messages" }, 400, "ValidationError"], [{ tables: [{ table: "nothing", docs: [] }] }, 400, "ValidationError"], [{ foreignIds: { convex: { [MESSAGES]: "photos" } } }, 409, "ImportConflict"]] as const) {
       const r = await load(1, [], { plan: "p3", ...body });
@@ -185,6 +187,7 @@ describe("import endpoints", () => {
     } while (after !== null);
     expect([...got].map(([t, h]) => [t, h.count])).toEqual([["photos", 0], ["messages", 3], ["_storage", 0]]);
     expect((await admin(`hash?shard=${shard}&tables=messages&after=photos:0`)).status).toBe(400);
+    expect((await admin(`hash?shard=${shard}&tables=messages,messages`)).status).toBe(400);
   });
 
   it.each(["begin", "load"])("a table whose documents move to a time of their own: the aggregate that reads it is filled again, with no restart (%s)", async (how) => {
@@ -395,6 +398,39 @@ describe("while an import is open (contracts.md \"Files\", \"While an import is 
     expect(await alarm()).toBeNull();
     await post("batch", { shard, table: "photos", docs: [{ _id: makeConvexId(PHOTOS, rnd), _creationTime: 5, title: "t", file: newStorageId(5) }] });
     expect(await alarm()).toBeLessThanOrEqual((await openImport(shard))!.settlesAt!);
+  });
+
+  it("one request with two tables that name files, and one with documents and deletes, too, though the clock goes on between them", async () => {
+    const { crons: _c, triggers: _t, ...base } = config;
+    const file = { file: v.file() };
+    try {
+      setEmberConfig({ ...base, schema: defineSchema({ tables: { a: defineTable(file), b: defineTable(file) } }), functions: {} } as never);
+      const doc = (t: string) => ({ _id: makeId(t, 5, rnd), _creationTime: 5, file: newStorageId(5) });
+      for (const how of ["load", "batch"]) {
+        const shard = `global:import-open-${how}-${crypto.randomUUID()}`;
+        const old = doc("a");
+        await post("begin", { shard, tables: ["a", "b"] });
+        await post("batch", { shard, table: "a", docs: [old] });
+        await post("finish", { shard });
+        await runInDurableObject(shardStub(shard), (_i, s) => s.storage.deleteAlarm());
+        await evictDurableObject(shardStub(shard));
+        const alarm = await runInDurableObject(shardStub(shard), async (i, s) => {
+          let at = Date.now();
+          const clock = vi.spyOn(Date, "now").mockImplementation(() => (at += 5));
+          try {
+            const r = how === "load" ? await i.importLoad(shard, { plan: "p", number: 1, tables: [{ table: "a", docs: [doc("a")] }, { table: "b", docs: [doc("b")] }], blobs: true }) : await i.importBatch(shard, { table: "a", docs: [doc("a")], deletes: [old._id] });
+            expect(r).toMatchObject({ ok: true });
+          } finally {
+            clock.mockRestore();
+          }
+          return s.storage.getAlarm();
+        });
+        const open = (await openImport(shard))!;
+        expect([how, open.last > open.since, alarm !== null && alarm <= open.settlesAt!]).toEqual([how, true, true]);
+      }
+    } finally {
+      setEmberConfig(config);
+    }
   });
 
   /** As 0.11.2 leaves a shard in which it began an import: it wrote the tables down, and not that it is open. */

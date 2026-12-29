@@ -1481,16 +1481,18 @@ describe("lifecycle", () => {
     expect((await rows(shard, "sessions")).map((r) => r.expiresAt)).toEqual([null, null]);
   });
 
-  it("an abandoned import: each batch renews the deferral, the alarm is set for its end, and the rows are delivered then", async () => {
-    const shard = "due:import-abandoned";
+  it.each(["batch", "load"])("an abandoned import: each %s renews the deferral, the alarm is set for its end, and the rows are delivered then", async (how) => {
+    const shard = `due:import-abandoned-${how}`;
     const [a] = await put(shard, "sessions", [{ expiresAt: null }]);
     const [row] = await rows(shard, "sessions");
     const stub = importing(shard);
+    let number = 0;
+    const send = (docs: unknown[]) => (how === "load" ? stub.importLoad(shard, { plan: "p", number: ++number, tables: [{ table: "sessions", docs }], blobs: true }) : stub.importBatch(shard, { table: "sessions", docs }));
     await stub.importBegin(shard, { tables: ["plain", "sessions"] });
-    await stub.importBatch(shard, { table: "sessions", docs: [row] }); // nothing due: the minimum is read and cached
+    await send([row]); // nothing due: the minimum is read and cached
     const first = Number((await dueMeta(shard)).due_import_until);
     await sleep(20);
-    await stub.importBatch(shard, { table: "sessions", docs: [{ ...row, expiresAt: Date.now() - 5 }] });
+    await send([{ ...row, expiresAt: Date.now() - 5 }]);
     const last = Number((await dueMeta(shard)).due_import_until);
     expect(last).toBeGreaterThan(first);
     expect(await alarmOf(shard)).toBe(last);

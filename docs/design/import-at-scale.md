@@ -87,7 +87,7 @@ Tables are prepared on the way, and the engine takes in the map of table numbers
 
 **The window** holds at most `--concurrency` requests and 256 MB. Shards of the next part start before the last ones of a part end. What waits is counted in shards and bytes, never in requests: a shard of the plan has one request for each of its tables, one after another, so a queue that is short in requests is full of one or two shards, and the window stays empty. (`bench:import` found that: 40 batches a second, where 100 shards now get 950.)
 
-**Errors.** 429, 5xx and a lost connection are repeated with a growing wait, for up to five minutes a request. (Today a 429 is final, and a 5xx is after 3.5 seconds.) When several shards answer that way at once, the window halves, and grows again. An error in the shard's own format means that its transaction was rolled back, and is logged as refused. After any final error no new request starts, those under way are waited for and logged, and the run ends with the command to go on.
+**Errors.** 429, 5xx and a lost connection are repeated with a growing wait, for up to five minutes a request. (Today a 429 is final, and a 5xx is after 3.5 seconds.) When several shards answer that way at once, the window halves, and grows again. A refusal by the shard (a 4xx with its error's code) means that its transaction was rolled back, and is logged as refused; anything else (a 5xx, no answer) says nothing, and the shard is asked. After any final error no new request starts, those under way are waited for and logged, and the run ends with the command to go on.
 
 **Storms.** In the bucketed catalog (#218) a new shard registers once and writes no row to D1. In the older `global` layout each new shard writes one, so the plan warns above 10,000 new shards and names `ember shards directory migrate` (with the third pull request).
 
@@ -164,7 +164,7 @@ A delta from a deployment (`--from-deployment`) is not part of this. It sorts wh
 Four pull requests:
 
 1. **Plan, log and load** in the CLI, over today's `begin` and `batch`, with the state of §4 and the errors of §3. `finish` is parallel already. A request has one table, and each table of a shard one `begin` more: with 5,000 shards of 7 tables that is 15 requests a shard, against 25 before, and one round trip after another in each shard. The second pull request brings the two.
-2. **`import/load`, and `import/hash` for several tables,** in the runtime, and then, in a pull request of its own, the CLI using them. After format 4, since it writes the same files.
+2. **`import/load`, and `import/hash` for several tables,** in the runtime (done), and then, in a pull request of its own, the CLI using them.
 3. **Files and verify** in parallel, routes and files on disk, and the two warnings of §2 and §3 about large shards and D1.
 4. **`parallel: true`, `--partition`, and `--plan` with `--digest`.**
 

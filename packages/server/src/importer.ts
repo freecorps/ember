@@ -20,7 +20,7 @@ import { namedBodies } from "./e2ee-bodies.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
 import { finished, importCounting, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
-import { answeredLoad, checkLoad, closeLoad, cutInvalid, loadApplied, preparedBy, type ImportInvalid, type ImportLoad, type ImportLoadAnswer, type LoadTicket } from "./import-load.ts";
+import { answeredLoad, checkLoad, closeLoad, cutInvalid, loadApplied, preparedBy, type ImportInvalid, type ImportLoad, type ImportLoadAnswer, type LoadClose, type LoadTicket } from "./import-load.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, tableLayout, type Layout } from "./layout.ts";
 import { countMoved, forgetMoved, movedTimes, placesFor, rememberMoved, toFine, type TakenRuns } from "./fine.ts";
@@ -341,7 +341,7 @@ export class Importer {
   }
 
   /** Of a request without an answer: it was written, with this answer, or it never will be. Writes no document. */
-  close(t: LoadTicket): ImportLoadAnswer {
+  close(t: LoadClose): ImportLoadAnswer {
     return closeLoad(this.d.driver, t, Date.now());
   }
 
@@ -707,10 +707,10 @@ export class Importer {
     });
   }
 
-  /** Whether the call that runs opened the import: the shard's alarm has a time to know (`settlesAt`). */
-  get opens(): boolean {
+  /** When the shard ends the open import by itself (`settlesAt`); null: there is none, or it is too large for that. */
+  get settles(): number | null {
     const open = openImport((sql, ...p) => this.rows(sql, ...p));
-    return open !== null && open.since === open.last;
+    return open && settlesAt(open);
   }
 
   /**
@@ -757,6 +757,7 @@ export class Importer {
     const [, name, rowid] = after === null ? [] : (/^(.+):(\d+)$/.exec(after) ?? []);
     let i = after === null ? 0 : tables.indexOf(name ?? "");
     if (!tables.length || i < 0) throw new EmberError("ValidationError", tables.length ? `import hash: ${JSON.stringify(after)} is not a place in ${tables.join(", ")}` : "import hash: no tables");
+    if (new Set(tables).size < tables.length) throw new EmberError("ValidationError", "import hash: a table is there twice");
     let [at, left] = [Number(rowid ?? 0), Math.max(1, Math.min(5000, Math.floor(limit)))];
     const out: ImportHashesPage = { tables: [], next: null };
     for (; i < tables.length; i++, at = 0) {

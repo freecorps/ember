@@ -10,10 +10,10 @@ import type { ForeignIds } from "./foreignIds.ts";
 export type ImportInvalid = { index: number; id: string | null; message: string };
 /** A request of a plan. Its number is higher than that of every one before it in this shard. */
 export type LoadTicket = { plan: string; number: number };
-export type ImportLoad = LoadTicket & {
+/** `replaces`: plans whose place this one takes. The shard refuses their requests from here on (`ImportReplaced`). */
+export type LoadClose = LoadTicket & { replaces?: readonly string[] };
+export type ImportLoad = LoadClose & {
   foreignIds?: ForeignIds;
-  /** Plans whose place this one takes: the shard refuses their requests from here on (`ImportReplaced`). */
-  replaces?: readonly string[];
   tables: ReadonlyArray<{ table: string; docs: unknown[] }>;
   /** One invalid document refuses the whole request. */
   strict?: boolean;
@@ -44,6 +44,9 @@ function checkTicket(t: LoadTicket): void {
 export function checkLoad(o: ImportLoad): void {
   checkTicket(o);
   if (!Array.isArray(o.tables) || !o.tables.every((t) => t && typeof t.table === "string" && Array.isArray(t.docs))) throw new EmberError("ValidationError", "import load: `tables` must be [{ table, docs }]");
+  // (So there are no more of them than the schema has.)
+  const twice = o.tables.find((t, i) => o.tables.findIndex((x) => x.table === t.table) !== i);
+  if (twice) throw new EmberError("ValidationError", `import load: ${twice.table} is there twice`);
   const n = o.tables.reduce((sum, t) => sum + t.docs.length, 0);
   if (n > LOAD_MAX_DOCS) throw new EmberError("ValidationError", `import load: ${n} documents in one request (at most ${LOAD_MAX_DOCS})`);
 }
@@ -58,7 +61,7 @@ const answerOf = (row: SqlRow, number: number): ImportLoadAnswer =>
 export function answeredLoad(driver: SqlDriver, t: LoadTicket): ImportLoadAnswer | null {
   checkTicket(t);
   const row = rowOf(driver, t.plan);
-  if (row && Number(row.replaced)) throw new EmberError("ImportReplaced", `Another plan of this import has taken the place of ${t.plan} in this shard: nothing was written`, { plan: t.plan });
+  if (row && Number(row.replaced)) throw new EmberError("ImportReplaced", `Another plan of this import has taken the place of ${t.plan} in this shard: this call wrote nothing, and a close says what became of the request`, { plan: t.plan });
   return row && Number(row.number) >= t.number ? answerOf(row, t.number) : null;
 }
 
@@ -80,23 +83,35 @@ function write(driver: SqlDriver, r: LoadTicket & { answer: string | null; prepa
 /** In the transaction that wrote the request. */
 export function loadApplied(driver: SqlDriver, o: ImportLoad, tables: ImportLoadTable[], prepared: readonly string[], now: number): ImportLoadAnswer {
   write(driver, { plan: o.plan, number: o.number, answer: JSON.stringify(tables), prepared, replaced: false }, now);
-  for (const plan of o.replaces ?? []) {
+  replace(driver, o.replaces, now);
+  return { state: "applied", tables };
+}
+
+function replace(driver: SqlDriver, plans: readonly string[] | undefined, now: number): void {
+  for (const plan of plans ?? []) {
     const row = rowOf(driver, plan);
     // (One that is not here may still have its first request on the way.)
     if (!row || !Number(row.replaced)) write(driver, { plan, number: Number(row?.number ?? 0), answer: (row?.answer as string | null | undefined) ?? null, prepared: [], replaced: true }, now);
   }
-  return { state: "applied", tables };
 }
 
-/** Of a request without an answer: the answer, if the shard wrote it; if not, it never will from here on. */
-export function closeLoad(driver: SqlDriver, t: LoadTicket, now: number): ImportLoadAnswer {
+/** Of a request without an answer: the answer, if the shard wrote it; if not, it never will from here on. The plans that it `replaces` are refused in both cases. */
+export function closeLoad(driver: SqlDriver, t: LoadClose, now: number): ImportLoadAnswer {
   checkTicket(t);
-  const row = rowOf(driver, t.plan);
-  if (row && Number(row.number) >= t.number) return answerOf(row, t.number);
-  driver.transaction(() => write(driver, { plan: t.plan, number: t.number, answer: null, prepared: preparedBy(driver, t.plan), replaced: row !== undefined && Number(row.replaced) === 1 }, now));
-  return { state: "closed" };
+  return driver.transaction(() => {
+    replace(driver, t.replaces, now);
+    const row = rowOf(driver, t.plan);
+    if (row && Number(row.number) >= t.number) return answerOf(row, t.number);
+    write(driver, { plan: t.plan, number: t.number, answer: null, prepared: preparedBy(driver, t.plan), replaced: row !== undefined && Number(row.replaced) === 1 }, now);
+    return { state: "closed" };
+  });
 }
 
 /** What the shard keeps of an invalid document: with `LOAD_MAX_DOCS` of them the answer stays below SQLite's 2 MB for a value. */
 export const cutInvalid = (x: ImportInvalid): ImportInvalid => ({ index: x.index, id: x.id === null ? null : cut(x.id, 100), message: cut(x.message, 400) });
-const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+/** To `n` characters as JSON has them, where a control character or half a pair takes six. */
+function cut(s: string, n: number): string {
+  let out = s;
+  for (let k = n; JSON.stringify(out.slice(0, n + 1)).length > n + 2; k = Math.floor(k / 2)) out = `${s.slice(0, k - 1).replace(/[\ud800-\udbff]$/, "")}…`;
+  return out;
+}

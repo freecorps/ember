@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashesPage, type ImportHashPage, type ImportLoad, type ImportLoadAnswer, type LoadTicket, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashesPage, type ImportHashPage, type ImportLoad, type ImportLoadAnswer, type LoadClose, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -357,7 +357,7 @@ export interface AdminShardRpc {
   authSessionSkip(shard: string, userId: string, force?: boolean): Promise<SessionSkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
   importLoad(shard: string, o: ImportLoad & { blobs?: boolean }): Promise<ImportOutcome<ImportLoadAnswer>>;
-  importClose(shard: string, o: LoadTicket): Promise<ImportOutcome<ImportLoadAnswer>>;
+  importClose(shard: string, o: LoadClose): Promise<ImportOutcome<ImportLoadAnswer>>;
   importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<ImportOutcome<ImportFilesResult>>;
   importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<ImportOutcome<ImportBodiesTurn>>;
   blobRead: FileRpc["blobRead"];
@@ -1778,14 +1778,13 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     return done(await stub.importBatch(shard, { table: b.table, ...(docs ? { docs } : {}), ...(deletes ? { deletes } : {}), ...(b.strict === true ? { strict: true } : {}) }));
   }
   if (p === "load") {
-    const ticket = { plan: b.plan as string, number: b.number as number };
+    const ticket = { plan: b.plan as string, number: b.number as number, ...(b.replaces === undefined ? {} : { replaces: b.replaces as string[] }) };
     if (b.close === true) return done(await stub.importClose(shard, ticket));
     const foreign = b.foreignIds && typeof b.foreignIds === "object" && !Array.isArray(b.foreignIds) ? (b.foreignIds as ForeignIds) : undefined;
     return done(
       await stub.importLoad(shard, {
         ...ticket,
         tables: b.tables as ImportLoad["tables"],
-        ...(b.replaces === undefined ? {} : { replaces: b.replaces as string[] }),
         ...(b.blobs === true ? { blobs: true } : {}),
         ...(b.strict === true ? { strict: true } : {}),
         ...(foreign ? { foreignIds: foreign } : {}),

@@ -129,6 +129,11 @@ describe("import/load", () => {
     expect(code(() => s.load("old", 3, { orgs: [org()] }))).toBe("ImportReplaced");
     expect([s.load("other", 2, { orgs: [org()] }).state, s.load("new", 2, { orgs: [org()] }, { replaces: ["old"] }).state]).toEqual(["applied", "applied"]);
     expect(s.all("orgs")).toHaveLength(5);
+    // The request that said so may never come, and be closed, or have come: its plan's next one need not say it again.
+    expect(s.importer.close({ plan: "next", number: 1, replaces: ["new"] })).toEqual({ state: "closed" });
+    expect(code(() => s.load("new", 3, { orgs: [org()] }))).toBe("ImportReplaced");
+    expect(s.importer.close({ plan: "next", number: 1, replaces: ["other"] })).toEqual({ state: "closed" });
+    expect(code(() => s.load("other", 3, { orgs: [org()] }))).toBe("ImportReplaced");
   });
 
   test("one that fails leaves nothing, and its number is free: tables, map and what is in memory are as before", () => {
@@ -169,13 +174,17 @@ describe("import/load", () => {
   test("what it refuses by itself: a plan or a number that is none, more documents than an answer may have to name", () => {
     const s = open();
     const bad = (o: Row) => code(() => s.importer.load({ plan: "p", number: 1, tables: [], ...o } as ImportLoad));
-    for (const o of [{ plan: "" }, { plan: "a b" }, { plan: 5 }, { plan: "x".repeat(65) }, { number: 0 }, { number: 1.5 }, { number: "1" }, { replaces: ["p"] }, { replaces: "q" }, { tables: undefined }, { tables: [{ table: "orgs" }] }, { tables: [null] }]) expect([o, bad(o)]).toEqual([o, "ValidationError"]);
+    for (const o of [{ plan: "" }, { plan: "a b" }, { plan: 5 }, { plan: "x".repeat(65) }, { number: 0 }, { number: 1.5 }, { number: "1" }, { replaces: ["p"] }, { replaces: "q" }, { tables: undefined }, { tables: [{ table: "orgs" }] }, { tables: [null] }, { tables: [{ table: "orgs", docs: [] }, { table: "orgs", docs: [] }] }]) expect([o, bad(o)]).toEqual([o, "ValidationError"]);
     expect(code(() => s.importer.close({ plan: "p" } as never))).toBe("ValidationError");
     expect(bad({ tables: [{ table: "orgs", docs: Array(LOAD_MAX_DOCS / 2 + 1).fill({}) }, { table: "notes", docs: Array(LOAD_MAX_DOCS / 2).fill({}) }] })).toBe("ValidationError");
     // The longest answer there is fits in a row (2 MB in a Durable Object).
-    const worst = s.load("p", 1, { orgs: Array.from({ length: LOAD_MAX_DOCS }, () => ({ _id: "€".repeat(5000), _creationTime: 1, name: "x" })) });
-    expect(s.sql(`SELECT length(CAST(answer AS BLOB)) AS n FROM _import_loads`)[0]!.n).toBeLessThan(1_900_000);
-    expect(s.load("p", 1, {})).toEqual(worst);
+    for (const [i, x] of ["€", "\u0001", "\ud800", "😀"].entries()) {
+      const worst = s.load("p", i + 1, { orgs: Array.from({ length: LOAD_MAX_DOCS }, () => ({ _id: x.repeat(5000), _creationTime: 1, name: "x" })) });
+      expect(s.sql(`SELECT length(CAST(answer AS BLOB)) AS n FROM _import_loads`)[0]!.n).toBeLessThan(1_900_000);
+      expect(s.load("p", i + 1, {})).toEqual(worst);
+    }
+    // (Half of a pair would be cut down again and again.)
+    expect((s.importer.close({ plan: "p", number: 4 }) as { tables: Array<{ invalid: Array<{ id: string }> }> }).tables[0]!.invalid[0]!.id).toHaveLength(99);
   });
 
   test("the rows of plans that sent nothing for a month go", () => {
@@ -294,6 +303,6 @@ describe("import/hash of several tables", () => {
 
   test("a place that is in none of the tables, no table, and one that is not the app's are refused", () => {
     const s = full();
-    for (const [tables, after] of [[["orgs"], "notes:0"], [["orgs"], "orgs"], [["orgs"], "orgs:-1"], [["orgs"], ""], [[], null], [["nothing"], null]] as const) expect([after, code(() => s.importer.hashes(tables, after))]).toEqual([after, "ValidationError"]);
+    for (const [tables, after] of [[["orgs"], "notes:0"], [["orgs"], "orgs"], [["orgs"], "orgs:-1"], [["orgs"], ""], [[], null], [["nothing"], null], [["orgs", "notes", "orgs"], null]] as const) expect([after, code(() => s.importer.hashes(tables, after))]).toEqual([after, "ValidationError"]);
   });
 });

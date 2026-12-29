@@ -58,7 +58,7 @@ import {
   type ImportHashesPage,
   type ImportLoad,
   type ImportLoadAnswer,
-  type LoadTicket,
+  type LoadClose,
   type ImportExportPage,
   type ImportMeta,
   type FileStoreOptions,
@@ -1270,7 +1270,7 @@ interface SessionPass {
 }
 
 /** What a call of an import wrote besides its rows: `logged` for the other shards, `touched` a version, `projected` a table of a projection. */
-type ImportStep = { logged: boolean; touched: boolean; projected: boolean };
+type ImportStep = { logged: boolean; touched: boolean; projected: boolean; settled: number | null };
 
 export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalIndexRpc, RestoreRpc {
   private readonly cfg: EmberConfig;
@@ -10617,7 +10617,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     // (Not for a table that is refused below: nothing is imported, and the due indexes would wait 15 minutes for its end.)
     if (!this.engine.importer.copyHere(o.table)) this.holdForImport();
-    const step: ImportStep = { logged: false, touched: false, projected: false };
+    const step: ImportStep = { logged: false, touched: false, projected: false, settled: this.engine.importer.settles };
     const onChanges = this.importChanges(o.table, step);
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
@@ -10661,7 +10661,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The push drain or the publisher's turn, as after a commit that logged; or what waits for the import's end. */
   private importArms(step: ImportStep): boolean {
-    return step.logged || this.importOpens() || this.due.needsArm || (step.projected && this.proj.nextAt(Date.now()) !== null);
+    return step.logged || this.importOpens(step.settled) || this.due.needsArm || (step.projected && this.proj.nextAt(Date.now()) !== null);
   }
 
   /**
@@ -10674,7 +10674,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const { importer } = this.engine;
     const had = this.importOp(shard, false, () => (this.blobsUnknown(o), importer.answered(o)));
     if (!had.ok || had.value) return had as FileResult<ImportLoadAnswer>;
-    const step: ImportStep = { logged: false, touched: false, projected: false };
+    const step: ImportStep = { logged: false, touched: false, projected: false, settled: this.engine.importer.settles };
     const out = this.importOp(shard, true, () => {
       const answer = importer.load(o, {
         begins: () => this.holdForImport(),
@@ -10696,13 +10696,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** What became of a request without an answer. If the shard does not have it, it takes it no more. */
-  async importClose(shard: string, o: LoadTicket): Promise<FileResult<ImportLoadAnswer>> {
+  async importClose(shard: string, o: LoadClose): Promise<FileResult<ImportLoadAnswer>> {
     return this.importOp(shard, false, () => this.engine.importer.close(o));
   }
 
-  /** The call that runs opened the import: the alarm has to know when it settles. */
-  private importOpens(): boolean {
-    if (!this.engine.importer.opens) return false;
+  /** Whether the call that runs opened the import, which settled at `was` before it: the alarm has to know when it does now. */
+  private importOpens(was: number | null): boolean {
+    if (was !== null || this.engine.importer.settles === null) return false;
     this.nextFilesAt = undefined;
     this.blobs.changed();
     return true;
@@ -10712,7 +10712,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const gated = await this.importGate(shard);
     if (gated) return gated;
     this.holdForImport();
-    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted), () => this.importOpens());
+    const was = this.engine.importer.settles;
+    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted), () => this.importOpens(was));
     if (this.due.needsArm) this.armAlarm();
     return r;
   }
