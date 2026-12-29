@@ -1,0 +1,402 @@
+// The archive's side in the shard (`src/cold.ts`, #222, docs/design/cold-tier.md §7): which groups go, that a row is on one side at any
+// moment, and what is said of a row that has left. The files are strings here; R2 and the turns are the runtime's (runtime `test/cold.test.ts`).
+import { describe, expect, test } from "vitest";
+import { countRefs, createEngine, defineSchema, defineShard, defineTable, defineTriggers, docDigest, DocSetHash, fileText, groupsOfLines, makeIdMicros, readLine, retainRules, seededRandom, v, writeRetained, type ColdGroup, type RowChange, type SchemaDefinition } from "../src/index.ts";
+import { decodeJson } from "@freecorps/ember-values";
+import { COLD_LIMITS } from "../src/cold.ts";
+import { recountFiles } from "../src/rebuild.ts";
+import { addFile, fresh, prng } from "./fixtures.ts";
+
+const DAY = 86_400_000;
+const NOW = 1_700_000_000_000;
+const shards = { org: defineShard({ key: v.string() }) };
+const shop = defineSchema({
+  shards,
+  tables: {
+    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) })
+      .shard("org", "org").index("by_status_closed", ["status", "closedAt"]).index("by_n", ["n"])
+      .retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
+    lines: defineTable({ org: v.string(), order: v.id("orders"), qty: v.any() }).shard("org", "org").within("orders", "order"),
+    notes: defineTable({ org: v.string(), line: v.id("lines"), file: v.optional(v.file()) }).shard("org", "org").within("lines", "line"),
+    carts: defineTable({ org: v.string(), order: v.optional(v.id("orders")) }).shard("org", "org"),
+  },
+});
+const TABLES = ["orders", "lines", "notes", "carts"];
+const at = (schema: SchemaDefinition<any, any> = shop, opts: object = {}) => {
+  const clock = { now: NOW };
+  const t = fresh({ schema, shardName: () => "org:a", now: () => clock.now, ...opts });
+  const rule = retainRules(schema.manifest).get("orders")!;
+  return Object.assign(t, { clock, rule, cold: t.engine.cold });
+};
+type T = ReturnType<typeof at>;
+const FORMATS = [["classic", { tableStorage: "classic" }], ["compact 3", { compactFormat: 3 }], ["compact 4", {}]] as const;
+
+function order(t: T, age: number, lines = 2, more: object = {}) {
+  return t.tx((db: any) => {
+    const id = db.insert("orders", { org: "a", status: "open", ...more });
+    const ids = Array.from({ length: lines }, (_, qty) => db.insert("lines", { org: "a", order: id, qty }));
+    for (const line of ids) db.insert("notes", { org: "a", line });
+    db.patch(id, { status: "closed", closedAt: NOW - age });
+    return id as string;
+  }).value;
+}
+const docs = (t: T, table: string): any[] => t.run((db) => db.query(table).collect()).value as any[];
+const hash = (all: Iterable<Record<string, unknown>>) => {
+  const h = new DocSetHash();
+  for (const d of all) h.add(d);
+  return { count: h.count, sum: h.sum };
+};
+const groupsNow = (t: T, rows = COLD_LIMITS.rows): ColdGroup[] => t.cold.read(t.rule, t.clock.now, null, { rows, chars: Infinity }, () => {}).groups;
+/** Moves what is old, `turn` groups at a time; `stop`: only so many turns, as if the shard had died. Gives the changes and the file's text. */
+function archive(t: T, o: { turn?: number; stop?: number; groups?: ColdGroup[] } = {}) {
+  const groups = o.groups ?? groupsNow(t);
+  const text = fileText(groups);
+  const tx = <R>(f: () => R): R => t.driver.transaction(f);
+  const file = tx(() => t.cold.claim(t.rule, "cold/x", t.clock.now));
+  tx(() => t.cold.written(file, groups, text.length, t.clock.now));
+  const changes: RowChange[] = [];
+  let ended = false;
+  for (let i = 0, n = 0; i < groups.length && !ended && n !== o.stop; n++) {
+    const part = groups.slice(i, (i += o.turn ?? 100));
+    const r = tx(() => t.cold.move(file, part, part.flatMap((g) => g.lines.map((l) => docDigest(readLine(l).doc))), t.clock.now));
+    changes.push(...r.changes);
+    ended = r.ended;
+  }
+  if (o.stop === undefined) tx(() => t.cold.end(file, t.clock.now));
+  return { file: t.cold.files("writing", "moving", "done", "gone").find((f) => f.id === file.id)!, text, changes, ended };
+}
+/** The documents of a file that count. */
+const inFile = (a: { file: { upto: number }; text: string }) => a.text.split("\n").slice(0, a.file.upto).map((l) => readLine(l));
+const error = (f: () => unknown) => {
+  try {
+    f();
+  } catch (e) {
+    return { code: (e as { code?: string }).code, data: (e as { data?: unknown }).data };
+  }
+  return "written";
+};
+
+describe.each(FORMATS)("%s", (_, opts) => {
+  test("whole groups leave in the order of `by`, and shard and file together hold what the shard held", () => {
+    const t = at(shop, opts);
+    const ages = [40, 31, 30, 29, 90, 0];
+    const ids = ages.map((d) => order(t, d * DAY));
+    t.insert("orders", { org: "a", status: "open", closedAt: NOW - 99 * DAY });
+    t.insert("orders", { org: "a", status: "closed" });
+    const before = TABLES.map((x) => docs(t, x));
+    const a = archive(t, { turn: 1 });
+    expect(inFile(a).filter((x) => x.table === "orders").map((x) => x.doc._id)).toEqual([ids[4], ids[0], ids[1], ids[2]]);
+    expect(inFile(a).slice(0, 5).map((x) => x.table)).toEqual(["orders", "lines", "lines", "notes", "notes"]);
+    expect(a.file).toMatchObject({ state: "done", table: "orders", by: "closedAt", where: { status: "closed" }, rows: 20, upto: 20, lo: NOW - 90 * DAY, hi: NOW - 30 * DAY });
+    TABLES.forEach((x, i) => expect([x, hash([...docs(t, x), ...inFile(a).filter((r) => r.table === x).map((r) => r.doc)])]).toEqual([x, hash(before[i]!)]));
+    expect(hash(inFile(a).map((r) => r.doc))).toEqual({ count: 20, sum: a.file.sum });
+    expect(docs(t, "orders").length).toBe(4);
+    // Subscribers and indexes hear of each row, as of a delete.
+    expect(a.changes.map((c) => [c.table, c.id, c.after])).toEqual(inFile(a).map((r) => [r.table, r.doc._id, null]));
+    expect(t.sql(`SELECT count(*) AS n FROM "orders"`)[0]!.n).toBe(4);
+    expect(groupsNow(t)).toEqual([]);
+  });
+
+  test("a row that has left is not taken for a deleted one, and no write finds a way around it", () => {
+    // (Not any id of classic storage can be given to an insert: some are no time of today's ids.)
+    const t = at(shop, { ...opts, random: seededRandom(1) });
+    const id = order(t, 40 * DAY);
+    const [line] = docs(t, "lines");
+    const cart = t.insert("carts", { org: "a", order: id });
+    const never = t.insert("orders", { org: "a", status: "open" });
+    t.del(never);
+    archive(t);
+    const archived = { code: "ArchivedDocument", data: { table: "orders", id } };
+    expect(error(() => t.run((db) => db.get(id as never)))).toEqual(archived);
+    expect(error(() => t.tx((db) => void db.get(id as never)))).toEqual(archived);
+    expect(t.run((db) => [db.get(never as never), db.get(cart as never)]).value).toEqual([null, expect.objectContaining({ order: id })]);
+    const frozen = (table: string, id: string | null) => ({ code: "RetainedRowImmutable", data: { table, id, root: null } });
+    expect(error(() => t.patch(id, { n: 1 }))).toEqual(frozen("orders", id));
+    expect(error(() => t.tx((db) => db.replace(id as never, { org: "a", status: "x" } as never)))).toEqual(frozen("orders", id));
+    expect(error(() => t.del(line._id))).toEqual(frozen("lines", line._id));
+    expect(error(() => t.tx((db: any) => db.increment(id, "n", 1)))).toEqual(frozen("orders", id));
+    expect(error(() => t.insert("lines", { org: "a", order: id, qty: 1 }))).toEqual(frozen("lines", null));
+    expect(error(() => t.insert("lines", { org: "a", order: never, qty: 1 }))).toMatchObject({ code: "ParentNotFound" });
+    expect(error(() => t.tx((db: any) => db.insert("orders", { org: "a", status: "open" }, { id })))).toEqual({ code: "DocumentExists", data: { table: "orders", id } });
+  });
+});
+
+test("a row whose parent left before the tables were a group stays, as frozen as the group: only writeRetained reaches it", () => {
+  const loose = defineSchema({ shards, tables: { ...shop.tables, lines: defineTable({ org: v.string(), order: v.id("orders"), qty: v.any() }).shard("org", "org") } });
+  const before = at(loose);
+  const id = order(before, 40 * DAY, 1);
+  archive(before);
+  const t = at(shop, { driver: before.driver });
+  const [line, note] = [docs(t, "lines")[0]._id, docs(t, "notes")[0]._id];
+  const write = (f: (db: any) => unknown) => error(() => t.tx(f));
+  const frozen = (table: string, row: string) => ({ code: "RetainedRowImmutable", data: { table, id: row, root: id } });
+  expect([write((db) => db.patch(line, {})), write((db) => db.delete(line)), write((db) => db.patch(note, {}))]).toEqual([frozen("lines", line), frozen("lines", line), frozen("notes", note)]);
+  expect(write((db) => writeRetained({ db }, () => db.insert("lines", { org: "a", order: id, qty: 1 })))).toMatchObject({ code: "RetainedRowImmutable", data: { id: null } });
+  // Nor is anything put below the row that stayed.
+  const under = (db: any) => db.insert("notes", { org: "a", line });
+  expect([write(under), write((db) => writeRetained({ db }, () => under(db)))]).toEqual([1, 2].map(() => ({ code: "RetainedRowImmutable", data: { table: "notes", id: null, root: id } })));
+  const alone = before.tx((db: any) => {
+    const gone = db.insert("lines", { org: "a", order: id, qty: 0 });
+    const n = db.insert("notes", { org: "a", line: gone });
+    db.delete(gone);
+    return n;
+  }).value;
+  expect(write((db) => writeRetained({ db }, () => db.patch(alone, { line })))).toEqual(frozen("notes", alone));
+  expect(write((db) => writeRetained({ db }, () => (db.patch(line, { qty: 5 }), db.delete(note), db.delete(line))))).toBe("written");
+  // One whose parent is simply gone is as free as before.
+  const open = order(t, 0, 1);
+  const [left] = docs(t, "lines");
+  t.patch(open, { n: 1 });
+  t.del(open);
+  expect(write((db) => db.patch(left._id, { qty: 2 }))).toBe("written");
+});
+
+test("an engine that was just made finds the rows, whichever way its first call goes", () => {
+  const t = at();
+  const id = order(t, 40 * DAY);
+  const woken = () => createEngine({ schema: shop, driver: t.driver, now: () => NOW, shardName: () => "org:a" }).cold;
+  expect(woken().next(t.rule, NOW)?.id).toBe(id);
+  const { groups } = woken().read(t.rule, NOW, null, { rows: 100, chars: Infinity }, () => {});
+  expect(groups.map((g) => [g.id, g.lines.length])).toEqual([[id, 5]]);
+  const file = t.driver.transaction(() => woken().claim(t.rule, "c/x", NOW));
+  t.driver.transaction(() => woken().written(file, groups, 1, NOW));
+  expect(t.driver.transaction(() => woken().move(file, groups, groups[0]!.lines.map((l) => docDigest(readLine(l).doc)), NOW))).toMatchObject({ moved: 5, ended: false });
+});
+
+test("each file says which shapes its documents had, written once", () => {
+  const t = at();
+  for (const age of [40, 41]) {
+    order(t, age * DAY);
+    archive(t);
+  }
+  const shapes = t.sql(`SELECT f.id, s.shape FROM _ember_cold f JOIN _ember_cold_shapes s ON s.id = f.shape`);
+  expect(shapes.length).toBe(2);
+  expect(t.sql(`SELECT id FROM _ember_cold_shapes`).length).toBe(1);
+  const { orders, lines, notes } = shop.manifest.tables;
+  expect(decodeJson(String(shapes[0]!.shape))).toEqual({ orders: orders!.document, lines: lines!.document, notes: notes!.document });
+});
+
+test("the values of a document are the same in the file, also the odd ones", () => {
+  const t = at();
+  const random = prng(5);
+  const odd = [-0, 0, NaN, Infinity, -Infinity, 1e-320, 2 ** 53, 9_007_199_254_740_993n, -1n, null, "", "a\nb\u2028\u0000\"\\", "🜁", new Uint8Array([0, 255]), [], {}, { "": 1, a: [null, { b: 1n }] }];
+  const value = (): unknown => (random() < 0.7 ? odd[Math.floor(random() * odd.length)] : random() < 0.5 ? [value(), value()] : { x: value(), y: value() });
+  const id = order(t, 40 * DAY, 0);
+  t.driver.exec(`UPDATE "orders" SET "status" = 'open'`);
+  for (let i = 0; i < 300; i++) t.insert("lines", { org: "a", order: id, qty: value() });
+  t.driver.exec(`UPDATE "orders" SET "status" = 'closed'`);
+  const before = docs(t, "lines");
+  const a = archive(t);
+  expect(a.ended).toBe(false);
+  const after = inFile(a).filter((r) => r.table === "lines").map((r) => r.doc);
+  expect(after.length).toBe(300);
+  after.forEach((d, i) => expect(d).toStrictEqual(before[i]));
+  expect(hash(after)).toEqual(hash(before));
+});
+
+test("a shard that dies between two turns goes on from the file, and no row is on both sides", () => {
+  const t = at();
+  for (let i = 0; i < 6; i++) order(t, (40 + i) * DAY);
+  const before = TABLES.map((x) => docs(t, x));
+  const cut = archive(t, { turn: 2, stop: 2 });
+  expect([cut.file.state, cut.file.upto, docs(t, "orders").length]).toEqual(["moving", 20, 2]);
+  const both = () => TABLES.map((x) => hash([...docs(t, x), ...cut.text.split("\n").slice(0, t.cold.files("moving", "done")[0]!.upto).map(readLine).filter((r) => r.table === x).map((r) => r.doc)]));
+  expect(both()).toEqual(before.map(hash));
+  // Another start: the file is all there is.
+  const [file] = t.cold.files("moving");
+  const left = groupsOfLines(cut.text.split("\n").slice(file!.upto), "orders", "closedAt");
+  const r = t.driver.transaction(() => t.cold.move(file!, left, left.flatMap((g) => g.lines.map((l) => docDigest(readLine(l).doc))), t.clock.now));
+  expect([r.ended, r.moved, docs(t, "orders").length]).toEqual([false, 10, 0]);
+  expect(both()).toEqual(before.map(hash));
+  expect(t.cold.files("moving")[0]!.sum).toBe(hash(cut.text.trim().split("\n").map((l) => readLine(l).doc)).sum);
+});
+
+describe("a group that is not as its lines say ends the file there", () => {
+  const cases: Array<[string, (t: T, ids: string[]) => void]> = [
+    ["a row changed", (t) => t.driver.exec(`UPDATE "orders" SET "n" = 7 WHERE "closedAt" = ?`, NOW - 41 * DAY)],
+    ["a row below changed", (t, [, b]) => t.driver.exec(`UPDATE "lines" SET "org" = 'b' WHERE "order" = ?`, b!)],
+    ["a row more", (t, [, b]) => { t.driver.exec(`UPDATE "orders" SET "status" = 'open'`); t.insert("lines", { org: "a", order: b!, qty: 9 }); t.driver.exec(`UPDATE "orders" SET "status" = 'closed'`); }],
+    ["a row less", (t, [, b]) => t.driver.exec(`DELETE FROM "notes" WHERE "line" IN (SELECT "_id" FROM "lines" WHERE "order" = ?)`, b!)],
+    ["no row at all", (t, [, b]) => t.driver.exec(`DELETE FROM "orders" WHERE "_id" = ?`, b!)],
+    ["held since", (t, [, b]) => t.cold.hold(b!, NOW + DAY, "restored")],
+  ];
+  test.each(cases)("%s", (_, change) => {
+    const t = at();
+    const ids = [42, 41, 40].map((d) => order(t, d * DAY));
+    const groups = groupsNow(t);
+    change(t, ids);
+    const a = archive(t, { groups });
+    expect([a.ended, a.file.state, a.file.rows, a.file.upto, a.file.hi]).toEqual([true, "done", 15, 5, NOW - 42 * DAY]);
+    expect(docs(t, "orders").map((d) => d._id)).toContain(ids[2]);
+    expect(error(() => t.run((db) => db.get(ids[0] as never)))).toMatchObject({ code: "ArchivedDocument" });
+  });
+
+  test("a longer time since, and nothing has left: the file is given up", () => {
+    const t = at();
+    order(t, 40 * DAY);
+    const groups = groupsNow(t);
+    t.clock.now -= 11 * DAY;
+    const a = archive(t, { groups });
+    expect([a.ended, a.file.state, a.file.upto]).toEqual([true, "gone", 0]);
+    expect(t.cold.holds("orders")).toBe(false);
+    t.cold.forget([a.file.id]);
+    expect(t.cold.files("gone")).toEqual([]);
+  });
+});
+
+describe("when the next row is old enough", () => {
+  test("is known from the index, past the rows that are held", () => {
+    const t = at();
+    expect(t.cold.next(t.rule, NOW)).toBeNull();
+    const [a, b] = [order(t, 10 * DAY), order(t, 5 * DAY)];
+    t.insert("orders", { org: "a", status: "open", closedAt: 0 });
+    expect(t.cold.next(t.rule, NOW)).toEqual({ at: NOW + 20 * DAY, id: a });
+    t.cold.hold(a, NOW + 90 * DAY, "restored");
+    expect(t.cold.next(t.rule, NOW)).toEqual({ at: NOW + 25 * DAY, id: b });
+    t.cold.hold(b, NOW + 80 * DAY, "restored");
+    expect(t.cold.next(t.rule, NOW)).toEqual({ at: NOW + 80 * DAY, id: b });
+    expect(t.cold.next(t.rule, NOW + 85 * DAY)!.id).toBe(b);
+  });
+
+  test("not while an index that finds the rows is being built", () => {
+    const t = at();
+    order(t, 40 * DAY);
+    const staged = { orders: "by_status_closed", lines: "by_order", notes: "by_line" };
+    for (const [table, index] of Object.entries(staged)) {
+      const isStaged = (x: string, i: string) => x === table && i === index;
+      const was = (t.cold as any).d.isStaged;
+      (t.cold as any).d.isStaged = isStaged;
+      expect(t.cold.next(t.rule, NOW)).toBeNull();
+      (t.cold as any).d.isStaged = was;
+    }
+    expect(t.cold.next(t.rule, NOW)).not.toBeNull();
+  });
+});
+
+test("pages of groups, and one that does not fit in a file stays", () => {
+  const t = at();
+  const ids = [45, 44, 43, 42].map((d) => order(t, d * DAY));
+  const big = order(t, 50 * DAY, 0);
+  t.driver.exec(`UPDATE "orders" SET "status" = 'open' WHERE "_id" = ?`, big);
+  t.tx((db: any) => { for (let qty = 0; qty < COLD_LIMITS.rows; qty++) db.insert("lines", { org: "a", order: big, qty }); });
+  t.driver.exec(`UPDATE "orders" SET "status" = 'closed' WHERE "_id" = ?`, big);
+  const tooBig: string[] = [];
+  const got: string[] = [];
+  for (let cursor: Uint8Array | null = null; ; ) {
+    const page = t.cold.read(t.rule, NOW, cursor, { rows: 6, chars: Infinity }, (id) => tooBig.push(id));
+    got.push(page.groups.map((g) => g.id).join());
+    if (!(cursor = page.cursor)) break;
+  }
+  expect([got.filter(Boolean), tooBig]).toEqual([[`${ids[0]},${ids[1]}`, `${ids[2]},${ids[3]}`], [big]]);
+});
+
+describe.each(FORMATS)("large documents, %s", (_, opts) => {
+  /** The characters that each statement gave, by the most. */
+  const watched = (t: T) => {
+    const { exec } = t.driver;
+    const seen = { most: 0 };
+    t.driver.exec = (sql, ...p) => {
+      const r = exec.call(t.driver, sql, ...p);
+      seen.most = Math.max(seen.most, r.rows.reduce((n, row) => n + Object.values(row).reduce<number>((m, x) => m + (typeof x === "string" ? x.length : 0), 0), 0));
+      return r;
+    };
+    return seen;
+  };
+
+  test("are read a few at a time, and a page ends with them", () => {
+    const t = at(shop, opts);
+    // (SQLite counts the characters of a text up to its first NUL.)
+    const text = `\0${"x".repeat(400_000)}`;
+    const ids = Array.from({ length: 12 }, (_, i) => order(t, (60 - i) * DAY, 1, { text }));
+    const seen = watched(t);
+    expect(t.cold.next(t.rule, NOW)!.id).toBe(ids[0]);
+    const page = t.cold.read(t.rule, NOW, null, { rows: 250, chars: 1_000_000 }, () => {});
+    expect(page.groups.map((g) => g.id)).toEqual(ids.slice(0, 3));
+    expect(seen.most).toBeLessThan(500_000);
+    const a = archive(t, { turn: 1 });
+    expect([a.file.upto, docs(t, "orders").length, inFile(a)[0]!.doc.text]).toEqual([36, 0, text]);
+  });
+
+  test("a group of too many characters is given up before it is all read", () => {
+    const t = at(shop, opts);
+    const big = t.tx((db: any) => {
+      const id = db.insert("orders", { org: "a", status: "open" });
+      for (let i = 0; i < 40; i++) db.insert("lines", { org: "a", order: id, qty: "x".repeat(400_000) });
+      db.patch(id, { status: "closed", closedAt: NOW - 50 * DAY });
+      return id;
+    }).value;
+    const other = order(t, 40 * DAY, 1);
+    const seen = watched(t);
+    const tooBig: string[] = [];
+    const first = t.cold.read(t.rule, NOW, null, { rows: 250, chars: 1_000_000 }, (id) => tooBig.push(id));
+    expect([first.groups, tooBig, seen.most < 500_000]).toEqual([[], [big], true]);
+    expect(t.cold.read(t.rule, NOW, first.cursor, { rows: 250, chars: 1_000_000 }, () => {}).groups.map((g) => g.id)).toEqual([other]);
+  });
+});
+
+test("files keep their references: from the archive, after a recount too", () => {
+  const t = at();
+  const [a, b] = [addFile(t.driver, 1), addFile(t.driver, 2)];
+  const id = order(t, 0, 1, { scan: a });
+  const [note] = docs(t, "notes");
+  t.patch(note._id, { file: b });
+  t.insert("orders", { org: "a", status: "open", scan: a });
+  t.clock.now += 31 * DAY;
+  const counts = () => t.sql(`SELECT "id", "refcount" AS n FROM "_files" ORDER BY "id"`);
+  const before = counts();
+  expect(before.map((r) => r.n).sort()).toEqual([1, 2]);
+  archive(t);
+  expect(error(() => t.run((db) => db.get(id as never)))).toMatchObject({ code: "ArchivedDocument" });
+  expect(counts()).toEqual(before);
+  t.driver.transaction(() => recountFiles(t.driver, shop.manifest));
+  expect(counts()).toEqual(before);
+  expect([countRefs(t.driver, shop.manifest, a), countRefs(t.driver, shop.manifest, b)]).toEqual([2, 1]);
+});
+
+test("no trigger runs, and a mutation that is undone leaves no tables behind", () => {
+  const seen: string[] = [];
+  const triggers = defineTriggers({ orders: (_: any, c: any) => void seen.push(c.operation) } as never);
+  const t = at(shop, { triggers });
+  order(t, 40 * DAY);
+  seen.length = 0;
+  expect(() => t.driver.transaction(() => { t.cold.claim(t.rule, "k", NOW); throw new Error("undone"); })).toThrow("undone");
+  expect([t.cold.hasTables(), t.cold.files("writing")]).toEqual([false, []]);
+  archive(t);
+  expect([seen, docs(t, "orders")]).toEqual([[], []]);
+});
+
+test("a shard without an archive pays nothing for an id that is not there", () => {
+  const reads = (t: T, id: string) => (t.tx((db) => void db.get(id as never)) as unknown as { usage: { rowsRead: number } }).usage.rowsRead;
+  const t = at();
+  const id = t.insert("orders", { org: "a", status: "open" });
+  t.del(id);
+  const plain = reads(t, id);
+  order(t, 40 * DAY);
+  expect(reads(t, id)).toBe(plain);
+  archive(t);
+  expect(reads(t, id)).toBe(plain);
+});
+
+test("an id made by hand is not in the archive because another one is", () => {
+  const t = at();
+  for (let i = 0; i < 40; i++) order(t, 40 * DAY, 3);
+  archive(t);
+  const random = seededRandom(3);
+  for (let i = 0; i < 5000; i++) expect(t.cold.archived(makeIdMicros("orders", NOW * 1000 + i, random))).toBe(false);
+});
+
+test("nothing is imported into a table that has an archive", () => {
+  const t = at();
+  order(t, 40 * DAY);
+  t.engine.importer.begin({ tables: ["orders"] });
+  t.engine.importer.finish();
+  archive(t);
+  for (const table of ["orders", "notes"]) expect(error(() => t.engine.importer.begin({ tables: [table] }))).toMatchObject({ code: "ImportConflict" });
+  expect(error(() => t.engine.importer.begin({ tables: ["carts"] }))).toBe("written");
+  // Also once the schema no longer has them as a group, or has another one above it.
+  const { orders, lines, notes, ...rest } = shop.tables as Record<string, any>;
+  const plain = (extra: object = {}) => defineTable({ org: v.string(), order: v.id("orders"), qty: v.any(), ...extra }).shard("org", "org");
+  const loose = defineSchema({ shards, tables: { ...rest, orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) }).shard("org", "org"), lines: plain(), notes } });
+  const later = at(loose, { driver: t.driver });
+  for (const table of ["orders", "lines", "notes"]) expect([table, error(() => later.engine.importer.begin({ tables: [table] }))]).toMatchObject([table, { code: "ImportConflict" }]);
+});

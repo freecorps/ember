@@ -96,6 +96,8 @@ export type EmberErrorCode =
   | "ChildrenExist"
   /** A write to a row that is old enough to leave the shard (`.retain()`), or an insert within one. `data`: `{ table, id, root }`. */
   | "RetainedRowImmutable"
+  /** `ctx.db.get(id)` of a row that is in the archive (`.retain()`), where it cannot be read. `data`: `{ table, id }`. */
+  | "ArchivedDocument"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**
@@ -350,6 +352,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "ParentNotFound",
   "ChildrenExist",
   "RetainedRowImmutable",
+  "ArchivedDocument",
   "bad_shard",
 ]);
 

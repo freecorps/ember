@@ -149,6 +149,7 @@ import {
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
+import { ColdMover, type ColdBucket } from "./cold.ts";
 import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
@@ -165,7 +166,7 @@ import { type ProjectionInspection, ProjectionSender } from "./projection-sender
 import { PULL_FAIL_AFTER_RESTORE, PULL_FAIL_META, PullFailures, sweepFailed } from "./pull-failures.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, retainRules, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -813,6 +814,8 @@ export interface ShardStatus {
   authSessions?: SessionStatus;
   /** Bodies of `v.blob()` fields wait for their copy to R2, and take over half of what may wait: past `limit`, writes of bodies are refused. */
   blobBacklog?: BlobWaiting & { lastError: string | null };
+  /** Old rows (`.retain()`) that cannot go to R2 now: what they wait for, or why the last try failed. */
+  oldRows?: { waitsFor: string | null; lastError: string | null };
 }
 
 export interface ShardInspection {
@@ -861,6 +864,9 @@ export interface ShardInspection {
     /** Bodies of `v.blob()` fields whose bytes went to R2, and those deleted with the last document that held them. */
     blobsCopied: number;
     blobsCollected: number;
+    /** Old rows that left the shard (`.retain()`), and the files written for them. */
+    coldRows: number;
+    coldFiles: number;
     /** External-index outbox messages delivered (sent to the queue, or indexed in-process). */
     outboxSent: number;
     /** In-process deliveries that failed (retried later). */
@@ -1281,6 +1287,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** The bodies of `v.blob()` fields, and what moves them to R2 (blobs.ts). */
   private readonly bodies: BlobBodies;
   private readonly blobs: BlobMover;
+  /** Old rows on their way to R2 (`.retain()`). */
+  private readonly cold: ColdMover;
   private engine!: Engine;
   /** Due indexes (due.ts, docs/design/due-indexes.md): made at boot from the schema's bindings. */
   private due!: DueIndexes;
@@ -1420,7 +1428,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private armedInside: { stored: number | null } | null = null;
   /** Last commit with changes (shard catalog `lastWrite`; persisted at report time). */
   private lastWrite: number | null = null;
-  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, blobsCopied: 0, blobsCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
+  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, blobsCopied: 0, blobsCollected: 0, coldRows: 0, coldFiles: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
   /** The schema has external indexes (Vectorize / AI Search): commits feed the outbox. */
   private readonly hasExternal: boolean;
   /** Tables with an external index (Vectorize, AI Search): only a commit touching one may have written the outbox. */
@@ -1555,6 +1563,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       background: (p) => this.ctx.waitUntil(p),
       stats: this.stats,
       news: () => this.blobNews(),
+    });
+    const retained = retainRules(this.cfg.schema.manifest);
+    this.cold = new ColdMover({
+      shard: () => this.shardName!,
+      store: () => this.engine.cold,
+      rules: () => retained,
+      bucket: () => (r2BucketOf(this.env) as unknown as ColdBucket | null),
+      getMeta: (k) => this.getMeta(k),
+      setMeta: (k, v) => this.setMeta(k, v),
+      deleteMeta: (k) => this.deleteMeta(k),
+      runs: () => !this.refused && !this.readOnlyStop,
+      blocked: () => (this.restoring !== null ? "a restore" : !this.shardName || this.gatedOnCatalog() ? "the shard's registration in the catalog" : null),
+      transaction: (fn) => this.driver.transaction(fn),
+      commit: (fn) => this.commitCold(fn),
+      restoreHold: (ms) => this.blobs.restoreHold(r2BucketOf(this.env) as unknown as BlobBucket, ms),
+      arm: () => this.armAlarm(),
+      background: (p) => this.ctx.waitUntil(p),
+      stats: this.stats,
     });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     void ctx.blockConcurrencyWhile(() => this.boot());
@@ -2101,7 +2127,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** What a transaction that rolls back takes from the memory of those who wrote in it. */
   private hookRollback(due: DueIndexes, gidx: IndexSender, proj: ProjectionSender | undefined): void {
-    this.driver.onRollback = !due.active && !gidx.active && !proj?.active ? null : () => {
+    const retains = Object.values(this.cfg.schema.manifest.tables).some((t) => t.retain);
+    this.driver.onRollback = !due.active && !gidx.active && !proj?.active && !retains ? null : () => {
+      // (Made after this is first called.)
+      if (retains) this.cold?.rolledBack();
       if (due.active) due.rolledBack();
       if (gidx.active) gidx.rolledBack();
       if (proj?.active) proj.rolledBack();
@@ -5826,6 +5855,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.nextBcastAt = undefined;
       this.logReplicatedWrite(changes, now);
       this.due.onChanges(changes);
+      this.cold.onChanges(changes);
       this.gidx.onChanges(changes, v, now);
       this.proj.onChanges(changes, now);
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
@@ -5863,6 +5893,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     rest?.();
     record?.();
     return v;
+  }
+
+  /** Rows leave for the archive: a commit like any other, but of no function. */
+  private commitCold(fn: () => RowChange[]): void {
+    this.warmAll();
+    let committed: { v: number; changes: RowChange[] };
+    try {
+      committed = this.committing(() => this.driver.transaction(() => {
+        const changes = fn();
+        return { v: this.recordCommit(changes, []), changes };
+      }));
+    } catch (e) {
+      this.ringPending = null;
+      throw e;
+    }
+    this.applyRing();
+    if (!committed.changes.length) return;
+    this.lastWrite = Date.now();
+    this.version = committed.v;
+    this.publish(committed.v, committed.changes);
+    if (this.touchesExternal(committed.changes)) this.kickOutbox();
   }
 
   /** One group commit. Entries it had no room for (`GROUP_BYTES`) go back to the front of `pending`, in order. */
@@ -6317,6 +6368,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.reportTimes = undefined;
     this.due.reset();
     this.blobs.changed();
+    this.cold.changed();
   }
 
   /**
@@ -6430,7 +6482,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.alarmStats.alarmFileReads++;
     }
     if (this.nextFilesAt !== null) candidates.push(Math.max(this.nextFilesAt, now));
-    for (const at of this.blobs.nextAt(now)) candidates.push(Math.max(at, now));
+    for (const at of [...this.blobs.nextAt(now), ...this.cold.nextAt(now)]) candidates.push(Math.max(at, now));
     // #235: the Auth commands' pairs (nothing is read on a shard that never wrote one).
     if (this.hasAuthCommands()) {
       if (this.nextCmdAt === undefined) this.nextCmdAt = cmdNextAt(this.driver);
@@ -7983,6 +8035,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (maint !== null && Number(maint) <= Date.now()) await this.maintenance();
       await this.filesGc();
       await this.blobs.collect();
+      this.cold.turn(Date.now());
       if (this.hasExternal) await this.flushOutbox();
       if (this.replicated.size && this.isReplicatedSource) {
         const pub = this.publisher;
@@ -9895,7 +9948,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
       ...(this.hasSessions() ? { authSessions: sessionStatus(this.driver) } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
-      ...(ahead ? {} : this.blobBacklogHigh()),
+      ...(ahead ? {} : { ...this.blobBacklogHigh(), ...this.cold.trouble() }),
     };
   }
 
@@ -10100,13 +10153,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   };
 
   /**
-   * Whether this shard, or a state that it can be restored to, may have a body. The tables of bodies are made with the first one and never
-   * dropped, so without them no earlier state of this history had one. A shard that was restored has another history too: it does not know that one.
+   * Whether this shard, or a state that it can be restored to, may have a body, or a file of old rows (`.retain()`): what is in R2 and named
+   * only here. The tables of both are made with the first one and never dropped, so without them no earlier state of this history had one. A shard that was restored has another history too: it does not know that one.
    */
   private mayHaveBlobs(): boolean {
     if (Object.values(this.cfg.schema.manifest.tables).some((t) => blobFields(t.document).length > 0)) return true;
     try {
-      return this.bodies.isWaiting() !== null || this.blobRestores.lastAt() !== null;
+      return this.engine.cold.hasTables() || this.bodies.isWaiting() !== null || this.blobRestores.lastAt() !== null;
     } catch {
       // Tables of a newer runtime.
       return true;
@@ -10593,7 +10646,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (staged) this.setMeta("backfill", "1");
       return { converted };
     }, () => this.getMeta(UPGRADE) !== null || this.getMeta("backfill") !== null);
-    if (r.ok) this.holdForImport();
+    if (r.ok) {
+      this.holdForImport();
+      if (!this.refused) this.cold.holdForImport();
+    }
     if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are stored in another way from here on.
     this.due.resetStore();
@@ -10604,7 +10660,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * An import's call (due-indexes.md §6.4): the due bindings wait for its end, or 15 minutes after its last call. Their
    * handlers read tables a later batch may bring: a missing reference must not look like a deleted one. The projections
-   * wait too (`ProjectionSender.holdForImport`).
+   * wait too (`ProjectionSender.holdForImport`). So do old rows, for longer, and only once a call has written something: in its transaction
+   * (`ColdMover.holdForImport`).
    */
   private holdForImport(): void {
     if (this.refused) return;
@@ -10624,6 +10681,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
       if (step.touched) this.setMeta("version", String(this.version + 1));
       this.due.dropCaches(o.table);
+      if (r.written || d.deleted) this.cold.holdForImport();
       return { ...r, deleted: d.deleted };
     }, () => this.importArms(step));
     if (out.ok && step.touched) this.version++;
@@ -10677,7 +10735,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const step: ImportStep = { logged: false, touched: false, projected: false, settled: this.engine.importer.settles };
     const out = this.importOp(shard, true, () => {
       const answer = importer.load(o, {
-        begins: () => this.holdForImport(),
+        begins: () => (this.holdForImport(), this.cold.holdForImport()),
         prepared: ({ converted, staged }) => {
           this.upgradeLeft();
           if (staged) this.setMeta("backfill", "1");
@@ -10713,7 +10771,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     this.holdForImport();
     const was = this.engine.importer.settles;
-    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted), () => this.importOpens(was));
+    const r = this.importOp(shard, true, () => {
+      const out = this.engine.importer.files(rows, deleted);
+      this.cold.holdForImport();
+      return out;
+    }, () => this.importOpens(was));
     if (this.due.needsArm) this.armAlarm();
     return r;
   }
@@ -10727,6 +10789,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const r = this.importOp(shard, true, () => {
       const out = this.engine.importer.bodies(rows, { objects, maxAgeMs: IMPORT_OBJECT_MS, ...(lost ? { lost } : {}) });
       this.blobs.imported();
+      this.cold.holdForImport();
       return out;
     }, () => (this.importOpens(was), true));
     if (!r.ok) {
@@ -10747,6 +10810,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The aggregates are other ones now, also where a row was sent since the last batch: after a pause longer than the hold.
       this.proj.rewritten(written);
       this.proj.releaseImport();
+      this.cold.releaseImport();
       // Failed, it is called again: the rows still wait for it.
       this.due.resetStore();
       this.due.releaseImport();

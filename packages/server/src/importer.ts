@@ -100,6 +100,8 @@ export interface ImporterDeps {
   fine: () => boolean;
   /** Re-reads storage, staged windows and the foreign map after a call changed them. */
   refresh: () => void;
+  /** Whether rows of the table, or of its group, are in the shard's archive. */
+  archived: (table: string) => boolean;
   /** The import wrote rows of this table. */
   wrote: (table: string) => void;
 }
@@ -276,6 +278,8 @@ export class Importer {
   /** `appTable`, for a write. A row written in a copy would stay there and in no other shard: its source does not know of it. */
   private writtenHere(table: string) {
     const t = this.appTable(table);
+    // (A document of the import could be in the archive already, and would then be in both.)
+    if (this.d.archived(table)) throw new EmberError("ImportConflict", `${table} has documents in this shard's archive (.retain()), and nothing is imported beside them`, { table });
     if (!this.isCopy(t)) return t;
     const shard = this.d.shardName() ?? null;
     throw new EmberError(

@@ -63,6 +63,7 @@ a comment that says more.
 
 - **Files** in `files.ts`; `ctx.storage.open` reads ranges bound to the ETag (`FileChanged`). `filesGraceOf` and `blobGraceOf` in `config.ts`.
 - **`v.blob()` bodies** ([blob-fields.md](../design/blob-fields.md), #244) in `blobs.ts` (`BlobMover`: the copy to R2 and the collector; the marks of a restore). `test/blobs.test.ts` kills it at each step; `test/blob-model.test.ts` runs random orders of writes, R2 answers, kills, restores, sweeps and imports.
+- **Old rows on their way to R2** (`.retain()`, #222, [cold-tier.md](../design/cold-tier.md) §7.5) in `cold.ts` (`ColdMover`: when it wakes, the steps of a file, what makes it wait, and the files that nothing names; `COLD_MOVER.on` is false until queries read the archive) and `commitCold` of `shard.ts`. `test/cold.test.ts` kills it at each step.
 - **Due indexes** ([due-indexes.md](../design/due-indexes.md), #247) in `due.ts` (the cached minimum, the alarm's candidates, the in-flight marker, suspects, deferrals) and `dueTurn` and `runDueBatch` of `shard.ts` (`test/due-indexes.test.ts`). `POST due/arm` is the call of the deploy's arm walk.
 
 ## Admin

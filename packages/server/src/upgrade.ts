@@ -232,7 +232,7 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
 
 const mb = (bytes: number): string => `${(bytes / 1e6).toFixed(bytes < 1e8 ? 1 : 0)} MB`;
 /** `a + b + c...` without the depth of a chain, which Durable Objects limit to 100. */
-const sum = (xs: string[]): string => (xs.length < 2 ? (xs[0] ?? "0") : `(${sum(xs.slice(0, xs.length >> 1))} + ${sum(xs.slice(xs.length >> 1))})`);
+export const sum = (xs: string[]): string => (xs.length < 2 ? (xs[0] ?? "0") : `(${sum(xs.slice(0, xs.length >> 1))} + ${sum(xs.slice(xs.length >> 1))})`);
 
 /** How many of the next rows make a step, and the last one's `_rowid`: by number, and by what their documents take. */
 function window(driver: SqlDriver, table: string, s: Shape, cursor: number, until: number, limit: number): [n: number, end: number] {

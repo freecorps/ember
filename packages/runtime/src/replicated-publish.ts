@@ -236,7 +236,7 @@ export function utf8Length(s: string): number {
 
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 
-async function pipe(bytes: Uint8Array, t: CompressionStream | DecompressionStream): Promise<Uint8Array> {
+export async function pipe(bytes: Uint8Array | ReadableStream<Uint8Array>, t: CompressionStream | DecompressionStream): Promise<Uint8Array> {
   const out = new Response(new Response(bytes).body!.pipeThrough(t));
   return new Uint8Array(await out.arrayBuffer());
 }

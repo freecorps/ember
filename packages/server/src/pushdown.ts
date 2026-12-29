@@ -34,7 +34,12 @@ import type { Layout } from "./layout.ts";
 import type { FilterExpr } from "./types.ts";
 
 /** The SQL of a pushed filter (1 / 0 / NULL per row) and its bound values, in the order of their `?`. */
-export type PushedFilter = { sql: string; params: SqlValue[] };
+export type PushedFilter = {
+  sql: string;
+  params: SqlValue[];
+  /** The rows it rejects come without their large columns in a scan with `_rowid` too, and not only in a query's (`_id` stays). */
+  hide?: true;
+};
 
 type Cmp = "eq" | "neq" | "lt" | "lte" | "gt" | "gte";
 const CMP = new Set<string>(["eq", "neq", "lt", "lte", "gt", "gte"]);

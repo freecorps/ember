@@ -8,6 +8,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { deletedUpTo, refsOf, shapeHasRefs } from "./blobs.ts";
 import { FILES_TABLE, IS_BLOB, wasDeleted } from "./files.ts";
+import { COLD_REFS, finishMove } from "./cold.ts";
 import { counted as countedNow, openImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, projectLayout, tableLayout } from "./layout.ts";
@@ -69,7 +70,8 @@ const maybeUnfilled = (driver: SqlDriver, table: string, index: IndexSpec, colum
  * Everything derived from the documents, for a shard whose last transaction was saved halfway: aggregates, search and
  * external indexes are staged, and so is a `db` index that may miss documents (`maybeUnfilled`); `_files` refcounts are
  * counted again (one too low would have the GC delete a file that is referenced), and the next `migrate()` checks every
- * table's objects against the schema. The documents stay as they are.
+ * table's objects against the schema. The documents stay as they are, but for those that were leaving for the archive and
+ * whose lines there count by now (`finishMove`).
  *
  * It works from the schema stored in the shard, not from the deployed one, which the shard may not have migrated to yet.
  * A storage conversion cut between dropping a table and renaming its new copy is finished: the copy has every row.
@@ -90,6 +92,7 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
   if (gone.length) {
     throw new EmberError("PartialWrite", `The transaction saved halfway was replacing ${gone.map((t) => JSON.stringify(t)).join(", ")}, which is gone. The table may have been empty, which nothing left in the shard can tell: if it was not, accepting the data would lose every document of it. Only a restore brings the shard back.`, { tables: gone });
   }
+  finishMove(driver, new Set(cur.tables.keys()));
   const files = Object.values(m.tables).some((t) => shapeHasRefs(t.document));
   if (files) assertCountable(driver, m, cur, o.maxRows ?? RECOUNT_MAX_ROWS);
   for (const s of SYSTEM_DDL) driver.exec(s);
@@ -168,6 +171,7 @@ const PAGE_ROWS = 1000;
 const PAGE_UNITS = 4_000_000;
 /** How many ids of files that the shard does not have are named. */
 const MISSING_IDS = 5;
+const hasColdRefs = (driver: SqlDriver): boolean => driver.exec(`SELECT 1 AS x FROM pragma_table_info('${COLD_REFS}') LIMIT 1`).rows.length > 0;
 /** Files and bodies that documents name and the shard does not have: how many, and the first few ids. */
 export type MissingFiles = { count: number; ids: string[] };
 
@@ -219,6 +223,8 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: In
     }
   }
   flush();
+  // Documents in the archive (cold.ts) name their files as they did in the shard.
+  if (hasColdRefs(driver)) driver.exec(`INSERT INTO ${COUNTS} ("id", "n") SELECT id, sum(n) FROM ${COLD_REFS} WHERE true GROUP BY id ON CONFLICT ("id") DO UPDATE SET "n" = "n" + excluded."n"`);
   for (const table of keptTables(m, cur)) countKept(driver, table, cur.tables.get(table)!.columns);
   const now = Date.now();
   const exec = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
@@ -268,8 +274,9 @@ export function countRefs(driver: SqlDriver, m: SchemaManifest, id: string, max 
   const tables = Object.entries(m.tables).filter(([table, t]) => cur.tables.has(table) && shapeHasRefs(t.document));
   const kept = keptTables(m, cur);
   let left = max;
+  const archived = hasColdRefs(driver) ? Number(driver.exec(`SELECT sum(n) AS n FROM ${COLD_REFS} WHERE id = ?`, id).rows[0]?.n ?? 0) : 0;
   for (const t of [...tables.map(([table]) => table), ...kept]) if ((left -= rowsUpTo(driver, t, left + 1)) < 0) return null;
-  let n = 0;
+  let n = archived;
   // An id as the CLI and the shard make them stands as it is in a column and in its JSON; any other is looked for in every document.
   const plain = /^[\w-]+$/.test(id);
   for (const [table, t] of tables) {
