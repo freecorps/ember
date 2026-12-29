@@ -640,6 +640,24 @@ describe("documents that moved, and are gone", () => {
     expect([count(), s.moved().has(gone!)]).toEqual([all - 1, false]);
   });
 
+  test("`finish` looks at every table with such documents, not only at the one that this import wrote to", () => {
+    const s = open();
+    s.begin(["notes", "other"]);
+    const docs = [doc(T0), doc(T0), doc(T0)];
+    s.put(docs);
+    const other = () => s.put([{ _id: cid(2), _creationTime: T0, n: 1 }], "other");
+    other();
+    expect((s.engine.importer.finish() as Row).moved).toBe(2);
+    s.run("remove", { id: [...s.moved().keys()][0] });
+    other();
+    expect([(s.engine.importer.finish() as Row).moved, s.sql("SELECT tbl FROM _import_moved ORDER BY tbl")]).toEqual([2, [{ tbl: "notes" }, { tbl: "other" }]]);
+    // A table that the schema has no more is not looked at.
+    const less = open(s.driver, defineSchema({ tables: { other: defineTable({ n: v.number() }) } }));
+    less.engine.importer.begin({ tables: ["other"] });
+    less.put([{ _id: cid(2), _creationTime: T0, n: 1 }], "other");
+    expect((less.engine.importer.finish() as Row).moved).toBe(2);
+  });
+
   test("nor those of a table that a deploy made anew in classic storage", () => {
     const s = open();
     s.begin();

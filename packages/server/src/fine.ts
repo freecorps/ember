@@ -47,15 +47,19 @@ export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyM
   for (const [id, { time, at }] of moved) driver.exec(`INSERT OR REPLACE INTO "${MOVED_TABLE}" ("tbl", "id", "time", "at") VALUES (?, ?, ?, ?)`, table, id, time, at);
 }
 
-/** How many documents of the shard are remembered. An entry of one that the app deleted since goes: `tables` are the ones written to. */
-export function countMoved(driver: SqlDriver, tables: ReadonlyArray<{ name: string; storage: TableStorage }>): number {
+/** How many documents of the shard are remembered. An entry of one that the app deleted since goes. `storage`: of a table, or undefined when the schema has none of that name. */
+export function countMoved(driver: SqlDriver, storage: (table: string) => TableStorage | undefined): number {
   if (!hasMoved(driver)) return 0;
-  for (const { name, storage } of tables) {
-    const m = `"${MOVED_TABLE}"`;
-    const place = storage.compact ? `d."_rowid" = ${rowidSql(storage, `${m}."at"`)} AND d."_id" = ${m}."id"` : `d."_id" = ${m}."id" AND d."_creationTime" = ${m}."at"`;
+  const m = `"${MOVED_TABLE}"`;
+  let n = 0;
+  for (const name of rows(driver, `SELECT DISTINCT "tbl" AS t FROM ${m}`).map((r) => String(r.t))) {
+    const s = storage(name);
+    if (!s) continue;
+    const place = s.compact ? `d."_rowid" = ${rowidSql(s, `${m}."at"`)} AND d."_id" = ${m}."id"` : `d."_id" = ${m}."id" AND d."_creationTime" = ${m}."at"`;
     driver.exec(`DELETE FROM ${m} WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d WHERE ${place})`, name);
+    n += Number(rows(driver, `SELECT count(*) AS n FROM ${m} WHERE "tbl" = ?`, name)[0]!.n);
   }
-  return Number(rows(driver, `SELECT count(*) AS n FROM "${MOVED_TABLE}"`)[0]!.n);
+  return n;
 }
 
 // ------------------------------------------------------------------------------------------------ places

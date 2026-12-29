@@ -597,7 +597,7 @@ export class Importer {
       const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missingFiles = f) }) : null;
       // The next call counts again, and says it again if nothing came.
       finished(exec, missingFiles !== undefined);
-      const moved = touched.size ? countMoved(this.d.driver, [...touched].filter((t) => this.d.manifest.tables[t]).map((name) => ({ name, storage: this.storage(name) }))) : 0;
+      const moved = touched.size ? countMoved(this.d.driver, (name) => (Object.hasOwn(this.d.manifest.tables, name) ? this.storage(name) : undefined)) : 0;
       return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}), ...(moved ? { moved } : {}) };
     });
     this.d.refresh();

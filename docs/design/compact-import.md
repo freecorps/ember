@@ -103,7 +103,7 @@ Sending a batch again writes the same rows, so an import that was killed goes on
 
 - The hash that `verify` compares uses that time, and the import's report counts these documents. `ctx.db` and `ember export` give the stored time.
 - A document sent again is compared with that time, or with the stored one when it has no entry. If it now comes with another time, its row is deleted and written again under the same id, and the entry is replaced or removed.
-- The importer's `delete` removes the entry. One that the app's own delete leaves behind says nothing of a new document with that id, which has another time. The next `finish()` of an import into the table removes it.
+- The importer's `delete` removes the entry. One that the app's own delete leaves behind says nothing of a new document with that id, which has another time. The next `finish()` of an import into the shard removes it, whatever table that import wrote to.
 - A split (#225) copies the entries with the documents.
 
 **Order of the file.** Documents, ids and references are right in any order. Two things are not the same:
