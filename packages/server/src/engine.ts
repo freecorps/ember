@@ -2288,6 +2288,8 @@ class EngineImpl implements Engine {
       [PUT_BACK]: ({ table, doc: was }: ColdLine): boolean => {
         const t = this.table(table);
         const { storage } = t;
+        // (The schema may name another shard key since: the index keys leave out the one that this row has not.)
+        if (storage.own) checkPlace(table, {}, was, this.shardName(), undefined, storage.own);
         let doc = was;
         let at: number | undefined;
         if (storage.compact) {
