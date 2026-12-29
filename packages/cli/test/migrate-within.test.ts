@@ -73,11 +73,16 @@ await ctx.db.insert("notes", { line, by: args.by });`);
   expect(Object.values(r.outputs).join("\n")).not.toContain(".within(");
   expect(r.findings.filter((f) => f.code.includes("within"))).toEqual([]);
   expect(run("return 1;").report).not.toContain("Rows that belong together");
-  // The lines go in as they are written there.
-  const tables = {
+  // `defineSchema` takes every suggestion, on the tables of the app.
+  const tables: Record<string, any> = {
     orders: defineTable({ total: v.number() }),
-    lines: defineTable({ orderId: v.id("orders"), qty: v.number() }).index("by_order", ["orderId"]).within("orders", "orderId"),
-    notes: defineTable({ line: v.id("lines") }).within("lines", "line"),
+    lines: defineTable({ orderId: v.id("orders"), qty: v.number() }).index("by_order", ["orderId"]),
+    notes: defineTable({ line: v.id("lines") }),
   };
-  expect(defineSchema({ tables }).manifest.tables.notes!.within).toMatchObject({ table: "lines", field: "line" });
+  for (const w of r.within) tables[w.table] = tables[w.table].within(w.parent, w.field);
+  const made = defineSchema({ tables }).manifest.tables;
+  expect([made.lines!.within, made.notes!.within]).toEqual([
+    { table: "orders", field: "orderId", index: "by_order" },
+    { table: "lines", field: "line", index: "by_line" },
+  ]);
 });
