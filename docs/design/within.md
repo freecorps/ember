@@ -1,6 +1,6 @@
 # Rows that stay with their parent: `.within(parent, field)` (#224)
 
-> **Status:** the declaration, the engine's rules and the planner of cuts are implemented. Still to come in #224: `ember import convex` taking its `via` from the schema, and the codemod's suggestions.
+> **Status:** the declaration, the engine's rules, the planner of cuts, the import's routing and the codemod's suggestions are implemented.
 
 ```ts
 orders: defineTable({ orgId: v.string(), total: v.number() }).shard("org", "orgId"),
@@ -54,6 +54,8 @@ It needs a db index led by the field that is not sparse. It uses the one the tab
 
 - **#225** has to store the token (in the id, or beside the row) before the first cut. For the rows that are there by then it works out the root once.
 - **#222** archives a group by its root of now. The rows left by a deleted middle row are then a group of their own, which may go to R2 before or after the rest.
+
+**`ember import convex`** sends a row `.within` a parent to the parent's shard, as `via: { child: field }` in `import.config.ts` did. `via` is deprecated: an entry overrides the schema, and `undefined` sends the table to `route`. A row whose parent was skipped or is not in the snapshot is left out and counted, as before. In delta mode, a parent whose `route` changes moves without its children, which follow when they are changed themselves: finish such moves before a split.
 
 ## 4. Alternatives
 

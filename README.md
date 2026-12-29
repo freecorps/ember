@@ -285,7 +285,7 @@ Ember provides **codemods** and a **data importer** to migrate existing Convex a
 import { defineImport } from "@freecorps/ember-server";
 export default defineImport({
   route: (table, doc) => (table === "organizations" ? `org:${doc._id}` : `org:${doc.organizationId}`),
-  via: { comments: "taskId" }, // child tables without the tenant field follow their parent's shard
+  // Tables that are `.within(parent, field)` in the schema follow their parent's shard.
   skip: ["sessions"],
 });
 ```

@@ -39,10 +39,12 @@ import { streamItems } from "./streams.ts";
 import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, testFiles, type TestResult } from "./test-files.ts";
 import { keptCachesItems } from "./states.ts";
 import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, triggersOrderItem, unloadedTriggersItems } from "./trigger-writes.ts";
+import { withinCandidates, type WithinCandidate } from "./within.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
 export type { CronClass, CronReport, CronSuggestion } from "./crons.ts";
+export type { WithinCandidate } from "./within.ts";
 export { checkLibraries, libraryLines, type LibraryCheck, type LibraryFinding } from "./deps.ts";
 export { verifyMigration, type VerifyResult } from "./verify.ts";
 export { rootsJson, type BlockerInfo, type ExplainedFinding, type RootCause, type RootCauseKind, type RootItemRef, type RootReport } from "./roots.ts";
@@ -105,6 +107,8 @@ export interface MigrateResult {
   libraries: LibraryCheck;
   /** What each cron of crons.ts becomes with due indexes (crons.ts; suggestions only). */
   crons: CronReport[];
+  /** Tables whose rows are written together with a parent's (within.ts; suggestions only). */
+  within: WithinCandidate[];
   /** The manual items grouped by root cause (roots.ts; reporting only, what `--json` writes). */
   roots: RootReport;
   /** How much of the ceiling for reading who calls what was used (`WORK` in records.ts; past it, callers are unknown). */
@@ -543,6 +547,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });
   a.findings.push(...componentFindings(a, src, all, components, auth));
   const crons = classifyCrons(a);
+  const within = inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => withinCandidates(a));
   const installs = testComponents(src, all, read);
   let hasTestComponents = false;
   /** What tests take of the app's modules. */
@@ -656,6 +661,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     manual: a.findings.filter((x) => x.severity === "manual").length,
     libraries,
     crons,
+    within,
     roots: rootReport(a, findings),
     followed: a.followed,
     owned: a.owned,

@@ -285,7 +285,7 @@ O Ember oferece **codemods** e um **importador de dados** para migrar apps Conve
 import { defineImport } from "@freecorps/ember-server";
 export default defineImport({
   route: (table, doc) => (table === "organizations" ? `org:${doc._id}` : `org:${doc.organizationId}`),
-  via: { comments: "taskId" }, // tabelas filhas sem o campo do tenant seguem o shard do pai
+  // Tabelas com `.within(parent, field)` no schema seguem o shard do pai.
   skip: ["sessions"],
 });
 ```
