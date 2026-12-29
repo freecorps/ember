@@ -101,6 +101,14 @@ describe("the files of a plan", () => {
     expect(n).toBe(docs.length);
   });
 
+  it("a piece that is gone when it is read is an error of the reader alone", async () => {
+    const part = await sortPart(dir, 0, write(1)[0]!, 5000);
+    for (const f of readdirSync(dir)) if (f.includes(".sorted-")) rmSync(join(dir, f));
+    // (An `error` that nobody hears would fail this run.)
+    await expect((async () => { for await (const _ of part.docs()); })()).rejects.toThrow(/ENOENT/);
+    await new Promise((f) => setImmediate(f));
+  });
+
   it("have the files that documents name, whatever is in their names", async () => {
     const refs = new Map([["a\u2028b\u2029c", new Set(["org:1", "org:\u2028"])], ["d", new Set(["org:2"])]]);
     mkdirSync(dir, { recursive: true });
@@ -217,6 +225,7 @@ describe("a request is repeated", () => {
         const a = answers[Math.min(n++, answers.length - 1)]!;
         if (a === "lost") throw new TypeError("fetch failed");
         if (typeof a === "string") return Response.json({ ok: false, error: { code: a, message: "m" } }, { status: a === "unavailable" ? 503 : 500 });
+        if (a === 599) return Response.json({ error: { code: 502, message: "a proxy" } }, { status: 502 });
         return a === 200 ? Response.json({ ok: true, value: "done" }) : new Response("no", { status: a });
       }) as typeof fetch,
     }, patienceMs === undefined ? {} : { patienceMs });
@@ -231,7 +240,7 @@ describe("a request is repeated", () => {
 
   it("for minutes when the target is busy or gone, and tells the window", async () => {
     vi.useFakeTimers();
-    const c = await after(client([429, "lost", 503, 500, "Unavailable", "unavailable", 502, 200], 300_000), 120_000);
+    const c = await after(client([429, "lost", 503, 500, "Unavailable", "unavailable", 599, 200], 300_000), 120_000);
     expect([await c.out, c.asked(), c.busy()]).toEqual(["done", 8, 7]);
   });
 
@@ -384,23 +393,30 @@ describe("ember import convex", () => {
     }
   });
 
-  it("--fresh over a damaged plan, stopped before its own is whole, leaves the import as it was: a plain run sends nothing", async () => {
-    const zip = await snapshot("damaged-stop.zip", { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }] });
+  it.each(["plan", "places", "known"])("--fresh over damaged files (%s), stopped before its own plan is whole, leaves the import as it was: a plain run sends nothing", async (what) => {
+    const zip = await snapshot(`damaged-stop-${what}.zip`, { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }], users: [{ org: "a" }, { org: "b" }] });
     [route, text] = [byOrg, "a"];
     const e = environment();
     const before = new Set(readdirSync(files));
+    const mine = () => readdirSync(files).filter((f) => !before.has(f));
+    // Users are known to be sent, and one note is, of a plan that goes on.
+    await e.run(zip, { only: ["users"] });
     await e.run(zip, { concurrency: 1, stopAfterBatches: 1 });
-    const part = join(files, readdirSync(files).find((f) => !before.has(f) && f.includes(".plan-"))!, "0");
-    writeFileSync(part, "x".repeat(statSync(part).size));
+    const at = (f: string) => join(files, mine().find((x) => x.includes(f))!);
+    const path = what === "known" ? at(".known-") : join(at(".plan-"), what === "plan" ? "0" : "places.jsonl");
+    writeFileSync(path, "x".repeat(statSync(path).size));
     const sent = e.calls.length;
-    route = () => { throw new Error("stopped in the pass"); };
-    await expect(e.run(zip, { fresh: true })).rejects.toThrow("stopped in the pass");
-    route = byOrg;
-    await expect(e.run(zip)).rejects.toThrow(/--fresh/);
+    for (let i = 0; i < 2; i++) {
+      route = () => { throw new Error("stopped in the pass"); };
+      await expect(e.run(zip, { fresh: true })).rejects.toThrow("stopped in the pass");
+      route = byOrg;
+      await expect(e.run(zip)).rejects.toThrow(/--fresh/);
+    }
     expect(e.calls.length).toBe(sent);
+    const old = e.batches().length;
     await e.run(zip, { fresh: true });
-    expect(e.batches().slice(1).map((c) => c.shard)).toEqual(["org:a", "org:b"]);
-    expect(readdirSync(files).filter((f) => !before.has(f) && f.includes(".plan-"))).toEqual([]);
+    expect(e.batches().slice(old).map((c) => `${c.shard} ${c.table}`).sort()).toEqual(["org:a notes", "org:a users", "org:b notes", "org:b users"]);
+    expect([mine().filter((f) => f.includes(".plan-")), mine().filter((f) => f.includes(".known-")).length]).toEqual([[], 1]);
   });
 
   it("a request whose first answer was lost may have been done, also when the second is a refusal: another route stops", async () => {

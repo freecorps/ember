@@ -172,7 +172,10 @@ type Key = Pick<PlannedDoc, "shard" | "table" | "ct" | "id" | "line">;
 const compare = (a: Key, b: Key): number =>
   a.shard !== b.shard ? (a.shard < b.shard ? -1 : 1) : a.table - b.table || (a.ct ?? -Infinity) - (b.ct ?? -Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : a.line - b.line);
 
-const linesOf = (path: string, highWaterMark: number) => splitLines(createReadStream(path, { highWaterMark }) as AsyncIterable<Buffer>);
+/** (A generator: the file is opened when its reader starts, so that an error of it has someone to go to.) */
+async function* linesOf(path: string, highWaterMark: number): AsyncGenerator<Buffer> {
+  yield* splitLines(createReadStream(path, { highWaterMark }) as AsyncIterable<Buffer>);
+}
 
 const headOf = (line: Buffer): Head => JSON.parse(line.toString("utf8", 0, line.indexOf(9))) as Head;
 const keyOf = (line: Buffer): Key => {
@@ -249,10 +252,10 @@ export function dropPieces(dir: string): void {
 export const sortCost = (part: PlanPart, most = SORT_BYTES): number => Math.min(part.size, most);
 
 /**
- * Part `n` of a plan, sorted. One larger than `most` is sorted in pieces, in files beside it until `close`, and merged as it is read. A
+ * Part `n` of a plan, sorted. One larger than `most` is sorted in pieces, in files in `scratch` until `close`, and merged as it is read. A
  * part that is not what `plan.json` says it is throws.
  */
-export async function sortPart(dir: string, n: number, part: PlanPart, most = SORT_BYTES): Promise<SortedPart> {
+export async function sortPart(dir: string, n: number, part: PlanPart, most = SORT_BYTES, scratch = dir): Promise<SortedPart> {
   const path = join(dir, String(n));
   const sizeOf = (p: string) => {
     try {
@@ -290,8 +293,8 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
     };
   }
   const pieces: string[] = [];
-  // (Of this call alone: a dry run may sort the part that a load beside it is reading.)
-  const name = `${path}${SORTED}${randomBytes(4).toString("hex")}`;
+  // (Of this call alone.)
+  const name = join(scratch, `${n}${SORTED}${randomBytes(4).toString("hex")}`);
   const close = () => {
     for (const p of pieces) rmSync(p, { force: true });
   };

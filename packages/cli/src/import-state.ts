@@ -6,7 +6,8 @@
 //                  two above until the plan ends (`settle`)
 
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Project } from "./config.ts";
 import { replaceFile, syncFolder } from "./import-files.ts";
@@ -183,8 +184,10 @@ export class LivePlan {
   used = false;
   readonly totals = new Map<string, { imported: number; invalid: number }>();
   private readonly sent = new Map<string, Sent>();
+  private readonly look: boolean;
 
-  private constructor(dir: string, meta: PlanMeta, log: ImportLog) {
+  private constructor(dir: string, meta: PlanMeta, log: ImportLog, look = false) {
+    this.look = look;
     this.dir = dir;
     this.meta = meta;
     this.log = log;
@@ -202,7 +205,7 @@ export class LivePlan {
     const entries: LogEntry[] = [];
     const log = await ImportLog.open(join(dir, "log.jsonl"), meta.id, (e) => void entries.push(e), look);
     if (!log) return null;
-    const live = new LivePlan(dir, meta, log);
+    const live = new LivePlan(dir, meta, log, look);
     for (const e of entries) live.apply(e);
     return live;
   }
@@ -251,8 +254,8 @@ export class LivePlan {
     if (!this.left().length) return { done: null, tried: null };
     const [done, tried]: Known[] = [new Map(), new Map()];
     const touched = new Set([...this.sent.values()].filter((x) => x.tried).map((x) => shardHash(x.shard) % this.meta.parts.length));
-    for (const n of touched) {
-      const part = await sortPart(this.dir, n, this.meta.parts[n]!);
+    const each = async (n: number, scratch: string) => {
+      const part = await sortPart(this.dir, n, this.meta.parts[n]!, undefined, scratch);
       try {
         let [shard, table, at] = ["", -1, 0];
         let x: Sent | undefined;
@@ -268,6 +271,13 @@ export class LivePlan {
       } finally {
         part.close();
       }
+    };
+    // (A dry run writes nothing to a folder that a load beside it may be using, and delete. This one is its owner's alone too.)
+    const scratch = this.look ? mkdtempSync(join(tmpdir(), "ember-import-")) : this.dir;
+    try {
+      for (const n of touched) await each(n, scratch);
+    } finally {
+      if (this.look) rmSync(scratch, { recursive: true, force: true });
     }
     return { done: done!, tried: tried! };
   }
@@ -317,6 +327,8 @@ export type Opened = {
   live: LivePlan | null;
   /** Documents were sent and the record does not say where: `route` cannot be compared for them. */
   gap: boolean;
+  /** The known set cannot be read (`--fresh` alone goes on from that). */
+  unread: boolean;
   close(): Promise<void>;
 };
 
@@ -327,13 +339,19 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
   let live: LivePlan | null = null;
   let record: SentRecord | null = null;
   let gap = false;
+  let unread = false;
+  /** The plan that the state names and cannot be read: its folder stays until `startPlan`. */
+  let lost: string | undefined;
   try {
     if (raw?.version === 2 && raw.plan !== undefined) {
       const dir = at.plan(raw.plan);
       live = await LivePlan.open(dir, look);
       if (!live && !fresh) throw new Error(`${dir}, the plan of an earlier run of this import, is gone or damaged, and with it what that run sent. Nothing was sent now. Run the import again with --fresh: every document is then sent again, over what the app changed since`);
       gap = !live;
-      if (!live) delete raw.plan;
+      if (!live) {
+        lost = raw.plan;
+        delete raw.plan;
+      }
       // A stop between the state file and this.
       const next = join(dir, "sent.jsonl");
       if (existsSync(next) && !look) {
@@ -379,17 +397,18 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
         if (state.known) known = readKnown(join(at.dir, state.known));
       } catch (e) {
         if (!fresh) throw e;
+        unread = true;
       }
     }
     // (Each run says it: the record keeps such a hole, see `settle`.)
     if (record) for (const [t, lines] of known) gap ||= record.lacks(t, lines);
     if (!look) {
       for (const x of at.ids()) {
-        if (x.plan ? x.id === state?.plan : at.known(x.id) === state?.known) continue;
+        if (x.plan ? x.id === state?.plan || x.id === lost : at.known(x.id) === state?.known) continue;
         // (Without a state file nobody knows what became of a plan that was sent from.)
-        const lost = x.plan && !state ? await LivePlan.open(x.path) : null;
-        await lost?.log.close();
-        if (lost?.used) {
+        const left = x.plan && !state ? await LivePlan.open(x.path) : null;
+        await left?.log.close();
+        if (left?.used) {
           renameSync(x.path, `${x.path}.old`);
           log(`warning: the state file of an earlier run of this import is gone, but not the plan that it sent from. ${CANNOT_TELL}. The plan is kept: ${x.path}.old`);
         } else rmSync(x.path, { recursive: true, force: true });
@@ -402,7 +421,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
       places = withPlan(record, plan, await (fresh ? tried.catch(() => null) : tried));
     }
     const out: Opened = {
-      state, known, places, live, gap,
+      state, known, places, live, gap, unread,
       async close() {
         out.places?.close();
         await out.live?.log.close();
@@ -421,8 +440,8 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
  * Ends the plan of `o`: what was sent of it goes to the known set and the record, and then the state file no longer names it. A stop before
  * that finds the same plan again, and does the same. `done`: its tables are.
  *
- * `fresh`: a plan that cannot be read is no end. All of its documents may be there and none is known to be, which only `--fresh` can go on
- * from: so it is in the memory of this run alone, and the files stay as they are until `startPlan`.
+ * `fresh`: a plan or a known set that cannot be read is no end. What was sent of it is then not known, which only `--fresh` can go on from:
+ * so that is in the memory of this run alone, and the files, which stop every other run, stay as they are until `startPlan`.
  */
 export async function settle(at: ImportPaths, o: Opened, { done = false, fresh = false } = {}): Promise<void> {
   const { live, state } = o;
@@ -434,8 +453,8 @@ export async function settle(at: ImportPaths, o: Opened, { done = false, fresh =
     plan.close();
     throw e;
   });
-  if (!found) {
-    o.places = withPlan(o.places, plan, null);
+  if (!found || o.unread) {
+    o.places = withPlan(o.places, plan, found ? found.tried : null);
     state.open = [...new Set([...state.open, ...live.shards()])].sort();
     delete state.plan;
     o.live = null;

@@ -301,7 +301,8 @@ Commands:
                                           (--concurrency). The same command goes on after a stop. A run whose route
                                           gives a document another shard than an earlier one stops; --fresh sends all
                                           again, and names the copies that stay in the old shards;
-                                          --dry-run reads, routes and validates without uploading. Dev by default.
+                                          --dry-run reads, routes and validates without uploading, and with --fresh
+                                          counts those copies. Dev by default.
                                           Every import does all that it can, then exits 1 when the documents of a
                                           shard name files or v.blob() bodies that the shard does not have (a snapshot
                                           without its files); --allow-missing accepts that. The same command, or one
@@ -1477,6 +1478,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const only = values.only ? values.only.split(",").map((t) => t.trim()).filter(Boolean) : undefined;
       const log = (l: string) => console.error(l);
       const url = () => resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) });
+      /** null: none is named, and no `ember dev` runs. */
+      const begun = () => {
+        try {
+          return url();
+        } catch (e) {
+          if (values.url || values.env) throw e;
+          return null;
+        }
+      };
       const target = () => {
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
         if (!adminToken) throw new Error("ember import needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; `ember dev` reads EMBER_ADMIN_TOKEN too)");
@@ -1517,7 +1527,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 1024)) throw new Error("--concurrency is a whole number from 1 to 1024: the requests under way at once");
       const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : {}),
         // (A dry run sends nothing: its target only says which import `--fresh` starts over.)
-        ...(!dryRun ? { target: target() } : values.fresh ? { target: { url: url(), adminToken: "" } } : {}),
+        ...(!dryRun ? { target: target() } : values.fresh && begun() ? { target: { url: begun()!, adminToken: "" } } : {}),
         ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}), log });
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);

@@ -530,7 +530,7 @@ export class AdminClient {
         // not JSON
       }
       if (res.ok && json.ok) return json.value as T;
-      const err = Object.assign(new Error(`${method} ${url.pathname}: ${res.status} ${json.error?.code ?? ""} ${json.error?.message ?? text.slice(0, 300)}`.trim()), { status: res.status, code: json.error?.code });
+      const err = Object.assign(new Error(`${method} ${url.pathname}: ${res.status} ${json.error?.code ?? ""} ${json.error?.message ?? text.slice(0, 300)}`.trim()), { status: res.status, code: typeof json.error?.code === "string" ? json.error.code : undefined });
       throw err;
     });
   }
@@ -1059,7 +1059,7 @@ async function startPlan(at: ImportPaths, was: Opened, found: Pass, url: string,
   if (!fresh) return;
   // (A plan that could not be read, and what was known before.)
   for (const x of at.ids()) if (x.plan ? x.id !== state.plan : at.known(x.id) !== state.known) rmSync(x.path, { recursive: true, force: true });
-  was.known = new Map();
+  [was.known, was.unread] = [new Map(), false];
   rmSync(at.invalid, { force: true });
   // (The new record takes the place of the old one after the state does: a stop in between leaves one that this `route` differs from.)
   const next = found.plan && join(found.plan.dir, "sent.jsonl");
