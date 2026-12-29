@@ -1,6 +1,6 @@
 # Import at scale: plan, load, verify (#223)
 
-> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented (§9, first pull request), over `import/begin` and `import/batch`; the runtime has `import/load` and the hash of several tables (the first half of the second one), which the CLI does not use yet. The CLI's part does not depend on format 4; both ship in one release, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
+> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented, over `import/load` (§9, the first two parts), and verify asks for the hash of several tables at once, one shard after another. Files and verify in parallel, `--plan`, `--partition` and `parallel: true` are not there yet. It ships in one release with format 4, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
 
 `ember import convex` reads the snapshot once and sends as it reads. That is right and simple, and too slow for a large app: with 5,000 shards it sends 1.4 documents a request, one request after another ([measured](../spikes/import-at-scale/README.md)). A billion documents would take months.
 
@@ -79,13 +79,13 @@ A document is known to be sent when an answer covers its place in (shard, table)
 
 Tables are prepared on the way, and the engine takes in the map of table numbers inside the transaction, before the documents are checked. A rollback undoes that too. With `--strict`, one invalid document refuses the whole request. A shard with few documents costs one request instead of fourteen.
 
-**After a stop,** the run asks each shard about its request without an answer (`{ plan, number, close: true }`). Either it was applied, and its answer is given again, or the number is closed, so that a late copy is ignored. Then every document is known to be sent or not, and the load goes on or a new pass is made. A request that can never succeed blocks nothing.
+**After a stop,** the run asks each shard about its request without an answer (`{ plan, number, close: true }`). Either it was applied, and its answer is given again, or the number is closed, so that a late copy is ignored. The log is flushed before it asks: a power cut that lost the line of a closed number would have the next run use it again. `--fresh` asks too, since its plan may send nothing to that shard, and only a request of it has the shard refuse the old plan. Then every document is known to be sent or not, and the load goes on or a new pass is made. A request that can never succeed blocks nothing.
 
-**An older runtime** does not list `import/load` in `ADMIN_FEATURES` and gets `begin` and `batch`. It cannot be asked, so a request without an answer counts as not sent, and its documents are written again, as today. With 64 requests under way that is up to 32,000 documents in all, against 5,000 lines today. The CLI says so and names `--concurrency`.
+**An older runtime** does not list `import/load` in `ADMIN_FEATURES` and gets `begin` and `batch`. It cannot be asked, so a request without an answer counts as not sent, and its documents are written again, as today. With 64 requests under way that is up to 32,000 documents in all, against 5,000 lines before.
 
 **Bodies** are sent before the request that names them, through `import/bodies` as today, in the shard's own turn. Their bytes count in the window.
 
-**The window** holds at most `--concurrency` requests and 256 MB. Shards of the next part start before the last ones of a part end. What waits is counted in shards and bytes, never in requests: a shard of the plan has one request for each of its tables, one after another, so a queue that is short in requests is full of one or two shards, and the window stays empty. (`bench:import` found that: 40 batches a second, where 100 shards now get 950.)
+**The window** holds at most `--concurrency` requests and 256 MB. Shards of the next part start before the last ones of a part end. What waits is counted in shards and bytes, never in requests: a large shard of the plan has many requests, one after another, so a queue that is short in requests is full of one or two shards, and the window stays empty. (`bench:import` found that: 40 batches a second, where 100 shards now get 950.)
 
 **Errors.** 429, 5xx and a lost connection are repeated with a growing wait, for up to five minutes a request. (Today a 429 is final, and a 5xx is after 3.5 seconds.) When several shards answer that way at once, the window halves, and grows again. A refusal by the shard (a 4xx with its error's code) means that its transaction was rolled back, and is logged as refused; anything else (a 5xx, no answer) says nothing, and the shard is asked. After any final error no new request starts, those under way are waited for and logged, and the run ends with the command to go on.
 
@@ -164,7 +164,7 @@ A delta from a deployment (`--from-deployment`) is not part of this. It sorts wh
 Four pull requests:
 
 1. **Plan, log and load** in the CLI, over today's `begin` and `batch`, with the state of §4 and the errors of §3. `finish` is parallel already. A request has one table, and each table of a shard one `begin` more: with 5,000 shards of 7 tables that is 15 requests a shard, against 25 before, and one round trip after another in each shard. The second pull request brings the two.
-2. **`import/load`, and `import/hash` for several tables,** in the runtime (done), and then, in a pull request of its own, the CLI using them.
+2. **`import/load`, and `import/hash` for several tables,** in the runtime (done), and then, in a pull request of its own, the CLI using them (done).
 3. **Files and verify** in parallel, routes and files on disk, and the two warnings of §2 and §3 about large shards and D1.
 4. **`parallel: true`, `--partition`, and `--plan` with `--digest`.**
 

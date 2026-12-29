@@ -1,7 +1,8 @@
 // `ember import convex <snapshot.zip>` run at random (#223): the command's own code, on the real files, with a shard kept in memory. A run
 // is killed at any write to the disk or request, in the middle of a write too; the power is cut, and what was not flushed is lost in part;
-// answers and requests are lost; between runs the app writes, and import.config.ts, `--only`, `--fresh`, `--strict` and the size of
-// batches change. What holds is in `World.batch` (at each request) and `whole` (at the end).
+// answers and requests are lost, and copies of them come runs later; between runs the app writes, the runtime is upgraded (from one that
+// does not know numbered requests) or rolled back, and import.config.ts, `--only`, `--fresh`, `--strict` and the size of batches change.
+// What holds is in `World.write` (at each request) and the end of `walk`.
 //
 //   SEED=17 bunx vitest run test/import-model.test.ts          one walk, with what it did
 //   WALKS=20000 bunx vitest run test/import-model.test.ts      more of them
@@ -296,16 +297,28 @@ async function snapshot(n: number): Promise<Snapshot> {
 
 // ------------------------------------------------------------------------------------------------ the environment
 
-type Row = { table: string; doc: Doc; edited: boolean };
-type Shard = { rows: Map<string, Row>; files: Set<string>; bodies: Set<string>; begun: Set<string>; open: boolean };
+/** `age`: how many --fresh had begun when the request that wrote it was sent. -1: nothing keeps it from being written again (an older runtime wrote it). */
+type Row = { table: string; doc: Doc; edited: boolean; age: number };
+/** What a shard keeps of a plan (`import-load.ts` of the server). `ids`: of the documents of its last request. */
+type Load = { number: number; answer: object[] | null; replaced: boolean; ids: string[] };
+type Shard = { rows: Map<string, Row>; files: Set<string>; bodies: Set<string>; begun: Set<string>; loads: Map<string, Load>; open: boolean };
+type Body = { shard: string; table: string; tables: unknown[]; docs: Doc[]; rows: Array<{ id: string }>; strict?: boolean; plan: string; number: number; replaces?: string[]; close?: boolean; foreignIds?: object };
 
 class World {
   readonly shards = new Map<string, Shard>();
+  /** Of this run: every request, and those that are for more than asking. */
+  calls = 0;
   requests = 0;
   fresh = false;
+  /** The runtime takes numbered requests. */
+  modern = true;
+  /** How many --fresh have begun to send. */
+  age = 0;
+  /** Numbered requests that may come once more, whenever. */
+  late: Array<() => void> = [];
   /** The request of this run whose answer is lost, or that never comes. */
   lose: { n: number; done: boolean } | null = null;
-  /** `${shard} ${table}` → the ids of its request under way. */
+  /** Shard → the ids of its request under way. */
   private readonly sent = new Map<string, string[]>();
   /** Documents whose answer a run wrote down: no later one may send them. `noted`: not flushed, so a power cut may lose it. */
   readonly sure = new Set<string>();
@@ -316,13 +329,14 @@ class World {
     this.snap = snap;
     this.random = random;
     disk.onLog = (line) => {
-      const e = JSON.parse(line) as { a?: string; t?: string; no?: true };
+      const e = JSON.parse(line) as { a?: string; no?: true };
       if (e.a === undefined || e.no) return;
-      for (const id of this.sent.get(`${e.a} ${e.t}`) ?? []) this.noted.add(id);
+      for (const id of this.sent.get(e.a) ?? []) this.noted.add(id);
     };
     disk.onFlush = () => this.flushed();
   }
   forget(): void {
+    this.age++;
     this.sure.clear();
     this.noted.clear();
   }
@@ -332,70 +346,131 @@ class World {
   }
   at(name: string): Shard {
     let s = this.shards.get(name);
-    if (!s) this.shards.set(name, (s = { rows: new Map(), files: new Set(), bodies: new Set(), begun: new Set(), open: false }));
+    if (!s) this.shards.set(name, (s = { rows: new Map(), files: new Set(), bodies: new Set(), begun: new Set(), loads: new Map(), open: false }));
     return s;
   }
   readonly target: ImportTarget = {
     url: "http://127.0.0.1:2/",
     adminToken: "t",
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const n = ++this.requests;
-      if (this.fresh && n === 1) this.forget();
-      const url = new URL(String(input));
-      const path = url.pathname.split("/").at(-1)!;
+      const n = ++this.calls;
+      const path = new URL(String(input)).pathname.split("/").at(-1)!;
+      const b = path === "blob" || !init?.body ? null : (decodeJson(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array)) as Body);
+      const asks = path === "capabilities" || b?.close === true;
+      if (!asks && ++this.requests === 1 && this.fresh) this.forget();
+      const age = this.age;
+      const again = () => {
+        if (path === "load" && this.random() < 0.7) this.late.push(() => void this.load(b!, age, true));
+      };
+      this.arrive(0.1);
       if (disk.step()) {
         // Killed as it was sent: the shard has it, or not.
-        if (this.random() < 0.5) this.answer(path, url, init!);
+        again();
+        if (this.random() < 0.5) this.answer(path, b, age);
         throw new Killed("killed");
       }
       for (let i = Math.floor(this.random() * 3); i > 0; i--) await new Promise((f) => setImmediate(f));
-      if (disk.dead && this.random() < 0.5) throw new Killed("killed");
-      if (this.lose?.n === n && !this.lose.done) throw new Error("lost");
-      const r = this.answer(path, url, init!);
+      if (disk.dead && this.random() < 0.5) throw (again(), new Killed("killed"));
+      if (this.lose?.n === n && !this.lose.done) throw (again(), new Error("lost"));
+      const r = this.answer(path, b, age);
       for (let i = Math.floor(this.random() * 3); i > 0; i--) await new Promise((f) => setImmediate(f));
-      if (disk.dead) throw new Killed("killed");
-      if (this.lose?.n === n) throw new Error("lost");
+      if (disk.dead) throw (again(), new Killed("killed"));
+      if (this.lose?.n === n) throw (again(), new Error("lost"));
+      if (path === "capabilities") return Response.json(r);
       return "code" in r ? Response.json({ ok: false, error: r }, { status: 400 }) : Response.json({ ok: true, value: r });
     }) as typeof fetch,
   };
-  private answer(path: string, url: URL, init: RequestInit): object {
+  /** Each copy that is on its way comes now, or later. */
+  arrive(p: number): void {
+    const now = this.late.filter(() => this.random() < p);
+    this.late = this.late.filter((x) => !now.includes(x));
+    for (const f of now) f();
+  }
+  private answer(path: string, b: Body | null, age: number): object {
+    if (path === "capabilities") return { features: this.modern ? ["import/load"] : [] };
     if (path === "blob") return { key: "k", exists: false };
-    const b = decodeJson(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array)) as { shard: string; table: string; tables: string[]; docs: Doc[]; rows: Array<{ id: string }>; strict?: boolean; deleted?: string[] };
+    if (!b) throw new Error(path);
     const s = this.at(b.shard);
     if (path === "finish") {
       s.open = false;
       const lacks = this.lacks(s).map((x) => x.id);
       return { missingFiles: { count: lacks.length, ids: lacks } };
     }
+    if (path === "load") return this.load(b, age, false);
     s.open = true;
-    if (path === "begin") return (b.tables.forEach((t) => s.begun.add(t)), { converted: [] });
+    if (path === "begin") return ((b.tables as string[]).forEach((t) => s.begun.add(t)), { converted: [] });
     if (path === "bodies") return (b.rows.forEach((x) => s.bodies.add(x.id)), { written: b.rows.length, need: [] });
     if (path === "files") return (b.rows.forEach((x) => s.files.add(x.id)), { here: [] });
-    if (path !== "batch") throw new Error(path);
-    return this.batch(s, b);
+    if (path !== "batch" || this.modern) throw new Error(path);
+    if (!s.begun.has(b.table)) throw new Error(`${b.shard} got ${b.table} before its begin`);
+    return this.write(s, b, [b], -1, false)?.[0] ?? { code: "ValidationError", message: "invalid document" };
+  }
+  /** As `Importer.load`. `copy`: nobody waits for the answer. */
+  private load(b: Body, age: number, copy: boolean): object {
+    if (!this.modern) throw new Error("an older runtime has no import/load");
+    const s = this.at(b.shard);
+    // A number that a power cut takes from the log would be given to another request, which the shard then takes for this one.
+    const line = `{"s":${JSON.stringify(b.shard)},"n":${b.number},`;
+    if (!copy && ![...disk.files].some(([path, f]) => path.includes(`.plan-${b.plan}/`) && f.flushed.includes(line))) throw new Error(`${b.shard} got request ${b.number}, which is not on the disk`);
+    const was = s.loads.get(b.plan);
+    if (was?.replaced && !b.close) {
+      if (!copy) throw new Error(`${b.shard} refused the plan that is being sent`);
+      return {};
+    }
+    if (was && was.number >= b.number) {
+      if (was.number > b.number) {
+        if (!copy) throw new Error(`${b.shard} had a later request than ${b.number}`);
+        return { state: "late" };
+      }
+      if (!copy) this.sent.set(b.shard, was.ids);
+      return was.answer ? { state: "applied", tables: was.answer } : { state: "closed" };
+    }
+    if (b.close) {
+      s.loads.set(b.plan, { number: b.number, answer: null, replaced: was?.replaced ?? false, ids: [] });
+      this.replace(s, b);
+      return { state: "closed" };
+    }
+    if (!b.foreignIds) throw new Error(`${b.shard} got no foreign-id map`);
+    const parts = b.tables as Array<{ table: string; docs: Doc[] }>;
+    const answer = this.write(s, b, parts, age, copy);
+    if (!answer) return { code: "ValidationError", message: "invalid document" };
+    s.open = true;
+    s.loads.set(b.plan, { number: b.number, answer, replaced: false, ids: parts.flatMap((t) => t.docs.map((d) => d._id)) });
+    this.replace(s, b);
+    return { state: "applied", tables: answer };
+  }
+  private replace(s: Shard, b: Body): void {
+    for (const plan of b.replaces ?? []) s.loads.set(plan, { number: 0, answer: null, ids: [], ...s.loads.get(plan), replaced: true });
   }
   /** What documents of `s` name and it does not have. */
   lacks(s: Shard): Array<{ doc: string; id: string }> {
     return [...s.rows.values()].flatMap(({ doc }) => [doc.logo, (doc.note as { id: string } | undefined)?.id].filter((x): x is string => typeof x === "string" && !s.files.has(x) && !s.bodies.has(x)).map((id) => ({ doc: doc._id, id })));
   }
-  private batch(s: Shard, b: { shard: string; table: string; docs: Doc[]; strict?: boolean }): object {
-    if (!s.begun.has(b.table)) throw new Error(`${b.shard} got ${b.table} before its begin`);
-    this.sent.set(`${b.shard} ${b.table}`, b.docs.map((d) => d._id));
-    const bad = b.docs.filter((d) => d.title === "bad" || d.name === "bad");
-    if (bad.length && b.strict) return { code: "ValidationError", message: "invalid document" };
-    let last: Doc | null = null;
-    for (const d of b.docs) {
-      if (last && (last._creationTime > d._creationTime || (last._creationTime === d._creationTime && last._id >= d._id))) throw new Error(`${b.shard} got ${b.table} out of order`);
-      last = d;
-      if (!this.fresh && (this.sure.has(d._id) || this.noted.has(d._id))) throw new Error(`${d._id} was sent again: the answer of ${b.shard} was on the disk`);
-      const elsewhere = [...this.shards].filter(([name, x]) => name !== b.shard && x.rows.has(d._id)).map(([name]) => name);
-      const named = this.named().get(d._id) ?? [];
-      for (const name of elsewhere) if (!named.includes(name)) throw new Error(`${d._id} goes to ${b.shard}, is in ${name}, and no file names it`);
-      const note = (d.note as { id: string } | undefined)?.id;
-      if (note !== undefined && !s.bodies.has(note)) throw new Error(`${d._id} came before its body`);
-      if (!bad.includes(d)) s.rows.set(d._id, { table: b.table, doc: d, edited: false });
-    }
-    return { written: b.docs.length - bad.length, invalid: bad.map((d) => ({ index: 0, id: d._id, message: "bad" })) };
+  /** null: refused whole. */
+  private write(s: Shard, b: Body, parts: Array<{ table: string; docs: Doc[] }>, age: number, copy: boolean): object[] | null {
+    if (!copy) this.sent.set(b.shard, parts.flatMap((t) => t.docs.map((d) => d._id)));
+    const isBad = (d: Doc) => d.title === "bad" || d.name === "bad";
+    if (b.strict && parts.some((t) => t.docs.some(isBad))) return null;
+    return parts.map(({ table, docs }) => {
+      let last: Doc | null = null;
+      for (const d of docs) {
+        if (last && (last._creationTime > d._creationTime || (last._creationTime === d._creationTime && last._id >= d._id))) throw new Error(`${b.shard} got ${table} out of order`);
+        last = d;
+        if (!copy) {
+          if (!this.fresh && (this.sure.has(d._id) || this.noted.has(d._id))) throw new Error(`${d._id} was sent again: the answer of ${b.shard} was on the disk`);
+          const elsewhere = [...this.shards].filter(([name, x]) => name !== b.shard && x.rows.has(d._id)).map(([name]) => name);
+          const named = this.named().get(d._id) ?? [];
+          for (const name of elsewhere) if (!named.includes(name)) throw new Error(`${d._id} goes to ${b.shard}, is in ${name}, and no file names it`);
+        }
+        const note = (d.note as { id: string } | undefined)?.id;
+        if (note !== undefined && !s.bodies.has(note)) throw new Error(`${d._id} came before its body`);
+        // The app may have changed it since.
+        const row = s.rows.get(d._id);
+        if (age >= 0 && row && row.age >= age) throw new Error(`${d._id} was written to ${b.shard} twice${copy ? ", by a copy that came late" : ""}${row.edited ? ", over what the app wrote" : ""}`);
+        if (!isBad(d)) s.rows.set(d._id, { table, doc: d, edited: false, age });
+      }
+      return { table, written: docs.filter((d) => !isBad(d)).length, invalid: docs.filter(isBad).map((d) => ({ index: 0, id: d._id, message: "bad" })) };
+    });
   }
   /** The other shards that the files of `--fresh` name for each document, or `one` of them. */
   named(one?: string): Map<string, string[]> {
@@ -440,7 +515,7 @@ function before(w: World, chance: (p: number) => boolean): string {
         prepared.add(`${shard} ${t}`);
         s.begun.add(t);
         s.open = true;
-        if (!bad) s.rows.set(doc._id, { table: t, doc: { ...doc, note: undefined }, edited: false });
+        if (!bad) s.rows.set(doc._id, { table: t, doc: { ...doc, note: undefined }, edited: false, age: -1 });
         block.push(() => (w.sure.add(doc._id), bad ? x.invalid++ : x.imported++));
       }
       if (!whole && chance(0.08)) {
@@ -496,12 +571,13 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
     const { plan, known } = f ? (JSON.parse(real.readFileSync(join(dir, f), "utf8")) as { plan?: string; known?: string }) : {};
     return [plan, known?.split("known-")[1]].filter((x): x is string => x !== undefined && x !== "0");
   };
+  if (chance(0.3)) w.modern = false;
   const run = async (o: { fresh?: boolean; strict?: boolean; only?: string[] }): Promise<ConvexImportReport | Error> => {
-    w.requests = 0;
+    w.requests = w.calls = 0;
     w.fresh = o.fresh === true;
     const sizes = { batchDocs: 1 + Math.floor(r() * 4), concurrency: 1 + Math.floor(r() * 6), partBytes: pick(r, [200, 2000, 1e6]), sortBytes: pick(r, [300, 1e6]) };
     const out = await importConvex({ project, zip: w.snap.zip, target: w.target, patienceMs: 0, ...sizes, ...o, log: () => {} }).catch((e: Error) => e);
-    say(`${JSON.stringify(o)} ${JSON.stringify(sizes)}: ${w.requests} request(s), ${out instanceof Error ? (disk.dead ? "killed" : out.message.slice(0, 300)) : "done"}`);
+    say(`${JSON.stringify(o)} ${JSON.stringify(sizes)}: ${w.requests} request(s) of ${w.calls}, ${out instanceof Error ? (disk.dead ? "killed" : out.message.slice(0, 300)) : "done"}`);
     return out;
   };
   /** What each run went by since the first, or since a --fresh that sends all again. */
@@ -517,6 +593,12 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
       else if (change === "outside") [outside, moved] = [pick(r, ["", "x-"]), true];
       else config = { ...config, [change]: !config[change] };
       say(`the config: ${JSON.stringify(config)}, outside ${JSON.stringify(outside)}`);
+    }
+    if (chance(w.modern ? 0.04 : 0.25)) {
+      // (An older one cannot be asked, so what it has may be written again. Nor does a copy outlive one that does not know what it is.)
+      [w.modern, w.late] = [!w.modern, []];
+      if (!w.modern) for (const s of w.shards.values()) for (const row of s.rows.values()) row.age = -1;
+      say(`the runtime is ${w.modern ? "upgraded" : "an older one"}`);
     }
     const fault = pick(r, ["none", "kill", "kill", "cut", "cut", "lost"] as const);
     // (Early and late moments alike.)
@@ -544,6 +626,7 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
     if (w.fresh && w.requests === 0 && (!(out instanceof Error) || plans().some((x) => !had.includes(x)))) w.forget();
     if (w.fresh && (w.requests || !(out instanceof Error) || plans().some((x) => !had.includes(x)))) by = new Set();
     by.add(now());
+    w.arrive(0.3);
     for (const s of w.shards.values()) for (const row of s.rows.values()) if (chance(0.2)) [row.edited, row.doc] = [true, { ...row.doc, name: "edited" }];
   }
 
@@ -579,7 +662,12 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
   // And then there is nothing left to do, nor to keep.
   const again = await run({ ...(chance(0.3) ? { only: [pick(r, TABLES)] } : {}) });
   if (again instanceof Error) throw again;
-  if (!last.missing) expect(w.requests).toBe(0);
+  if (!last.missing) expect(w.calls).toBe(0);
+  // Copies that come after the end change nothing.
+  const all = () => JSON.stringify([...w.shards].map(([name, s]) => [name, s.open, [...s.rows]]));
+  const then = all();
+  w.arrive(1);
+  expect(all()).toBe(then);
   expect(real.readdirSync(dir).filter((f) => /\.plan-|\.tmp$/.test(f))).toEqual([]);
   expect(real.readdirSync(dir).filter((f) => f.includes(".known-")).length).toBeLessThanOrEqual(1);
 }

@@ -43,13 +43,14 @@ async function run(c: Case): Promise<Result> {
     const at = performance.now();
     first ||= at;
     requests++;
-    const batch = String(input).endsWith("/import/batch");
+    if (String(input).endsWith("/capabilities") && !real) return Response.json({ features: ["import/load"] });
+    const batch = String(input).endsWith("/import/load");
     if (batch) mostAtOnce = Math.max(mostAtOnce, ++active);
     try {
       if (real) return await fetch(input, init);
-      const n = batch ? (JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as { docs: unknown[] }).docs.length : 0;
+      const tables = batch ? (JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as { tables: Array<{ table: string; docs: unknown[] }> }).tables.map((t) => ({ table: t.table, written: t.docs.length, invalid: [] })) : [];
       await new Promise((r) => setTimeout(r, c.rtt));
-      return Response.json({ ok: true, value: batch ? { written: n, invalid: [] } : {} });
+      return Response.json({ ok: true, value: batch ? { state: "applied", tables } : {} });
     } finally {
       if (batch) (active--, batches++, (last = performance.now()), (batchMs += last - at));
     }
@@ -113,7 +114,7 @@ const md = [
   "",
   `The target answers after ${rtt} ms and stores nothing.`,
   "",
-  "| Shards | Documents | Requests | Documents a batch | Most batches at once | Plan, documents/s | Load, documents/s | Files and `finish` | Largest RSS |",
+  "| Shards | Documents | Requests | Documents a request | Most at once | Plan, documents/s | Load, documents/s | Files and `finish` | Largest RSS |",
   "|---|---|---|---|---|---|---|---|---|",
   ...results.filter((r) => !r.real).map((r) => `| ${n(r.shards)} | ${n(r.documents)} | ${n(r.requests)} | ${n(r.documents / r.batches, 1)} | ${r.mostAtOnce} | ${n(r.documents / r.planS)} | ${n(r.documents / r.loadS)} | ${n(r.restS, 1)} s | ${n(r.rssMB)} MB |`),
   "",
@@ -122,7 +123,7 @@ const md = [
     "",
     "Miniflare with SQLite on disk, on the same machine: what a shard writes in production is not this.",
     "",
-    "| Shards | Documents | Documents a batch | A batch | Load, documents/s | Verify | Pairs of table and shard compared | That differ |",
+    "| Shards | Documents | Documents a request | A request | Load, documents/s | Verify | Pairs of table and shard compared | That differ |",
     "|---|---|---|---|---|---|---|---|",
     `| ${n(r.shards)} | ${n(r.documents)} | ${n(r.documents / r.batches, 1)} | ${r.batchMs} ms | ${n(r.documents / r.loadS)} | ${n(r.verifyS!, 1)} s | ${n(r.pairs!)} | ${r.mismatches} |`,
     "",

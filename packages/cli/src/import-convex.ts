@@ -16,6 +16,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { join, resolve } from "node:path";
 import { base64ToBytes, decodeJson, encodeJson, validate, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import {
+  LOAD_MAX_DOCS,
   checkImportDoc,
   collectFiles,
   convexTableNumber,
@@ -30,7 +31,12 @@ import {
   writeShapeOf,
   type ForeignIds,
   type ImportFilesResult,
+  type ImportBatchResult,
   type ImportFinishResult,
+  type ImportHashesPage,
+  type ImportHashPage,
+  type ImportLoadAnswer,
+  type ImportLoadTable,
   type ImportConfig,
   type ImportDoc,
   type SchemaManifest,
@@ -563,6 +569,17 @@ export class AdminClient {
     }
   }
 
+  /** The runtime's admin features; none: it is older than the list. */
+  async features(): Promise<string[]> {
+    return this.repeated(this.resolve("/api/_ember/capabilities"), {}, async (res) => {
+      const text = await res.text();
+      if (res.status === 404) return [];
+      if (!res.ok) throw Object.assign(new Error(`GET /api/_ember/capabilities: ${res.status} ${text.slice(0, 300)}`), { status: res.status });
+      const { features } = JSON.parse(text) as { features?: unknown };
+      return Array.isArray(features) ? features.filter((f): f is string => typeof f === "string") : [];
+    });
+  }
+
   /** A GET whose body is bytes (`files/content`). */
   async bytes(path: string): Promise<Uint8Array> {
     return this.repeated(this.resolve(path), {}, async (res) => {
@@ -585,6 +602,24 @@ export async function finishImport(admin: AdminClient, shard: string): Promise<{
   if (!f?.count) return { missing: null, moved };
   const missing = `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${someIds(f.ids, f.count)}): import again from a snapshot or an export that has their bytes`;
   return { missing, moved };
+}
+
+/** The hash of each of `tables` in `shard`. `several`: the runtime answers for more than one at a time. */
+async function hashTables(admin: AdminClient, shard: string, tables: readonly string[], several: boolean): Promise<Map<string, DocSetHash>> {
+  const out = new Map(tables.map((t) => [t, new DocSetHash()]));
+  const get = <T>(q: Record<string, string>, after: string | number | null) => admin.call<T>("GET", `/api/_ember/import/hash?${new URLSearchParams({ shard, ...q, limit: "2000", ...(after === null ? {} : { after: String(after) }) })}`);
+  // (A URL has room for so many names.)
+  for (let i = 0; i < tables.length; i += several ? 50 : 1) {
+    const some = tables.slice(i, i + 50);
+    for (let after: string | number | null = null; ; ) {
+      const page: { tables: ImportHashesPage["tables"]; next: string | number | null } = several
+        ? await get<ImportHashesPage>({ tables: some.join(",") }, after)
+        : await get<ImportHashPage>({ table: some[0]! }, after).then((p) => ({ tables: [{ table: some[0]!, ...p }], next: p.next }));
+      for (const t of page.tables) out.get(t.table)!.merge(t);
+      if ((after = page.next) === null) break;
+    }
+  }
+  return out;
 }
 
 /** What became of documents of one time, in words; null: there are none. */
@@ -672,7 +707,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       for (const [t, { read, invalid, skipped, orphans, shards }] of Object.entries(pass)) Object.assign(report.tables[t]!, { read, invalid, skipped, orphans, shards });
       report.shards = [...new Set(Object.values(pass).flatMap((x) => Object.keys(x.shards)))].sort();
     };
-    const pass = (from: Opened | null) => passOver({ o, snap, manifest, documentSize, pipe, upload, sends, files, from, tableOfId, print: codeHash, log, recordInvalid });
+    const pass = (from: Opened | null, replaces: string[] = []) => passOver({ replaces, o, snap, manifest, documentSize, pipe, upload, sends, files, from, tableOfId, print: codeHash, log, recordInvalid });
 
     if (o.dryRun || !files || !admin) {
       if (files && o.fresh) opened = await openImport(files, { look: true, fresh: true }, () => {}, log);
@@ -693,6 +728,32 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     warnOfOthers(files, o.target!.url, log);
     const was = (opened = await openImport(files, { look: false, fresh: !!o.fresh }, (sent) => refuseCopies(manifest, sent), log));
     if (was.gap) log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
+    // (Asked for once something is to be sent: a finished import sends nothing.)
+    let has: Promise<string[]> | undefined;
+    const loads = async () => (await (has ??= admin.features())).includes("import/load");
+    const concurrency = o.concurrency ?? 64;
+    const answered = (live: LivePlan, shard: string, n: number, tables: ImportLoadTable[]) => {
+      live.note({ a: shard, n, r: tables.map((t) => [t.written, t.invalid.length]) });
+      for (const { table, invalid } of tables) for (const x of invalid) recordInvalid(table, shard, x.id, x.message);
+    };
+    // What became of the requests that a stop left without an answer. A shard that does not have its own takes it no more (--fresh may send
+    // nothing to that shard, and then nothing else would refuse a late copy).
+    if (was.live && was.live.unanswered().length && (await loads())) {
+      const { live } = was;
+      // (The run that wrote it may have been stopped before it was on the disk. A number that a shard has closed must not be lost.)
+      await live.log.sync();
+      const window = new Window<{ shard: string; n: number; bytes: number; bodyBytes: number }>(concurrency, async ({ shard, n }) => {
+        const a = await admin.call<ImportLoadAnswer>("POST", "/api/_ember/import/load", { shard, plan: live.meta.id, number: n, ...(live.meta.replaces?.length ? { replaces: live.meta.replaces } : {}), close: true });
+        if (a.state === "late" && o.fresh) return;
+        if (a.state === "late") throw new Error(`${shard} has had a later request of this import than ${files.state} knows of: another copy of this folder may be importing the same snapshot. Nothing was sent now`);
+        if (a.state === "applied") answered(live, shard, n, a.tables);
+        else live.note({ a: shard, n, no: true });
+      });
+      for (const x of live.unanswered()) if (!window.over) await window.push({ ...x, bytes: 0, bodyBytes: 0 });
+      await window.end();
+      await live.log.sync();
+    }
+    const replaces = was.live ? [...(was.live.meta.replaces ?? []), was.live.meta.id].slice(-20) : was.lost === undefined ? [] : [was.lost];
     let refs: Map<string, Set<string>>;
     const follow = was.live && !o.fresh && was.live.used && was.live.meta.print === printOf(codeHash, manifest) && was.live.meta.sends.join() === sends.join() ? was.live : null;
     if (follow) {
@@ -706,7 +767,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         refuseCopies(manifest, sentCopies(manifest, was));
         log(`resuming the import recorded in ${files.state} (--fresh starts over)`);
       }
-      const found = await pass(was);
+      const found = await pass(was, replaces);
       passed(found.tables);
       warnings.push(...found.warnings);
       refs = found.refs;
@@ -726,7 +787,6 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     };
 
     // ---- load
-    const concurrency = o.concurrency ?? 64;
     const begun = new Set<string>();
     // Before every write to a shard: the foreign-id map once, and only the tables that get documents there are prepared for them (a rebuild
     // each, for good).
@@ -738,32 +798,42 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     };
     if (was.live) {
       const { live } = was;
+      const several = await loads();
+      const head = `"plan":${JSON.stringify(live.meta.id)},"foreignIds":${JSON.stringify(p.foreignIds)},"blobs":true,${live.meta.replaces?.length ? `"replaces":${JSON.stringify(live.meta.replaces)},` : ""}`;
       let batches = 0;
       const [start, total] = [Date.now(), live.meta.parts.reduce((n, x) => n + x.docs, 0)];
       let [sent, said] = [0, start];
       const send = async (r: LoadRequest) => {
         const { shard } = r;
-        const table = live.meta.tables[r.table]!;
-        if (r.docs.length) batches++;
-        live.note({ s: shard, t: table, from: r.from, to: r.to });
+        const tables = r.tables.map((t) => ({ ...t, name: live.meta.tables[t.table]! }));
+        const n = live.next(shard);
+        if (r.docs) batches++;
+        live.note({ s: shard, n, d: tables.map((t) => [t.name, t.from, t.to]), ...(several ? {} : { old: true }) });
         await live.log.sync();
         let writing = false;
-        let res: { written: number; invalid: Array<{ index: number; id: string | null; message: string }> } = { written: 0, invalid: [] };
+        let res: ImportLoadTable[] = tables.map((t) => ({ table: t.name, written: 0, invalid: [] }));
         try {
-          await begin(shard, r.docs.length ? table : undefined);
+          if (!several) await begin(shard, r.docs ? tables[0]!.name : undefined);
           // Before the documents that name them.
           await sendBodies(admin, shard, r.bodies);
-          writing = r.docs.length > 0;
+          writing = r.docs > 0;
           // The documents are wire JSON already: spliced into the body, not re-encoded.
-          const body = `{"shard":${JSON.stringify(shard)},"table":${JSON.stringify(table)},${o.strict ? '"strict":true,' : ""}"docs":[${r.docs.join(",")}]}`;
-          if (writing) res = await admin.call("POST", "/api/_ember/import/batch", new TextEncoder().encode(body), { "content-type": "application/json" });
+          const text = (t: (typeof tables)[number]) => `"table":${JSON.stringify(t.name)},"docs":[${t.docs.join(",")}]`;
+          const post = <T>(path: string, more: string) =>
+            admin.call<T>("POST", `/api/_ember/import/${path}`, new TextEncoder().encode(`{"shard":${JSON.stringify(shard)},${o.strict ? '"strict":true,' : ""}${more}}`), { "content-type": "application/json" });
+          if (writing && !several) res = [{ ...res[0]!, ...(await post<ImportBatchResult>("batch", text(tables[0]!))) }];
+          else if (writing) {
+            const answer = await post<ImportLoadAnswer>("load", `${head}"number":${n},"tables":[${tables.map((t) => `{${text(t)}}`).join(",")}]`);
+            if (answer.state !== "applied") throw new Error(`${shard} did not take request ${n} of this import (${answer.state}): another run of it may have asked for its answer. Run it again: it goes on`);
+            res = answer.tables;
+            begun.add(shard);
+          }
         } catch (e) {
-          if (!writing || refusedWhole(e)) live.note({ a: shard, t: table, no: true });
+          if (!writing || refusedWhole(e)) live.note({ a: shard, n, no: true });
           throw e;
         }
-        live.note({ a: shard, t: table, to: r.to, written: res.written, invalid: res.invalid.length });
-        for (const x of res.invalid) recordInvalid(table, shard, x.id, x.message);
-        sent += r.to - r.from;
+        answered(live, shard, n, res);
+        for (const t of tables) sent += t.to - t.from;
         if (Date.now() - said > 5000) {
           said = Date.now();
           log(`${sent} documents sent in ${Math.round((said - start) / 1000)} s (${Math.round((1000 * sent) / (said - start))}/s) of ${total} in this import's plan`);
@@ -774,7 +844,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         window.busy();
         waits(why);
       };
-      const cut = { docs: o.batchDocs ?? 500, bytes: o.batchBytes ?? 1_500_000, bodyBytes: BODY_BUFFER };
+      const cut = { docs: Math.min(o.batchDocs ?? 500, several ? LOAD_MAX_DOCS : Infinity), bytes: o.batchBytes ?? 1_500_000, bodyBytes: BODY_BUFFER, several };
       await loadParts(live.dir, live.left(), window, cut, (s, t) => live.done(s, live.meta.tables[t]!), concurrency, o.sortBytes);
       await window.end();
       if (live.left().length) {
@@ -926,6 +996,8 @@ async function passOver(x: {
   from: Opened | null;
   tableOfId: (id: string) => string | undefined;
   print: string;
+  /** Plans whose place this one's takes. */
+  replaces: string[];
   log: (l: string) => void;
   recordInvalid: (table: string, shard: string | null, id: string | null, message: string) => void;
 }): Promise<Pass> {
@@ -1043,7 +1115,7 @@ async function passOver(x: {
       const refs = writeRefs(dir, out.refs);
       const where = (await hashFile(join(dir, "places.jsonl")))!;
       const pass = Object.fromEntries(Object.entries(out.tables).map(([t, { valid: _v, ...y }]) => [t, y]));
-      endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings, refs, places: where } satisfies PlanMeta);
+      endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings, refs, places: where, ...(x.replaces.length ? { replaces: x.replaces } : {}) } satisfies PlanMeta);
       out.plan = { id, dir };
     }
     return out;
@@ -1411,18 +1483,13 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
     const tables = [...p.tables.filter((t) => !only || only.has(t)), ...(withStorage ? ["_storage"] : [])];
     const mismatches: VerifyMismatch[] = [];
     let compared = 0;
+    const several = (await admin.features()).includes("import/hash/tables");
     for (const shard of [...shards].sort()) {
-      for (const table of tables) {
-        // Not a copy: the import writes none, and its rows follow the source's in their own time.
-        if (isCopy(manifest, table, shard)) continue;
-        const got = new DocSetHash();
-        let after = 0;
-        for (;;) {
-          const page = await admin.call<{ count: number; sum: string; next: number | null }>("GET", `/api/_ember/import/hash?${new URLSearchParams({ shard, table, after: String(after), limit: "2000" })}`);
-          got.merge(page);
-          if (page.next === null) break;
-          after = page.next;
-        }
+      // Not a copy: the import writes none, and its rows follow the source's in their own time.
+      const own = tables.filter((t) => !isCopy(manifest, t, shard));
+      const all = await hashTables(admin, shard, own, several);
+      for (const table of own) {
+        const got = all.get(table)!;
         const want = expected.get(key(table, shard)) ?? new DocSetHash();
         compared++;
         if (want.count !== got.count || want.sum !== got.sum) {

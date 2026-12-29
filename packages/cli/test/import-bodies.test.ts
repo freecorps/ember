@@ -54,9 +54,11 @@ function deployment(o: { on?: (call: string, d: ReturnType<typeof deployment>) =
     const b = method === "POST" ? (decodeJson(new TextDecoder().decode(raw)) as Record<string, any>) : {};
     const name = String(b.shard ?? q.get("shard"));
     const { importer } = shard(name).engine;
-    if (path === "meta" || path === "export" ? q.get("blobs") !== "1" : path === "begin" && b.blobs !== true) throw new EmberError("BlobsNotUnderstood", "update the CLI");
+    if (path === "meta" || path === "export" ? q.get("blobs") !== "1" : (path === "begin" || (path === "load" && !b.close)) && b.blobs !== true) throw new EmberError("BlobsNotUnderstood", "update the CLI");
     if (path === "meta") return importer.describe();
     if (path === "export") return importer.page(q.get("table")!, Number(q.get("after")), Number(q.get("limit")), q.get("ids")?.split(","));
+    if (path === "load") return b.close ? importer.close(b as never) : importer.load(b as never);
+    if (path === "hash" && q.has("tables")) return importer.hashes(q.get("tables")!.split(","), q.get("after"), Number(q.get("limit")));
     if (path === "hash") return importer.hash(q.get("table")!, Number(q.get("after")), Number(q.get("limit")));
     if (path === "begin") return importer.begin(b as never);
     if (path === "batch") return b.deletes?.length ? (importer.documents(b.table, b.docs), importer.delete(b.table, b.deletes), { written: b.docs.length, invalid: [] }) : importer.documents(b.table, b.docs, { strict: b.strict === true });
@@ -87,6 +89,7 @@ function deployment(o: { on?: (call: string, d: ReturnType<typeof deployment>) =
       const path = url.pathname.split("/").pop()!;
       const method = init?.method ?? "GET";
       const raw = init?.body === undefined ? new Uint8Array() : typeof init.body === "string" ? new TextEncoder().encode(init.body) : (init.body as Uint8Array);
+      if (path === "capabilities") return Response.json({ features: ["import/load", "import/hash/tables"] });
       calls.push(`${method} ${path}`);
       o.on?.(`${method} ${path}`, d);
       if (method === "GET" && (path === "body" || path === "content")) {

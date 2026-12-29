@@ -270,9 +270,12 @@ export default defineSchema({ tables: { t: defineTable(v.union(count, text)), sa
     await w.close();
     const sent: string[] = [];
     const fake = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body);
-      if (String(input).endsWith("/import/batch")) sent.push(body);
-      return Response.json({ ok: true, value: { written: String(input).endsWith("/import/batch") ? JSON.parse(body).docs.length : 0, invalid: [] } });
+      if (String(input).endsWith("/capabilities")) return Response.json({ features: ["import/load"] });
+      if (!String(input).endsWith("/import/load")) return Response.json({ ok: true, value: {} });
+      const body = new TextDecoder().decode(init!.body as Uint8Array);
+      sent.push(body);
+      const { tables } = JSON.parse(body) as { tables: Array<{ table: string; docs: unknown[] }> };
+      return Response.json({ ok: true, value: { state: "applied", tables: tables.map((t) => ({ table: t.table, written: t.docs.length, invalid: [] })) } });
     }) as typeof fetch;
     for (const how of [{ dryRun: true }, { target: { url: "http://localhost/", adminToken: "x", fetch: fake } }]) {
       const told: string[] = [];
@@ -426,6 +429,16 @@ describe("ember import convex", () => {
     const ok = await verifyConvex({ project, zip, target, log });
     expect(ok).toMatchObject({ ok: true, mismatches: [] });
     expect(ok.compared).toBe(2 * 4);
+    // The same, from a shard that answers three documents at a time: a page ends inside a table, and between two.
+    const asked: string[] = [];
+    const small = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/import/hash?")) asked.push(url);
+      return fetch(url.replace("limit=2000", "limit=3"), init);
+    }) as typeof fetch;
+    expect(await verifyConvex({ project, zip, target: { ...target, fetch: small }, log })).toMatchObject({ ok: true, mismatches: [], compared: 2 * 4 });
+    expect(asked.length).toBeGreaterThan(2 * 2);
+    expect(asked.every((u) => u.includes("tables=") && u.includes("limit=2000"))).toBe(true);
     const acme = `org:${orgs[0]!._id}`;
     await call("mutation", "tasks:rename", { id: tasks[0]!._id, title: "changed" }, acme);
     const bad = await verifyConvex({ project, zip, target, log });
@@ -462,7 +475,9 @@ describe("ember import convex", () => {
       ...target,
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const path = new URL(String(input)).pathname;
-        if (path.endsWith("/import/begin") || path.endsWith("/import/finish")) calls.push({ path: path.split("/").pop()!, body: JSON.parse(String(init?.body ?? "null")) });
+        const body = () => JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array));
+        if (path.endsWith("/import/finish")) calls.push({ path: "finish", body: body() });
+        if (path.endsWith("/import/load")) calls.push({ path: "load", body: { shard: body().shard, tables: body().tables.map((t: { table: string }) => t.table) } });
         return target.fetch!(input, init);
       }) as typeof fetch,
     };
@@ -471,7 +486,7 @@ describe("ember import convex", () => {
     expect(first.tables.orgs).toMatchObject({ imported: 1 });
     expect(first.tables.projects).toMatchObject({ imported: 0 });
     // Only the table that got documents there is prepared for them.
-    expect(calls).toEqual([{ path: "begin", body: expect.objectContaining({ shard, tables: ["orgs"] }) }, { path: "finish", body: { shard } }]);
+    expect(calls).toEqual([{ path: "load", body: { shard, tables: ["orgs"] } }, { path: "finish", body: { shard } }]);
     const saved = JSON.parse(readFileSync(first.stateFile!, "utf8"));
     expect(saved.tables.orgs.done).toBe(true);
     expect(saved.tables.projects?.done).not.toBe(true);
@@ -484,7 +499,7 @@ describe("ember import convex", () => {
     expect(second.tables.projects).toMatchObject({ imported: 1 });
     expect(second.tables.tasks).toMatchObject({ imported: 3, invalid: 1 });
     expect(second.files).toMatchObject({ imported: 1, uploads: 1, shaMismatch: 1 });
-    expect(calls.filter((c) => c.path === "begin").map((c) => (c.body as { tables: string[] }).tables)).toEqual([["projects"], ["tasks"]]);
+    expect(calls.filter((c) => c.path === "load").map((c) => (c.body as { tables: string[] }).tables)).toEqual([["projects", "tasks"]]);
     // The shard finished by the first run got writes again: finished again (aggregates, refcounts).
     expect(calls.filter((c) => c.path === "finish")).toEqual([{ path: "finish", body: { shard } }]);
     expect(await call("query", "tasks:get", { id: tasks2[1]!._id }, shard)).toEqual(tasks2[1]);

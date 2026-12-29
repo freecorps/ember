@@ -287,12 +287,15 @@ vi.mock("../src/build.ts", async (original) => ({
   }),
 }));
 
-describe("ember import convex", () => {
-  const project = { root, dir: root, stateDir: join(root, ".ember") } as unknown as Project;
-  const files = join(root, ".ember", "import");
+describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (runtime) => {
+  const modern = runtime === "import/load";
+  const here = join(root, modern ? "modern" : "older");
+  const project = { root: here, dir: here, stateDir: join(here, ".ember") } as unknown as Project;
+  const files = join(here, ".ember", "import");
+  beforeAll(() => void mkdirSync(here, { recursive: true }));
   const rnd = seededRandom(9);
   const snapshot = async (name: string, docs: Record<string, object[]>) => {
-    const zip = join(root, name);
+    const zip = join(here, name);
     const w = new ZipWriter(zip);
     const numbers: Record<string, number> = { notes: 10001, users: 10002 };
     await w.add("_tables/documents.jsonl", Object.entries(numbers).map(([n, id]) => `${JSON.stringify({ name: n, id })}\n`).join(""));
@@ -300,9 +303,13 @@ describe("ember import convex", () => {
     await w.close();
     return zip;
   };
-  type Call = { path: string; shard: string; table?: string; docs?: Array<{ _creationTime: number }>; strict?: boolean };
+  type Docs = { table: string; docs: Array<{ _creationTime: number }> };
+  /** A request, by what it does: `write` (with `tables`), `ask` (what became of number `n`), `begin`, `bodies`, `files`, `finish`. */
+  type Call = { path: string; shard: string; tables: Docs[]; strict?: boolean; plan?: string; number?: number; replaces?: string[] };
   const environment = (on: (c: Call, n: number) => Response | void = () => {}) => {
     const calls: Call[] = [];
+    /** Whether the runtime has `import/load` now. */
+    const is = { modern };
     const run = (zip: string, o: Partial<ConvexImportOptions> = {}) =>
       importConvex({
         project, zip, patienceMs: 0, ...o,
@@ -310,26 +317,31 @@ describe("ember import convex", () => {
           url: "http://127.0.0.1:2/",
           adminToken: "t",
           fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-            const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as Call;
-            const c = { ...b, path: new URL(String(input)).pathname.split("/").at(-1)! };
+            const path = new URL(String(input)).pathname.split("/").at(-1)!;
+            if (path === "capabilities") return Response.json({ features: is.modern ? ["import/load"] : [] });
+            const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as Call & Docs & { close?: boolean };
+            if (path === (is.modern ? "batch" : "load")) throw new Error(`${path}, of this runtime`);
+            const c: Call = path === "batch" ? { ...b, path: "write", tables: [b] } : { ...b, path: path !== "load" ? path : b.close ? "ask" : "write" };
             calls.push(c);
             await new Promise((f) => setImmediate(f));
-            return on(c, calls.length) ?? Response.json({ ok: true, value: c.path === "batch" ? { written: c.docs!.length, invalid: [] } : {} });
+            const wrote = path === "load" || path === "batch" ? (c.tables ?? []).map((t) => ({ table: t.table, written: t.docs.length, invalid: [] })) : [];
+            return on(c, calls.length) ?? Response.json({ ok: true, value: path === "batch" ? wrote[0] : c.path === "ask" ? { state: "closed" } : path === "load" ? { state: "applied", tables: wrote } : {} });
           }) as typeof fetch,
         },
       });
-    return { calls, run, batches: () => calls.filter((c) => c.path === "batch") };
+    return { calls, is, run, batches: () => calls.filter((c) => c.path === "write").flatMap((c) => c.tables.map((t) => ({ ...c, ...t }))) };
   };
   const byOrg = (_t: string, d: Record<string, unknown>) => `org:${d.org}`;
 
-  it("sends each of many small shards one batch a table, by _creationTime", async () => {
+  it("sends each of many small shards one request, by _creationTime", async () => {
     [route, text] = [byOrg, "a"];
     // One document of each shard after the other: as they are read, no two in a row go to the same one.
-    const zip = await snapshot("many.zip", { notes: Array.from({ length: 6000 }, (_, i) => ({ org: String(i % 1500), title: `t${i}` })) });
+    const zip = await snapshot("many.zip", { notes: Array.from({ length: 6000 }, (_, i) => ({ org: String(i % 1500), title: `t${i}` })), users: Array.from({ length: 1500 }, (_, i) => ({ org: String(i) })) });
     const e = environment();
     const r = await e.run(zip);
-    expect([r.tables.notes!.imported, e.batches().length, e.calls.length]).toEqual([6000, 1500, 3 * 1500]);
-    for (const { docs } of e.batches()) expect(docs!.map((d) => d._creationTime)).toEqual(docs!.map((d) => d._creationTime).sort((a, b) => a - b));
+    // With `finish`, two requests a shard, however many tables it has. Before: a `begin` and a batch for each table.
+    expect([r.tables.notes!.imported, r.tables.users!.imported, e.batches().length, e.calls.length]).toEqual([6000, 1500, 3000, (modern ? 2 : 5) * 1500]);
+    for (const { docs } of e.batches()) expect(docs.map((d) => d._creationTime)).toEqual(docs.map((d) => d._creationTime).sort((a, b) => a - b));
   });
 
   it("goes on with a plan only when something of it was sent: one that nobody saw follows no old config", async () => {
@@ -349,7 +361,7 @@ describe("ember import convex", () => {
     const zip = await snapshot("strict.zip", { notes: [{ org: "a", title: "x" }] });
     [route, text] = [byOrg, "one"];
     let refuse = true;
-    const e = environment((c) => (refuse && c.path === "batch" ? Response.json({ ok: false, error: { code: "ValidationError", message: "invalid document" } }, { status: 400 }) : undefined));
+    const e = environment((c) => (refuse && c.path === "write" ? Response.json({ ok: false, error: { code: "ValidationError", message: "invalid document" } }, { status: 400 }) : undefined));
     await expect(e.run(zip, { strict: true })).rejects.toThrow("invalid document");
     expect(e.batches().map((c) => c.strict)).toEqual([true]);
     refuse = false;
@@ -419,11 +431,14 @@ describe("ember import convex", () => {
     expect([mine().filter((f) => f.includes(".plan-")), mine().filter((f) => f.includes(".known-")).length]).toEqual([[], 1]);
   });
 
+  /** What a shard says of a request that it wrote. */
+  const did = () => Response.json({ ok: true, value: { state: "applied", tables: [{ table: "notes", written: 1, invalid: [] }] } });
+
   it("a request whose first answer was lost may have been done, also when the second is a refusal: another route stops", async () => {
     const zip = await snapshot("lost.zip", { notes: [{ org: "a", title: "x" }] });
     [route, text] = [byOrg, "one"];
     let n = 0;
-    const e = environment((c) => (c.path !== "batch" ? undefined : ++n === 1 ? new Response("lost", { status: 502 }) : Response.json({ ok: false, error: { code: "Conflict", message: "paused" } }, { status: 409 })));
+    const e = environment((c) => (c.path === "ask" ? did() : c.path !== "write" ? undefined : ++n === 1 ? new Response("lost", { status: 502 }) : Response.json({ ok: false, error: { code: "Conflict", message: "paused" } }, { status: 409 })));
     const said: string[] = [];
     await expect(e.run(zip, { patienceMs: 60_000, log: (l) => said.push(l) })).rejects.toThrow("paused");
     expect([n, said.filter((l) => /busy or cannot be reached.*502 +lost/.test(l)).length]).toEqual([2, 1]);
@@ -435,11 +450,92 @@ describe("ember import convex", () => {
     const zip = await snapshot("tried.zip", { notes: [{ org: "a", title: "x" }] });
     [route, text] = [byOrg, "one"];
     const answers = [new Response("lost", { status: 502 }), Response.json({ ok: false, error: { code: "Conflict", message: "paused" } }, { status: 409 })];
-    const e = environment((c) => (c.path === "batch" ? answers.shift() : undefined));
+    const e = environment((c) => (c.path === "write" ? answers.shift() : undefined));
     await expect(e.run(zip)).rejects.toThrow("lost");
-    await expect(e.run(zip)).rejects.toThrow("paused");
+    if (modern) answers.pop();
+    else await expect(e.run(zip)).rejects.toThrow("paused");
+    [route, text] = [() => "org:b", "two"];
+    if (!modern) return expect(e.run(zip)).rejects.toThrow(/another shard now/);
+    // This one can be asked. It does not have the request, and takes it no more.
+    await e.run(zip);
+    expect(e.calls.map((c) => [c.path, c.shard, c.number])).toEqual([["write", "org:a", 1], ["ask", "org:a", 1], ["write", "org:b", 1], ["finish", "org:a", undefined], ["finish", "org:b", undefined]]);
+  });
+
+  it.runIf(!modern)("a request to an older runtime is not asked about after its upgrade, which knows nothing of it: another route stops", async () => {
+    const zip = await snapshot("upgraded.zip", { notes: [{ org: "a", title: "x" }] });
+    [route, text] = [byOrg, "one"];
+    const e = environment((c) => (c.path === "write" ? new Response("lost", { status: 502 }) : undefined));
+    await expect(e.run(zip)).rejects.toThrow("lost");
+    e.is.modern = true;
+    e.calls.length = 0;
     [route, text] = [() => "org:b", "two"];
     await expect(e.run(zip)).rejects.toThrow(/another shard now/);
+    expect(e.calls).toEqual([]);
+  });
+
+  it("has at most 1,000 documents in a request that is numbered, whatever --batch-docs says", async () => {
+    const zip = await snapshot("cap.zip", { notes: Array.from({ length: 1500 }, () => ({ org: "a", title: "x" })), users: Array.from({ length: 600 }, () => ({ org: "a" })) });
+    [route, text] = [byOrg, "a"];
+    const e = environment();
+    await e.run(zip, { batchDocs: 5000 });
+    expect(e.calls.filter((c) => c.path === "write").map((c) => c.tables.map((t) => [t.table, t.docs.length]))).toEqual(modern ? [[["notes", 1000]], [["notes", 500], ["users", 500]], [["users", 100]]] : [[["notes", 1500]], [["users", 600]]]);
+  });
+
+  it("names a document that the shard refuses, also when its answer comes only to the run after", async () => {
+    const zip = await snapshot("refused.zip", { notes: [{ org: "a", title: "x" }] });
+    [route, text] = [byOrg, "a"];
+    const refused = { table: "notes", written: 0, invalid: [{ index: 0, id: "the id", message: "not this one" }] };
+    const answer = (c: Call) => (c.path === "write" || c.path === "ask" ? Response.json({ ok: true, value: modern ? { state: "applied", tables: [refused] } : refused }) : undefined);
+    const told = { tables: { notes: { imported: 0, invalid: 1 } }, invalid: [{ table: "notes", shard: "org:a", id: "the id", message: "not this one" }] };
+    expect(await environment(answer).run(zip)).toMatchObject(told);
+    let lost = true;
+    const e = environment((c) => (c.path === "write" && lost ? new Response("lost", { status: 502 }) : answer(c)));
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("lost");
+    lost = false;
+    e.calls.length = 0;
+    expect(await e.run(zip)).toMatchObject(told);
+    expect(e.calls.filter((c) => c.path === "write")).toHaveLength(modern ? 0 : 1);
+  });
+
+  it.runIf(modern)("a request without an answer is asked for once, and what the shard says counts: its documents are not sent again, and the next number follows", async () => {
+    const zip = await snapshot("asked.zip", { notes: [{ org: "a", title: "x" }, { org: "a", title: "y" }, { org: "b", title: "z" }], users: [{ org: "a" }] });
+    [route, text] = [byOrg, "a"];
+    let lost = true;
+    const e = environment((c) => (c.shard !== "org:a" ? undefined : c.path === "ask" ? did() : c.path === "write" && lost ? new Response("lost", { status: 502 }) : undefined));
+    await expect(e.run(zip, { batchDocs: 1, concurrency: 1 })).rejects.toThrow("lost");
+    lost = false;
+    e.calls.length = 0;
+    const r = await e.run(zip, { batchDocs: 1, concurrency: 1 });
+    const plan = e.calls[0]!.plan;
+    expect(e.calls.map((c) => [c.path, c.shard, c.number, c.tables?.map((t) => t.table)])).toEqual([
+      ["ask", "org:a", 1, undefined], ["write", "org:a", 2, ["notes"]], ["write", "org:b", 1, ["notes"]], ["write", "org:a", 3, ["users"]],
+      ["finish", "org:a", undefined, undefined], ["finish", "org:b", undefined, undefined],
+    ]);
+    expect(new Set(e.calls.slice(0, 4).map((c) => c.plan))).toEqual(new Set([plan]));
+    expect([r.tables.notes!.imported, r.tables.users!.imported]).toEqual([3, 1]);
+  });
+
+  it.runIf(modern)("a shard that had a later request than this folder knows of stops the run, and --fresh takes over: its plan replaces the others in each request, also one that is gone", async () => {
+    const zip = await snapshot("taken.zip", { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }] });
+    [route, text] = [byOrg, "a"];
+    let lost = true;
+    const e = environment((c) => (c.path === "ask" ? Response.json({ ok: true, value: { state: "late" } }) : c.path === "write" && lost ? new Response("lost", { status: 502 }) : undefined));
+    await expect(e.run(zip, { concurrency: 1 })).rejects.toThrow("lost");
+    const plans = [e.calls[0]!.plan!];
+    await expect(e.run(zip)).rejects.toThrow(/org:a has had a later request/);
+    await expect(e.run(zip, { fresh: true, concurrency: 1 })).rejects.toThrow("lost");
+    plans.push(e.calls.at(-1)!.plan!);
+    expect(e.calls.at(-1)!.replaces).toEqual(plans.slice(0, 1));
+    // One more: the first plan may still have a request on its way to a shard that the second one never wrote to.
+    await expect(e.run(zip, { fresh: true, concurrency: 1 })).rejects.toThrow("lost");
+    plans.push(e.calls.at(-1)!.plan!);
+    expect(e.calls.at(-1)!.replaces).toEqual(plans.slice(0, 2));
+    rmSync(join(files, readdirSync(files).find((f) => f.endsWith(`.plan-${plans[2]}`))!), { recursive: true });
+    lost = false;
+    e.calls.length = 0;
+    await e.run(zip, { fresh: true });
+    expect(e.calls.filter((c) => c.path !== "finish").map((c) => [c.path, c.shard, c.replaces])).toEqual([["write", "org:a", plans.slice(2)], ["write", "org:b", plans.slice(2)]]);
+    expect(plans).not.toContain(e.calls[0]!.plan);
   });
 
   it("a text with U+2028 in it is one line of the snapshot", async () => {

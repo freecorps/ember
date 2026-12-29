@@ -4,8 +4,8 @@
 import type { OutBody } from "./import-bodies.ts";
 import { sortCost, sortPart, type PlannedDoc, type PlanPart } from "./import-plan.ts";
 
-/** Documents of one table for one shard: the lines `from`..`from + docs.length` of the two in the plan's order. */
-export type LoadRequest = { shard: string; table: number; from: number; to: number; docs: string[]; bytes: number; bodies: OutBody[]; bodyBytes: number };
+/** Documents of one shard. Of each table: the lines `from`..`to` that the two have in the plan's order. */
+export type LoadRequest = { shard: string; tables: Array<{ table: number; from: number; to: number; docs: string[] }>; docs: number; bytes: number; bodies: OutBody[]; bodyBytes: number };
 
 const MB = 1024 * 1024;
 /** Of requests that wait, and of those under way. */
@@ -13,7 +13,7 @@ const QUEUE_BYTES = 128 * MB;
 const ACTIVE_BYTES = 256 * MB;
 /** Of parts that are open. */
 const PART_MEMORY = 384 * MB;
-/** Of requests of one shard that wait: two at least, however large. A small shard's one request a table all fit, so that its part's reader goes on to the next shard. */
+/** Of requests of one shard that wait: two at least, however large. A small shard's requests all fit, so that its part's reader goes on to the next shard. */
 const LANE_BYTES = 3 * MB;
 
 /**
@@ -140,8 +140,8 @@ class Share {
   }
 }
 
-/** How a plan's documents are cut into requests. */
-export type Cut = { docs: number; bytes: number; bodyBytes: number };
+/** How a plan's documents are cut into requests. `several`: one may have documents of several tables. */
+export type Cut = { docs: number; bytes: number; bodyBytes: number; several: boolean };
 
 /**
  * Every document of `parts` through `window`, but those that `done` says a run before this one sent: how many of the first lines of that
@@ -181,23 +181,30 @@ export async function loadParts(dir: string, parts: ReadonlyArray<readonly [n: n
   };
   const push = async (docs: AsyncIterable<PlannedDoc>) => {
     let r: LoadRequest | null = null;
+    let of: LoadRequest["tables"][number] | null = null;
+    let lines = 0;
     let [at, skip] = [0, 0];
     let [shard, table] = ["", -1];
     for await (const d of docs) {
       if (window.over) return;
       if (d.shard !== shard || d.table !== table) {
-        if (r) await window.push(r);
-        r = null;
+        if (r && (d.shard !== shard || !cut.several)) {
+          await window.push(r);
+          r = null;
+        }
+        of = null;
         [shard, table, at, skip] = [d.shard, d.table, 0, done(d.shard, d.table)];
       }
       const line = at++;
       if (line < skip) continue;
-      r ??= { shard, table, from: line, to: line, docs: [], bytes: 0, bodies: [], bodyBytes: 0 };
-      r.to = line + 1;
-      if (d.json) r.docs.push(d.json);
+      if (!r) [r, of, lines] = [{ shard, tables: [], docs: 0, bytes: 0, bodies: [], bodyBytes: 0 }, null, 0];
+      if (!of) r.tables.push((of = { table, from: line, to: line, docs: [] }));
+      of.to = line + 1;
+      lines++;
+      if (d.json) of.docs.push(d.json), r.docs++;
       r.bytes += d.json.length;
       for (const b of d.bodies) r.bodies.push(b), (r.bodyBytes += b.size);
-      if (r.docs.length >= cut.docs || r.bytes >= cut.bytes || r.bodyBytes >= cut.bodyBytes || r.to - r.from >= 10 * cut.docs) {
+      if (r.docs >= cut.docs || r.bytes >= cut.bytes || r.bodyBytes >= cut.bodyBytes || lines >= 10 * cut.docs) {
         await window.push(r);
         r = null;
       }

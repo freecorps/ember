@@ -121,7 +121,8 @@ it(`killed ${KILLS} times at random, it ends whole, and leaves what the app wrot
     // The app renames a project that an answered request brought.
     const dir = join(root, ".ember", "import");
     const plan = readdirSync(dir).find((f) => f.includes(".plan-"));
-    const answered = plan === undefined ? [] : readFileSync(join(dir, plan, "log.jsonl"), "utf8").split("\n").slice(0, -1).map((l) => JSON.parse(l) as { a?: string; t?: string }).filter((e) => e.a && e.t === "projects");
+    const log = plan === undefined ? [] : readFileSync(join(dir, plan, "log.jsonl"), "utf8").split("\n").slice(0, -1).map((l) => JSON.parse(l) as { s?: string; n: number; d: Array<[string, number, number]>; a?: string; r?: unknown });
+    const answered = log.filter((e) => e.r && log.some((q) => q.s === e.a && q.n === e.n && q.d.some(([t]) => t === "projects")));
     const done = projects.filter((p) => !renamed.has(p._id) && answered.some((e) => e.a === `org:${p.org}`));
     const one = done[Math.floor(rnd() * done.length)];
     if (!one) continue;

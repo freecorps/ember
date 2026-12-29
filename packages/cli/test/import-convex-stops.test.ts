@@ -3,7 +3,7 @@
 // to its record, so a stop anywhere else is one at the next request, or one with the end of the record cut off.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeConvexId, seededRandom } from "@freecorps/ember-server";
 import { loadProject, type Project } from "../src/config.ts";
 import { importConvex, type ConvexImportOptions, type ConvexImportReport, type ImportTarget } from "../src/import-convex.ts";
@@ -71,11 +71,16 @@ const tasks = Array.from({ length: 7 }, (_, i) => doc("tasks", i, { projectId: p
 const teams = Array.from({ length: 3 }, (_, i) => doc("teams", i, { org: ORGS[i]!, name: `m${i}` }));
 const ALL: Record<string, Doc[]> = { plans, projects, tasks, teams };
 
+type Sent = { shard: string; table: string; docs: Doc[]; deletes?: string[]; tables: Array<{ table: string; docs: Doc[] }>; plan: string; number: number; close?: boolean };
+/** The runtime has `import/load`. */
+let modern = true;
 /** An environment. The request `stopAt` is the last one: not done, or done and its answer lost. */
 class World {
   rows = new Map<string, Map<string, Doc>>();
   unfinished = new Set<string>();
   requests: string[] = [];
+  /** `${shard} ${plan}` → its last request (`import/load`). */
+  private readonly loads = new Map<string, { number: number; answer: object }>();
   stopAt: { n: number; done: boolean } | null = null;
   /** Run once, before the next answer. */
   during: (() => Promise<void>) | null = null;
@@ -100,25 +105,36 @@ class World {
     adminToken: "t",
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input)).pathname.split("/").at(-1)!;
-      const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table: string; docs: Doc[]; deletes?: string[] };
+      const b = (init?.body ? JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array)) : {}) as Sent;
       if (b.deletes) throw new Error("a delete");
-      const n = this.requests.push(path);
+      const n = this.requests.push(b.close ? "close" : path);
       const { during } = this;
       this.during = null;
       await during?.();
       const stops = this.stopAt?.n === n;
       const value = stops && !this.stopAt!.done ? null : this.answer(path, b);
-      return stops ? new Response("stopped", { status: 400 }) : Response.json({ ok: true, value });
+      return stops ? new Response("stopped", { status: 400 }) : Response.json(path === "capabilities" ? value : { ok: true, value });
     }) as typeof fetch,
   };
-  private answer(path: string, b: { shard: string; table: string; docs: Doc[]; deletes?: string[] }): object {
+  private answer(path: string, b: Sent): object {
+    if (path === "capabilities") return { features: modern ? ["import/load"] : [] };
+    if (modern ? path === "begin" || path === "batch" : path === "load") throw new Error(`${path}, of this runtime`);
     if (path === "begin") return { converted: [] };
     if (path === "finish") return this.unfinished.delete(b.shard), {};
-    if (b.table === "plans" && b.shard !== "global:main") throw new Error("a copy");
-    let here = this.rows.get(b.shard);
-    if (!here) this.rows.set(b.shard, (here = new Map()));
+    if (path === "batch") return this.write(b.shard, b);
+    const k = `${b.shard} ${b.plan}`;
+    const last = this.loads.get(k);
+    if (last && last.number >= b.number) return last.number > b.number ? { state: "late" } : last.answer;
+    const answer = b.close ? { state: "closed" } : { state: "applied", tables: b.tables.map((t) => ({ table: t.table, ...this.write(b.shard, t) })) };
+    this.loads.set(k, { number: b.number, answer });
+    return answer;
+  }
+  private write(shard: string, b: { table: string; docs: Doc[] }): { written: number; invalid: [] } {
+    if (b.table === "plans" && shard !== "global:main") throw new Error("a copy");
+    let here = this.rows.get(shard);
+    if (!here) this.rows.set(shard, (here = new Map()));
     for (const d of b.docs) here.set(d._id, d);
-    this.unfinished.add(b.shard);
+    this.unfinished.add(shard);
     return { written: b.docs.length, invalid: [] };
   }
   run(o: Partial<ConvexImportOptions> = {}): Promise<ConvexImportReport> {
@@ -179,8 +195,10 @@ const RUNS: Record<string, { before: (w: World) => Promise<unknown>; route: Rout
   "--fresh with another route after an import": { before: async (w) => (configure(), await w.run()), route: V2, fresh: true },
 };
 
-describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
-  const r = RUNS[name]!;
+describe.each(Object.keys(RUNS).flatMap((name) => [[name, "import/load"], [name, "an older runtime"]]))("stopped at each request: %s (%s)", (name, runtime) => {
+  const r = RUNS[name!]!;
+  beforeEach(() => void (modern = runtime === "import/load"));
+  afterEach(() => void (modern = true));
   /** Every stop of the run: with the request done, and not. */
   async function each(next: (w: World, at: string) => Promise<void>): Promise<void> {
     const start = new World();
@@ -190,7 +208,7 @@ describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
     const whole = prepared.as();
     await whole.run({ fresh: !!r.fresh });
     const kinds = [...whole.requests];
-    expect(new Set(kinds)).toEqual(new Set(["begin", "batch", "finish"]));
+    expect(new Set(kinds)).toEqual(new Set(["capabilities", ...(modern ? ["load"] : ["begin", "batch"]), "finish"]));
     for (let n = 1; n <= kinds.length; n++) {
       for (const done of [false, true]) {
         configure(r.route);
@@ -220,14 +238,16 @@ describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
       configure({ to: "v3-" });
       const before = w.state();
       const e = await w.run().then(() => null, (x: Error) => x);
-      // (Stopped when only the plans were sent, which have one shard whatever the route says.)
-      if (!e) return void early++;
+      // (Stopped when nothing was sent, or only the plans, which have one shard whatever the route says.)
+      if (!e) return expect(Object.keys(before).filter((id) => !plans.some((d) => d._id === id)), at).toEqual([]), void early++;
       expect(e.message, at).toMatch(/has changed since this import began: \d+ document\(s\) .* have another shard now .*Nothing was sent/);
-      expect(w.requests, at).toEqual([]);
+      // (But a request whose answer was lost is asked about.)
+      expect(w.requests.filter((x) => x !== "capabilities" && x !== "close"), at).toEqual([]);
       expect(w.state(), at).toEqual(before);
       named(w, await w.run({ fresh: true }), at);
     });
-    expect(early).toBe(r.fresh ? 0 : 2);
+    // (At the question for the features, and for an older runtime also at the first `begin` after the plans.)
+    expect(early).toBe(r.fresh ? 0 : modern ? 2 : 4);
   }, 60_000);
 
   it("--fresh with a third route, after one that was stopped too, names the copies of both", async () => {
