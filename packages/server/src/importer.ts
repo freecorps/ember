@@ -24,6 +24,7 @@ import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./
 import { classicTables, toClassic } from "./migrate.ts";
 import { countable, jsonChunks, RECOUNT_MAX_ROWS, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
+import { misplaced } from "./shard-key.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import { OLD_BODY, STORAGE_ID_RE } from "./storage-ids.ts";
@@ -135,12 +136,14 @@ export const storageDigestDoc = (r: { id: string; sha256: string | null; size: n
  *
  * `acceptId`: the shard's, for the ids inside a document: its map may lack the number of a table it never had a row of (foreignIds.ts). The
  * check of a whole snapshot has every number, and gives none. The document's own `_id` always needs its table.
+ *
+ * `shard`: where it is to be written. A `.shard()` table's document has that shard's key (`misplaced`).
  */
 export function checkImportDoc(
   table: string,
-  t: Pick<TableManifest, "document" | "variants" | "e2ee">,
+  t: Pick<TableManifest, "document" | "variants" | "e2ee" | "shard">,
   raw: unknown,
-  o: { tableOfId: (id: string) => string | undefined; acceptId?: (id: string) => boolean; documentSize: number },
+  o: { tableOfId: (id: string) => string | undefined; acceptId?: (id: string) => boolean; documentSize: number; shard?: string | null | undefined },
 ): Doc | string {
   const { document: shape, e2ee } = t;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected a document object";
@@ -168,6 +171,8 @@ export function checkImportDoc(
     const r = validate(writeShapeOf(t), rest, ids);
     if (!r.ok) return `${r.path}: ${r.message}`;
   }
+  const place = misplaced(table, t, rest, o.shard);
+  if (place) return place.message;
   const blobs = blobPlanOf(shape);
   const odd = blobs && blobIds(blobs, rest).find((x) => !STORAGE_ID_RE.test(x));
   if (odd !== undefined) return `${JSON.stringify(odd)} is not the id of a v.blob() body`;
@@ -287,8 +292,9 @@ export class Importer {
     const keys = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
     const invalid: ImportInvalid[] = [];
     const good: Doc[] = [];
+    const checks = { tableOfId: this.d.tableOfId, acceptId: this.d.acceptId, documentSize: this.d.documentSize, shard: this.d.shardName() };
     docs.forEach((raw, index) => {
-      const r = checkImportDoc(table, t, raw, this.d);
+      const r = checkImportDoc(table, t, raw, checks);
       if (typeof r === "string") {
         const id = raw && typeof raw === "object" && typeof (raw as { _id?: unknown })._id === "string" ? ((raw as { _id: string })._id) : null;
         invalid.push({ index, id, message: r });

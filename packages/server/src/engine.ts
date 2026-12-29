@@ -88,6 +88,7 @@ import {
 } from "./scheduled.ts";
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
+import { checkPlace } from "./shard-key.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 import { mintToken, tokenKeys, type MintedToken, type TokenKeys, type TokenMintOptions } from "./tokens.ts";
@@ -1717,8 +1718,11 @@ class EngineImpl implements Engine {
       for (const k in fields) if (typeof fields[k] === "object") fields[k] = handOver(fields[k]);
       return fields;
     };
-    /** Checks a document about to be written; returns its encoded size (`bytesWritten` counts it when it is written). */
-    const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>): number => {
+    /**
+     * Checks a document about to be written (`before`: the stored one it replaces); returns its encoded size (`bytesWritten`
+     * counts it when it is written).
+     */
+    const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>, before?: Doc): number => {
       if (t.e2ee) {
         // `.e2ee()` (e2ee.ts): no covered field beside `_e2ee`, the envelope's structure, then the schema. Always run,
         // whatever `schemaValidation` says (invariant §2.2.1).
@@ -1732,6 +1736,8 @@ class EngineImpl implements Engine {
           throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}${note}`, { path: r.path });
         }
       }
+      // After the schema: the field is there, and of the key's type.
+      if (t.manifest.shard) checkPlace(t.name, t.manifest, fields, this.shardName(), before);
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {
         throw new EmberError("DocumentTooLarge", `Document for ${t.name} is ${size} bytes (limit ${tx.limits.documentSize})`);
@@ -1927,7 +1933,7 @@ class EngineImpl implements Engine {
       }
       // (A body is not copied by `handOver`: only its reference stays in the document.)
       if (plan) Object.assign(fields, ownFields(preparedBlobs(cur.t, bodies, isEncryptedDoc(fields))));
-      const size = checkDoc(cur.t, fields);
+      const size = checkDoc(cur.t, fields, before);
       if (cur.t.e2ee) checkBodies(cur.t.e2ee, before._id, before, patch, fields, tx.blobs.read);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
@@ -1976,7 +1982,7 @@ class EngineImpl implements Engine {
       const given = Object.fromEntries(Object.entries(all).filter(([, x]) => x !== undefined));
       const written = preparedBlobs(cur.t, given, isEncryptedDoc(given));
       const fields = ownFields(kept ? { ...written, ...kept } : written);
-      const size = checkDoc(cur.t, fields);
+      const size = checkDoc(cur.t, fields, cur.doc);
       if (cur.t.e2ee) checkBodies(cur.t.e2ee, cur.doc._id, cur.doc, all, fields, tx.blobs.read);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));

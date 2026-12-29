@@ -224,10 +224,17 @@ async function bodyOf(admin: AdminClient, shard: string, id: string, size: numbe
   return bytes;
 }
 
-type ImportEmberState = { version: 1; zip: { path: string; size: number; mtimeMs: number }; url: string; done: Record<string, number>; finished: string[] };
+/** `invalid`: per shard, the documents that its runs so far left out. (Absent in the file of an earlier version.) */
+type ImportEmberState = { version: 1; zip: { path: string; size: number; mtimeMs: number }; url: string; done: Record<string, number>; finished: string[]; invalid?: Record<string, number> };
 
 export interface EmberImportReport {
   shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true; /** Rows of `.replicated()` tables that the export has, or had, in this shard's copy and not at their source: not imported. */ unsourced?: Record<string, Unsourced> }>;
+}
+
+/** The documents that the shards refused, in words; null: none. */
+export function invalidLack(shards: ReadonlyArray<{ name: string; invalid: number }>): string | null {
+  const all = shards.filter((s) => s.invalid).map((s) => `${s.invalid} in ${s.name}`);
+  return all.length ? `documents that the schema or the table's .shard() does not allow are left out (${all.slice(0, 10).join(", ")}${all.length > 10 ? ", ..." : ""}; named in the run that sent them)` : null;
 }
 
 /** `ember import ember <zip>`: every shard of an `ember export`, resumable per (shard, table). */
@@ -269,7 +276,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
     const alone = withoutSource(manifest);
     if (alone) log(alone);
     for (const s of manifest.shards) {
-      const r = { name: s.name, documents: 0, invalid: 0, files: 0, blobs: 0, skippedTables: [] } as EmberImportReport["shards"][number];
+      const r = { name: s.name, documents: 0, invalid: state.invalid?.[s.name] ?? 0, files: 0, blobs: 0, skippedTables: [] } as EmberImportReport["shards"][number];
       report.shards.push(r);
       const tables = Object.keys(s.tables).filter((t) => {
         if (local.tables[t] && !t.includes("$") && !isCopy(local, t, s.name)) return true;
@@ -329,9 +336,13 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
         const send = async () => {
           if (!batch.length) return;
           const body = `{"shard":${JSON.stringify(s.name)},"table":${JSON.stringify(t)},${o.strict ? '"strict":true,' : ""}"docs":[${batch.join(",")}]}`;
-          const res = await admin.call<{ written: number; invalid: unknown[] }>("POST", "/api/_ember/import/batch", new TextEncoder().encode(body), { "content-type": "application/json" });
+          const res = await admin.call<{ written: number; invalid: Array<{ id: string | null; message: string }> }>("POST", "/api/_ember/import/batch", new TextEncoder().encode(body), { "content-type": "application/json" });
           r.documents += res.written;
-          r.invalid += res.invalid.length;
+          if (res.invalid.length) {
+            for (const x of res.invalid) log(`warning: ${s.name}: ${t} ${x.id ?? "?"} not imported: ${x.message}`);
+            r.invalid += res.invalid.length;
+            (state.invalid ??= {})[s.name] = r.invalid;
+          }
           batch = [];
           bytes = 0;
           state.done[key] = line;
@@ -381,7 +392,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
         delete state.done[`${s.name}\u0000_blobs`];
       } else state.finished.push(s.name);
       save();
-      log(`${s.name}: ${r.documents} documents, ${r.files} files${r.blobs ? `, ${r.blobs} v.blob() bodies` : ""}`);
+      log(`${s.name}: ${r.documents} documents, ${r.invalid ? `${r.invalid} invalid, ` : ""}${r.files} files${r.blobs ? `, ${r.blobs} v.blob() bodies` : ""}`);
     }
     return report;
   } finally {

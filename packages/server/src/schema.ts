@@ -168,7 +168,10 @@ export class TableDefinition<
     return this;
   }
 
-  /** Places the table in shards of type `shard`, keyed by `field`. */
+  /**
+   * Places the table in shards of type `shard`, keyed by `field`: a row is only ever written in the shard `<shard>:<its
+   * field>`, and a write anywhere else, `global:main` included, is `WrongShard` (docs/design/shard-key.md).
+   */
   shard(shard: string, field: FieldPathsOf<V> & string): TableDefinition<V, Indexes, Ext> {
     this.shardRef = { name: shard, field };
     return this;

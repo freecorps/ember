@@ -172,6 +172,23 @@ describe("the exit code of an import that lacks files", () => {
   const lacks = (level: string) => [expect.stringMatching(new RegExp(`^${level}: the import is not whole: .* 1 shard\\(s\\) .*${SHARD}.*${level === "error" ? "--allow-missing" : "above\\)$"}`))];
   beforeEach(() => rmSync(join(root, ".ember", "import"), { recursive: true, force: true }));
 
+  it("import ember: names the documents that the shard refuses, and exits 1 in every run", async () => {
+    const zip = join(root, "refused.zip");
+    const w = new ZipWriter(zip);
+    const bad = makeConvexId(NOTES, rnd);
+    await w.add("ember-export.json", JSON.stringify({ format: "ember-export", version: 1, project: "missing", createdAt: 1, shards: [{ name: SHARD, foreignIds, classicTables: ["notes"], tables: { notes: 2 }, files: 0 }] }));
+    await w.add(`shards/${Buffer.from(SHARD).toString("base64url")}/notes/documents.jsonl`, `${encodeJson({ _id: makeConvexId(NOTES, rnd), _creationTime: 1, org: "acme" })}\n${encodeJson({ _id: bad, _creationTime: 2, org: 5 })}\n`);
+    await w.close();
+    const s = shard();
+    const out = (level: string) => lines.filter((l) => l.startsWith(`${level}: documents that the schema`) && l.includes(`1 in ${SHARD}`)).length;
+    expect((await ember(s, ["ember", zip]))[0]).toBe(1);
+    expect([s.notes(), warnings(), out("error")]).toEqual([1, [expect.stringContaining(`${SHARD}: notes ${bad} not imported: `)], 1]);
+    // The shard is finished and nothing is sent again: the document is as absent as before.
+    expect([(await ember(s, ["ember", zip]))[0], out("error")]).toEqual([1, 1]);
+    expect([(await ember(s, ["ember", zip, "--allow-missing"]))[0], out("warning")]).toEqual([0, 1]);
+    expect(s.statuses.filter((x) => x === "batch 200")).toHaveLength(1);
+  });
+
   it.each(["ember", "convex"])("import %s: 1 with the documents written, 0 with --allow-missing, and a whole ZIP then sends the file", async (from) => {
     const zip = from === "ember" ? zips : { bare: join(root, "convex-bare.zip"), whole: join(root, "convex-whole.zip") };
     if (from === "convex") {

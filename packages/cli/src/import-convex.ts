@@ -811,7 +811,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         }
         if (o.dryRun) {
           // The shard's own check (`checkImportDoc`): what it would refuse is reported as invalid here.
-          const c = checkImportDoc(table, tm, taken.doc, { tableOfId, documentSize });
+          const c = checkImportDoc(table, tm, taken.doc, { tableOfId, documentSize, shard: r.shard });
           if (typeof c === "string") {
             tr.invalid++;
             recordInvalid(table, r.shard, typeof r.doc._id === "string" ? r.doc._id : null, c);
@@ -1208,7 +1208,7 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
         if (!r.shard) continue;
         // What the shard refused is not expected there (the import reported it as invalid).
         const taken = takeBodies(manifest, table, r.doc);
-        const doc = typeof taken === "string" ? taken : checkImportDoc(table, tm, taken.doc, { tableOfId, documentSize });
+        const doc = typeof taken === "string" ? taken : checkImportDoc(table, tm, taken.doc, { tableOfId, documentSize, shard: r.shard });
         if (typeof doc === "string") continue;
         shards.add(r.shard);
         for (const id of collectFiles(filesShape, r.doc)) {

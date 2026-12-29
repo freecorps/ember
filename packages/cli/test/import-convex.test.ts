@@ -258,6 +258,25 @@ export default defineSchema({ tables: { t: defineTable(v.union(count, text)), sa
     expect(sent.join()).toContain('"x":{"$int64":"7421"}');
   }, 60_000);
 
+  it("a dry run reports a row that `route` sends to another shard than its .shard() field names (#214)", async () => {
+    const dir = join(root, "stray");
+    mkdirSync(join(dir, "ember"), { recursive: true });
+    writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "stray", compatibilityDate: "2026-10-01", environments: { prod: {} } }));
+    writeFileSync(join(dir, "ember", "schema.ts"), `import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
+export default defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: defineTable({ org: v.string(), to: v.string() }).shard("org", "org") } });
+`);
+    writeFileSync(join(dir, "ember", "import.config.ts"), `import { defineImport } from "@freecorps/ember-server";\nexport default defineImport({ route: (table, doc) => "org:" + doc.to });\n`);
+    const p = join(root, "stray.zip");
+    const w = new ZipWriter(p);
+    const rows = ["acme", "globex"].map((to) => ({ _id: makeConvexId(10001, rnd), _creationTime: 1690000000000, org: "acme", to }));
+    await w.add("_tables/documents.jsonl", `${JSON.stringify({ name: "notes", id: 10001 })}\n`);
+    await w.add("notes/documents.jsonl", rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
+    await w.close();
+    const r = await importConvex({ project: loadProject(dir), zip: p, dryRun: true, log });
+    expect(r.tables.notes).toMatchObject({ read: 2, imported: 1, invalid: 1 });
+    expect(r.invalid).toEqual([{ table: "notes", id: rows[1]!._id, shard: "org:globex", message: 'notes.org is "acme", which belongs in org:acme, not in org:globex' }]);
+  }, 60_000);
+
   it("reads a ZIP written by another tool (stored and deflated entries)", async () => {
     const p = join(root, "py.zip");
     const { execFileSync } = await import("node:child_process");
