@@ -268,6 +268,24 @@ test("readShardRows: what it runs sees what a mutation sees, and asks for no fil
   expect(files.fetches).toEqual([]);
 });
 
+test("readShardRows: a nested query in it has its own answer, and the others theirs", () => {
+  const { t, files, old } = history(2, 1);
+  files.run((db) => old.map((id) => db.get(id as never)));
+  const shard = (ctx: any) => readShardRows(ctx, () => ctx.runQuery("a:list"));
+  const functions = {
+    "a:list": queryGeneric({ handler: (ctx: QueryCtx) => newest(9)(ctx.db).page.length }),
+    "a:shard": queryGeneric({ handler: shard }),
+    "a:all": queryGeneric({ handler: (ctx: any) => ctx.runQuery("a:list") }),
+    "a:both": queryGeneric({ handler: (ctx: any) => [shard(ctx), ctx.runQuery("a:list"), shard(ctx)] }),
+  };
+  const named = at(shop as never, { driver: t.driver, functions, allowStringRefs: true });
+  const run = (...fns: string[]) => {
+    const nested = new NestedQueryMemo();
+    return fns.map((fn) => named.engine.runQuery(fn, {}, undefined, { cold: { file: (f) => files.memory.get(f.id) }, nested }).value);
+  };
+  expect([run("a:shard", "a:all"), run("a:all", "a:shard"), run("a:both")]).toEqual([[3, 5], [5, 3], [[3, 5, 3]]]);
+});
+
 test("files are asked for together only as far as the run may open them, and a query between two turns of a move sees what has left", () => {
   const { files } = history(6, 1, 0);
   COLD_READ.files = 3;

@@ -2530,6 +2530,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (sub) this.deliverError(sub, errInfo(e, "Unavailable"));
           if (!left) delete d.cold;
         }
+        // (Its error is told to it in the order of the patches: of what came before, it may have an older value.)
+        if (waiting.length && !left) this.lagged = this.version;
         if (!left) return void this.warmingCold.delete(key);
         // Who comes during the pause was told nothing yet, and R2 may work again.
         const woken = await new Promise<boolean>((next) => {

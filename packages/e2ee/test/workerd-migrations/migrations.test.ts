@@ -19,7 +19,7 @@ import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileR
 import { COLD_MOVER } from "../../../runtime/src/cold.ts";
 import { e2eeDeployGuard, throwE2eeRefusals, E2eeDowngradeError } from "../../../cli/src/deploy/preflight.ts";
 import { BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, shardStub, sql, status, transport } from "./world.ts";
-import { manifest, schema } from "./worker.ts";
+import { manifest, schema, trigger } from "./worker.ts";
 
 const mover = { ...COLD_MOVER };
 beforeEach(() => void (COLD_MOVER.on = false));
@@ -245,6 +245,22 @@ describe("a table with .retain()", () => {
     });
     expect(batches[0]).toEqual([here]);
     expect(st).toMatchObject({ state: "done", changed: 0, conflicts: 0 });
+  });
+
+  it("a document whose trigger asks for an archived one is refused, and the job does not end as if it were sealed", async () => {
+    await setup();
+    const old = await run("refs:insert", { doc: { title: "archived" } });
+    await leave();
+    await run("notes:insertMany", { docs: [{ n: 1000, title: "clear title", body: "clear body" }] });
+    trigger.reads = old;
+    try {
+      await run("mig:start", { table: "notes", direction: "encrypt" });
+      await poll(async () => (await status("encrypt")).state !== "running");
+    } finally {
+      delete trigger.reads;
+    }
+    expect(await status("encrypt")).toMatchObject({ state: "failed", lastError: expect.stringContaining("ArchivedDocument") });
+    await sql(`DELETE FROM "notes"`);
   });
 });
 

@@ -5,7 +5,7 @@
  * (`required`) the deploy guard plans a downgrade of.
  */
 import { createEmberWorker } from "@freecorps/ember-runtime";
-import { anyComponents, defineApp, defineSchema, defineShard, defineTable, e2eeClientManifest, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defineTriggers, e2eeClientManifest, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
 import { Workpool, workpool } from "@freecorps/ember-workpool";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
 import { E2eeMigrations } from "../../src/migrations.ts";
@@ -64,4 +64,8 @@ export const functions = {
 /** (An app that keeps its files: what the migrations replace goes all the same.) */
 export const app = defineApp({ storage: { unreferenced: "keep", fileIds: "unique" } }).use(e2eeComponent).use(workpool, { name: "pool" });
 
-export default createEmberWorker({ schema, functions, app });
+/** `reads`: a document that the app's trigger of `notes` asks for at each update. */
+export const trigger: { reads?: string | undefined } = {};
+const triggers = defineTriggers({ notes: (ctx: any, change: any) => void (trigger.reads !== undefined && change.oldDoc && ctx.db.get(trigger.reads)) } as never);
+
+export default createEmberWorker({ schema, functions, app, triggers });

@@ -1481,7 +1481,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, cold: undefined as ColdRun | undefined, unwatched: false, writesRetained: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, cold: undefined as ColdRun | undefined, unwatched: false, writesRetained: false, shardOnly: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1713,12 +1713,12 @@ class EngineImpl implements Engine {
       ),
       /** `readShardRows` (retain.ts). */
       [READ_SHARD]<T>(f: () => T): T {
-        const was = tx.cold;
-        tx.cold = undefined;
+        const { cold, shardOnly } = tx;
+        [tx.cold, tx.shardOnly] = [undefined, true];
         try {
           return syncValue(f()) as T;
         } finally {
-          tx.cold = was;
+          [tx.cold, tx.shardOnly] = [cold, shardOnly];
         }
       },
     };
@@ -2713,7 +2713,8 @@ class EngineImpl implements Engine {
       const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
       return nestedCall(() => {
-        if (memo) return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
+        // (In `readShardRows` it may see less than the runs that the memo is of.)
+        if (memo && !st.tx.shardOnly) return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
         const value = this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 });
         return handOver(value, st.track?.read); // (after the run, which may be what read it)
       });

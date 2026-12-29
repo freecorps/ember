@@ -392,6 +392,36 @@ describe("over a socket", () => {
     c.close();
   });
 
+  it("nor is who comes back told that nothing changed, after it was given up to fetch its rows", async () => {
+    Object.assign(COLD_FILES, { pauseMs: 1, rounds: 1, roundMs: 1 });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { shard, ids, rename } = await shop({ a: 40, b: 1 });
+    const open = async () => {
+      const c = await connect(shard);
+      c.send({ t: "hello", protocol: 1, clientId: "c1", features: ["ident"], token: "good:ada" });
+      return { c, epoch: (await c.waitFor<any>(is("ready"))).epoch };
+    };
+    const { c, epoch } = await open();
+    sub(c, 1, "page", { n: 9 });
+    const { ik } = await c.waitFor<any>(is("snap"));
+    sub(c, 2, "order", { id: ids.b });
+    await snap(c, 2);
+    let works = false;
+    await evicted(shardStub(shard));
+    await bucket(shard, async (k) => (works ? real.get(k) : null));
+    await rename("b", "B");
+    const { version } = await c.waitFor<any>(is("patch", (m) => m.changes.length > 0));
+    // (Its line died before the error came, and the shard does not know it yet.)
+    await c.waitFor(is("err"));
+    works = true;
+    expect((await call("query", shard, "page", { n: 9 })).page).toEqual(["B", "a"]);
+    const { c: again } = await open();
+    again.send({ t: "sub", qid: 1, fn: "t:page", args: { n: 9 }, resume: { version, epoch, ik } });
+    expect((await again.waitFor<any>(is("snap"))).value?.page).toEqual(["B", "a"]);
+    c.close();
+    again.close();
+  });
+
   it("who comes while R2 is given a pause does not wait for its end, nor takes a round from who waits", async () => {
     Object.assign(COLD_FILES, { pauseMs: 1, rounds: 2, roundMs: 60_000 });
     vi.spyOn(console, "error").mockImplementation(() => undefined);

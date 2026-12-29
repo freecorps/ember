@@ -1426,8 +1426,8 @@ export class E2eeMigrations {
         // longer accepts) is read again on the next pass.
         const code = (e as { code?: unknown }).code;
         if (code === "E2eeConflict") return "conflict";
-        // It left for the archive since the page was read.
-        if (code === "ArchivedDocument") return "gone";
+        // It left for the archive since the page was read. (Another one is what a trigger of the app asked for: this one is still in clear.)
+        if (code === "ArchivedDocument" && (e as { data?: { id?: unknown } }).data?.id === item.id) return "gone";
         refused ??= `document ${item.id}, ${typeof code === "string" ? code : "an error"}`;
         return "refused";
       }
