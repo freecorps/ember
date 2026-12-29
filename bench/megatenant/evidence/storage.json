@@ -1,0 +1,2248 @@
+{
+  "commit": "3e3bbe939a714216519f4296aae10182e559bad7",
+  "dirty": [],
+  "date": "2026-12-29T01:15:59.244Z",
+  "node": "v24.22.1",
+  "sqlite": "3.54.1",
+  "cpu": "Apple M3",
+  "options": {
+    "rows": 50000,
+    "runs": 5,
+    "seed": 251,
+    "formats": [
+      "compact3",
+      "compact2",
+      "classic"
+    ]
+  },
+  "summary": [
+    {
+      "format": "compact3",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 408.8,
+        "rowPerDoc": 1624.3,
+        "usedPerDoc": 3091.7,
+        "keyColumnsPerDoc": 1238.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.44,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          }
+        ]
+      },
+      "insertUs": {
+        "median": 38.9,
+        "min": 38.5,
+        "max": 40.3,
+        "n": 5
+      },
+      "p50": {
+        "get": {
+          "median": 6.6,
+          "min": 6.3,
+          "max": 7,
+          "n": 5
+        },
+        "unique": {
+          "median": 19,
+          "min": 18.9,
+          "max": 19.7,
+          "n": 5
+        },
+        "take": {
+          "median": 121.9,
+          "min": 120.7,
+          "max": 125.5,
+          "n": 5
+        },
+        "page": {
+          "median": 142,
+          "min": 140.3,
+          "max": 145,
+          "n": 5
+        },
+        "patch": {
+          "median": 35.7,
+          "min": 33.8,
+          "max": 36.1,
+          "n": 5
+        }
+      }
+    },
+    {
+      "format": "compact2",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 362.8,
+        "rowPerDoc": 1670.3,
+        "usedPerDoc": 3137.7,
+        "keyColumnsPerDoc": 1283.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.54,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 0,
+            "column": 45
+          }
+        ]
+      },
+      "insertUs": {
+        "median": 39.7,
+        "min": 38.8,
+        "max": 39.8,
+        "n": 5
+      },
+      "p50": {
+        "get": {
+          "median": 6.3,
+          "min": 6.2,
+          "max": 6.6,
+          "n": 5
+        },
+        "unique": {
+          "median": 18.8,
+          "min": 18.6,
+          "max": 19.1,
+          "n": 5
+        },
+        "take": {
+          "median": 121.2,
+          "min": 120.7,
+          "max": 121.9,
+          "n": 5
+        },
+        "page": {
+          "median": 141.6,
+          "min": 141,
+          "max": 143,
+          "n": 5
+        },
+        "patch": {
+          "median": 34.1,
+          "min": 33.5,
+          "max": 36.3,
+          "n": 5
+        }
+      }
+    },
+    {
+      "format": "classic",
+      "hash": "3e7214dd04300e22e4085fbfdfb8e1f3",
+      "size": {
+        "rows": 50000,
+        "bytes": 184016896,
+        "bytesPerDoc": 3680.3,
+        "tablePerDoc": 2053.1,
+        "tableUnusedPerDoc": 398.4,
+        "rowPerDoc": 1639.6,
+        "usedPerDoc": 3087.9,
+        "keyColumnsPerDoc": 1254.5,
+        "indexesPerDoc": 1627.3,
+        "indexToDocument": 7.48,
+        "docsIn10GB": 2717141,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 155.9,
+            "column": 124
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 144.8,
+            "column": 115
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 126.2,
+            "column": 102.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 118.9,
+            "column": 94.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 115.4,
+            "column": 92.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 109,
+            "column": 87
+          },
+          {
+            "name": "by_org_due",
+            "tree": 109.4,
+            "column": 86
+          },
+          {
+            "name": "by_org_number",
+            "tree": 109,
+            "column": 86
+          },
+          {
+            "name": "by_org_region",
+            "tree": 102.5,
+            "column": 83.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 102.5,
+            "column": 83.1
+          },
+          {
+            "name": "by_customer",
+            "tree": 103.1,
+            "column": 81
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.6,
+            "column": 80.4
+          },
+          {
+            "name": "by_org",
+            "tree": 98.5,
+            "column": 77
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 59,
+            "column": 43
+          },
+          {
+            "name": "sqlite_autoindex_entries_1",
+            "tree": 45.2,
+            "column": 0
+          },
+          {
+            "name": "by_external",
+            "tree": 25.4,
+            "column": 19.6
+          }
+        ]
+      },
+      "insertUs": {
+        "median": 104.5,
+        "min": 104.4,
+        "max": 106,
+        "n": 5
+      },
+      "p50": {
+        "get": {
+          "median": 7.2,
+          "min": 7.2,
+          "max": 7.7,
+          "n": 5
+        },
+        "unique": {
+          "median": 18.5,
+          "min": 18.4,
+          "max": 19.1,
+          "n": 5
+        },
+        "take": {
+          "median": 118.7,
+          "min": 117.6,
+          "max": 120,
+          "n": 5
+        },
+        "page": {
+          "median": 139.2,
+          "min": 137.7,
+          "max": 140.7,
+          "n": 5
+        },
+        "patch": {
+          "median": 36.8,
+          "min": 35,
+          "max": 38.9,
+          "n": 5
+        }
+      }
+    }
+  ],
+  "runs": [
+    {
+      "format": "compact3",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 408.8,
+        "rowPerDoc": 1624.3,
+        "usedPerDoc": 3091.7,
+        "keyColumnsPerDoc": 1238.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.44,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          }
+        ]
+      },
+      "insertUs": 39.9,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 7,
+          "p99": 13.9
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 19.7,
+          "p99": 27
+        },
+        "take": {
+          "n": 2000,
+          "p50": 125.5,
+          "p99": 151.4
+        },
+        "page": {
+          "n": 500,
+          "p50": 145,
+          "p99": 165.8
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 35.8,
+          "p99": 233.9
+        }
+      }
+    },
+    {
+      "format": "compact2",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 362.8,
+        "rowPerDoc": 1670.3,
+        "usedPerDoc": 3137.7,
+        "keyColumnsPerDoc": 1283.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.54,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 0,
+            "column": 45
+          }
+        ]
+      },
+      "insertUs": 39.8,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.6,
+          "p99": 10.7
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 19.1,
+          "p99": 22.5
+        },
+        "take": {
+          "n": 2000,
+          "p50": 121.9,
+          "p99": 145.8
+        },
+        "page": {
+          "n": 500,
+          "p50": 141,
+          "p99": 160.4
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 35.1,
+          "p99": 228.3
+        }
+      }
+    },
+    {
+      "format": "classic",
+      "hash": "3e7214dd04300e22e4085fbfdfb8e1f3",
+      "size": {
+        "rows": 50000,
+        "bytes": 184016896,
+        "bytesPerDoc": 3680.3,
+        "tablePerDoc": 2053.1,
+        "tableUnusedPerDoc": 398.4,
+        "rowPerDoc": 1639.6,
+        "usedPerDoc": 3087.9,
+        "keyColumnsPerDoc": 1254.5,
+        "indexesPerDoc": 1627.3,
+        "indexToDocument": 7.48,
+        "docsIn10GB": 2717141,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 155.9,
+            "column": 124
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 144.8,
+            "column": 115
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 126.2,
+            "column": 102.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 118.9,
+            "column": 94.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 115.4,
+            "column": 92.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 109,
+            "column": 87
+          },
+          {
+            "name": "by_org_due",
+            "tree": 109.4,
+            "column": 86
+          },
+          {
+            "name": "by_org_number",
+            "tree": 109,
+            "column": 86
+          },
+          {
+            "name": "by_org_region",
+            "tree": 102.5,
+            "column": 83.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 102.5,
+            "column": 83.1
+          },
+          {
+            "name": "by_customer",
+            "tree": 103.1,
+            "column": 81
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.6,
+            "column": 80.4
+          },
+          {
+            "name": "by_org",
+            "tree": 98.5,
+            "column": 77
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 59,
+            "column": 43
+          },
+          {
+            "name": "sqlite_autoindex_entries_1",
+            "tree": 45.2,
+            "column": 0
+          },
+          {
+            "name": "by_external",
+            "tree": 25.4,
+            "column": 19.6
+          }
+        ]
+      },
+      "insertUs": 104.7,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 7.5,
+          "p99": 15.5
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 19.1,
+          "p99": 28.1
+        },
+        "take": {
+          "n": 2000,
+          "p50": 120,
+          "p99": 140.9
+        },
+        "page": {
+          "n": 500,
+          "p50": 140.7,
+          "p99": 153.8
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 36.8,
+          "p99": 219.2
+        }
+      }
+    },
+    {
+      "format": "compact3",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 408.8,
+        "rowPerDoc": 1624.3,
+        "usedPerDoc": 3091.7,
+        "keyColumnsPerDoc": 1238.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.44,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          }
+        ]
+      },
+      "insertUs": 38.5,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.6,
+          "p99": 9.4
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 19,
+          "p99": 22.8
+        },
+        "take": {
+          "n": 2000,
+          "p50": 124,
+          "p99": 147.5
+        },
+        "page": {
+          "n": 500,
+          "p50": 142,
+          "p99": 159.1
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 35.7,
+          "p99": 229
+        }
+      }
+    },
+    {
+      "format": "compact2",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 362.8,
+        "rowPerDoc": 1670.3,
+        "usedPerDoc": 3137.7,
+        "keyColumnsPerDoc": 1283.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.54,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 0,
+            "column": 45
+          }
+        ]
+      },
+      "insertUs": 38.8,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.3,
+          "p99": 9.6
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.7,
+          "p99": 20.7
+        },
+        "take": {
+          "n": 2000,
+          "p50": 121.2,
+          "p99": 143.4
+        },
+        "page": {
+          "n": 500,
+          "p50": 143,
+          "p99": 183.4
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 36.3,
+          "p99": 240.3
+        }
+      }
+    },
+    {
+      "format": "classic",
+      "hash": "3e7214dd04300e22e4085fbfdfb8e1f3",
+      "size": {
+        "rows": 50000,
+        "bytes": 184016896,
+        "bytesPerDoc": 3680.3,
+        "tablePerDoc": 2053.1,
+        "tableUnusedPerDoc": 398.4,
+        "rowPerDoc": 1639.6,
+        "usedPerDoc": 3087.9,
+        "keyColumnsPerDoc": 1254.5,
+        "indexesPerDoc": 1627.3,
+        "indexToDocument": 7.48,
+        "docsIn10GB": 2717141,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 155.9,
+            "column": 124
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 144.8,
+            "column": 115
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 126.2,
+            "column": 102.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 118.9,
+            "column": 94.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 115.4,
+            "column": 92.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 109,
+            "column": 87
+          },
+          {
+            "name": "by_org_due",
+            "tree": 109.4,
+            "column": 86
+          },
+          {
+            "name": "by_org_number",
+            "tree": 109,
+            "column": 86
+          },
+          {
+            "name": "by_org_region",
+            "tree": 102.5,
+            "column": 83.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 102.5,
+            "column": 83.1
+          },
+          {
+            "name": "by_customer",
+            "tree": 103.1,
+            "column": 81
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.6,
+            "column": 80.4
+          },
+          {
+            "name": "by_org",
+            "tree": 98.5,
+            "column": 77
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 59,
+            "column": 43
+          },
+          {
+            "name": "sqlite_autoindex_entries_1",
+            "tree": 45.2,
+            "column": 0
+          },
+          {
+            "name": "by_external",
+            "tree": 25.4,
+            "column": 19.6
+          }
+        ]
+      },
+      "insertUs": 106,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 7.7,
+          "p99": 9.5
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.5,
+          "p99": 20.7
+        },
+        "take": {
+          "n": 2000,
+          "p50": 117.6,
+          "p99": 141.2
+        },
+        "page": {
+          "n": 500,
+          "p50": 137.7,
+          "p99": 147.8
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 38.9,
+          "p99": 224.7
+        }
+      }
+    },
+    {
+      "format": "compact3",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 408.8,
+        "rowPerDoc": 1624.3,
+        "usedPerDoc": 3091.7,
+        "keyColumnsPerDoc": 1238.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.44,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          }
+        ]
+      },
+      "insertUs": 38.6,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.5,
+          "p99": 9.2
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 19,
+          "p99": 22.1
+        },
+        "take": {
+          "n": 2000,
+          "p50": 121,
+          "p99": 141.9
+        },
+        "page": {
+          "n": 500,
+          "p50": 140.5,
+          "p99": 154.6
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 36.1,
+          "p99": 225.5
+        }
+      }
+    },
+    {
+      "format": "compact2",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 362.8,
+        "rowPerDoc": 1670.3,
+        "usedPerDoc": 3137.7,
+        "keyColumnsPerDoc": 1283.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.54,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 0,
+            "column": 45
+          }
+        ]
+      },
+      "insertUs": 39.7,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.2,
+          "p99": 7.5
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.6,
+          "p99": 20.3
+        },
+        "take": {
+          "n": 2000,
+          "p50": 121.2,
+          "p99": 145.3
+        },
+        "page": {
+          "n": 500,
+          "p50": 141.6,
+          "p99": 152.3
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 34.1,
+          "p99": 220.9
+        }
+      }
+    },
+    {
+      "format": "classic",
+      "hash": "3e7214dd04300e22e4085fbfdfb8e1f3",
+      "size": {
+        "rows": 50000,
+        "bytes": 184016896,
+        "bytesPerDoc": 3680.3,
+        "tablePerDoc": 2053.1,
+        "tableUnusedPerDoc": 398.4,
+        "rowPerDoc": 1639.6,
+        "usedPerDoc": 3087.9,
+        "keyColumnsPerDoc": 1254.5,
+        "indexesPerDoc": 1627.3,
+        "indexToDocument": 7.48,
+        "docsIn10GB": 2717141,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 155.9,
+            "column": 124
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 144.8,
+            "column": 115
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 126.2,
+            "column": 102.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 118.9,
+            "column": 94.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 115.4,
+            "column": 92.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 109,
+            "column": 87
+          },
+          {
+            "name": "by_org_due",
+            "tree": 109.4,
+            "column": 86
+          },
+          {
+            "name": "by_org_number",
+            "tree": 109,
+            "column": 86
+          },
+          {
+            "name": "by_org_region",
+            "tree": 102.5,
+            "column": 83.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 102.5,
+            "column": 83.1
+          },
+          {
+            "name": "by_customer",
+            "tree": 103.1,
+            "column": 81
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.6,
+            "column": 80.4
+          },
+          {
+            "name": "by_org",
+            "tree": 98.5,
+            "column": 77
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 59,
+            "column": 43
+          },
+          {
+            "name": "sqlite_autoindex_entries_1",
+            "tree": 45.2,
+            "column": 0
+          },
+          {
+            "name": "by_external",
+            "tree": 25.4,
+            "column": 19.6
+          }
+        ]
+      },
+      "insertUs": 104.5,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 7.2,
+          "p99": 8.3
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.4,
+          "p99": 21
+        },
+        "take": {
+          "n": 2000,
+          "p50": 118.7,
+          "p99": 140.4
+        },
+        "page": {
+          "n": 500,
+          "p50": 137.9,
+          "p99": 151.8
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 36.9,
+          "p99": 245.7
+        }
+      }
+    },
+    {
+      "format": "compact3",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 408.8,
+        "rowPerDoc": 1624.3,
+        "usedPerDoc": 3091.7,
+        "keyColumnsPerDoc": 1238.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.44,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          }
+        ]
+      },
+      "insertUs": 38.9,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.3,
+          "p99": 8.8
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 19.1,
+          "p99": 23
+        },
+        "take": {
+          "n": 2000,
+          "p50": 120.7,
+          "p99": 141.9
+        },
+        "page": {
+          "n": 500,
+          "p50": 140.3,
+          "p99": 146.2
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 34,
+          "p99": 219
+        }
+      }
+    },
+    {
+      "format": "compact2",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 362.8,
+        "rowPerDoc": 1670.3,
+        "usedPerDoc": 3137.7,
+        "keyColumnsPerDoc": 1283.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.54,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 0,
+            "column": 45
+          }
+        ]
+      },
+      "insertUs": 39.7,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.2,
+          "p99": 7.7
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.8,
+          "p99": 20
+        },
+        "take": {
+          "n": 2000,
+          "p50": 121.9,
+          "p99": 144.7
+        },
+        "page": {
+          "n": 500,
+          "p50": 141,
+          "p99": 150.5
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 33.5,
+          "p99": 223.2
+        }
+      }
+    },
+    {
+      "format": "classic",
+      "hash": "3e7214dd04300e22e4085fbfdfb8e1f3",
+      "size": {
+        "rows": 50000,
+        "bytes": 184016896,
+        "bytesPerDoc": 3680.3,
+        "tablePerDoc": 2053.1,
+        "tableUnusedPerDoc": 398.4,
+        "rowPerDoc": 1639.6,
+        "usedPerDoc": 3087.9,
+        "keyColumnsPerDoc": 1254.5,
+        "indexesPerDoc": 1627.3,
+        "indexToDocument": 7.48,
+        "docsIn10GB": 2717141,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 155.9,
+            "column": 124
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 144.8,
+            "column": 115
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 126.2,
+            "column": 102.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 118.9,
+            "column": 94.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 115.4,
+            "column": 92.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 109,
+            "column": 87
+          },
+          {
+            "name": "by_org_due",
+            "tree": 109.4,
+            "column": 86
+          },
+          {
+            "name": "by_org_number",
+            "tree": 109,
+            "column": 86
+          },
+          {
+            "name": "by_org_region",
+            "tree": 102.5,
+            "column": 83.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 102.5,
+            "column": 83.1
+          },
+          {
+            "name": "by_customer",
+            "tree": 103.1,
+            "column": 81
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.6,
+            "column": 80.4
+          },
+          {
+            "name": "by_org",
+            "tree": 98.5,
+            "column": 77
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 59,
+            "column": 43
+          },
+          {
+            "name": "sqlite_autoindex_entries_1",
+            "tree": 45.2,
+            "column": 0
+          },
+          {
+            "name": "by_external",
+            "tree": 25.4,
+            "column": 19.6
+          }
+        ]
+      },
+      "insertUs": 104.5,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 7.2,
+          "p99": 8.3
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.5,
+          "p99": 19.8
+        },
+        "take": {
+          "n": 2000,
+          "p50": 118.6,
+          "p99": 140.5
+        },
+        "page": {
+          "n": 500,
+          "p50": 139.2,
+          "p99": 148.9
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 35,
+          "p99": 219.3
+        }
+      }
+    },
+    {
+      "format": "compact3",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 408.8,
+        "rowPerDoc": 1624.3,
+        "usedPerDoc": 3091.7,
+        "keyColumnsPerDoc": 1238.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.44,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          }
+        ]
+      },
+      "insertUs": 40.3,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.6,
+          "p99": 8.5
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.9,
+          "p99": 20.9
+        },
+        "take": {
+          "n": 2000,
+          "p50": 121.9,
+          "p99": 145.4
+        },
+        "page": {
+          "n": 500,
+          "p50": 142,
+          "p99": 151
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 33.8,
+          "p99": 220.4
+        }
+      }
+    },
+    {
+      "format": "compact2",
+      "hash": "696e4ca6a5a2a48d3d91ce24809ffeba",
+      "size": {
+        "rows": 50000,
+        "bytes": 184623104,
+        "bytesPerDoc": 3692.5,
+        "tablePerDoc": 2056.1,
+        "tableUnusedPerDoc": 362.8,
+        "rowPerDoc": 1670.3,
+        "usedPerDoc": 3137.7,
+        "keyColumnsPerDoc": 1283.1,
+        "indexesPerDoc": 1636.4,
+        "indexToDocument": 7.54,
+        "docsIn10GB": 2708220,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 166.1,
+            "column": 126
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 153,
+            "column": 117
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 135.2,
+            "column": 104.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 127.4,
+            "column": 96.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 124.8,
+            "column": 94.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 118.2,
+            "column": 89
+          },
+          {
+            "name": "by_org_due",
+            "tree": 118.9,
+            "column": 88
+          },
+          {
+            "name": "by_org_number",
+            "tree": 117.3,
+            "column": 88
+          },
+          {
+            "name": "by_customer",
+            "tree": 114.2,
+            "column": 83
+          },
+          {
+            "name": "by_org_region",
+            "tree": 110.8,
+            "column": 85.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 110.9,
+            "column": 85.1
+          },
+          {
+            "name": "by_org",
+            "tree": 108,
+            "column": 79
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.7,
+            "column": 82.4
+          },
+          {
+            "name": "by_external",
+            "tree": 28.8,
+            "column": 20.2
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 0,
+            "column": 45
+          }
+        ]
+      },
+      "insertUs": 39.4,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 6.6,
+          "p99": 8.2
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.8,
+          "p99": 23.5
+        },
+        "take": {
+          "n": 2000,
+          "p50": 120.7,
+          "p99": 142.9
+        },
+        "page": {
+          "n": 500,
+          "p50": 141.6,
+          "p99": 153.5
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 33.6,
+          "p99": 228.6
+        }
+      }
+    },
+    {
+      "format": "classic",
+      "hash": "3e7214dd04300e22e4085fbfdfb8e1f3",
+      "size": {
+        "rows": 50000,
+        "bytes": 184016896,
+        "bytesPerDoc": 3680.3,
+        "tablePerDoc": 2053.1,
+        "tableUnusedPerDoc": 398.4,
+        "rowPerDoc": 1639.6,
+        "usedPerDoc": 3087.9,
+        "keyColumnsPerDoc": 1254.5,
+        "indexesPerDoc": 1627.3,
+        "indexToDocument": 7.48,
+        "docsIn10GB": 2717141,
+        "indexes": [
+          {
+            "name": "by_org_customer_issued",
+            "tree": 155.9,
+            "column": 124
+          },
+          {
+            "name": "by_org_customer",
+            "tree": 144.8,
+            "column": 115
+          },
+          {
+            "name": "by_org_seller",
+            "tree": 126.2,
+            "column": 102.5
+          },
+          {
+            "name": "by_org_payment_due",
+            "tree": 118.9,
+            "column": 94.3
+          },
+          {
+            "name": "by_org_status_issued",
+            "tree": 115.4,
+            "column": 92.1
+          },
+          {
+            "name": "by_org_archived_issued",
+            "tree": 109,
+            "column": 87
+          },
+          {
+            "name": "by_org_due",
+            "tree": 109.4,
+            "column": 86
+          },
+          {
+            "name": "by_org_number",
+            "tree": 109,
+            "column": 86
+          },
+          {
+            "name": "by_org_region",
+            "tree": 102.5,
+            "column": 83.5
+          },
+          {
+            "name": "by_org_status",
+            "tree": 102.5,
+            "column": 83.1
+          },
+          {
+            "name": "by_customer",
+            "tree": 103.1,
+            "column": 81
+          },
+          {
+            "name": "by_org_priority",
+            "tree": 102.6,
+            "column": 80.4
+          },
+          {
+            "name": "by_org",
+            "tree": 98.5,
+            "column": 77
+          },
+          {
+            "name": "by_creation_time",
+            "tree": 59,
+            "column": 43
+          },
+          {
+            "name": "sqlite_autoindex_entries_1",
+            "tree": 45.2,
+            "column": 0
+          },
+          {
+            "name": "by_external",
+            "tree": 25.4,
+            "column": 19.6
+          }
+        ]
+      },
+      "insertUs": 104.4,
+      "times": {
+        "get": {
+          "n": 2000,
+          "p50": 7.2,
+          "p99": 8.5
+        },
+        "unique": {
+          "n": 2000,
+          "p50": 18.5,
+          "p99": 20.2
+        },
+        "take": {
+          "n": 2000,
+          "p50": 119,
+          "p99": 145.5
+        },
+        "page": {
+          "n": 500,
+          "p50": 139.8,
+          "p99": 148.7
+        },
+        "patch": {
+          "n": 2000,
+          "p50": 35.9,
+          "p99": 227.8
+        }
+      }
+    }
+  ]
+}
