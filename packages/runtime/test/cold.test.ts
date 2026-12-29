@@ -16,7 +16,7 @@ const { crons: _c, triggers: _t, ...base } = config;
 const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
   tables: {
-    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()) }).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
+    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), scan: v.optional(v.file()) }).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
     lines: defineTable({ org: v.string(), order: v.id("orders"), text: v.string() }).shard("org", "org").within("orders", "order"),
   },
 });
@@ -38,6 +38,8 @@ const app: EmberConfig = {
           });
         }) as never,
       }),
+      correct: mutation({ args: { id: v.string(), status: v.string() }, handler: ((ctx: any, { id, status }: { id: string; status: string }) => void ctx.db.patch(id, { status })) as never }),
+      attach: mutation({ args: { id: v.string(), scan: v.string() }, handler: ((ctx: any, { id, scan }: { id: string; scan: string }) => void ctx.db.patch(id, { scan })) as never }),
       all: query({ args: {}, handler: ((ctx: any) => ["orders", "lines"].flatMap((t) => ctx.db.query(t).collect())) as never }),
     },
   },
@@ -63,7 +65,7 @@ const call = async (kind: "query" | "mutation", shard: string, fn: string, args:
 
 const seed = (shard: string, o: { days: number[]; lines: number }) => call("mutation", shard, "seed", { org: shard.slice(4), ...o });
 
-type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; commands: number; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[]; holdForImport(): void }; restoring: number | null; refused: { code: string; message: string } | null; commitCold(fn: () => unknown[]): void; armAlarm(): void };
+type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; commands: number; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[]; holdForImport(): void }; restoring: number | null; nextFilesAt: unknown; fileGenerateUpload(shard: string, o: object): Promise<unknown>; refused: { code: string; message: string } | null; commitCold(fn: () => unknown[]): void; armAlarm(): void };
 const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 const real = env.EMBER_FILES as unknown as ColdBucket & R2Bucket;
 const bucket = (shard: string, b: Partial<ColdBucket>) =>
@@ -508,8 +510,11 @@ describe("operators", () => {
     // (It is the next one to leave. The one of 20 days does in 13.)
     expect(Math.round(((await admin("GET", `cold?shard=${shard}`)).value.next - Date.now()) / DAY)).toBe(10);
     expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 15, wrong: [] });
-    // Again: there is nothing of it left there.
-    expect((await admin("POST", "cold/restore", { shard, id: line._id, holdMs: 0 })).value).toMatchObject({ documents: 0 });
+    // The file is to be written again without it, an hour after the last restore.
+    expect(await inside(shard, (i) => Math.round((Math.min(...i.cold.nextAt(Date.now())) - Date.now()) / 60_000))).toBe(60);
+    // Again: it is held for as long as is said now, and may be corrected until then.
+    expect((await admin("POST", "cold/restore", { shard, id: line._id, holdMs: 7 * DAY })).value).toEqual({ groups: 0, documents: 0, moved: 0, next: null, held: orders[1] });
+    for (const status of ["open", "closed"]) await call("mutation", shard, "correct", { id: orders[1], status });
     await moved(shard);
     expect((await filesOf(shard)).length).toBe(2);
     later(8);
@@ -538,6 +543,21 @@ describe("operators", () => {
     await moved(shard);
     await expect.poll(async () => (await real.head(old!.key)) === null, { timeout: 10_000 }).toBe(true);
     expect((await filesOf(shard)).some((f) => f.key === now!.key && f.state === "done")).toBe(true);
+  });
+
+  it("erase what named a stored file, which goes then as after a delete", async () => {
+    const shard = fresh();
+    const [order] = await seed(shard, { days: [10], lines: 0 });
+    const scan = await inside(shard, async (i) => ((await i.fileGenerateUpload(shard, {})) as { value: { storageId: string } }).value.storageId);
+    const count = () => inside(shard, (i, s) => [Number(s.storage.sql.exec("SELECT refcount FROM _files WHERE id = ?", scan).one().refcount), typeof i.nextFilesAt] as const);
+    await inside(shard, (_i, s) => void s.storage.sql.exec("UPDATE _files SET state = 'ready'"));
+    await call("mutation", shard, "attach", { id: order, scan });
+    later(40);
+    await moved(shard);
+    expect([await everything(shard), await count()]).toMatchObject([{ hot: 0, cold: 1 }, [1, "object"]]);
+    await admin("POST", "cold/erase", { shard, id: order });
+    // (When it is due.)
+    expect(await count()).toEqual([0, "number"]);
   });
 
   it("erase a time, or all there is, one file for a request, and the rows of the shard stay", async () => {
@@ -569,6 +589,10 @@ describe("operators", () => {
     const erase = () => admin("POST", "cold/erase", { shard, id: orders[0] });
     await bucket(shard, { put: async () => Promise.reject(new Error("R2 failed (test)")) });
     expect((await erase()).status).toBe(500);
+    // A restore begins while R2 writes the file.
+    await bucket(shard, { put: async (...a) => (await inside(shard, (i) => void (i.restoring = 1)), real.put(...a)) });
+    expect(await erase()).toMatchObject({ status: 503, error: { code: "Unavailable" } });
+    await inside(shard, (i) => void (i.restoring = null));
     let put = 0;
     await bucket(shard, { put: async (...a) => (await real.put(...a), put++, never()) });
     const lost = erase().catch(() => "died");
@@ -580,6 +604,14 @@ describe("operators", () => {
     await real.put(a!.key, await (await real.get(b!.key))!.arrayBuffer());
     expect(await erase()).toMatchObject({ status: 500, error: { message: expect.stringContaining("see ember cold verify") } });
     expect((await filesOf(shard)).slice(0, 2)).toEqual([a, b]);
+  });
+
+  it("hold a group that has not left yet", async () => {
+    const shard = fresh();
+    const [order] = await seed(shard, { days: [31], lines: 1 });
+    await expect(call("mutation", shard, "correct", { id: order, status: "open" })).rejects.toMatchObject({ code: "RetainedRowImmutable" });
+    expect((await admin("POST", "cold/restore", { shard, id: order, holdMs: DAY })).value).toMatchObject({ documents: 0, held: order });
+    await call("mutation", shard, "correct", { id: order, status: "open" });
   });
 
   it("get a time back, one file for a request", async () => {

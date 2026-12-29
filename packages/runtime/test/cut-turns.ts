@@ -234,12 +234,12 @@ const erased = (i: Inst) => {
 };
 /** The erased rows count, or they are gone from all there is; and what is read has a name that nothing deletes. */
 export const erasedWhole = (d: string): boolean => {
-  const files = rowsOf(d, "_ember_cold");
-  const file = files[0]!;
+  const file = rowsOf(d, "_ember_cold")[0]!;
+  // (The third group may have left by another file since.)
+  const its = (table: string) => rowsOf(d, table).filter((r) => r[1] === file[0]);
   const upto = Number(file[11]) - Number(file[15]);
-  const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
-  const named = [upto, refs].join();
-  return (named === "4,2" || named === "2,1") && rowsOf(d, "_ember_cold_ids").length === upto && file[4] === "done" && file[14] === null;
+  const named = [upto, its("_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0)].join();
+  return (named === "4,2" || named === "2,1") && its("_ember_cold_ids").length === upto && file[4] === "done" && file[14] === null;
 };
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {

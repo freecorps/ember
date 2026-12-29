@@ -88,8 +88,8 @@ export type ColdStatusAnswer = ColdStatus & { next: number | null; waitsFor: str
 export type ColdVerifyAnswer = { files: number; documents: number; bytes: number; wrong: Array<{ file: number; key: string; table: string; problem: string }>; next: number | null };
 /** Which groups: that of a document, or those of a table whose `by` is in `[from, to)`. `after`: the answer's `next` of the request before. */
 export type ColdRestoreRequest = { id?: string; table?: string; from?: number; to?: number; holdMs: number; after?: number };
-/** `moved`: documents that got another `_creationTime`, less than a µs away or so, as their place was taken. */
-export type ColdRestoreAnswer = { groups: number; documents: number; moved: number; next: number | null };
+/** `moved`: documents that got another `_creationTime`, less than a µs away or so, as their place was taken. `held`: the root of a group that was still in the shard, or there again, and stays until then. */
+export type ColdRestoreAnswer = { groups: number; documents: number; moved: number; next: number | null; held?: string };
 
 /** As `ColdRestoreRequest`; `all`: every group of the archive. */
 export type ColdEraseRequest = { id?: string; table?: string; from?: number; to?: number; all?: true; after?: number };
@@ -413,7 +413,6 @@ export class ColdMover {
     const sum = new DocSetHash();
     for (const s of slices(kept)) for (const d of await digestsOf(s.flatMap((g) => g.lines.map((l) => readLine(l).doc)))) sum.addDigest(d);
     const to = kept.length ? await this.put(file.table, kept, bucket, (key) => store.claimAgain(file, key, Date.now())) : null;
-    bucket();
     let documents = 0;
     this.host.commit(() => {
       const r = store.rewritten(file, to && to.file, kept, erased, { bytes: to?.bytes ?? 0, size: to?.size ?? 0, sum: sum.sum }, Date.now());
@@ -531,7 +530,10 @@ export class ColdMover {
       const { id, from = -Infinity, to = Infinity } = o;
       const files = (id !== undefined ? store.filesNow(id) : store.readable().filter((f) => f.table === o.table && f.lo! < to && f.hi! >= from)).filter((f) => f.id > (o.after ?? 0));
       const [file] = files;
-      if (!file) return out;
+      if (!file) {
+        const held = id === undefined || o.after ? null : this.host.transaction(() => store.holdHere(id, Date.now() + o.holdMs, Date.now()));
+        return held === null ? out : { ...out, held };
+      }
       const all = await this.groupsOf(this.bucket(), file);
       const groups = all.filter((g) => (id !== undefined ? g.lines.some((l) => readLine(l).doc._id === id) : g.by >= from && g.by < to));
       for (const slice of slices(groups)) {

@@ -997,7 +997,8 @@ class EngineImpl implements Engine {
         const row = selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, t.storage, id, t.rowColumnsSql);
         return row && { table, row, doc: t.decode(row) };
       },
-      has: (table, id) => selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, this.table(table).storage, id, "1") !== undefined,
+      tableOfId: (id) => this.tableOfId(id),
+      has: (table, id) => this.tables.has(table) && selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, this.table(table).storage, id, "1") !== undefined,
       takeOut: (rows, now) => this.takeOut(rows, now),
       putBack: (rows, now) => this.putBack(rows, now),
       erase: (rows, refs, now) => this.eraseArchived(rows, refs, now),
@@ -1926,6 +1927,7 @@ class EngineImpl implements Engine {
       if (tx.writesRetained) return;
       // (`undefined`: a row above is gone, so nothing says when this one goes.)
       if (!root || !rule.old(root, now)) return;
+      if (typeof root._id === "string" && this.cold.free(root._id, now, tx.exec)) return;
       const what = id === undefined ? `${table}: nothing can be inserted within ${String(root._id)}` : `${id} cannot change`;
       throw new EmberError("RetainedRowImmutable", `${what}: ${root._id === id ? "it" : String(root._id)} is old enough to leave the shard (.retain() of ${rule.table}: ${rule.spec.by})`, { table, id: id ?? null, root: root._id as string });
     };

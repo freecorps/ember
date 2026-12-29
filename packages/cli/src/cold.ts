@@ -27,7 +27,7 @@ export interface ColdStatusAnswer {
 type WrongFile = { file: number; key: string; table: string; problem: string };
 type VerifyAnswer = { files: number; documents: number; bytes: number; wrong: WrongFile[]; next: number | null };
 type EraseAnswer = { groups: number; documents: number; next: number | null };
-type RestoreAnswer = { groups: number; documents: number; moved: number; next: number | null };
+type RestoreAnswer = { groups: number; documents: number; moved: number; next: number | null; held?: string };
 
 export interface ColdOptions {
   target: AdminTarget;
@@ -103,7 +103,9 @@ async function walk(o: ColdOptions, words: { doing: string; done: string }, f: (
   // (`global:main` is always there, and a runtime's own catalog does not name it.)
   const chosen = async () => (o.shard !== undefined ? [o.shard] : [...new Set(["global:main", ...(await o.catalog())])].filter((s) => !o.kind || s.startsWith(`${o.kind}:`)));
   // It is asked before the walk, which leaves it out.
-  const main = (await chosen()).includes("global:main") ? await ask("global:main") : null;
+  const first = await chosen();
+  if (!first.length) throw new Error(`the shard catalog has no shard of kind ${JSON.stringify(o.kind)}`);
+  const main = first.includes("global:main") ? await ask("global:main") : null;
   return walkShards({
     label: "old rows", ...words, main, ask, catalog: chosen, rate: o.rate ?? COLD_RATE,
     ...(o.shard === undefined && o.problems ? { problems: o.problems } : {}),
@@ -229,8 +231,8 @@ export async function coldRestore(o: ColdRestoreOptions): Promise<boolean> {
   if (!o.yes) {
     const status = await request<ColdStatusAnswer>(o, "GET", `cold?shard=${encodeURIComponent(o.shard)}`);
     const tables = status.tables.filter((t) => "id" in which || t.table === which.table);
-    if (!tables.length) {
-      log(`${o.shard} has no old rows${"id" in which ? "" : ` of ${which.table}`} in R2`);
+    if (!tables.length && !("id" in which)) {
+      log(`${o.shard} has no old rows of ${which.table} in R2`);
       return false;
     }
     log(`${o.shard} has ${count(tables.reduce((n, t) => n + t.documents, 0), "document")} in R2 (${bytes(tables.reduce((n, t) => n + t.bytes, 0))} compressed; as rows they take several times that of the 10 GB a shard has). What comes back leaves again after ${time(until)} (UTC).`);
@@ -240,6 +242,7 @@ export async function coldRestore(o: ColdRestoreOptions): Promise<boolean> {
     }
   }
   const all = { groups: 0, documents: 0, moved: 0 };
+  let held: string | undefined;
   const said = () => `${count(all.documents, "document")} in ${count(all.groups, "group")}`;
   for (let after: number | null = 0; after !== null; ) {
     let a: RestoreAnswer;
@@ -251,10 +254,12 @@ export async function coldRestore(o: ColdRestoreOptions): Promise<boolean> {
       throw e;
     }
     for (const k of ["groups", "documents", "moved"] as const) all[k] += a[k];
+    held = a.held;
     after = a.next;
   }
-  if (o.json) log(JSON.stringify({ shard: o.shard, ...all, until }, null, 2));
-  else if (!all.documents) log(`nothing of it is in R2 (${"id" in which ? "it is in the shard, or nowhere" : "no group of that time"})`);
+  if (o.json) log(JSON.stringify({ shard: o.shard, ...all, ...(held === undefined ? {} : { held }), until }, null, 2));
+  else if (held !== undefined) log(`${held} had not left ${o.shard}, or was back already: its group stays, and may be changed, until ${time(until)} (UTC)`);
+  else if (!all.documents) log(`nothing of it is in R2 (${"id" in which ? "nor is it an old row of the shard" : "no group of that time has left; --id holds one that is still in the shard"})`);
   else log([`${said()} back in ${o.shard}, until ${time(until)} (UTC)`, ...(all.moved ? [`${count(all.moved, "document")} got another _creationTime, less than a millisecond away: another one had taken its place`] : [])].join("\n"));
-  return all.documents > 0;
+  return all.documents > 0 || held !== undefined;
 }

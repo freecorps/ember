@@ -201,7 +201,8 @@ Commands:
                                           Store the tables of shards that exist in key format 4 (about a third to
                                           two thirds of the bytes), while they serve. --dry-run: what it would save
                                           and write; --stop: end the upgrades that have not switched yet
-  cold status|verify <kind:key> | --kind k | --all [--rate N] [--json] [--env name | --url URL] [--admin-token T]
+  cold status|verify <kind:key> | --kind k | --all [--rate N] [--json]
+       [--env name | --url URL] [--admin-token T] [--force]
                                           The old rows that .retain() moved to R2: how many, from when, and why
                                           more do not leave. verify: read every file and compare it with the shard
   cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json]
@@ -1074,7 +1075,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (restore || erase ? !shard || (v.id || v.all ? (v.id && v.all) || range.some((x) => x !== undefined) : range.some((x) => !x)) : [shard !== undefined, v.kind !== undefined, !!v.all].filter(Boolean).length !== 1) throw new Error(usage);
       const date = (s: string, what: string) => {
         const t = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/.test(s) ? Date.parse(s) : NaN;
-        if (Number.isNaN(t)) throw new Error(`${what}: expected a day (2026-01-31, from 00:00 UTC) or a time with its zone (2026-01-31T12:00Z), got ${JSON.stringify(s)}`);
+        // (2026-02-31 parses, as 3 March.)
+        const day = Date.parse(s.slice(0, 10));
+        if (Number.isNaN(t) || Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== s.slice(0, 10)) throw new Error(`${what}: expected a day (2026-01-31, from 00:00 UTC) or a time with its zone (2026-01-31T12:00Z), got ${JSON.stringify(s)}`);
         return t;
       };
       const which = !(restore || erase) || v.all ? null : v.id ? { id: v.id } : { table: v.table!, from: date(v.from!, "--from"), to: date(v.to!, "--to") };

@@ -186,7 +186,9 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 
 **After a crash:** a file that was `writing` is given up, and one that was `moving` is read again and goes on from `upto`.
 
-**Files that nothing names** are deleted 30 days after the last thing that named them went, not after they were written: a recovery to a day before that has to find them. After a recovery to a point in time, the shard knows nothing of the files made since. They are found by listing `c/<b64url(shard)>/`, and deleted 30 days after the recovery (step 4).
+**Files that nothing names** are deleted 30 days after the last thing that named them went, not after they were written: a recovery to a day before that has to find them. After a recovery to a point in time, the shard knows nothing of the files made since. So 30 days after it, when no undo of it can name them either, the mover lists `c/<b64url(shard)>/` once and deletes what has no name in the shard. (Not in a shard that has neither `.retain()` nor an archive any more: `ember files orphans` does not look there.)
+
+**Lines that count no more** do not stay in a file: of groups that came back, or that were still in the shard when the file ended early. Such a row may be deleted in the shard later, and nobody would look for it in R2. An hour after the last change of a file the mover writes it again without them, under a new name. In one transaction the file's row gets that name, and the one of before goes with a row that is `gone`. No document that stays has anything written for it. The file is compared with its hash before that, so one that R2 did not keep is not made to look whole.
 
 ### 7.6 Operators
 
@@ -195,9 +197,14 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 - **`ember cold restore <kind:key> --id | --table --from --to [--for 7d]`** ✅ puts groups back, those of one file a request, 250 rows or a group at a time. In one transaction the rows come, their ids go from `_ember_cold_ids`, `back` counts them, and their groups are held. So their lines in the old file count no more, and when they leave again they do not come twice. No file is written again. One that nothing counts in any more is let go.
   - **As they were:** each row has its `_id`, its `_creationTime` and its place, and is in every index. No trigger runs, and references to files stay. A table that was stored anew meanwhile may have given a place to another row: then the document gets the next free one, and a time that is some µs later. The answer says how many.
   - **Until `--for` is over** the group may be written as any other row: this is how an old row is corrected. Then it leaves again, as it is by then.
+  - **A row that is old and has not left yet** is as frozen as one that has. `--id` with it, or with one that came back already, holds its group for as long as is said now. A range does not: it is of the files.
   - **With the mover:** a restore goes first. The mover stops at its next step and goes on after it.
   - **A cut in the middle** of the transaction, accepted by an operator, undoes it: the rows go, and the lines count again (`undoReturn`).
-- **`ember cold erase --table --id`** takes a group out of the archive: it writes the file again without it. The transaction that changes the file's name also removes the ids, lowers the references to stored files, and tells the subscribers who had read the group. The old file stays for 30 days, for a recovery. `--now` writes the name of the new file over it at once: a shard that recovers to a day before names the old one, reads that, and finds the groups that were not erased. From then on the shard has the new name in `_ember_cold`, and the listing deletes no file that a named one leads to.
+- **`ember cold erase <kind:key> --id | --table --from --to | --all`** ✅ deletes groups for good, those of one file a request. The file is written again without them, as above, and the same transaction removes their ids, lowers the references to stored files, and tells the subscribers who had read them. A cut in the middle of it, accepted by an operator, undoes it.
+  - **Whole groups only.** `--id` of a row below the top is refused, and names the top one.
+  - **The object of before stays for 30 days**, and there is no way to delete it at once (this note had a `--now`). Every other delete in Ember is like that: a restore to a point in time brings back any row of the last 30 days, and the platform has no way to forget one. An erased row is no worse off.
+  - **No trigger runs**, and the aggregates lost the rows when they left. Rows that are still in the shard are not touched, old ones included.
+  - **To erase a tenant:** delete the rows of its shard with a function of the app (`writeRetained` for the old ones), and then `ember cold erase <kind:key> --all`. In that order, since a row may leave in between.
 - **`ember export`** includes the archive. The mover waits while an export of the shard runs, and an export that finds an open file waits for it, so no row is missed or given twice. What holds the mover is each page of the export, for 10 minutes: one that died holds nothing for longer. A page that comes later than that, when a file has left meanwhile, is refused, and the export of that shard starts again.
 - **An import** into any table of a group that has an archive is refused: a document could be on both sides, and a line would have an archived order above it.
 
@@ -208,6 +215,6 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 3. Reading, and the marker of the runtime without which `ember deploy` refuses `.retain()`. ✅
 4. Operators:
    - `status`, `verify` and `restore`. ✅
-   - `erase`, the sweep of files that a recovery left without a name, and erasing a tenant.
+   - `erase`, the sweep of files that a recovery left without a name, and erasing a tenant. ✅
    - `export`, and `ember import verify` of a shard with an archive.
    - The comparison of formats and the case of 1 million rows.
