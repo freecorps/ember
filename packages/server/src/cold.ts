@@ -5,7 +5,7 @@
 // The rule that keeps a row from being lost or doubled: its lines leave the shard only in the transaction that also writes their place in
 // the archive, and that transaction compares the rows as they are now with the lines of a file that R2 is known to have.
 
-import { decodeJson, encodeJson, encodeJsonStable, fromJSONValue, keySuccessor, rangeFor, type Shape } from "@freecorps/ember-values";
+import { decodeJson, encodeJson, encodeJsonStable, fromJSONValue, keySuccessor, rangeFor, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { refsOf } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
@@ -138,6 +138,8 @@ export function groupsOfLines(lines: readonly string[], top: string, by: string,
   }
   return out;
 }
+/** For `_ember_cold_times`. */
+const timesOf = (groups: readonly ColdGroup[]): Uint8Array => new Uint8Array(Float64Array.from(new Set(groups.map((g) => g.by))).buffer);
 export const fileText = (groups: readonly ColdGroup[]): string => groups.map((g) => `${g.lines.join("\n")}\n`).join("");
 
 /**
@@ -149,7 +151,11 @@ export function finishMove(driver: SqlDriver, tables: ReadonlySet<string>): void
   const rows = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
   if (!rows(`SELECT 1 AS x FROM pragma_table_info('${COLD_FILES}') LIMIT 1`).length) return;
   for (const f of rows(`SELECT id, upto, taking FROM ${COLD_FILES} WHERE taking IS NOT NULL`)) {
-    const note = JSON.parse(String(f.taking)) as Taking | Returning;
+    const note = JSON.parse(String(f.taking)) as Taking | Returning | Dropping;
+    if ("drop" in note) {
+      dropFile(rows, Number(f.id), note.drop);
+      continue;
+    }
     if ("back" in note) {
       undoReturn(rows, tables, Number(f.id), note);
       continue;
@@ -168,19 +174,27 @@ export function finishMove(driver: SqlDriver, tables: ReadonlySet<string>): void
 }
 /** While rows leave: how many lines of their file counted before, and the `_rowid`s of the rows by table. */
 type Taking = { from: number; out: Record<string, number[]> };
-/** While rows come back (`ColdStore.restore`): `ColdFile.back` before, and the ids of the documents by table. */
-type Returning = { back: number; in: Record<string, string[]> };
-/** The place of what a return takes from the references of its file, which no move has. */
-const returned = (back: number): number => -1 - back;
+/**
+ * While rows come back (`ColdStore.restore`), or are erased (`ColdStore.rewritten`): `ColdFile.back` before, the ids of the documents by
+ * table, and where in `_ember_cold_refs` is what the file has less of now: below zero, which no move is.
+ */
+type Returning = { back: number; at: number; in: Record<string, string[]> };
 
-/** A return that was saved halfway did not happen: its rows go, and their lines count as before. The operator asks for it again. */
+/** While a file goes that nobody can read (`ColdStore.drop`): since when. Saved halfway, it goes all the same: nothing is known of its rows but what goes. */
+type Dropping = { drop: number };
+const dropFile = (rows: (sql: string, ...p: SqlValue[]) => SqlRow[], file: number, now: number): void => {
+  for (const t of [COLD_IDS, COLD_REFS]) rows(`DELETE FROM ${t} WHERE file = ?`, file);
+  rows(`UPDATE ${COLD_FILES} SET state = 'gone', back = upto, at = ?, taking = NULL WHERE id = ?`, now, file);
+};
+
+/** One that was saved halfway did not happen: its rows go, and their lines count as before. The operator asks for it again. */
 function undoReturn(rows: (sql: string, ...p: SqlValue[]) => SqlRow[], tables: ReadonlySet<string>, file: number, note: Returning): void {
   for (const [table, ids] of Object.entries(note.in)) {
     if (tables.has(table)) rows(`DELETE FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
     rows(`DELETE FROM ${COLD_HELD} WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
     rows(`INSERT OR IGNORE INTO ${COLD_IDS} (h, file) SELECT value, ? FROM json_each(?)`, file, JSON.stringify(ids.map(idHash)));
   }
-  rows(`DELETE FROM ${COLD_REFS} WHERE file = ? AND at = ?`, file, returned(note.back));
+  rows(`DELETE FROM ${COLD_REFS} WHERE file = ? AND at = ?`, file, note.at);
   rows(`UPDATE ${COLD_FILES} SET back = ?, taking = NULL WHERE id = ?`, note.back, file);
 }
 
@@ -200,6 +214,8 @@ export type ColdDeps = {
   row(table: string, id: string): GroupRow | undefined;
   /** Deletes these rows as a commit does, but for triggers and the references to files. */
   takeOut(rows: readonly GroupRow[], now: number): RowChange[];
+  /** Tells subscribers that these documents of the archive are gone for good, and lets go of the files that they named (`refs`: how often). */
+  erase(rows: readonly ColdLine[], refs: ReadonlyMap<string, number>, now: number): RowChange[];
   /** Writes these documents as they are, parents first, with the exceptions of `takeOut`. `moved`: those whose time had to change. */
   putBack(rows: readonly ColdLine[], now: number): { changes: RowChange[]; moved: number };
 };
@@ -492,7 +508,7 @@ export class ColdStore {
   /** R2 has the file, and gave it back as it was written. */
   written(file: ColdFile, groups: readonly ColdGroup[], { bytes, size }: { bytes: number; size: number }, now: number): void {
     this.known.delete(file.id);
-    this.rows(`INSERT OR REPLACE INTO ${COLD_TIMES} (file, times) VALUES (?, ?)`, file.id, new Uint8Array(Float64Array.from(new Set(groups.map((g) => g.by))).buffer));
+    this.rows(`INSERT OR REPLACE INTO ${COLD_TIMES} (file, times) VALUES (?, ?)`, file.id, timesOf(groups));
     this.rows(`UPDATE ${COLD_FILES} SET state = 'moving', lo = ?, rows = ?, bytes = ?, size = ?, at = ? WHERE id = ? AND state = 'writing'`, groups[0]!.by, groups.reduce((n, g) => n + g.lines.length, 0), bytes, size, now, file.id);
   }
 
@@ -555,31 +571,106 @@ export class ColdStore {
     const back = lines.filter((g) => there(g.id));
     const rows = back.flatMap((g) => g.lines);
     if (!rows.length) return { changes: [], groups: 0, rows: 0, moved: 0 };
-    const note: Returning = { back: file.back, in: {} };
-    for (const { table, doc } of rows) (note.in[table] ??= []).push(doc._id);
     // (A shape allows it: `archiveRefusals`.)
-    const dropped = Object.keys(note.in).find((table) => !Object.hasOwn(this.d.manifest.tables, table));
+    const dropped = rows.find((x) => !Object.hasOwn(this.d.manifest.tables, x.table))?.table;
     if (dropped !== undefined) throw new EmberError("ValidationError", `the schema has no table ${dropped} any more: its old rows cannot be rows of the shard`);
-    const refs = new Map<string, number>();
-    for (const x of rows) for (const id of refsOf(this.d.table(x.table).layout.document)(x.doc)) refs.set(id, (refs.get(id) ?? 0) + 1);
-    this.list = undefined;
     // (The note first, and gone last: saved halfway, all of it is undone, `undoReturn`.)
-    this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify(note), file.id);
-    for (const [id, n] of refs) this.rows(`INSERT INTO ${COLD_REFS} (id, file, at, n) VALUES (?, ?, ?, ?)`, id, file.id, returned(file.back), -n);
-    this.rows(`DELETE FROM ${COLD_IDS} WHERE h IN (SELECT value FROM json_each(?)) AND file = ?`, JSON.stringify(rows.map((x) => idHash(x.doc._id))), file.id);
+    this.uncount(file, rows);
     for (const g of back) this.hold(g.id, until, "restored");
     this.rows(`UPDATE ${COLD_FILES} SET back = back + ? WHERE id = ?`, rows.length, file.id);
     const { changes, moved } = this.d.putBack(rows, now);
-    // Of a file that nothing counts in any more, nothing is read, and R2 loses it later.
-    this.rows(`UPDATE ${COLD_FILES} SET taking = NULL, at = iif(state = 'done' AND back = upto, ?, at), state = iif(state = 'done' AND back = upto, 'gone', state) WHERE id = ?`, now, file.id);
+    // Of a file that nothing counts in any more, nothing is read, and R2 loses it later. Another one is written again without them (`dirty`).
+    this.rows(`UPDATE ${COLD_FILES} SET taking = NULL, at = iif(state = 'done', ?, at), state = iif(state = 'done' AND back = upto, 'gone', state) WHERE id = ?`, now, file.id);
     file.back += rows.length;
     return { changes, groups: back.length, rows: rows.length, moved };
+  }
+
+  /** The lines of these documents count no more, once the caller ends the note that this begins. Gives how often they named each stored file. */
+  private uncount(file: ColdFile, rows: readonly ColdLine[]): Map<string, number> {
+    this.list = undefined;
+    const at = Math.min(0, Number(this.rows(`SELECT min(at) AS at FROM ${COLD_REFS} WHERE file = ?`, file.id)[0]?.at ?? 0)) - 1;
+    const note: Returning = { back: file.back, at, in: {} };
+    for (const { table, doc } of rows) (note.in[table] ??= []).push(doc._id);
+    // (By the shape they left with: the schema may not have their table any more.)
+    const shapes = JSON.parse(String(this.rows(`SELECT s.shape AS shape FROM ${COLD_FILES} AS f JOIN ${COLD_SHAPES} AS s ON s.id = f.shape WHERE f.id = ?`, file.id)[0]!.shape)) as Record<string, ArchivedShape>;
+    const named = new Map(Object.keys(note.in).map((table) => [table, refsOf(shapes[table]!.document as ObjectShape)]));
+    const refs = new Map<string, number>();
+    for (const x of rows) for (const id of named.get(x.table)!(x.doc)) refs.set(id, (refs.get(id) ?? 0) + 1);
+    this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify(note), file.id);
+    for (const [id, n] of refs) this.rows(`INSERT INTO ${COLD_REFS} (id, file, at, n) VALUES (?, ?, ?, ?)`, id, file.id, at, -n);
+    this.rows(`DELETE FROM ${COLD_IDS} WHERE h IN (SELECT value FROM json_each(?)) AND file = ?`, JSON.stringify(rows.map((x) => idHash(x.doc._id))), file.id);
+    return refs;
+  }
+
+  // ---------------------------------------------------------------------------------------------- a file written again with fewer lines
+
+  /** The files that have lines which count no more, since `before` or longer: of rows that came back, or that stayed when the file ended. */
+  dirty(before: number): ColdFile[] {
+    return this.readable().filter((f) => f.state === "done" && f.rows > f.upto - f.back && f.at <= before);
+  }
+  /** Of the groups of a file, in their order, those that count. */
+  counting(file: ColdFile, groups: readonly ColdGroup[]): ColdGroup[] {
+    const there = this.counted(file, groups.map((g) => g.id), this.rows);
+    return groups.filter((g) => there(g.id));
+  }
+  /** Takes a name for what `file` is to be written as (`claim`). */
+  claimAgain(file: ColdFile, key: string, now: number): ColdFile {
+    const { id } = this.rows(`INSERT INTO ${COLD_FILES} (tbl, spec, key, state, shape, at) SELECT tbl, spec, ?, 'writing', shape, ? FROM ${COLD_FILES} WHERE id = ? RETURNING id`, key, now, file.id)[0]!;
+    return this.files("writing").find((f) => f.id === Number(id))!;
+  }
+  /**
+   * `file` is from now on what R2 has under the name of `to`: the groups `kept`, all that count but for those of `erased`, which are gone for
+   * good. No document that stays has anything written for it. The name of before goes with `to`, and R2 loses it later. `to` null: nothing is kept.
+   */
+  rewritten(file: ColdFile, to: ColdFile | null, kept: readonly ColdGroup[], erased: readonly ColdGroup[], { bytes, size, sum }: { bytes: number; size: number; sum: string }, now: number): { changes: RowChange[]; rows: number } {
+    this.d.ensureMigrated();
+    const gone = erased.flatMap((g) => g.lines.map(readLine));
+    const refs = gone.length ? this.uncount(file, gone) : new Map<string, number>();
+    this.list = undefined;
+    this.known.delete(file.id);
+    const changes = gone.length ? this.d.erase(gone, refs, now) : [];
+    if (!to) {
+      this.rows(`UPDATE ${COLD_FILES} SET state = 'gone', back = upto, at = ?, taking = NULL WHERE id = ?`, now, file.id);
+      return { changes, rows: gone.length };
+    }
+    const rows = kept.reduce((n, g) => n + g.lines.length, 0);
+    const by = kept.map((g) => g.by);
+    // In this order: saved halfway, each file that is read has its name, whose object nothing deletes (`forgotten`), and every value of `by` it has.
+    this.rows(`UPDATE ${COLD_FILES} SET state = 'gone', key = ?, bytes = ?, at = ? WHERE id = ?`, file.key, file.bytes, now, to.id);
+    this.rows(`UPDATE ${COLD_FILES} SET key = ?, lo = ?, hi = ?, rows = ?, upto = ?, back = 0, bytes = ?, size = ?, sum = ?, at = ?, taking = NULL WHERE id = ?`, to.key, by[0]!, by.at(-1)!, rows, rows, bytes, size, sum, now, file.id);
+    this.rows(`UPDATE ${COLD_TIMES} SET times = ? WHERE file = ?`, timesOf(kept), file.id);
+    return { changes, rows: gone.length };
+  }
+
+  /**
+   * All that counts in a file is erased, though R2 does not have the file any more, or not as it was: the shard forgets the ids of its
+   * documents, and what they named. Which documents they were is not known, so the caller has every subscriber start over.
+   */
+  drop(file: ColdFile, now: number): void {
+    this.list = undefined;
+    this.known.delete(file.id);
+    this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify({ drop: now } satisfies Dropping), file.id);
+    const refs = new Map(this.rows(`SELECT id, sum(n) AS n FROM ${COLD_REFS} WHERE file = ? GROUP BY id HAVING sum(n) > 0`, file.id).map((r) => [String(r.id), Number(r.n)]));
+    dropFile(this.rows, file.id, now);
+    this.d.erase([], refs, now);
   }
 
   /** Nothing more leaves by this file. */
   end(file: ColdFile, now: number): void {
     this.list = undefined;
     this.rows(`UPDATE ${COLD_FILES} SET state = CASE WHEN upto > back THEN 'done' ELSE 'gone' END, at = ? WHERE id = ?`, now, file.id);
+  }
+  /** The files that nothing is read from since `before` or longer. `keys`: the objects that may go. */
+  forgotten(before: number, most: number): { ids: number[]; keys: string[] } {
+    const files = this.files("gone").filter((f) => f.at <= before).slice(0, most);
+    // (A file that is read has the name of one that is not only when half of `rewritten` was saved.)
+    const read = new Set(files.length ? this.files("writing", "moving", "done").map((f) => f.key) : []);
+    return { ids: files.map((f) => f.id), keys: files.map((f) => f.key).filter((key) => !read.has(key)) };
+  }
+  /** Of these objects in R2, those that the shard has no name of, as after a restore to a time before they were made. */
+  nameless(keys: readonly string[]): string[] {
+    const mine = new Set(this.files("writing", "moving", "done", "gone").map((f) => f.key));
+    return keys.filter((key) => !mine.has(key));
   }
   /** The row goes too: its object was deleted. */
   forget(ids: readonly number[]): void {
@@ -590,7 +681,7 @@ export class ColdStore {
   free(root: string, now: number, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): boolean {
     return this.hasTables() && exec(`SELECT 1 AS x FROM ${COLD_HELD} WHERE id = ? AND why = 'restored' AND until > ?`, root, now).length > 0;
   }
-  /** The group of a row that is old and still in the shard, or there again: held until `until`, as one that comes back is. Gives its root; null: no such row. */
+  /** The group of a row that is old and still in the shard, or there again (and open for a correction, maybe): held until `until`, as one that comes back is. Gives its root; null: no such row. */
   holdHere(id: string, until: number, now: number): string | null {
     this.d.ensureMigrated();
     const table = this.d.tableOfId(id);
@@ -599,7 +690,8 @@ export class ColdStore {
     if (!own) return null;
     let root: Doc | undefined = own;
     if (rule.table !== table) groupRoot(this.d.manifest, table!, own, (above, parent) => (root = typeof parent === "string" ? this.d.row(above, parent)?.doc : undefined));
-    if (!root || !rule.old(root, now)) return null;
+    // (One that was held may be edited, and is not old while it is open. It is again when it closes.)
+    if (!root || !(rule.old(root, now) || this.free(root._id, now, this.rows))) return null;
     this.hold(root._id, until, "restored");
     return root._id;
   }

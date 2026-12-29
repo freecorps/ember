@@ -53,7 +53,7 @@ import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
 import { readDirectoryEnv } from "./directory-registry.ts";
 import { acceptCommand } from "./shards-accept.ts";
 import { upgradeCommand } from "./shards-upgrade.ts";
-import { coldRestore, coldStatus, coldVerify } from "./cold.ts";
+import { coldErase, coldRestore, coldStatus, coldVerify } from "./cold.ts";
 import { formatShardListing, LOSSY_NOTE, shardListing, snapshotLabel, type ShardListing } from "./shards-ls.ts";
 import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
@@ -208,6 +208,9 @@ Commands:
   cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json]
        [--env name | --url URL] [--admin-token T] [--force]
                                           Put old rows back into their shard, with their group, for so long
+  cold erase <kind:key> --id ID | --table T --from DATE --to DATE | --all [--yes] [--json]
+       [--env name | --url URL] [--admin-token T] [--force]
+                                          Delete old rows from R2 for good, whole groups. --all: a tenant's
   shards directory status [--env name | --url URL] [--json] [--quarantine]
                                           The bucketed shard catalog's layout (the directory root's record, the
                                           legacy catalog's extent; read-only); --quarantine: the names the migration
@@ -1064,12 +1067,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const text = { type: "string" } as const;
       const { values: v, positionals: at } = parseArgs({ args: rest, allowPositionals: true, options: { env: text, url: text, "admin-token": text, registry: text, json: flag, kind: text, all: flag, rate: text, force: flag, id: text, table: text, from: text, to: text, for: text, yes: flag } });
       const [sub, shard] = at;
-      const restore = sub === "restore";
-      const own: ReadonlyArray<keyof typeof v> = restore ? ["id", "table", "from", "to", "for", "yes"] : ["kind", "all", "rate"];
-      const usage = "usage: ember cold status|verify <kind:key> | --kind k | --all [--rate N] [--json] [--env name | --url URL] [--force] | ember cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json] [--env name | --url URL] [--force]";
+      const [restore, erase] = [sub === "restore", sub === "erase"];
+      const own: ReadonlyArray<keyof typeof v> = restore || erase ? ["id", "table", "from", "to", "yes", erase ? "all" : "for"] : ["kind", "all", "rate"];
+      const usage = "usage: ember cold status|verify <kind:key> | --kind k | --all [--rate N] [--json] [--env name | --url URL] [--force] | ember cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json] [--env name | --url URL] [--force] | ember cold erase <kind:key> --id ID | --table T --from DATE --to DATE | --all [--yes] [--json] [--env name | --url URL] [--force]";
       const range = [v.table, v.from, v.to];
-      if ((sub !== "status" && sub !== "verify" && !restore) || at.length > 2 || (["id", "table", "from", "to", "for", "yes", "kind", "all", "rate"] as const).some((k) => v[k] !== undefined && !own.includes(k)) || (v.force && !shard) || v.kind === "") throw new Error(usage);
-      if (restore ? !shard || (v.id ? range.some((x) => x !== undefined) : range.some((x) => !x)) : [shard !== undefined, v.kind !== undefined, !!v.all].filter(Boolean).length !== 1) throw new Error(usage);
+      if ((sub !== "status" && sub !== "verify" && !restore && !erase) || at.length > 2 || (["id", "table", "from", "to", "for", "yes", "kind", "all", "rate"] as const).some((k) => v[k] !== undefined && !own.includes(k)) || (v.force && !shard) || v.kind === "") throw new Error(usage);
+      if (restore || erase ? !shard || (v.id || v.all ? (v.id && v.all) || range.some((x) => x !== undefined) : range.some((x) => !x)) : [shard !== undefined, v.kind !== undefined, !!v.all].filter(Boolean).length !== 1) throw new Error(usage);
       const date = (s: string, what: string) => {
         const t = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/.test(s) ? Date.parse(s) : NaN;
         // (2026-02-31 parses, as 3 March.)
@@ -1077,7 +1080,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (Number.isNaN(t) || Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== s.slice(0, 10)) throw new Error(`${what}: expected a day (2026-01-31, from 00:00 UTC) or a time with its zone (2026-01-31T12:00Z), got ${JSON.stringify(s)}`);
         return t;
       };
-      const which = !restore ? null : v.id ? { id: v.id } : { table: v.table!, from: date(v.from!, "--from"), to: date(v.to!, "--to") };
+      const which = !(restore || erase) || v.all ? null : v.id ? { id: v.id } : { table: v.table!, from: date(v.from!, "--from"), to: date(v.to!, "--to") };
       if (which && which.from !== undefined && which.from >= which.to) throw new Error("--from has to be before --to, which is not in the range itself");
       const holdMs = v.for === undefined ? undefined : parseDuration(v.for, "--for");
       const rate = shardsPerSecond(v.rate, "--rate");
@@ -1093,6 +1096,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(reg ? environmentShards({ exec: (sql: string, ...p: unknown[]) => reg.exec(sql, ...p), project: project.config.project, env: env!, target }) : { catalog: () => runtimeCatalog(target) }),
         ...(rate !== undefined ? { rate } : {}), ...(v.force ? { force: true } : {}), ...(v.json ? { json: true } : {}),
       };
+      if (erase) return (await coldErase({ ...o, shard: shard!, which: which ?? { all: true }, ...(v.yes ? { yes: true } : {}) })) ? 0 : 1;
       if (which) return (await coldRestore({ ...o, shard: shard!, which, ...(holdMs !== undefined ? { holdMs } : {}), ...(v.yes ? { yes: true } : {}) })) ? 0 : 1;
       return (await (sub === "verify" ? coldVerify : coldStatus)({ ...o, ...(shard ? { shard } : { kind: v.kind ?? null }) })) ? 0 : 1;
     }

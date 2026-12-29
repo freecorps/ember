@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { COLD_MOVER, linesOfFile, type ColdBucket } from "../src/cold.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
-import { runAlarm } from "./alarms.ts";
+import { alwaysByHand, runAlarm } from "./alarms.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -16,7 +16,7 @@ const { crons: _c, triggers: _t, ...base } = config;
 const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
   tables: {
-    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()) }).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
+    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), scan: v.optional(v.file()) }).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
     lines: defineTable({ org: v.string(), order: v.id("orders"), text: v.string() }).shard("org", "org").within("orders", "order"),
   },
 });
@@ -39,6 +39,7 @@ const app: EmberConfig = {
         }) as never,
       }),
       correct: mutation({ args: { id: v.string(), status: v.string() }, handler: ((ctx: any, { id, status }: { id: string; status: string }) => void ctx.db.patch(id, { status })) as never }),
+      attach: mutation({ args: { id: v.string(), scan: v.string() }, handler: ((ctx: any, { id, scan }: { id: string; scan: string }) => void ctx.db.patch(id, { scan })) as never }),
       all: query({ args: {}, handler: ((ctx: any) => ["orders", "lines"].flatMap((t) => ctx.db.query(t).collect())) as never }),
     },
   },
@@ -64,7 +65,7 @@ const call = async (kind: "query" | "mutation", shard: string, fn: string, args:
 
 const seed = (shard: string, o: { days: number[]; lines: number }) => call("mutation", shard, "seed", { org: shard.slice(4), ...o });
 
-type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; commands: number; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[]; holdForImport(): void }; restoring: number | null; refused: { code: string; message: string } | null; commitCold(fn: () => unknown[]): void; armAlarm(): void };
+type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; commands: number; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[]; holdForImport(): void }; restoring: number | null; nextFilesAt: unknown; fileGenerateUpload(shard: string, o: object): Promise<unknown>; refused: { code: string; message: string } | null; commitCold(fn: () => unknown[]): void; armAlarm(): void };
 const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 const real = env.EMBER_FILES as unknown as ColdBucket & R2Bucket;
 const bucket = (shard: string, b: Partial<ColdBucket>) =>
@@ -76,8 +77,21 @@ const later = (days: number) => {
 };
 const never = () => new Promise<never>(() => undefined);
 let n = 0;
-const fresh = () => `org:cold${++n}-${crypto.randomUUID().slice(0, 8)}`;
+/** A new shard. Its old rows leave in the turns that a test runs, and not while it counts them. */
+const fresh = () => {
+  const shard = `org:cold${++n}-${crypto.randomUUID().slice(0, 8)}`;
+  alwaysByHand(shardStub(shard));
+  return shard;
+};
 
+/** What another program may have left in place of a file, and can be unpacked. */
+const others = [
+  ["no old rows", "hello\n"],
+  ["one row, and no more", '["orders",{"_id":"x","closedAt":1}]\n'],
+  ["rows that belong to none", '["lines",{"_id":"x"}]\n'],
+  ["nothing", ""],
+] as const;
+const gzipped = (text: string) => new Response(new Response(text).body!.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
 type File = { id: number; key: string; state: string; rows: number; upto: number; back: number };
 const filesOf = (shard: string) =>
   inside(shard, (_i, s) => (s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_cold'").toArray().length ? (s.storage.sql.exec("SELECT id, key, state, rows, upto, back FROM _ember_cold ORDER BY id").toArray() as unknown as File[]) : []));
@@ -222,6 +236,19 @@ describe("the shard dies, or R2 fails", () => {
     const shard = fresh();
     await seed(shard, { days: [40, 41, 42, 43, 44], lines: 9 });
     const before = await everything(shard);
+    // Before the first of them, too.
+    let died = 0;
+    await inside(shard, (i, s) => {
+      i.commitCold = () => {
+        died++;
+        void s.storage.sync().then(() => s.abort("test: the shard dies"));
+        throw new Error("test: dead");
+      };
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await runAlarm(shardStub(shard)).catch(() => undefined);
+    await expect.poll(() => died, { timeout: 10_000 }).toBe(1);
+    await expect.poll(() => filesOf(shard).catch(() => []), { timeout: 10_000 }).toMatchObject([{ state: "moving", rows: 50, upto: 0 }]);
     const turns = { n: 0 };
     for (let left = 50; left > 0; ) {
       await oneTurn(shard, turns);
@@ -235,7 +262,7 @@ describe("the shard dies, or R2 fails", () => {
     expect(await filesOf(shard)).toMatchObject([{ state: "done", rows: 50, upto: 50 }]);
   });
 
-  it("R2 has lost a file that is open: the rest of its rows stay, and the shard says why", async () => {
+  it("R2 has lost a file that is open: the rest of its rows leave by the next one, and the shard says why", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const shard = fresh();
     await seed(shard, { days: [40, 41], lines: 9 });
@@ -243,11 +270,23 @@ describe("the shard dies, or R2 fails", () => {
     expect(await filesOf(shard)).toMatchObject([{ state: "moving", rows: 20, upto: 10 }]);
     const [file] = await filesOf(shard);
     await real.delete(file!.key);
-    await inside(shard, (i) => i.armAlarm());
-    await runAlarm(shardStub(shard));
-    await expect.poll(() => inside(shard, (i) => i.cold.lastError), { timeout: 10_000 }).toMatch(/R2 does not have .*, whose first 10 rows have left the shard/);
+    await moved(shard);
+    await expect.poll(() => inside(shard, (i) => i.cold.lastError), { timeout: 10_000 }).toBe(`${file!.key}, with 10 old documents: R2 does not have it (see ember cold verify)`);
     expect(log).toHaveBeenCalled();
-    expect((await call("query", shard, "all", {})).length).toBe(10);
+    expect(await filesOf(shard)).toMatchObject([{ ...file, state: "done" }, { state: "done", rows: 10, upto: 10 }]);
+    expect((await call("query", shard, "all", {})).length).toBe(0);
+  });
+
+  it.each(others)("the same when it has %s", async (_what, body) => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const shard = fresh();
+    await seed(shard, { days: [40, 41], lines: 9 });
+    await oneTurn(shard, { n: 0 });
+    const [file] = await filesOf(shard);
+    await real.put(file!.key, await gzipped(body));
+    await moved(shard);
+    expect(await filesOf(shard)).toMatchObject([{ ...file, state: "done" }, { state: "done", rows: 10, upto: 10 }]);
+    expect((await call("query", shard, "all", {})).length).toBe(0);
   });
 });
 
@@ -457,6 +496,10 @@ describe("operators", () => {
     expect(await problem()).toEqual([{ file: 2, key: b!.key, table: "orders", problem: "its documents are not those that left the shard" }]);
     await real.put(b!.key, bytes.slice(0, 40));
     expect(await problem()).toMatchObject([{ file: 2, problem: "it cannot be unpacked" }]);
+    for (const [, body] of others) {
+      await real.put(b!.key, await gzipped(body));
+      expect(await problem()).toMatchObject([{ file: 2, problem: "its documents are not those that left the shard" }]);
+    }
     await real.delete(b!.key);
     expect(await problem()).toMatchObject([{ file: 2, problem: "R2 does not have it" }]);
     // What the shard says of its lines is looked at too.
@@ -509,6 +552,8 @@ describe("operators", () => {
     // (It is the next one to leave. The one of 20 days does in 13.)
     expect(Math.round(((await admin("GET", `cold?shard=${shard}`)).value.next - Date.now()) / DAY)).toBe(10);
     expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 15, wrong: [] });
+    // The file is to be written again without it, an hour after the last restore.
+    expect(await inside(shard, (i) => Math.round((Math.min(...i.cold.nextAt(Date.now())) - Date.now()) / 60_000))).toBe(60);
     // Again: it is held for as long as is said now, and may be corrected until then.
     expect((await admin("POST", "cold/restore", { shard, id: line._id, holdMs: 7 * DAY })).value).toEqual({ groups: 0, documents: 0, moved: 0, next: null, held: orders[1] });
     for (const status of ["open", "closed"]) await call("mutation", shard, "correct", { id: orders[1], status });
@@ -517,12 +562,253 @@ describe("operators", () => {
     later(8);
     await moved(shard);
     expect((await everything(shard)).hash).toEqual(before.hash);
-    expect((await filesOf(shard)).map((f) => [f.state, f.upto, f.back])).toEqual([["done", 10, 5], ["done", 10, 0], ["done", 5, 0]]);
+    // The file that it was in first was written again without it, so no line is in R2 that does not count, but in what waits to be deleted.
+    expect((await filesOf(shard)).map((f) => [f.state, f.rows, f.upto, f.back])).toEqual([["done", 5, 5, 0], ["done", 10, 10, 0], ["done", 5, 5, 0], ["gone", 0, 0, 0]]);
+    expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 20, wrong: [] });
+  });
+
+  const text = async (key: string) => (await linesOfFile(await (await real.get(key))!.arrayBuffer())).join("\n");
+
+  it("erase a group for good: no file that is read has it, and R2 has the one of before for 30 days", async () => {
+    const { shard, orders, before } = await archived();
+    const [old] = await filesOf(shard);
+    const line = readLine((await text(old!.key)).split("\n").find((l) => l.includes(orders[0]!) && l.startsWith('["lines"'))!).doc;
+    expect(await admin("POST", "cold/erase", { shard, id: line._id })).toMatchObject({ status: 400, error: { code: "ValidationError", message: expect.stringContaining(`in the group of ${orders[0]}, which is erased as a whole`) } });
+    expect(await admin("POST", "cold/erase", { shard, id: orders[0] })).toMatchObject({ status: 200, value: { groups: 1, documents: 5, next: null } });
+    const [now, , gone] = await filesOf(shard);
+    expect([now, gone]).toMatchObject([{ state: "done", rows: 5, upto: 5 }, { state: "gone", key: old!.key }]);
+    expect([(await text(now!.key)).includes(orders[0]!), (await text(now!.key)).includes(orders[1]!), (await text(old!.key)).includes(orders[0]!)]).toEqual([false, true, true]);
+    expect(await everything(shard)).toMatchObject({ hot: before.hot, cold: before.cold - 5 });
+    expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 15, wrong: [] });
+    expect((await admin("POST", "cold/erase", { shard, id: orders[0] })).value).toEqual({ groups: 0, documents: 0, next: null });
+    later(31);
+    await moved(shard);
+    await expect.poll(async () => (await real.head(old!.key)) === null, { timeout: 10_000 }).toBe(true);
+    expect((await filesOf(shard)).some((f) => f.key === now!.key && f.state === "done")).toBe(true);
+  });
+
+  it("erase what named a stored file, which goes then as after a delete", async () => {
+    const shard = fresh();
+    const [order] = await seed(shard, { days: [10], lines: 0 });
+    const scan = await inside(shard, async (i) => ((await i.fileGenerateUpload(shard, {})) as { value: { storageId: string } }).value.storageId);
+    const count = () => inside(shard, (i, s) => [Number(s.storage.sql.exec("SELECT refcount FROM _files WHERE id = ?", scan).one().refcount), typeof i.nextFilesAt] as const);
+    await inside(shard, (_i, s) => void s.storage.sql.exec("UPDATE _files SET state = 'ready'"));
+    await call("mutation", shard, "attach", { id: order, scan });
+    later(40);
+    await moved(shard);
+    expect([await everything(shard), await count()]).toMatchObject([{ hot: 0, cold: 1 }, [1, "object"]]);
+    await admin("POST", "cold/erase", { shard, id: order });
+    // (When it is due.)
+    expect(await count()).toEqual([0, "number"]);
+  });
+
+  it("erase a time, or all there is, one file for a request, and the rows of the shard stay", async () => {
+    const { shard, before } = await archived();
+    const { to } = (await admin("GET", `cold?shard=${shard}`)).value.tables[0];
+    const erase = async (body: object) => (await admin("POST", "cold/erase", { shard, ...body })).value;
+    const range = { table: "orders", from: ago(46), to };
+    expect([await erase(range), await erase({ ...range, after: 1 })]).toEqual([{ groups: 1, documents: 5, next: 1 }, { groups: 1, documents: 5, next: null }]);
+    expect(await everything(shard)).toMatchObject({ hot: before.hot, cold: before.cold - 10 });
+    expect([await erase({ all: true }), await erase({ all: true, after: 1 })]).toEqual([{ groups: 1, documents: 5, next: 1 }, { groups: 1, documents: 5, next: null }]);
+    expect(await everything(shard)).toMatchObject({ hot: before.hot, cold: 0 });
+    expect((await admin("GET", `cold?shard=${shard}`)).value.tables).toEqual([]);
+    for (const body of [{}, { all: false }, { all: true, id: "x" }, { all: true, table: "orders" }, { table: "orders" }, { table: "orders", from: 1 }]) expect(await admin("POST", "cold/erase", { shard, ...body }), JSON.stringify(body)).toMatchObject({ status: 400 });
+  });
+
+  it("erase from a file that still moves, whose other rows leave by the next one", async () => {
+    const shard = fresh();
+    const [order] = await seed(shard, { days: [41, 40], lines: 9 });
+    const before = await everything(shard);
+    await oneTurn(shard, { n: 0 });
+    expect((await admin("POST", "cold/erase", { shard, id: order })).value).toMatchObject({ documents: 10 });
+    await moved(shard);
+    expect(await everything(shard)).toMatchObject({ hot: 0, cold: before.hot - 10 });
+  });
+
+  it("erase nothing when R2 fails, the shard dies, or the file is not as it was written", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { shard, orders, before } = await archived();
+    const erase = () => admin("POST", "cold/erase", { shard, id: orders[0] });
+    await bucket(shard, { put: async () => Promise.reject(new Error("R2 failed (test)")) });
+    expect((await erase()).status).toBe(500);
+    // A restore begins while R2 writes the file.
+    await bucket(shard, { put: async (...a) => (await inside(shard, (i) => void (i.restoring = 1)), real.put(...a)) });
+    expect(await erase()).toMatchObject({ status: 503, error: { code: "Unavailable" } });
+    await inside(shard, (i) => void (i.restoring = null));
+    let put = 0;
+    await bucket(shard, { put: async (...a) => (await real.put(...a), put++, never()) });
+    const lost = erase().catch(() => "died");
+    await expect.poll(() => put, { timeout: 10_000 }).toBe(1);
+    await kill(shard);
+    await lost;
+    expect(await everything(shard)).toEqual(before);
+    const [a, b] = await filesOf(shard);
+    await real.put(a!.key, await (await real.get(b!.key))!.arrayBuffer());
+    expect(await erase()).toMatchObject({ status: 200, value: { groups: 0, documents: 0, next: null, damaged: { file: 1, key: a!.key, table: "orders", problem: "its documents are not those that left the shard", documents: 10 } } });
+    expect((await filesOf(shard)).slice(0, 2)).toEqual([a, b]);
+    // Nor when no group is of that time: no file is written for it.
+    let puts = 0;
+    await bucket(shard, { put: async (...x) => (puts++, real.put(...x)) });
+    expect([(await admin("POST", "cold/erase", { shard, table: "orders", from: ago(39), to: ago(36) })).value, puts]).toEqual([{ groups: 0, documents: 0, next: null }, 0]);
+  });
+
+  it("erase all there is, also what is in a file that R2 has lost", async () => {
+    const shard = fresh();
+    const old = await seed(shard, { days: [10, 9], lines: 1 });
+    const scan = await inside(shard, async (i) => ((await i.fileGenerateUpload(shard, {})) as { value: { storageId: string } }).value.storageId);
+    await inside(shard, (_i, s) => void s.storage.sql.exec("UPDATE _files SET state = 'ready'"));
+    for (const id of old) await call("mutation", shard, "attach", { id, scan });
+    later(40);
+    await moved(shard);
+    await seed(shard, { days: [40], lines: 1 });
+    await moved(shard);
+    const [lost, whole] = await filesOf(shard);
+    await real.delete(lost!.key);
+    const epoch = () => inside(shard, (_i, s) => s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'epoch'").toArray()[0]?.v);
+    const erase = async (after: number, o: object = { all: true }) => (await admin("POST", "cold/erase", { shard, ...o, after })).value;
+    const damaged = { file: 1, key: lost!.key, table: "orders", problem: "R2 does not have it", documents: 4 };
+    // What names less than all is not guessed.
+    expect(await erase(0, { table: "orders", from: 0, to: Date.now() })).toEqual({ groups: 0, documents: 0, next: 1, damaged });
+    expect(await filesOf(shard)).toEqual([lost, whole]);
+    // A time out is no loss.
+    await bucket(shard, { get: async () => Promise.reject(new Error("R2 failed (test)")) });
+    expect((await admin("POST", "cold/erase", { shard, all: true })).status).toBe(500);
+    await bucket(shard, {});
+    expect(await filesOf(shard)).toEqual([lost, whole]);
+    const was = await epoch();
+    expect(await erase(0)).toEqual({ groups: 0, documents: 0, next: 1, damaged });
+    // (A client that has read one cannot be told which it was.)
+    expect(await epoch()).not.toBe(was);
+    expect(await inside(shard, (_i, s) => ["_ember_cold_ids", "_ember_cold_refs"].map((x) => s.storage.sql.exec(`SELECT count(*) AS n FROM ${x} WHERE file = 1`).one().n))).toEqual([0, 0]);
+    expect(await inside(shard, (_i, s) => s.storage.sql.exec("SELECT refcount FROM _files").one().refcount)).toBe(0);
+    expect(await erase(1)).toEqual({ groups: 1, documents: 2, next: null });
+    expect((await admin("GET", `cold?shard=${shard}`)).value).toMatchObject({ tables: [], deleting: { files: 2 } });
+    // The objects stay as long as a restore may bring the rows back, however old these are.
+    const there = async () => (await real.head(whole!.key)) !== null;
+    vi.restoreAllMocks();
+    later(40 + 29);
+    await moved(shard);
+    expect(await there()).toBe(true);
+    vi.restoreAllMocks();
+    later(40 + 31);
+    await moved(shard);
+    await expect.poll(there, { timeout: 10_000 }).toBe(false);
+  });
+
+  it.each(others)("erase all there is, also when a file has %s", async (_what, body) => {
+    const { shard } = await archived();
+    const [bad] = await filesOf(shard);
+    await real.put(bad!.key, await gzipped(body));
+    const erase = async (after: number) => (await admin("POST", "cold/erase", { shard, all: true, after })).value;
+    expect(await erase(0)).toMatchObject({ next: 1, damaged: { file: 1, problem: "its documents are not those that left the shard", documents: 10 } });
+    expect(await erase(1)).toEqual({ groups: 2, documents: 10, next: null });
+    expect((await admin("GET", `cold?shard=${shard}`)).value).toMatchObject({ tables: [], lastError: null });
+  });
+
+  it("do not have a file called wrong that is written again while it is read", async () => {
+    const { shard, orders } = await archived();
+    const [a] = await filesOf(shard);
+    let go = () => {};
+    const gate = new Promise<void>((done) => (go = done));
+    let asked = 0;
+    await bucket(shard, { get: async (k) => {
+      if (asked++) return real.get(k);
+      const body = await (await real.get(k))!.arrayBuffer();
+      await gate;
+      return { arrayBuffer: async () => body };
+    } });
+    const read = admin("GET", `cold/verify?shard=${shard}`);
+    await expect.poll(() => asked, { timeout: 10_000 }).toBe(1);
+    expect((await admin("POST", "cold/erase", { shard, id: orders[0] })).value).toMatchObject({ documents: 5 });
+    expect((await filesOf(shard))[0]!.key).not.toBe(a!.key);
+    go();
+    expect((await read).value).toMatchObject({ files: 2, documents: 15, wrong: [] });
+  });
+
+  describe("find the lines that count no more gone an hour after a restore", () => {
+    /** One group of each of two files is back. */
+    const halves = async () => {
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const a = await archived();
+      for (const id of [a.orders[1], a.orders[3]]) await admin("POST", "cold/restore", { shard: a.shard, id, holdMs: 90 * DAY });
+      expect((await filesOf(a.shard)).map((f) => [f.rows, f.back])).toEqual([[10, 5], [10, 5]]);
+      return a;
+    };
+    const rows = async (shard: string) => (await filesOf(shard)).filter((f) => f.state === "done").map((f) => [f.id, f.rows, f.back]);
+    const nextIn = (shard: string) => inside(shard, (i) => Math.round((Math.min(...i.cold.nextAt(Date.now())) - Date.now()) / 3_600_000));
+
+    it("but in a file that R2 has not kept, which holds back no other", async () => {
+      const { shard } = await halves();
+      const [lost] = await filesOf(shard);
+      const body = await (await real.get(lost!.key))!.arrayBuffer();
+      await real.delete(lost!.key);
+      later(0.1);
+      await runAlarm(shardStub(shard));
+      await expect.poll(() => rows(shard), { timeout: 10_000 }).toEqual([[1, 10, 5], [2, 5, 0]]);
+      await expect.poll(() => inside(shard, (i) => i.cold.running), { timeout: 10_000 }).toBe(false);
+      expect(await inside(shard, (i) => [i.cold.lastError, i.cold.retry.until])).toEqual([expect.stringContaining(`${lost!.key}, with 5 old documents: R2 does not have it`), 0]);
+      // It is looked at once a day, also when there is something else to do.
+      expect(await nextIn(shard)).toBe(24);
+      let gets = 0;
+      await bucket(shard, { get: (k) => ((gets += k === lost!.key ? 1 : 0), real.get(k)) });
+      await seed(shard, { days: [40], lines: 1 });
+      await moved(shard);
+      expect([(await rows(shard)).length, gets]).toEqual([3, 0]);
+      await real.put(lost!.key, body);
+      vi.restoreAllMocks();
+      later(1.2);
+      await moved(shard);
+      await expect.poll(async () => (await rows(shard))[0], { timeout: 10_000 }).toEqual([1, 5, 0]);
+      await expect.poll(() => inside(shard, (i) => i.cold.lastError), { timeout: 10_000 }).toBeNull();
+    });
+
+    it.each(others)("also when one has %s, which nothing speaks of once it is erased", async (_what, body) => {
+      const { shard } = await halves();
+      const [bad] = await filesOf(shard);
+      await real.put(bad!.key, await gzipped(body));
+      later(0.1);
+      await runAlarm(shardStub(shard));
+      await expect.poll(() => rows(shard), { timeout: 10_000 }).toEqual([[1, 10, 5], [2, 5, 0]]);
+      const lastError = async () => (await admin("GET", `cold?shard=${shard}`)).value.lastError;
+      await expect.poll(lastError, { timeout: 10_000 }).toContain("its documents are not those that left the shard");
+      await admin("POST", "cold/erase", { shard, all: true });
+      expect([await lastError(), await rows(shard)]).toEqual([null, [[2, 5, 0]]]);
+    });
+
+    it("not while an import runs", async () => {
+      const { shard } = await halves();
+      await inside(shard, (i) => (i.cold.holdForImport(), i.cold.changed()));
+      later(1);
+      await moved(shard);
+      expect([await rows(shard), await nextIn(shard)]).toEqual([[[1, 10, 5], [2, 10, 5]], 6 * 24]);
+    });
+
+    it("after an operator's command that comes in between", async () => {
+      const { shard, orders } = await halves();
+      let go = () => {};
+      const gate = new Promise<void>((done) => (go = done));
+      let asked = 0;
+      await bucket(shard, { put: async (...a) => (asked++, await gate, real.put(...a)) });
+      later(0.1);
+      await runAlarm(shardStub(shard));
+      await expect.poll(() => asked, { timeout: 10_000 }).toBe(1);
+      const answer = admin("POST", "cold/erase", { shard, id: orders[0] });
+      await expect.poll(() => inside(shard, (i) => i.cold.commands), { timeout: 10_000 }).toBe(1);
+      go();
+      expect((await answer).value).toMatchObject({ documents: 5 });
+      expect(await rows(shard)).toEqual([[2, 10, 5]]);
+      await moved(shard);
+      await expect.poll(() => rows(shard), { timeout: 10_000 }).toEqual([[2, 5, 0]]);
+      expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 5, wrong: [] });
+    });
   });
 
   it("hold a group that has not left yet", async () => {
     const shard = fresh();
     const [order] = await seed(shard, { days: [31], lines: 1 });
+    await inside(shard, (i) => void (i.restoring = 1));
+    expect(await admin("POST", "cold/restore", { shard, id: order, holdMs: DAY })).toMatchObject({ status: 503, error: { code: "Unavailable" } });
+    await inside(shard, (i) => void (i.restoring = null));
     await expect(call("mutation", shard, "correct", { id: order, status: "open" })).rejects.toMatchObject({ code: "RetainedRowImmutable" });
     expect((await admin("POST", "cold/restore", { shard, id: order, holdMs: DAY })).value).toMatchObject({ documents: 0, held: order });
     await call("mutation", shard, "correct", { id: order, status: "open" });
@@ -557,7 +843,7 @@ describe("operators", () => {
     const { shard, orders } = await archived();
     const [file] = await filesOf(shard);
     await real.delete(file!.key);
-    expect(await admin("POST", "cold/restore", { shard, id: orders[0], holdMs: 1 })).toMatchObject({ status: 500, error: { code: "StorageError", message: expect.stringContaining(`R2 does not have ${file!.key}`) } });
+    expect(await admin("POST", "cold/restore", { shard, id: orders[0], holdMs: 1 })).toMatchObject({ status: 500, error: { code: "StorageError", message: `${file!.key}, with 10 old documents: R2 does not have it (see ember cold verify)` } });
     expect((await filesOf(shard)).map((f) => f.back)).toEqual([0, 0]);
     // Who moves rows is not held up by it.
     expect(await inside(shard, (i) => i.cold.running)).toBe(false);
@@ -582,6 +868,53 @@ describe("operators", () => {
     // The file that was being written took no row.
     expect((await filesOf(shard)).map((f) => [f.state, f.upto, f.back])).toEqual([["done", 10, 5], ["done", 10, 0], ["gone", 0, 0], ["done", 10, 0]]);
   });
+});
+
+describe("after a restore to a point in time, or when an operator accepted a half-saved transaction", () => {
+  it.each([["blob_restored:x", (at: number) => JSON.stringify({ at })], ["cold_accepted", String]] as const)("files that the shard does not know of are deleted 30 days later, once, and no other: %s", async (key, value) => {
+    const shard = fresh();
+    await seed(shard, { days: [40], lines: 1 });
+    await moved(shard);
+    const [mine] = await filesOf(shard);
+    // (Before the shard's own, and after it.)
+    const nobodys = ["0", "g"].map((x) => `${coldPrefix(shard)}orders/${x}${crypto.randomUUID()}.ndjson.gz`);
+    const others = `${coldPrefix(`${shard}x`)}orders/x.ndjson.gz`;
+    for (const key of [...nobodys, others]) await real.put(key, "x");
+    const restored = (at: number) => inside(shard, (_i, s) => void s.storage.sql.exec("INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES (?, ?)", key, value(at)));
+    const there = async () => (await Promise.all([...nobodys, others, mine!.key].map((k) => real.head(k)))).map((x) => x !== null);
+    await restored(Date.now());
+    await kill(shard);
+    later(29);
+    await moved(shard);
+    expect(await there()).toEqual([true, true, true, true]);
+    vi.restoreAllMocks();
+    later(31);
+    // One object for each page of the list.
+    await bucket(shard, { list: (o) => real.list({ ...o, limit: 1 }) });
+    await moved(shard);
+    await expect.poll(there, { timeout: 10_000 }).toEqual([false, false, true, true]);
+    await expect.poll(() => inside(shard, (i) => i.cold.nextAt(Date.now())), { timeout: 10_000 }).toEqual([]);
+    let lists = 0;
+    await bucket(shard, { list: async (o) => (lists++, real.list(o)) });
+    await inside(shard, (i) => i.cold.changed());
+    await moved(shard);
+    expect(lists).toBe(0);
+  });
+});
+
+it("what cannot be deleted in R2 keeps no row in the shard, and is tried again", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const shard = fresh();
+  await seed(shard, { days: [40], lines: 1 });
+  await inside(shard, (_i, s) => void s.storage.sql.exec("INSERT INTO _ember_rt_meta (k, v) VALUES ('blob_restored:x', ?)", JSON.stringify({ at: Date.now() - 31 * DAY })));
+  let lists = 0;
+  await bucket(shard, { list: async () => (lists++, Promise.reject(new Error("R2 failed (test)"))) });
+  await moved(shard);
+  expect(await filesOf(shard)).toMatchObject([{ state: "done", upto: 2 }]);
+  expect(await inside(shard, (i) => [i.cold.lastError, i.cold.retry.until, Math.min(...i.cold.nextAt(Date.now())) > Date.now()])).toEqual(["R2 failed (test)", 0, true]);
+  await seed(shard, { days: [40], lines: 1 });
+  await moved(shard);
+  expect([(await filesOf(shard)).length, lists]).toEqual([2, 1]);
 });
 
 describe("a file that nothing names", () => {

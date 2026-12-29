@@ -1,7 +1,7 @@
 // `ember cold` (docs/design/cold-tier.md §7.6): which shards it asks for what, and what it says of the answers. What the shards do is runtime
 // `test/cold.test.ts`.
 import { describe, expect, it, vi } from "vitest";
-import { coldRestore, coldStatus, coldVerify, type ColdOptions, type ColdRestoreOptions, type ColdStatusAnswer } from "../src/cold.ts";
+import { coldErase, coldRestore, coldStatus, coldVerify, type ColdOptions, type ColdRestoreOptions, type ColdStatusAnswer } from "../src/cold.ts";
 import { main } from "../src/main.ts";
 
 const DAY = 86_400_000;
@@ -102,6 +102,7 @@ describe("ember cold restore", () => {
     expect(nothing.bodies).toMatchObject([{ id: "x" }]);
     const here = worker({ "cold org:a": none, "cold/restore org:a": some({ groups: 0, documents: 0, held: "orders_1" }) });
     expect([await restore(here, { which: { id: "x" }, confirm: async () => true }), here.out()]).toEqual([true, expect.stringContaining("orders_1 had not left org:a, or was back already: its group stays, and may be changed, until 2026-02-07")]);
+    expect(here.out()).toContain("org:a has no old rows in R2. A group that has not left yet stays until 2026-02-07");
   });
 
   it("says what is back when it fails on the way", async () => {
@@ -111,16 +112,62 @@ describe("ember cold restore", () => {
   });
 });
 
+describe("ember cold erase", () => {
+  const some = (o: object = {}) => ({ groups: 1, documents: 5, next: null, ...o });
+  it("says that there is no way back, asks, and goes through the files", async () => {
+    const w = worker({ "cold org:a": status(), "cold/erase org:a": [some({ next: 2 }), some()] });
+    let asked = "";
+    const erase = (o: object) => coldErase({ ...w.o, shard: "org:a", which: { all: true }, ...o });
+    expect([await erase({ confirm: async () => false }), w.bodies]).toEqual([false, []]);
+    expect(await erase({ confirm: async (q: string) => ((asked = q), true) })).toBe(true);
+    expect(asked).toBe("Erase every old row from the archive of org:a?");
+    expect(w.bodies).toEqual([0, 2].map((after) => ({ shard: "org:a", all: true, after })));
+    expect(w.out()).toContain("No command brings back what is erased");
+    expect(w.out()).toContain("10 documents in 2 groups erased from the archive of org:a");
+    await expect(erase({ json: true })).rejects.toThrow("--json needs --yes");
+    await expect(erase({ shard: "org:typo", yes: true })).rejects.toThrow("not in the shard catalog");
+  });
+
+  it("says what is gone when it fails on the way, and which runtime it needs", async () => {
+    const w = worker({ "cold/erase org:a": [some({ next: 2 }), [503, "Unavailable", "a restore goes first"]], "cold/erase org:b": [404, "not_found", "no"] });
+    await expect(coldErase({ ...w.o, shard: "org:a", which: { id: "x" }, yes: true })).rejects.toThrow("a restore goes first");
+    expect(w.out()).toContain("5 documents in 1 group are erased; the same command goes on");
+    await expect(coldErase({ ...w.o, shard: "org:b", which: { id: "x" }, yes: true })).rejects.toThrow("admin API level 52");
+  });
+});
+
+describe("ember cold erase, when R2 does not have a file as it was written", () => {
+  const damaged = { file: 1, key: "c/a", table: "orders", problem: "R2 does not have it", documents: 7 };
+  const files = () => [{ groups: 0, documents: 0, next: 1, damaged }, { groups: 1, documents: 5, next: null }];
+  it("goes on with the others, and says that some of it may still be there", async () => {
+    const w = worker({ "cold/erase org:a": files() });
+    expect(await coldErase({ ...w.o, shard: "org:a", which: { table: "orders", from: 0, to: 1 }, yes: true })).toBe(false);
+    expect(w.sent).toEqual(["cold/erase org:a", "cold/erase org:a 1"]);
+    expect(w.out()).toBe("5 documents in 1 group erased from the archive of org:a\n1 file not in R2 as written, of which nothing was erased (--all lets go of them whole):\n  file 1 of orders (c/a): R2 does not have it");
+  });
+
+  it("has nothing left with --all, nor where there was nothing", async () => {
+    const w = worker({ "cold/erase org:a": files(), "cold/erase org:b": { groups: 0, documents: 0, next: null } });
+    const erase = (shard: string, o: object = {}) => coldErase({ ...w.o, shard, which: { all: true }, yes: true, ...o });
+    expect(await erase("org:a")).toBe(true);
+    expect(w.out()).toContain("1 file not in R2 as written, which the shard has let go of with the 7 documents that they had:\n  file 1 of orders");
+    expect([await erase("org:b"), await erase("org:b", { yes: false })]).toEqual([true, true]);
+    expect(w.out().split("\n").slice(-2)).toEqual(["org:b has no old rows in R2", "org:b has no old rows in R2"]);
+    expect([await erase("org:b", { json: true }), JSON.parse(w.out().slice(w.out().lastIndexOf("\n{")))]).toEqual([true, { shard: "org:b", groups: 0, documents: 0, damaged: [] }]);
+    expect(await erase("org:b", { which: { id: "x" } })).toBe(false);
+  });
+});
+
 describe("the command line", () => {
   it("takes one way to say which shards, and which rows", async () => {
     vi.stubEnv("EMBER_ADMIN_TOKEN", "");
     try {
       const line = (s: string) => main(["cold", ...s.split(" ").filter(Boolean)]);
-      for (const s of ["", "status", "status org:a --all", "status org:a --yes", "verify --kind= ", "restore", "restore org:a", "restore org:a --table t --from 2026-01-01", "restore org:a --id x --table t", "restore org:a --id x --all", "status --all --force", "erase org:a"]) await expect(line(s), s).rejects.toThrow("usage: ember cold");
+      for (const s of ["", "status", "status org:a --all", "status org:a --yes", "verify --kind= ", "restore", "restore org:a", "restore org:a --table t --from 2026-01-01", "restore org:a --id x --table t", "restore org:a --id x --all", "status --all --force", "erase org:a", "erase --all", "erase org:a --all --id x", "erase org:a --all --table t", "erase org:a --id x --for 7d", "wipe org:a"]) await expect(line(s), s).rejects.toThrow("usage: ember cold");
       await expect(line("restore org:a --table t --from 2026-01-01T10:00 --to 2026-01-02")).rejects.toThrow("--from: expected a day");
       await expect(line("restore org:a --table t --from 2026-01-01 --to 2026-02-31")).rejects.toThrow("--to: expected a day");
       await expect(line("restore org:a --table t --from 2026-01-02 --to 2026-01-02")).rejects.toThrow("--from has to be before --to");
-      for (const s of ["status --all", "verify org:a --force", "restore org:a --table t --from 2026-01-01 --to 2026-01-02T00:00Z --for 2d"]) await expect(line(s), s).rejects.toThrow("set EMBER_ADMIN_TOKEN");
+      for (const s of ["status --all", "verify org:a --force", "erase org:a --all", "erase org:a --id x", "restore org:a --table t --from 2026-01-01 --to 2026-01-02T00:00Z --for 2d"]) await expect(line(s), s).rejects.toThrow("set EMBER_ADMIN_TOKEN");
     } finally {
       vi.unstubAllEnvs();
     }

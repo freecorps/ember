@@ -310,6 +310,96 @@ const back = (t: T, a: { file: { id: number }; text: string }, which: (id: strin
   return t.driver.transaction(() => t.cold.restore(file, groupsOfLines(a.text.split("\n"), "orders", "closedAt").filter((g) => which(g.id)), until, t.clock.now));
 };
 
+/** The file is written again without the groups that `gone` names, and what counts no more. */
+const again = (t: T, id: number, text: string, gone: (id: string) => boolean = () => false, key = "cold/again") => {
+  const file = t.cold.file(id)!;
+  const there = t.cold.counting(file, groupsOfLines(text.split("\n").slice(0, file.upto), "orders", "closedAt"));
+  const kept = there.filter((g) => !gone(g.id));
+  const next = kept.map((g) => `${g.lines.join("\n")}\n`).join("");
+  const to = kept.length ? t.driver.transaction(() => t.cold.claimAgain(file, key, t.clock.now)) : null;
+  const { sum } = hash(kept.flatMap((g) => g.lines.map((l) => readLine(l).doc)));
+  const r = t.driver.transaction(() => t.cold.rewritten(file, to, kept, there.filter((g) => gone(g.id)), { bytes: next.length, size: next.length, sum }, t.clock.now));
+  return { ...r, text: next };
+};
+
+describe.each(FORMATS)("erased rows, %s", (_, opts) => {
+  test("are nowhere, and the others count as before, in a file that has nothing else", () => {
+    const t = at(shop, opts);
+    const file = addFile(t.driver, 1);
+    const ids = [60, 50, 40].map((d) => order(t, d * DAY, 2, { scan: file }));
+    const named = () => [t.cold.refs(file), t.sql(`SELECT "refcount" AS n FROM "_files"`)[0]!.n];
+    const a = archive(t);
+    expect(named()).toEqual([3, 3]);
+    const times = () => [...t.cold.times(t.cold.file(a.file.id)!, (sql, ...p) => t.driver.exec(sql, ...p).rows)];
+    expect(times().length).toBe(3);
+    const r = again(t, a.file.id, a.text, (id) => id === ids[0]);
+    expect([r.rows, named()]).toEqual([5, [2, 2]]);
+    expect(r.changes.map((c) => [c.table, c.before?._id === c.id, c.after])).toEqual(["orders", "lines", "lines", "notes", "notes"].map((x) => [x, true, null]));
+    expect(t.run((db) => db.get(ids[0] as never)).value).toBeNull();
+    expect(error(() => t.run((db) => db.get(ids[1] as never)))).toMatchObject({ code: "ArchivedDocument" });
+    const now = t.cold.file(a.file.id)!;
+    expect(now).toMatchObject({ key: "cold/again", rows: 10, upto: 10, back: 0, lo: NOW - 50 * DAY, hi: NOW - 40 * DAY, sum: hash(inFile({ file: now, text: r.text }).map((x) => x.doc)).sum });
+    expect(times()).toEqual([NOW - 50 * DAY, NOW - 40 * DAY]);
+    expect(t.cold.wrong(now, r.text.trim().split("\n").map(readLine).map((x) => ({ table: x.table, id: x.doc._id })))).toBeUndefined();
+    expect(t.cold.files("gone").map((f) => [f.key, f.bytes])).toEqual([["cold/x", a.text.length]]);
+    // What stays can still come back, and be erased.
+    expect(back(t, { file: a.file, text: r.text }, (id) => id === ids[1]).rows).toBe(5);
+    expect([again(t, a.file.id, r.text, () => true).rows, named(), t.cold.readable(), docs(t, "orders").map((d) => d._id)]).toEqual([5, [0, 1], [], [ids[1]]]);
+  });
+
+  test("of a table that the schema has no more", () => {
+    const t = at(shop, opts);
+    const file = addFile(t.driver, 1);
+    order(t, 40 * DAY, 1, { scan: file });
+    const a = archive(t);
+    const next = at(defineSchema({ shards, tables: { carts: defineTable({ org: v.string() }).shard("org", "org") } }) as never, { ...opts, driver: t.driver }) as T;
+    expect([again(next, a.file.id, a.text, () => true), next.cold.refs(file), t.sql(`SELECT "refcount" AS n FROM "_files"`)[0]!.n]).toMatchObject([{ rows: 3, changes: [] }, 0, 0]);
+  });
+});
+
+test("a file with lines that count no more is written again without them, some time after the last change", () => {
+  const t = at();
+  const ids = [60, 50, 40].map((d) => order(t, d * DAY));
+  const a = archive(t);
+  expect(t.cold.dirty(Infinity)).toEqual([]);
+  t.clock.now += 1000;
+  back(t, a, (id) => id === ids[0]);
+  expect([t.cold.dirty(NOW + 999).length, t.cold.dirty(NOW + 1000).length]).toEqual([0, 1]);
+  const r = again(t, a.file.id, a.text);
+  expect([r.changes, r.rows, t.cold.dirty(Infinity), t.cold.file(a.file.id)!.upto]).toEqual([[], 0, [], 10]);
+  // One that ended before its last line: that group is still in the shard.
+  t.clock.now += 40 * DAY;
+  order(t, 0);
+  const b = archive(t, { turn: 1, stop: 1 });
+  expect(t.cold.dirty(Infinity)).toEqual([]);
+  t.driver.transaction(() => t.cold.end(t.cold.files("moving")[0]!, t.clock.now));
+  expect(t.cold.dirty(Infinity).map((f) => f.id)).toEqual([b.file.id]);
+});
+
+test("no object goes that a file which is read has the name of, and none that the shard names is nobody's", () => {
+  const t = at();
+  const ids = [60, 50].map((d) => order(t, d * DAY));
+  const a = archive(t);
+  again(t, a.file.id, a.text, (id) => id === ids[0]);
+  expect([t.cold.forgotten(NOW - 1, 9), t.cold.forgotten(NOW, 9)]).toEqual([{ ids: [], keys: [] }, { ids: [2], keys: ["cold/x"] }]);
+  expect(t.cold.nameless(["cold/x", "cold/again", "cold/y"])).toEqual(["cold/y"]);
+  // As if only the first half of it had been saved.
+  t.driver.exec(`UPDATE _ember_cold SET key = 'cold/x' WHERE id = 1`);
+  expect(t.cold.forgotten(NOW, 9)).toEqual({ ids: [2], keys: [] });
+});
+
+test("a file whose number another one had before begins with nothing of it", () => {
+  const t = at();
+  const file = addFile(t.driver, 1);
+  order(t, 40 * DAY, 0, { scan: file });
+  const a = archive(t);
+  back(t, a, undefined, NOW);
+  t.driver.transaction(() => t.cold.forget(t.cold.forgotten(NOW, 9).ids));
+  expect(t.sql(`SELECT * FROM _ember_cold_refs`)).toEqual([]);
+  const b = archive(t);
+  expect([b.file.id, b.file.upto, t.cold.refs(file)]).toEqual([a.file.id, 1, 1]);
+});
+
 describe.each(FORMATS)("restored rows, %s", (name, opts) => {
   /** Every column of every row. (A classic table gives a row another number.) */
   const stored = (t: T) => TABLES.map((x) => t.sql(`SELECT * FROM "${x}"`).map(({ _rowid, ...r }) => JSON.stringify(name === "classic" ? r : { _rowid, ...r }, (_, v) => (v instanceof Uint8Array ? [...v] : v))).sort());
@@ -400,7 +490,16 @@ test("a group that is still in the shard is held by any of its rows, and one hel
   t.clock.now += 1.5 * DAY;
   t.patch(id, { n: 1 });
   expect(groupsNow(t)).toEqual([]);
+  // Open for a while, it is not old; it is held for longer all the same.
+  t.patch(id, { status: "open" });
+  expect(hold(note._id, NOW + 3 * DAY)).toBe(id);
+  t.patch(id, { status: "closed" });
   t.clock.now += DAY;
+  expect(groupsNow(t)).toEqual([]);
+  t.patch(id, { status: "open" });
+  t.clock.now += DAY;
+  expect(hold(id, NOW + 9 * DAY)).toBeNull();
+  t.patch(id, { status: "closed" });
   expect(groupsNow(t).map((g) => g.id)).toEqual([id]);
 });
 

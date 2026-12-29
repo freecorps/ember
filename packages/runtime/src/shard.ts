@@ -149,7 +149,7 @@ import {
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { Backoff, BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
-import { ColdMover, type ColdBucket, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer } from "./cold.ts";
+import { COLD_ACCEPTED, ColdMover, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer } from "./cold.ts";
 import { COLD_FILES, ColdFiles } from "./cold-read.ts";
 import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
@@ -1584,6 +1584,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       blocked: () => (this.restoring !== null ? "a restore" : !this.shardName || this.gatedOnCatalog() ? "the shard's registration in the catalog" : null),
       transaction: (fn) => this.driver.transaction(fn),
       commit: (fn) => this.commitCold(fn),
+      startOver: (fn) => {
+        const epoch = crypto.randomUUID();
+        this.driver.transaction(() => (fn(), this.replaced(epoch)));
+        this.resetSubscribers(epoch, "ember cold erase");
+      },
+      restoredAt: () => this.blobRestores.lastAt(),
       restoreHold: (ms) => this.blobs.restoreHold(r2BucketOf(this.env) as unknown as BlobBucket, ms),
       arm: () => this.armAlarm(),
       background: (p) => this.ctx.waitUntil(p),
@@ -8439,6 +8445,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async coldRestore(shard: string, o: ColdRestoreRequest): Promise<FileResult<ColdRestoreAnswer>> {
     return this.coldOp(shard, () => this.cold.restore(o));
   }
+  /** RPC (admin `POST /api/_ember/cold/erase`): old rows are deleted for good, those of one file at a time. */
+  async coldErase(shard: string, o: ColdEraseRequest): Promise<FileResult<ColdEraseAnswer>> {
+    return this.coldOp(shard, () => this.cold.erase(o));
+  }
   private async coldOp<T>(shard: string, fn: () => Promise<T>): Promise<FileResult<T>> {
     this.setShardName(shard);
     const stop = this.refused ?? this.readOnlyStop;
@@ -10499,6 +10509,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               // So is what Better Auth's inboxes hold and applied (#235): every user is asked for, their sessions in full.
               if (this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length) sessionForget(this.driver);
               this.oweInboxAudit({ rows: [], bookmark: "" });
+              this.setMeta(COLD_ACCEPTED, String(accepted.at));
               this.writeAlarm(Date.now() + 1_000);
             },
           },
@@ -11340,6 +11351,7 @@ export const SHARD_ENTRY_POINTS = [
   "coldStatus",
   "coldVerify",
   "coldRestore",
+  "coldErase",
   "status",
   "browse",
   "inspect",

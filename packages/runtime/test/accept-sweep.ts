@@ -7,7 +7,7 @@ import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import { cutTest, dumpTables } from "../src/cut-test.ts";
 import { byHand } from "./alarms.ts";
-import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, fillCopies, filled, forget, fresh, inside, metaOf, mutate, oldRowsWhole, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
+import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, erasedWhole, fillCopies, filled, forget, fresh, inside, metaOf, mutate, oldRowsWhole, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -28,6 +28,8 @@ const namedFiles = (s: DurableObjectState): Record<string, number> => {
     }
   }
   if (exists(s, "_ember_cold_refs")) for (const r of rows("SELECT id, n FROM _ember_cold_refs")) out[String(r.id)] = (out[String(r.id)] ?? 0) + Number(r.n);
+  // (Archived rows that were erased: what named it adds up to nothing.)
+  for (const [f, n] of Object.entries(out)) if (!n) delete out[f];
   return out;
 };
 
@@ -63,6 +65,9 @@ async function healthy(shard: string, as: string, stopped: string, kept: Record<
     if (kept?.[table]) expect(all, table).toEqual(kept[table].all);
   }
   if (rowsOf(stopped, "_ember_cold").some((r) => r[4] === "moving")) expect(await inside(shard, (_i, s) => oldRowsWhole(dumpTables(s.storage.sql)))).toBe(true);
+  if (rowsOf(stopped, "_ember_cold")[0]?.[4] === "done") expect(await inside(shard, (_i, s) => erasedWhole(dumpTables(s.storage.sql)))).toBe(true);
+  // (A file that was written again may have lost its new name.)
+  expect(Number(meta.cold_accepted)).toBeGreaterThan(0);
   expect(files.counted).toEqual(files.named);
   for (const f of Object.keys(files.named)) expect(files.all).toContain(f);
   // A copy is only there to be filled again by its source.
