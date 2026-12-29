@@ -86,3 +86,28 @@ it("a table whose fields and indexes take all of the 100 columns has none for wh
   });
   await runInDurableObject(shardStub(`f4-wide-${crypto.randomUUID()}`), (_i, state) => expect(open(state, 32)).toEqual([100, false, [32]]));
 });
+
+it.each([
+  ["a field added", 0, 0, 44, 51, false],
+  ["a field in place of another", 1, 10, 34, 50, true],
+] as const)("a migration of a table with 100 columns has at no moment more: %s", async (_, first, led, plain, more, stays) => {
+  // `org`, the fields from the `from`th on, an index of `org` with each of the first ones and an index of each of the next ones.
+  const table = (from: number, fields: number) => {
+    let t: any = defineTable({ org: v.string(), ...Object.fromEntries(Array.from({ length: fields }, (_, i) => [`f${from + i}`, v.optional(v.number())])) }).shard("org", "org" as never);
+    for (let i = 0; i < led; i++) t = t.index(`o${i}`, ["org", `f${1 + i}`]);
+    for (let i = 0; i < plain; i++) t = t.index(`i${i}`, [`f${1 + led + i}`]);
+    return t;
+  };
+  await runInDurableObject(shardStub(`f4-peak-${crypto.randomUUID()}`), (_i, state) => {
+    const open = (t: any) => {
+      const engine = createEngine({ schema: defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { t } }), driver: new DoSqlDriver(state.storage), functions: {}, shardName: () => "org:a", indexBuildBudget: INDEX_BUILD_BUDGET });
+      engine.migrate();
+      engine.runMutation(mutationGeneric({ handler: (ctx) => void (ctx.db as any).insert("t", { org: "a", f1: 1 }) }) as any, {});
+      const columns = state.storage.sql.exec("SELECT name FROM pragma_table_xinfo('t')").toArray().map((r) => String(r.name));
+      const found = engine.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(led ? "o0" : "i0", (q: any) => (led ? q.eq("org", "a") : q).eq("f1", 1)).collect() }) as any).value as unknown[];
+      return [columns.length, columns.includes("_own_org"), found.length];
+    };
+    expect(open(table(0, 50))).toEqual([100, true, 1]);
+    expect(open(table(first, more))).toEqual([100, stays, 2]);
+  });
+});

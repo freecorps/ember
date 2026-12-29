@@ -916,7 +916,8 @@ function planTable(
   let stays = now !== undefined && now.field === own!.field && now.value === own!.value;
   // To drop a key's column rewrites the table, once for each index. Too much for the start of a large one, which stays as it is: what it
   // stores is right for the rows it has, and it takes no row with another key (`misplaced`) until the operator's upgrade.
-  if (own && !stays && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
+  // (Only for the indexes that stay: the column of another is dropped in any case, and the one that says what is left out takes no bytes.)
+  if (own && !stays && dbIndexesOf(t).some((i) => leftOut(i, have.storage) && have.columns.has(keyColumn(i, have.storage) ?? "")) && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
     if (!fits(table, t, own)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
     stays = true;
     notes.push({ op: "noop", table, field: own.field, reason: `its index keys leave out ${own.field}, and it has more than ${COMPACT_MAX_ROWS} documents, too many to put it back while deploying: a row with another value than this shard's key is still refused` });
@@ -979,8 +980,11 @@ function planTable(
   if (have.storage.compact && !have.storage.legacy && have.columns.has("_legacy")) {
     notes.push({ op: "createLegacyIndex", table, sql: [legacyIdIndexSql(table)] });
   }
-  // Drops first (a column cannot be dropped while indexed), then columns, then creates.
-  return [...dropSteps, ...columnSteps, ...notes, ...createSteps];
+  // Drops first (a column cannot be dropped while indexed), then columns, then creates. Of the columns too, so that a table at SQLite's
+  // limit has at no moment more than before or after.
+  const columns = [...columnSteps, ...notes];
+  const drops = (s: MigrationStep) => s.op === "dropColumn" || s.op === "keepShardKey";
+  return [...dropSteps, ...columns.filter(drops), ...columns.filter((s) => !drops(s)), ...createSteps];
 }
 
 // ------------------------------------------------------------------------------------------------ apply
@@ -1116,12 +1120,17 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
   const until = Number(job.until);
   const spec = t.indexes.find((i) => i.name === index);
   const isDb = String(job.kind) === "db";
+  const key = isDb ? storedKeys(t, storageOf(table)).find((k) => k.name === index) : undefined;
+  if (isDb && !key) {
+    // Nothing to fill: the schema has no such index, or it is read as the primary key. A migration saved halfway and then rolled back staged it.
+    driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
+    return { table, index, processed: 0, indexReady: true };
+  }
   let processed: number;
   let end: number;
   if (isDb || spec?.kind === AGGREGATE_KIND) {
     // One read of the batch's rows (the index's own fields only, not whole documents): its size and last rowid are
     // the step's boundary.
-    const key = isDb ? storedKeys(t, storageOf(table)).find((k) => k.name === index)! : undefined;
     const fields = key ? key.fields : aggregateFields(spec as AggregateSpec);
     // An aggregate reading an encrypted field also reads `_e2ee` (to leave encrypted documents out, below).
     const clearOnly = !isDb && readsEncrypted(t.e2ee, spec!);

@@ -24,16 +24,17 @@ export function misplaced(
   shard: string | null | undefined,
   before?: Record<string, unknown>,
   own?: OwnKey,
-): { message: string; data: { table: string; field: string; expected: string; shard: string } } | undefined {
+): Misplaced | undefined {
+  // Both are asked, for the schema may name another field than the one that the keys leave out. Where both refuse, the schema's says it better.
+  const no = byRule(table, t, fields, shard, before);
+  if (no || !own || fieldOf(fields, own.field) === own.value) return no;
+  return { message: `${table}.${own.field} must be the string ${JSON.stringify(own.value)} in every row of this shard, whose index keys leave it out (docs/design/key-format-4.md §6)`, data: { table, field: own.field, expected: own.value, shard: shard ?? "" } };
+}
+
+type Misplaced = { message: string; data: { table: string; field: string; expected: string; shard: string } };
+
+function byRule(table: string, t: Pick<TableManifest, "shard">, fields: Record<string, unknown>, shard: string | null | undefined, before?: Record<string, unknown>): Misplaced | undefined {
   const s = t.shard;
-  if (own) {
-    const x = fieldOf(fields, own.field);
-    if (x === own.value) return undefined;
-    // (The rule below says it better, unless it has nothing against the value.)
-    if (!s || !shard || `${s.name}:${keyOf(x)}` === shard) {
-      return { message: `${table}.${own.field} must be the string ${JSON.stringify(own.value)} in every row of this shard, whose index keys leave it out (docs/design/key-format-4.md §6)`, data: { table, field: own.field, expected: own.value, shard: shard ?? "" } };
-    }
-  }
   if (!s || !shard) return undefined;
   const value = keyOf(fieldOf(fields, s.field));
   if (before && keyOf(fieldOf(before, s.field)) === value) return undefined;

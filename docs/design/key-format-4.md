@@ -102,7 +102,7 @@ Live subscriptions see nothing: read sets, versions and cursors are logical, and
 
 **Taking `.shard()` off, or giving it another kind, field or a type that is not strings alone,** is a change of every index led by the shard key. The migration drops `_s_*` and `_own_*`, and makes those indexes again as `_t_*`, like any index whose fields change: over few rows in the same transaction, else staged, and a query on one waits until it is built. The table's other indexes stay. The same happens to a table that grows to where `_own_*` has no column left.
 
-Dropping a column rewrites the table, so over 100,000 rows the migration does not do this. The table keeps leaving the key out, which is right for every row that it has, and a write of another key stays refused (`WrongShard`) until the upgrade makes its keys whole. If the reason was the limit of columns, the deploy refuses the schema and says so.
+Dropping a key's column rewrites the table, so over 100,000 rows the migration does not do this while an index that it had is still led by the key. The table keeps leaving the key out, which is right for every row that it has, and a write of another key stays refused (`WrongShard`) until the upgrade makes its keys whole. If the reason was the limit of columns, the deploy refuses the schema and says so.
 
 A table that is not `_s_*` changes nothing ([shard-key.md §2](shard-key.md)). Putting `.shard()` back does not leave the key out again, because a row may be of another shard by then: that is for the upgrade.
 

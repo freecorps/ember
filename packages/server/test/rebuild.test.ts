@@ -93,7 +93,7 @@ const unused = defineSchema({
 });
 const used = defineSchema({ tables: { docs: defineTable(doc).index("by_n", ["n"]), other: defineTable({ at: v.number() }) } });
 /** A table whose index keys leave out the key of its shard, `SHARD`'s, and without `.shard()` one whose keys have it. */
-const placed = (sharded: boolean, by: ["org", "s"] | ["org", "n"], more = false) => {
+const placed = (sharded: boolean, by: ["org"] | ["org", "s"] | ["org", "n"], more = false) => {
   const t = defineTable({ org: v.string(), s: v.string(), n: v.number() });
   const u = (sharded ? t.shard("org", "org") : t).index("by_org_x", by as ["org", "s"]).index("by_s", ["s"]);
   return defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { docs: defineTable(doc), other: defineTable({ at: v.number() }), mine: more ? u.index("by_n", ["org", "n"]) : u.index("by_org", ["org"]) } });
@@ -148,6 +148,7 @@ const scenarios: Record<string, Scenario> = {
   "an import takes a table back to classic storage": { from: base, to: base, run: (e) => void e.importer.begin({ tables: ["docs"], foreignIds: { convex: { 1: "docs" } } }) },
   "index keys that left the shard key out have it again": { from: placed(true, ["org", "s"]), to: placed(false, ["org", "s"]), fill: fillPlaced },
   "indexes of a table that leaves the shard key out": { from: placed(true, ["org", "s"]), to: placed(true, ["org", "n"], true), fill: fillPlaced },
+  "an index on nothing but the shard key that is left out gets another field": { from: placed(true, ["org"]), to: placed(true, ["org", "n"]), fill: fillPlaced },
   "an import takes a table that leaves the shard key out back to classic storage": { from: placed(true, ["org", "s"]), to: placed(true, ["org", "s"]), fill: fillPlaced, run: (e) => void e.importer.begin({ tables: ["mine"] }) },
   "an import takes a format 2 table back to classic storage": { from: base, to: base, start: { compactFormat: 2 }, end: { compactFormat: 2 }, run: (e) => void e.importer.begin({ tables: ["docs"] }) },
 };

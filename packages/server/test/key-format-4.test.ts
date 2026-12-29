@@ -480,19 +480,55 @@ describe("which tables are of format 4", () => {
       const wide = v.union(v.string(), v.number());
       expect(open(d, nested(wide), { key: wide }).staged).toEqual(["by_org", "by_org_s"]);
       expect(forms(d).toSorted()).toEqual(["_t_by_org", "_t_by_org_s", "t__by_org", "t__by_org_s"]);
-    });
+      // Over many rows it stays out, and only the shard's own string is taken.
+      const many = createNodeSqliteDriver();
+      open(many, nested(v.string())).tx((db) => db.insert("t", { o: { org: "a" }, s: "x" }));
+      many.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO t (_rowid, _id, _creationTime, _json, s, _s_by_org_s) SELECT i, 'x' || i, i / 1000.0, '{"o":{"org":"a"}}', '', x'0700' FROM n`);
+      const e = open(many, nested(wide), { key: wide });
+      expect([e.steps, forms(many)]).toEqual([["noop", "noop"], ["_s_by_org_s", "_own_o.org", "t__by_org_s"]]);
+      for (const x of [1, "b"]) expect(outcome(() => e.tx((db) => db.insert("t", { o: { org: x }, s: "z" })))).toEqual({ error: "WrongShard" });
+    }, 60_000);
 
+    /** 100,000 rows more, of one other key. */
+    const MANY = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO t (_rowid, _id, _creationTime, org, s, _s_by_org_s, _t_by_s) SELECT i, 'x' || i, i / 1000.0, 'a', '', x'0700', x'0700' FROM n`;
     test("a table of many rows keeps it out, and refuses another key, instead of being rewritten when the shard starts", () => {
       const d = createNodeSqliteDriver();
       open(d, both(notes().shard("org", "org"))).tx((db) => ["y", "x"].forEach((s) => db.insert("t", { org: "a", s })));
-      d.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO t (_rowid, _id, _creationTime, org, s, _s_by_org_s, _t_by_s) SELECT i, 'x' || i, i / 1000.0, 'a', '', x'0700', x'0700' FROM n`);
+      d.exec(MANY);
       const now = open(d, both(notes()).index("by_n", ["org", "s"]));
       expect([now.steps, forms(d)]).toEqual([["noop", "createIndex"], ["_s_by_org_s", "_t_by_s", "_own_org", "_s_by_n", "t__by_n", "t__by_org_s", "t__by_s"]]);
       expect(outcome(() => now.tx((db) => db.insert("t", { org: "b", s: "z" })))).toEqual({ error: "WrongShard" });
       expect(now.tx((db) => db.query("t").withIndex("by_org_s", (q: any) => q.eq("org", "a").eq("s", "x")).collect()).map((x: Row) => x.s)).toEqual(["x"]);
-      // A deploy that finds few rows puts it back.
+      // By every schema that would let another key in, on every write.
+      const refused = (e: ReturnType<typeof open>, insert: Row, change: Row) => {
+        expect(e.steps).toContain("noop");
+        expect(forms(d)).toContain("_own_org");
+        const id = e.tx((db) => db.query("t").withIndex("by_s", (q: any) => q.eq("s", "x")).first())._id;
+        for (const write of [(db: any) => db.insert("t", insert), (db: any) => db.patch(id, change), (db: any) => db.replace(id, insert)]) expect(outcome(() => e.tx(write))).toEqual({ error: "WrongShard" });
+        expect(e.all("by_org_s", "b")).toEqual([]);
+      };
+      refused(open(d, both(notes())), { org: "b", s: "z" }, { org: "b" });
+      refused(open(d, both(notes().shard("team", "org")), { kind: "team" }), { org: "b", s: "z" }, { org: "b" });
+      const other = open(d, both(notes().shard("org", "s")));
+      refused(other, { org: "b", s: "a" }, { org: "b", s: "a" });
+      // The key that is left out does not excuse the schema's own rule.
+      expect(outcome(() => other.tx((db) => db.insert("t", { org: "a", s: "b" })))).toEqual({ error: "WrongShard" });
+      other.tx((db) => db.insert("t", { org: "a", s: "a" }));
+      refused(open(d, both(notes()), { valid: false }), { org: 1, s: "z" }, { org: null });
+      // With no index left that leaves it out, there is nothing to make again.
+      const none = open(d, notes(v.optional(v.string())).index("by_s", ["s"]));
+      expect([none.steps.includes("keepShardKey"), forms(d)]).toEqual([true, ["_t_by_s", "t__by_s"]]);
+      expect(none.tx((db) => db.insert("t", { s: "z" }))).toMatch(/^t_/);
+    }, 60_000);
+
+    test("a table that had many rows, and has few, has it put back", () => {
+      const d = createNodeSqliteDriver();
+      open(d, both(notes().shard("org", "org"))).tx((db) => ["y", "x"].forEach((s) => db.insert("t", { org: "a", s })));
+      d.exec(MANY);
+      expect(open(d, both(notes())).steps).toEqual(["noop"]);
       d.exec("DELETE FROM t WHERE _rowid <= 100000");
-      const later = open(d, both(notes()));
+      // (The next deploy that changes the schema.)
+      const later = open(d, both(notes()).index("by_n", ["s", "org"]));
       expect(later.steps).toContain("keepShardKey");
       expect(later.all("by_org_s")).toEqual([["a", "x"], ["a", "y"]]);
     }, 60_000);
