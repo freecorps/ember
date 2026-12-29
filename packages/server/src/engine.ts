@@ -88,6 +88,7 @@ import {
 } from "./scheduled.ts";
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
+import { childrenOf, type WithinManifest } from "./groups.ts";
 import { checkPlace } from "./shard-key.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -790,6 +791,8 @@ const remember = (cache: Map<string, SqlRow>, id: string, row: SqlRow) => {
  */
 const LOSSY_TEXT = /[\u0000]|\p{Cs}/u;
 const storesAsIs = (s: string): boolean => !LOSSY_TEXT.test(s);
+/** How many children of a deleted parent are read at a time. */
+const CASCADE_BATCH = 100;
 /** What a lossy string (`storesAsIs`) may have read back as: its key was written from what it was before. */
 const MAYBE_LOSSY = /[\u0000\ufffd]/;
 
@@ -811,6 +814,8 @@ class EngineImpl implements Engine {
   private readonly filterPushdown: boolean;
   /** The pushed form of each run's `.filter()` (built on its first batch, the same object for the next ones). */
   private readonly pushedFilters = new WeakMap<FilterExpr, { t: TableRuntime; pushed: PushedFilter | undefined }>();
+  /** By parent table, the tables whose rows its delete refuses or deletes (`.within()` with an `onDelete`). */
+  private readonly children = new Map<string, Array<WithinManifest & { child: string }>>();
   private readonly functions: Map<string, AnyRegisteredFunction | RegisteredHttpAction>;
   private readonly now: () => number;
   private readonly random: () => number;
@@ -933,6 +938,10 @@ class EngineImpl implements Engine {
         ...(t.e2ee ? { e2ee: { ...e2eePlan(name, t.document, t.e2ee, hasFiles), aggregatesClearOnly: aggregates.map((a) => readsEncrypted(t.e2ee, a)) } } : {}),
       });
       this.prefixes.set(t.idPrefix, name);
+    }
+    for (const [parent, of] of childrenOf(this.manifest)) {
+      const acting = of.filter((c) => c.onDelete);
+      if (acting.length) this.children.set(parent, acting);
     }
     // App tables only (their logical name is the physical one).
     this.triggers = resolveTriggers(this.manifest, o.triggers);
@@ -1719,6 +1728,53 @@ class EngineImpl implements Engine {
       return fields;
     };
     /**
+     * `.within()` (groups.ts): the parent is in this shard, and a stored row keeps the one it has. A row whose parent is gone
+     * (from before `.within()`, an import, or a parent deleted with `onDelete: "none"`) may be given one that is there.
+     */
+    const checkParent = (table: string, w: WithinManifest, fields: Record<string, unknown>, before: Doc | undefined): void => {
+      const parent = fields[w.field];
+      // Its row is not decoded: only whether it is there.
+      const there = (id: unknown): boolean => {
+        if (typeof id !== "string" || this.tableOfId(id) !== w.table) return false;
+        if (tx.rows?.has(id)) return true;
+        tx.docs(1);
+        return selectById(tx.exec, w.table, this.table(w.table).storage, id, "1") !== undefined;
+      };
+      if (before) {
+        if (parent === before[w.field]) return;
+        if (there(before[w.field])) throw new EmberError("ValidationError", `${table}.${w.field} cannot change: the row stays with its parent, ${String(before[w.field])} (.within("${w.table}", "${w.field}"))`, { path: w.field });
+      }
+      if (!there(parent)) throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
+    };
+    /** The next children of `id` in `c.child`, by its index: read into the row cache, from which each delete takes its own. */
+    const childrenIn = (c: WithinManifest & { child: string }, id: string, limit: number): string[] => {
+      if (this.staged.has(`${c.child}\u0000${c.index}`)) throw new EmberError("IndexNotReady", `Index ${c.child}.${c.index} is still backfilling, and deleting a ${c.table} document needs it (.within())`);
+      const { lo, hi } = rangeFor([id]);
+      return sqlScan(tx.exec, this.table(c.child), c.index, lo, hi, true, limit, "row").map((r) => {
+        const child = String(r.row!._id);
+        if (tx.rows) remember(tx.rows, child, r.row!);
+        return child;
+      });
+    };
+    /**
+     * Deletes the children of `id`, or refuses. Before the parent goes, so that a child's triggers still find it. Again until
+     * a pass finds none: the triggers may have inserted children in a table that was done with.
+     */
+    const deleteChildren = (id: string, of: ReadonlyArray<WithinManifest & { child: string }>): void => {
+      for (let found = true; found; ) {
+        found = false;
+        for (const c of of) {
+          if (c.onDelete === "restrict" && childrenIn(c, id, 1).length) {
+            throw new EmberError("ChildrenExist", `${id} cannot be deleted: ${c.child} has documents within it (onDelete: "restrict")`, { table: c.table, id, child: c.child });
+          }
+        }
+        for (const c of of) {
+          if (c.onDelete !== "cascade") continue;
+          for (let ids; (ids = childrenIn(c, id, CASCADE_BATCH)).length; found = true) for (const child of ids) if (read(child)) deleteOne(child);
+        }
+      }
+    };
+    /**
      * Checks a document about to be written (`before`: the stored one it replaces); returns its encoded size (`bytesWritten`
      * counts it when it is written).
      */
@@ -1738,6 +1794,7 @@ class EngineImpl implements Engine {
       }
       // After the schema: the field is there, and of the key's type.
       if (t.manifest.shard) checkPlace(t.name, t.manifest, fields, this.shardName(), before);
+      if (t.manifest.within) checkParent(t.name, t.manifest.within, fields, before);
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {
         throw new EmberError("DocumentTooLarge", `Document for ${t.name} is ${size} bytes (limit ${tx.limits.documentSize})`);
@@ -2006,11 +2063,21 @@ class EngineImpl implements Engine {
       else replaceRaw(cur, id, value);
     });
     const deleteOne = (id: string): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-      const cur = getRaw(id);
+      let cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      wroteDocument(tx.usage, 0);
-      tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
-      record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
+      const remove = ({ t, row, doc }: NonNullable<typeof cur>): void => {
+        wroteDocument(tx.usage, 0);
+        tx.exec(`DELETE FROM ${q(t.name)} WHERE "_rowid" = ?`, Number(row._rowid));
+        record(t.name, id, doc, null, Number(row._rowid));
+      };
+      const children = this.children.get(cur.t.name);
+      if (!children) return remove(cur);
+      // All or none, also when the handler catches the refusal of one of them.
+      atomic(() => {
+        deleteChildren(id, children);
+        // Their triggers may have changed the parent, or deleted it.
+        if ((cur = getRaw(id))) remove(cur);
+      });
     });
     const write = {
       ...db,

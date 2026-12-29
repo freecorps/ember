@@ -12,6 +12,7 @@ Cloudflare and no Node-only API. Each file starts with a comment that says more.
 - **The schema that shards run** (app, components, replicas and projections) is `schemaInService` in `projection-target.ts`: the Worker, `emberTest` and the CLI all take the version from it (#502).
 - **Types**: `DataModelFromSchema` stays a mapped type at its top, or `DataModel` loses its name and the checker walks every table per function (#725, `test/data-model.typecheck.ts`).
 - **Where a row of a `.shard()` table may be** (#214, [shard-key.md](../design/shard-key.md)): one rule, `misplaced` in `shard-key.ts`, for the engine's writes, the import and the CLI's dry run (`test/shard-key.test.ts`). Keys without the shard field and groups that are never split will rely on it: a new way to write a row has to ask it.
+- **Rows that stay with their parent** (`.within()`, #224, [within.md](../design/within.md)): `groups.ts` has the declaration's checks, a row's root and the planner of cuts; `engine.ts` has the parent's check (`checkParent`) and the deletes (`deleteChildren`) (`test/within.test.ts`).
 - **Imported ids** in `foreignIds.ts`: a Convex id whose table number the shard does not know is accepted in the app's scope and has no document (#803, `test/foreign-unknown.test.ts`).
 
 ## Reads and writes

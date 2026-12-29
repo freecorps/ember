@@ -60,6 +60,8 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   CommandNotRoutable: "nothing",
   CommandKeyReused: "nothing",
   DocumentExists: "nothing",
+  ParentNotFound: "nothing",
+  ChildrenExist: "nothing",
   LimitExceeded: "nothing",
   Unavailable: "nothing",
 };

@@ -88,6 +88,10 @@ export type EmberErrorCode =
   | "CommandNotRoutable"
   /** `ctx.authCommands` under an `opts.key` whose first command is still pending with other content (#235). */
   | "CommandKeyReused"
+  /** A row of a `.within(parent, field)` table whose parent is not in this shard. `data`: `{ table, field, parent }`. */
+  | "ParentNotFound"
+  /** A delete of a row that others are within, with `onDelete: "restrict"`. `data`: `{ table, id, child }`. */
+  | "ChildrenExist"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**
@@ -339,6 +343,8 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "MigrationRefused",
   "ReadOnlyTable",
   "DocumentExists",
+  "ParentNotFound",
+  "ChildrenExist",
   "bad_shard",
 ]);
 

@@ -100,6 +100,10 @@ export type ErrorCode =
   | "LimitExceeded"
   /** `insert(table, doc, { id })` with an id (or µs slot) already taken: an insert never overwrites */
   | "DocumentExists"
+  /** A row of a `.within()` table whose parent is not in the shard */
+  | "ParentNotFound"
+  /** A delete of a row that others are within (`onDelete: "restrict"`) */
+  | "ChildrenExist"
   | "SchemaError"
   | "MigrationRefused"
   | "StorageFormatTooNew"
