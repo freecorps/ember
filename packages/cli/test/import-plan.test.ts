@@ -297,7 +297,7 @@ let text = "";
 vi.mock("../src/build.ts", async (original) => ({
   ...(await original<typeof import("../src/build.ts")>()),
   loadProjectCode: async () => ({
-    schema: defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: defineTable({ org: v.string(), title: v.string() }), users: defineTable({ org: v.string() }) } }),
+    schema: defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: defineTable({ org: v.string(), title: v.string(), body: v.optional(v.blob()) }), users: defineTable({ org: v.string() }) } }),
     codeHash: text,
     importConfig: defineImport({ route }),
   }),
@@ -525,6 +525,53 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
     }
   });
 
+  it.runIf(modern).each(["a refusal", "late"])("--fresh that goes on after %s and stops before its own plan is whole leaves the question open: a plain run asks again, and sends nothing", async (what) => {
+    const zip = await snapshot(`open-${what}.zip`, { notes: [{ org: "a", title: "x" }] });
+    [route, text] = [byOrg, "a"];
+    let lost = true;
+    const e = environment((c) => (c.path === "ask" ? (what === "late" ? Response.json({ ok: true, value: { state: "late" } }) : no(409, "MigrationRefused")) : lost ? new Response("lost", { status: 502 }) : undefined));
+    await expect(e.run(zip)).rejects.toThrow("lost");
+    const plan = e.calls[0]!.plan!;
+    lost = false;
+    e.calls.length = 0;
+    route = () => { throw new Error("stopped in the pass"); };
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("stopped in the pass");
+    route = byOrg;
+    await expect(e.run(zip)).rejects.toThrow(/org:a (does not say|has had a later)/);
+    expect(e.calls.map((c) => [c.path, c.plan])).toEqual([["ask", plan], ["ask", plan]]);
+    await e.run(zip, { fresh: true });
+    expect(e.calls.filter((c) => c.path === "write").map((c) => c.replaces)).toEqual([[plan]]);
+  });
+
+  it("a shard that cannot be finished stays open and stops the run, also where nothing goes now, and `bad_shard` counts only there", async () => {
+    const zip = await snapshot("unfinished.zip", { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }] });
+    [route, text] = [byOrg, "a"];
+    let code: string | null = "MigrationRefused";
+    const e = environment((c) => (c.path === "finish" && c.shard === "org:a" && code ? no(409, code) : undefined));
+    await expect(e.run(zip)).rejects.toThrow("MigrationRefused");
+    code = "bad_shard";
+    await expect(e.run(zip)).rejects.toThrow("bad_shard");
+    code = "MigrationRefused";
+    [route, text] = [() => "org:b", "b"];
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("MigrationRefused");
+    code = null;
+    e.calls.length = 0;
+    await e.run(zip);
+    expect(e.calls.map((c) => `${c.path} ${c.shard}`)).toContain("finish org:a");
+  });
+
+  it("each --fresh names the documents that it finds invalid, and the file has them once", async () => {
+    const zip = await snapshot("invalid.zip", { notes: [{ org: "a", title: "x" }, { org: "a", title: "y", body: 1 }] });
+    [route, text] = [byOrg, "a"];
+    const e = environment();
+    const lines = (f: string | null) => readFileSync(f!, "utf8").split("\n").filter(Boolean).length;
+    for (const fresh of [false, true, true, false]) {
+      const r = await e.run(zip, { fresh });
+      expect([fresh, lines(r.invalidFile)]).toEqual([fresh, 1]);
+      if (fresh) expect(r.invalid).toHaveLength(1);
+    }
+  });
+
   it("a shard that the schema does not have holds up no later run, once `route` is right", async () => {
     const zip = await snapshot("kind.zip", { notes: [{ org: "a", title: "x" }] });
     for (const lost of [false, true]) {
@@ -581,7 +628,9 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
     lost = true;
     await expect(e.run(zip, { fresh: true })).rejects.toThrow("lost");
     lost = false;
-    expect((await e.run(zip, { fresh: true })).invalid).toHaveLength(1);
+    const r = await e.run(zip, { fresh: true });
+    expect(r.invalid).toHaveLength(1);
+    expect(readFileSync(r.invalidFile!, "utf8").split("not this one")).toHaveLength(2);
   });
 
   it.runIf(modern)("a request without an answer is asked for once, and what the shard says counts: its documents are not sent again, and the next number follows", async () => {

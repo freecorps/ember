@@ -471,8 +471,9 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
  * Ends the plan of `o`: what was sent of it goes to the known set and the record, and then the state file no longer names it. A stop before
  * that finds the same plan again, and does the same. `done`: its tables are.
  *
- * `fresh`: a plan or a known set that cannot be read is no end. What was sent of it is then not known, which only `--fresh` can go on from:
- * so that is in the memory of this run alone, and the files, which stop every other run, stay as they are until `startPlan`.
+ * `fresh`: that is in the memory of this run alone, and the files stay as they are until `startPlan`: a stop before it leaves a plan with a
+ * request that nobody knows the end of to every later run, which has to ask for it too. A plan or a known set that cannot be read is no end
+ * then. It goes on to stop every run without `--fresh`.
  */
 export async function settle(at: ImportPaths, o: Opened, { done = false, fresh = false } = {}): Promise<void> {
   const { live, state } = o;
@@ -484,7 +485,7 @@ export async function settle(at: ImportPaths, o: Opened, { done = false, fresh =
     plan.close();
     throw e;
   });
-  if (!found || o.unread) {
+  if (!found || fresh) {
     o.places = withPlan(o.places, plan, found ? found.tried : null);
     state.open = [...new Set([...state.open, ...live.shards()])].sort();
     delete state.plan;

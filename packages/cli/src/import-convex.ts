@@ -705,9 +705,11 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     const pipe = makePipeline(manifest, config, p.tables, undefined, tableOfId);
     const upload = new Set(p.tables.filter((t) => !only || only.has(t)));
     const sends = pipe.order.filter((t) => upload.has(t));
+    // (The pass of `--fresh` writes a file of its own, which `startPlan` puts in the place of the old one.)
+    let invalidFile = files?.invalid;
     const recordInvalid = (table: string, shard: string | null, id: string | null, message: string) => {
       if (report.invalid.length < 100) report.invalid.push({ table, id, shard, message });
-      if (files && !o.dryRun) appendFileSync(files.invalid, `${JSON.stringify({ table, shard, id, message })}\n`);
+      if (files && !o.dryRun) appendFileSync(invalidFile!, `${JSON.stringify({ table, shard, id, message })}\n`);
     };
     const passed = (pass: Record<string, PassTable>) => {
       for (const [t, { read, invalid, skipped, orphans, shards }] of Object.entries(pass)) Object.assign(report.tables[t]!, { read, invalid, skipped, orphans, shards });
@@ -733,6 +735,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`);
     warnOfOthers(files, o.target!.url, log);
     const was = (opened = await openImport(files, { look: false, fresh: !!o.fresh }, (sent) => refuseCopies(manifest, sent), log));
+    rmSync(`${files.invalid}.tmp`, { force: true });
     if (was.gap) log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
     // (Asked for once something is to be sent: a finished import sends nothing.)
     let has: Promise<string[]> | undefined;
@@ -783,11 +786,13 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         refuseCopies(manifest, sentCopies(manifest, was));
         log(`resuming the import recorded in ${files.state} (--fresh starts over)`);
       }
+      if (o.fresh) invalidFile = `${files.invalid}.tmp`;
       const found = await pass(was, replaces);
       passed(found.tables);
       warnings.push(...found.warnings);
       refs = found.refs;
       await startPlan(files, was, found, o.target!.url, !!o.fresh);
+      invalidFile = files.invalid;
     }
     const state = was.state!;
     const save = () => saveState(files, state);
@@ -1055,7 +1060,7 @@ async function passOver(x: {
         tr.invalid++;
         const docId = typeof doc._id === "string" ? doc._id : null;
         // (Each pass finds it again: once in the file is enough.)
-        said ??= dry || !files || !existsSync(files.invalid) ? new Set() : new Set(readFileSync(files.invalid, "utf8").split("\n"));
+        said ??= dry || fresh || !files || !existsSync(files.invalid) ? new Set() : new Set(readFileSync(files.invalid, "utf8").split("\n"));
         if (!said.has(JSON.stringify({ table, shard, id: docId, message }))) x.recordInvalid(table, shard, docId, message);
       };
       let line = 0;
@@ -1159,12 +1164,14 @@ async function startPlan(at: ImportPaths, was: Opened, found: Pass, url: string,
     syncFolder(found.plan.dir);
     state.plan = found.plan.id;
   }
+  // (Just before the state: no later run finds again what this pass found, and one more `--fresh` does.)
+  if (fresh && existsSync(`${at.invalid}.tmp`)) renameSync(`${at.invalid}.tmp`, at.invalid);
+  else if (fresh) rmSync(at.invalid, { force: true });
   saveState(at, state);
   if (!fresh) return;
   // (A plan that could not be read, and what was known before.)
   for (const x of at.ids()) if (x.plan ? x.id !== state.plan : at.known(x.id) !== state.known) rmSync(x.path, { recursive: true, force: true });
   [was.known, was.unread] = [new Map(), false];
-  rmSync(at.invalid, { force: true });
   // (The new record takes the place of the old one after the state does: a stop in between leaves one that this `route` differs from.)
   const next = found.plan && join(found.plan.dir, "sent.jsonl");
   if (next && existsSync(next)) {
