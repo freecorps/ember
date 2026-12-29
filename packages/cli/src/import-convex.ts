@@ -575,7 +575,13 @@ export class AdminClient {
       const text = await res.text();
       if (res.status === 404) return [];
       if (!res.ok) throw Object.assign(new Error(`GET /api/_ember/capabilities: ${res.status} ${text.slice(0, 300)}`), { status: res.status });
-      const { features } = JSON.parse(text) as { features?: unknown };
+      let features: unknown;
+      try {
+        ({ features } = JSON.parse(text) as { features?: unknown });
+      } catch {
+        // (With its status: an answer that is no JSON is not one to wait for.)
+        throw Object.assign(new Error(`GET /api/_ember/capabilities: ${res.status} ${text.slice(0, 300)}: is this the address of an Ember deployment?`), { status: res.status });
+      }
       return Array.isArray(features) ? features.filter((f): f is string => typeof f === "string") : [];
     });
   }
@@ -605,7 +611,7 @@ export async function finishImport(admin: AdminClient, shard: string): Promise<{
 }
 
 /** The hash of each of `tables` in `shard`. `several`: the runtime answers for more than one at a time. */
-async function hashTables(admin: AdminClient, shard: string, tables: readonly string[], several: boolean): Promise<Map<string, DocSetHash>> {
+export async function hashTables(admin: AdminClient, shard: string, tables: readonly string[], several: boolean): Promise<Map<string, DocSetHash>> {
   const out = new Map(tables.map((t) => [t, new DocSetHash()]));
   const get = <T>(q: Record<string, string>, after: string | number | null) => admin.call<T>("GET", `/api/_ember/import/hash?${new URLSearchParams({ shard, ...q, limit: "2000", ...(after === null ? {} : { after: String(after) }) })}`);
   // (A URL has room for so many names.)
@@ -740,18 +746,28 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     // nothing to that shard, and then nothing else would refuse a late copy).
     if (was.live && was.live.unanswered().length && (await loads())) {
       const { live } = was;
+      const refused: string[] = [];
       // (The run that wrote it may have been stopped before it was on the disk. A number that a shard has closed must not be lost.)
       await live.log.sync();
       const window = new Window<{ shard: string; n: number; bytes: number; bodyBytes: number }>(concurrency, async ({ shard, n }) => {
-        const a = await admin.call<ImportLoadAnswer>("POST", "/api/_ember/import/load", { shard, plan: live.meta.id, number: n, ...(live.meta.replaces?.length ? { replaces: live.meta.replaces } : {}), close: true });
-        if (a.state === "late" && o.fresh) return;
-        if (a.state === "late") throw new Error(`${shard} has had a later request of this import than ${files.state} knows of: another copy of this folder may be importing the same snapshot. Nothing was sent now`);
+        const body = { shard, plan: live.meta.id, number: n, ...(live.meta.replaces?.length ? { replaces: live.meta.replaces } : {}), close: true };
+        const a = await admin.call<ImportLoadAnswer>("POST", "/api/_ember/import/load", body).catch((e: Error & { status?: number }) => {
+          // (Without an answer, or without the right token, nothing else would get through either.)
+          if (!e.status || e.status < 400 || e.status > 499 || e.status === 401 || e.status === 403) throw e;
+          if (o.fresh) return void refused.push(shard);
+          throw new Error(`${shard} does not say what became of the last request that an earlier run sent it, and to send its documents again could write over what the app changed since: ${e.message}. Nothing was sent now. --fresh goes on without its answer, and sends every document again`);
+        });
+        if (!a || (a.state === "late" && o.fresh)) return;
+        if (a.state === "late") throw new Error(`${shard} has had a later request of this import than ${files.state} knows of: another copy of this folder may be importing the same snapshot. Nothing was sent now. Where no other one is, --fresh takes over, and sends every document again`);
         if (a.state === "applied") answered(live, shard, n, a.tables);
         else live.note({ a: shard, n, no: true });
       });
       for (const x of live.unanswered()) if (!window.over) await window.push({ ...x, bytes: 0, bodyBytes: 0 });
       await window.end();
       await live.log.sync();
+      // (They go again now, and are judged again.)
+      if (o.fresh) report.invalid.length = 0;
+      if (refused.length) warn(report, log, `${refused.length} shard(s) do not say what became of the last request that an earlier run sent them, whose documents may be there (${someIds(refused.sort())})`);
     }
     const replaces = was.live ? [...(was.live.meta.replaces ?? []), was.live.meta.id].slice(-20) : was.lost === undefined ? [] : [was.lost];
     let refs: Map<string, Set<string>>;
@@ -889,7 +905,11 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       if (!open.size) return;
       lacks = new Map();
       const window = new Window<{ shard: string; bytes: number; bodyBytes: number }>(concurrency, async ({ shard }) => {
-        const { missing, moved } = await finishImport(admin, shard);
+        const { missing, moved } = await finishImport(admin, shard).catch((e: Error & { code?: string }) => {
+          // (An earlier `route` named it, and its request may have been under way at the stop. Nothing can have been written there.)
+          if (e.code !== "bad_shard" || shards.has(shard)) throw e;
+          return { missing: null, moved: 0 };
+        });
         movedBy.set(shard, moved);
         if (missing) lacks.set(shard, missing);
         // (Where nothing goes now, only copies are left that `--fresh` has named: no later run brings what they lack.)

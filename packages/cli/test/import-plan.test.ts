@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { defineImport, defineSchema, defineShard, defineTable, makeConvexId, seededRandom, v } from "@freecorps/ember-server";
 import type { Project } from "../src/config.ts";
-import { AdminClient, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
+import { AdminClient, hashTables, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
 import type { OutBody } from "../src/import-bodies.ts";
 import { Window } from "../src/import-load.ts";
 import { partsFor, PlanWriter, readRefs, sortPart, writeRefs, type PlannedDoc, type PlanPart } from "../src/import-plan.ts";
@@ -274,6 +274,22 @@ describe("a request is repeated", () => {
   });
 });
 
+it("verify asks for the hash of each table once, at most 50 in a request, and goes on where a page ended", async () => {
+  const names = Array.from({ length: 120 }, (_, i) => `t${i}`);
+  const asked: string[][] = [];
+  const fetch = (async (input: RequestInfo | URL) => {
+    const q = new URL(String(input)).searchParams;
+    const [some, after] = [q.get("tables")!.split(","), q.get("after")];
+    if (after === null) asked.push(some);
+    // Two pages for each request: the second one has the last table alone.
+    const page = after === null ? some.slice(0, -1) : some.slice(-1);
+    return Response.json({ ok: true, value: { tables: page.map((table) => ({ table, count: 1, sum: "1" })), next: after === null ? `${some.at(-1)}:0` : null } });
+  }) as typeof globalThis.fetch;
+  const all = await hashTables(new AdminClient({ url: "http://127.0.0.1:5/", adminToken: "t", fetch }), "org:a", names, true);
+  expect([...all].map(([t, h]) => [t, h.count])).toEqual(names.map((t) => [t, 1]));
+  expect(asked.map((x) => x.length)).toEqual([50, 50, 20]);
+});
+
 // ------------------------------------------------------------------------------------------------ the command
 
 let route: (table: string, doc: Record<string, unknown>) => string | null = () => null;
@@ -305,7 +321,7 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
   };
   type Docs = { table: string; docs: Array<{ _creationTime: number }> };
   /** A request, by what it does: `write` (with `tables`), `ask` (what became of number `n`), `begin`, `bodies`, `files`, `finish`. */
-  type Call = { path: string; shard: string; tables: Docs[]; strict?: boolean; plan?: string; number?: number; replaces?: string[] };
+  type Call = { path: string; shard: string; tables: Docs[]; strict?: boolean; close?: boolean; plan?: string; number?: number; replaces?: string[] };
   const environment = (on: (c: Call, n: number) => Response | void = () => {}) => {
     const calls: Call[] = [];
     /** Whether the runtime has `import/load` now. */
@@ -473,6 +489,72 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
     expect(e.calls).toEqual([]);
   });
 
+  const no = (status: number, code: string) => Response.json({ ok: false, error: { code, message: "refused" } }, { status });
+
+  it.runIf(modern)("a shard that refuses to say what became of a request stops the run, which names --fresh, and that goes on without its answer", async () => {
+    const zip = await snapshot("silent.zip", { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }] });
+    [route, text] = [byOrg, "a"];
+    let lost = true;
+    const e = environment((c) => (c.path === "ask" ? no(409, "MigrationRefused") : c.path === "write" && lost ? new Response("lost", { status: 502 }) : undefined));
+    await expect(e.run(zip, { concurrency: 1 })).rejects.toThrow("lost");
+    lost = false;
+    e.calls.length = 0;
+    await expect(e.run(zip)).rejects.toThrow(/org:a does not say what became of .*MigrationRefused.*--fresh/);
+    expect(e.calls.map((c) => c.path)).toEqual(["ask"]);
+    [route, text] = [(_t, d) => (d.org === "a" ? "org:c" : `org:${d.org}`), "b"];
+    e.calls.length = 0;
+    const r = await e.run(zip, { fresh: true });
+    expect(r.warnings.filter((w) => /1 shard\(s\) do not say .*org:a/.test(w))).toHaveLength(1);
+    // (It may have the document: it is finished, and the copy named.)
+    expect(e.calls.map((c) => `${c.path} ${c.shard}`)).toEqual(["ask org:a", "write org:b", "write org:c", "finish org:a", "finish org:b", "finish org:c"]);
+    expect(readFileSync(r.movedFile!, "utf8")).toContain('"org:a"');
+    // No answer at all, or one about the token, is for every shard, and --fresh does not go on.
+    for (const status of [401, 500]) {
+      rmSync(files, { recursive: true, force: true });
+      const f = environment((c) => (c.path === "ask" ? no(status, "Broken") : c.path === "write" ? new Response("lost", { status: 502 }) : undefined));
+      await expect(f.run(zip, { fresh: true })).rejects.toThrow("lost");
+      f.calls.length = 0;
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      const end = f.run(zip, { fresh: true }).catch((x: Error) => x);
+      let over = false;
+      void end.then(() => (over = true));
+      while (!over) await vi.advanceTimersByTimeAsync(1000), await new Promise((x) => setImmediate(x));
+      vi.useRealTimers();
+      expect((await end) as Error).toMatchObject({ status });
+      expect(new Set(f.calls.map((c) => c.path))).toEqual(new Set(["ask"]));
+    }
+  });
+
+  it("a shard that the schema does not have holds up no later run, once `route` is right", async () => {
+    const zip = await snapshot("kind.zip", { notes: [{ org: "a", title: "x" }] });
+    for (const lost of [false, true]) {
+      rmSync(files, { recursive: true, force: true });
+      [route, text] = [() => "orgs:a", "a"];
+      let first = lost;
+      const e = environment((c) => (!c.shard.startsWith("orgs:") ? undefined : first && c.path !== "ask" ? new Response("lost", { status: 502 }) : no(400, "bad_shard")));
+      await expect(e.run(zip)).rejects.toThrow(lost ? "lost" : "bad_shard");
+      first = false;
+      [route, text] = [byOrg, "b"];
+      e.calls.length = 0;
+      // (Nobody knows what an older runtime did with it, nor this one with a request that got no answer.)
+      const r = await e.run(zip, { fresh: lost });
+      expect(e.calls.filter((c) => c.shard === "org:a").map((c) => c.path).at(-1)).toBe("finish");
+      expect(r.tables.notes!.imported).toBe(1);
+      e.calls.length = 0;
+      await e.run(zip);
+      expect(e.calls).toEqual([]);
+    }
+  });
+
+  it("an address that answers with a page is refused at once, with what it said", async () => {
+    const zip = await snapshot("page.zip", { notes: [{ org: "a", title: "x" }] });
+    [route, text] = [byOrg, "a"];
+    let asked = 0;
+    const fetch = (async () => (asked++, new Response("<html>an app</html>"))) as typeof globalThis.fetch;
+    await expect(importConvex({ project, zip, patienceMs: 300_000, target: { url: "http://127.0.0.1:4/", adminToken: "t", fetch } })).rejects.toThrow(/200 <html>an app.*an Ember deployment/);
+    expect(asked).toBe(1);
+  });
+
   it("has at most 1,000 documents in a request that is numbered, whatever --batch-docs says", async () => {
     const zip = await snapshot("cap.zip", { notes: Array.from({ length: 1500 }, () => ({ org: "a", title: "x" })), users: Array.from({ length: 600 }, () => ({ org: "a" })) });
     [route, text] = [byOrg, "a"];
@@ -495,6 +577,11 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
     e.calls.length = 0;
     expect(await e.run(zip)).toMatchObject(told);
     expect(e.calls.filter((c) => c.path === "write")).toHaveLength(modern ? 0 : 1);
+    // --fresh sends it again, and names it once.
+    lost = true;
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("lost");
+    lost = false;
+    expect((await e.run(zip, { fresh: true })).invalid).toHaveLength(1);
   });
 
   it.runIf(modern)("a request without an answer is asked for once, and what the shard says counts: its documents are not sent again, and the next number follows", async () => {
@@ -526,6 +613,10 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
     await expect(e.run(zip, { fresh: true, concurrency: 1 })).rejects.toThrow("lost");
     plans.push(e.calls.at(-1)!.plan!);
     expect(e.calls.at(-1)!.replaces).toEqual(plans.slice(0, 1));
+    // The question says it too: the shard may have had nothing else of this plan.
+    e.calls.length = 0;
+    await expect(e.run(zip)).rejects.toThrow(/a later request/);
+    expect(e.calls.map((c) => [c.path, c.plan, c.replaces])).toEqual([["ask", plans[1], plans.slice(0, 1)]]);
     // One more: the first plan may still have a request on its way to a shard that the second one never wrote to.
     await expect(e.run(zip, { fresh: true, concurrency: 1 })).rejects.toThrow("lost");
     plans.push(e.calls.at(-1)!.plan!);
