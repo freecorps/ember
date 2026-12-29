@@ -39,13 +39,15 @@ export function replaceFile(path: string, text: string): void {
 /**
  * Holds `<path>.lock` until the function that it returns is called, or throws when another run holds it. The lock is a transaction of SQLite
  * that writes nothing, so it is the operating system's: it ends with the process, however that ends, and none is ever left behind. The file
- * stays, empty: a run that deleted it could take away the one that the next run has just locked.
+ * stays, empty: a run that deleted it could take away the one that the next run has just locked. `waitMs`: for one who holds it for a
+ * moment only (nothing else goes on in this process meanwhile).
  */
-export function onlyRun(path: string, what: string): () => void {
+export function onlyRun(path: string, what: string, waitMs = 0): () => void {
   const lock = `${path}.lock`;
   const by = `${lock}.json`;
   const db = new DatabaseSync(lock);
   try {
+    db.exec(`PRAGMA busy_timeout = ${waitMs}`);
     db.exec("BEGIN IMMEDIATE");
   } catch (e) {
     db.close();

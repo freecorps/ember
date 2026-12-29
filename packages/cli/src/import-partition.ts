@@ -48,6 +48,9 @@ export class PlanDigest {
   }
 }
 
+/** Runs of several partitions that start together look at the same state, one after another. */
+const LOOKS_MS = 3000;
+
 /** Whether something was sent by `state`, or a plan before its own. */
 function hasSent(dir: string, name: string, state: Partial<ImportState> & { begun?: string[] }): boolean {
   if (state.sent || state.begun?.length || state.files?.line) return true;
@@ -68,23 +71,25 @@ function hasSent(dir: string, name: string, state: Partial<ImportState> & { begu
 
 /**
  * A snapshot goes to a target by one division: as a whole, or by N machines. Another one's state stops the run, once something was sent by
- * it: this one knows nothing of what is there already. The files of one that sent nothing (`--plan`) go.
+ * it: this one knows nothing of what is there already. `clear`, once this run has its plan: the files of one that sent nothing (`--plan`) go.
  */
-export function oneDivision(at: ImportPaths, whole: string, p: Partition | undefined): void {
+export function oneDivision(at: ImportPaths, whole: string, p: Partition | undefined, clear: boolean): void {
   const mine = new RegExp(`^(${whole}(?:-\\d+of(\\d+))?)\\.json$`);
   for (const f of readdirSync(at.dir)) {
     const m = mine.exec(f);
     if (!m || (m[2] === undefined ? undefined : Number(m[2])) === p?.n) continue;
     const [name, n] = [m[1]!, m[2]];
-    const release = onlyRun(join(at.dir, name), `this import, ${n ? `by ${n} machines` : "as a whole"}`);
+    const release = onlyRun(join(at.dir, name), `this import (${n ? `as one of ${n} machines` : "without --partition"})`, LOOKS_MS);
     try {
+      // (Another machine's run that starts beside this one may have cleared it by now.)
+      if (!existsSync(join(at.dir, f))) continue;
       if (hasSent(at.dir, name, JSON.parse(readFileSync(join(at.dir, f), "utf8")) as ImportState)) {
         throw new Error(
           `an earlier run of this import sent documents ${n ? `as one of ${n} machines` : "without --partition"} (${join(at.dir, f)}), and this one is ${p ? `${p.i}/${p.n}` : "for the whole snapshot"}: it does not know what is there already. Nothing was sent now. ` +
             `Go on as it began: ${n ? `with --partition, each of the ${n}` : "without --partition"}`,
         );
       }
-      for (const x of readdirSync(at.dir)) if (x.startsWith(`${name}.`) && !x.startsWith(`${name}.lock`)) rmSync(join(at.dir, x), { recursive: true, force: true });
+      if (clear) for (const x of readdirSync(at.dir)) if (x.startsWith(`${name}.`) && !x.startsWith(`${name}.lock`)) rmSync(join(at.dir, x), { recursive: true, force: true });
     } finally {
       release();
     }

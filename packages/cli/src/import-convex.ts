@@ -757,7 +757,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     mkdirSync(files.dir, { recursive: true });
     release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`);
     warnOfOthers(files, o.target!.url, log);
-    oneDivision(files, files.whole, o.partition);
+    oneDivision(files, files.whole, o.partition, false);
     const was = (opened = await openImport(files, { look: false, fresh: !!o.fresh }, (sent) => refuseCopies(manifest, sent), log));
     rmSync(`${files.invalid}.tmp`, { force: true });
     if (was.gap) log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
@@ -835,6 +835,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       await startPlan(files, was, found, o.target!.url, !!o.fresh);
       invalidFile = files.invalid;
     }
+    oneDivision(files, files.whole, o.partition, true);
     const state = was.state!;
     const save = () => saveState(files, state);
     report.stateFile = files.state;

@@ -123,9 +123,9 @@ While a plan is loaded, both follow from the plan and its log. When a plan ends 
 
 `--partition i/N` loads the shards with `hash(shard) mod N = i − 1`, for i from 1 to N. That does not depend on P or on the version of the CLI. Each machine makes the whole plan and keeps its own shards.
 
-They must agree. The digest is a count and a sum of 64-bit hashes of (table, id, shard) over every document of the tables that the run sends, whatever the order and whatever was sent before (`src/import-partition.ts`). `--plan` prints it, and a run with `--partition` needs it in `--digest`. A machine whose own plan has another digest stops before it sends anything, so a `route` that depends on the clock or on a local file is found. A `transform` that does so and changes no shard is not: `verify` finds it.
+They must agree. The digest is a count and two sums of 32 bits over hashes of (table, id, shard), for every document of the tables that the run sends, whatever the order and whatever was sent before (`src/import-partition.ts`). `--plan` prints it, and a run with `--partition` needs it in `--digest`. A machine whose own plan has another digest stops before it sends anything, so a `route` that depends on the clock or on a local file is found. A `transform` that does so and changes no shard is not: `verify` finds it.
 
-Each partition has its own state (`convex-<hash>-1of4.json`), so several can also go on side by side on one machine. A run stops when it finds that another division of the same snapshot and target has sent something: none, or another N. The files of one that only made a plan go. Each machine sends the files of its own shards, and finishes them. What a machine does not send is `elsewhere` in its report. `verify` is one run, for all.
+Each partition has its own state (`convex-<hash>-1of4.json`), so several can also go on side by side on one machine. A run stops when it finds that another division of the same snapshot and target has sent something: none, or another N. The files of one that only made a plan go, once this run has its own plan. Each machine sends the files of its own shards, and finishes them. What a machine does not send is `elsewhere` in its report. `verify` is one run, for all.
 
 ## 6. Files, finish, verify
 

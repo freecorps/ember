@@ -1,4 +1,6 @@
 // `ember import convex` with --plan, --digest and --partition (docs/design/import-at-scale.md §5), against a target that keeps what it is sent.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -168,10 +170,13 @@ describe("--partition", () => {
     t.heal();
     expect(readdirSync(files).filter((f) => /^convex-[0-9a-f]{16}(-2of3)?\.(json|plan)/.test(f))).toEqual([]);
     const calls = t.calls();
+    const there = readdirSync(files);
     await expect(t.run()).rejects.toThrow(/as one of 2 machines.*with --partition, each of the 2/);
     await expect(t.run({ fresh: true })).rejects.toThrow(/as one of 2 machines/);
     await expect(t.run({ partition: { i: 1, n: 4 }, digest: digest! })).rejects.toThrow(/as one of 2 machines/);
     expect(t.calls()).toBe(calls);
+    // (Said before a pass, which may take an hour: none has left anything.)
+    expect(readdirSync(files).filter((f) => !there.includes(f) && !f.endsWith(".lock"))).toEqual([]);
     await t.run(p);
     await expect(t.run()).rejects.toThrow(/as one of 2 machines/);
     await t.run({ ...p, partition: { i: 2, n: 2 } });
@@ -223,6 +228,24 @@ describe("--partition", () => {
     await expect(t.run({ partition: { i: 1, n: 2 }, digest: digest! })).rejects.toThrow(/without --partition/);
   });
 
+  it("waits for another process that looks at the same state at that moment, and not for one that imports", async () => {
+    const t = target();
+    const { digest } = await t.run({ plan: true });
+    const lock = join(files, readdirSync(files).find((f) => /^convex-[0-9a-f]{16}\.lock$/.test(f))!);
+    const held = async (then: string) => {
+      const child = spawn(process.execPath, ["-e", `const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(lock)}); db.exec("BEGIN IMMEDIATE"); console.log("held"); ${then}`], { stdio: ["pipe", "pipe", "ignore"] });
+      await once(child.stdout, "data");
+      return child;
+    };
+    const p = { partition: { i: 1, n: 2 }, digest: digest! };
+    const child = await held("process.stdin.on('data', () => {})");
+    await expect(t.run(p)).rejects.toThrow(/another run of this import \(without --partition\) is going on/);
+    child.kill("SIGKILL");
+    await once(child, "exit");
+    await held("setTimeout(() => process.exit(), 300)");
+    await t.run(p);
+  }, 20_000);
+
   it("plans made again and again, with other code and --fresh too, are still no import", async () => {
     const t = target();
     await t.run({ plan: true });
@@ -259,6 +282,15 @@ describe("--plan and --digest", () => {
     await expect(t.run({ digest: digest!, partition: { i: 1, n: 2 } })).rejects.toThrow(/has the digest/);
     expect(t.calls()).toBe(0);
     expect(readdirSync(files).filter((f) => f.includes(".plan-"))).toEqual([]);
+    // The plan of another division stays until this one has its own.
+    await t.run({ plan: true });
+    const plans = () => readdirSync(files).filter((f) => /^convex-[0-9a-f]{16}\.plan-/.test(f));
+    const [plan] = plans();
+    await expect(t.run({ digest: "1-0000000000000000", partition: { i: 1, n: 2 } })).rejects.toThrow(/has the digest/);
+    expect(plans()).toEqual([plan]);
+    await t.run({ plan: true, partition: { i: 1, n: 2 } });
+    expect(plans()).toEqual([]);
+    rmSync(files, { recursive: true });
     route = byOrg;
     t.fail(3);
     await expect(t.run({ digest: digest! })).rejects.toThrow(/500/);
