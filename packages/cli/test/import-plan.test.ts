@@ -8,7 +8,7 @@ import type { Project } from "../src/config.ts";
 import { AdminClient, hashTables, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
 import type { OutBody } from "../src/import-bodies.ts";
 import { Window } from "../src/import-load.ts";
-import { partsFor, PlanWriter, readRefs, sortPart, writeRefs, type PlannedDoc, type PlanPart } from "../src/import-plan.ts";
+import { partsFor, PlanWriter, readRefs, sortPart, writeRefs, type PlannedDoc, type PlanPart, type SortedPart } from "../src/import-plan.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -99,6 +99,27 @@ describe("the files of a plan", () => {
     for await (const _ of two[1].docs()) n++;
     two[1].close();
     expect(n).toBe(docs.length);
+  });
+
+  it("take the memory of one that was closed, which is read no more, and never that of one that is open", async () => {
+    const parts = write(4);
+    const all = (await read(parts)).map((x) => x.map((d) => d.id));
+    const ids = async (s: SortedPart) => {
+      const out: string[] = [];
+      for await (const d of s.docs()) out.push(d.id);
+      return out;
+    };
+    const [a, b] = [await sortPart(dir, 0, parts[0]!), await sortPart(dir, 1, parts[1]!)];
+    const [ra, rb] = [a.docs()[Symbol.asyncIterator](), b.docs()[Symbol.asyncIterator]()];
+    const got = [(await rb.next()).value as PlannedDoc];
+    await ra.next();
+    a.close();
+    a.close();
+    const [c, d] = [await sortPart(dir, 2, parts[2]!), await sortPart(dir, 3, parts[3]!)];
+    await expect(ra.next()).rejects.toThrow(/closed/);
+    for (let x; !(x = await rb.next()).done; ) got.push(x.value);
+    expect(got.map((x) => x.id)).toEqual(all[1]);
+    expect([await ids(c), await ids(d)]).toEqual([all[2], all[3]]);
   });
 
   it("a piece that is gone when it is read is an error of the reader alone", async () => {
@@ -569,7 +590,34 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
       const r = await e.run(zip, { fresh });
       expect([fresh, lines(r.invalidFile)]).toEqual([fresh, 1]);
       if (fresh) expect(r.invalid).toHaveLength(1);
+      expect(JSON.parse(readFileSync(r.stateFile!, "utf8"))).not.toHaveProperty("swap");
     }
+  });
+
+  it("a --fresh that stops before its own plan is whole leaves the file of invalid documents as it was, and one that stops after it has the new one", async () => {
+    const zip = await snapshot("invalid-stop.zip", { notes: [{ org: "a", title: "x", body: 1 }, { org: "a", title: "y" }] });
+    [route, text] = [byOrg, "a"];
+    const e = environment();
+    const file = (await e.run(zip)).invalidFile!;
+    const old = `${readFileSync(file, "utf8")}the old one\n`;
+    writeFileSync(file, old);
+    let n = 0;
+    route = (t, d) => { if (++n === 2) throw new Error("stopped in the pass"); return byOrg(t, d); };
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("stopped in the pass");
+    expect(readFileSync(`${file}.tmp`, "utf8").split("\n")).toHaveLength(2);
+    route = byOrg;
+    await e.run(zip);
+    expect([readFileSync(file, "utf8"), existsSync(`${file}.tmp`)]).toEqual([old, false]);
+    // It cannot take the place of a folder: a stop just after the state file.
+    rmSync(file);
+    mkdirSync(join(file, "x"), { recursive: true });
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow(/invalid\.jsonl/);
+    rmSync(file, { recursive: true });
+    writeFileSync(file, old);
+    const now = readFileSync(`${file}.tmp`, "utf8");
+    expect(now.split("\n")).toHaveLength(2);
+    await e.run(zip);
+    expect([readFileSync(file, "utf8"), existsSync(`${file}.tmp`)]).toEqual([now, false]);
   });
 
   it("a shard that the schema does not have holds up no later run, once `route` is right", async () => {

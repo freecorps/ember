@@ -106,8 +106,6 @@ export interface ImporterDeps {
 
 // ------------------------------------------------------------------------------------------------ hashing
 
-const MOD = 1n << 128n;
-
 /** SHA-256 of a document's canonical JSON (`encodeJsonStable`: sorted keys, tagged bigint/bytes). */
 export function docDigest(doc: Record<string, unknown>): Uint8Array {
   return sha256(new TextEncoder().encode(encodeJsonStable(doc)));
@@ -119,21 +117,33 @@ export function docDigest(doc: Record<string, unknown>): Uint8Array {
  */
 export class DocSetHash {
   count = 0;
-  private acc = 0n;
+  /** The sum, 32 bits in each, the highest first. */
+  private readonly acc = new Uint32Array(4);
   add(doc: Record<string, unknown>): void {
-    const d = docDigest(doc);
-    let x = 0n;
-    for (let i = 0; i < 16; i++) x = (x << 8n) | BigInt(d[i]!);
-    this.acc = (this.acc + x) % MOD;
+    this.addDigest(docDigest(doc));
+  }
+  /** A document by its `docDigest`, for a caller that has a faster SHA-256 than the engine's. */
+  addDigest(d: Uint8Array): void {
+    this.plus((i) => ((d[4 * i]! << 24) | (d[4 * i + 1]! << 16) | (d[4 * i + 2]! << 8) | d[4 * i + 3]!) >>> 0);
     this.count++;
   }
   /** Adds a partial hash (`{ count, sum }` of another page). */
   merge(p: { count: number; sum: string }): void {
-    this.acc = (this.acc + BigInt(`0x${p.sum}`)) % MOD;
+    if (!/^[0-9a-f]{1,32}$/.test(p.sum)) throw new Error(`not the sum of a DocSetHash: ${JSON.stringify(p.sum)}`);
+    const sum = p.sum.padStart(32, "0");
+    this.plus((i) => parseInt(sum.slice(8 * i, 8 * i + 8), 16));
     this.count += p.count;
   }
+  private plus(part: (i: number) => number): void {
+    let carry = 0;
+    for (let i = 3; i >= 0; i--) {
+      const x = this.acc[i]! + part(i) + carry;
+      this.acc[i] = x;
+      carry = x >= 2 ** 32 ? 1 : 0;
+    }
+  }
   get sum(): string {
-    return this.acc.toString(16).padStart(32, "0");
+    return Array.from(this.acc, (x) => x.toString(16).padStart(8, "0")).join("");
   }
 }
 

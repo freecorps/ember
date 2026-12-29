@@ -26,7 +26,7 @@ export type PlannedDoc = { shard: string; table: number; ct: number | null; id: 
 export type PlanPart = { docs: number; size: number; sha256: string; bodies: number; bodiesSha256: string };
 
 const MB = 1024 * 1024;
-const BUFFERS = 256 * MB;
+const BUFFERS = 128 * MB;
 /** What a part is meant to have. Smaller ones are more shards at once in the same memory. */
 const PART_BYTES = 16 * MB;
 const MAX_PARTS = 1024;
@@ -39,7 +39,7 @@ export const partsFor = (bytes: number, each = PART_BYTES): number => Math.min(M
 /** A number that says nothing but which shard it is of, the same on every machine. */
 export const shardHash = (shard: string): number => createHash("sha256").update(shard).digest().readUInt32BE(0);
 
-const syncFile = (path: string): void => {
+export const syncFile = (path: string): void => {
   const fd = openSync(path, "r+");
   try {
     fsyncSync(fd);
@@ -248,6 +248,24 @@ export function dropPieces(dir: string): void {
   for (const f of readdirSync(dir)) if (f.includes(SORTED)) rmSync(join(dir, f), { force: true });
 }
 
+/**
+ * The memory of parts that were read, for the next ones. A new buffer for each part is garbage of 16 MB that nothing collects in time: the
+ * process then has twice what its parts are.
+ */
+const spare: Buffer[] = [];
+
+function take(size: number): Buffer {
+  const fits = spare.findIndex((b) => b.length >= size);
+  // (None fits: one that is too small goes, so that there are never more of them than parts were open at once.)
+  const [b] = spare.splice(Math.max(0, fits), 1);
+  return fits >= 0 ? b! : Buffer.allocUnsafeSlow(size);
+}
+
+/** No part is read any more. */
+export function dropSpare(): void {
+  spare.length = 0;
+}
+
 /** What `sortPart` takes of memory for a part while it sorts. */
 export const sortCost = (part: PlanPart, most = SORT_BYTES): number => Math.min(part.size, most);
 
@@ -277,19 +295,33 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
   };
   const hash = createHash("sha256");
   if (part.size <= most) {
-    const all = readFileSync(path);
+    const memory = take(part.size);
+    const all = memory.subarray(0, part.size);
+    const fd = openSync(path, "r");
+    try {
+      for (let at = 0, n; at < part.size; at += n) if (!(n = readSync(fd, all, at, part.size - at, at))) throw damaged(path);
+    } finally {
+      closeSync(fd);
+    }
     if (hash.update(all).digest("hex") !== part.sha256) throw damaged(path);
     const found: Array<Key & { from: number; to: number }> = [];
     for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
     // (The keys go: only where each line is stays in memory.)
     const order = new Float64Array(found.length * 2);
     for (const [i, x] of found.sort(compare).entries()) (order[2 * i] = x.from), (order[2 * i + 1] = x.to);
+    let open = true;
     return {
       held: part.size,
       docs: async function* () {
-        for (let i = 0; i < order.length; i += 2) yield parse(all.subarray(order[i], order[i + 1]));
+        for (let i = 0; i < order.length; i += 2) {
+          if (!open) throw new Error(`${path} was closed while it was read`);
+          yield parse(all.subarray(order[i], order[i + 1]));
+        }
       },
-      close() {},
+      close() {
+        if (open) spare.push(memory);
+        open = false;
+      },
     };
   }
   const pieces: string[] = [];

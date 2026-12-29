@@ -11,10 +11,10 @@
 // another shard stops, and one with `--fresh` names the copies that stay behind. Verify recomputes the same documents and
 // compares counts and an order-independent hash per table and shard with what each shard holds.
 
-import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync } from "node:fs";
+import { createHash, hash, randomBytes } from "node:crypto";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { base64ToBytes, decodeJson, encodeJson, validate, type ObjectShape, type Shape } from "@freecorps/ember-values";
+import { base64ToBytes, decodeJson, encodeJson, encodeJsonStable, validate, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import {
   LOAD_MAX_DOCS,
   checkImportDoc,
@@ -46,8 +46,10 @@ import type { Project } from "./config.ts";
 import { SentRecord, type Place } from "./import-record.ts";
 import { onlyRun, syncFolder } from "./import-files.ts";
 import { loadParts, Window, type LoadRequest } from "./import-load.ts";
-import { endPlan, hashFile, partsFor, PlanWriter, readPlan, readRefs, writeRefs } from "./import-plan.ts";
-import { CANNOT_TELL, importPaths, LivePlan, openImport, saveState, settle, type ImportPaths, type ImportState, type Known, type Left, type Opened, type PassTable, type Places, type PlanMeta } from "./import-state.ts";
+import { Routes } from "./import-routes.ts";
+import { fileShards, importFiles, storageTargets, unlistedByShard, unlistedText } from "./import-storage.ts";
+import { endPlan, hashFile, partsFor, PlanWriter, readPlan, readRefs, writeRefs, syncFile } from "./import-plan.ts";
+import { CANNOT_TELL, importPaths, LivePlan, openImport, saveState, settle, type ImportPaths, type ImportState, type Known, type Left, type Opened, type PassTable, type Places, type PlanMeta, swapInvalid } from "./import-state.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { ZipReader, type ZipEntry } from "./zip.ts";
@@ -271,10 +273,11 @@ export interface Pipeline {
   order: string[];
   /** Tables whose routes `via` children need. */
   parents: Set<string>;
-  parentShard: Map<string, Map<string, string | null>>;
   route(table: string, raw: Record<string, unknown>): Routed;
   /** What to warn about the rows routed so far whose variant the source does not tell (`convertRow`): field and count. */
   unsure(table: string): string[];
+  /** Nothing is routed any more: the shards of the parents go, the one thing of a pass that grows with the documents. */
+  end(): void;
 }
 
 /** Whether `shard` has only a copy of `table`: a `.replicated()` table is written in `global:main`. */
@@ -375,12 +378,12 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
   if (!store) for (const t of sorted) if (m.tables[t]?.replicated) visit(t, []);
   for (const t of sorted) visit(t, []);
   const parents = new Set([...via.values()].flatMap((v) => v.parents));
-  const parentShard = new Map<string, Map<string, string | null>>([...parents].map((p) => [p, new Map()]));
+  const parentShard = new Map([...parents].map((p) => [p, new Routes()]));
   const unsure = new Map<string, Map<string, number>>();
   return {
     order,
     parents,
-    parentShard,
+    end: () => parentShard.clear(),
     unsure: (table) =>
       [...(unsure.get(table) ?? [])].map(
         ([field, n]) => `${table}.${field}: ${n} document(s) match several variants that read it as different types; the first of them was used (give the variants a discriminator, or set the type in config.transform)`,
@@ -569,20 +572,21 @@ export class AdminClient {
     }
   }
 
-  /** The runtime's admin features; none: it is older than the list. */
-  async features(): Promise<string[]> {
+  /** The runtime's admin features (none: it is older than the list), and where it lists its shards. */
+  async capabilities(): Promise<{ features: string[]; layout: string | null }> {
     return this.repeated(this.resolve("/api/_ember/capabilities"), {}, async (res) => {
       const text = await res.text();
-      if (res.status === 404) return [];
+      if (res.status === 404) return { features: [], layout: null };
       if (!res.ok) throw Object.assign(new Error(`GET /api/_ember/capabilities: ${res.status} ${text.slice(0, 300)}`), { status: res.status });
-      let features: unknown;
+      let answer: { features?: unknown; directory?: { layout?: unknown } };
       try {
-        ({ features } = JSON.parse(text) as { features?: unknown });
+        answer = JSON.parse(text) as typeof answer;
       } catch {
         // (With its status: an answer that is no JSON is not one to wait for.)
         throw Object.assign(new Error(`GET /api/_ember/capabilities: ${res.status} ${text.slice(0, 300)}: is this the address of an Ember deployment?`), { status: res.status });
       }
-      return Array.isArray(features) ? features.filter((f): f is string => typeof f === "string") : [];
+      const { features, directory } = answer;
+      return { features: Array.isArray(features) ? features.filter((f): f is string => typeof f === "string") : [], layout: typeof directory?.layout === "string" ? directory.layout : null };
     });
   }
 
@@ -596,7 +600,7 @@ export class AdminClient {
 }
 
 /** The first few of `count` ids, for a message. */
-const someIds = (ids: readonly string[], count = ids.length) => `${ids.slice(0, 5).map((x) => JSON.stringify(x.slice(0, 100))).join(", ")}${count > Math.min(5, ids.length) ? ", ..." : ""}`;
+export const someIds = (ids: readonly string[], count = ids.length) => `${ids.slice(0, 5).map((x) => JSON.stringify(x.slice(0, 100))).join(", ")}${count > Math.min(5, ids.length) ? ", ..." : ""}`;
 
 /**
  * `import/finish`. `missing`: what it says of files and bodies that documents name and the shard does not have: the collector took them, or
@@ -659,7 +663,7 @@ export function importLacks(shards: readonly string[]): string | null {
 const emptyTable = (): TableReport => ({ read: 0, imported: 0, invalid: 0, skipped: 0, orphans: 0, shards: {} });
 
 /** What a pass over the snapshot found, and the plan of what is still to be sent (null: nothing, or a dry run). */
-type Pass = { tables: Record<string, PassTable & { valid: number }>; warnings: string[]; refs: Map<string, Set<string>>; plan: { id: string; dir: string } | null; left?: Left | undefined };
+type Pass = { tables: Record<string, PassTable & { valid: number }>; warnings: string[]; refs: Map<string, Set<string>>; plan: { id: string; dir: string; /** That get documents of it. */ shards: number } | null; left?: Left | undefined };
 
 export async function importConvex(o: ConvexImportOptions): Promise<ConvexImportReport> {
   const log = o.log ?? (() => {});
@@ -724,7 +728,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       for (const [t, x] of Object.entries(found.tables)) report.tables[t]!.imported = x.valid;
       warnings.push(...found.warnings);
       const shards = new Set(report.shards);
-      await importFiles(o, snap, config, found.refs, report, shards, null, () => {}, null, async () => {}, log, new Set());
+      await importFiles(o, snap, config, found.refs, report, shards, log, null);
       report.shards = [...shards].sort();
       warn(report, log, unlistedText(new Map(await unlistedByShard(snap, found.refs)), ": the documents keep the ids. A file that was deleted in Convex while a document named it looks like this"));
       return report;
@@ -738,8 +742,9 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     rmSync(`${files.invalid}.tmp`, { force: true });
     if (was.gap) log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
     // (Asked for once something is to be sent: a finished import sends nothing.)
-    let has: Promise<string[]> | undefined;
-    const loads = async () => (await (has ??= admin.features())).includes("import/load");
+    let has: ReturnType<AdminClient["capabilities"]> | undefined;
+    const runtime = () => (has ??= admin.capabilities());
+    const loads = async () => (await runtime()).features.includes("import/load");
     const concurrency = o.concurrency ?? 64;
     const answered = (live: LivePlan, shard: string, n: number, tables: ImportLoadTable[]) => {
       live.note({ a: shard, n, r: tables.map((t) => [t.written, t.invalid.length]) });
@@ -786,11 +791,14 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         refuseCopies(manifest, sentCopies(manifest, was));
         log(`resuming the import recorded in ${files.state} (--fresh starts over)`);
       }
-      if (o.fresh) invalidFile = `${files.invalid}.tmp`;
+      if (o.fresh) writeFileSync((invalidFile = `${files.invalid}.tmp`), "");
       const found = await pass(was, replaces);
       passed(found.tables);
       warnings.push(...found.warnings);
       refs = found.refs;
+      if (found.plan && found.plan.shards > MANY_SHARDS && (await runtime()).layout === "global") {
+        warn(report, log, `this import writes to ${found.plan.shards} shards, and each new one is a row that \`global:main\` writes in this environment's older shard catalog: \`ember shards directory migrate\` moves it to one that takes them in parallel. Better before the import`);
+      }
       await startPlan(files, was, found, o.target!.url, !!o.fresh);
       invalidFile = files.invalid;
     }
@@ -903,7 +911,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       for (const shard of await fileShards(o, snap, config, refs, state, again)) open.add(shard);
       if (open.size > before) progress();
       report.files = { entries: 0, imported: 0, skipped: 0, missingBytes: 0, shaMismatch: 0, uploads: report.files.uploads };
-      await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
+      await importFiles(o, snap, config, refs, report, shards, log, { admin, concurrency, state, save, begin, again, busy: waits });
     };
     const movedBy = new Map<string, number>();
     const finish = async () => {
@@ -1001,8 +1009,18 @@ function* sentCopies(m: SchemaManifest, { places }: Opened): Generator<{ table: 
   }
 }
 
-/** Above this a warning: an object holds 10 GB, and rows and indexes take more than their JSON. */
+/** Above this a warning: an object holds 10 GB. */
 const LARGE_SHARD = 8e9;
+
+/**
+ * About what the indexes add to a document's JSON in an imported table: each one's key, in the row and in the index's tree. From
+ * `bench:storage`, whose documents have 533 bytes of JSON and 14 indexes: they take 1,185 bytes with `.shard()` and 2,208 without. (The row
+ * alone takes about as much as its JSON.)
+ */
+export const indexBytes = (t: SchemaManifest["tables"][string]): number => Object.keys(t.indexes).length * (t.shard ? 47 : 120);
+
+/** More new shards than this in the older catalog, where each one writes a row of `global:main`, get a warning. */
+const MANY_SHARDS = 10_000;
 
 /**
  * One pass over the snapshot (docs/design/import-at-scale.md §2). Each document goes through the pipeline, in the order of the tables, and
@@ -1052,6 +1070,7 @@ async function passOver(x: {
       const tr = (out.tables[table] = { read: 0, valid: 0, invalid: 0, skipped: 0, orphans: 0, shards: {} as Record<string, number> });
       const { manifest: tm, files: filesShape } = importShapes(manifest, table);
       const sending = !dry && x.upload.has(table);
+      const extra = indexBytes(tm);
       const place = dry && !fresh ? undefined : places?.reader(table);
       const has = known.get(table);
       const resend = sending && again.size > 0 && shapeHasBlobs(tm.document);
@@ -1115,7 +1134,7 @@ async function passOver(x: {
         const json = sent ? "" : encodeJson(taken.doc);
         planned!.add(table, line, [shard]);
         writer!.add({ shard, table: number, ct: typeof doc._creationTime === "number" ? doc._creationTime : null, id: String(doc._id), line, json }, taken.bodies);
-        sizes.set(shard, (sizes.get(shard) ?? 0) + json.length);
+        sizes.set(shard, (sizes.get(shard) ?? 0) + (json.length && json.length + extra));
         entries++;
       }
       for (const w of pipe.unsure(table)) {
@@ -1126,9 +1145,10 @@ async function passOver(x: {
       if (dry) log(`${all}, ${tr.valid} valid, ${tr.invalid} invalid, ${Object.keys(tr.shards).length} shard(s)`);
       else if (sending) log(entries ? `${all}, ${entries} to send` : `${table}: already imported (${from?.state?.tables[table]?.imported ?? 0} documents)`);
     }
+    pipe.end();
     out.left = moves.end(pipe, places, next, log);
     for (const [shard, n] of [...sizes].filter(([, n]) => n > LARGE_SHARD).sort((a, b) => b[1] - a[1]).slice(0, 10)) {
-      const w = `${shard} gets ${gb(n)} of documents, without their indexes: a shard holds 10 GB in all`;
+      const w = `${shard} gets about ${gb(n)} of documents with their indexes, and a shard holds 10 GB in all: let \`route\` give its documents to more shards, or leave some out`;
       out.warnings.push(w);
       log(`warning: ${w}`);
     }
@@ -1141,7 +1161,7 @@ async function passOver(x: {
       const where = (await hashFile(join(dir, "places.jsonl")))!;
       const pass = Object.fromEntries(Object.entries(out.tables).map(([t, { valid: _v, ...y }]) => [t, y]));
       endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings, refs, places: where, ...(x.replaces.length ? { replaces: x.replaces } : {}) } satisfies PlanMeta);
-      out.plan = { id, dir };
+      out.plan = { id, dir, shards: sizes.size };
     }
     return out;
   } finally {
@@ -1164,11 +1184,14 @@ async function startPlan(at: ImportPaths, was: Opened, found: Pass, url: string,
     syncFolder(found.plan.dir);
     state.plan = found.plan.id;
   }
-  // (Just before the state: no later run finds again what this pass found, and one more `--fresh` does.)
-  if (fresh && existsSync(`${at.invalid}.tmp`)) renameSync(`${at.invalid}.tmp`, at.invalid);
-  else if (fresh) rmSync(at.invalid, { force: true });
+  if (fresh) {
+    syncFile(`${at.invalid}.tmp`);
+    state.swap = true;
+  }
   saveState(at, state);
   if (!fresh) return;
+  swapInvalid(at);
+  delete state.swap;
   // (A plan that could not be read, and what was known before.)
   for (const x of at.ids()) if (x.plan ? x.id !== state.plan : at.known(x.id) !== state.known) rmSync(x.path, { recursive: true, force: true });
   [was.known, was.unread] = [new Map(), false];
@@ -1280,154 +1303,6 @@ const leftText = (l: Left): string =>
   `earlier runs sent ${l.documents} document(s) to ${l.shards.length} shard(s) that \`route\` no longer names for them (${some(l.shards)}). They are still there, but for any that the shard refused then: one that has another shard now is in two. ` +
   `${l.file} names each, with its shards. The import deletes none. For an environment that nobody uses yet, import into a new, empty one; else delete them there with a mutation of the app, once you know that the app needs nothing of them`;
 
-/** Where each storage entry goes: the shards whose documents reference it, else `route("_storage", doc)`. */
-function storageTargets(config: ImportConfig, refs: Map<string, Set<string>>, doc: ImportDoc): string[] {
-  const r = refs.get(doc._id);
-  if (r?.size) return [...r].sort();
-  const s = config.route("_storage", doc);
-  if (s && !SHARD_RE.test(s)) throw new Error(`import.config route: _storage ${doc._id} → ${JSON.stringify(s)} is not a shard name (kind:key)`);
-  return s ? [s] : [];
-}
-
-/** What the documents name and the snapshot's list of files does not have. Without a list nobody knows. */
-async function unlistedFiles(snap: ConvexSnapshot, refs: ReadonlyMap<string, unknown>): Promise<Set<string>> {
-  const ids = new Set(snap.storage ? refs.keys() : []);
-  if (ids.size) for await (const text of snap.zip.lines(snap.storage!)) ids.delete((JSON.parse(text) as ImportDoc)._id);
-  return ids;
-}
-
-/** The same by shard, in the order of their names. */
-async function unlistedByShard(snap: ConvexSnapshot, refs: ReadonlyMap<string, ReadonlySet<string>>): Promise<Array<[shard: string, ids: string[]]>> {
-  const out = new Map<string, string[]>();
-  for (const id of await unlistedFiles(snap, refs)) for (const shard of refs.get(id)!) out.set(shard, out.get(shard) ?? []).get(shard)!.push(id);
-  return [...out].sort(([a], [b]) => (a < b ? -1 : 1));
-}
-
-/** The shards that `importFiles` is going to write to. */
-async function fileShards(o: ConvexImportOptions, snap: ConvexSnapshot, config: ImportConfig, refs: Map<string, Set<string>>, state: ImportState, again: ReadonlySet<string>): Promise<Set<string>> {
-  const out = new Set<string>();
-  if (!snap.storage || (o.only?.length && !o.only.includes("_storage")) || (state.files.done && !again.size)) return out;
-  let line = 0;
-  for await (const text of snap.zip.lines(snap.storage)) {
-    line++;
-    const doc = JSON.parse(text) as ImportDoc;
-    if (snap.blobs.has(doc._id)) for (const shard of storageTargets(config, refs, doc)) if (line > state.files.line || again.has(shard)) out.add(shard);
-  }
-  return out;
-}
-
-/** Files that `unlistedFiles` found, in words: by shard, the first few of each. */
-function unlistedText(of: ReadonlyMap<string, readonly string[]>, then: string): string | null {
-  if (!of.size) return null;
-  const some = [...of].slice(0, 10).map(([shard, ids]) => `${shard}: ${someIds(ids)}`);
-  return `${new Set([...of.values()].flat()).size} file(s) that documents name are not in the snapshot's list of files (_storage)${then} (${some.join("; ")}${of.size > some.length ? "; ..." : ""})`;
-}
-
-async function importFiles(
-  o: ConvexImportOptions,
-  snap: ConvexSnapshot,
-  config: ImportConfig,
-  refs: Map<string, Set<string>>,
-  report: ConvexImportReport,
-  shards: Set<string>,
-  state: ImportState | null,
-  save: () => void,
-  admin: AdminClient | null,
-  begin: (shard: string) => Promise<void>,
-  log: (l: string) => void,
-  again: ReadonlySet<string>,
-): Promise<void> {
-  if (!snap.storage || (o.only?.length && !o.only.includes("_storage"))) return;
-  const f = report.files;
-  // The lines of an earlier run, whose files go again to the shards that lack some.
-  const sentTo = state?.files.line ?? 0;
-  if (state?.files.done && !again.size) {
-    f.imported = state.files.imported;
-    log(`_storage: already imported (${f.imported} files)`);
-    return;
-  }
-  const rows = new Map<string, Array<{ id: string; sha256: string; size: number; contentType: string | null; createdAt: number }>>();
-  const flush = async (shard: string) => {
-    const list = rows.get(shard);
-    if (!list?.length || !admin) return;
-    rows.delete(shard);
-    await begin(shard);
-    await admin.call("POST", "/api/_ember/import/files", { shard, rows: list });
-  };
-  let line = 0;
-  let bucketless = false;
-  for await (const text of snap.zip.lines(snap.storage)) {
-    line++;
-    const doc = JSON.parse(text) as ImportDoc & { sha256?: unknown; size?: unknown; contentType?: unknown };
-    f.entries++;
-    const all = storageTargets(config, refs, doc);
-    const sent = state !== null && line <= sentTo;
-    const targets = sent ? all.filter((t) => again.has(t)) : all;
-    if (!all.length) {
-      f.skipped++;
-      continue;
-    }
-    const blob = snap.blobs.get(doc._id);
-    if (!blob) {
-      f.missingBytes++;
-      continue;
-    }
-    for (const t of all) shards.add(t);
-    if (o.dryRun || !admin || bucketless) {
-      f.imported++;
-      continue;
-    }
-    if (sent && !targets.length) {
-      f.imported++;
-      continue;
-    }
-    const bytes = await snap.zip.bytes(blob);
-    const sha = createHash("sha256").update(bytes).digest("hex");
-    const given = normalizeSha256(doc.sha256);
-    if (given && given !== sha) {
-      f.shaMismatch++;
-      log(`warning: _storage ${doc._id}: sha256 in the snapshot (${given}) differs from its bytes (${sha}); the bytes win`);
-    }
-    for (const shard of targets) {
-      const q = new URLSearchParams({ shard, sha256: sha, ...(typeof doc.contentType === "string" ? { contentType: doc.contentType } : {}) });
-      try {
-        await admin.call("PUT", `/api/_ember/import/blob?${q}`, new Uint8Array(bytes), { "content-length": String(bytes.length) });
-      } catch (e) {
-        if ((e as { code?: string }).code === "files_unavailable") {
-          bucketless = true;
-          report.warnings.push("this deployment has no files bucket (resources.files in ember.json): _storage was not imported");
-          log("warning: no files bucket: _storage is not imported");
-          break;
-        }
-        throw e;
-      }
-      f.uploads++;
-      let list = rows.get(shard);
-      if (!list) rows.set(shard, (list = []));
-      list.push({ id: doc._id, sha256: sha, size: bytes.length, contentType: typeof doc.contentType === "string" ? doc.contentType : null, createdAt: doc._creationTime });
-      if (list.length >= 200) await flush(shard);
-    }
-    if (!bucketless) f.imported++;
-    if (state && line % 200 === 0) {
-      for (const s of [...rows.keys()]) await flush(s);
-      // (Never back: what is sent again is sent to some shards only.)
-      state.files.line = Math.max(state.files.line, line);
-      state.files.imported = Math.max(state.files.imported, f.imported);
-      save();
-    }
-  }
-  for (const s of [...rows.keys()]) await flush(s);
-  if (state && !bucketless) {
-    state.files = { line, done: true, imported: f.imported };
-    save();
-  }
-  log(`_storage: ${f.entries} entries, ${f.imported} imported, ${f.skipped} not referenced (skipped), ${f.missingBytes} without bytes`);
-  if (f.skipped) {
-    const text = `${f.skipped} file(s) of the snapshot were not imported: no v.file() field names them, and \`route("_storage", doc)\` of import.config gives no shard. Where the app has their ids in a string, or outside of the database, return their shard there`;
-    report.warnings.push(text);
-    log(`warning: ${text}`);
-  }
-}
 
 // ------------------------------------------------------------------------------------------------ verify
 
@@ -1441,8 +1316,29 @@ export interface VerifyReport {
   warnings: string[];
 }
 
+/** `DocSetHash.add`, with Node's own SHA-256: a verify hashes every document of the snapshot, and the engine's takes three times as long. */
+export const addDoc = (h: DocSetHash, doc: Record<string, unknown>): void => h.addDigest(hash("sha256", encodeJsonStable(doc), "buffer"));
+
+/** Files of a snapshot that are read at the same time. */
+const FILES_AT_ONCE = 16;
+
+/** `f` of each item, up to `n` at once, in the order of the items. */
+async function* inOrder<T, R>(items: AsyncIterable<T>, n: number, f: (x: T) => Promise<R>): AsyncGenerator<R> {
+  const under: Array<Promise<R>> = [];
+  try {
+    for await (const x of items) {
+      under.push(f(x));
+      if (under.length >= n) yield await under.shift()!;
+    }
+    while (under.length) yield await under.shift()!;
+  } finally {
+    // (After an error of one, nobody waits for the others.)
+    await Promise.allSettled(under);
+  }
+}
+
 /** Recomputes what the import sends and compares, per table and shard, counts and the order-independent hash. */
-export async function verifyConvex(o: { project: Project; zip: string; target: ImportTarget; only?: string[]; log?: (l: string) => void }): Promise<VerifyReport> {
+export async function verifyConvex(o: { project: Project; zip: string; target: ImportTarget; only?: string[]; concurrency?: number; log?: (l: string) => void }): Promise<VerifyReport> {
   const log = o.log ?? (() => {});
   const { manifest, config, documentSize } = await loadImport(o.project);
   const snap = await openConvexSnapshot(o.zip);
@@ -1479,20 +1375,22 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
         if (only && !only.has(table)) continue;
         let h = expected.get(key(table, r.shard));
         if (!h) expected.set(key(table, r.shard), (h = new DocSetHash()));
-        h.add(doc);
+        addDoc(h, doc);
       }
     }
     const warnings: string[] = [];
     const withStorage = !!snap.storage && snap.blobs.size > 0 && (!only || only.has("_storage"));
     if (withStorage) {
-      for await (const text of snap.zip.lines(snap.storage!)) {
+      const read = async (text: string) => {
         const doc = JSON.parse(text) as ImportDoc & { sha256?: unknown; contentType?: unknown };
         const blob = snap.blobs.get(doc._id);
-        if (!blob) continue;
-        const targets = storageTargets(config, refs, doc);
-        if (!targets.length) continue;
+        const targets = blob ? storageTargets(config, refs, doc) : [];
         // As the import: the bytes' hash and length, not what the snapshot declares (a difference is only reported).
-        const { sha256: sha, size } = await snap.zip.digest(blob);
+        return targets.length ? { doc, targets, ...(await snap.zip.digest(blob!)) } : null;
+      };
+      for await (const file of inOrder(snap.zip.lines(snap.storage!), FILES_AT_ONCE, read)) {
+        if (!file) continue;
+        const { doc, targets, sha256: sha, size } = file;
         const given = normalizeSha256(doc.sha256);
         if (given && given !== sha) {
           warnings.push(`_storage ${doc._id}: sha256 in the snapshot (${given}) differs from its bytes (${sha}); the import stored the bytes' hash`);
@@ -1502,21 +1400,26 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
           shards.add(s);
           let h = expected.get(key("_storage", s));
           if (!h) expected.set(key("_storage", s), (h = new DocSetHash()));
-          h.add(storageDigestDoc({ id: doc._id, sha256: sha, size, contentType: typeof doc.contentType === "string" ? doc.contentType : null }));
+          addDoc(h, storageDigestDoc({ id: doc._id, sha256: sha, size, contentType: typeof doc.contentType === "string" ? doc.contentType : null }));
         }
       }
     }
-    const admin = new AdminClient(o.target);
+    const admin = new AdminClient(o.target, { patienceMs: 300_000 });
     const tables = [...p.tables.filter((t) => !only || only.has(t)), ...(withStorage ? ["_storage"] : [])];
     const mismatches: VerifyMismatch[] = [];
     let compared = 0;
-    const several = (await admin.features()).includes("import/hash/tables");
-    for (const shard of [...shards].sort()) {
+    const several = (await admin.capabilities()).features.includes("import/hash/tables");
+    const sorted = [...shards].sort();
+    const found = new Map<string, Map<string, DocSetHash>>();
+    const window = new Window<{ shard: string; bytes: number; bodyBytes: number }>(o.concurrency ?? 64, async ({ shard }) => {
       // Not a copy: the import writes none, and its rows follow the source's in their own time.
-      const own = tables.filter((t) => !isCopy(manifest, t, shard));
-      const all = await hashTables(admin, shard, own, several);
-      for (const table of own) {
-        const got = all.get(table)!;
+      found.set(shard, await hashTables(admin, shard, tables.filter((t) => !isCopy(manifest, t, shard)), several));
+    });
+    admin.onBusy = () => window.busy();
+    for (const shard of sorted) if (!window.over) await window.push({ shard, bytes: 0, bodyBytes: 0 });
+    await window.end();
+    for (const shard of sorted) {
+      for (const [table, got] of found.get(shard)!) {
         const want = expected.get(key(table, shard)) ?? new DocSetHash();
         compared++;
         if (want.count !== got.count || want.sum !== got.sum) {

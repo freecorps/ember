@@ -2,7 +2,7 @@
 // for each shard, and shards in parallel.
 
 import type { OutBody } from "./import-bodies.ts";
-import { sortCost, sortPart, type PlannedDoc, type PlanPart } from "./import-plan.ts";
+import { dropSpare, sortCost, sortPart, type PlannedDoc, type PlanPart } from "./import-plan.ts";
 
 /** Documents of one shard. Of each table: the lines `from`..`to` that the two have in the plan's order. */
 export type LoadRequest = { shard: string; tables: Array<{ table: number; from: number; to: number; docs: string[] }>; docs: number; bytes: number; bodies: OutBody[]; bodyBytes: number };
@@ -12,7 +12,7 @@ const MB = 1024 * 1024;
 const QUEUE_BYTES = 128 * MB;
 const ACTIVE_BYTES = 256 * MB;
 /** Of parts that are open. */
-const PART_MEMORY = 384 * MB;
+const PART_MEMORY = 192 * MB;
 /** Of requests of one shard that wait: two at least, however large. A small shard's requests all fit, so that its part's reader goes on to the next shard. */
 const LANE_BYTES = 3 * MB;
 
@@ -212,4 +212,5 @@ export async function loadParts(dir: string, parts: ReadonlyArray<readonly [n: n
     if (r) await window.push(r);
   };
   await Promise.all(Array.from({ length: Math.min(readers, parts.length) }, () => read().catch((e) => window.fail(e))));
+  dropSpare();
 }

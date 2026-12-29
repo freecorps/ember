@@ -1,6 +1,6 @@
 # Import at scale: plan, load, verify (#223)
 
-> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented, over `import/load` (§9, the first two parts), and verify asks for the hash of several tables at once, one shard after another. Files and verify in parallel, `--plan`, `--partition` and `parallel: true` are not there yet. It ships in one release with format 4, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
+> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented, over `import/load` (§9, the first two parts), files go up and verify asks many shards at once (the third part). `--plan`, `--partition` and `parallel: true` are not there yet. It ships in one release with format 4, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
 
 `ember import convex` reads the snapshot once and sends as it reads. That is right and simple, and too slow for a large app: with 5,000 shards it sends 1.4 documents a request, one request after another ([measured](../spikes/import-at-scale/README.md)). A billion documents would take months.
 
@@ -42,7 +42,7 @@ A config may keep state: a `transform` that fills a `Map` from `users`, and a `r
 
 **Sorting.** To load a part, its documents are read and sorted by (shard, table, time, id), parents' tables first. A part that is larger than 64 MB is sorted in pieces, which are merged from disk.
 
-**Routes of parents.** A child finds its shard by its parent's (`via`, `.within()`). Routes are kept in one flat table of numbers (a 64-bit hash of the id, and the shard), about 17 bytes a parent. A `Map` takes 190 to 450. Two ids with the same hash are found when the table is built and kept apart. Above 10 M parents, children are written by a hash of the parent's id and joined with the routes one file at a time. A child that is a parent too is joined before its own children are.
+**Routes of parents.** A child finds its shard by its parent's (`via`, `.within()`). Routes are kept in a flat table of numbers for each parent table (a 64-bit hash of the id, and the shard), 17 to 34 bytes a parent (`src/import-routes.ts`). A `Map` takes 190 to 450. Two ids with the same hash are found when the table is built and kept apart, with their text. So 2 GB have room for about 50 M parents. A join on disk, for more of them, is not written: nobody has such a snapshot yet, and then `route` can also give a child its shard from a field of its own.
 
 **Bodies** of `v.blob()` fields go to a file beside the part, and the document's entry says where. They are not in JSON.
 
@@ -50,7 +50,7 @@ A config may keep state: a `transform` that fills a `Map` from `users`, and a `r
 
 **What it prints** before the first request: totals, the largest shards, what is invalid, skipped or without a parent, and
 
-- a warning for each shard expected above 8 GB. The estimate is now the size of its documents as JSON, which says too little: keys are most of a row with many indexes. The third pull request adds a factor from `bench:storage`. Where shards can split (#225), split points are made here;
+- a warning for each shard expected above 8 GB. The estimate is the size of its documents as JSON, and for each index 47 bytes a document, or 120 in a table without `.shard()`: what `bench:storage` measured with 14 indexes. Where shards can split (#225), split points are made here;
 - the disk that is missing. A plan takes about 1.3 times the *uncompressed* tables, which the ZIP's directory tells before it starts. Files of `_storage` do not count. A part larger than 64 MB takes its size once more while it is merged.
 
 The issue proposed a sample of 1%. The whole pass is needed for the sort, and gives exact numbers.
@@ -89,7 +89,7 @@ Tables are prepared on the way, and the engine takes in the map of table numbers
 
 **Errors.** 429, 5xx and a lost connection are repeated with a growing wait, for up to five minutes a request. (Today a 429 is final, and a 5xx is after 3.5 seconds.) When several shards answer that way at once, the window halves, and grows again. A refusal by the shard (a 4xx with its error's code) means that its transaction was rolled back, and is logged as refused; anything else (a 5xx, no answer) says nothing, and the shard is asked. After any final error no new request starts, those under way are waited for and logged, and the run ends with the command to go on.
 
-**Storms.** In the bucketed catalog (#218) a new shard registers once and writes no row to D1. In the older `global` layout each new shard writes one, so the plan warns above 10,000 new shards and names `ember shards directory migrate` (with the third pull request).
+**Storms.** In the bucketed catalog (#218) a new shard registers once and writes no row to D1. In the older `global` layout each new shard writes one, so the plan warns when it writes to more than 10,000 shards there, and names `ember shards directory migrate`. (It does not know which of them exist.)
 
 ## 4. State
 
@@ -114,7 +114,7 @@ While a plan is loaded, both follow from the plan and its log. When a plan ends 
 
 **After a successful import** the state file and both sets stay, and the plan and the log are gone.
 
-**`--fresh`** starts with an empty first set, and keeps the second. It writes a new plan with a new id and a new log beside the old ones, and only then changes the state file, which names both. A stop before that leaves the old import as it was.
+**`--fresh`** starts with an empty first set, and keeps the second. It writes a new plan with a new id and a new log beside the old ones, and only then changes the state file, which names both. A stop before that leaves the old import as it was. The documents that its pass found invalid are in a file of their own until then (`invalid.jsonl.tmp`), and `swap` in the state says that it is to take the old one's place: a stop in between is completed by the next run.
 
 **A state file of the CLI before this one** is read once. Lines up to a table's checkpoint, and up to `files.line`, are known to be sent. The rest of its record only may be there: it runs past the checkpoint. Its shards that were begun and not finished are open. What `refuseCopies` checks today is checked then.
 
@@ -130,21 +130,26 @@ Each partition has its own state. A run stops when it finds the state of another
 
 ## 6. Files, finish, verify
 
-**Files.** The plan writes (file, shard) for each reference. This list and the snapshot's list of files are both sorted by id on disk and then joined, since neither promises an order. The ZIP's directory is read as a stream: the places of the files' bytes go through the same sort, and only the tables' stay in memory. Files go up through the same window, after the documents. `import/files` takes the plan and a number as `import/load` does, so a file that the app has deleted since does not come back.
+**Files** (`src/import-storage.ts`) go up after the documents, in blocks of 1,000 files or 1 GB in the order of the snapshot's list. The bytes of a block go through a window like that of the load, many at once also for one shard, since they go to R2 and not through the shard. When all of them are there, each shard gets the rows that name them. Then the state file says how far the files are, so a stop has one block at most sent again.
+
+Decided otherwise than planned at first:
+
+- **Rows of files have no plan and number.** A file that the app deletes between a stop and the next run comes back when it is of the block that was under way. To send it again is otherwise harmless: the row is the same one.
+- **The files that documents name, and the ZIP's directory, stay in memory.** They grow with the number of files, not of documents. Sorting both on disk is left until a snapshot needs it.
 
 **Finish** is called for every open shard, when its documents and files are there. What the shard says it lacks is reported as today.
 
-**Verify** recomputes everything from the ZIP, never from the plan. It always runs the config in one thread, so it finds a fault of the plan, and a config that says `parallel: true` and is not. Only the hashes are computed by worker threads: they cost more than the rest (8.5 µs a document, measured in the review). `import/hash` takes several tables and answers for as many documents as a short turn can read, with a place to go on from. Shards are asked in parallel. Like today, it asks the shards that the config names, so it does not see a stray copy in another one.
+**Verify** recomputes everything from the ZIP, never from the plan. It always runs the config in one thread, so it finds a fault of the plan, and a config that says `parallel: true` and is not. The hashes cost more than the rest (7.6 µs a document) with the engine's own SHA-256, which also runs in browsers. With Node's they cost 2.2 µs, so the threads that were planned for them are not needed. `import/hash` takes several tables and answers for as many documents as a short turn can read, with a place to go on from. Shards are asked in parallel. Like today, it asks the shards that the config names, so it does not see a stray copy in another one.
 
 ## 7. Limits
 
 | | |
 |---|---|
-| Memory | Meant to stay under 2 GB: 256 MB of write buffers, 256 MB of requests, up to 170 MB of routes, two parts being sorted. The prototype took 642 MB for 1 M documents, without routes, files or checks |
+| Memory | Under 2 GB ([measured](../PERFORMANCE.md#import-from-convex-223-local)). While it plans: 128 MB of write buffers, and 17 to 34 bytes for each parent, which go when the plan is whole. While it loads: 192 MB of open parts, in memory that the next ones use again, and 384 MB of requests that wait or are under way. All the time: the lists of files. Node keeps some of what is freed, so the process is larger than their sum |
 | Disk | 1.3 times the uncompressed tables, and more for parts above 64 MB |
 | One shard | One request after another: about 500 documents for each round trip and write. A shard of 10 GB is bound by that, and only splitting it helps |
 | 1 billion documents in 1.5 hours | With `parallel: true`: plan 15 to 20 minutes, load 70 minutes at 240,000 documents/s. In one thread the plan alone takes about an hour with Bun, and almost twice that with Node. What the network and shards do at that rate is unknown |
-| Verify no slower than load | Expected with Bun: an hour to read and route, with the hashes in other threads, against 70 minutes. Not measured |
+| Verify no slower than load | It takes less time than the import in each case of `bench:import` (100,000 documents). Not measured at this size |
 
 A delta from a deployment (`--from-deployment`) is not part of this. It sorts what it sends, and otherwise stays as it is.
 
@@ -165,7 +170,7 @@ Four pull requests:
 
 1. **Plan, log and load** in the CLI, over today's `begin` and `batch`, with the state of §4 and the errors of §3. `finish` is parallel already. A request has one table, and each table of a shard one `begin` more: with 5,000 shards of 7 tables that is 15 requests a shard, against 25 before, and one round trip after another in each shard. The second pull request brings the two.
 2. **`import/load`, and `import/hash` for several tables,** in the runtime (done), and then, in a pull request of its own, the CLI using them (done).
-3. **Files and verify** in parallel, routes and files on disk, and the two warnings of §2 and §3 about large shards and D1.
+3. **Files and verify** in parallel, routes in a flat table, and the two warnings of §2 and §3 about large shards and D1 (done).
 4. **`parallel: true`, `--partition`, and `--plan` with `--digest`.**
 
 Tests:
@@ -178,7 +183,7 @@ Tests:
 - **`--only orgs`, then everything, then `--only _storage`**, with other sizes of batch in between: every document is sent once.
 - **A changed config:** a kill with requests under way, then another `transform`: no document is lost. `--plan`, then another `route`, then an import. An early stop, then another `route`. A new table after a finished import. A config with state, with `--only` of the table that it keeps, and everything in a new process. One that reads a file that changes between `--only` and a full run. `--fresh`, a kill, another config, and a run without `--fresh`.
 - **Shards left open:** a kill between the last answer of a shard and its `finish`, then another config.
-- **A file that the app deleted** between two runs stays deleted.
+- **A file that the app deleted** between two runs stays deleted, unless it was in the block of files that was under way.
 - **An import half done by the released CLI**, gone on with by the new one, also after a second stop and another config.
 - **A random model** of the plan, the log, both sets and the shard's rows, with kills, lost and late requests, edits of the app, `--only`, `--fresh` and other configs. It runs before the code is written, and then against the CLI's own state code.
 - **Partitions:** all of them together give what one run gives, and a machine with another plan is refused.
