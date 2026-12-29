@@ -117,6 +117,61 @@ describe("an upgrade", () => {
     expect(open(d, sharded()).all().rows).toHaveLength(9);
   });
 
+  test("a deploy in the middle that drops an index of the table, whose column the upgrade reads", () => {
+    for (const phase of ["copy", "verify", "clean"]) {
+      const d = createNodeSqliteDriver();
+      fill(open(d, sharded(), { compactFormat: 3 }));
+      const e = open(d, sharded());
+      e.engine.upgrade.queue();
+      e.upgrade(phase);
+      const less = notes().shard("org", "org").index("by_org_s", ["org", "s"]).searchIndex("search", { searchField: "s" }).aggregate("per_s", { by: ["s"] });
+      const next = open(d, less);
+      next.tx((db) => db.insert("t", { org: "a", s: "word 1" }));
+      const before = next.all();
+      next.upgrade();
+      expect([next.all(), columns(d), leftovers(d), next.engine.upgrade.states()], phase).toEqual([before, ["_s_by_org_s", "_own_org"], [], []]);
+    }
+  });
+
+  test("it waits for an index that is being filled, whose keys are not all there", () => {
+    const d = createNodeSqliteDriver();
+    fill(open(d, sharded(), { compactFormat: 3 }));
+    const engine = createEngine({ schema: defineSchema({ shards: { org }, tables: { t: sharded().index("by_n_s", ["n", "s"]) } }), driver: d, shardName: () => "org:a" });
+    expect(engine.migrate().staged).toHaveLength(1);
+    engine.upgrade.queue();
+    expect([engine.upgrade.step(), leftovers(d)]).toEqual([{ done: false, processed: 0, phase: "queued", table: "t" }, []]);
+    while (!engine.backfillStep(2).done);
+    const e = open(d, sharded().index("by_n_s", ["n", "s"]));
+    const before = e.all();
+    e.upgrade();
+    expect([e.all(), leftovers(d), e.engine.upgrade.plan()[0]!.format]).toEqual([before, [], 4]);
+  });
+
+  test("a turn that does not know the shard's name starts it again, and does not make it fail", () => {
+    const d = createNodeSqliteDriver();
+    fill(open(d, sharded(), { compactFormat: 3 }));
+    const e = open(d, sharded());
+    e.engine.upgrade.queue();
+    e.upgrade("copy");
+    open(d, sharded(), { shard: null as never }).engine.upgrade.step();
+    e.upgrade();
+    expect([columns(d), leftovers(d), e.engine.upgrade.plan()[0]!.state]).toEqual([SHORT, [], "current"]);
+  });
+
+  test("its first step refuses older runtimes, and one step copies no more than some 2 MB of documents", () => {
+    const d = createNodeSqliteDriver();
+    const old = open(d, sharded(), { compactFormat: 3 });
+    for (let i = 0; i < 10; i++) old.tx((db) => db.insert("t", { org: "a", s: "x".repeat(500_000) }));
+    const marker = () => d.exec(`SELECT "value" FROM "_ember_meta" WHERE "key" = 'storage'`).rows[0]!.value;
+    const e = open(d, sharded());
+    e.engine.upgrade.queue();
+    expect(marker()).toBe("3");
+    e.engine.upgrade.step();
+    expect(marker()).toBe("4");
+    // (The search index and the aggregate do not count: they are not copied.)
+    expect(e.engine.upgrade.step()).toMatchObject({ phase: "copy", processed: 4 });
+  });
+
   test("stopped before the switch, it leaves the table as it was", () => {
     const d = createNodeSqliteDriver();
     const e = open(d, sharded(), { compactFormat: 3 });

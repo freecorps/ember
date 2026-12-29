@@ -211,8 +211,8 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
 
     const own = Number(job.whole) ? undefined : ownOf(table, t, o.shard ?? undefined);
     const s = shapeOf(table, t, from, { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }) });
-    // The schema, or the shard's name, is not that of the copy any more; or an index of the table is made again.
-    if (rows(driver, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, s.copy)[0]?.sql !== s.ddl || rows(driver, `SELECT 1 AS x FROM "_ember_indexes" WHERE "tbl" = ? LIMIT 1`, table).length) {
+    // The schema, or the shard's name, is not that of the copy any more. (An index that is being filled is no matter: the triggers see its keys too.)
+    if (rows(driver, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, s.copy)[0]?.sql !== s.ddl) {
       stopUpgrade(driver, table, true, true);
       return progress();
     }
