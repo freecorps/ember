@@ -883,7 +883,7 @@ const boundView = new DataView(new ArrayBuffer(8));
  * (an insert, an id of the caller, a conversion from classic storage), and rounding keeps the order. Keys are `[_creationTime, _id]`; a bound that does not start with
  * a full number is before (or after) every number.
  */
-function rowidBound(key: Uint8Array, upper: boolean): number {
+export function rowidBound(key: Uint8Array, upper: boolean): number {
   const tag = key[0];
   // Empty or a lower type tag: before every number. A higher tag (or 0xFF): after every number.
   if (tag === undefined || tag < 0x04) return MIN_ROWID;

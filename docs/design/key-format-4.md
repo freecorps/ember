@@ -74,6 +74,7 @@ Every element of a key says where it ends, so no key's fields are a prefix of an
 - An insert encodes fewer fields. Encoding the keys and SQLite's part fall from 28 to 15 µs per document on the fixture (plain SQL, without the engine).
 - `keyChanged` compares the fields without the tiebreakers, which no write changes.
 - These read or write `_k_*` by name today and go through one helper (`storedKey(table, index)`: column, fields, form): `ddl.ts`, `migrate.ts`, `rebuild.ts`, `engine.ts`, `importer.ts`, `query.ts`, `due-state.ts`, `projection-target.ts`, `replica.ts`, runtime `admin.ts` and `admin-data.ts`. A lint refuses a new `"_k_` outside of it.
+- A due index on the `_creationTime` that every index ends in reads the due time from the row, not from the key ([due-indexes.md](due-indexes.md) §3.1). CI found this one through `examples/files-auth-jobs`; `test/due-state.test.ts` now walks the three formats side by side.
 - Offline stores stay on `_k_*`. They are rebuilt from the server, hold few rows, and accept ids that tie with the server's.
 
 ## 6. Tables that exist

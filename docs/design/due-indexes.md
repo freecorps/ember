@@ -245,6 +245,11 @@ SELECT MIN(d.next_at) FROM _ember_due d JOIN "<table>" t ON t._id = d.id
  WHERE d.binding = ?b AND d.state = 'retry' AND t."_k_<index>" >= ?lo AND t."_k_<index>" < ?hiAll;
 ```
 
+In a table of storage format 4 ([key-format-4.md](key-format-4.md)) the stored key is `_t_<index>` = the index's own
+fields. When the due field is the `_creationTime` that every index ends in, and not one that the index names, the key
+does not have the due time: due rows are then the group `_t_<index> = P` up to a `_rowid` and a `_creationTime`
+(`DueStore.due`), and a row's key is completed from its `_creationTime` before `dueKeys` judges it (`keyOf`).
+
 A retry entry exists only while its row's due value is the one it was charged at (§5.4), so its `next_at` is at or
 after the row's due time. Parked and leased entries never count. The first query walks past at most the binding's
 entries (bounded by §5.4's cap); with none, it is one index seek.
