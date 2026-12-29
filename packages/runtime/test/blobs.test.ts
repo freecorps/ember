@@ -477,6 +477,21 @@ describe("an import and an export", () => {
     return admin("PUT", `body?${at(shard, { id, sha256 })}`, bytes);
   };
 
+  it("bodies that open an import, and nobody ends it: the alarm knows its end, also after the documents", async () => {
+    const [from, shard] = [fresh(), fresh()];
+    const { id, blob } = await save(from, "small");
+    const doc = (await admin("GET", `export?${at(from, { table: "pages", after: 0, limit: 1 })}`)).body.value.docs[0];
+    expect(doc._id).toBe(id);
+    await admin("POST", "begin", { shard, tables: ["pages"], blobs: true });
+    await inside(shard, (_i, s) => s.storage.deleteAlarm());
+    const row = { id: blob.id, size: blob.size, text: true, table: "pages", createdAt: 1, bytes: new TextEncoder().encode("small") };
+    expect((await admin("POST", "bodies", { shard, rows: [row] })).body.value).toEqual({ written: 1, need: [] });
+    expect((await admin("POST", "load", { shard, plan: "p", number: 1, blobs: true, tables: [{ table: "pages", docs: [doc] }] })).body.value).toMatchObject({ state: "applied" });
+    const [open, alarm] = await inside(shard, async (i, s) => [(await i.inspect()).openImport, await s.storage.getAlarm()] as const);
+    expect(alarm).not.toBeNull();
+    expect(alarm).toBeLessThanOrEqual(open!.settlesAt!);
+  });
+
   it("all that `ember export` reads of a shard, `ember import` writes to another: documents, bodies and their URLs", async () => {
     const [from, to] = [fresh(), fresh()];
     const big = await save(from);

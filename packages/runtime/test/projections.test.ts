@@ -329,6 +329,24 @@ describe("from a commit to the list", () => {
     expect([await state(org), await inside(org, (i) => i.storedAlarm)]).toEqual([before, alarm]);
   });
 
+  it("a request of an import's plan marks its rows, and no `map` sees them before the import's end (#223)", async () => {
+    const org = fresh();
+    await run(org);
+    await sent(org, 1);
+    runs.length = 0;
+    expect(await shardStub(org).importLoad(org, { plan: "p", number: 1, tables: [{ table: "orders", docs: [{ _id: makeId("orders", 5, Math.random), _creationTime: 5, amount: 100 }] }] })).toMatchObject({ ok: true, value: { state: "applied" } });
+    await inside(org, (i) => i.alarm());
+    expect([runs, await sumOf(org)]).toEqual([[], 1]);
+    // Or before it is given up.
+    await inside(org, (_i, s) => void s.storage.sql.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'projections_import_until'", String(Date.now() - 1)));
+    await evictDurableObject(shardStub(org));
+    await inside(org, (i) => i.alarm());
+    await until(async () => expect(runs.length).toBeGreaterThan(0));
+    quiet();
+    expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
+    await sent(org, 101);
+  });
+
   it("a migration marks its rows in its own transaction: a cut before the boot goes on loses nothing", async () => {
     const org = fresh();
     await run(org);

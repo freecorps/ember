@@ -134,6 +134,85 @@ describe("import endpoints", () => {
     expect(list.body.value.map((m: { body: string }) => m.body)).toEqual(["before"]);
   });
 
+  it("a request of a plan: several tables at once; repeated, late, closed or replaced it writes nothing and resets nobody (#223)", async () => {
+    const shard = `global:import-load-${crypto.randomUUID()}`;
+    await api("mutation", { fn: "messages:send", args: { channel: "c", body: "mine" }, shard });
+    const message = (body: string, x: object = {}) => ({ _id: makeConvexId(MESSAGES, rnd), _creationTime: 1700697415295.742, channel: "c", body, n: 2n ** 60n, blob: Uint8Array.of(1), ...x });
+    const bodies = async () => (await api("query", { fn: "messages:list", args: { channel: "c" }, shard })).body.value.map((m: { body: string }) => m.body).sort();
+    const load = (number: number, docs: unknown[], o: object = {}) => post("load", { shard, plan: "p1", number, blobs: true, foreignIds, tables: [{ table: "photos", docs: [] }, { table: "messages", docs }], ...o });
+    const [one, bad] = [message("one"), message("bad", { channel: 7 })];
+
+    const strict = await load(1, [one, bad], { strict: true });
+    expect([strict.status, strict.body.error.code, await bodies()]).toEqual([400, "ValidationError", ["mine"]]);
+    const epoch = async () => (await shardStub(shard).inspect()).epoch;
+    const was = await epoch();
+    const first = await load(1, [one, bad]);
+    expect(first).toEqual({ status: 200, body: { ok: true, value: { state: "applied", tables: [{ table: "photos", written: 0, invalid: [] }, { table: "messages", written: 1, invalid: [{ index: 1, id: bad._id, message: expect.stringMatching(/channel/) }] }] } } });
+    const now = await epoch();
+    expect([now === was, await bodies()]).toEqual([false, ["mine", "one"]]);
+    // What waits for the import's end waits; what only repeats does not count as a call of it.
+    await evictDurableObject(shardStub(shard));
+    const c = await connect(shard);
+    await hello(c);
+    let closed = 0;
+    c.ws.addEventListener("close", () => void closed++);
+    expect(await load(1, [message("other")])).toEqual(first);
+    expect((await load(2, [], { close: true })).body.value).toEqual({ state: "closed" });
+    expect((await load(2, [message("late")])).body.value).toEqual({ state: "closed" });
+    expect((await load(1, [message("late")])).body.value).toEqual({ state: "late" });
+    expect((await load(1, [], { close: true })).body.value).toEqual({ state: "late" });
+    expect([closed, await epoch(), await bodies()]).toEqual([0, now, ["mine", "one"]]);
+    // The next plan, and then one of the old.
+    expect((await load(1, [message("two")], { plan: "p2", replaces: ["p1"] })).body.value.state).toBe("applied");
+    const refused = await load(3, [message("late")]);
+    expect([refused.status, refused.body.error.code]).toEqual([409, "ImportReplaced"]);
+    expect(await bodies()).toEqual(["mine", "one", "two"]);
+    c.ws.close();
+    expect((await load(1, [], { plan: "p4", replaces: ["p2"], close: true })).body.value).toEqual({ state: "closed" });
+    expect((await load(2, [message("late")], { plan: "p2" })).body.error.code).toBe("ImportReplaced");
+
+    for (const [body, status, code] of [[{ plan: "p 1" }, 400, "ValidationError"], [{ tables: "messages" }, 400, "ValidationError"], [{ tables: [{ table: "nothing", docs: [] }] }, 400, "ValidationError"], [{ foreignIds: { convex: { [MESSAGES]: "photos" } } }, 409, "ImportConflict"]] as const) {
+      const r = await load(1, [], { plan: "p3", ...body });
+      expect([body, r.status, r.body.error.code]).toEqual([body, status, code]);
+    }
+    expect((await post("finish", { shard })).body.value).toMatchObject({ moved: 1 });
+
+    const [want, got] = [new DocSetHash(), new Map<string, DocSetHash>()];
+    for (const m of (await api("query", { fn: "messages:list", args: { channel: "c" }, shard })).body.value) want.add(m);
+    let after: string | null = null;
+    do {
+      const page: any = (await (await admin(`hash?shard=${shard}&tables=photos,messages,_storage&limit=1${after === null ? "" : `&after=${after}`}`)).json()) as any;
+      for (const t of page.value.tables) got.set(t.table, got.get(t.table) ?? new DocSetHash()), got.get(t.table)!.merge(t);
+      after = page.value.next;
+    } while (after !== null);
+    expect([...got].map(([t, h]) => [t, h.count])).toEqual([["photos", 0], ["messages", 3], ["_storage", 0]]);
+    expect((await admin(`hash?shard=${shard}&tables=messages&after=photos:0`)).status).toBe(400);
+    expect((await admin(`hash?shard=${shard}&tables=messages,messages`)).status).toBe(400);
+  });
+
+  it.each(["begin", "load"])("a table whose documents move to a time of their own: the aggregate that reads it is filled again, with no restart (%s)", async (how) => {
+    const shard = `global:import-moves-${crypto.randomUUID()}`;
+    const { crons: _c, triggers: _t, ...base } = config;
+    const app = { ...base, schema: defineSchema({ tables: { docs: defineTable({ n: v.number() }).aggregate("last", { by: ["n"], count: true, max: ["_creationTime"] } as never) } }), functions: {} };
+    const staged = async () => (await shardStub(shard).status(shard)).staged;
+    try {
+      setEmberConfig({ ...app, compactFormat: 3 } as never);
+      expect((await post("begin", { shard, tables: ["docs"] })).body.ok).toBe(true);
+      expect((await post("batch", { shard, table: "docs", docs: [1, 2, 3].map((n) => ({ _id: makeId("docs", n, rnd), _creationTime: 1_700_000_000_000, n: 1 })) })).body.value.written).toBe(3);
+      expect((await post("finish", { shard })).body.value.staged).toHaveLength(1);
+      await vi.waitFor(async () => expect(await staged()).toEqual([]), SOON);
+      setEmberConfig(app as never);
+      await evictDurableObject(shardStub(shard));
+      const r = await (how === "begin" ? post("begin", { shard, tables: ["docs"] }) : post("load", { shard, plan: "p", number: 1, tables: [{ table: "docs", docs: [] }] }));
+      expect(r.body.ok).toBe(true);
+      await vi.waitFor(async () => expect(await staged()).toEqual([]), SOON);
+      const sql = (q: string) => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec(q).toArray());
+      expect(await sql("SELECT count(DISTINCT _creationTime) AS n FROM docs")).toEqual([{ n: 3 }]);
+    } finally {
+      setEmberConfig(config);
+    }
+  });
+
   it("files: one that only a table out of the schema names outlives an import and the GC, and is there when the table comes back (#533)", async () => {
     const shard = "global:import-kept";
     const other = defineTable({ f: v.optional(v.file()) });
@@ -319,6 +398,39 @@ describe("while an import is open (contracts.md \"Files\", \"While an import is 
     expect(await alarm()).toBeNull();
     await post("batch", { shard, table: "photos", docs: [{ _id: makeConvexId(PHOTOS, rnd), _creationTime: 5, title: "t", file: newStorageId(5) }] });
     expect(await alarm()).toBeLessThanOrEqual((await openImport(shard))!.settlesAt!);
+  });
+
+  it("one request with two tables that name files, and one with documents and deletes, too, though the clock goes on between them", async () => {
+    const { crons: _c, triggers: _t, ...base } = config;
+    const file = { file: v.file() };
+    try {
+      setEmberConfig({ ...base, schema: defineSchema({ tables: { a: defineTable(file), b: defineTable(file) } }), functions: {} } as never);
+      const doc = (t: string) => ({ _id: makeId(t, 5, rnd), _creationTime: 5, file: newStorageId(5) });
+      for (const how of ["load", "batch"]) {
+        const shard = `global:import-open-${how}-${crypto.randomUUID()}`;
+        const old = doc("a");
+        await post("begin", { shard, tables: ["a", "b"] });
+        await post("batch", { shard, table: "a", docs: [old] });
+        await post("finish", { shard });
+        await runInDurableObject(shardStub(shard), (_i, s) => s.storage.deleteAlarm());
+        await evictDurableObject(shardStub(shard));
+        const alarm = await runInDurableObject(shardStub(shard), async (i, s) => {
+          let at = Date.now();
+          const clock = vi.spyOn(Date, "now").mockImplementation(() => (at += 5));
+          try {
+            const r = how === "load" ? await i.importLoad(shard, { plan: "p", number: 1, tables: [{ table: "a", docs: [doc("a")] }, { table: "b", docs: [doc("b")] }], blobs: true }) : await i.importBatch(shard, { table: "a", docs: [doc("a")], deletes: [old._id] });
+            expect(r).toMatchObject({ ok: true });
+          } finally {
+            clock.mockRestore();
+          }
+          return s.storage.getAlarm();
+        });
+        const open = (await openImport(shard))!;
+        expect([how, open.last > open.since, alarm !== null && alarm <= open.settlesAt!]).toEqual([how, true, true]);
+      }
+    } finally {
+      setEmberConfig(config);
+    }
   });
 
   /** As 0.11.2 leaves a shard in which it began an import: it wrote the tables down, and not that it is open. */

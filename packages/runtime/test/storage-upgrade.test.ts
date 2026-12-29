@@ -110,7 +110,7 @@ it("the endpoint refuses what it cannot read, and stops an upgrade", async () =>
 });
 
 it("what ends an upgrade leaves nothing in the shard, also one that had failed", async () => {
-  for (const how of ["stop", "import"]) {
+  for (const how of ["stop", "begin", "load"]) {
     const shard = `up:${crypto.randomUUID()}`;
     setEmberConfig({ ...config, compactFormat: 3 });
     for (let i = 0; i < 5; i++) await send(shard, `m${i}`);
@@ -124,8 +124,10 @@ it("what ends an upgrade leaves nothing in the shard, also one that had failed",
     await alarmUntil(shardStub(shard), async () => !(await admin({ shard, action: "plan" })).body.value.working);
     expect(await left()).toBe(1);
     if (how === "stop") expect((await admin({ shard, action: "stop" })).body.value).toMatchObject({ working: true });
-    else expect(await shardStub(shard).importBegin(shard, { tables: ["messages"], blobs: true })).toMatchObject({ ok: true });
+    else if (how === "begin") expect(await shardStub(shard).importBegin(shard, { tables: ["messages"], blobs: true })).toMatchObject({ ok: true });
+    else expect(await shardStub(shard).importLoad(shard, { plan: "p", number: 1, tables: [{ table: "messages", docs: [] }], blobs: true })).toMatchObject({ ok: true });
     await alarmUntil(shardStub(shard), async () => (await left()) === 0);
+    expect([how, await left()]).toEqual([how, 0]);
   }
 });
 

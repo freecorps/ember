@@ -662,6 +662,22 @@ describe("ember import into a replicated table (#371)", () => {
     await pushed(shards, ["CHF=6", "EUR=1"]);
   });
 
+  it("push: a request of a plan with this table and another one: its documents reach every target, once (#223)", async () => {
+    const shards = await pushEnvironment();
+    const seq0 = await logSeq();
+    const note = { _id: makeId("notes", Date.now(), rnd), _creationTime: Date.now(), body: "imported" };
+    const load = () => importApi("load", { shard: "global:main", plan: "p", number: 1, tables: [{ table: "rates", docs: [rate("USD", 2), rate("CHF", 5)] }, { table: "notes", docs: [note] }] });
+    for (let i = 0; i < 2; i++) expect((await load()).body).toMatchObject({ ok: true, value: { state: "applied", tables: [{ written: 2 }, { written: 1 }] } });
+    expect(await logSeq()).toBe(seq0 + 2);
+    await pushed(shards, ["CHF=5", "EUR=1", "USD=2"]);
+    // In a copy, and while the migration has these tables paused, nothing of the request is written.
+    const team = shards[0]!;
+    expect((await importApi("load", { shard: team, plan: "p", number: 1, tables: [{ table: "notes", docs: [note] }, { table: "rates", docs: [rate("GBP", 3)] }] })).body).toMatchObject({ ok: false, error: { code: "ReadOnlyTable" } });
+    expect((await admin("migration", { pause: true })).body.ok).toBe(true);
+    expect((await importApi("load", { shard: "global:main", plan: "p", number: 2, tables: [{ table: "notes", docs: [{ ...note, _id: makeId("notes", Date.now(), rnd) }] }, { table: "rates", docs: [rate("GBP", 3)] }] })).body).toMatchObject({ ok: false, error: { code: "Unavailable" } });
+    expect([await q<number>("global:main", "t:notes"), await q<number>(team, "t:notes"), await logSeq()]).toEqual([1, 0, seq0 + 2]);
+  });
+
   it("push: one call with documents and deletes logs both parts (two transactions) and delivers them", async () => {
     const shards = await pushEnvironment();
     expect((await importApi("begin", { shard: "global:main", tables: ["rates"] })).body.ok).toBe(true);
