@@ -62,7 +62,7 @@ export const isCompactSql = (sql: string): boolean => !CLASSIC_ID.test(sql);
 /**
  * The columns that hold the keys of a table's `db` indexes, named here and nowhere else (`bun run lint:stored-keys`):
  * `_k_<index>` = the encoded key `[fields..., _creationTime, _id]`. What reads or writes a key by SQL asks `keyColumn`,
- * or `storedKey` / `storedKeys` (ddl.ts) when it needs the fields too, with the storage of the table it has before it:
+ * or `storedKeys` (ddl.ts) when it needs the fields too, with the storage of the table it has before it:
  * what a column holds may differ from one table to the next (docs/design/key-format-4.md).
  */
 const KEY_PREFIX = "_k_";

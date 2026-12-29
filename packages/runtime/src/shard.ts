@@ -8207,7 +8207,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const p = this.engine.backfillStep(this.cfg.backfillChunk ?? 500);
       this.stats.backfillSteps++;
       if (p.done) this.deleteMeta("backfill");
-      if (p.compacted?.length) this.gidx.rewritten();
+      if (p.compacted?.length) {
+        // Both keep how a table is stored: with the old answer, a due batch looks its rows up by an index that is gone.
+        this.gidx.rewritten();
+        this.due.resetStore();
+      }
       if (p.processed) this.kickOutbox();
       // A query that failed with IndexNotReady may work now.
       if (p.indexReady) this.publish(this.version, [], undefined, true);

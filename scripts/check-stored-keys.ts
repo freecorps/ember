@@ -1,7 +1,8 @@
 // `bun run lint:stored-keys` (docs/design/key-format-4.md §5): the column of a row that holds an index's key is named in
 // one place, `packages/server/src/storage.ts` (`keyColumn`, `indexOfKeyColumn`). What a column holds depends on the storage
 // of its table, so code that writes the name itself would read or write another table's form. The check fails on a string,
-// template or regular expression with `_k_` in it, in packages/*/src and apps/*/src, anywhere else. Comments may name it.
+// template or regular expression that names one (`_k_`, or `_k` by itself, to be put together), in packages/*/src, apps/*/src
+// and bench/*, anywhere else. Comments and tests may name it: a test says what a format is.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
@@ -18,17 +19,22 @@ export const KEY_COLUMN_FILES: Record<string, string> = {
   "packages/offline/src/indexeddb.ts": "a property of its own IndexedDB records, which hold the whole key in every format",
 };
 
-const NAME = "_k_";
+/** `_k_by_org`, and `_k` alone (`"_k" + "_"`, `LIKE '\\_k\\_%'`, `/^_k[_]/`); not `top_k_results`. */
+const NAME = /(?<![A-Za-z0-9])_k(?![A-Za-z0-9])/;
 
 const holdsName = (node: ts.Node): boolean => {
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node)) return node.text.includes(NAME);
-  if (ts.isRegularExpressionLiteral(node) || ts.isJsxText(node)) return node.text.includes(NAME);
-  return ts.isIdentifier(node) && node.text.startsWith(NAME);
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node)) return NAME.test(node.text);
+  if (ts.isRegularExpressionLiteral(node) || ts.isJsxText(node)) return NAME.test(node.text);
+  // (`_k` is what a destructuring calls a name it throws away.)
+  return ts.isIdentifier(node) && node.text.startsWith("_k_");
 };
 
-/** The places of one file (`path` relative to the repo root) that name a key column. */
-export function checkFile(path: string, text: string): Violation[] {
-  if (path in KEY_COLUMN_FILES || !text.includes(NAME)) return [];
+/** The places of one file (`path` relative to the repo root) that name a key column where it may not. */
+export const checkFile = (path: string, text: string): Violation[] => (path in KEY_COLUMN_FILES ? [] : namesIn(path, text));
+
+/** Every place in the code of a file that names a key column. */
+export function namesIn(path: string, text: string): Violation[] {
+  if (!NAME.test(text)) return [];
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, path.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const out: Violation[] = [];
   const visit = (node: ts.Node): void => {
@@ -43,18 +49,19 @@ export function checkFile(path: string, text: string): Violation[] {
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
+    if (name === "node_modules" || name === "test") return [];
     const p = join(dir, name);
     if (statSync(p).isDirectory()) return sourceFiles(p);
     return /\.(tsx?|mts|jsx?|mjs|cjs)$/.test(name) && !name.endsWith(".d.ts") ? [p] : [];
   });
 }
 
-/** Every violation in packages/*\/src and apps/*\/src of the repo at `root`. */
+/** Every violation in packages/*\/src, apps/*\/src and bench/* of the repo at `root`. */
 export function checkRepo(root: string): Violation[] {
-  return ["packages", "apps"].flatMap((group) =>
+  return ["packages", "apps", "bench"].flatMap((group) =>
     readdirSync(join(root, group)).flatMap((name) => {
-      const src = join(root, group, name, "src");
-      if (!existsSync(src)) return [];
+      const src = group === "bench" ? join(root, group, name) : join(root, group, name, "src");
+      if (!existsSync(src) || !statSync(src).isDirectory()) return [];
       return sourceFiles(src).flatMap((f) => checkFile(relative(root, f).split("\\").join("/"), readFileSync(f, "utf8")));
     }),
   );
