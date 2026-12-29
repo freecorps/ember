@@ -7,7 +7,7 @@ import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggre
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
-import { planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
+import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
 import { stopUpgrade } from "./upgrade-state.ts";
 import { storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
@@ -520,12 +520,13 @@ export interface Engine {
   backfillStep(limit?: number): BackfillProgress;
   /**
    * The upgrade of tables to key format 4 (docs/design/key-format-4.md §6). `queue`: these tables, or all that would change; what it
-   * takes. `step`: a piece of it (call until `done`). `stop`: of these tables, or all; one that has switched stays as it is.
+   * takes. `step`: a piece of it (call until `done`). `fail`: a step threw this, and its table is given up. `stop`: of these tables, or all; one that has switched stays as it is.
    */
   readonly upgrade: {
     plan(): UpgradeEstimate[];
     queue(tables?: readonly string[]): UpgradeEstimate[];
     step(o?: Pick<UpgradeOptions, "limit" | "room">): UpgradeProgress;
+    fail(note: string): void;
     stop(tables?: readonly string[]): string[];
     states(): UpgradeState[];
   };
@@ -1179,6 +1180,7 @@ class EngineImpl implements Engine {
       }
       return p;
     },
+    fail: (note) => failUpgrade(this.driver, note),
     stop: (tables) => this.driver.transaction(() => upgradeStates(this.driver).flatMap((s) => (s.phase !== "clean" && (!tables || tables.includes(s.table)) && stopUpgrade(this.driver, s.table, false) ? [s.table] : []))),
     states: () => upgradeStates(this.driver),
   };

@@ -5,7 +5,7 @@
 // One transaction, `acceptHalfSaved`, whose last statements close the stored marks. A kill inside it leaves the shard
 // stopped, and accepting again ends the same.
 
-import { AUTH_COMMANDS_DDL, BLOBS_DDL, DUE_DDL, EmberError, FILES_DDL, forgetProjectionTargets, forgetReplicas, PROJECTION_TARGET_DDL, rebuildDerived, type IndexKind, type RebuildReport, type SqlDriver } from "@freecorps/ember-server";
+import { AUTH_COMMANDS_DDL, BLOBS_DDL, DUE_DDL, EmberError, FILES_DDL, forgetProjectionTargets, forgetReplicas, hasUpgrades, PROJECTION_TARGET_DDL, rebuildDerived, type IndexKind, type RebuildReport, type SqlDriver } from "@freecorps/ember-server";
 import { BOOKMARK_MARKS_DDL, INBOX_DDL, SKIPS_DDL } from "./auth-inbox.ts";
 import { SESSION_INBOX_DDL } from "./auth-session-inbox.ts";
 import { BROADCAST_DDL } from "./replicated.ts";
@@ -35,6 +35,8 @@ const KEPT = 20;
  */
 export const ACCEPT_TRIAL = "accept_trial";
 export const TRIAL_DUE = "due";
+/** `_ember_rt_meta`: tables are being upgraded to the storage format of new ones (`Shard.upgradeTurn`). */
+export const UPGRADE = "upgrade";
 export const TRIAL_RUNNING = "running";
 /** Set by an acceptance: the next boot checks every table's objects against the schema, though its version did not change. */
 export const VERIFY_SCHEMA = "verify_schema";
@@ -72,6 +74,8 @@ export function acceptHalfSaved(host: AcceptHost, accepted: PartialWriteAccepted
   completeTables(host);
   const rebuilt = rebuildDerived(driver, host.kinds, { shard: host.shard });
   if (rebuilt.staged.length) host.setMeta("backfill", "1");
+  // Of a table's storage: it starts again.
+  if (hasUpgrades(driver)) host.setMeta(UPGRADE, "1");
   forgetReplicas(driver);
   forgetProjectionTargets(driver);
   host.setMeta(VERIFY_SCHEMA, "1");

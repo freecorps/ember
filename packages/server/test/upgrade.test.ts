@@ -190,7 +190,31 @@ describe("what an upgrade does not do", () => {
     expect([plan!.state, plan!.note, d.exec("SELECT * FROM t").rows, leftovers(d), plan!.format]).toEqual(["failed", expect.stringContaining(note), was, [], 3]);
     // Asked for again, it tries again.
     e.engine.upgrade.queue();
+    expect(e.engine.upgrade.states()).toMatchObject([{ phase: "clean", note: null }]);
+    e.engine.upgrade.step();
     expect(e.engine.upgrade.states()).toMatchObject([{ phase: "queued", note: null }]);
+  });
+
+  test("a step that throws ends the upgrade of its table and no other, and what it left goes when it is asked for again or stopped", () => {
+    for (const again of [true, false]) {
+      const { d, e } = started();
+      const before = e.all();
+      e.engine.upgrade.fail("the disk said no");
+      expect([e.engine.upgrade.states(), e.engine.upgrade.step().done]).toEqual([[expect.objectContaining({ phase: "failed", note: "the disk said no" })], true]);
+      // Nothing of it holds the table back: no trigger writes to the copy.
+      expect(d.exec("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_ember_up%'").rows).toEqual([]);
+      if (again) e.engine.upgrade.queue();
+      else expect(e.engine.upgrade.stop()).toEqual(["t"]);
+      e.upgrade();
+      expect([e.engine.upgrade.plan()[0]!.format, e.engine.upgrade.states(), leftovers(d), e.all()]).toEqual([again ? 4 : 3, [], [], before]);
+    }
+  });
+
+  test("a shard that is nearly full while it is copied keeps its table as it is", () => {
+    const { d, e } = started("copy");
+    e.engine.upgrade.step({ room: () => 49_000_000 });
+    e.upgrade();
+    expect([e.engine.upgrade.plan()[0], leftovers(d)]).toEqual([expect.objectContaining({ state: "failed", format: 3, note: expect.stringContaining("the shard grew") }), []]);
   });
 
   test("it does not begin without room, for a table of classic storage, or where the app asks for an older format", () => {
@@ -202,7 +226,7 @@ describe("what an upgrade does not do", () => {
     expect(() => e.engine.upgrade.queue(["x"])).toThrow(/no table "x"/);
     e.engine.upgrade.queue();
     e.engine.upgrade.step({ room: () => 100 });
-    expect([e.engine.upgrade.plan()[0]!.note, leftovers(d)]).toEqual([expect.stringMatching(/^the copy needs about 0\.\d MB and the shard has 0\.0 MB left$/), []]);
+    expect([e.engine.upgrade.plan()[0]!.note, leftovers(d)]).toEqual([expect.stringMatching(/^the copy needs about 0\.\d MB and the shard has 0\.0 MB left/), []]);
     const c = open(createNodeSqliteDriver(), sharded(), { tableStorage: "classic" });
     expect([c.engine.upgrade.queue(), c.engine.upgrade.plan()]).toEqual([[], [expect.objectContaining({ state: "skipped", format: "classic" })]]);
   });

@@ -89,7 +89,7 @@ import {
   parseE2eeAllow,
   type E2eeAllow,
 } from "@freecorps/ember-server";
-import type { DueArmAnswer, GidxArmAnswer, ShardPreflight } from "./admin-api.ts";
+import type { DueArmAnswer, GidxArmAnswer, ShardPreflight, StorageUpgradeAnswer } from "./admin-api.ts";
 import { alarmTime } from "./alarm-time.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
 import {
@@ -197,7 +197,7 @@ import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileR
 import { CMD_KEYS_PAIR, cmdBackoff, cmdCallFailed, cmdFailedLine, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdResolveKeys, cmdSendPair, cmdStuck, cmdTablesExist } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditAlso, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBehind, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionForget, sessionHead, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
-import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
+import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, UPGRADE, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreCopies, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 import { settled, within } from "./slow-sends.ts";
 
@@ -428,6 +428,9 @@ function allStoredMeta(sql: SqlStorage, counted?: { counters: { select: number[]
   for (const r of rows) if (r.v !== null && r.v !== undefined) m.set(String(r.k), String(r.v));
   return m;
 }
+
+/** What a Durable Object may store. An upgrade of a table does not begin where its copy would not fit. */
+const SHARD_BYTES = 10_000_000_000;
 
 /**
  * The runtime tables were written by a newer runtime: a version greater than RUNTIME_SCHEMA, or one that is not a
@@ -1994,7 +1997,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
     if (this.refused) return;
-    const backfill = this.getMeta("backfill") !== null;
+    const backfill = this.filling();
     if (migrated) this.armEarlier(true);
     // No stored alarm: there is none, or it is the one that woke this instance, which the platform fires again if a kill
     // ends its turn. An alarm written here would take that retry's place on every such boot: with a due row's time the
@@ -2745,7 +2748,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** A meta key `armAlarm` caches is written: the next arm reads it again. */
   private metaChanged(k: string): void {
     if (k === "next_maint") this.nextMaintAt = undefined;
-    else if (k === "backfill") this.backfillDue = undefined;
+    else if (k === "backfill" || k === UPGRADE) this.backfillDue = undefined;
     else if (k.startsWith("dir_re")) this.reportTimes = undefined;
   }
 
@@ -6402,7 +6405,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.nextMaintAt === undefined || this.backfillDue === undefined) {
       const maint = this.getMeta("next_maint");
       this.nextMaintAt = maint === null ? null : Number(maint);
-      this.backfillDue = this.getMeta("backfill") !== null;
+      this.backfillDue = this.filling();
       this.alarmStats.alarmMetaReads++;
     }
     if (this.nextMaintAt !== null) candidates.push(this.nextMaintAt);
@@ -7900,6 +7903,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // (`run_at` of a running job is its start + RUNNING_RECOVERY_MS: an index range, not a scan of `updated_at`.)
       this.giveBackLostActions();
       if (this.getMeta("backfill") !== null) this.backfillTurn();
+      if (this.getMeta(UPGRADE) !== null) this.upgradeTurn();
       // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
       let actionRoute: QueueRoute | undefined;
       const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
@@ -8197,6 +8201,44 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     const lacks = r.missing ? `; its documents name ${r.missing.count} file(s) or bodies that it does not have (${r.missing.ids.join(", ")}${r.missing.count > r.missing.ids.length ? ", ..." : ""})` : "";
     console.warn(`ember: ${this.shardName}: ${what}: the references to files were counted, and the collector goes on${open.older ? "" : ". Aggregates and external indexes wait for the import's end: run it again"}${lacks}`);
+  }
+
+  /** An alarm turn has a piece of a table to work on: an index to fill, or an upgrade. */
+  private filling(): boolean {
+    return this.getMeta("backfill") !== null || this.getMeta(UPGRADE) !== null;
+  }
+
+  /** One step of the upgrade of a table's storage per alarm turn (docs/design/key-format-4.md §6). No result changes, so no subscription runs. */
+  private upgradeTurn(): void {
+    try {
+      this.driver.transaction(() => {
+        const p = this.engine.upgrade.step({ ...(this.cfg.backfillChunk ? { limit: this.cfg.backfillChunk } : {}), room: () => SHARD_BYTES - this.ctx.storage.sql.databaseSize });
+        if (p.switched) {
+          // As after `compacted` in `backfillTurn`: they keep how a table is stored.
+          this.gidx.rewritten();
+          this.due.resetStore();
+        }
+        if (p.done) this.deleteMeta(UPGRADE);
+      });
+    } catch (e) {
+      console.error("ember: a step of a storage upgrade failed", e);
+      // Or the next alarm, which is due at once, would throw it again.
+      this.engine.upgrade.fail(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** RPC (admin `POST /api/_ember/storage/upgrade`): what an upgrade of these tables, or of all, would do; asks for it, or ends it before the switch. */
+  async storageUpgrade(shard: string, o: { action: "plan" | "start" | "stop"; tables: string[] | null }): Promise<FileResult<StorageUpgradeAnswer>> {
+    const r = this.dueOp(shard, () =>
+      this.driver.transaction(() => {
+        const tables = o.tables ?? undefined;
+        if (o.action === "start" && this.engine.upgrade.queue(tables).length) this.setMeta(UPGRADE, "1");
+        if (o.action === "stop") this.engine.upgrade.stop(tables);
+        return { databaseSize: this.ctx.storage.sql.databaseSize, working: this.getMeta(UPGRADE) !== null, tables: this.engine.upgrade.plan().filter((t) => !tables || tables.includes(t.table)) };
+      }),
+    );
+    if (r.ok && r.value.working) this.armAlarm();
+    return r;
   }
 
   /** One chunk of staged-index backfill per alarm turn; the alarm re-arms immediately until done. */
@@ -10954,6 +10996,7 @@ export const SHARD_ENTRY_POINTS = [
   "dueList",
   "dueParked",
   "dueRetry",
+  "storageUpgrade",
   "status",
   "browse",
   "inspect",

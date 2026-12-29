@@ -26,7 +26,8 @@ export function stopUpgrade(driver: SqlDriver, table: string, again: boolean, kn
   const owned = driver.exec(`SELECT type, name, tbl_name FROM sqlite_master WHERE type IN ('trigger', 'index') AND sql IS NOT NULL`).rows;
   for (const o of owned) if (o.type === "trigger" && String(o.name).startsWith(prefix) && [table, old].includes(String(o.tbl_name))) driver.exec(`DROP TRIGGER ${q(String(o.name))}`);
   for (const o of owned) if (o.type === "index" && [copy, old].includes(String(o.tbl_name))) driver.exec(`DROP INDEX ${q(String(o.name))}`);
-  driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = CASE "phase" WHEN 'queued' THEN 'queued' WHEN 'failed' THEN 'failed' ELSE 'clean' END, "again" = max("again" * ("phase" = 'clean'), ?) WHERE "tbl" = ?`, again ? 1 : 0, table);
-  if (!again) driver.exec(`DELETE FROM "${UPGRADE_TABLE}" WHERE "tbl" = ? AND "phase" IN ('queued', 'failed')`, table);
+  // (One that failed for good stays so, and one that is only ended goes with what its last step may have left.)
+  driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = CASE WHEN "phase" = 'queued' OR ("phase" = 'failed' AND ?1) THEN "phase" ELSE 'clean' END, "note" = CASE WHEN ?1 OR "phase" = 'clean' THEN "note" END, "again" = max("again" * ("phase" = 'clean'), ?1) WHERE "tbl" = ?2`, again ? 1 : 0, table);
+  if (!again) driver.exec(`DELETE FROM "${UPGRADE_TABLE}" WHERE "tbl" = ? AND "phase" = 'queued'`, table);
   return true;
 }

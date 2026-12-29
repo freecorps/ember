@@ -61,6 +61,8 @@ const TIE = ["_creationTime", "_id"];
 const TIE_BYTES = 11;
 /** Bytes of documents that one step copies, but for the last of them. */
 const STEP_BYTES = 2_000_000;
+/** Bytes that an upgrade leaves for what the app writes meanwhile. */
+const SPARE = 100_000_000;
 /** An old table of at most so many rows is dropped by one statement, which reads all of it. */
 const DROP_ROWS = 20_000;
 
@@ -129,8 +131,22 @@ const tieLength = (of: string): string => `(length(CAST(${of}"_id" AS BLOB)) + $
 /** Asks for the upgrade of these tables. Steps do it. In the caller's transaction. */
 export function queueUpgrade(driver: SqlDriver, tables: readonly string[]): void {
   driver.exec(UPGRADE_DDL);
-  for (const table of tables) driver.exec(`INSERT INTO "${UPGRADE_TABLE}" ("tbl", "phase") VALUES (?, 'queued') ON CONFLICT ("tbl") DO UPDATE SET "again" = 1, "phase" = CASE "phase" WHEN 'failed' THEN 'queued' ELSE "phase" END, "note" = NULL`, table);
+  for (const table of tables) driver.exec(`INSERT INTO "${UPGRADE_TABLE}" ("tbl", "phase") VALUES (?, 'queued') ON CONFLICT ("tbl") DO UPDATE SET "again" = 1, "phase" = CASE "phase" WHEN 'failed' THEN 'clean' ELSE "phase" END, "note" = NULL`, table);
 }
+
+/** A step threw `note`: its upgrade ends there, or each next turn would throw it too. What it leaves is deleted when it is asked for again, or stopped. */
+export function failUpgrade(driver: SqlDriver, note: string): void {
+  driver.transaction(() => {
+    const table = hasUpgrades(driver) ? nextJob(driver)?.tbl : undefined;
+    if (table === undefined) return;
+    stopUpgrade(driver, String(table), true, true);
+    driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'failed', "again" = 0, "note" = ? WHERE "tbl" = ?`, note, table);
+  });
+}
+
+/** The upgrade that a step works on. A table whose indexes are being filled waits for them: its new keys are made of the old ones. */
+const nextJob = (driver: SqlDriver): SqlRow | undefined =>
+  rows(driver, `SELECT * FROM "${UPGRADE_TABLE}" WHERE "phase" <> 'failed' AND NOT ("phase" = 'queued' AND "tbl" IN (SELECT "tbl" FROM "_ember_indexes")) ORDER BY "phase" = 'queued', "tbl" LIMIT 1`)[0];
 
 export type UpgradeState = { table: string; phase: UpgradePhase; cursor: number; until: number; note: string | null };
 export const upgradeStates = (driver: SqlDriver): UpgradeState[] =>
@@ -140,12 +156,11 @@ export const upgradeStates = (driver: SqlDriver): UpgradeState[] =>
 export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOptions): UpgradeProgress {
   return driver.transaction(() => {
     if (!hasUpgrades(driver)) return { done: true, processed: 0 };
-    const jobs = rows(driver, `SELECT * FROM "${UPGRADE_TABLE}" WHERE "phase" <> 'failed' ORDER BY "phase" = 'queued', "tbl"`);
-    if (!jobs.length) return { done: true, processed: 0 };
-    const filling = new Set(rows(driver, `SELECT DISTINCT "tbl" FROM "_ember_indexes"`).map((r) => String(r.tbl)));
-    // A table whose indexes are being filled waits for them: its new keys are made of the old ones.
-    const job = jobs.find((j) => j.phase !== "queued" || !filling.has(String(j.tbl)));
-    if (!job) return { done: false, processed: 0, phase: "queued", table: String(jobs[0]!.tbl) };
+    const job = nextJob(driver);
+    if (!job) {
+      const waits = rows(driver, `SELECT "tbl" FROM "${UPGRADE_TABLE}" WHERE "phase" <> 'failed' LIMIT 1`)[0];
+      return waits ? { done: false, processed: 0, phase: "queued", table: String(waits.tbl) } : { done: true, processed: 0 };
+    }
     const table = String(job.tbl);
     const phase = String(job.phase) as UpgradePhase;
     const set = (to: UpgradePhase, cursor = 0, until = 0) => driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = ?, "cursor" = ?, "until" = ? WHERE "tbl" = ?`, to, cursor, until, table);
@@ -182,8 +197,8 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
       const room = o.room?.();
       if (room !== undefined) {
         const need = sizes(driver, table, t, from, target.to, Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)}`)[0]!.n)).after;
-        if (need > room) {
-          driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'failed', "note" = ? WHERE "tbl" = ?`, `the copy needs about ${mb(need)} and the shard has ${mb(Math.max(0, room))} left`, table);
+        if (need + SPARE > room) {
+          driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'failed', "note" = ? WHERE "tbl" = ?`, `the copy needs about ${mb(need)} and the shard has ${mb(Math.max(0, room))} left (${mb(SPARE)} of them are for what is written meanwhile)`, table);
           return progress();
         }
       }
@@ -197,10 +212,11 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
     const own = Number(job.whole) ? undefined : ownOf(table, t, o.shard ?? undefined);
     const s = shapeOf(table, t, from, { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }) });
     // The schema, or the shard's name, is not that of the copy any more; or an index of the table is made again.
-    if (rows(driver, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, s.copy)[0]?.sql !== s.ddl || filling.has(table)) {
+    if (rows(driver, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, s.copy)[0]?.sql !== s.ddl || rows(driver, `SELECT 1 AS x FROM "_ember_indexes" WHERE "tbl" = ? LIMIT 1`, table).length) {
       stopUpgrade(driver, table, true, true);
       return progress();
     }
+    if (phase === "copy" && (o.room?.() ?? SPARE) < SPARE / 2) return fail(`the shard grew while it was copied, and has less than ${mb(SPARE / 2)} left`);
     const [cursor, until] = [Number(job.cursor), Number(job.until)];
     const [n, end] = window(driver, table, s, cursor, until, o.limit ?? 1000);
     if (n) {

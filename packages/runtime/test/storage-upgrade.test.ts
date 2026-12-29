@@ -1,0 +1,103 @@
+// The upgrade of tables that exist to key format 4 (docs/design/key-format-4.md §6) in a real shard: `POST storage/upgrade` and the alarm. That a
+// table reads the same on the way is in packages/server (`key-format-4.test.ts`, `upgrade.test.ts`); here is what only DO SQLite and the runtime say.
+import { runInDurableObject, SELF } from "cloudflare:test";
+import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { afterEach, expect, it } from "vitest";
+import { setEmberConfig, type EmberConfig } from "../src/config.ts";
+import type { StorageUpgradeAnswer } from "../src/admin-api.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
+import { alarmUntil, api, connect, hello, is, shardStub } from "./helpers.ts";
+import { config } from "./worker.ts";
+
+afterEach(() => setEmberConfig(config));
+
+const admin = async (body: Record<string, unknown>) => {
+  const res = await SELF.fetch("http://ember/api/_ember/storage/upgrade", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-secret" }, body: JSON.stringify(body) });
+  return { status: res.status, body: (await res.json()) as { ok: boolean; value: StorageUpgradeAnswer; error?: { code: string; message: string } } };
+};
+const send = async (shard: string, body: string) => expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body }, shard })).body.ok).toBe(true);
+
+it("a table with a live subscription is upgraded by the alarm, and nothing is sent for it", async () => {
+  const shard = `up:${crypto.randomUUID()}`;
+  setEmberConfig({ ...config, compactFormat: 3, backfillChunk: 100 });
+  for (let i = 0; i < 25; i++) await send(shard, `m${i}`);
+  setEmberConfig(config);
+  // (The object that was made under the older configuration.)
+  await runInDurableObject(shardStub(shard), (i) => void ((i as unknown as { engine: { compactFormat: unknown } }).engine.compactFormat = undefined));
+  const c = await connect(shard);
+  await hello(c);
+  c.send({ t: "sub", qid: "l", fn: "messages:list", args: { channel: "c" } });
+  await c.waitFor(is("snap", (m) => m.qid === "l"));
+  const plan = (await admin({ shard, action: "plan", tables: ["messages"] })).body.value;
+  expect(plan).toMatchObject({ working: false, tables: [{ table: "messages", format: 3, state: "ready", rows: 25 }] });
+  const table = plan.tables[0]!;
+  expect(table.after!).toBeLessThan(table.bytes!);
+  const [frames, before] = [c.frames.length, (await api("query", { fn: "messages:list", args: { channel: "c" }, shard })).body.value];
+  const written = () => runInDurableObject(shardStub(shard), async (i) => (await (i as unknown as { inspect(): Promise<{ rows: { written: number } }> }).inspect()).rows.written);
+  const was = await written();
+  expect((await admin({ shard, action: "start", tables: ["messages"] })).body.value).toMatchObject({ working: true, tables: [{ state: "queued" }] });
+  const state = async () => (await admin({ shard, action: "plan", tables: ["messages"] })).body.value;
+  await alarmUntil(shardStub(shard), async () => !(await state()).working);
+  expect(await state()).toMatchObject({ working: false, tables: [{ table: "messages", format: 4, state: "current" }] });
+  // What it said it would write, and what each of its dozen of turns writes of its own (its state, the guard, the schema).
+  expect((await written()) - was).toBeGreaterThanOrEqual(table.writes!);
+  expect((await written()) - was).toBeLessThan(table.writes! + 200);
+  expect((await api("query", { fn: "messages:list", args: { channel: "c" }, shard })).body.value).toEqual(before);
+  expect(c.frames.length).toBe(frames);
+  await send(shard, "after");
+  await c.waitFor((m) => c.frames.indexOf(m) >= frames && JSON.stringify(m).includes("after"));
+  c.close();
+});
+
+it("the endpoint refuses what it cannot read, and stops an upgrade", async () => {
+  const shard = `up:${crypto.randomUUID()}`;
+  await send(shard, "one");
+  expect((await admin({ shard, action: "go" })).status).toBe(400);
+  expect((await admin({ shard, action: "start", tables: [] })).status).toBe(400);
+  expect((await admin({ shard, action: "start", tables: ["nothing"] })).body.error).toMatchObject({ message: expect.stringContaining('no table "nothing"') });
+  // A new shard has nothing to upgrade.
+  expect((await admin({ shard, action: "start", tables: ["messages"] })).body.value).toMatchObject({ working: false, tables: [{ state: "current", format: 4 }] });
+  expect((await admin({ shard, action: "stop" })).body.value.working).toBe(false);
+});
+
+// What node:sqlite does not have: a limit of 100 columns, of the depth of an expression and of the parameters of a statement.
+it("a table with all of its 100 columns, a search index and text of every kind", async () => {
+  const fields = Object.fromEntries(Array.from({ length: 62 }, (_, i) => [`f${i}`, i % 2 ? v.number() : v.string()]));
+  let t: any = defineTable({ org: v.string(), ...fields }).shard("org", "org" as never);
+  for (let i = 0; i < 30; i++) t = t.index(`i${i}`, i % 3 ? ["org", `f${i}`] : [`f${i}`, "org"]);
+  t = t.searchIndex("search", { searchField: "f0" });
+  const doc = (n: number) => ({ org: "a", ...Object.fromEntries(Array.from({ length: 62 }, (_, i) => [`f${i}`, i % 2 ? n : ["word", "a\0b", "\ud800", "é"][(n + i) % 4]])) });
+  await runInDurableObject(shardStub(`f4-up-${crypto.randomUUID()}`), (_i, state) => {
+    const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { t } });
+    const open = (compactFormat?: 3) => {
+      const engine = createEngine({ schema, driver: new DoSqlDriver(state.storage), functions: {}, shardName: () => "org:a", ...(compactFormat ? { compactFormat } : {}) });
+      engine.migrate();
+      return engine;
+    };
+    const read = (e: ReturnType<typeof open>, f: (db: any) => unknown) => e.runQuery(queryGeneric({ handler: (ctx) => f(ctx.db) }) as any).value;
+    const all = (e: ReturnType<typeof open>) => [
+      ...Array.from({ length: 30 }, (_, i) => read(e, (db) => db.query("t").withIndex(`i${i}`).collect().map((d: { _id: string }) => d._id))),
+      read(e, (db) => db.query("t").withSearchIndex("search", (q: any) => q.search("f0", "word")).collect().length),
+      read(e, (db) => db.query("t").collect()),
+    ];
+    const old = open(3);
+    const put = (e: ReturnType<typeof open>, n: number) => e.runMutation(mutationGeneric({ handler: (ctx) => void (ctx.db as any).insert("t", doc(n)) }) as any, {});
+    for (let n = 0; n < 12; n++) put(old, n);
+    const found = all(old).at(-2);
+    const e = open();
+    const count = () => Number(state.storage.sql.exec("SELECT count(*) AS n FROM pragma_table_xinfo('t')").one().n);
+    expect(count()).toBe(97);
+    e.upgrade.queue();
+    for (let k = 0; !e.upgrade.step({ limit: 5 }).done; k++) {
+      if (k === 2) put(e, 12);
+      expect(k).toBeLessThan(200);
+    }
+    expect([e.upgrade.plan()[0]!.format, e.upgrade.plan()[0]!.without, count()]).toEqual([4, "org", 98]);
+    // The same as a table that was of the format from the start, in every order.
+    const reference = all(open());
+    expect(reference.at(-1)).toHaveLength(13);
+    for (let i = 0; i < 30; i++) expect(new Set(reference[i] as string[]).size, `i${i}`).toBe(13);
+    // (The row that was put in the middle has the word, too.)
+    expect(reference.at(-2)).toBe((found as number) + 1);
+  });
+});
