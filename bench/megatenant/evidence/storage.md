@@ -1,6 +1,6 @@
 # Storage benchmark (#251): `entries`, 50,000 rows, 14 indexes
 
-Commit `9ffaf029a9` (uncommitted changes: bench/megatenant/storage.ts, bench/megatenant/test/storage.test.ts, packages/email/test/cost.test.ts, packages/rate-limit/test/component.test.ts, packages/runtime/test/accept-sweep.ts, packages/runtime/test/batched-sql.test.ts, packages/runtime/test/compact-format.test.ts, packages/runtime/test/cut-turns.ts, packages/runtime/test/metrics.test.ts, packages/runtime/test/ops.test.ts, packages/runtime/test/rows-written.test.ts, packages/runtime/test/sqlite-text-bytes.test.ts, packages/runtime/test/turn-guard.test.ts, packages/workpool/test/component.test.ts), 2026-12-29; Apple M3, Node v24.22.1, SQLite 3.54.1, in memory, 4 KiB pages. Seed 251. Bytes are the same in every run; times are the median (min–max) of 5 runs' medians, in µs.
+Commit `06ae3f0a3e`, 2026-12-29; Apple M3, Node v24.22.1, SQLite 3.54.1, in memory, 4 KiB pages. Seed 251. Bytes are the same in every run; times are the median (min–max) of 3 runs' medians, in µs.
 
 | | compact format 4 (new tables) | compact format 3 (older tables) | compact format 2 (older still) | classic with Convex ids (imported tables) |
 |---|---|---|---|---|
@@ -13,12 +13,12 @@ Commit `9ffaf029a9` (uncommitted changes: bench/megatenant/storage.ts, bench/meg
 | bytes per document without the empty space of pages | 1,864.8 | 3,091.7 | 3,137.7 | 3,087.9 |
 | index bytes (both) ÷ the rest of the row | 4.22× | 7.44× | 7.54× | 7.48× |
 | **documents in 10 GB** | **4,627,907** | **2,708,220** | **2,708,220** | **2,717,141** |
-| insert, per document (batches of 100) | 32.5 (31.7–33.4) | 38 (37.6–38.5) | 38.6 (38.5–38.7) | 105.3 (104.8–105.8) |
-| `db.get` | 6.3 (6–6.7) | 6.2 (6–6.5) | 6.2 (6.2–7) | 7 (6.9–7.4) |
-| `withIndex` on 2 fields, `.unique()` | 19 (18.8–20.6) | 18.5 (18.4–19.2) | 18.6 (18.4–19.4) | 18.6 (18.1–18.9) |
-| `withIndex` on 2 of 3 fields, `.take(50)` | 124.5 (122.6–128.2) | 121.7 (120.8–125.5) | 121.5 (120.9–123.7) | 119.8 (118.5–121) |
-| `paginate`, 50 per page, newest first | 159.9 (158.9–165.1) | 142.7 (142.3–145) | 142.7 (141.1–143.5) | 141 (139.3–141.8) |
-| `patch` that moves the row in 4 indexes | 30.7 (30.4–32.4) | 34.2 (33.4–35.7) | 33.3 (32.9–36.8) | 35.5 (34.8–37.6) |
+| insert, per document (batches of 100) | 31.4 (31.4–32) | 38.3 (37.9–39) | 39.2 (38.8–40.1) | 104.6 (104.6–105) |
+| `db.get` | 6.6 (6.5–6.7) | 6.4 (6.2–6.8) | 6.3 (6.3–6.5) | 7.3 (7.1–7.5) |
+| `withIndex` on 2 fields, `.unique()` | 19.6 (19.3–20.2) | 18.9 (18.6–19.5) | 19 (19–19.3) | 18.7 (18.3–19.2) |
+| `withIndex` on 2 of 3 fields, `.take(50)` | 123.9 (122.8–125.8) | 122.1 (122–124.7) | 121.7 (121.5–123.3) | 119.5 (118–119.5) |
+| `paginate`, 50 per page, newest first | 151.2 (150.4–154.8) | 142.8 (141.4–144.1) | 142.7 (142.3–143) | 139.9 (138.2–140.5) |
+| `patch` that moves the row in 4 indexes | 32.2 (30.3–33) | 34.4 (34.4–34.7) | 33.6 (33.1–34.2) | 35.3 (35.2–37.5) |
 
 Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only between the compact formats. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.
 

@@ -303,20 +303,22 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 `bench/megatenant/storage.ts`: one tenant's table of 50,000 rows with 14 indexes, 12 of them led by the shard field, loaded through the engine on `node:sqlite` in each storage format. SQLite's files are the same as in a Durable Object, so the bytes carry over. The times are the engine's alone, in memory: compare them with each other. Full table, per index: [evidence/storage.md](../bench/megatenant/evidence/storage.md).
 
-| 50k rows, commit `d8ba1e9e88`, Apple M3, median of 3 | compact 4 (new) | compact 3 (older) | compact 2 (older still) | classic, Convex ids (imported) |
+| 50k rows, commit `06ae3f0a3e`, Apple M3, median of 3 | compact 4 (new) | compact 3 (older) | compact 2 (older still) | classic, Convex ids (imported) |
 |---|---|---|---|---|
-| **bytes per document** | **3,692.5** | **3,692.5** | **3,680.3** |
-| of that, the indexes' B-trees | 1,636.4 | 1,636.4 | 1,627.3 |
-| `_k_*` columns, in the row | 1,238.1 | 1,283.1 | 1,254.5 |
-| without the empty space of pages | 3,091.7 | 3,137.7 | 3,087.9 |
-| **documents in 10 GB** (10^10 bytes) | **2.71 M** | **2.71 M** | **2.72 M** |
-| insert, µs per document | 38.9 | 39.7 | 104.5 (importer) |
-| `db.get`, µs | 6.6 | 6.3 | 7.2 |
-| `withIndex().take(50)` / `paginate(50)`, µs | 121.9 / 142 | 121.2 / 141.6 | 118.7 / 139.2 |
-| `patch` over 4 indexes, µs | 35.7 | 34.1 | 36.8 |
+| **bytes per document** | **2,160.8** | **3,692.5** | **3,692.5** | **3,680.3** |
+| of that, the indexes' B-trees | 946.4 | 1,636.4 | 1,636.4 | 1,627.3 |
+| index key columns, in the row | 639.5 | 1,238.1 | 1,283.1 | 1,254.5 |
+| without the empty space of pages | 1,864.8 | 3,091.7 | 3,137.7 | 3,087.9 |
+| **documents in 10 GB** (10^10 bytes) | **4.63 M** | **2.71 M** | **2.71 M** | **2.72 M** |
+| insert, µs per document | 31.4 | 38.3 | 39.2 | 104.6 (importer) |
+| `db.get`, µs | 6.6 | 6.4 | 6.3 | 7.3 |
+| `withIndex().take(50)` / `paginate(50)`, µs | 123.9 / 151.2 | 122.1 / 142.8 | 121.7 / 142.7 | 119.5 / 139.9 |
+| `patch` over 4 indexes, µs | 32.2 | 34.4 | 33.6 | 35.3 |
 
-- **Index keys take 7.4 times the rest of the row**: 1,636 B in B-trees and 1,238 B more as copies in the row, against 386 B for everything else in it.
-- **Page fit hides small savings.** A 4 KiB page holds two of these rows, whether they have 1,624 or 1,670 bytes, so formats 2 and 3 cost the same here. Compare formats by the line without empty space too.
+- **Format 4 holds 1.71 times the documents of format 3** ([key-format-4.md](design/key-format-4.md)): an index entry leaves out the creation time and the id, 45 B in the row and about as much again in the B-tree. Leaving out the leading shard key of a `.shard()` table comes next.
+- **A page after a cursor is dearer in format 4**: it first asks whether the group of the cursor's key goes on. That is 6% on `node:sqlite` (above). In workerd, with the same engine (10,000 rows of 15 fields, 40 rounds of 1,000 pages for each format, taking turns, on this machine), it is 136 against 131 µs (4%), and 128 against 131 µs for pages inside one large group of equal keys. That was a one-off measurement; no script in the repository repeats it.
+- **Index keys took 7.4 times the rest of the row** in format 3, and take 4.2 times in format 4: 946 B in B-trees and 640 B more as copies in the row, against 376 B for everything else in it.
+- **Page fit hides small savings.** A 4 KiB page holds two of the older formats' rows, whether they have 1,624 or 1,670 bytes, so formats 2 and 3 cost the same here. Compare formats by the line without empty space too.
 - **Classic is not larger here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
 - **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
 
