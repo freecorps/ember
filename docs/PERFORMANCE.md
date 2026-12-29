@@ -325,6 +325,25 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 - **Classic was not larger than format 3 here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
 - **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
 
+## The large tenant before and after Hyperscale 1 (#251, local)
+
+The scale harness (#233) on v0.12.4 (`78d7bdab8`) and on `69808439e`, which has key format 4 (#212 to #214), `.within()` (#224) and the archive (#222). AMD Ryzen 7 9800X3D in WSL, SQLite on disk, two runs of each in turn, all valid; both values are given. Not to be compared with the baseline above, which is of another machine. No table here has `.retain()`.
+
+| | mega, v0.12.4 | mega, after | spread, v0.12.4 | spread, after |
+|---|---:|---:|---:|---:|
+| size of the 1.04M rows, MiB | 387, 387 | **259, 259** | 390, 390 | **263, 263** |
+| loaded by a mutation, rows/s | 43,258, 43,611 | 42,552, 42,449 | 50,606, 51,070 | **46,523, 45,707** |
+| a batch of 500 of it, p50 ms | 69.5, 69.2 | **81.9, 82.2** | 68.3, 67.8 | **80.8, 82.0** |
+| mix: order create, p50 ms | 4.9, 5.1 | 4.7, 5.0 | 4.6, 4.7 | 4.4, 4.4 |
+| mix: a page of 50, p50 ms | 3.9, 4.0 | 3.7, 4.1 | 3.6, 3.4 | 3.3, 3.4 |
+| 400 creates/s, p50 ms | 9.8, 9.5 | 8.1, 8.2 | 26.9, 36.6 | 21.2, 19.9 |
+| 800 creates/s (saturated), p50 ms | 67.7, 65.8 | **34.7, 35.0** | 376, 428 | 268, 280 |
+| server CPU per create at 400/s, µs | 1,745, 1,752 | 1,670, 1,700 | 1,625, 1,665 | 1,585, 1,607 |
+
+- **A third smaller**, 1.49 times the rows in the same space. An index-heavy table gains more: 3.26 times (`bench:storage`, docs/design/key-format-4.md).
+- **What an app does all day is as fast or a little faster.** Under more load than it can take, one shard keeps orders waiting half as long.
+- **Dearer: a mutation that inserts 500 documents** takes 18 to 21% longer at the median, which is 2% fewer rows a second into one shard and 9% fewer into 16. That is `.within("orders", "orderId")`, which the order lines have since #224: each line reads its order. Without it the same commit loads 47,238 and 52,153 rows/s (two runs each, 67 and 68 ms a batch), more than v0.12.4. `ember import convex` does not load this way (below).
+
 ## Old rows to R2 (#222, local)
 
 `bench/megatenant/cold-run.ts`: a shard of 1,000,000 rows (orders with four lines, two years, `hot: "30d"`) on Miniflare; AMD Ryzen 7 9800X3D in WSL, one run with SQLite and R2 [in memory](../bench/megatenant/evidence/cold.md) and one with them [on its disk](../bench/megatenant/evidence/cold-disk.md). What it means: [cold-tier.md](design/cold-tier.md) §7.8.
