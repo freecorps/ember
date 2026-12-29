@@ -34,8 +34,9 @@ type Kind = "downgrade" | "field" | "encrypt" | "remove" | "bodies";
 /**
  * #203: `planner` (the `e2eePlannerVersion` it reports; null: none, an older runtime), `directory` (global:main's own
  * catalog, `GET /api/_ember/shards`; `directoryDown`: it fails), `noArm` (a preflight that never records the token).
+ * `archive`: it refuses for old rows in R2, for which `--allow-e2ee-migration` relaxes nothing.
  */
-type Caps = { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string; version?: string | null; planner?: number | null; directory?: string[]; directoryDown?: boolean; noArm?: boolean };
+type Caps = { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string; version?: string | null; planner?: number | null; directory?: string[]; directoryDown?: boolean; noArm?: boolean; archive?: boolean };
 /**
  * The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. `caps`: what the
  * capabilities endpoint says (`e2ee`: the deployed schema has `.e2ee()`; `down`: it answers 503).
@@ -62,7 +63,7 @@ function runtime(kind: Kind | null, caps: Caps = {}) {
     const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean }; arm?: string };
     asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}), pin: new Headers(init?.headers).get("cloudflare-workers-version-overrides"), ...(body.arm ? { arm: body.arm } : {}) });
     if (body.shard === caps.failShard) return new Response("shard unavailable", { status: 500 });
-    const relaxed = kind === "downgrade" ? body.e2eeAllow?.downgrade : kind === "field" ? body.e2eeAllow?.migration : false;
+    const relaxed = kind === "downgrade" ? body.e2eeAllow?.downgrade : kind === "field" && !caps.archive ? body.e2eeAllow?.migration : false;
     const reason =
       kind === "downgrade"
         ? 'E2eeDowngradeError: .e2ee({ mode }) goes "required" -> "optional" but 3 encrypted document(s) exist'
@@ -74,7 +75,7 @@ function runtime(kind: Kind | null, caps: Caps = {}) {
               ? "field body is no longer an encrypted v.blob() field but 3 encrypted document(s) have a sealed body in it"
               : "field _e2ee becomes required but 5 document(s) do not have it";
     const refused = kind !== null && body.shard === "org:acme" && !relaxed;
-    const steps = kind && body.shard === "org:acme" ? [refused ? { op: "refuse", table: "messages", field: "_e2ee", e2ee: kind, reason } : { op: "noop", table: "messages", field: "_e2ee", e2ee: kind, reason: `allowed: ${reason}` }] : [];
+    const steps = kind && body.shard === "org:acme" ? [refused ? { op: "refuse", table: "messages", field: "_e2ee", e2ee: kind, ...(caps.archive ? { archive: true } : {}), reason } : { op: "noop", table: "messages", field: "_e2ee", e2ee: kind, reason: `allowed: ${reason}` }] : [];
     return json({
       ok: true,
       value: {
@@ -161,6 +162,24 @@ describe("ember deploy: the .e2ee() guard", () => {
     expect(token).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(t.rt.asked.every((a) => a.arm === token)).toBe(true);
     expect(t.lines).toContain("  e2ee: 3 shard(s) accept the .e2ee() changes (--allow-e2ee-downgrade)");
+  });
+
+  it("old rows in R2 stop a deploy too, and no data migration is advised for them", async () => {
+    for (const [kind, flag] of [["field", false], ["remove", false], ["downgrade", true]] as const) {
+      const t = setup(kind, { archive: true });
+      await t.go(S1, { adminToken: "tok" });
+      await t.catalog("org:acme");
+      const from = t.cf.calls.length;
+      for (const allowE2eeMigration of [false, true]) {
+        const e = (await t.go(S2, { adminToken: "tok", allowE2eeMigration }).catch((x: unknown) => x)) as E2eeMigrationError;
+        expect(e).toBeInstanceOf(flag ? E2eeDowngradeError : E2eeMigrationError);
+        expect(e.refusals).toMatchObject([{ shard: "org:acme", e2ee: kind, archive: true }]);
+        expect(e.message).toContain("ember cold restore");
+        expect(e.message).not.toContain("--allow-e2ee-migration");
+        expect(e.message.includes("To deploy it anyway: ember deploy --env prod --allow-e2ee-downgrade")).toBe(flag);
+      }
+      expect(t.uploads(from)).toEqual([]);
+    }
   });
 
   it("a shard that cannot be asked: the deploy goes on, with a loud coverage warning (it fails closed when it wakes)", async () => {

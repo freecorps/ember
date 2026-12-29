@@ -859,6 +859,20 @@ describe("a schema that archived documents may not fit", () => {
 
   // Each change with the row in the shard, and then in the archive: planTable's rules (migrate.ts) are those of `sealedRefusals`.
   const E2EE = { fields: ["text", "memo"], scope: { kind: "org", field: "org" }, wkms: ["scope-aes-gcm", "hpke-x25519"], blindIndexes: { text: { field: "text", normalize: "exact" } } };
+  const table = (mode: string, c: object = {}, f: object = {}, retain = false) => {
+    const doc = Object.fromEntries(Object.entries({ ...ORDER, ...WRAP, ...f }).filter(([, x]) => x));
+    const t = defineTable(doc as typeof ORDER).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).e2ee({ ...E2EE, mode, ...c } as any);
+    return retain ? (t as any).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) : t;
+  };
+  const schemaOf = (t: any) => defineSchema({ shards, tables: { ...rest, notes, lines, orders: t } }) as never;
+  const ENVELOPE = { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 0, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(40), kc: new Uint8Array(32) };
+  /** A shard with one old order, which is encrypted. */
+  const encrypted = (mode: string, more: (t: T) => object = () => ({})) => {
+    const t = at(schemaOf(table(mode, {}, {}, true))) as T;
+    const id = t.insert("orders", { org: "a", status: "open", _e2ee: ENVELOPE, _bi_text: "A".repeat(22), ...more(t) });
+    t.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+    return t;
+  };
   const WRAP = { memo: v.optional(v.union(v.literal("a"), v.literal("b"))) };
   test.each([
     ["nothing", {}, {}, []],
@@ -866,7 +880,6 @@ describe("a schema that archived documents may not fit", () => {
     ["a wider type", {}, { memo: v.optional(v.union(v.literal("a"), v.literal("b"), v.literal("c"))) }, []],
     ["one more way to wrap keys", { wkms: ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] }, {}, []],
     ["a field that leaves .e2ee()", { fields: ["text"] }, {}, ["memo"]],
-    ["an encrypted field that goes", { fields: ["text"] }, { memo: undefined }, ["memo"]],
     ["another scope", { scope: "org" }, {}, ["_e2ee"]],
     ["one way less to wrap keys", { wkms: ["hpke-x25519"] }, {}, ["_e2ee"]],
     ["another type", {}, { memo: v.optional(v.number()) }, ["memo"]],
@@ -875,26 +888,52 @@ describe("a schema that archived documents may not fit", () => {
     ["a blind index of another kind", { blindIndexes: { text: { field: "text", normalize: "email" } } }, {}, ["_bi_text"]],
   ] as Array<[string, object, object, string[]]>)("encrypted documents: %s is as in the shard", (_, config, fields, no) => {
     for (const mode of ["optional", "required"]) {
-      const table = (c: object, f: object, retain = false) => {
-        const doc = Object.fromEntries(Object.entries({ ...ORDER, ...WRAP, ...f }).filter(([, x]) => x));
-        const t = defineTable(doc as typeof ORDER).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).e2ee({ ...E2EE, mode, ...c } as any);
-        return retain ? (t as any).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) : t;
-      };
-      const t = at(defineSchema({ shards, tables: { ...rest, notes, lines, orders: table({}, {}, true) } }) as never) as T;
-      const _e2ee = { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 0, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(40), kc: new Uint8Array(32) };
-      const id = t.insert("orders", { org: "a", status: "open", _e2ee, _bi_text: "A".repeat(22) });
-      t.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
-      const says = () => [...new Set(refused(t, { orders: table(config, fields) }))].sort();
+      const t = encrypted(mode);
+      const next = { orders: table(mode, config, fields) };
+      const says = () => [...new Set(refused(t, next))].sort();
       expect([mode, says()]).toEqual([mode, no.map((f) => `orders.${f}`)]);
       archive(t);
       expect(docs(t, "orders")).toEqual([]);
-      // (An envelope may name files, which nobody looks up.)
-      expect(refused(t, { orders: table({}, { scan: undefined }) })).toEqual(["orders._e2ee"]);
       expect([mode, says()]).toEqual([mode, no.map((f) => `orders.${f}`)]);
-      // What a data migration would mend after the deploy, it does not in the archive. What the operator gives up, they may here too.
-      expect(refused(t, { orders: table(config, fields) }, { e2eeAllow: { migration: true } }).length > 0).toBe(no.length > 0);
+      // Each is one that the guard of a deploy knows (it reads `e2ee`), and says that no data migration mends it.
+      const { manifest, indexKinds } = defineSchema({ shards, tables: { ...rest, lines, notes, ...next } });
+      const known = planMigration(t.driver, manifest, indexKinds, { shard: "org:a", compact: true }).steps.flatMap((s: any) => (s.op === "refuse" && s.archive && s.e2ee ? [s.field] : []));
+      expect([mode, [...new Set(known)].sort()]).toEqual([mode, no]);
+      expect(refused(t, next, { e2eeAllow: { migration: true } }).length > 0).toBe(no.length > 0);
+      // What the operator gives up for rows in the shard, they may here too.
       const given = _.startsWith("a field that leaves") || _.startsWith("one way less");
-      expect(refused(t, { orders: table(config, fields) }, { e2eeAllow: { downgrade: true } }).length > 0).toBe(no.length > 0 && !given);
+      expect(refused(t, next, { e2eeAllow: { downgrade: true } }).length > 0).toBe(no.length > 0 && !given);
+    }
+  });
+
+  test("encrypted documents: a field that the schema has no more is no reason, and the last file field is one if a file is named", () => {
+    for (const mode of ["optional", "required"]) {
+      const t = encrypted(mode);
+      archive(t);
+      expect(refused(t, { orders: table(mode, { fields: ["text"] }, { memo: undefined }) })).toEqual([]);
+      expect(refused(t, { orders: table(mode, {}, { scan: undefined }) })).toEqual([]);
+      const named = encrypted(mode, (x) => ({ scan: addFile(x.driver, 1) }));
+      archive(named);
+      expect(refused(named, { orders: table(mode, {}, { scan: undefined }) })).toEqual(["orders._e2ee"]);
+    }
+  });
+
+  test("encrypted documents: a downgrade that the operator allowed is not asked for again", () => {
+    const one = { wkms: ["scope-aes-gcm"] };
+    for (const [from, to, further] of [
+      [["required"], ["optional"], ["optional", { fields: ["text"] }]],
+      [["optional"], ["optional", { fields: ["text"] }], ["optional", { fields: ["text"], ...one }]],
+      [["optional"], ["optional", one], ["optional", { wkms: ["hpke-x25519"] }]],
+    ] as Array<Array<[string, object?]>>) {
+      const t = encrypted(from![0]);
+      archive(t);
+      const schema = schemaOf(table(...to!, {}, true)) as any;
+      expect(() => at(schema, { driver: t.driver })).toThrow(/archive/);
+      at(schema, { driver: t.driver, e2eeAllow: { downgrade: true, version: schema.manifest.version } });
+      const [mode, config] = to!;
+      expect(refused(t, { orders: table(mode, config, { extra: v.optional(v.string()) }) })).toEqual([]);
+      // Another one is.
+      expect(refused(t, { orders: table(...further!) })).not.toEqual([]);
     }
   });
 });
