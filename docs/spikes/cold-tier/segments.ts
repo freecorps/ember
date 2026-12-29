@@ -1,7 +1,7 @@
 // What an archived document costs in R2 and what it frees in the shard (docs/design/cold-tier.md, #215). The documents are
-// those of `bench/megatenant`'s storage benchmark: one wide row, 10 indexes.
+// those of `bench/megatenant`'s storage benchmark: one wide row, 14 indexes.
 //
-//   bun --conditions=@freecorps/ember-source docs/spikes/cold-tier/segments.ts          (ROWS=50000)
+//   bun --conditions=@freecorps/ember-source docs/spikes/cold-tier/segments.ts          (ROWS=50000, a multiple of 10,000)
 //
 // Bytes are deterministic. Times are this machine's, medians: compare them with each other.
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -12,6 +12,7 @@ import { sizeOf } from "../../../bench/megatenant/storage.ts";
 import { ORG, storageData, storageSchema, TABLE } from "../../../bench/megatenant/storage-shape.ts";
 
 const ROWS = Number(process.env.ROWS ?? 50_000);
+if (!(ROWS > 0) || ROWS % 10_000) throw new Error("ROWS is a multiple of 10,000, so that every file size packs the same documents");
 const docs = [...storageData(ROWS, 251).rows({ tables: ["entries"], check: true })].map((r) => r.doc as Record<string, unknown> & { _id: string; _creationTime: number });
 docs.sort((a, b) => a._creationTime - b._creationTime);
 const median = (x: number[]) => x.sort((a, b) => a - b)[x.length >> 1]!;
@@ -36,8 +37,13 @@ for (const rows of [500, 2_000, 10_000]) {
   const n = gz.length * rows;
   console.log(`${rows} rows: ${(sum(sizes) / n).toFixed(0)} bytes NDJSON, ${(sum(gz) / n).toFixed(0)} gzip per document; object ${(median(gz) / 1e3).toFixed(0)} KB; write ${median(write).toFixed(1)} ms, read ${median(read).toFixed(1)} ms`);
 }
-for (const batch of [100, 250, 500]) {
-  const t = [] as number[];
-  for (let i = 0; i < 12; i++) { const part = docs.splice(0, batch); t.push(time(() => mutate((ctx) => { for (const d of part) ctx.db.delete(d._id); }))); }
-  console.log(`delete ${batch} in one mutation: ${median(t).toFixed(1)} ms, max ${Math.max(...t).toFixed(1)} ms`);
+// The batch sizes take turns, so that none has the smaller table.
+const deletes = new Map<number, number[]>([[100, []], [250, []], [500, []]]);
+let next = 0;
+for (let round = 0; round < 11; round++) {
+  for (const [batch, t] of deletes) {
+    const part = docs.slice(next, (next += batch));
+    t.push(time(() => mutate((ctx) => { for (const d of part) ctx.db.delete(d._id); })));
+  }
 }
+for (const [batch, t] of deletes) console.log(`delete ${batch} in one mutation: ${median(t).toFixed(1)} ms, max ${Math.max(...t).toFixed(1)} ms`);

@@ -25,7 +25,7 @@ orderLines: /* … */ .within("orders", "orderId"),   // goes with its order
 | What it is | One Durable Object per tenant and period, written directly | Old rows moved to another Durable Object | Old rows moved to files in R2 |
 | Ceiling | 10 GB per period | 10 GB per archive object | None |
 | Storage price per GB and month | $0.20 | $0.20 | $0.015 |
-| Bytes per document (§5) | 3,692 | 3,692 | 163, compressed |
+| Bytes per document (§5) | 3,692 today, 1,134 expected in format 4 | The same | 163, compressed |
 | A mutation over an open order and an old one | Impossible: two objects | Impossible once moved | Impossible once moved |
 | A list over both sides, in a query | Impossible: queries do no I/O (D6) | The same | The same |
 | Old rows by any index | Yes, in their object | Yes, in their object | By `by` order. Anything else reads files |
@@ -35,7 +35,7 @@ orderLines: /* … */ .within("orders", "orderId"),   // goes with its order
 
 - **Partitions put the difficulty on rows in use.** An order opened in December and paid in January is in one period or the other, and every mutation has to know which. #225 already divides the rows in use, and never separates a group.
 - **The archive only touches rows that can no longer change.** That is why no transaction across objects is needed.
-- **R2 against a second object:** the mover, the paging and the rules are the same. An object adds indexes over old rows. It costs 13 times more per GB, holds 22 times more bytes per document, and has the same 10 GB ceiling.
+- **R2 against a second object:** the mover, the paging and the rules are the same. An object adds indexes over old rows. It costs 13 times more per GB, takes 22 times more bytes per document today (7 times in format 4), and has the same 10 GB ceiling.
 
 ## 3. What an app sees
 
@@ -74,7 +74,7 @@ A due index (#247) on `by` wakes the mover, so a shard without old rows pays not
 
 ## 5. Measured
 
-The table of `bench:storage` (one wide row, 10 indexes), 50,000 rows, `docs/spikes/cold-tier/segments.ts`:
+The table of `bench:storage` (one wide row, 14 indexes), 50,000 rows, `docs/spikes/cold-tier/segments.ts`:
 
 | | |
 |---|---:|
@@ -82,8 +82,8 @@ The table of `bench:storage` (one wide row, 10 indexes), 50,000 rows, `docs/spik
 | The same in format 4 with `.shard()` (#1019, a spike) | 1,134 |
 | In the file: NDJSON / gzip | 534 / 163 |
 | A file of 2,000 rows | 326 KB |
-| Writing it / reading it | 9.3 ms / 3.5 ms |
-| Deleting 100 / 250 / 500 rows in a mutation | 2.0 / 4.5 / 8.7 ms |
+| Writing it / reading it | 9.4 ms / 3.5 ms |
+| Deleting 100 / 250 / 500 rows in a mutation | 1.8 / 4.3 / 8.4 ms |
 
 - **2,000 rows a file and 250 a turn** is the starting point. It is far from the 50 ms that #222 allows for a turn. These are times of this machine: #222 measures them in workerd.
 - The documents are synthetic, so real ones may compress less.
