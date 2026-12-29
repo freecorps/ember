@@ -507,10 +507,19 @@ describe("operators", () => {
       const hot = (await Promise.all(["orders", "lines"].map((t) => admin("GET", `import/export?shard=${shard}&table=${t}&blobs=1&cold=${cold.mark}`)))).flatMap((r) => r.value.docs);
       expect([hot.length, hashOf([...hot, ...all.docs.map((x: any) => x.doc)])]).toEqual([5, before.hash]);
       expect((await page(shard, `cold=${cold.mark}&hash=1`)).value).toEqual({ tables: ["orders", "lines"].map((table) => ({ table, ...hashOf(all.docs.filter((x: any) => x.table === table).map((x: any) => x.doc)) })), lost: [], next: null });
+      // One that an import moved is compared by the time it came with.
+      const [moved1] = all.docs;
+      await inside(shard, (_i, s) => {
+        s.storage.sql.exec("CREATE TABLE _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID");
+        s.storage.sql.exec("INSERT INTO _import_moved VALUES (?, ?, 5, ?)", moved1.table, moved1.doc._id, moved1.doc._creationTime);
+      });
+      const came = all.docs.filter((x: any) => x.table === moved1.table).map((x: any) => (x === moved1 ? { ...x.doc, _creationTime: 5 } : x.doc));
+      expect((await page(shard, `cold=${cold.mark}&hash=1`)).value.tables).toContainEqual({ table: moved1.table, ...hashOf(came) });
       // Another order gets old: it waits for the reader, who asks again and again.
       await seed(shard, { days: [44], lines: 1 });
       const status = async () => (await admin("GET", `cold?shard=${shard}`)).value;
       expect(await status()).toMatchObject({ waitsFor: "an export" });
+      expect(Math.min(...(await inside(shard, (i) => i.cold.nextAt(Date.now())))) - Date.now()).toBeGreaterThan(COLD_MOVER.readerMs / 2);
       const now = Date.now;
       const ahead = (ms: number) => vi.spyOn(Date, "now").mockImplementation(() => now.call(Date) + ms);
       ahead(0.8 * COLD_MOVER.readerMs);

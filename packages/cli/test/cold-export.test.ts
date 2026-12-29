@@ -71,16 +71,17 @@ const ask = async (path: string, body?: object): Promise<any> => {
 };
 const call = (kind: string, fn: string, args: object, shard: string) => ask(`/api/${kind}`, { fn: `t:${fn}`, args, shard });
 const archived = async (shard: string) => ((await ask(`/api/_ember/cold?shard=${shard}`)) as { tables: Array<{ files: number; documents: number }> }).tables[0] ?? { files: 0, documents: 0 };
-/** Two files of old rows, 8 documents and 4, and an order that stays. `docs`: all of them, as they were written. */
+/** Two files of old rows, 8 documents and 4, whose orders name a file, and an order that stays and names none. `docs`: all of them, as they were written. */
 const shop = async (shard: string) => {
   const org = shard.slice(4);
   const scan = await call("action", "store", {}, shard);
-  const seed = (days: number[]): Promise<{ orders: Doc[]; lines: Doc[] }> => call("mutation", "seed", { org, days, scan }, shard);
+  const seed = (days: number[], more: object = { scan }): Promise<{ orders: Doc[]; lines: Doc[] }> => call("mutation", "seed", { org, days, ...more }, shard);
   const old = await seed([50, 45]);
   await expect.poll(() => archived(shard), { timeout: 15_000 }).toMatchObject({ files: 1, documents: 8 });
-  const more = await seed([40, 1]);
+  const more = await seed([40]);
+  const young = await seed([1], {});
   await expect.poll(() => archived(shard), { timeout: 15_000 }).toMatchObject({ files: 2, documents: 12 });
-  const docs = { orders: [...old.orders, ...more.orders], lines: [...old.lines, ...more.lines] };
+  const docs = { orders: [...old.orders, ...more.orders, ...young.orders], lines: [...old.lines, ...more.lines, ...young.lines] };
   return { orders: docs.orders.map((d) => d._id), docs, scan: scan as string };
 };
 const byId = (rows: readonly Doc[]) => [...rows].sort((a, b) => (a._id < b._id ? -1 : 1));
@@ -95,6 +96,16 @@ const inZip = async (path: string, shard: string) => {
   const files = zip.entries.filter((e) => e.name.startsWith("files/")).length;
   await zip.close();
   return { ...out, files } as Record<string, Doc[]> & { files: never };
+};
+
+/** As Convex exports them. */
+const snapshot = async (name: string, docs: Record<string, Doc[]>) => {
+  const path = join(root, `${name}-snapshot.zip`);
+  const w = new ZipWriter(path);
+  await w.add("_tables/documents.jsonl", ["orders", "lines"].map((t, i) => `${JSON.stringify({ name: t, id: 10001 + i })}\n`).join(""));
+  for (const [t, rows] of Object.entries(docs)) await w.add(`${t}/documents.jsonl`, rows.map((r) => `${JSON.stringify(r, (_k, x: unknown) => (typeof x === "bigint" ? String(x) : x))}\n`).join(""));
+  await w.close();
+  return path;
 };
 
 describe("a shard whose old rows are in R2", () => {
@@ -116,11 +127,7 @@ describe("a shard whose old rows are in R2", () => {
 
   it("is compared with its snapshot whole", async () => {
     const { orders, docs } = await shop("org:verify");
-    const zip = join(root, "snapshot.zip");
-    const w = new ZipWriter(zip);
-    await w.add("_tables/documents.jsonl", ["orders", "lines"].map((name, i) => `${JSON.stringify({ name, id: 10001 + i })}\n`).join(""));
-    for (const [t, rows] of Object.entries(docs)) await w.add(`${t}/documents.jsonl`, rows.map((r) => `${JSON.stringify(r, (_k, x: unknown) => (typeof x === "bigint" ? String(x) : x))}\n`).join(""));
-    await w.close();
+    const zip = await snapshot("verify", docs);
     expect(await verifyConvex({ project, zip, target, log })).toMatchObject({ ok: true, compared: 2, mismatches: [], warnings: [] });
     // An operator's command between two pages: the shard is asked again from its start.
     let done = 0;
@@ -148,7 +155,7 @@ describe("a shard whose old rows are in R2", () => {
   }, 60_000);
 
   it("says what R2 has lost, and has the rest", async () => {
-    const { docs } = await shop("org:lost");
+    const { docs, scan } = await shop("org:lost");
     const bucket = await mf.getR2Bucket("EMBER_FILES");
     const [first] = (await bucket.list({ prefix: `c/${Buffer.from("org:lost").toString("base64url")}/` })).objects.sort((a, b) => b.size - a.size);
     await bucket.delete(first!.key);
@@ -158,5 +165,10 @@ describe("a shard whose old rows are in R2", () => {
     expect(exportLacks(m)).toContain("it lacks 8 old rows of org:lost");
     expect(byId((await inZip(out, "org:lost")).orders!)).toEqual(byId(docs.orders.slice(2)));
     expect(lines.join("\n")).toContain(`R2 does not have it (${first!.key})`);
+    const bad = await verifyConvex({ project, zip: await snapshot("lost", docs), target, log });
+    expect([bad.ok, bad.warnings]).toEqual([false, [`org:lost: 8 old rows of orders and what is below them cannot be compared: R2 does not have it (${first!.key})`]]);
+    // A file that only an old row names, and that the shard does not have.
+    const without = (async (input: RequestInfo | URL, init?: RequestInit) => (String(input).includes("table=_storage") ? Response.json({ ok: true, value: { docs: [], next: null } }) : target.fetch!(input, init))) as typeof fetch;
+    expect((await exportEmber({ project, target: { ...target, fetch: without }, shards: ["org:lost"], out, log })).shards).toMatchObject([{ missing: [scan] }]);
   }, 60_000);
 });

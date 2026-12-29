@@ -265,11 +265,12 @@ export class ColdMover {
       if (files && (files === COLD_MOVER.verifyFiles || bytes + f.size > COLD_MOVER.pageBytes)) return out;
       files++;
       bytes += f.size;
-      const got = await this.left(f);
+      const lines: ColdLine[] = [];
+      const problem = await this.lines(f, (line) => lines.push(line));
       // It is the file that `mark` speaks of, and so are its lines that count.
       this.reading(mark);
-      if ("problem" in got) out.lost.push({ file: id, key: f.key, table: f.table, documents: f.upto - f.back, problem: got.problem });
-      else for (const line of store.countedNow(f, got.rows)) out.rows.push(line);
+      if (problem !== undefined) out.lost.push({ file: id, key: f.key, table: f.table, documents: f.upto - f.back, problem });
+      else for (const line of store.countedNow(f, lines)) out.rows.push(line);
       out.next = id;
     }
     out.next = null;
@@ -573,15 +574,8 @@ export class ColdMover {
     const now = this.host.store().file(f.id);
     return problem ?? (now && this.host.store().wrong(now, ids));
   }
-  /** The rows that have left by this file, those that count no more too, if they are what left. */
-  private async left(f: ColdFile): Promise<{ rows: ColdLine[] } | { problem: string }> {
-    const rows: ColdLine[] = [];
-    const { upto } = f;
-    const problem = await this.lines(f, (line, i) => i < upto && rows.push(line));
-    return problem === undefined ? { rows } : { problem };
-  }
-  /** Each line of a file from R2. Answers why it is not the one that was written; undefined: it is. */
-  private async lines(f: ColdFile, each: (line: ColdLine, i: number) => unknown): Promise<string | undefined> {
+  /** Each line of a file from R2, those that do not count too. Answers why it is not the one that was written; undefined: it is. */
+  private async lines(f: ColdFile, each: (line: ColdLine) => unknown): Promise<string | undefined> {
     const body = await this.get(this.bucket(), f.key);
     if (!body) return "R2 does not have it";
     const lines = await linesOfFile(body).catch(() => null);
@@ -590,7 +584,7 @@ export class ColdMover {
     const hash = new DocSetHash();
     for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
       const some = lines.slice(i, i + COLD_MOVER.lines).map(readLine);
-      some.forEach((line, n) => each(line, i + n));
+      some.forEach(each);
       for (const d of await digestsOf(some.slice(0, Math.max(0, f.upto - i)).map((x) => x.doc))) hash.addDigest(d);
     }
     return hash.sum === f.sum ? undefined : "its documents are not those that left the shard";
