@@ -70,6 +70,8 @@ function target(layout?: string) {
   const rows = new Map<string, number>();
   const has = new Set<string>();
   const finished: string[] = [];
+  /** Shard → the files that its `extras` name. */
+  const names = new Map<string, Set<string>>();
   let [calls, breakAt] = [0, Infinity];
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -82,11 +84,16 @@ function target(layout?: string) {
     if (path === "load") {
       if (b.close) return Response.json({ ok: true, value: { state: "closed" } });
       for (const t of b.tables) for (const d of t.docs) add(`${b.shard} ${t.table} ${JSON.stringify(d)}`);
+      for (const t of b.tables) if (t.table === "extras") for (const d of t.docs as Array<{ file?: string }>) names.set(b.shard, (names.get(b.shard) ?? new Set()).add(d.file!));
       return Response.json({ ok: true, value: { state: "applied", tables: b.tables.map((t) => ({ table: t.table, written: t.docs.length, invalid: [] })) } });
     }
     // (A block of files that a stop cut goes again: once or twice is the same.)
     if (path === "files") for (const r of b.rows) has.add(`${b.shard} file ${r.id}`);
-    if (path === "finish") finished.push(b.shard);
+    if (path === "finish") {
+      finished.push(b.shard);
+      const ids = [...(names.get(b.shard) ?? [])].filter((id) => !has.has(`${b.shard} file ${id}`));
+      return Response.json({ ok: true, value: { missingFiles: { count: ids.length, ids } } });
+    }
     return Response.json({ ok: true, value: {} });
   }) as typeof globalThis.fetch;
   return {
@@ -285,6 +292,7 @@ describe("--partition", () => {
     [extras, code] = [true, "two"];
     await both();
     expect(t.all().filter((x) => / extras /.test(x))).toHaveLength(6);
+    expect(t.all().filter((x) => x.includes(" file ")).map((x) => x.split(" file ")[1]).sort()).toEqual([...ids].sort());
     expect(t.all().every((x) => x.startsWith("1 ") || x.includes(" file "))).toBe(true);
   });
 
