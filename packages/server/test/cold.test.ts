@@ -632,6 +632,22 @@ test.each(["boot", "upgrade", "a field that moves to JSON"])("a table that has a
   for (const d of docs(t, "orders")) expect(t.run((db) => db.get(d._id)).value).toEqual(d);
 });
 
+test("a row whose index keys the table would leave out wrongly stays in the archive", () => {
+  const by = (field: string) => defineSchema({
+    shards,
+    tables: { orders: defineTable({ org: v.string(), owner: v.string(), status: v.string(), closedAt: v.optional(v.number()) }).shard("org", field as "org").index("by_owner", ["owner"]).index("by_org", ["org"]).index("by_status_closed", ["status", "closedAt"]).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) },
+  });
+  const old = at(by("org") as never) as T;
+  for (const owner of ["a", "z"]) old.patch(old.insert("orders", { org: "a", owner, status: "open" }), { status: "closed", closedAt: NOW - 40 * DAY });
+  const a = archive(old);
+  const t = at(by("owner") as never, { driver: old.driver }) as T;
+  t.engine.upgrade.queue();
+  while (!t.engine.upgrade.step().done);
+  expect(readStorage((sql, ...p) => t.driver.exec(sql, ...p).rows, "orders").own?.field).toBe("owner");
+  expect(() => back(t, a)).toThrow(/orders.owner must be the string "a"/);
+  expect(docs(t, "orders")).toEqual([]);
+});
+
 test("a row that is new does not get the place of one that came back", () => {
   const old = at();
   order(old, 40 * DAY, 0);
@@ -757,9 +773,9 @@ test("nothing is imported into a table that has an archive", () => {
 describe("a schema that archived documents may not fit", () => {
   const { orders: _, lines, notes, ...rest } = shop.tables as Record<string, any>;
   const line = (extra: object = {}) => defineTable({ org: v.string(), order: v.id("orders"), qty: v.any(), ...extra }).shard("org", "org");
-  const refused = (t: T, tables: Record<string, any>) => {
+  const refused = (t: T, tables: Record<string, any>, opts: object = {}) => {
     const schema = defineSchema({ shards, tables: { ...rest, orders: orders(), lines, notes, ...tables } });
-    return planMigration(t.driver, schema.manifest, schema.indexKinds, { shard: "org:a", compact: true }).steps.flatMap((s: any) => (s.op === "refuse" ? [`${s.table}.${s.field ?? ""}`] : []));
+    return planMigration(t.driver, schema.manifest, schema.indexKinds, { shard: "org:a", compact: true, ...opts }).steps.flatMap((s: any) => (s.op === "refuse" ? [`${s.table}.${s.field ?? ""}`] : []));
   };
   /** A shard whose only orders have left it, so nothing but the archive can refuse. */
   const gone = (schema: any = shop) => {
@@ -838,6 +854,47 @@ describe("a schema that archived documents may not fit", () => {
       expect(refused(t, { orders: sealed(["text", "n"]) })).toEqual(["orders.n"]);
       expect(refused(t, { orders: sealed(["text", "n"], "required") })).toContain("orders.n");
       expect(refused(t, { orders: orders() })).toEqual(["orders._e2ee"]);
+    }
+  });
+
+  // Each change with the row in the shard, and then in the archive: planTable's rules (migrate.ts) are those of `sealedRefusals`.
+  const E2EE = { fields: ["text", "memo"], scope: { kind: "org", field: "org" }, wkms: ["scope-aes-gcm", "hpke-x25519"], blindIndexes: { text: { field: "text", normalize: "exact" } } };
+  const WRAP = { memo: v.optional(v.union(v.literal("a"), v.literal("b"))) };
+  test.each([
+    ["nothing", {}, {}, []],
+    ["a new optional encrypted field", { fields: ["text", "memo", "more"] }, { more: v.optional(v.string()) }, []],
+    ["a wider type", {}, { memo: v.optional(v.union(v.literal("a"), v.literal("b"), v.literal("c"))) }, []],
+    ["one more way to wrap keys", { wkms: ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] }, {}, []],
+    ["a field that leaves .e2ee()", { fields: ["text"] }, {}, ["memo"]],
+    ["an encrypted field that goes", { fields: ["text"] }, { memo: undefined }, ["memo"]],
+    ["another scope", { scope: "org" }, {}, ["_e2ee"]],
+    ["one way less to wrap keys", { wkms: ["hpke-x25519"] }, {}, ["_e2ee"]],
+    ["another type", {}, { memo: v.optional(v.number()) }, ["memo"]],
+    ["a new required encrypted field", { fields: ["text", "memo", "more"] }, { more: v.string() }, ["more"]],
+    ["an encrypted field that is required now", {}, { memo: v.union(v.literal("a"), v.literal("b")) }, ["memo"]],
+    ["a blind index of another kind", { blindIndexes: { text: { field: "text", normalize: "email" } } }, {}, ["_bi_text"]],
+  ] as Array<[string, object, object, string[]]>)("encrypted documents: %s is as in the shard", (_, config, fields, no) => {
+    for (const mode of ["optional", "required"]) {
+      const table = (c: object, f: object, retain = false) => {
+        const doc = Object.fromEntries(Object.entries({ ...ORDER, ...WRAP, ...f }).filter(([, x]) => x));
+        const t = defineTable(doc as typeof ORDER).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).e2ee({ ...E2EE, mode, ...c } as any);
+        return retain ? (t as any).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) : t;
+      };
+      const t = at(defineSchema({ shards, tables: { ...rest, notes, lines, orders: table({}, {}, true) } }) as never) as T;
+      const _e2ee = { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 0, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(40), kc: new Uint8Array(32) };
+      const id = t.insert("orders", { org: "a", status: "open", _e2ee, _bi_text: "A".repeat(22) });
+      t.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+      const says = () => [...new Set(refused(t, { orders: table(config, fields) }))].sort();
+      expect([mode, says()]).toEqual([mode, no.map((f) => `orders.${f}`)]);
+      archive(t);
+      expect(docs(t, "orders")).toEqual([]);
+      // (An envelope may name files, which nobody looks up.)
+      expect(refused(t, { orders: table({}, { scan: undefined }) })).toEqual(["orders._e2ee"]);
+      expect([mode, says()]).toEqual([mode, no.map((f) => `orders.${f}`)]);
+      // What a data migration would mend after the deploy, it does not in the archive. What the operator gives up, they may here too.
+      expect(refused(t, { orders: table(config, fields) }, { e2eeAllow: { migration: true } }).length > 0).toBe(no.length > 0);
+      const given = _.startsWith("a field that leaves") || _.startsWith("one way less");
+      expect(refused(t, { orders: table(config, fields) }, { e2eeAllow: { downgrade: true } }).length > 0).toBe(no.length > 0 && !given);
     }
   });
 });

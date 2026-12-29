@@ -459,7 +459,10 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: [...dropTableSql(table, have), ...forgetTargetSql(driver, table)] });
     else steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
   }
-  steps.push(...archiveRefusals(driver, next).map((r) => ({ op: "refuse" as const, ...r })));
+  for (const r of archiveRefusals(driver, next)) {
+    const flag = r.e2ee && E2EE_RELAXED_BY[r.e2ee];
+    steps.push(flag && opts.e2eeAllow?.[flag] ? { op: "noop", ...r, reason: `allowed by --allow-e2ee-${flag}: ${r.reason}` } : { op: "refuse", ...r });
+  }
   const plan: MigrationPlan = { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
   plannedFrom.set(plan, { stored: cur.stored, dropped: cur.dropped, tables: cur.tables });
   return plan;
