@@ -115,8 +115,8 @@ Live subscriptions see nothing: read sets, versions and cursors are logical, and
 - **Order and ranges:** random schemas, documents and bounds, format 4 against today's encoding on the same data, for keys, scans in both directions, pages and `matchIndex`. Values include int64, NaN, infinities, -0, absent against null, unions, nested paths, NUL, half surrogate pairs, and groups of equal keys larger than a page.
 - **Upgrade:** a model that writes, pages and stops at every transaction, with a live subscription whose result is compared with a fresh query after each step; and a kind of turn in `test/cut-turns.ts`.
 - **Old and new together:** cursors made by format 3 read on format 4 and back, and the published client of the last release against the new runtime.
-- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row (the cursor's own), as workerd bills it. `node:sqlite` counts only the rows that a statement gives.
-- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower.
+- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row (the cursor's own), as workerd bills it. (A page that is read in several batches has one for each, and a range on `_creationTime` with both ends has two.) `node:sqlite` counts only the rows that a statement gives.
+- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower. One is, and was accepted by the manager of #251 in #1027: the page that a list on screen reads again by `endCursor`, 7% (9 µs for 50 documents), for 1.71 times the capacity.
 - One independent review of each pull request. No other storage change merges while this one is open.
 
 Order of work: the helper with no change of format; `_t_*` for new tables; `_s_*`; the upgrade. They ship in one release, so there is one marker and one rollback line.

@@ -259,6 +259,23 @@ describe("what format 4 reads", () => {
     expect([...pairs].sort()).toEqual([0, 1, 2]);
   });
 
+  test("a range on `_creationTime` from NaN has no row, and does not read its group to know", () => {
+    const s = grouped(4);
+    let asked = 0;
+    const exec = s.driver.exec.bind(s.driver);
+    s.driver.exec = (q: string, ...p: any[]) => (q.includes("_rowid") && asked++, exec(q, ...p));
+    for (const index of ["by_s", "by_creation_time"]) {
+      for (const op of ["gt", "gte", "eq"] as const) {
+        for (const desc of [false, true]) {
+          asked = 0;
+          const range: Op[] = [...(index === "by_s" ? [["eq", "s", "b"] as Op] : []), [op, "_creationTime", NaN]];
+          expect(s.engine.runQuery("t:read", { spec: { index, range, desc, take: 1 } }).value).toEqual([]);
+          expect(asked, `${index} ${op}`).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+  });
+
   // From 2^42 ms on, the `_creationTime` made of a `_rowid` can round to the µs next to it.
   test("a bound on `_creationTime` finds its row at any date that a clock can say", () => {
     for (const now of [-5_000, 0, 1_700_000_000_000, 2 ** 41 - 1, 2 ** 41, 4_450_000_000_000]) {
@@ -272,6 +289,18 @@ describe("what format 4 reads", () => {
             const got = s.engine.runQuery("t:read", { spec: { index, range: [...range, ["eq", "_creationTime", d._creationTime]], desc: false } }).value as Row[];
             expect(got.map((x) => x._id), `format ${format}, ${index}, ${d._creationTime}`).toEqual(all.filter((x) => x._creationTime === d._creationTime).map((x) => x._id));
           }
+        }
+        // One row at a time, so that the rows next to a bound can fill a whole statement.
+        for (const desc of [false, true]) {
+          const [got, cursors]: [string[], Set<string | null>] = [[], new Set()];
+          for (let cursor: string | null = null; !cursors.has(cursor); ) {
+            cursors.add(cursor);
+            const p = s.engine.runQuery("t:read", { spec: { index: "by_s", range: [["eq", "s", "a"]], desc, page: { numItems: 1, cursor } } }).value as { page: Row[]; isDone: boolean; continueCursor: string };
+            got.push(...p.page.map((x) => x._id));
+            if (p.isDone) break;
+            cursor = p.continueCursor;
+          }
+          expect(got, `format ${format}, from ${now}`).toEqual((desc ? all.toReversed() : all).map((x) => x._id));
         }
       }
     }

@@ -532,8 +532,8 @@ formats("same results, cursors and read sets as format 2", () => {
     expect(reads(b, spec)).toBe(reads(a, spec));
   });
 
-  test("a cursor that no row can be told from by its time (NaN) skips every row, over several statements, and gives none", () => {
-    // Only a forged one has it. Every other bound lets at most the row of its own µs through.
+  test("a cursor that no row can be told from by its time (cut within the number) skips every row, over several statements, and gives none; NaN is after them all", () => {
+    // Only a forged one is either. Every other bound lets at most the row of its own µs through.
     const b = shard();
     b.engine.runMutation("m:insert", { docs: Array.from({ length: 5 }, (_, k) => ({ text: "x", n: k })) });
     const statements: string[] = [];
@@ -543,12 +543,17 @@ formats("same results, cursors and read sets as format 2", () => {
       return exec(q, ...p);
     };
     try {
-      const cursor = "k" + bytesToBase64(encodeKey([NaN, "x"]), true);
+      const cursor = "k" + bytesToBase64(encodeKey([Infinity]).slice(0, 5), true);
       expect(b.engine.runQuery("q:run", { spec: { order: "asc", mode: "paginate", n: 1, cursor } }).value).toMatchObject({ page: [], isDone: true });
       // Three rows, two, and none.
       expect(statements.length).toBe(3);
       const up = b.engine.runQuery("q:run", { spec: { order: "desc", mode: "paginate", n: 10, cursor } }).value as any;
       expect(up.page).toHaveLength(5);
+      statements.length = 0;
+      const nan = "k" + bytesToBase64(encodeKey([NaN, "x"]), true);
+      expect(b.engine.runQuery("q:run", { spec: { order: "asc", mode: "paginate", n: 1, cursor: nan } }).value).toMatchObject({ page: [], isDone: true });
+      expect(statements.length).toBe(1);
+      expect((b.engine.runQuery("q:run", { spec: { order: "desc", mode: "paginate", n: 10, cursor: nan } }).value as any).page).toHaveLength(5);
     } finally {
       b.driver.exec = exec;
     }

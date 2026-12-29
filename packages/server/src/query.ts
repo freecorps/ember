@@ -888,7 +888,8 @@ export function rowidBound(key: Uint8Array, upper: boolean): number {
   boundView.setUint8(0, negative ? first ^ 0xff : first ^ 0x80);
   for (let i = 1; i < 8; i++) boundView.setUint8(i, negative ? key[i + 1]! ^ 0xff : key[i + 1]!);
   const ms = boundView.getFloat64(0);
-  if (Number.isNaN(ms)) return upper ? MAX_ROWID : MIN_ROWID;
+  // (NaN is after every number, and a negative one before.)
+  if (Number.isNaN(ms)) return negative ? MIN_ROWID : MAX_ROWID;
   // (SQLite, which rounded for the conversion, takes a half away from zero, and JS up.)
   const near = Math.abs(ms) < FAR ? 0 : 1;
   const us = Math.round(ms * 1000) + (upper ? near : -near - (ms < 0 ? 1 : 0));
