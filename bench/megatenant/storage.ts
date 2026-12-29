@@ -134,7 +134,7 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
   const docs: Row[] = [];
   for (const r of data.rows({ tables: ["entries"], check: true })) docs.push(r.doc as Row);
   // The engine's clock is just after the newest document: ids are taken as they are, and no run depends on today.
-  const now = Math.max(...docs.map((d) => d._creationTime)) + 1000;
+  const now = docs.reduce((t, d) => Math.max(t, d._creationTime), 0) + 1000;
   const { engine, driver } = open(format, now);
   try {
     const mutate = (fn: (ctx: Ctx) => unknown) => engine.runMutation(mutationGeneric({ handler: fn as never }) as never, {}).value;
