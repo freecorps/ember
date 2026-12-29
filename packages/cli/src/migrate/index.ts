@@ -547,7 +547,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });
   a.findings.push(...componentFindings(a, src, all, components, auth));
   const crons = classifyCrons(a);
-  const within = withinCandidates(a);
+  const within = inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => withinCandidates(a));
   const installs = testComponents(src, all, read);
   let hasTestComponents = false;
   /** What tests take of the app's modules. */
