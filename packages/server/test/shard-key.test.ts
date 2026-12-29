@@ -129,8 +129,31 @@ describe("the import", () => {
   });
 });
 
+test("a row without a key is in no shard, not in the one named \"undefined\"", () => {
+  const t = { shard: { name: "org", field: "org" } };
+  for (const org of [undefined, null, {}, ["a"], new Uint8Array(1)]) {
+    for (const shard of [`org:${String(org)}`, "org:a"]) expect(misplaced("t", t, { org }, shard)?.message, shard).toMatch(/^t\.org holds no shard key/);
+    // A stored one can still be changed and repaired.
+    expect(misplaced("t", t, { org }, "org:a", { org })).toBeUndefined();
+    expect(misplaced("t", t, { org: "a" }, "org:a", { org })).toBeUndefined();
+  }
+});
+
+test("an .e2ee() table: the key is in clear, and checked", () => {
+  const s = defineSchema({
+    shards: { org: defineShard({ key: v.string() }) },
+    tables: { secrets: defineTable({ org: v.string(), body: v.string() }).e2ee({ mode: "optional", scope: "org", fields: ["body"] }).shard("org", "org") },
+  });
+  const t = at("org:a", s);
+  expect(refusal(() => t.insert("secrets", { org: "a", body: "x" }))).toBe("written");
+  expect(refusal(() => t.insert("secrets", { org: "b", body: "x" }))).toEqual(["WrongShard", "org:b"]);
+});
+
 test("a shard field on a nested path", () => {
   const t = { shard: { name: "org", field: "in.org" } };
   expect(misplaced("t", t, { in: { org: "a" } }, "org:a")).toBeUndefined();
   expect(misplaced("t", t, { in: { org: "b" } }, "org:a")?.data).toEqual({ table: "t", field: "in.org", expected: "org:b", shard: "org:a" });
+  // A stored one keeps its value.
+  expect(misplaced("t", t, { in: { org: "b" } }, "org:a", { in: { org: "b" } })).toBeUndefined();
+  expect(misplaced("t", t, { in: { org: "c" } }, "org:a", { in: { org: "b" } })?.data.expected).toBe("org:c");
 });

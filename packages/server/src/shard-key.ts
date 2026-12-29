@@ -22,15 +22,22 @@ export function misplaced(
 ): { message: string; data: { table: string; field: string; expected: string; shard: string } } | undefined {
   const s = t.shard;
   if (!s || !shard) return undefined;
-  const value = String(fieldOf(fields, s.field));
+  const value = keyOf(fieldOf(fields, s.field));
+  if (before && keyOf(fieldOf(before, s.field)) === value) return undefined;
+  if (value === undefined) {
+    return { message: `${table}.${s.field} holds no shard key (a string, a number, an int64 or a boolean): it says which "${s.name}" shard the row is in`, data: { table, field: s.field, expected: s.name, shard } };
+  }
   const expected = `${s.name}:${value}`;
-  if (expected === shard || (before && String(fieldOf(before, s.field)) === value)) return undefined;
+  if (expected === shard) return undefined;
   const data = { table, field: s.field, expected, shard };
   if (!shard.startsWith(`${s.name}:`)) {
     return { message: `${table} is in "${s.name}" shards (.shard("${s.name}", "${s.field}")), and this is ${shard}: declare \`shard\` on the function that writes it, or take .shard() off the table`, data };
   }
   return { message: `${table}.${s.field} is ${JSON.stringify(value)}, which belongs in ${expected}, not in ${shard}`, data };
 }
+
+/** A shard key as a shard's name has it. Undefined: `x` is none (absent or null without the schema's validation, an object), so not the shard "undefined". */
+const keyOf = (x: unknown): string | undefined => (typeof x === "string" || typeof x === "number" || typeof x === "bigint" || typeof x === "boolean" ? String(x) : undefined);
 
 /** Throws `WrongShard` for what `misplaced` refuses. */
 export function checkPlace(...args: Parameters<typeof misplaced>): void {

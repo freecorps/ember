@@ -39,7 +39,7 @@ import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection 
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, importLacks, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { deltaKept, importConvexDeltas } from "./import-convex-delta.ts";
-import { exportEmber, exportLacks, importEmber } from "./export.ts";
+import { exportEmber, exportLacks, importEmber, invalidLack } from "./export.ts";
 import { copiesLack } from "./import-copies.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { emberCommand } from "./ember-command.ts";
@@ -316,8 +316,9 @@ Commands:
                                           --delete-emptied-tables, then or in a later run, deletes them
   import ember <export.zip> [--env name | --url URL] [--strict] [--fresh] [--allow-missing]
                                           Load an \`ember export\` (refresh staging without Convex). Exits 1 as above,
-                                          and when a shard's copy of a .replicated() table has rows that the export's
-                                          global:main does not have: they are not imported
+                                          and when it leaves documents out, naming each: one that the schema or the
+                                          table's .shard() does not allow, and a row of a .replicated() table that a
+                                          shard's copy has and the export's global:main does not
   export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]
                                           Every document, file and v.blob() body of the shards, in Ember's export
                                           format. Exits 1, with the ZIP written, when a shard does not have the bytes
@@ -1481,7 +1482,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
         const r = await importEmber({ project, zip, target: target(), ...(values.fresh ? { fresh: true } : {}), ...(values.strict ? { strict: true } : {}), log });
         console.log(JSON.stringify(r, null, 2));
-        const lacks = [importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), copiesLack(r.shards)].filter((x) => x !== null);
+        const lacks = [importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), invalidLack(r.shards), copiesLack(r.shards)].filter((x) => x !== null);
         return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
       }
       if (!verify && source === "convex" && values["from-deployment"]) {

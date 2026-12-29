@@ -6,7 +6,7 @@
 
 ## 1. The rule
 
-A document of a `.shard(kind, field)` table is written only in the shard `<kind>:<String(value of field)>`. Anything else is `WrongShard`, with `data = { table, field, expected, shard }`. The value is compared the way `checkShard` compares a function's shard argument.
+A document of a `.shard(kind, field)` table is written only in the shard `<kind>:<String(value of field)>`. Anything else is `WrongShard`, with `data = { table, field, expected, shard }`. The value is compared the way `checkShard` compares a function's shard argument. The schema requires the field, with the validator of the shard's key; where its validation is off, a row whose field holds no string, number, int64 or boolean is refused in every shard.
 
 | Write | What happens |
 |---|---|
@@ -20,7 +20,7 @@ One function decides: `misplaced` in `packages/server/src/shard-key.ts`.
 
 ## 2. Rows that were misplaced before
 
-They stay where they are and stay readable. A write that **keeps** their value is allowed, so they can be changed, repaired (the shard's own key) and deleted. No write gives a row another wrong value. An export that has such rows does not import them: they are reported.
+They stay where they are and stay readable. A write that **keeps** their value is allowed, so they can be changed, repaired (the shard's own key) and deleted. No write gives a row another wrong value. An import of an export that has such rows leaves them out: `ember import ember` names each one and exits 1 (`--allow-missing` accepts it). To bring them, repair them before the export, or import with `.shard()` off.
 
 An app that has `.shard()` on a table and writes it in another kind of shard (usually `global:main`, because the function declares no `shard`) gets `WrongShard` on every insert after the upgrade. The error names both ways out: declare `shard` on the function, or take `.shard()` off the table. Taking it off moves no data and changes no index.
 
@@ -33,6 +33,7 @@ An app that has `.shard()` on a table and writes it in another kind of shard (us
 ## 4. What elision and co-location may rely on
 
 - No **new** row breaks the rule in a shard that knows its name. Old rows may, so a table's keys lose the field only after a scan of that shard found no misplaced row, in the transaction that records the table's new format. A table with one keeps its full keys.
+- **One encoded value.** The rule compares text, so a shard may hold two key values that an index tells apart: `0` and `-0` with `v.number()` in `org:0`, `5` and `"5"` with a union in `org:5`. A table is elided only when the key's validator takes strings alone, and its scan and its writes then ask for the shard's key itself, a string (`===`, and well formed: SQLite stores half of a surrogate pair as another character). With `schemaValidation: false`, a number written to a string key passes the rule and is stored as another text (`5` as `"5.0"`): the same check refuses it.
 - A table that is elided has no misplaced row to keep, so the allowance of §2 no longer applies to it.
 - Taking `.shard()` off an elided table, or naming another field, needs its keys rebuilt: the planner has to treat it as a change of every index.
 - `.within()` (#224) checks the parent at the same place as this rule, after the schema's validation.
