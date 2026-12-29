@@ -33,9 +33,12 @@ export const newKeys = (t: TableManifest, from: TableStorage, to: TableStorage):
     return [{ column, by: stored ?? "_id", sql }];
   });
 
-/** The shard key that the new keys can leave out; or, where a row holds another one, why they cannot (`whole`). */
-export function keptOut(driver: SqlDriver, table: string, t: TableManifest, from: TableStorage, shard: string | null | undefined): { own: OwnKey | undefined; whole: string | undefined } {
-  let own = ownOf(table, t, shard, from.legacy);
+/**
+ * The shard key that the new keys can leave out; or, where a row holds another one, why they cannot (`whole`). `legacy`: the new table has the
+ * column of that name, so there is one place less for the column that says so.
+ */
+export function keptOut(driver: SqlDriver, table: string, t: TableManifest, from: TableStorage, shard: string | null | undefined, legacy: boolean): { own: OwnKey | undefined; whole: string | undefined } {
+  let own = ownOf(table, t, shard, legacy);
   let whole: string | undefined;
   if (own && !sameOwn(own, from.own)) {
     const led = dbIndexesOf(t).some((i) => i.fields[0] === own!.field && !i.sparse);

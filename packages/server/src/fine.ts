@@ -11,11 +11,11 @@ import { createTableSql, fineStorage, ownedObjects } from "./ddl.ts";
 import { q, type SqlDriver } from "./driver.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { tableLayout } from "./layout.ts";
-import { COMPACT_MAX_ROWS, conversionTables, introspect, rowsUpTo, unpinClassic } from "./migrate.ts";
+import { COMPACT_MAX_ROWS, conversionTables, fits, introspect, NO_ROOM, rowsUpTo, unpinClassic } from "./migrate.ts";
 import { jsonChunks, restageIndex, stageIndex } from "./rebuild.ts";
 import { keptOut, newKeys, rows } from "./rekey.ts";
 import type { TableManifest } from "./schema.ts";
-import { IMPORT_TIME_END, isKeyColumn, legacyIdIndexSql, rowidOf, rowidSql, STORAGE_FORMAT_V4, timeOf, timeSql, type Unit } from "./storage.ts";
+import { IMPORT_TIME_END, isKeyColumn, legacyIdIndex, legacyIdIndexSql, rowidOf, rowidSql, STORAGE_FORMAT_V4, timeOf, timeSql, type TableStorage, type Unit } from "./storage.ts";
 import { stopUpgrade } from "./upgrade-state.ts";
 
 // ------------------------------------------------------------------------------------------------ times that moved
@@ -25,7 +25,10 @@ const MOVED_DDL = `CREATE TABLE IF NOT EXISTS "${MOVED_TABLE}" ("tbl" TEXT NOT N
 const hasMoved = (driver: SqlDriver): boolean => rows(driver, `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, MOVED_TABLE).length > 0;
 const idChunks = (ids: Iterable<string>): Iterable<string> => jsonChunks([...ids].map((x) => JSON.stringify(x)));
 
-/** Of `ids`, the documents that are not at the time they came with, and that time. */
+/**
+ * Of `ids`, the documents that are not at the time they came with, and that time. (Only one whose id does not say its place can be such: ask for
+ * those with `_legacy`. Another has the id of one that was deleted.)
+ */
 export function movedTimes(driver: SqlDriver, table: string, ids: readonly string[]): Map<string, number> {
   const out = new Map<string, number>();
   if (!ids.length || !hasMoved(driver)) return out;
@@ -45,8 +48,13 @@ export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyM
   for (const [id, time] of moved) driver.exec(`INSERT INTO "${MOVED_TABLE}" ("tbl", "id", "time") VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, table, id, time);
 }
 
-/** How many documents of the shard are remembered. */
-export const countMoved = (driver: SqlDriver): number => (hasMoved(driver) ? Number(rows(driver, `SELECT count(*) AS n FROM "${MOVED_TABLE}"`)[0]!.n) : 0);
+/** How many documents of the shard are remembered. An entry of one that the app deleted since goes: `tables` are the ones written to. */
+export function countMoved(driver: SqlDriver, tables: ReadonlyArray<{ name: string; storage: TableStorage }>): number {
+  if (!hasMoved(driver)) return 0;
+  for (const { name, storage } of tables)
+    if (storage.legacy) driver.exec(`DELETE FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d INDEXED BY ${q(legacyIdIndex(name, storage.alt))} WHERE d."_id" = "${MOVED_TABLE}"."id" AND d."_legacy" IS NOT NULL)`, name);
+  return Number(rows(driver, `SELECT count(*) AS n FROM "${MOVED_TABLE}"`)[0]!.n);
+}
 
 // ------------------------------------------------------------------------------------------------ places
 
@@ -87,6 +95,8 @@ export function placesFor(driver: SqlDriver, table: string, unit: Unit, docs: Re
 export type Fined = {
   /** An index has to be filled again. */
   staged: boolean;
+  /** Documents have another `_creationTime` than before. */
+  moved: boolean;
 };
 
 /**
@@ -102,8 +112,9 @@ export function toFine(driver: SqlDriver, table: string, t: TableManifest, kinds
   const layout = tableLayout(table, t);
   const staged = rows(driver, `SELECT "name", "kind" FROM "_ember_indexes" WHERE "tbl" = ?`, table).map((r) => ({ name: String(r.name), kind: String(r.kind) }));
   // (Of an index that is not filled yet nobody can say that every row holds the shard's key.)
-  const own = staged.some((s) => s.kind === "db") ? undefined : keptOut(driver, table, t, from, shard).own;
+  const own = staged.some((s) => s.kind === "db") ? undefined : keptOut(driver, table, t, from, shard, true).own;
   const to = fineStorage(own);
+  if (!fits(table, t, to)) return { why: NO_ROOM };
   const keys = newKeys(t, from, to);
   const data = ["_id", ...layout.columns.map((c) => c.field), "_json"];
   const missing = [...data, ...keys.map((k) => k.by)].filter((c) => !have.columns.has(c));
@@ -166,5 +177,5 @@ export function toFine(driver: SqlDriver, table: string, t: TableManifest, kinds
   }
   driver.exec(legacyIdIndexSql(table));
   unpinClassic(driver, table);
-  return { staged: rows(driver, `SELECT 1 AS x FROM "_ember_indexes" WHERE "tbl" = ? LIMIT 1`, table).length > 0 };
+  return { staged: rows(driver, `SELECT 1 AS x FROM "_ember_indexes" WHERE "tbl" = ? LIMIT 1`, table).length > 0, moved: moved.size > 0 };
 }

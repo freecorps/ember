@@ -3,7 +3,7 @@
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
+import { type Engine, defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, queryGeneric, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
@@ -82,6 +82,21 @@ describe("import endpoints", () => {
     expect(got.sum).toBe(want.sum);
     const fin = await post("finish", { shard });
     expect(fin.body.value).toEqual({ staged: [], refcounts: null });
+  });
+
+  it("a `begin` whose transaction fails after it changed the storage leaves the object as the shard is: what is written next is found", async () => {
+    const shard = `global:import-back-${crypto.randomUUID()}`;
+    const send = async (body: string) => (await api("mutation", { fn: "messages:send", args: { channel: "c", body }, shard })).body.value as string;
+    const ids = [await send("one")];
+    await runInDurableObject(shardStub(shard), (i) => void vi.spyOn((i as unknown as { gidx: { carry(): void } }).gidx, "carry").mockImplementationOnce(() => { throw new Error("no room"); }));
+    const failed = await post("begin", { shard, foreignIds, tables: ["messages"] });
+    expect([failed.status === 200, failed.body.error?.message]).toEqual([false, expect.stringContaining("no room")]);
+    ids.push(await send("two"));
+    const read = () => runInDurableObject(shardStub(shard), (i) => ids.map((id) => ((i as unknown as { engine: Engine }).engine.runQuery(queryGeneric({ handler: (ctx) => ctx.db.get(id as never) }) as never).value as { body: string } | null)?.body));
+    expect(await read()).toEqual(["one", "two"]);
+    expect((await post("begin", { shard, foreignIds, tables: ["messages"] })).body.value).toEqual({ converted: ["messages"] });
+    ids.push(await send("three"));
+    expect(await read()).toEqual(["one", "two", "three"]);
   });
 
   it("live subscribers are reset: new epoch and sockets closed (1012)", async () => {

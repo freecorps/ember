@@ -11,6 +11,7 @@ import { createNodeSqliteDriver } from "../src/testing.ts";
 type Row = Record<string, any>;
 const NOW = 1_790_000_000_000;
 const STEP = 1 / FINE;
+const T0 = 1_700_000_000_000;
 const [MIN, DAY] = [60_000, 86_400_000];
 const foreignIds = { convex: { 1: "notes", 2: "other" } };
 const rnd = seededRandom(216);
@@ -205,6 +206,55 @@ describe("begin", () => {
     t.begin();
     t.fill();
     expect([t.storage().own, t.storage().perMs, t.ask("byS", { s: "a" }).length, t.ask("byS", { s: "b" }).length]).toEqual([undefined, FINE, 2, 1]);
+  });
+
+  test("a transaction of the caller that is rolled back takes the unit out of memory too: what is written after it is found", () => {
+    const org = defineShard({ key: v.string() });
+    for (const schema of [plain(), defineSchema({ shards: { org }, tables: { notes: notes().shard("org", "s"), other: defineTable({ n: v.number() }) } })]) {
+      const s = open(undefined, schema, { shardName: () => "org:a" });
+      const [first] = [s.run("insert", { t: "notes", doc: { s: "a", n: 1 } })];
+      const was = s.storage();
+      expect(() => s.driver.transaction(() => {
+        expect(s.begin().converted).toEqual(["notes"]);
+        throw new Error("a later write of the turn");
+      })).toThrow("a later write");
+      expect(s.storage()).toEqual(was);
+      const second = s.run("insert", { t: "notes", doc: { s: "a", n: 2 } });
+      const read = (e: S) => [first, second].map((id) => e.ask("get", { id })?.n).concat(e.ask("byS", { s: "a" }).map((d: Row) => d.n));
+      expect(read(s)).toEqual([1, 2, 1, 2]);
+      expect(read(open(s.driver, schema, { shardName: () => "org:a" }))).toEqual([1, 2, 1, 2]);
+      // And the next one does it.
+      expect(s.begin().converted).toEqual(["notes"]);
+      s.put([doc(5, { n: 0 })]);
+      expect(read(s)).toEqual([1, 2, 0, 1, 2]);
+    }
+  });
+
+  test("a table with no column left for the mark of an old id: its keys stay whole, or it stays classic", () => {
+    const org = defineShard({ key: v.string() });
+    const make = (fields: number, own: boolean) => {
+      let t: any = defineTable({ s: v.string(), ...Object.fromEntries(Array.from({ length: fields - 1 }, (_, i) => [`f${i}`, v.optional(v.number())])) });
+      if (own) t = t.shard("org", "s");
+      for (let i = 0; i < 32; i++) t = t.index(i ? `by_${i}` : "by_s", ["s", `f${i}`]);
+      return defineSchema({ shards: { org }, tables: { notes: t, other: defineTable({ n: v.number() }) } });
+    };
+    const columns = (s: S) => s.sql("SELECT count(*) AS n FROM pragma_table_xinfo('notes')")[0]!.n;
+    for (const upgrade of [false, true])
+      for (const [fields, own, fits] of [[63, true, true], [64, false, false]] as const) {
+        const schema = make(fields, own);
+        const o = { shardName: () => "org:a" };
+        const s = upgrade ? open(older(createNodeSqliteDriver(), make(fields, own), [doc(5, { n: undefined })]).driver, schema, o) : open(undefined, schema, o);
+        if (!upgrade) expect(columns(s)).toBe(100);
+        if (upgrade) {
+          s.engine.upgrade.queue();
+          s.engine.upgrade.step();
+          if (!fits) expect(s.engine.upgrade.plan(["notes"])).toMatchObject([{ state: "skipped", note: expect.stringMatching(/no column left/) }]);
+        } else expect(s.begin().converted).toEqual(["notes"]);
+        expect([s.storage().perMs, s.storage().own]).toEqual([fits ? FINE : undefined, undefined]);
+        if (fits) expect(columns(s)).toBe(100);
+        s.put([doc(T0, { n: undefined }), doc(T0, { n: undefined })]);
+        expect(s.ask("byS", { s: "a" })).toHaveLength(upgrade ? 3 : 2);
+      }
   });
 });
 
@@ -539,5 +589,48 @@ describe("deploys and the upgrade", () => {
     s.engine.upgrade.step();
     expect(s.engine.upgrade.plan(["notes"])).toMatchObject([{ state: "failed", note: expect.stringMatching(/after 2039/) }]);
     expect(s.ask("all", { t: "notes" })).toHaveLength(1);
+  });
+
+  test("the step that leaves an index to fill says so at once, in the same object: nothing reads it half full", () => {
+    const driver = createNodeSqliteDriver();
+    older(driver, rich(), [doc(T), doc(T), doc(T + 5)]);
+    const s = open(driver, rich());
+    s.engine.upgrade.queue();
+    expect(s.engine.upgrade.step()).toMatchObject({ switched: true, staged: true, moved: true });
+    expect(() => s.ask("total", { s: "a" })).toThrow(/still|being|ready/i);
+    s.fill();
+    expect(s.ask("total", { s: "a" })).toMatchObject({ count: 3 });
+  });
+
+  test("the step says when documents have another time now, and only then", () => {
+    for (const [docs, moved] of [[[doc(T), doc(T + 1)], undefined], [[doc(T), doc(T)], true]] as const) {
+      const driver = createNodeSqliteDriver();
+      older(driver, plain(), docs as unknown as Row[]);
+      const s = open(driver);
+      s.engine.upgrade.queue();
+      expect(s.engine.upgrade.step().moved).toBe(moved);
+    }
+  });
+});
+
+describe("documents that moved, and are gone", () => {
+  test("`finish` counts the ones that are there, and a new document with the id of one is hashed at its own time", () => {
+    const s = open();
+    s.begin();
+    const ids = Array.from({ length: 3 }, () => makeIdMicros("notes", NOW * 1000 + 5, rnd));
+    const docs = [doc(T0), doc(T0), doc(T0), ...ids.map((_id) => doc(T0 + 3, { _id }))];
+    s.put(docs);
+    expect(hashOf(s.engine)).toEqual(hashed(docs));
+    const count = () => (s.engine.importer.finish() as Row).moved;
+    const all = s.moved().size;
+    expect(all).toBeGreaterThanOrEqual(4);
+    s.put([]);
+    const [gone] = [...s.moved().keys()].filter((id) => ids.includes(id));
+    s.run("remove", { id: gone });
+    s.run("insert", { t: "notes", doc: { s: "a", n: 7 }, id: gone });
+    const left = [...docs.filter((d) => d._id !== gone), s.ask("get", { id: gone! })];
+    expect(hashOf(s.engine)).toEqual(hashed(left));
+    s.put([doc(T0 + 50)]);
+    expect([count(), s.moved().has(gone!)]).toEqual([all - 1, false]);
   });
 });

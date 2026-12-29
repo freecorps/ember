@@ -409,13 +409,15 @@ export function ownOf(table: string, t: TableManifest, shard: string | null | un
   if (!s || !shard?.startsWith(`${s.name}:`)) return undefined;
   const f = shapeAtPath(t.document, s.field);
   const own = f && !f.optional && stringsAlone(f.shape) ? ownKey(s.field, shard.slice(s.name.length + 1)) : undefined;
-  return own && fits(table, t, own, legacy) ? own : undefined;
+  return own && fits(table, t, { legacy, v3: true, v4: true, own }) ? own : undefined;
 }
 
 /** DO SQLite's limit of columns in a table (node:sqlite has 2,000). */
 const MAX_COLUMNS = 100;
-/** Whether the column that says what the keys leave out has a place beside the others: `_rowid`, `_id`, `_creationTime`, `_json`, the fields', the keys', and `_legacy`. */
-const fits = (table: string, t: TableManifest, own: OwnKey, legacy: boolean): boolean => 4 + (legacy ? 1 : 0) + tableLayout(table, t).columns.length + storedKeys(t, { v3: true, v4: true, own }).length + 1 <= MAX_COLUMNS;
+/** Whether a table has a place for its columns: `_rowid`, `_id`, `_creationTime`, `_json`, the fields', the keys', `_legacy`, and the one that says what the keys leave out. */
+export const fits = (table: string, t: TableManifest, s: Pick<TableStorage, "legacy" | "v3" | "v4" | "own">): boolean => 4 + (s.legacy ? 1 : 0) + tableLayout(table, t).columns.length + storedKeys(t, s).length + (s.own ? 1 : 0) <= MAX_COLUMNS;
+/** Why a table that does not stays as it is. */
+export const NO_ROOM = `it has no column left among the ${MAX_COLUMNS} that Durable Objects allow`;
 
 /** The compact format of the tables a migration creates (`PlanOptions.compactFormat`). */
 export function newTableFormat(cur: Introspection, opts: PlanOptions): CompactFormat {
@@ -932,7 +934,7 @@ function planTable(
   // (Only for the indexes that stay: the column of another is dropped in any case, and the one that says what is left out takes no bytes.)
   const kept = (i: IndexSpec) => have.columns.has(keyColumn(i, have.storage) ?? "") && (!prev || same(prev.indexes.find((p) => p.name === i.name)?.fields, i.fields));
   if (own && !stays && dbIndexesOf(t).some((i) => leftOut(i, have.storage) && kept(i)) && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
-    if (!fits(table, t, own, have.storage.legacy)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
+    if (!fits(table, t, have.storage)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
     stays = true;
     notes.push({ op: "noop", table, field: own.field, reason: `its index keys leave out ${own.field}, and it has more than ${COMPACT_MAX_ROWS} documents, too many to put it back while deploying: a row with another value than this shard's key is still refused` });
   }

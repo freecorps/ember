@@ -76,7 +76,7 @@ The check is the marker, and it also refuses a row at a wrong place, whoever wri
 | The app asks for `compactFormat` 2 or 3, or classic tables of the shard still wait for their conversion | Classic, as today: neither may write the marker `"4"` |
 | Missing or empty | Created in 1/4096 ms |
 | In 1/4096 ms already | Nothing |
-| Its columns are not those of the schema, or it holds a document from after 2039 | Classic, as today |
+| Its columns are not those of the schema, it holds a document from after 2039, or it has no column left among 100 | Classic, as today |
 | Compact in µs, with rows | Rewritten with the new rowids. Today it is rewritten too, into classic |
 | Classic, up to 100,000 rows | Converted, and no longer pinned |
 | Classic, more rows | Stays classic, and the import goes on as today |
@@ -102,7 +102,7 @@ Sending a batch again writes the same rows, so an import that was killed goes on
 
 - The hash that `verify` compares uses that time, and the import's report counts these documents. `ctx.db` and `ember export` give the stored time.
 - A document sent again is compared with that time, or with the stored one when it has no entry. If it now comes with another time, its row is deleted and written again under the same id, and the entry is replaced or removed.
-- The importer's `delete` removes the entry. One that the app's own delete leaves behind is never read.
+- The importer's `delete` removes the entry. One that the app's own delete leaves behind says nothing of a new document with that id, and the next `finish()` of an import into the table removes it.
 - A split (#225) copies the entries with the documents.
 
 **Order of the file.** Documents, ids and references are right in any order. Two things are not the same:
@@ -121,7 +121,7 @@ So the loader sorts. That is part of the plan step of #223, which splits the fil
 
 They go on working and change only by the explicit upgrade command of format 4, never on boot:
 
-- up to 100,000 rows: converted in one transaction, in the order of `(_creationTime, _id)`, by the rules of §4: ties move and are remembered, and a backfill under way starts again;
+- up to 100,000 rows: converted in one transaction, in the order of `(_creationTime, _id)`, by the rules of §4: ties move and are remembered, and a backfill under way starts again. If a document moved, the shard takes a new epoch and closes its sockets, as an import does, and clients read again;
 - more: they stay classic, and the command says so. A fresh import into an empty shard gives a compact table. Converting a large one online would need a second copy of the whole table beside the first, and waits for somebody who needs it.
 
 ## 6. Compatibility
@@ -129,7 +129,7 @@ They go on working and change only by the explicit upgrade command of format 4, 
 | | |
 |---|---|
 | Ids, documents, references | Unchanged. `v.id()` checks the table number, as today |
-| Cursors, read sets, subscriptions | Unchanged: they hold the logical key `[fields…, _creationTime, _id]` |
+| Cursors, read sets, subscriptions | Unchanged: they hold the logical key `[fields…, _creationTime, _id]`. When a conversion moves tied documents, subscriptions start over, and a cursor from before it that stood among them may give some of them again |
 | Clients and their caches | Unchanged: they store documents, not rowids |
 | An older runtime on such a shard | Refused by the storage marker (`"4"`), as for format 4 |
 | Convex's `_creationTime` | Exact, except around ties: a tied document, and those right behind it, move by steps of 0.24 µs |

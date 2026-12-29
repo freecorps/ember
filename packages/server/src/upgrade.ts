@@ -17,7 +17,7 @@ import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { tableLayout, type Layout } from "./layout.ts";
 import { toFine } from "./fine.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { COMPACT_MAX_ROWS, introspect, ownOf, rowsUpTo } from "./migrate.ts";
+import { COMPACT_MAX_ROWS, fits, introspect, NO_ROOM, ownOf, rowsUpTo } from "./migrate.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { keyColumn, leftOut, legacyIdIndexSql, ownKeySql, readStorage, storageConverted, STORAGE_FORMAT_V4, type TableStorage } from "./storage.ts";
 import { keptOut, misplacedRows, newKeys, rows, sameOwn, tieLength, type NewKey } from "./rekey.ts";
@@ -44,6 +44,8 @@ export type UpgradeProgress = {
   switched?: boolean;
   /** Indexes of it are left to fill. */
   staged?: true;
+  /** Documents of it have another `_creationTime` now (two had one: fine.ts), so what was read before is not what is there. */
+  moved?: true;
 };
 export type UpgradeEstimate = {
   table: string;
@@ -77,9 +79,10 @@ function targetOf(driver: SqlDriver, table: string, t: TableManifest, from: Tabl
   if (!from.compact) {
     if (t.replicated) return { state: "skipped", note: "classic storage: a copy has the ids and times of its source" };
     if (rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) return { state: "skipped", note: `classic storage with more than ${COMPACT_MAX_ROWS} documents: only an import into an empty shard makes a new table of it` };
-    return { to: fineStorage(keptOut(driver, table, t, from, shard).own) };
+    const to = fineStorage(keptOut(driver, table, t, from, shard, true).own);
+    return fits(table, t, to) ? { to } : { state: "skipped", note: NO_ROOM };
   }
-  const { own, whole } = keptOut(driver, table, t, from, shard);
+  const { own, whole } = keptOut(driver, table, t, from, shard, from.legacy);
   if (from.v4 && sameOwn(own, from.own)) return { state: "current", note: whole ?? "" };
   return { to: { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }), ...(from.perMs ? { perMs: from.perMs } : {}) }, ...(whole ? { whole } : {}) };
 }
@@ -180,7 +183,7 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
         const done = toFine(driver, table, t, o.kinds, o.shard);
         if ("why" in done) driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'failed', "note" = ? WHERE "tbl" = ?`, done.why, table);
         else finish();
-        return progress(0, "why" in done ? {} : { switched: true, ...(done.staged ? { staged: true } : {}) });
+        return progress(0, "why" in done ? {} : { switched: true, ...(done.staged ? { staged: true } : {}), ...(done.moved ? { moved: true } : {}) });
       }
       const ends = rows(driver, `SELECT min("_rowid") AS a, max("_rowid") AS z FROM ${q(table)}`)[0]!;
       driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'copy', "cursor" = ?, "until" = ?, "whole" = ?, "again" = 0 WHERE "tbl" = ?`, ends.a === null ? 0 : Number(ends.a) - 1, ends.z === null ? 0 : Number(ends.z), target.to.own ? 0 : 1, table);

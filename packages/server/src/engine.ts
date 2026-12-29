@@ -981,12 +981,7 @@ class EngineImpl implements Engine {
       tableOfId: (id) => this.tableOfId(id),
       acceptId: isForeignId,
       ensureMigrated: () => this.ensureMigrated(),
-      refresh: () => {
-        this.refreshStaged();
-        this.refreshStorage();
-        this.refreshForeign();
-        this.topRowid.clear();
-      },
+      refresh: () => this.reread(),
       fine: () => this.compact && (this.compactFormat ?? 4) === 4 && storageConverted(storedStorageFormat(this.driver)),
       wrote: (table) => this.topRowid.delete(table),
     });
@@ -1174,7 +1169,7 @@ class EngineImpl implements Engine {
     if (progress.done && this.storageBehind()) {
       const converted = this.compactNow();
       if (converted.length) {
-        this.refreshStorage();
+        this.reread();
         progress = { ...progress, compacted: converted };
       }
     }
@@ -1197,16 +1192,28 @@ class EngineImpl implements Engine {
       this.ensureMigrated();
       const p = upgradeStep(this.driver, this.manifest, { ...o, shard: this.shardName(), kinds: this.kinds });
       // A copy that is made, or has the table's name, or is gone: `mirrored` and how the table is stored.
-      if (p.switched || p.phase === "queued" || p.done) {
-        this.refreshStorage();
-        this.driver.ifRolledBack?.(() => this.refreshStorage());
-      }
+      if (p.switched || p.phase === "queued" || p.done) this.reread();
       return p;
     },
     fail: (note) => failUpgrade(this.driver, note),
     stop: (tables) => this.driver.transaction(() => upgradeStates(this.driver).flatMap((s) => ((s.phase !== "clean" || s.again) && (!tables || tables.includes(s.table)) && stopUpgrade(this.driver, s.table, false) ? [s.table] : []))),
     states: () => upgradeStates(this.driver),
   };
+
+  /**
+   * What this object keeps in memory of how tables are stored, after something changed it: also when the caller's transaction, which may be
+   * open still, rolls that back. A unit of `_rowid` that the table does not have would write rows where nobody finds them.
+   */
+  private reread(): void {
+    const read = () => {
+      this.refreshStaged();
+      this.refreshStorage();
+      this.refreshForeign();
+      this.topRowid.clear();
+    };
+    read();
+    this.driver.ifRolledBack?.(read);
+  }
 
   private refreshStaged() {
     this.staged = new Map(

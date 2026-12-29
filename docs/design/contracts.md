@@ -3160,7 +3160,7 @@ A table `.within(parent, field)` in the schema has the `via` entry `{ child: fie
 **Endpoints** (`/api/_ember/import/*`, admin token, `ADMIN_API_LEVEL` 8; `meta` and `export` since level 9). Everything here is admin-only: no triggers (L2), no rate limit, no per-transaction limits; documents are validated against the schema.
 | Endpoint | Purpose |
 |---|---|
-| `POST begin {shard, foreignIds, tables}` | merges the ID map and makes the tables ones for imported documents, or pins them as classic ("Storage"; idempotent) → `{converted, staged?}` (`staged`: an index is to be filled again, which the alarm does) |
+| `POST begin {shard, foreignIds, tables}` | merges the ID map and makes the tables ones for imported documents, or pins them as classic ("Storage"; idempotent) → `{converted}` |
 | `POST batch {shard, table, docs?, deletes?, strict?}` | raw upsert by `_id` (each doc carrying `_id` for this table and `_creationTime`), deletes `deletes` → `{written, invalid: [{index, id, message}], deleted}`. Invalid docs are skipped and listed; `strict`: nothing written and returns 400 |
 | `PUT blob?shard&sha256&contentType` (body: bytes) | writes to `f/<base64url(shard)>/<sha256>` with sha256 checked by R2 (400 `ChecksumMismatch`); already exists → `{exists: true}`; no bucket → 501 `files_unavailable` |
 | `POST files {shard, rows: [{id, sha256, size, contentType, createdAt}]}` | `ready` `_files` rows with the **original storage ID** |

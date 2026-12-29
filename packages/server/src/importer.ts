@@ -597,7 +597,7 @@ export class Importer {
       const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missingFiles = f) }) : null;
       // The next call counts again, and says it again if nothing came.
       finished(exec, missingFiles !== undefined);
-      const moved = touched.size ? countMoved(this.d.driver) : 0;
+      const moved = touched.size ? countMoved(this.d.driver, [...touched].filter((t) => this.d.manifest.tables[t]).map((name) => ({ name, storage: this.storage(name) }))) : 0;
       return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}), ...(moved ? { moved } : {}) };
     });
     this.d.refresh();
@@ -678,7 +678,7 @@ export class Importer {
     const t = this.appTable(table);
     const layout = tableLayout(table, t);
     const { rs, next } = this.pageOf(table, after, n);
-    const came = movedTimes(this.d.driver, table, rs.map((r) => String(r._id)));
+    const came = movedTimes(this.d.driver, table, rs.filter((r) => r._legacy != null).map((r) => String(r._id)));
     for (const r of rs) {
       const doc = decodeRow(layout, r);
       const time = came.get(doc._id);
@@ -790,8 +790,8 @@ export class Importer {
     // (Of two with one id the last one counts.)
     const docs = [...new Map(given.map((d) => [d._id, d])).values()].sort((a, b) => a._creationTime - b._creationTime || (a._id < b._id ? -1 : 1));
     const ids = docs.map((d) => d._id);
-    const had = this.found(table, storage, ids, `"_rowid", "_creationTime"`);
-    const came = had.size ? movedTimes(this.d.driver, table, ids) : new Map<string, number>();
+    const had = this.found(table, storage, ids, `"_rowid", "_creationTime", "_legacy"`);
+    const came = movedTimes(this.d.driver, table, [...had].filter(([, r]) => r._legacy != null).map(([id]) => id));
     const at = new Map<string, number>();
     const old: number[] = [];
     const fresh = docs.filter((d) => {

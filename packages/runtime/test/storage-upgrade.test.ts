@@ -1,12 +1,13 @@
 // The upgrade of tables that exist to key format 4 (docs/design/key-format-4.md §6) in a real shard: `POST storage/upgrade` and the alarm. That a
 // table reads the same on the way is in packages/server (`key-format-4.test.ts`, `upgrade.test.ts`); here is what only DO SQLite and the runtime say.
-import { runInDurableObject, SELF } from "cloudflare:test";
-import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
-import { afterEach, expect, it } from "vitest";
+import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { createEngine, defineSchema, defineShard, defineTable, makeConvexId, mutationGeneric, queryGeneric, seededRandom, v } from "@freecorps/ember-server";
+import { encodeJson } from "@freecorps/ember-values";
+import { afterEach, expect, it, vi } from "vitest";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { StorageUpgradeAnswer } from "../src/admin-api.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
-import { alarmUntil, api, connect, hello, is, shardStub } from "./helpers.ts";
+import { alarmUntil, api, connect, hello, is, shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 afterEach(() => setEmberConfig(config));
@@ -47,6 +48,54 @@ it("a table with a live subscription is upgraded by the alarm, and nothing is se
   await send(shard, "after");
   await c.waitFor((m) => c.frames.indexOf(m) >= frames && JSON.stringify(m).includes("after"));
   c.close();
+});
+
+it("a classic table with documents of one time: they move, so whoever read them starts over, and a table without such documents sends nothing", async () => {
+  const [T, rnd] = [1_700_000_000_000, seededRandom(1032)];
+  for (const step of [0, 1]) {
+    const shard = `up:${crypto.randomUUID()}`;
+    setEmberConfig({ ...config, compactFormat: 3 });
+    const docs = Array.from({ length: 12 }, (_, i) => ({ _id: makeConvexId(10001, rnd), _creationTime: T + i * step, channel: "c", body: `m${i}` }));
+    for (const [path, body] of [["begin", { foreignIds: { convex: { 10001: "messages" } }, tables: ["messages"] }], ["batch", { table: "messages", docs }], ["finish", {}]] as const) {
+      const r = await SELF.fetch(`http://ember/api/_ember/import/${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-secret" }, body: encodeJson({ shard, ...body }) });
+      expect(r.status).toBe(200);
+    }
+    setEmberConfig(config);
+    await runInDurableObject(shardStub(shard), (i) => void ((i as unknown as { engine: { compactFormat: unknown } }).engine.compactFormat = undefined));
+    await alarmUntil(shardStub(shard), () => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT 1 FROM _ember_indexes").toArray().length === 0));
+    const c = await connect(shard);
+    const was = await hello(c);
+    let closed: number | undefined;
+    c.ws.addEventListener("close", (e) => void (closed = e.code));
+    c.send({ t: "sub", qid: "l", fn: "messages:list", args: { channel: "c" } });
+    const before = await c.waitFor<any>(is("snap", (m) => m.qid === "l"));
+    expect((await admin({ shard, action: "start", tables: ["messages"] })).body.value).toMatchObject({ working: true, tables: [{ format: "classic", state: "queued" }] });
+    await alarmUntil(shardStub(shard), async () => !(await admin({ shard, action: "plan", tables: ["messages"] })).body.value.working);
+    expect((await admin({ shard, action: "plan", tables: ["messages"] })).body.value).toMatchObject({ tables: [{ format: 4, state: "current" }] });
+    if (!step) await vi.waitFor(() => expect(closed).toBe(1012), SOON);
+    const d = await connect(shard);
+    const now = await hello(d);
+    expect(now.epoch === was.epoch).toBe(!!step);
+    // As a client that comes back does: with the version that it has, of the epoch that it knew.
+    d.send({ t: "sub", qid: "l", fn: "messages:list", args: { channel: "c" }, resume: { version: before.v ?? before.version, epoch: was.epoch, ...(before.ik ? { ik: before.ik } : {}) } });
+    const got = await d.waitFor<any>((m) => (m as { qid?: string }).qid === "l");
+    const rows = (await api("query", { fn: "messages:list", args: { channel: "c" }, shard })).body.value as Array<{ _creationTime: number }>;
+    expect([rows.length, new Set(rows.map((x) => x._creationTime)).size]).toEqual([12, 12]);
+    if (!step) expect([got.t, got.value]).toEqual(["snap", rows]);
+    else expect([closed, before.value]).toEqual([undefined, rows]);
+    // A write reaches the one that is there, with a list that is the shard's.
+    const live = step ? c : d;
+    const n = live.frames.length;
+    await send(shard, "after");
+    await live.waitFor((m) => live.frames.indexOf(m) >= n && JSON.stringify(m).includes("after"));
+    c.close();
+    d.close();
+    // And it is stored: a restarted object does not take up a version of before.
+    await evictDurableObject(shardStub(shard));
+    const later = await connect(shard);
+    expect((await hello(later)).epoch).toBe(now.epoch);
+    later.close();
+  }
 });
 
 it("the endpoint refuses what it cannot read, and stops an upgrade", async () => {
