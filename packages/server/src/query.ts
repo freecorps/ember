@@ -27,7 +27,7 @@ import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeValues, type Layout } from "./layout.ts";
-import { boundWithout, indexObject, keyColumn, leftOut, type OwnKey } from "./storage.ts";
+import { boundWithout, indexObject, keyColumn, leftOut, FAR, type OwnKey, type Unit } from "./storage.ts";
 import { checkPage, invalidCursor, pageBudget, Places, type PageBudget } from "./page.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import type { TableInfo, TableManifest } from "./schema.ts";
@@ -147,6 +147,8 @@ export interface TableRuntime {
   own?: OwnKey | undefined;
   /** `TableStorage.alt`: how the SQLite indexes of its keys are named. */
   alt?: boolean | undefined;
+  /** `TableStorage.perMs`: what its `_rowid` counts. */
+  perMs?: Unit["perMs"];
 }
 
 /** A row read through an index: its encoded key and the decoded document. */
@@ -636,7 +638,7 @@ export function sqlScan(
   }
   if (t.v3 && index === "by_creation_time") return creationScan(exec, t, lo, hi, asc, limit, dataOnly, filter, raw);
   if (t.v4) return tieScan(exec, t, index, lo, hi, asc, limit, dataOnly, filter, raw, own?.key ?? NOTHING);
-  const range = t.compact && index === "by_creation_time" ? [rowidBound(lo, false), rowidBound(hi, true), lo, hi, limit] : [lo, hi, limit];
+  const range = t.compact && index === "by_creation_time" ? [rowidBound(t, lo, false), rowidBound(t, hi, true), lo, hi, limit] : [lo, hi, limit];
   return rangeScan(exec, t, index, range, asc, dataOnly, filter, raw);
 }
 
@@ -732,7 +734,7 @@ function tieScan(
     const from = tieBound(a, fields);
     const to = tieBound(b, fields);
     const want = limit - out.length + ((asc ? from : to).tail ? more : 0);
-    const range = [from.at, ...(from.tail ? [rowidBound(from.tail, false)] : []), to.at, ...(to.tail ? [rowidBound(to.tail, true)] : []), want];
+    const range = [from.at, ...(from.tail ? [rowidBound(t, from.tail, false)] : []), to.at, ...(to.tail ? [rowidBound(t, to.tail, true)] : []), want];
     const rows = rangeScan(exec, t, index, range, asc, dataOnly, filter, raw, ((from.tail ? 1 : 0) + (to.tail ? 2 : 0)) as Pairs, own);
     const [first, end] = asc ? [below, past] : [past, below];
     let i = 0;
@@ -884,16 +886,16 @@ function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean
 const MIN_ROWID = -Number.MAX_SAFE_INTEGER;
 const MAX_ROWID = Number.MAX_SAFE_INTEGER;
 const boundView = new DataView(new ArrayBuffer(8));
-/** From here on (2039) a double in ms is too coarse for its µs: a `_creationTime` made of a `_rowid` can round to the next one. */
-const FAR = 2 ** 41;
 
 /**
- * A `_rowid` (µs) bound that contains every row whose `by_creation_time` key is past `key` (`upper`: before it), and of the rows
+ * A `_rowid` bound that contains every row whose `by_creation_time` key is past `key` (`upper`: before it), and of the rows
  * beyond it at most the one in the same µs (`FAR` ms from 1970, the ones next to it too): the key filters exactly. A row's `_rowid` is its
  * `_creationTime` rounded to µs (an insert, an id of the caller, a conversion from classic storage), and rounding keeps the order. Keys are
  * `[_creationTime, _id]`; a bound that does not start with a full number is before (or after) every number.
+ *
+ * In a table that counts 1/4096 ms (`perMs`) each row's `_creationTime` is its `_rowid` exactly, so only a row at the bound's own time is beyond.
  */
-export function rowidBound(key: Uint8Array, upper: boolean): number {
+export function rowidBound(unit: Unit, key: Uint8Array, upper: boolean): number {
   const tag = key[0];
   // Empty or a lower type tag: before every number. A higher tag (or 0xFF): after every number.
   if (tag === undefined || tag < 0x04) return MIN_ROWID;
@@ -907,6 +909,8 @@ export function rowidBound(key: Uint8Array, upper: boolean): number {
   const ms = boundView.getFloat64(0);
   // (NaN is after every number, and a negative one before.)
   if (Number.isNaN(ms)) return negative ? MIN_ROWID : MAX_ROWID;
+  // (A product with a power of two is not rounded. `+ 0`: SQLite is given no -0.)
+  if (unit.perMs) return Math.min(MAX_ROWID, Math.max(MIN_ROWID, (upper ? Math.floor : Math.ceil)(ms * unit.perMs) + 0));
   // (SQLite, which rounded for the conversion, takes a half away from zero, and JS up.)
   const near = Math.abs(ms) < FAR ? 0 : 1;
   const us = Math.round(ms * 1000) + (upper ? near : -near - (ms < 0 ? 1 : 0));
@@ -1012,8 +1016,8 @@ function creationScan(
   const sql = creationSql(t, asc, dataOnly, cLo, cHi, filter);
   const ahead = filter ? filter.params : [];
   const n = t.layout.dataColumns.length;
-  let rLo = rowidBound(lo, false);
-  let rHi = rowidBound(hi, true);
+  let rLo = rowidBound(t, lo, false);
+  let rHi = rowidBound(t, hi, true);
   let want = limit + ((asc ? cLo : cHi).exact ? 0 : 1);
   // A row strictly between these numbers is in range without its key: only rows at a bound's own number are encoded
   // and compared (their keys are kept, the others computed on use).

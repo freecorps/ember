@@ -255,7 +255,7 @@ export class DueStore {
     }
     const max = now === null ? Number.MAX_VALUE : now - b.after;
     const group = column === undefined ? [] : [encodeKey(own ? b.where.slice(1) : b.where)];
-    return { where: `${group.length ? `${k} = ? AND ` : ""}t."_rowid" <= ? AND t."_creationTime" <= ?`, params: [...group, rowidBound(encodeKey([max]), true), max], order };
+    return { where: `${group.length ? `${k} = ? AND ` : ""}t."_rowid" <= ? AND t."_creationTime" <= ?`, params: [...group, rowidBound(this.storage(b.table), encodeKey([max]), true), max], order };
   }
 
   /** A row's whole key in the binding's index, up to the due field at least (null: not in the index, a sparse key). From `keyCols`. */

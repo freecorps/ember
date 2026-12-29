@@ -35,7 +35,7 @@ export function restageIndex(driver: SqlDriver, table: string, index: string, ki
 }
 
 /** The backfill goes over every row the table has now. */
-function stageIndex(driver: SqlDriver, table: string, index: string, kind: string): void {
+export function stageIndex(driver: SqlDriver, table: string, index: string, kind: string): void {
   const until = Number(driver.exec(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`).rows[0]!.m);
   driver.exec(
     `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = excluded."cursor", "until" = excluded."until"`,

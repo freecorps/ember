@@ -94,7 +94,7 @@ describe("import endpoints", () => {
     await post("begin", { shard, foreignIds, tables: ["messages"] });
     expect(await closed).toBe(1012);
     expect((await shardStub(shard).inspect()).epoch).not.toBe(before.epoch);
-    // The table was compact format 3: turned classic (its by_creation_time keys computed in batches), rows kept.
+    // The table was written again, for imported documents: rows kept.
     const list = await api("query", { fn: "messages:list", args: { channel: "c" }, shard });
     expect(list.body.value.map((m: { body: string }) => m.body)).toEqual(["before"]);
   });
@@ -209,7 +209,7 @@ describe("import endpoints", () => {
     expect(page.value).toEqual({ count: 2, sum: h.sum, next: null });
     // `ember export` reads the same shard back: meta (map, pinned tables, counts) and pages as stored.
     const described = (await (await admin(`meta?shard=${shard}`)).json()) as any;
-    expect(described.value).toMatchObject({ foreignIds, classicTables: ["photos"], files: 2 });
+    expect(described.value).toMatchObject({ foreignIds, classicTables: [], files: 2 });
     expect(described.value.tables).toEqual(expect.arrayContaining([{ name: "photos", rows: 1 }]));
     const exp = decodeJson(await (await admin(`export?shard=${shard}&table=photos`)).text()) as any;
     // `refs`: the files that the documents name, once each.

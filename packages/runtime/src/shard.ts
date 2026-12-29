@@ -8218,6 +8218,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.gidx.rewritten();
           this.due.resetStore();
         }
+        if (p.staged) this.setMeta("backfill", "1");
         if (p.done) this.deleteMeta(UPGRADE);
       });
     } catch (e) {
@@ -10567,13 +10568,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     const r = this.importOp(shard, true, () => {
       this.blobsUnknown(o);
-      const out = this.engine.importer.begin(o);
+      const { converted, staged } = this.engine.importer.begin(o);
       this.upgradeLeft();
-      return out;
-    }, () => this.getMeta(UPGRADE) !== null);
+      if (staged) this.setMeta("backfill", "1");
+      return { converted };
+    }, () => this.getMeta(UPGRADE) !== null || this.getMeta("backfill") !== null);
     if (r.ok) this.holdForImport();
     if (r.ok && !this.refused) this.gidx.rewritten();
-    // The tables are in classic storage from here on.
+    // The tables are stored in another way from here on.
     this.due.resetStore();
     if (this.due.needsArm) this.armAlarm();
     return r;

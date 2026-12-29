@@ -227,7 +227,7 @@ describe("an upgrade", () => {
     expect([leftovers(d), now.engine.upgrade.plan()[0]!.state]).toEqual([[], "ready"]);
   });
 
-  test("an import takes the table back to classic storage, and ends it", () => {
+  test("an import makes the table one for its documents, and ends it", () => {
     for (const phase of ["copy", "verify", "clean"]) {
       const d = createNodeSqliteDriver();
       fill(open(d, sharded(), { compactFormat: 3 }));
@@ -239,7 +239,7 @@ describe("an upgrade", () => {
       const before = now.all();
       expect(before.rows).toHaveLength(9);
       now.upgrade();
-      expect([now.all(), leftovers(d), now.engine.upgrade.plan()[0]!.state], phase).toEqual([before, [], "skipped"]);
+      expect([now.all(), leftovers(d), now.engine.upgrade.plan()[0]!.state], phase).toEqual([before, [], "current"]);
     }
   });
 
@@ -313,7 +313,7 @@ describe("what an upgrade does not do", () => {
     expect([e.engine.upgrade.plan()[0], leftovers(d)]).toEqual([expect.objectContaining({ state: "failed", format: 3, note: expect.stringContaining("the shard grew") }), []]);
   });
 
-  test("it does not begin without room, for a table of classic storage, or where the app asks for an older format", () => {
+  test("it does not begin without room, for a copy in classic storage, or where the app asks for an older format", () => {
     const d = createNodeSqliteDriver();
     fill(open(d, sharded(), { compactFormat: 3 }));
     const old = open(d, sharded(), { compactFormat: 3 });
@@ -323,7 +323,7 @@ describe("what an upgrade does not do", () => {
     e.engine.upgrade.queue();
     e.engine.upgrade.step({ room: () => 100 });
     expect([e.engine.upgrade.plan()[0]!.note, leftovers(d)]).toEqual([expect.stringMatching(/^the copy needs about 0\.\d MB and the shard has 0\.0 MB left/), []]);
-    const c = open(createNodeSqliteDriver(), sharded(), { tableStorage: "classic" });
+    const c = open(createNodeSqliteDriver(), notes().replicated(), { tableStorage: "classic" });
     expect([c.engine.upgrade.queue(), c.engine.upgrade.plan()]).toEqual([[], [expect.objectContaining({ state: "skipped", format: "classic" })]]);
   });
 

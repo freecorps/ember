@@ -1,5 +1,6 @@
 // Raw import (PLAN §22 L4, contracts.md "Importing from Convex"): documents written as they came, ids and
-// `_creationTime` included, into tables pinned to classic storage. Admin only (the runtime's import endpoint); it
+// `_creationTime` included, into compact tables that count Convex's step of time (fine.ts, docs/design/compact-import.md), or into
+// classic ones where a table cannot be that. Admin only (the runtime's import endpoint); it
 // bypasses the per-transaction limits, triggers (L2) and rate limits, but validates every document against the
 // schema. Derived state is rebuilt by `finish()`: aggregates and external indexes are re-staged (the alarm's backfill
 // fills them), `_files` refcounts are recounted from the documents. Search (FTS5) follows each write through its
@@ -21,7 +22,9 @@ import { parseId } from "./ids.ts";
 import { finished, importCounting, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, tableLayout, type Layout } from "./layout.ts";
-import { classicTables, toClassic } from "./migrate.ts";
+import { countMoved, forgetMoved, movedTimes, placesFor, rememberMoved, toFine, type TakenRuns } from "./fine.ts";
+import { classicTables, toClassic, unpinClassic } from "./migrate.ts";
+import { IMPORT_TIME_END, readStorage, rowidOfId, selectByIds, timeOf, timeSql, type TableStorage } from "./storage.ts";
 import { countable, jsonChunks, RECOUNT_MAX_ROWS, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
 import { misplaced } from "./shard-key.ts";
@@ -52,7 +55,8 @@ const LET_GO = wasDeleted(`${q(FILES_TABLE)}."id"`);
 /** `here`: those of `deleted` that the shard has all the same, and keeps. Only for a call that has `deleted`; an older runtime does not say it. */
 export type ImportFilesResult = { written: number; here?: string[] };
 /** `missingFiles`: files that documents of the shard name and that it does not have. Absent when there is none, when nothing was counted, and from an older runtime. */
-export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles };
+/** `moved`: imported documents of the shard whose `_creationTime` another one had, so that they are a step of 0.24 µs or a few behind it. Absent: none, or an older runtime. */
+export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles; moved?: number };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
 /** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
 export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[]; /** Files that these documents name and that the app deleted (`DeleteInUse`): in no `refs`. */ deleted?: string[] };
@@ -78,8 +82,12 @@ export interface ImporterDeps {
   /** Of an id inside a document that `tableOfId` does not know: whether it may name a table that this shard has not heard of. */
   acceptId: (id: string) => boolean;
   ensureMigrated: () => void;
+  /** Whether new tables of this shard may be of key format 4, as those for imported documents are. */
+  fine: () => boolean;
   /** Re-reads storage, staged windows and the foreign map after a call changed them. */
   refresh: () => void;
+  /** The import wrote rows of this table. */
+  wrote: (table: string) => void;
 }
 
 // ------------------------------------------------------------------------------------------------ hashing
@@ -156,6 +164,7 @@ export function checkImportDoc(
       : `_id ${id} is not an Ember id nor a foreign id of an imported table (missing from the table-number map?)`;
   }
   if (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0) return "_creationTime must be a finite number of ms";
+  if (ct >= IMPORT_TIME_END) return `_creationTime ${ct} is after 2039-09-06, the last day that can be imported`;
   const ids: ValidateOptions = { tableOfId: o.tableOfId, ...(o.acceptId ? { acceptId: o.acceptId } : {}), blobs: "reference" };
   let fields = shape.fields;
   if (e2ee) {
@@ -205,6 +214,8 @@ const importPlan = (table: string, shape: ObjectShape, e: E2eeManifest): E2eeWri
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
 export class Importer {
+  private readonly runs: TakenRuns = new Map();
+
   constructor(private readonly d: ImporterDeps) {}
 
   private rows(sql: string, ...p: SqlValue[]): SqlRow[] {
@@ -260,9 +271,10 @@ export class Importer {
 
   /**
    * Prepares `tables` for documents with foreign ids: merges the table-number map (a number that names another table
-   * already → `ImportConflict`) and converts each table to classic storage, pinned there. Idempotent.
+   * already → `ImportConflict`) and makes each one a table for imported documents (`toFine`), or a classic one, pinned there, where it cannot
+   * be that. Idempotent. `converted`: the tables that it wrote again; `staged`: indexes are left to fill.
    */
-  begin(o: { foreignIds?: ForeignIds; tables: string[] }): { converted: string[] } {
+  begin(o: { foreignIds?: ForeignIds; tables: string[] }): { converted: string[]; staged?: true } {
     this.d.ensureMigrated();
     for (const t of o.tables) this.writtenHere(t);
     const converted = this.d.driver.transaction(() => {
@@ -272,10 +284,34 @@ export class Importer {
         for (const name of Object.values(merged.convex ?? {})) this.appTable(name);
         this.setMeta(FOREIGN_IDS_META, JSON.stringify(merged));
       }
-      return o.tables.filter((t) => toClassic(this.d.driver, t, this.d.manifest.tables[t]!, this.d.kinds));
+      return o.tables.filter((t) => this.prepare(t));
     });
+    this.runs.clear();
     this.d.refresh();
-    return { converted };
+    const staged = converted.length > 0 && this.rows(`SELECT 1 AS x FROM "_ember_indexes" LIMIT 1`).length > 0;
+    return { converted, ...(staged ? { staged } : {}) };
+  }
+
+  /** Whether it wrote the table again. */
+  private prepare(table: string): boolean {
+    const t = this.d.manifest.tables[table]!;
+    // (Copies have the ids and times of their source, in classic storage everywhere.)
+    if (!t.replicated) {
+      if (this.storage(table).perMs) return unpinClassic(this.d.driver, table), false;
+      if (this.d.fine() && !("why" in toFine(this.d.driver, table, t, this.d.kinds, this.d.shardName()))) return true;
+    }
+    return toClassic(this.d.driver, table, t, this.d.kinds);
+  }
+
+  private storage(table: string): TableStorage {
+    return readStorage((sql, ...p) => this.rows(sql, ...p), table);
+  }
+
+  /** The storage of a table that `begin` prepared, by its unit or its pin. */
+  private begun(table: string): TableStorage {
+    const storage = this.storage(table);
+    if (!storage.perMs && !classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
+    return storage;
   }
 
   /**
@@ -287,9 +323,9 @@ export class Importer {
   documents(table: string, docs: unknown[], o: { strict?: boolean; onChanges?: ImportChanges } = {}): ImportBatchResult {
     this.d.ensureMigrated();
     const t = this.writtenHere(table);
-    if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
+    const storage = this.begun(table);
     const layout = tableLayout(table, t);
-    const keys = storedKeys(t, CLASSIC_STORAGE);
+    const keys = storedKeys(t, storage);
     const invalid: ImportInvalid[] = [];
     const good: Doc[] = [];
     const checks = { tableOfId: this.d.tableOfId, acceptId: this.d.acceptId, documentSize: this.d.documentSize, shard: this.d.shardName() };
@@ -306,13 +342,17 @@ export class Importer {
     if (good.length) {
       this.d.driver.transaction(() => {
         const ids = o.onChanges ? [...new Set(good.map((d) => d._id as string))] : [];
-        const before = o.onChanges ? this.docsById(table, layout, ids) : null;
-        this.upsert(table, layout, keys, good);
+        const before = o.onChanges ? this.docsById(table, layout, storage, ids) : null;
+        if (storage.perMs) this.place(table, layout, storage, keys, good);
+        else {
+          this.upsert(table, layout, keys, good);
+          forgetMoved(this.d.driver, table, good.map((d) => d._id));
+        }
         if (shapeHasFiles(t.document)) this.keepFiles(new Set(good.flatMap((d) => collectFiles(layout.document, d))));
         this.keepBodies(layout.document, good);
         this.touch(table, shapeHasRefs(t.document));
         if (o.onChanges && before) {
-          const after = this.docsById(table, layout, ids);
+          const after = this.docsById(table, layout, storage, ids);
           const changes: RowChange[] = [];
           for (const id of ids) {
             const b = before.get(id) ?? null;
@@ -364,20 +404,24 @@ export class Importer {
   delete(table: string, ids: string[], o: { onChanges?: ImportChanges } = {}): { deleted: number } {
     this.d.ensureMigrated();
     const t = this.writtenHere(table);
-    if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
+    const storage = this.begun(table);
     const list = ids.filter((x) => typeof x === "string");
     if (!list.length) return { deleted: 0 };
     return this.d.driver.transaction(() => {
       let deleted = 0;
-      const before = o.onChanges ? this.docsById(table, tableLayout(table, t), list) : null;
+      const before = o.onChanges ? this.docsById(table, tableLayout(table, t), storage, list) : null;
       const changes: RowChange[] = [];
-      for (const chunk of jsonChunks(list.map((x) => JSON.stringify(x)))) {
-        const r = this.rows(`DELETE FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?)) RETURNING "_id"`, chunk);
+      // (In compact storage only the ids of Ember are an index of the whole table.)
+      const [by, those] = storage.compact ? ["_rowid", [...this.found(table, storage, list).values()].map((r) => String(r._rowid))] : ["_id", list.map((x) => JSON.stringify(x))];
+      for (const chunk of jsonChunks(those)) {
+        const r = this.rows(`DELETE FROM ${q(table)} WHERE ${q(by)} IN (SELECT value FROM json_each(?)) RETURNING "_id"`, chunk);
         deleted += r.length;
         if (before) for (const x of r) changes.push({ table, id: String(x._id), before: before.get(String(x._id)) ?? null, after: null });
         // External indexes (Vectorize, AI Search) drop a document their delivery no longer finds.
         for (const spec of t.indexes) if (isExternalKind(this.d.kinds.get(spec.kind))) for (const x of r) outboxEnqueue((s, ...p) => this.d.driver.exec(s, ...p), table, spec.name, String(x._id));
       }
+      forgetMoved(this.d.driver, table, list);
+      this.runs.delete(table);
       this.touch(table, shapeHasRefs(t.document));
       if (o.onChanges && changes.length) o.onChanges(changes);
       return { deleted };
@@ -553,7 +597,8 @@ export class Importer {
       const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, { ...this.gone(open), missing: (f) => (missingFiles = f) }) : null;
       // The next call counts again, and says it again if nothing came.
       finished(exec, missingFiles !== undefined);
-      return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}) };
+      const moved = touched.size ? countMoved(this.d.driver) : 0;
+      return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}), ...(moved ? { moved } : {}) };
     });
     this.d.refresh();
     return out;
@@ -606,7 +651,20 @@ export class Importer {
     return open !== null && open.since === open.last;
   }
 
-  /** One page (by `_rowid`) of the order-independent hash of `table`'s documents; `_storage`: the `_files` rows. */
+  /**
+   * One page of the rows of a table by `_rowid`, after `after`. The first page (0) has the row at 0 too, of time 0 in compact storage, and
+   * then more than that one: `next` is never 0.
+   */
+  private pageOf(table: string, after: number, limit: number): { rs: SqlRow[]; next: number | null } {
+    const n = after === 0 ? Math.max(2, limit) : limit;
+    const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" ${after === 0 ? ">=" : ">"} ? ORDER BY "_rowid" LIMIT ?`, after, n);
+    return { rs, next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
+  }
+
+  /**
+   * One page (by `_rowid`) of the order-independent hash of `table`'s documents, with the times that they came with (`movedTimes`);
+   * `_storage`: the `_files` rows.
+   */
   hash(table: string, after: number, limit = 1000): ImportHashPage {
     this.d.ensureMigrated();
     const h = new DocSetHash();
@@ -619,9 +677,14 @@ export class Importer {
     }
     const t = this.appTable(table);
     const layout = tableLayout(table, t);
-    const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ?`, after, n);
-    for (const r of rs) h.add(decodeRow(layout, r));
-    return { count: h.count, sum: h.sum, next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
+    const { rs, next } = this.pageOf(table, after, n);
+    const came = movedTimes(this.d.driver, table, rs.map((r) => String(r._id)));
+    for (const r of rs) {
+      const doc = decodeRow(layout, r);
+      const time = came.get(doc._id);
+      h.add(time === undefined ? doc : { ...doc, _creationTime: time });
+    }
+    return { count: h.count, sum: h.sum, next };
   }
 
   /** What `ember export` needs to know about the shard: the foreign-id map, pinned tables, row counts. */
@@ -680,12 +743,12 @@ export class Importer {
     }
     const t = this.appTable(table);
     const layout = tableLayout(table, t);
-    const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ?`, after, n);
+    const { rs, next } = this.pageOf(table, after, n);
     const docs = rs.map((r) => decodeRow(layout, r));
     const refs = [...new Set(docs.flatMap(refsOf(layout.document)))];
     const { deleted } = this.deletedOf(refs);
     const gone = new Set(deleted);
-    return { docs, refs: refs.filter((id) => !gone.has(id)), ...(deleted ? { deleted } : {}), next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
+    return { docs, refs: refs.filter((id) => !gone.has(id)), ...(deleted ? { deleted } : {}), next };
   }
 
   // ---------------------------------------------------------------------------------------------- internals
@@ -697,16 +760,14 @@ export class Importer {
     return deleted.length ? { deleted } : {};
   }
 
+  /** The rows of these documents, by id. `columns` besides `_id`. */
+  private found(table: string, storage: TableStorage, ids: readonly string[], columns = `"_rowid"`): Map<string, SqlRow> {
+    return selectByIds((sql, ...p) => this.rows(sql, ...p), table, storage, ids, columns === "*" ? columns : `"_id", ${columns}`);
+  }
+
   /** The documents of `table` with these ids, as stored (`decodeRow`, as a snapshot reads them). */
-  private docsById(table: string, layout: Layout, ids: string[]): Map<string, Doc> {
-    const out = new Map<string, Doc>();
-    for (const chunk of jsonChunks(ids.map((x) => JSON.stringify(x)))) {
-      for (const r of this.rows(`SELECT * FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?))`, chunk)) {
-        const doc = decodeRow(layout, r) as Doc;
-        out.set(String(doc._id), doc);
-      }
-    }
-    return out;
+  private docsById(table: string, layout: Layout, storage: TableStorage, ids: string[]): Map<string, Doc> {
+    return new Map([...this.found(table, storage, ids, "*")].map(([id, r]) => [id, decodeRow(layout, r) as Doc]));
   }
 
   /** The tables written since the last `finish`. */
@@ -721,29 +782,68 @@ export class Importer {
     if (refs) importWrote(exec, Date.now());
   }
 
-  /** Bulk upsert through `json_each(?)` (one bound JSON array per statement), exact for floats (checked back). */
-  private upsert(table: string, layout: Layout, keys: readonly StoredKey[], docs: Doc[]): void {
-    const cols = ["_id", "_creationTime", ...layout.columns.map((c) => c.field), "_json", ...keys.map((k) => k.column)];
+  /**
+   * Upserts documents into a table for imported ones (fine.ts), sorted by time. One that is there with the time it came with keeps its row,
+   * so a batch that is sent again writes the same rows; with another time it is deleted, and written at its new place.
+   */
+  private place(table: string, layout: Layout, storage: TableStorage, keys: readonly StoredKey[], given: Doc[]): void {
+    // (Of two with one id the last one counts.)
+    const docs = [...new Map(given.map((d) => [d._id, d])).values()].sort((a, b) => a._creationTime - b._creationTime || (a._id < b._id ? -1 : 1));
+    const ids = docs.map((d) => d._id);
+    const had = this.found(table, storage, ids, `"_rowid", "_creationTime"`);
+    const came = had.size ? movedTimes(this.d.driver, table, ids) : new Map<string, number>();
+    const at = new Map<string, number>();
+    const old: number[] = [];
+    const fresh = docs.filter((d) => {
+      const row = had.get(d._id);
+      if (!row) return true;
+      if ((came.get(d._id) ?? Number(row._creationTime)) === d._creationTime) return at.set(d._id, Number(row._rowid)), false;
+      return old.push(Number(row._rowid)) > 0;
+    });
+    for (const chunk of jsonChunks(old.map(String))) this.d.driver.exec(`DELETE FROM ${q(table)} WHERE "_rowid" IN (SELECT value FROM json_each(?))`, chunk);
+    // (Places are free again.)
+    if (old.length) this.runs.delete(table);
+    if (fresh.length) {
+      this.d.driver.ifRolledBack?.(() => this.runs.clear());
+      for (const [id, rowid] of placesFor(this.d.driver, table, storage, fresh, this.runs)) at.set(id, rowid);
+      // (An entry may be left of a document that the app deleted.)
+      forgetMoved(this.d.driver, table, fresh.map((d) => d._id));
+      rememberMoved(this.d.driver, table, new Map(fresh.filter((d) => timeOf(storage, at.get(d._id)!) !== d._creationTime).map((d) => [d._id, d._creationTime])));
+    }
+    this.upsert(table, layout, keys, docs, { storage, at });
+    this.d.wrote(table);
+  }
+
+  /** Bulk upsert through `json_each(?)` (one bound JSON array per statement), exact for floats (checked back). `to`: where each document goes in compact storage. */
+  private upsert(table: string, layout: Layout, keys: readonly StoredKey[], docs: Doc[], to?: { storage: TableStorage; at: ReadonlyMap<string, number> }): void {
+    // The place and what follows from it, or the time (classic storage gives the row a place itself).
+    const first = to ? ["_rowid", "_id", "_legacy"] : ["_id", "_creationTime"];
+    const cols = [...first, ...layout.columns.map((c) => c.field), "_json", ...keys.map((k) => k.column)];
     const blob = new Set([...layout.columns.filter((c) => c.spec.sqlType === "BLOB").map((c) => c.field), ...keys.map((k) => k.column)]);
-    const real = ["_creationTime", ...layout.columns.filter((c) => c.spec.sqlType === "REAL").map((c) => c.field)];
+    const real = [...(to ? [] : ["_creationTime"]), ...layout.columns.filter((c) => c.spec.sqlType === "REAL").map((c) => c.field)];
     const encoded = docs.map((doc) => {
       const f = encodeFields(layout, doc);
-      const values: SqlValue[] = cols.map((c) => (c === "_id" ? doc._id : c === "_creationTime" ? doc._creationTime + 0 : c in f ? f[c]! : null));
+      const at = to?.at.get(doc._id);
+      const own: SqlValue[] = to ? [at!, doc._id, rowidOfId(to.storage, doc._id) === at ? null : 1] : [doc._id, doc._creationTime + 0];
+      const values: SqlValue[] = cols.map((c, i) => (i < own.length ? own[i]! : c in f ? f[c]! : null));
       // `k.fields` carries the tiebreakers (always present): sparse means "a declared field is absent", as in the engine.
       keys.forEach((k, i) => (values[cols.length - keys.length + i] = storedKeyOf(k, doc)));
       // Non-finite numbers and -0 never reach a column (they escape to `_json`), so every value has a JSON form.
       return { values, json: JSON.stringify(values.map((x) => (x instanceof Uint8Array ? hex(x) : x))) };
     });
-    const select = cols.map((c, i) => (blob.has(c) ? `unhex(json_extract(value, '$[${i}]'))` : `json_extract(value, '$[${i}]')`)).join(", ");
-    const set = cols.filter((c) => c !== "_id").map((c) => `${q(c)} = excluded.${q(c)}`).join(", ");
-    const bulk = `INSERT INTO ${q(table)} (${cols.map(q).join(", ")}) SELECT ${select} FROM json_each(?) WHERE true ON CONFLICT ("_id") DO UPDATE SET ${set}`;
+    const select = cols.map((c, i) => (blob.has(c) ? `unhex(json_extract(value, '$[${i}]'))` : `json_extract(value, '$[${i}]')`));
+    const set = cols.filter((c) => !first.includes(c) || c === "_creationTime").map((c) => `${q(c)} = excluded.${q(c)}`).join(", ");
+    // (The time by the place, a whole number: SQLite need not read a float from text.)
+    if (to) cols.push("_creationTime"), select.push(timeSql(to.storage, `json_extract(value, '$[0]')`));
+    const bulk = `INSERT INTO ${q(table)} (${cols.map(q).join(", ")}) SELECT ${select.join(", ")} FROM json_each(?) WHERE true ON CONFLICT (${q(first[0]!)}) DO UPDATE SET ${set}`;
     for (const chunk of jsonChunks(encoded.map((e) => e.json))) this.d.driver.exec(bulk, chunk);
+    if (!real.length) return;
     // Floats: SQLite parses the JSON text itself; a value that did not round-trip bit for bit is rewritten bound.
-    const byId = new Map(encoded.map((e) => [e.values[0] as string, e.values]));
-    for (const chunk of jsonChunks([...byId.keys()].map((x) => JSON.stringify(x)))) {
-      const got = this.rows(`SELECT "_rowid", "_id", ${real.map(q).join(", ")} FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?))`, chunk);
+    const byKey = new Map(encoded.map((e) => [e.values[0], e.values]));
+    for (const chunk of jsonChunks([...byKey.keys()].map((x) => JSON.stringify(x)))) {
+      const got = this.rows(`SELECT "_rowid", "_id", ${real.map(q).join(", ")} FROM ${q(table)} WHERE ${q(first[0]!)} IN (SELECT value FROM json_each(?))`, chunk);
       for (const g of got) {
-        const values = byId.get(String(g._id))!;
+        const values = byKey.get(to ? Number(g._rowid) : String(g._id))!;
         const fix: Array<[string, SqlValue]> = [];
         for (const c of real) {
           const want = values[cols.indexOf(c)]!;

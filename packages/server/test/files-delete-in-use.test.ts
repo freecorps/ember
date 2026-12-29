@@ -320,10 +320,11 @@ describe("the rule changes, or the release", () => {
       now.engine.importer.finish();
       expect([now.row(id), now.collect(T0 + 2 * DAY)], rule).toEqual([LIVE, []]);
     }
-    // Deleted once more, it is dead once more.
-    t.run("files:del", { id });
-    expect([t.row(id), t.read("files:see", { id }), t.recount(), t.engine.importer.page("posts", 0, 100).deleted]).toEqual([GONE, [false, null], {}, [id]]);
-    t.run("posts:remove", { id: post });
+    // Deleted once more, it is dead once more. (By an engine of its own: the import above wrote the table again.)
+    const last = setup("allow", t.driver);
+    last.run("files:del", { id });
+    expect([last.row(id), last.read("files:see", { id }), last.recount(), last.engine.importer.page("posts", 0, 100).deleted]).toEqual([GONE, [false, null], {}, [id]]);
+    last.run("posts:remove", { id: post });
   });
 
   test("a file of the record that the collector took by itself, as nobody named it, is gone from the first step of its turn", () => {

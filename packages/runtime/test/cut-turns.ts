@@ -273,10 +273,22 @@ export const inBuckets = (i: Inst, api: Record<string, () => Promise<unknown>>):
 
 /** Asks for the upgrade of the shard's tables (docs/design/key-format-4.md §6). */
 const upgradeOf = async (i: Inst, shard: string, tables: string[] | null = null) => {
-  // As under a version that no longer asks for an older format.
-  (i as unknown as { engine: { compactFormat: unknown } }).engine.compactFormat = undefined;
+  notOlder(i);
   expect(await (i as unknown as Shard).storageUpgrade(shard, { action: "start", tables })).toMatchObject({ ok: true, value: { working: true } });
 };
+
+/** As under a version that no longer asks for an older format. */
+const notOlder = (i: Inst) => void ((i as unknown as { engine: { compactFormat: unknown } }).engine.compactFormat = undefined);
+/** Three documents of Convex with one `_creationTime` (docs/design/compact-import.md §4). */
+const tiedDocs = () => [1, 2, 3].map((n) => ({ _id: makeConvexId(1, seededRandom(n)), _creationTime: 1_700_000_000_000, body: "text", room: "a", n }));
+/** `docs` in classic storage with those, as an import of before #216 left it. */
+const classicDocs = async (i: Inst, shard: string) => {
+  expect(await i.importBegin(shard, { foreignIds: { convex: { 1: "docs" } }, tables: ["docs"], blobs: true })).toMatchObject({ ok: true });
+  expect(await i.importBatch(shard, { table: "docs", docs: tiedDocs(), deletes: [] })).toMatchObject({ ok: true, value: { written: 3 } });
+  expect(await i.importFinish(shard)).toMatchObject({ ok: true });
+};
+/** Of three documents of one time, two are elsewhere: exactly then their times are remembered. */
+const movedWhole = (d: string) => (rowsOf(d, "_import_moved").length === 2) === (new Set(rowsOf(d, "docs").map((r) => JSON.stringify(r.filter((x) => typeof x === "number" && Math.floor(x) === 1_700_000_000_000)))).size > 1);
 
 /** A turn, and what is there before it. */
 export interface Turn {
@@ -524,6 +536,28 @@ export const turns: Record<string, Turn> = {
     // The documents, the deletes and the epoch.
     pair: (d, before) => (JSON.stringify(rowsOf(d, "docs")) === JSON.stringify(rowsOf(before, "docs"))) === (metaOf(d, "epoch") === metaOf(before, "epoch")) && (rowsOf(d, "docs").length === 0 || JSON.stringify(rowsOf(d, "docs")) === JSON.stringify(rowsOf(before, "docs")) || rowsOf(d, "docs").length === 1),
   },
+  "an import's begin, of a table with documents": {
+    setup: async (i, s, shard) => {
+      for (const n of [1, 2]) await mutate(i, shard, "t:add", { room: "a", n });
+      await attachedTo(i, shard, await twoFiles(i, s, shard));
+    },
+    run: (i, _s, shard) => i.importBegin(shard, { foreignIds: { convex: { 1: "docs" } }, tables: ["docs", "pages"], blobs: true }),
+    keeps: true,
+  },
+  "an import's begin, of a classic table with documents of one time": {
+    from: { ...v1, compactFormat: 3 },
+    setup: (i, _s, shard) => classicDocs(i, shard),
+    run: (i, _s, shard) => (notOlder(i), i.importBegin(shard, { tables: ["docs"], blobs: true })),
+    // The times that documents moved from are there with the new table.
+    pair: movedWhole,
+  },
+  "an import's batch with documents of one time": {
+    setup: async (i, _s, shard) => {
+      expect(await i.importBegin(shard, { foreignIds: { convex: { 1: "docs" } }, tables: ["docs"], blobs: true })).toMatchObject({ ok: true });
+    },
+    run: (i, _s, shard) => i.importBatch(shard, { table: "docs", docs: tiedDocs(), deletes: [] }),
+    pair: (d) => rowsOf(d, "docs").length === 3 && movedWhole(d) || rowsOf(d, "docs").length + rowsOf(d, "_import_moved").length === 0,
+  },
   "an import's bodies": {
     setup: async (i, s, shard) => {
       for (const id of await twoBodies(i, shard)) await mutate(i, shard, "t:remove", { id });
@@ -723,6 +757,17 @@ export const turns: Record<string, Turn> = {
       expect((await i.status(shard)).staged).not.toEqual([]);
     },
     run: (i) => i.alarm(),
+  },
+  "the storage upgrade of a small classic table": {
+    from: { ...v1, compactFormat: 3 },
+    setup: async (i, s, shard) => {
+      await classicDocs(i, shard);
+      await bootAs(v1)(i, s, shard);
+      await filled(shard);
+      await upgradeOf(i, shard, ["docs"]);
+    },
+    run: (i) => i.alarm(),
+    pair: movedWhole,
   },
   "a storage upgrade that is asked for": {
     from: { ...v1, compactFormat: 3 },

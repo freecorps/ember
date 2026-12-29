@@ -9,7 +9,7 @@ import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
 import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
 import { stopUpgrade, upgradeTables } from "./upgrade-state.ts";
-import { storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
+import { rowidAt, rowidOf, rowidOfId, slotOf, storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew, timeOf } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BLOBS_KEPT, BlobStore, newBlobTx, noteBodies, shapeHasRefs, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
@@ -39,7 +39,7 @@ import { anyForeign, convexTableNumber, FOREIGN_IDS_META, FOREIGN_NUMBERS, forei
 import { argsKey, notEncodable } from "./answer.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
-import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
+import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { bodyAt, checkBodies, keptBodies } from "./e2ee-bodies.ts";
 import { Importer } from "./importer.ts";
@@ -877,8 +877,11 @@ class EngineImpl implements Engine {
   private staged = new Map<string, { cursor: number; until: number }>();
   private migrated = false;
   private lastCreationTime = 0;
-  /** Compact tables: the highest `_rowid` handed out per table (a lower bound for the next one). */
-  private readonly topRowid = new Map<string, number>();
+  /**
+   * Compact tables: the `_rowid` that the next generated one comes after, and the first one beyond it that is taken (`Infinity`: none is). An
+   * import may have written documents of a later time than now (`nextMicros`).
+   */
+  private readonly topRowid = new Map<string, { top: number; above: number }>();
   private readonly compact: boolean;
   private readonly compactFormat: CompactFormat | undefined;
   private readonly indexBuildBudget: IndexBuildBudget | undefined;
@@ -984,6 +987,8 @@ class EngineImpl implements Engine {
         this.refreshForeign();
         this.topRowid.clear();
       },
+      fine: () => this.compact && (this.compactFormat ?? 4) === 4 && storageConverted(storedStorageFormat(this.driver)),
+      wrote: (table) => this.topRowid.delete(table),
     });
   }
 
@@ -1152,6 +1157,7 @@ class EngineImpl implements Engine {
     t.v4 = storage.v4;
     t.own = storage.own;
     t.alt = storage.alt;
+    t.perMs = storage.perMs;
     t.keyIndexes = storedKeys(t.manifest, storage);
     t.keyIndexesOf = keyIndexesByField(t.keyIndexes);
   }
@@ -1189,7 +1195,7 @@ class EngineImpl implements Engine {
     },
     step: (o) => {
       this.ensureMigrated();
-      const p = upgradeStep(this.driver, this.manifest, { ...o, shard: this.shardName() });
+      const p = upgradeStep(this.driver, this.manifest, { ...o, shard: this.shardName(), kinds: this.kinds });
       // A copy that is made, or has the table's name, or is gone: `mirrored` and how the table is stored.
       if (p.switched || p.phase === "queued" || p.done) {
         this.refreshStorage();
@@ -2098,7 +2104,7 @@ class EngineImpl implements Engine {
      */
     const idFree = (t: ReturnType<EngineImpl["table"]>, id: string, micros: number): void => {
       if (read(id) !== null) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
-      if (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" = ?`, micros).length > 0) {
+      if (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" BETWEEN ? AND ? LIMIT 1`, ...slotOf(t.storage, micros)).length > 0) {
         throw new EmberError("DocumentExists", `insert(): another document of ${t.name} holds the µs of ${id} (compact storage keeps one per µs)`, { table: t.name, id, slot: true });
       }
     };
@@ -2182,17 +2188,14 @@ class EngineImpl implements Engine {
           if (options?.id !== undefined) {
             id = options.id;
             const micros = ownId(t, id, options);
-            const ct = micros / 1000;
+            const ct = t.storage.compact ? timeOf(t.storage, rowidAt(t.storage, micros)) : micros / 1000;
             doc = normalize(t, id, ct, fieldsOf(build ? build(id) : value));
             // The callback may have written: still free?
             if (build) idFree(t, id, micros);
             wroteDocument(tx.usage, size);
             if (t.storage.compact) {
-              rowid = micros;
-              // Only a cached top moves: with none, the next generated insert reads max("_rowid"), this row included
-              // (seeding the cache with this slot could hide a later row already stored).
-              const top = this.topRowid.get(table);
-              if (top !== undefined && rowid > top) this.topRowid.set(table, rowid);
+              rowid = rowidAt(t.storage, micros);
+              this.placed(table, rowid);
               values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
               insertRow(t, values, false);
             } else {
@@ -2200,13 +2203,12 @@ class EngineImpl implements Engine {
               rowid = insertRow(t, values, true)!;
             }
           } else if (t.storage.compact) {
-            // `_rowid` = `_creationTime` in µs, unique and increasing per table; the id carries it (ddl.ts).
-            let top = this.topRowid.get(table);
-            if (top === undefined) top = Number(tx.exec(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`)[0]!.m);
-            rowid = Math.max(Math.floor(now * 1000), Math.round(this.lastCreationTime * 1000) + 1, top + 1);
-            this.topRowid.set(table, rowid);
-            const ct = (this.lastCreationTime = rowid / 1000);
-            id = makeIdMicros(t.manifest.idPrefix, rowid, random);
+            // The id carries a µs, unique and increasing per table, and with it the `_rowid` (storage.ts).
+            const micros = this.nextMicros(t, now, tx.exec);
+            rowid = rowidAt(t.storage, micros);
+            const ct = timeOf(t.storage, rowid);
+            this.lastCreationTime = micros / 1000;
+            id = makeIdMicros(t.manifest.idPrefix, micros, random);
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
             wroteDocument(tx.usage, size);
             values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
@@ -2256,15 +2258,14 @@ class EngineImpl implements Engine {
                 if (t.storage.compact) {
                   // Replicated tables are classic (migrate.ts); a compact one (rows of its own from before) takes ids
                   // that carry their rowid only.
-                  const micros = idMicros(id);
-                  if (micros === undefined || micros !== Math.round(ct * 1000) || tx.exec(`SELECT 1 AS x FROM ${q(table)} WHERE "_rowid" = ?`, micros).length) {
+                  const at = rowidOfId(t.storage, id);
+                  if (at === undefined || at !== rowidOf(t.storage, ct) || tx.exec(`SELECT 1 AS x FROM ${q(table)} WHERE "_rowid" = ?`, at).length) {
                     throw new EmberError("ValidationError", `replicaApply: ${table} uses compact storage here and ${id} does not fit it (the next migration rebuilds it as classic)`);
                   }
-                  rowid = micros;
+                  rowid = at;
                   values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
                   insertRow(t, values, false);
-                  const top = this.topRowid.get(table);
-                  if (top !== undefined && rowid > top) this.topRowid.set(table, rowid);
+                  this.placed(table, rowid);
                 } else {
                   values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
                   rowid = insertRow(t, values, true)!;
@@ -2304,6 +2305,43 @@ class EngineImpl implements Engine {
       },
     };
     return write;
+  }
+
+  /**
+   * The µs of the next generated document: now, or the first one after the table's last. A document that an import dated later than
+   * `MAX_ID_SKEW_MS` from now is not taken for the last, in tables that hold such: the clock is one for all tables, and every later document
+   * would be of its time too. A new one goes past it when its own time comes there.
+   */
+  private nextMicros(t: ReturnType<EngineImpl["table"]>, now: number, exec: (sql: string, ...params: SqlValue[]) => SqlRow[]): number {
+    const unit = t.storage;
+    const clock = Math.max(Math.floor(now * 1000), Math.round(this.lastCreationTime * 1000) + 1);
+    const ends = (which: "min" | "max", where: string, ...p: SqlValue[]): SqlValue => exec(`SELECT ${which}("_rowid") AS m FROM ${q(t.name)}${where}`, ...p)[0]!.m!;
+    let at = this.topRowid.get(t.name);
+    let last = rowidOf(unit, Math.max(now + MAX_ID_SKEW_MS, clock / 1000));
+    for (let step = 1; ; step *= 2) {
+      if (at) {
+        let micros = Math.max(clock, unit.perMs ? Math.floor(timeOf(unit, at.top) * 1000) : at.top + 1);
+        while (rowidAt(unit, micros) <= at.top) micros++;
+        const rowid = rowidAt(unit, micros);
+        if (rowid < at.above) {
+          this.topRowid.set(t.name, { top: rowid, above: at.above });
+          return micros;
+        }
+        last = Math.max(last, rowid + step);
+      }
+      // (Only an import writes later than now, and only in a table of its unit.)
+      at = unit.perMs
+        ? { top: Number(ends("max", ` WHERE "_rowid" <= ?`, last) ?? 0), above: Number(ends("min", ` WHERE "_rowid" > ?`, last) ?? Infinity) }
+        : { top: Number(ends("max", "") ?? 0), above: Infinity };
+    }
+  }
+
+  /** A row was written at a place that its id names. (Without a known top the next generated insert reads it, this row included.) */
+  private placed(table: string, rowid: number): void {
+    const at = this.topRowid.get(table);
+    if (!at || rowid <= at.top) return;
+    if (rowid < at.above) this.topRowid.set(table, { top: rowid, above: at.above });
+    else this.topRowid.delete(table);
   }
 
   private blobReader(st: { tx: TxState; now: number }): BlobReader {

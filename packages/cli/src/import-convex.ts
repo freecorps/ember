@@ -112,6 +112,8 @@ export interface ConvexImportReport {
   movedFile?: string;
   /** Shards whose documents name files or bodies that they do not have: the same command sends those again. */
   missing?: string[];
+  /** Documents of these shards whose `_creationTime` another one had: they are a few steps of 0.24 µs later (`movedText`). */
+  moved?: number;
   /** The run stopped before the end (`stopAfterBatches`): run again to resume. */
   interrupted?: true;
 }
@@ -574,14 +576,20 @@ export class AdminClient {
 const someIds = (ids: readonly string[], count = ids.length) => `${ids.slice(0, 5).map((x) => JSON.stringify(x.slice(0, 100))).join(", ")}${count > Math.min(5, ids.length) ? ", ..." : ""}`;
 
 /**
- * `import/finish`, and what it says of files and bodies that documents name and the shard does not have: the collector took them, or
+ * `import/finish`. `missing`: what it says of files and bodies that documents name and the shard does not have: the collector took them, or
  * they never came. The documents are written all the same, so nothing else would tell. An older runtime does not say it.
+ * `moved`: how many imported documents of the shard are not at the very time they came with (`movedText`).
  */
-export async function finishImport(admin: AdminClient, shard: string): Promise<string | null> {
-  const { missingFiles: f } = await admin.call<Partial<ImportFinishResult>>("POST", "/api/_ember/import/finish", { shard });
-  if (!f?.count) return null;
-  return `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${someIds(f.ids, f.count)}): import again from a snapshot or an export that has their bytes`;
+export async function finishImport(admin: AdminClient, shard: string): Promise<{ missing: string | null; moved: number }> {
+  const { missingFiles: f, moved = 0 } = await admin.call<Partial<ImportFinishResult>>("POST", "/api/_ember/import/finish", { shard });
+  if (!f?.count) return { missing: null, moved };
+  const missing = `${shard}: its documents name ${f.count} file(s) or v.blob() bodies that this shard does not have (${someIds(f.ids, f.count)}): import again from a snapshot or an export that has their bytes`;
+  return { missing, moved };
 }
+
+/** What became of documents of one time, in words; null: there are none. */
+export const movedText = (n: number): string | null =>
+  n ? `${n} document(s) had the _creationTime of another one of their table, or came right behind such a pair: they are a few steps of 0.24 µs later, in Convex's order, and \`ember import verify\` compares the time they came with` : null;
 
 /**
  * Tells `shard` of files that the source does not have, whose ids its documents still hold: the shard does not lack them. The answer:
@@ -720,7 +728,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     // ---- load
     const concurrency = o.concurrency ?? 64;
     const begun = new Set<string>();
-    // Before every write to a shard: the foreign-id map once, and only the tables that get documents there are pinned classic (a rebuild
+    // Before every write to a shard: the foreign-id map once, and only the tables that get documents there are prepared for them (a rebuild
     // each, for good).
     const begin = async (shard: string, table?: string) => {
       const k = `${shard} ${table ?? ""}`;
@@ -806,11 +814,13 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       report.files = { entries: 0, imported: 0, skipped: 0, missingBytes: 0, shaMismatch: 0, uploads: report.files.uploads };
       await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
     };
+    const movedBy = new Map<string, number>();
     const finish = async () => {
       if (!open.size) return;
       lacks = new Map();
       const window = new Window<{ shard: string; bytes: number; bodyBytes: number }>(concurrency, async ({ shard }) => {
-        const missing = await finishImport(admin, shard);
+        const { missing, moved } = await finishImport(admin, shard);
+        movedBy.set(shard, moved);
         if (missing) lacks.set(shard, missing);
         // (Where nothing goes now, only copies are left that `--fresh` has named: no later run brings what they lack.)
         if (missing && shards.has(shard)) lacking.add(shard);
@@ -853,6 +863,8 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     report.shards = [...shards].sort();
     for (const [, missing] of [...lacks].sort(([a], [b]) => (a < b ? -1 : 1))) warn(report, log, missing);
     if (lacking.size) report.missing = [...lacking].sort();
+    const moved = [...movedBy.values()].reduce((a, b) => a + b, 0);
+    if (moved) report.moved = moved;
     if (state.left) warn(report, log, leftText(state.left));
     return report;
   } finally {

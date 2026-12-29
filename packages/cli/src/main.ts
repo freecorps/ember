@@ -37,7 +37,7 @@ import { expoChannel, expoList, expoPause, expoPublish, expoRollback, expoRollou
 import { cancelMigration, exitCode, migrationStatus, runMigration } from "./migrations.ts";
 import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection } from "./e2ee.ts";
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
-import { importConvex, importLacks, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
+import { importConvex, importLacks, movedText, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { deltaKept, importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, exportLacks, importEmber, invalidLack } from "./export.ts";
 import { copiesLack } from "./import-copies.ts";
@@ -487,6 +487,8 @@ function printImportReport(r: ConvexImportReport): void {
   if (f.entries) console.log(`  _storage                 ${String(f.entries).padStart(9)} entries ${String(f.imported).padStart(6)} imported ${f.skipped} unreferenced, ${f.missingBytes} without bytes${f.shaMismatch ? `, ${f.shaMismatch} sha256 mismatches` : ""}`);
   for (const x of r.invalid.slice(0, 10)) console.log(`  invalid ${x.table} ${x.id ?? "?"}${x.shard ? ` (${x.shard})` : ""}: ${x.message}`);
   if (r.invalidFile && Object.values(r.tables).some((t) => t.invalid)) console.log(`  every invalid document: ${r.invalidFile}`);
+  const moved = movedText(r.moved ?? 0);
+  if (moved) console.log(`  ${moved}`);
   if (r.interrupted) console.log("  interrupted: run the same command again to resume");
 }
 

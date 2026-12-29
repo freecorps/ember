@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkFile, checkRepo, KEY_COLUMN_FILES, namesIn } from "./check-stored-keys.ts";
+import { checkFile, checkRepo, ID_MICROS_FILES, KEY_COLUMN_FILES, namesIn } from "./check-stored-keys.ts";
 
 const root = join(import.meta.dir, "..");
 const lines = (text: string, path = "packages/runtime/src/x.ts") => checkFile(path, text).map((v) => v.line);
@@ -33,6 +33,28 @@ describe("check-stored-keys", () => {
     expect(lines("// `_k_by_org` holds the key\n/** \"_k_x\" */\nconst a = 1;")).toEqual([]);
     expect(lines("const risk_k_factor = 1;")).toEqual([]);
     expect(lines('const a = "top_k_results", b = "top_k", c = "last_t_x", d = `${name}_s`;')).toEqual([]);
+  });
+
+  test("a `_rowid` made of a time or an id, and the way back, are refused, in code and in SQL", () => {
+    expect(lines("const at = Math.round(doc._creationTime * 1000);")).toEqual([1]);
+    expect(lines("const at = 1000 * doc._creationTime;")).toEqual([1]);
+    expect(lines("const ms = Number(row._rowid) / 1000;")).toEqual([1]);
+    expect(lines("const a = 1;\nconst at = idMicros(id);")).toEqual([2]);
+    expect(lines('exec(`SELECT CAST(round("_creationTime" * 1000) AS INTEGER) FROM t`);')).toEqual([1]);
+    expect(lines('exec(`SELECT s."_creationTime" * ${unit} FROM t AS s`);')).toEqual([1]);
+    expect(lines(`exec('SELECT "_rowid" / 1000.0 FROM t');`)).toEqual([1]);
+    expect(lines('exec("SELECT \\"_rowid\\" / 1000.0 FROM t");')).toEqual([1]);
+  });
+
+  test("times, ids and rowids that are only read are fine", () => {
+    expect(lines("const age = (now - doc._creationTime) / 1000, b = doc._creationTime + 5 * MIN;")).toEqual([]);
+    expect(lines('exec(`SELECT * FROM t WHERE "_rowid" > ? ORDER BY "_creationTime"`);')).toEqual([]);
+    expect(lines("const at = rowidOf(storage, doc._creationTime); /* _creationTime * 1000 */")).toEqual([]);
+    expect(lines("const m = idMicros(id);", "packages/server/src/engine.ts")).toEqual([]);
+  });
+
+  test("the files that may ask an id for its µs still do", () => {
+    for (const f of Object.keys(ID_MICROS_FILES)) expect(/\bidMicros\(/.test(readFileSync(join(root, f), "utf8")), f).toBe(true);
   });
 
   test("the files that may name it exist, and their code still does", () => {

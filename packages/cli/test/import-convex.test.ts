@@ -470,7 +470,7 @@ describe("ember import convex", () => {
     const first = await importConvex({ project, zip: p, target: spy, only: ["orgs"], log });
     expect(first.tables.orgs).toMatchObject({ imported: 1 });
     expect(first.tables.projects).toMatchObject({ imported: 0 });
-    // Only the table that got documents there is pinned classic.
+    // Only the table that got documents there is prepared for them.
     expect(calls).toEqual([{ path: "begin", body: expect.objectContaining({ shard, tables: ["orgs"] }) }, { path: "finish", body: { shard } }]);
     const saved = JSON.parse(readFileSync(first.stateFile!, "utf8"));
     expect(saved.tables.orgs.done).toBe(true);
@@ -515,6 +515,31 @@ describe("ember import convex", () => {
     expect(await call("query", "tasks:get", { id: task._id }, `org:${org._id}`)).toMatchObject({ file });
     const whole = await importConvex({ project, zip: p, target, log });
     expect([whole.files.imported, about(whole)]).toEqual([1, []]);
+  }, 60_000);
+
+  it("documents of one _creationTime: Convex's order, counted in the report, and the same to `verify`", async () => {
+    const org = { _id: id("orgs"), _creationTime: 1690000000000, name: "Tyrell" };
+    const own = { _id: id("projects"), _creationTime: 1690000000001, orgId: org._id, name: "Nexus" };
+    const T = 1690000000002;
+    // The file is in the order of the ids, as Convex writes it; the last one has a time of its own, right behind the others.
+    const tied = [...Array.from({ length: 6 }, (_, i) => ({ _id: id("tasks"), _creationTime: T, projectId: own._id, title: `t${i}`, points: 1 })), { _id: id("tasks"), _creationTime: T + 1 / 4096, projectId: own._id, title: "after", points: 1 }].sort((a, b) => (a._id < b._id ? -1 : 1));
+    const p = join(root, "tied.zip");
+    const w = new ZipWriter(p);
+    await w.add("_tables/documents.jsonl", Object.entries(N).filter(([t]) => t !== "_storage").map(([name, n]) => `${JSON.stringify({ name, id: n })}\n`).join(""));
+    for (const [t, d] of Object.entries({ orgs: [org], projects: [own], tasks: tied })) await w.add(`${t}/documents.jsonl`, d.map((x) => `${JSON.stringify(x)}\n`).join(""));
+    await w.close();
+    const run = async (fresh: boolean) => {
+      const r = await importConvex({ project, zip: p, target, fresh, log });
+      expect(r).toMatchObject({ moved: 6, tables: { tasks: { imported: 7, invalid: 0 } } });
+      const got = (await call("query", "tasks:byProject", { projectId: own._id }, `org:${org._id}`)) as Array<{ _id: string; _creationTime: number }>;
+      expect(got.map((d) => d._creationTime)).toEqual(tied.map((_, i) => T + i / 4096));
+      return got.map((d) => d._id);
+    };
+    const want = [...tied].sort((a, b) => a._creationTime - b._creationTime || (a._id < b._id ? -1 : 1)).map((d) => d._id);
+    expect(await run(false)).toEqual(want);
+    // Sent again, whole: nothing moves again.
+    expect(await run(true)).toEqual(want);
+    expect(await verifyConvex({ project, zip: p, target, log })).toMatchObject({ ok: true, mismatches: [] });
   }, 60_000);
 
   it("a document that names a file which the snapshot does not list is normal data, unless it has no list of files", async () => {

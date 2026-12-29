@@ -21,7 +21,7 @@ import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { sendBodies, type OutBody } from "./import-bodies.ts";
 import { copiesLack, LiveCopies, unsourced, unsourcedLine, type Unsourced } from "./import-copies.ts";
-import { AdminClient, finishImport, isCopy, sendDeleted, type ImportTarget } from "./import-convex.ts";
+import { AdminClient, finishImport, isCopy, movedText, sendDeleted, type ImportTarget } from "./import-convex.ts";
 import { ZipReader, ZipWriter } from "./zip.ts";
 
 export const EXPORT_FORMAT = "ember-export";
@@ -228,7 +228,7 @@ async function bodyOf(admin: AdminClient, shard: string, id: string, size: numbe
 type ImportEmberState = { version: 1; zip: { path: string; size: number; mtimeMs: number }; url: string; done: Record<string, number>; finished: string[]; invalid?: Record<string, number> };
 
 export interface EmberImportReport {
-  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true; /** Rows of `.replicated()` tables that the export has, or had, in this shard's copy and not at their source: not imported. */ unsourced?: Record<string, Unsourced> }>;
+  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true; /** Documents whose `_creationTime` another one had (`movedText`). */ moved?: number; /** Rows of `.replicated()` tables that the export has, or had, in this shard's copy and not at their source: not imported. */ unsourced?: Record<string, Unsourced> }>;
 }
 
 /** The documents that the shards refused, in words; null: none. */
@@ -384,7 +384,8 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
         r.files += rows.length;
       }
       await sendDeleted(admin, s.name, s.deleted ?? []);
-      const missing = await finishImport(admin, s.name);
+      const { missing, moved } = await finishImport(admin, s.name);
+      if (moved) r.moved = moved;
       if (missing) {
         log(`warning: ${missing}`);
         r.missing = true;
@@ -393,6 +394,8 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
       } else state.finished.push(s.name);
       save();
       log(`${s.name}: ${r.documents} documents, ${r.invalid ? `${r.invalid} invalid, ` : ""}${r.files} files${r.blobs ? `, ${r.blobs} v.blob() bodies` : ""}`);
+      const text = movedText(moved);
+      if (text) log(`${s.name}: ${text}`);
     }
     return report;
   } finally {

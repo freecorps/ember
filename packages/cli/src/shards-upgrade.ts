@@ -125,7 +125,7 @@ export function planLines(r: UpgradeReport): string[] {
           `${count(r.shards, "shard")}: about ${bytes(all("bytes"))} -> ${bytes(all("after"))} of ${bytes(r.databaseSize)} stored, for ${count(all("writes"), "row")} written (Cloudflare bills them). While a table is copied, its shard stores both.`,
         ]
       : [`${count(r.shards, "shard")}: nothing to upgrade`]),
-    ...(skipped.length ? [`stay as they are, in classic storage: ${skipped.map((t) => t.table).join(", ")}`] : []),
+    ...(skipped.length ? [`stay as they are, in classic storage, as they are copies or too large to convert: ${skipped.map((t) => t.table).join(", ")}`] : []),
     ...noteLines(r),
   ];
 }

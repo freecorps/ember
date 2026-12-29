@@ -186,7 +186,7 @@ describe("delta mode", () => {
     const r1 = await importConvexDeltas({ project, target: spy, deployment: convexUrl, deployKey: KEY, fresh: true });
     expect(r1.snapshot).toMatchObject({ done: true, documents: 10 });
     expect(r1.invalid).toBe(0);
-    // Each (shard, table) is begun on its own: a shard pins classic only the tables it gets documents of.
+    // Each (shard, table) is begun on its own: a shard prepares only the tables it gets documents of.
     expect(begins.length).toBeGreaterThan(0);
     expect(begins.every((b) => b.tables.length === 1)).toBe(true);
     expect(new Set(begins.filter((b) => b.shard === "org:acme").map((b) => b.tables[0]))).toEqual(new Set(["projects", "tasks"]));

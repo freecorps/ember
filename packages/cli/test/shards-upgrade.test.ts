@@ -52,7 +52,7 @@ describe("ember shards upgrade", () => {
     expect(w.sent).toEqual(["plan org:a", "plan org:a docs", "plan org:b docs"]);
     const done = worker({ "org:a": { tables: [{ table: "docs", format: 4, state: "current" }, { table: "copies", format: "classic", state: "skipped", note: "classic storage" }] } });
     const r = await run(done, { shard: "org:a", confirm: async () => expect.unreachable() });
-    expect(r).toEqual({ ok: true, out: "1 shard: nothing to upgrade\nstay as they are, in classic storage: copies" });
+    expect(r).toEqual({ ok: true, out: "1 shard: nothing to upgrade\nstay as they are, in classic storage, as they are copies or too large to convert: copies" });
   });
 
   it("takes every shard, global:main too, and tells which ones are not done and why", async () => {
