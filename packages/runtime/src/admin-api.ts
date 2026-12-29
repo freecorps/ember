@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashesPage, type ImportHashPage, type ImportLoad, type ImportLoadAnswer, type LoadTicket, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -30,7 +30,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 49;
+export const ADMIN_API_LEVEL = 50;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -255,6 +255,10 @@ export const ADMIN_FEATURES = [
   // level 49 (#214): `POST storage/upgrade { shard, action: "plan" | "start" | "stop", tables? }`, the tables of a shard and the format of their index
   // keys, and their upgrade to that of new tables (docs/design/key-format-4.md §6)
   "storage/upgrade",
+  // level 50 (#223): `POST import/load`, a request of an import's plan with several tables, which the shard writes once, and says what became of it
+  // (docs/design/import-at-scale.md §3); `GET import/hash?shard=&tables=a,b,c`, one page over several tables
+  "import/load",
+  "import/hash/tables",
 ] as const;
 
 /** `POST storage/upgrade`. `working`: an upgrade, or the deletion of what one left, goes on. */
@@ -352,12 +356,15 @@ export interface AdminShardRpc {
   authInboxSkip(shard: string, userId: string, force?: boolean): Promise<SkipAnswer>;
   authSessionSkip(shard: string, userId: string, force?: boolean): Promise<SessionSkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
+  importLoad(shard: string, o: ImportLoad & { blobs?: boolean }): Promise<ImportOutcome<ImportLoadAnswer>>;
+  importClose(shard: string, o: LoadTicket): Promise<ImportOutcome<ImportLoadAnswer>>;
   importFiles(shard: string, rows: ImportFileRow[], deleted?: string[]): Promise<ImportOutcome<ImportFilesResult>>;
   importBodies(shard: string, rows: ImportBody[], objects: ReadonlyMap<string, { size: number; uploaded: number }>, lost?: ReadonlySet<string>): Promise<ImportOutcome<ImportBodiesTurn>>;
   blobRead: FileRpc["blobRead"];
   blobUsage(shard: string): Promise<ImportOutcome<BlobUsageDates>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
   importHash(shard: string, table: string, after: number, limit: number, o?: { pull?: boolean }): Promise<ImportOutcome<ImportHashPage & { checked?: boolean }>>;
+  importHashes(shard: string, tables: string[], after: string | null, limit: number, o?: { pull?: boolean }): Promise<ImportOutcome<ImportHashesPage & { checked?: boolean }>>;
   importMeta(shard: string, o?: { blobs?: boolean }): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number, o?: { blobs?: boolean; ids?: string[] }): Promise<ImportOutcome<ImportExportPage>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
@@ -1708,7 +1715,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
 async function handleImport(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const p = url.pathname.slice("/api/_ember/import/".length);
   const done = <T>(r: ImportOutcome<T>) =>
-    r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, r.code === "ValidationError" || r.code === "ImportNotBegun" ? 400 : r.code === "ReadOnlyTable" ? 403 : r.code === "ImportConflict" || r.code === "BlobsNotUnderstood" || statusOf(r.code) === 409 ? 409 : r.code === "StorageError" ? 503 : 500);
+    r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, r.code === "ValidationError" || r.code === "ImportNotBegun" ? 400 : r.code === "ReadOnlyTable" ? 403 : r.code === "ImportConflict" || r.code === "ImportReplaced" || r.code === "BlobsNotUnderstood" || statusOf(r.code) === 409 ? 409 : r.code === "StorageError" ? 503 : 500);
   if (p === "hash" || p === "meta" || p === "export") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const q = url.searchParams;
@@ -1717,6 +1724,8 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     const stub = deps.stub(shard);
     const blobs = q.get("blobs") === "1";
     if (p === "meta") return done(await stub.importMeta(shard, { blobs }));
+    const tables = q.get("tables");
+    if (p === "hash" && tables !== null) return done(await stub.importHashes(shard, tables.split(",").filter(Boolean), q.get("after"), Number(q.get("limit") ?? 1000) || 1000, { pull: q.get("pull") === "1" }));
     const [table, after, limit] = [q.get("table") ?? "", Number(q.get("after") ?? 0) || 0, Number(q.get("limit") ?? 1000) || 1000];
     if (p === "hash") return done(await stub.importHash(shard, table, after, limit, { pull: q.get("pull") === "1" }));
     const ids = q.get("ids");
@@ -1767,6 +1776,21 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     const docs = Array.isArray(b.docs) ? b.docs : undefined;
     const deletes = Array.isArray(b.deletes) ? b.deletes.filter((x): x is string => typeof x === "string") : undefined;
     return done(await stub.importBatch(shard, { table: b.table, ...(docs ? { docs } : {}), ...(deletes ? { deletes } : {}), ...(b.strict === true ? { strict: true } : {}) }));
+  }
+  if (p === "load") {
+    const ticket = { plan: b.plan as string, number: b.number as number };
+    if (b.close === true) return done(await stub.importClose(shard, ticket));
+    const foreign = b.foreignIds && typeof b.foreignIds === "object" && !Array.isArray(b.foreignIds) ? (b.foreignIds as ForeignIds) : undefined;
+    return done(
+      await stub.importLoad(shard, {
+        ...ticket,
+        tables: b.tables as ImportLoad["tables"],
+        ...(b.replaces === undefined ? {} : { replaces: b.replaces as string[] }),
+        ...(b.blobs === true ? { blobs: true } : {}),
+        ...(b.strict === true ? { strict: true } : {}),
+        ...(foreign ? { foreignIds: foreign } : {}),
+      }),
+    );
   }
   if (p === "files") {
     if (!Array.isArray(b.rows)) return deps.error(400, "bad_request", "body must be { shard, rows: [{ id, sha256, size, contentType, createdAt }], deleted?: [ids of files that the source has deleted] }");

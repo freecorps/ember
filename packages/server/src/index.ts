@@ -180,7 +180,8 @@ export {
 } from "./migrate.ts";
 export { canonicalInteger, makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
-export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
+export { LOAD_MAX_DOCS, type ImportLoad, type ImportLoadAnswer, type ImportLoadTable, type LoadTicket } from "./import-load.ts";
+export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportHashesPage, type ImportLoadSteps, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
 export { type UpgradeEstimate, type UpgradePhase, type UpgradeState } from "./upgrade.ts";
 export { hasUpgrades } from "./upgrade-state.ts";
 export { countRefs, rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildReport } from "./rebuild.ts";

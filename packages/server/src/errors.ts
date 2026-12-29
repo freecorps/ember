@@ -82,6 +82,8 @@ export type EmberErrorCode =
   | "ImportConflict"
   /** Import: documents sent to a table that `import/begin` did not prepare. */
   | "ImportNotBegun"
+  /** Import: a request of a plan whose place another one took (`import/load`, `replaces`). */
+  | "ImportReplaced"
   /** A write to a replica table (`auth:member`, ...): only its source's replication writes it. */
   | "ReadOnlyTable"
   /** `ctx.authCommands` at more than one Auth shard, with a `where` or `data` that names no single owner (#235). */

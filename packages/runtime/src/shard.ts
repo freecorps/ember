@@ -55,6 +55,10 @@ import {
   type ImportFilesResult,
   type ImportFinishResult,
   type ImportHashPage,
+  type ImportHashesPage,
+  type ImportLoad,
+  type ImportLoadAnswer,
+  type LoadTicket,
   type ImportExportPage,
   type ImportMeta,
   type FileStoreOptions,
@@ -1264,6 +1268,9 @@ interface SessionPass {
   /** Of the entries that waited for the end of the turn. */
   last: boolean;
 }
+
+/** What a call of an import wrote besides its rows: `logged` for the other shards, `touched` a version, `projected` a table of a projection. */
+type ImportStep = { logged: boolean; touched: boolean; projected: boolean };
 
 export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalIndexRpc, RestoreRpc {
   private readonly cfg: EmberConfig;
@@ -10610,42 +10617,87 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     // (Not for a table that is refused below: nothing is imported, and the due indexes would wait 15 minutes for its end.)
     if (!this.engine.importer.copyHere(o.table)) this.holdForImport();
-    // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
-    // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
-    let logged = false;
-    const log = this.replicated.has(o.table) && this.isReplicatedSource;
-    // A due binding with entries or a marker applies its write rules (due-indexes.md §5.4); its minimum is read again.
-    const dueRules = !this.refused && this.due.importNeedsChanges(o.table);
-    // A global index's pairs and a projection's mark, as a commit writes them. A step that has some takes a version, which its changes have no
-    // record of: the boot reads it from the meta row.
-    const indexed = this.gidx.covers(o.table);
-    const projected = this.proj.covers(o.table);
-    let touched = false;
-    const onChanges = log || dueRules || indexed || projected ? (changes: RowChange[]) => {
-      if (log) logged = this.logReplicatedWrite(changes, Date.now(), false) || logged;
-      if (dueRules) this.due.onChanges(changes);
-      if (indexed) touched = this.gidx.onChanges(changes, this.version + 1, Date.now()) || touched;
-      if (projected && changes.length) {
-        this.proj.onChanges(changes, Date.now());
-        touched = true;
-      }
-    } : undefined;
-    // The push drain or the publisher's turn, as after a commit that logged; or what waits for the import's end.
-    const arm = () => logged || this.importOpens() || this.due.needsArm || (projected && this.proj.nextAt(Date.now()) !== null);
+    const step: ImportStep = { logged: false, touched: false, projected: false };
+    const onChanges = this.importChanges(o.table, step);
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
-      if (touched) this.setMeta("version", String(this.version + 1));
+      if (step.touched) this.setMeta("version", String(this.version + 1));
       this.due.dropCaches(o.table);
       return { ...r, deleted: d.deleted };
-    }, arm);
-    if (out.ok && touched) this.version++;
+    }, () => this.importArms(step));
+    if (out.ok && step.touched) this.version++;
     if (!out.ok) {
       // The hold was renewed all the same.
       this.due.dropCaches(o.table);
       if (this.due.needsArm) this.armAlarm();
     }
     return out;
+  }
+
+  /** Who hears of what an import's call changes in `table`, as of a commit; undefined: nobody. */
+  private importChanges(table: string, step: ImportStep): ((changes: RowChange[]) => void) | undefined {
+    // `global:main`'s `.replicated()` tables (#371): a call logs its changes as a commit does (both layouts deliver them
+    // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
+    const log = this.replicated.has(table) && this.isReplicatedSource;
+    // A due binding with entries or a marker applies its write rules (due-indexes.md §5.4); its minimum is read again.
+    const dueRules = !this.refused && this.due.importNeedsChanges(table);
+    // A global index's pairs and a projection's mark, as a commit writes them. A step that has some takes a version, which its changes have no
+    // record of: the boot reads it from the meta row.
+    const indexed = this.gidx.covers(table);
+    const projected = this.proj.covers(table);
+    step.projected ||= projected;
+    if (!(log || dueRules || indexed || projected)) return undefined;
+    return (changes) => {
+      if (log) step.logged = this.logReplicatedWrite(changes, Date.now(), false) || step.logged;
+      if (dueRules) this.due.onChanges(changes);
+      if (indexed) step.touched = this.gidx.onChanges(changes, this.version + 1, Date.now()) || step.touched;
+      if (projected && changes.length) {
+        this.proj.onChanges(changes, Date.now());
+        step.touched = true;
+      }
+    };
+  }
+
+  /** The push drain or the publisher's turn, as after a commit that logged; or what waits for the import's end. */
+  private importArms(step: ImportStep): boolean {
+    return step.logged || this.importOpens() || this.due.needsArm || (step.projected && this.proj.nextAt(Date.now()) !== null);
+  }
+
+  /**
+   * A request of an import's plan (docs/design/import-at-scale.md §3): what `importBegin` and `importBatch` do for several tables, in one
+   * transaction, once. One that comes again or late writes nothing, so it resets no subscriber either.
+   */
+  async importLoad(shard: string, o: ImportLoad & { blobs?: boolean }): Promise<FileResult<ImportLoadAnswer>> {
+    const gated = await this.importGate(shard);
+    if (gated) return gated;
+    const { importer } = this.engine;
+    const had = this.importOp(shard, false, () => (this.blobsUnknown(o), importer.answered(o)));
+    if (!had.ok || had.value) return had as FileResult<ImportLoadAnswer>;
+    const step: ImportStep = { logged: false, touched: false, projected: false };
+    const out = this.importOp(shard, true, () => {
+      const answer = importer.load(o, {
+        begins: () => this.holdForImport(),
+        prepared: ({ converted, staged }) => {
+          this.upgradeLeft();
+          if (staged) this.setMeta("backfill", "1");
+          if (converted.length) this.gidx.rewritten();
+          // The tables are stored in another way from here on.
+          this.due.resetStore();
+        },
+        changes: (table) => this.importChanges(table, step),
+        wrote: (table) => this.due.dropCaches(table),
+      });
+      if (step.touched) this.setMeta("version", String(this.version + 1));
+      return answer;
+    }, () => this.importArms(step) || this.getMeta(UPGRADE) !== null || this.getMeta("backfill") !== null);
+    if (out.ok && step.touched) this.version++;
+    return out;
+  }
+
+  /** What became of a request without an answer. If the shard does not have it, it takes it no more. */
+  async importClose(shard: string, o: LoadTicket): Promise<FileResult<ImportLoadAnswer>> {
+    return this.importOp(shard, false, () => this.engine.importer.close(o));
   }
 
   /** The call that runs opened the import: the alarm has to know when it settles. */
@@ -10719,6 +10771,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setShardName(shard);
     const checked = o?.pull && !this.refused ? await this.puller?.checkNow() : undefined;
     return this.importOp(shard, false, () => ({ ...this.engine.importer.hash(table, after, limit), ...(checked === undefined ? {} : { checked }) }));
+  }
+
+  /** `importHash` of several tables, for `limit` documents in all. */
+  async importHashes(shard: string, tables: string[], after: string | null, limit: number, o?: { pull?: boolean }): Promise<FileResult<ImportHashesPage & { checked?: boolean }>> {
+    this.setShardName(shard);
+    const checked = o?.pull && !this.refused ? await this.puller?.checkNow() : undefined;
+    return this.importOp(shard, false, () => ({ ...this.engine.importer.hashes(tables, after, limit), ...(checked === undefined ? {} : { checked }) }));
   }
 
   async importMeta(shard: string, o?: { blobs?: boolean }): Promise<FileResult<ImportMeta>> {
@@ -11037,10 +11096,13 @@ export const SHARD_ENTRY_POINTS = [
   "acceptPartialWrite",
   "importBegin",
   "importBatch",
+  "importLoad",
+  "importClose",
   "importFiles",
   "importBodies",
   "importFinish",
   "importHash",
+  "importHashes",
   "importMeta",
   "importExport",
   "preflight",

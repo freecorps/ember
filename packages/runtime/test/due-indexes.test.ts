@@ -208,6 +208,7 @@ const sql = <T>(shard: string, q: string, ...p: unknown[]): Promise<T[]> => insi
 type Imports = {
   importBegin(s: string, o: { tables: string[] }): Promise<{ ok: boolean; value?: { converted: string[] } }>;
   importBatch(s: string, o: { table: string; docs: unknown[] }): Promise<{ ok: boolean; value?: { written: number } }>;
+  importLoad(s: string, o: object): Promise<{ ok: boolean; value?: unknown }>;
   importFinish(s: string): Promise<{ ok: boolean }>;
 };
 const importing = (shard: string) => shardStub(shard) as unknown as Imports;
@@ -1448,6 +1449,36 @@ describe("lifecycle", () => {
     expect(await dueMeta(shard)).toEqual({});
     expect(await entries(shard)).toEqual([]);
     expect((await rows(shard, "sessions"))[0]!.expiresAt).toBeNull();
+  });
+
+  it("a request of a plan: the same, from the first one on, which writes the table again; a copy of it that comes after the import holds nothing (#223)", async () => {
+    const shard = "due:import-load";
+    on.sessions = () => null;
+    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+    await until("parked", async () => (await entries(shard))[0]?.state === "parked");
+    delete on.sessions;
+    calls.length = 0;
+    const [row] = await rows(shard, "sessions");
+    const at = Date.now() - 60_000;
+    const created = makeId("sessions", at, Math.random);
+    const load = () => importing(shard).importLoad(shard, { plan: "p", number: 1, tables: [{ table: "plain", docs: [] }, { table: "sessions", docs: [{ ...row, expiresAt: at }, { _id: created, _creationTime: at, expiresAt: at }] }], blobs: true });
+    const t0 = Date.now();
+    expect(await load()).toMatchObject({ ok: true, value: { state: "applied", tables: [{ written: 0 }, { written: 2 }] } });
+    expect(await entries(shard)).toEqual([]);
+    const held = Number((await dueMeta(shard)).due_import_until);
+    expect(held).toBeGreaterThanOrEqual(t0 + DUE_IMPORT_HOLD_MS);
+    expect(await alarmOf(shard)).toBe(Math.min(held, await maintOf(shard)));
+    expect(calls).toEqual([]);
+    // Nobody finishes it: its time comes, for the same instance, which has read the table as it was stored before.
+    await inside(shard, (_i, s) => {
+      s.storage.sql.exec("UPDATE _ember_rt_meta SET v = '1' WHERE k = 'due_import_until'");
+      return s.storage.setAlarm(Date.now());
+    });
+    await until("both rows", () => count(id!) === 1 && count(created) === 1);
+    await until("the deferral's end", async () => (await dueMeta(shard)).due_import_until === undefined);
+    expect(await load()).toMatchObject({ ok: true, value: { state: "applied" } });
+    expect(await dueMeta(shard)).toEqual({});
+    expect((await rows(shard, "sessions")).map((r) => r.expiresAt)).toEqual([null, null]);
   });
 
   it("an abandoned import: each batch renews the deferral, the alarm is set for its end, and the rows are delivered then", async () => {

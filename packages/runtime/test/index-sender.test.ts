@@ -1017,6 +1017,20 @@ describe("an import", () => {
     await until(async () => expect(await claims(a)).toEqual([org]));
   });
 
+  it("a request of a plan does so in one step, also the first one, which writes the table again (#223)", async () => {
+    const [org, before, a, b] = [fresh(), addr("before"), addr("a"), addr("b")];
+    await run(org, "put", { addresses: [before] });
+    await delivered(org);
+    const v0 = await inside(org, (i) => i.version);
+    const box = (at: number, address: string) => ({ _id: makeId("boxes", at, Math.random), _creationTime: at, address });
+    const load = () => shardStub(org).importLoad(org, { plan: "p", number: 1, tables: [{ table: "boxes", docs: [box(5, a)] }, { table: "boxes", docs: [box(6, b)] }] });
+    for (let i = 0; i < 2; i++) expect(await load()).toMatchObject({ ok: true, value: { state: "applied" } });
+    await until(async () => expect([await claims(before), await claims(a), await claims(b)]).toEqual([[org], [org], [org]]));
+    await delivered(org);
+    await evictDurableObject(shardStub(org));
+    expect([await inside(org, (i) => i.version), (await shardStub(org).gidxArm(org)).done]).toEqual([v0 + 1, { [IX]: 1 }]);
+  });
+
   it("a later step has an alarm behind its delivery, as a commit has", async () => {
     const [org, a, b] = [fresh(), addr("a"), addr("b")];
     const step = async (at: number, address: string) =>

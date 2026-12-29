@@ -212,7 +212,7 @@ let deployed: EmberConfig | undefined;
 // ------------------------------------------------------------------ driving a shard
 
 /** What the turns call: the shard's RPCs and its private boot. */
-export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importBodies" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
+export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importBodies" | "importClose" | "importExport" | "importFinish" | "importLoad" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
 export const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 export const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 export const mutate = (i: Inst, shard: string, fn: string, args: unknown = {}) => i.mutation(shard, fn, args, null, true);
@@ -562,6 +562,24 @@ export const turns: Record<string, Turn> = {
     run: (i, _s, shard) => i.importBatch(shard, { table: "docs", docs: tiedDocs(), deletes: [] }),
     ends: endsImport,
     pair: (d) => rowsOf(d, "docs").length === 3 && movedWhole(d) || rowsOf(d, "docs").length + rowsOf(d, "_import_moved").length === 0,
+  },
+  "a request of an import's plan, the first of its shard, for a table with documents and one without": {
+    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
+    run: (i, _s, shard) => i.importLoad(shard, { plan: "p", number: 1, foreignIds: { convex: { 1: "docs", 2: "pages" } }, replaces: ["o"], tables: [{ table: "docs", docs: tiedDocs() }, { table: "pages", docs: [] }], blobs: true }),
+    ends: endsImport,
+    // What the shard says that it wrote, and what is there.
+    pair: (d) => (rowsOf(d, "_import_loads").length === 2) === (rowsOf(d, "docs").length === 4),
+  },
+  "a request of an import's plan that prepares a classic table with documents of one time": {
+    from: { ...v1, compactFormat: 3 },
+    setup: (i, _s, shard) => classicDocs(i, shard),
+    run: (i, _s, shard) => (notOlder(i), i.importLoad(shard, { plan: "p", number: 1, tables: [{ table: "docs", docs: [] }], blobs: true })),
+    pair: movedWhole,
+  },
+  "a request of an import's plan that is closed, the first that the shard hears of": {
+    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
+    run: (i, _s, shard) => i.importClose(shard, { plan: "p", number: 1 }),
+    keeps: true,
   },
   "an import's bodies": {
     setup: async (i, s, shard) => {

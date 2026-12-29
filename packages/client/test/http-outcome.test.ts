@@ -56,6 +56,7 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   TxnStateRolledBack: "nothing",
   ImportConflict: "not a mutation's",
   ImportNotBegun: "not a mutation's",
+  ImportReplaced: "not a mutation's",
   ReadOnlyTable: "nothing",
   CommandNotRoutable: "nothing",
   CommandKeyReused: "nothing",

@@ -20,6 +20,7 @@ import { namedBodies } from "./e2ee-bodies.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
 import { finished, importCounting, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
+import { answeredLoad, checkLoad, closeLoad, cutInvalid, loadApplied, preparedBy, type ImportInvalid, type ImportLoad, type ImportLoadAnswer, type LoadTicket } from "./import-load.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, tableLayout, type Layout } from "./layout.ts";
 import { countMoved, forgetMoved, movedTimes, placesFor, rememberMoved, toFine, type TakenRuns } from "./fine.ts";
@@ -36,7 +37,7 @@ import type { Doc, RowChange } from "./types.ts";
 /** Bodies in one page of an export: each may bring `BLOB_KEEP_BYTES`, 4 MB together. */
 const BLOB_PAGE_ROWS = 256;
 
-export type ImportInvalid = { index: number; id: string | null; message: string };
+export type { ImportInvalid };
 export type ImportBatchResult = { written: number; invalid: ImportInvalid[] };
 export type ImportFileRow = { id: string; sha256: string; size: number; contentType: string | null; createdAt: number; /** `CollectFile`, of a file that was stored with it. */ collect?: "unused" };
 /** A body of a `v.blob()` field, with its id. `text`: written as a string. `table`: where it was first written. */
@@ -58,6 +59,19 @@ export type ImportFilesResult = { written: number; here?: string[] };
 /** `moved`: imported documents of the shard whose `_creationTime` another one had, so that they are a step of 0.24 µs or a few behind it. Absent: none, or an older runtime. */
 export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles; moved?: number };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
+/** Partial hashes of the tables that this page reached (`DocSetHash.merge`). `next`: the place to go on from (`after`), or null after the last one. */
+export type ImportHashesPage = { tables: Array<{ table: string; count: number; sum: string }>; next: string | null };
+/** What a request of a plan (`load`) tells its caller on the way, in its transaction. */
+export type ImportLoadSteps = {
+  /** It is new: it is about to be written. */
+  begins?: () => void;
+  /** Tables were made ones for imported documents. What `begin` answers. */
+  prepared?: (r: { converted: string[]; staged?: true }) => void;
+  /** Before the documents of a table: who hears of what changes in it. */
+  changes?: (table: string) => ImportChanges | undefined;
+  /** After them. */
+  wrote?: (table: string) => void;
+};
 /** `refs`: the ids of the files and bodies that these documents name, by the shard's own schema. */
 export type ImportExportPage = { docs: unknown[]; next: number | null; refs?: string[]; /** Files that these documents name and that the app deleted (`DeleteInUse`): in no `refs`. */ deleted?: string[] };
 export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Bodies of `v.blob()` fields. Absent: there are none. */ blobs?: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[]; /** Copies that have rows here (replica tables, and `.replicated()` tables outside `global:main`): left out too. */ copies?: string[] };
@@ -292,6 +306,51 @@ export class Importer {
     return { converted, ...(staged ? { staged } : {}) };
   }
 
+  /**
+   * A request of a plan: what `begin` and `documents` do for several tables, in one transaction, once. One that the shard has had gets the
+   * answer of then, and one that comes late writes nothing (import-load.ts).
+   */
+  load(o: ImportLoad, steps: ImportLoadSteps = {}): ImportLoadAnswer {
+    checkLoad(o);
+    this.d.ensureMigrated();
+    return this.d.driver.transaction(() => {
+      const had = answeredLoad(this.d.driver, o);
+      if (had) return had;
+      steps.begins?.();
+      const prepared = new Set(preparedBy(this.d.driver, o.plan));
+      const names = [...new Set(o.tables.map((t) => t.table))];
+      // (One that this plan prepared may be another table since: a deploy made it again.)
+      const tables = names.filter((t) => !prepared.has(t) || !this.isBegun(t));
+      if (tables.length || this.unknownNumbers(o.foreignIds)) {
+        const r = this.begin({ ...(o.foreignIds ? { foreignIds: o.foreignIds } : {}), tables });
+        steps.prepared?.(r);
+      }
+      const out = o.tables.map(({ table, docs }) => {
+        const onChanges = steps.changes?.(table);
+        const { written, invalid } = this.documents(table, docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) });
+        steps.wrote?.(table);
+        return { table, written, invalid: invalid.map(cutInvalid) };
+      });
+      return loadApplied(this.d.driver, o, out, [...new Set([...prepared, ...names])], Date.now());
+    });
+  }
+
+  /** What `load` would say without writing anything; null: it would write. */
+  answered(t: LoadTicket): ImportLoadAnswer | null {
+    return answeredLoad(this.d.driver, t);
+  }
+
+  /** Of a request without an answer: it was written, with this answer, or it never will be. Writes no document. */
+  close(t: LoadTicket): ImportLoadAnswer {
+    return closeLoad(this.d.driver, t, Date.now());
+  }
+
+  /** Whether the shard's map lacks one of these numbers, or has it for another table. */
+  private unknownNumbers(ids: ForeignIds | undefined): boolean {
+    const have = parseForeignIds(this.meta(FOREIGN_IDS_META))?.convex ?? {};
+    return Object.entries(ids?.convex ?? {}).some(([k, name]) => have[k] !== name);
+  }
+
   /** Whether it wrote the table again. */
   private prepare(table: string): boolean {
     const t = this.d.manifest.tables[table]!;
@@ -309,9 +368,12 @@ export class Importer {
 
   /** The storage of a table that `begin` prepared, by its unit or its pin. */
   private begun(table: string): TableStorage {
-    const storage = this.storage(table);
-    if (!storage.perMs && !classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
-    return storage;
+    if (!this.isBegun(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
+    return this.storage(table);
+  }
+
+  private isBegun(table: string): boolean {
+    return this.storage(table).perMs !== undefined || classicTables(this.d.driver).has(table);
   }
 
   /**
@@ -685,6 +747,27 @@ export class Importer {
       h.add(time === undefined ? doc : { ...doc, _creationTime: time });
     }
     return { count: h.count, sum: h.sum, next };
+  }
+
+  /**
+   * `hash` of several tables, one after another, for `limit` documents in all (one more where a table begins, `pageOf`): a small shard answers for all of them at once. `after`: the
+   * `next` of the page before, null for the first one.
+   */
+  hashes(tables: readonly string[], after: string | null, limit = 1000): ImportHashesPage {
+    const [, name, rowid] = after === null ? [] : (/^(.+):(\d+)$/.exec(after) ?? []);
+    let i = after === null ? 0 : tables.indexOf(name ?? "");
+    if (!tables.length || i < 0) throw new EmberError("ValidationError", tables.length ? `import hash: ${JSON.stringify(after)} is not a place in ${tables.join(", ")}` : "import hash: no tables");
+    let [at, left] = [Number(rowid ?? 0), Math.max(1, Math.min(5000, Math.floor(limit)))];
+    const out: ImportHashesPage = { tables: [], next: null };
+    for (; i < tables.length; i++, at = 0) {
+      const table = tables[i]!;
+      if (left <= 0) return { ...out, next: `${table}:${at}` };
+      const { count, sum, next } = this.hash(table, at, left);
+      out.tables.push({ table, count, sum });
+      left -= count;
+      if (next !== null) return { ...out, next: `${table}:${next}` };
+    }
+    return out;
   }
 
   /** What `ember export` needs to know about the shard: the foreign-id map, pinned tables, row counts. */
