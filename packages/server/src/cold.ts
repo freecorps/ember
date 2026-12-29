@@ -151,7 +151,11 @@ export function finishMove(driver: SqlDriver, tables: ReadonlySet<string>): void
   const rows = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
   if (!rows(`SELECT 1 AS x FROM pragma_table_info('${COLD_FILES}') LIMIT 1`).length) return;
   for (const f of rows(`SELECT id, upto, taking FROM ${COLD_FILES} WHERE taking IS NOT NULL`)) {
-    const note = JSON.parse(String(f.taking)) as Taking | Returning;
+    const note = JSON.parse(String(f.taking)) as Taking | Returning | Dropping;
+    if ("drop" in note) {
+      dropFile(rows, Number(f.id), note.drop);
+      continue;
+    }
     if ("back" in note) {
       undoReturn(rows, tables, Number(f.id), note);
       continue;
@@ -175,6 +179,13 @@ type Taking = { from: number; out: Record<string, number[]> };
  * table, and where in `_ember_cold_refs` is what the file has less of now: below zero, which no move is.
  */
 type Returning = { back: number; at: number; in: Record<string, string[]> };
+
+/** While a file goes that nobody can read (`ColdStore.drop`): since when. Saved halfway, it goes all the same: nothing is known of its rows but what goes. */
+type Dropping = { drop: number };
+const dropFile = (rows: (sql: string, ...p: SqlValue[]) => SqlRow[], file: number, now: number): void => {
+  for (const t of [COLD_IDS, COLD_REFS]) rows(`DELETE FROM ${t} WHERE file = ?`, file);
+  rows(`UPDATE ${COLD_FILES} SET state = 'gone', back = upto, at = ?, taking = NULL WHERE id = ?`, now, file);
+};
 
 /** One that was saved halfway did not happen: its rows go, and their lines count as before. The operator asks for it again. */
 function undoReturn(rows: (sql: string, ...p: SqlValue[]) => SqlRow[], tables: ReadonlySet<string>, file: number, note: Returning): void {
@@ -629,6 +640,19 @@ export class ColdStore {
     this.rows(`UPDATE ${COLD_FILES} SET key = ?, lo = ?, hi = ?, rows = ?, upto = ?, back = 0, bytes = ?, size = ?, sum = ?, at = ?, taking = NULL WHERE id = ?`, to.key, by[0]!, by.at(-1)!, rows, rows, bytes, size, sum, now, file.id);
     this.rows(`UPDATE ${COLD_TIMES} SET times = ? WHERE file = ?`, timesOf(kept), file.id);
     return { changes, rows: gone.length };
+  }
+
+  /**
+   * All that counts in a file is erased, though R2 does not have the file any more, or not as it was: the shard forgets the ids of its
+   * documents, and what they named. Which documents they were is not known, so the caller has every subscriber start over.
+   */
+  drop(file: ColdFile, now: number): void {
+    this.list = undefined;
+    this.known.delete(file.id);
+    this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify({ drop: now } satisfies Dropping), file.id);
+    const refs = new Map(this.rows(`SELECT id, sum(n) AS n FROM ${COLD_REFS} WHERE file = ? GROUP BY id HAVING sum(n) > 0`, file.id).map((r) => [String(r.id), Number(r.n)]));
+    dropFile(this.rows, file.id, now);
+    this.d.erase([], refs, now);
   }
 
   /** Nothing more leaves by this file. */

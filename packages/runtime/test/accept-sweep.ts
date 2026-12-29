@@ -66,6 +66,8 @@ async function healthy(shard: string, as: string, stopped: string, kept: Record<
   }
   if (rowsOf(stopped, "_ember_cold").some((r) => r[4] === "moving")) expect(await inside(shard, (_i, s) => oldRowsWhole(dumpTables(s.storage.sql)))).toBe(true);
   if (rowsOf(stopped, "_ember_cold")[0]?.[4] === "done") expect(await inside(shard, (_i, s) => erasedWhole(dumpTables(s.storage.sql)))).toBe(true);
+  // (A file that was written again may have lost its new name.)
+  expect(Number(meta.cold_accepted)).toBeGreaterThan(0);
   expect(files.counted).toEqual(files.named);
   for (const f of Object.keys(files.named)) expect(files.all).toContain(f);
   // A copy is only there to be filled again by its source.

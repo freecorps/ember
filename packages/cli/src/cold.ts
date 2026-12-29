@@ -26,7 +26,7 @@ export interface ColdStatusAnswer {
 }
 type WrongFile = { file: number; key: string; table: string; problem: string };
 type VerifyAnswer = { files: number; documents: number; bytes: number; wrong: WrongFile[]; next: number | null };
-type EraseAnswer = { groups: number; documents: number; next: number | null };
+type EraseAnswer = { groups: number; documents: number; next: number | null; damaged?: WrongFile & { documents: number } };
 type RestoreAnswer = { groups: number; documents: number; moved: number; next: number | null; held?: string };
 
 export interface ColdOptions {
@@ -145,7 +145,7 @@ export async function coldStatus(o: ColdOptions): Promise<boolean> {
         ...(tooLarge ? [`${count(tooLarge, "group")} too large for a file, which stay in their shard`] : []),
         ...(deleting ? [`${count(deleting, "file")} that no shard reads any more, ${bytes(sum((s) => s.deleting.bytes))}, to be deleted 30 days after the last use`] : []),
         ...(waiting.length ? [`${count(waiting.length, "shard")} waiting:`, ...some(waiting, (s) => `${s.shard}: for ${s.waitsFor}`)] : []),
-        ...(failing.length ? [`${count(failing.length, "shard")} whose old rows cannot leave:`, ...some(failing, (s) => `${s.shard}: ${s.lastError}`)] : []),
+        ...(failing.length ? [`${count(failing.length, "shard")} with an error:`, ...some(failing, (s) => `${s.shard}: ${s.lastError}`)] : []),
         ...walkLines(r),
       ].join("\n"),
     );
@@ -181,7 +181,7 @@ export async function coldVerify(o: ColdOptions): Promise<boolean> {
   return complete(r) && !wrong.length;
 }
 
-/** Deletes old rows for good, one file for each request. */
+/** Deletes old rows for good, one file for each request. False: something of it may still be there, or there was none. */
 export async function coldErase(o: ColdEraseOptions): Promise<boolean> {
   const log = o.log ?? ((l: string) => console.log(l));
   if (o.json && !o.yes) throw new Error("cold erase --json needs --yes: it prints the answer only, not what it is about to do");
@@ -193,7 +193,7 @@ export async function coldErase(o: ColdEraseOptions): Promise<boolean> {
     const tables = status.tables.filter((t) => !("table" in which) || t.table === which.table);
     if (!tables.length) {
       log(`${o.shard} has no old rows${"table" in which ? ` of ${which.table}` : ""} in R2`);
-      return false;
+      return "all" in which;
     }
     log(`${o.shard} has ${count(tables.reduce((n, t) => n + t.documents, 0), "document")} in R2. No command brings back what is erased. For 30 days a restore of the whole shard to a time before does, and R2 keeps the files of before for that. Rows that are still in the shard are not touched.`);
     if (!(await (o.confirm ?? promptYesNo)(`Erase ${what} from the archive of ${o.shard}?`))) {
@@ -202,6 +202,7 @@ export async function coldErase(o: ColdEraseOptions): Promise<boolean> {
     }
   }
   const all = { groups: 0, documents: 0 };
+  const damaged: Array<WrongFile & { documents: number }> = [];
   const said = () => `${count(all.documents, "document")} in ${count(all.groups, "group")}`;
   for (let after: number | null = 0; after !== null; ) {
     let a: EraseAnswer;
@@ -212,11 +213,21 @@ export async function coldErase(o: ColdEraseOptions): Promise<boolean> {
       throw e;
     }
     for (const k of ["groups", "documents"] as const) all[k] += a[k];
+    if (a.damaged) damaged.push(a.damaged);
     after = a.next;
   }
-  if (o.json) log(JSON.stringify({ shard: o.shard, ...all }, null, 2));
-  else log(all.documents ? `${said()} erased from the archive of ${o.shard}` : `nothing of it is in R2 (${"id" in which ? "it is in the shard, or nowhere" : "no group of that time"})`);
-  return all.documents > 0;
+  if (o.json) log(JSON.stringify({ shard: o.shard, ...all, damaged }, null, 2));
+  else {
+    const files = `${count(damaged.length, "file")} not in R2 as written`;
+    log(
+      [
+        ...(all.documents ? [`${said()} erased from the archive of ${o.shard}`] : damaged.length ? [] : ["all" in which ? `${o.shard} has no old rows in R2` : `nothing of it is in R2 (${"id" in which ? "it is in the shard, or nowhere" : "no group of that time"})`]),
+        ...(damaged.length ? ["all" in which ? `${files}, which the shard has let go of with the ${count(damaged.reduce((n, f) => n + f.documents, 0), "document")} that they had:` : `${files}, of which nothing was erased (--all lets go of them whole):`] : []),
+        ...some(damaged, (f) => `file ${f.file} of ${f.table} (${f.key}): ${f.problem}`),
+      ].join("\n"),
+    );
+  }
+  return "all" in which || (all.documents > 0 && !damaged.length);
 }
 
 /** Puts rows back into their shard, one file for each request. */
