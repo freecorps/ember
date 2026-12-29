@@ -139,18 +139,26 @@ class PlatformFailure extends Error {
 }
 
 /**
+ * Cloudflare's own failure of a call, whole and alone (`internal error; reference = <id>`). It is marked `remote` like a
+ * throw of the object's code and never `retryable`, though the next call passes: seen in the first seconds of a
+ * deployment (#1062).
+ */
+const PLATFORM_ERROR = /^internal error; reference = \w+$/;
+
+/**
  * Whether what a Durable Object stub threw is worth retrying: Cloudflare marked it (`retryable` / `overloaded`), or it
- * is a commit the transaction guard had refused, which Cloudflare does not mark (turn-guard.ts, #493).
+ * is one that Cloudflare does not mark: a commit the transaction guard had refused (turn-guard.ts, #493), or its own
+ * internal error.
  */
 const retryableThrow = (e: unknown): boolean => {
-  if (isRefusedCommit(e)) return true;
+  if (isRefusedCommit(e) || PLATFORM_ERROR.test(messageOf(e))) return true;
   const x = e as { retryable?: unknown; overloaded?: unknown } | null;
   return typeof x === "object" && x !== null && (x.retryable === true || x.overloaded === true);
 };
 
 /**
  * What an exception out of a Durable Object stub's RPC is: `unavailable` (503, retry) when the platform raised it (the
- * stub marked it retryable or overloaded, it is a refused commit, or it did not come from the object's own code: no `remote`), `internal`
+ * stub marked it retryable or overloaded, it is a refused commit or the platform's own internal error, or it did not come from the object's own code: no `remote`), `internal`
  * (500) when the object's own code threw it without such a mark (a bug or a deliberate refusal: retrying cannot help).
  */
 const stubFailure = (e: unknown): "unavailable" | "internal" => (retryableThrow(e) || (e as { remote?: unknown } | null)?.remote !== true ? "unavailable" : "internal");

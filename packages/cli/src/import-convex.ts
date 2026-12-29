@@ -521,7 +521,7 @@ export class AdminClient {
   onBusy: (why: unknown) => void = () => {};
   /** Whether the target answered anything yet. */
   private answered = false;
-  /** `patienceMs`: a request without an answer, or with a 429 or a 5xx, is repeated for so long (5 s while the target has not answered at all: it may not be there); without it, up to four times, and no 429. */
+  /** `patienceMs`: a request without an answer (Cloudflare's own 404 page is none), or with a 429 or a 5xx, is repeated for so long (5 s while the target has not answered at all: it may not be there); without it, up to four times, and no 429. */
   constructor(t: ImportTarget, o: { patienceMs?: number } = {}) {
     this.base = checkCredentialUrl(t.url);
     this.t = t;
@@ -568,6 +568,8 @@ export class AdminClient {
       let wait = 250 * 2 ** attempt;
       try {
         const res = await directFetch(this.t.fetch)(url, { ...init, headers: { authorization: `Bearer ${this.t.adminToken}`, ...init.headers } });
+        // The runtime answers a 404 in JSON. A page is of Cloudflare, which does not have a new workers.dev address everywhere yet: no answer.
+        if (res.status === 404 && /^text\/html\b/i.test(res.headers.get("content-type") ?? "")) throw new Error(`${init.method ?? "GET"} ${url.pathname}: 404 with a page, not an answer of Ember: is this the address of an Ember deployment? (A new workers.dev address answers so for some seconds.) ${(await res.text()).slice(0, 100)}`);
         this.answered = true;
         return await read(res);
       } catch (e) {

@@ -316,7 +316,7 @@ describe("the window", () => {
 });
 
 describe("a request is repeated", () => {
-  const client = (answers: Array<number | "lost" | "Unavailable" | "unavailable" | "LimitExceeded">, patienceMs?: number) => {
+  const client = (answers: Array<number | "lost" | "page" | "Unavailable" | "unavailable" | "LimitExceeded">, patienceMs?: number) => {
     let n = 0;
     let busy = 0;
     const admin = new AdminClient({
@@ -325,6 +325,7 @@ describe("a request is repeated", () => {
       fetch: (async () => {
         const a = answers[Math.min(n++, answers.length - 1)]!;
         if (a === "lost") throw new TypeError("fetch failed");
+        if (a === "page") return new Response("<!DOCTYPE html><title>There is nothing here yet</title>", { status: 404, headers: { "content-type": "text/html; charset=UTF-8" } });
         if (typeof a === "string") return Response.json({ ok: false, error: { code: a, message: "m" } }, { status: a === "unavailable" ? 503 : 500 });
         if (a === 599) return Response.json({ error: { code: 502, message: "a proxy" } }, { status: 502 });
         return a === 200 ? Response.json({ ok: true, value: "done" }) : new Response("no", { status: a });
@@ -349,6 +350,17 @@ describe("a request is repeated", () => {
     vi.useFakeTimers();
     const c = await after(client(["lost"], 300_000), 10_000);
     expect([await c.out, c.asked(), c.busy()]).toEqual([expect.any(TypeError), 4, 4]);
+  });
+
+  it("after a page with a 404, as after no answer: a new address is not everywhere yet; a 404 of the runtime is its answer (#1062)", async () => {
+    vi.useFakeTimers();
+    const c = await after(client([503, "page", "page", "page", "page", "page", 200], 300_000), 120_000);
+    expect([await c.out, c.asked(), c.busy()]).toEqual(["done", 7, 6]);
+    // An address that never was an Ember deployment: said in seconds, not taken for a runtime without the feature.
+    const wrong = await after(client(["page"], 300_000), 10_000);
+    expect([await wrong.out, wrong.asked()]).toEqual([expect.objectContaining({ message: expect.stringMatching(/404 with a page.*an Ember deployment\?/), attempts: 4 }), 4]);
+    const no = client([404], 300_000);
+    expect([await no.out, no.asked()]).toEqual([expect.objectContaining({ status: 404, attempts: 1 }), 1]);
   });
 
   it("not for ever", async () => {
