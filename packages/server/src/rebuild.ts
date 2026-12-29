@@ -99,8 +99,8 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
     const known = { ...t, indexes: t.indexes.filter((i) => i.kind === "db" || kinds.has(i.kind)) };
     for (const { index, objects } of ownedObjects(table, known, kinds, tableLayout(table, t), have.storage)) {
       if (index.kind === "db") {
-        // Without its column or its SQLite index, the next migration makes both and stages it.
-        const column = keyColumn(index.name, have.storage);
+        // Without its column or its SQLite index, the next migration makes both and stages it. (One that has neither in this storage misses nothing.)
+        const column = keyColumn(index, have.storage);
         const there = column !== undefined && have.columns.has(column) && objects.length > 0 && objects.every((o) => have.objects.has(o.name));
         if (!there || !maybeUnfilled(driver, table, index, column)) continue;
         stageIndex(driver, table, index.name, index.kind);
@@ -116,7 +116,7 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
   for (const table of keptTables(m, cur)) {
     const have = cur.tables.get(table)!;
     const name = `${table}__${CREATION_INDEX.name}`;
-    const column = keyColumn(CREATION_INDEX.name, have.storage);
+    const column = keyColumn(CREATION_INDEX, have.storage);
     if (have.objects.has(name) && column !== undefined && have.columns.has(column) && maybeUnfilled(driver, table, CREATION_INDEX, column)) driver.exec(`DROP INDEX ${q(name)}`);
   }
   if (files) out.refcounts = recountFiles(driver, m, { cur });

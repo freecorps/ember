@@ -1,5 +1,6 @@
 // Table storage: classic or compact (see the comment below). No imports from ddl.ts / external.ts (they use this).
 
+import { compareBytes, concatBytes, decodeKey, encodeKey } from "@freecorps/ember-values";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { idMicros } from "./ids.ts";
@@ -20,15 +21,21 @@ import { idMicros } from "./ids.ts";
  * fields alone (`_t_<index>`), without `[_creationTime, _id]`. Rows with equal keys are in the order of `_rowid`, which is that
  * of the two, and query.ts `tieScan` gives each row its whole key. A compact table without the column of any key is of this
  * format too, whoever made it: it has nothing of format 3 yet, and its first index is made in format 4.
+ *
+ * `own` (only with `v4`): every row holds the shard's own key in that field, and an index led by the field leaves it out
+ * (`_s_<index>`). The table says so itself, with a virtual column `_own_<field>` whose expression is the encoded key: it takes no bytes
+ * in a row, and a reader needs nothing but the table to give each row its whole key.
  */
-export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean };
+export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean; own?: OwnKey };
+/** The shard key that the keys of a table leave out: the field, its value in every row, and `encodeKey([value])`. */
+export type OwnKey = { readonly field: string; readonly value: string; readonly key: Uint8Array };
 export const CLASSIC_STORAGE: TableStorage = { compact: false, legacy: false, v3: false, v4: false };
 /**
  * `_ember_meta.storage`, compared as numbers (`storageAhead`). "2": every classic table that can be compact
  * was converted (`migrate()` `compactTables`). "3": the same, and the shard has compact format 3 tables, written in the
  * transaction that creates the first one: a runtime that knows only "2" refuses the shard (`StorageFormatTooNew`)
  * instead of reading or writing a column that is not there. A shard that never had a format 3 table keeps "2", so
- * rolling the runtime back is refused only where it would break. "4": the same for the first `_t_*` column. A high-water mark:
+ * rolling the runtime back is refused only where it would break. "4": the same for the first `_t_*`, `_s_*` or `_own_*` column. A high-water mark:
  * nothing lowers it (not `toClassic` of the last format 3 table, not a rebuild as classic), so such a shard keeps refusing a
  * runtime that knows only "2".
  */
@@ -68,26 +75,70 @@ export const isCompactSql = (sql: string): boolean => !CLASSIC_ID.test(sql);
 
 /**
  * The columns that hold the keys of a table's `db` indexes, named here and nowhere else (`bun run lint:stored-keys`):
- * `_k_<index>` = the encoded key `[fields..., _creationTime, _id]`; `_t_<index>` = `[fields...]` (format 4). What reads or writes a key by SQL asks `keyColumn`,
+ * `_k_<index>` = the encoded key `[fields..., _creationTime, _id]`; `_t_<index>` = `[fields...]` (format 4); `_s_<index>` = the same without the
+ * shard key that leads them (`OwnKey`). What reads or writes a key by SQL asks `keyColumn`,
  * or `storedKeys` (ddl.ts) when it needs the fields too, with the storage of the table it has before it:
  * what a column holds may differ from one table to the next (docs/design/key-format-4.md).
  */
 const KEY_PREFIX = "_k_";
 const TIED_PREFIX = "_t_";
-/** Which column holds the key of `index` in a table of this storage; undefined: none does (`by_creation_time` from format 3 on). */
-export const keyColumn = (index: string, storage: { readonly v3?: boolean | undefined; readonly v4?: boolean | undefined }): string | undefined =>
-  storage.v3 && index === "by_creation_time" ? undefined : `${storage.v4 ? TIED_PREFIX : KEY_PREFIX}${index}`;
+const SHORT_PREFIX = "_s_";
+const OWN_PREFIX = "_own_";
+/** What `keyColumn` reads of a table's storage. */
+export type KeyForm = { readonly v3?: boolean | undefined; readonly v4?: boolean | undefined; readonly own?: OwnKey | undefined };
+type KeyedIndex = { readonly name: string; readonly fields: readonly string[] };
+/** The shard key that the stored keys of `index` leave out; undefined: they have every field. */
+export const leftOut = (index: KeyedIndex, storage: KeyForm): OwnKey | undefined => (storage.own !== undefined && index.fields[0] === storage.own.field ? storage.own : undefined);
+/**
+ * Which column holds the key of `index` in a table of this storage; undefined: none does, and its order is the primary key's
+ * (`by_creation_time` from format 3 on, and an index on nothing but the shard key that is left out).
+ */
+export const keyColumn = (index: KeyedIndex, storage: KeyForm): string | undefined =>
+  leftOut(index, storage) ? (index.fields.length === 1 ? undefined : `${SHORT_PREFIX}${index.name}`)
+  : storage.v3 && index.name === "by_creation_time" ? undefined
+  : `${storage.v4 ? TIED_PREFIX : KEY_PREFIX}${index.name}`;
 /** The index whose key a column holds; undefined for any other column. */
-export const indexOfKeyColumn = (column: string): string | undefined => (column.startsWith(KEY_PREFIX) || column.startsWith(TIED_PREFIX) ? column.slice(KEY_PREFIX.length) : undefined);
+export const indexOfKeyColumn = (column: string): string | undefined => ([KEY_PREFIX, TIED_PREFIX, SHORT_PREFIX].some((p) => column.startsWith(p)) ? column.slice(KEY_PREFIX.length) : undefined);
+/** Whether a column is of the index keys, and not of the document: a key, or the shard key that they leave out. */
+export const isKeyColumn = (column: string): boolean => column.startsWith(OWN_PREFIX) || indexOfKeyColumn(column) !== undefined;
+
+const NONE = new Uint8Array(0);
+const PAST = Uint8Array.of(0xff);
+/**
+ * A bound of whole keys as one of the keys without `own`, which starts each of them: without it too, or, where the bound is before
+ * (after) every key that starts with it, before (after) all of them.
+ */
+export function boundWithout(own: OwnKey, bound: Uint8Array): Uint8Array {
+  const n = own.key.length;
+  const c = compareBytes(bound.subarray(0, n), own.key);
+  return c === 0 ? bound.subarray(n) : c < 0 ? NONE : PAST;
+}
+
+/** The column that says what the keys leave out, and its name. */
+export const ownColumn = (own: OwnKey): string => `${OWN_PREFIX}${own.field}`;
+export const ownColumnSql = (own: OwnKey): string => `${q(ownColumn(own))} BLOB GENERATED ALWAYS AS (${ownKeySql(own)}) VIRTUAL`;
+export const ownKeySql = (own: OwnKey): string => `x'${Array.from(own.key, (b) => b.toString(16).padStart(2, "0")).join("")}'`;
+const OWN_COLUMN = new RegExp(`"${OWN_PREFIX}([^"]+)" BLOB GENERATED ALWAYS AS \\(x'([0-9a-f]+)'\\) VIRTUAL`);
+function ownOfSql(sql: string): OwnKey | undefined {
+  const m = OWN_COLUMN.exec(sql);
+  if (!m) return undefined;
+  const key = Uint8Array.from(m[2]!.match(/../g)!, (h) => parseInt(h, 16));
+  return { field: m[1]!, value: decodeKey(key)[0] as string, key };
+}
+/** Undefined for a key that SQLite may give back as another text: half of a surrogate pair, a NUL. */
+export const ownKey = (field: string, value: string): OwnKey | undefined => (/\0|\p{Cs}/u.test(value) ? undefined : { field, value, key: encodeKey([value]) });
 
 const CREATION_KEY = new RegExp(`"${KEY_PREFIX}by_creation_time"\\s+BLOB`, "i");
 /** Whether a user table's CREATE TABLE text is compact storage format 3 (compact, no `_k_by_creation_time` column). */
 export const isCompactV3Sql = (sql: string): boolean => isCompactSql(sql) && !CREATION_KEY.test(sql);
 const WHOLE_KEY = new RegExp(`"${KEY_PREFIX}[^"]*"\\s+BLOB`, "i");
-const TIED_KEY = new RegExp(`"${TIED_PREFIX}[^"]*"\\s+BLOB`, "i");
+const TIED_KEY = new RegExp(`"(?:${TIED_PREFIX}|${SHORT_PREFIX}|${OWN_PREFIX})[^"]*"\\s+BLOB`, "i");
 /** The storage a user table's CREATE TABLE text describes (`legacy`: whether its `<table>__by_id` index exists). */
-export const storageOfSql = (sql: string, legacy: boolean): TableStorage =>
-  isCompactSql(sql) ? { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql) } : CLASSIC_STORAGE;
+export function storageOfSql(sql: string, legacy: boolean): TableStorage {
+  if (!isCompactSql(sql)) return CLASSIC_STORAGE;
+  const own = ownOfSql(sql);
+  return { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql), ...(own ? { own } : {}) };
+}
 
 /** The storage marker that a table with this CREATE TABLE text needs; undefined: every runtime that knows compact tables reads it. */
 export const markerOfSql = (sql: string): string | undefined => (!isCompactSql(sql) ? undefined : TIED_KEY.test(sql) ? STORAGE_FORMAT_V4 : isCompactV3Sql(sql) ? STORAGE_FORMAT_V3 : undefined);

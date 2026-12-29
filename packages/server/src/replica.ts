@@ -14,6 +14,7 @@
 // this shard) is above it reveals a gap (data lost here, e.g. a restore): the shard asks for a resync.
 
 import { toJSONValue, v, type FieldShape, type ObjectShape, type Shape } from "@freecorps/ember-values";
+import { CREATION_INDEX } from "./ddl.ts";
 import type { SqlDriver } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { TABLE_SEP } from "./components.ts";
@@ -278,7 +279,7 @@ export function replicatedSnapshot(exec: (sql: string, ...params: Array<string |
     if (typeof ddl !== "string") continue;
     // Creation order from an index, not a sort: compact storage's rowid is the creation time (µs); a classic table
     // walks its by_creation_time key ([_creationTime, _id]). Data columns only (no `_k_*` index BLOBs).
-    const order = isCompactSql(ddl) ? `"_rowid"` : `"${keyColumn("by_creation_time", CLASSIC_STORAGE)}", "_rowid"`;
+    const order = isCompactSql(ddl) ? `"_rowid"` : `"${keyColumn(CREATION_INDEX, CLASSIC_STORAGE)}", "_rowid"`;
     const cols = layout.dataColumns.map((c) => `"${c.replaceAll('"', '""')}"`).join(", ");
     for (const row of exec(`SELECT ${cols} FROM "${table.replaceAll('"', '""')}" ORDER BY ${order}`)) {
       const doc = decodeRow(layout, row as never) as Record<string, unknown>;

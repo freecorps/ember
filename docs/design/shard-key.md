@@ -1,6 +1,6 @@
 # The shard key of a table (#214)
 
-> **Status:** enforcement is implemented. Leaving the field out of the index keys (elision) is not: it is designed with key format 4 (#212, #213), and §4 says what it may rely on.
+> **Status:** enforcement is implemented. So is leaving the field out of the index keys of new tables (elision, [key-format-4.md §2](key-format-4.md)); §4 says what it relies on. Existing tables wait for the upgrade command.
 
 `defineTable({ orgId: v.string(), ... }).shard("org", "orgId")` says that a row is in the shard `org:<its orgId>`. Until now nothing checked it: a write could store organization B's row in A's shard, where B never sees it and A may.
 
@@ -14,7 +14,8 @@ A document of a `.shard(kind, field)` table is written only in the shard `<kind>
 | `patch`, `replace`, `increment` | refused when they give the field another value than the shard's key |
 | `ember import`, `ember import convex` | the document is reported as invalid and left out; with `strict` the batch fails. `--dry-run` and `verify` use the same function |
 | a client's optimistic write | not checked: it shows until the server refuses the mutation, as with every other check of the server |
-| an engine that knows no shard name (some tests) | not checked |
+| a table whose index keys leave the shard key out | refused unless it is that very string, also when it has the same text (`5` for `"5"`, without schema validation) |
+| an engine that knows no shard name (some tests) | not checked, but for such a table |
 
 One function decides: `misplaced` in `packages/server/src/shard-key.ts`.
 
@@ -22,7 +23,7 @@ One function decides: `misplaced` in `packages/server/src/shard-key.ts`.
 
 They stay where they are and stay readable. A write that **keeps** their value is allowed, so they can be changed, repaired (the shard's own key) and deleted. No write gives a row another wrong value. An import of an export that has such rows leaves them out: `ember import ember` names each one and exits 1 (`--allow-missing` accepts it). To bring them, repair them before the export, or import with `.shard()` off.
 
-An app that has `.shard()` on a table and writes it in another kind of shard (usually `global:main`, because the function declares no `shard`) gets `WrongShard` on every insert after the upgrade. The error names both ways out: declare `shard` on the function, or take `.shard()` off the table. Taking it off moves no data and changes no index.
+An app that has `.shard()` on a table and writes it in another kind of shard (usually `global:main`, because the function declares no `shard`) gets `WrongShard` on every insert after the upgrade. The error names both ways out: declare `shard` on the function, or take `.shard()` off the table. Taking it off moves no data. It changes no index in that shard; in one of the right kind, whose keys leave the shard key out, the indexes led by it are built again. There, a table of more than 100,000 rows keeps refusing another key until the operator's upgrade ([key-format-4.md §6](key-format-4.md)).
 
 ## 3. Tables without `.shard()`
 

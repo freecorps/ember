@@ -21,13 +21,13 @@ import {
   type UpperBound,
 } from "@freecorps/ember-values";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
-import { indexFields } from "./ddl.ts";
+import { dbIndex, indexFields } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeValues, type Layout } from "./layout.ts";
-import { keyColumn } from "./storage.ts";
+import { boundWithout, keyColumn, leftOut, type OwnKey } from "./storage.ts";
 import { checkPage, invalidCursor, pageBudget, Places, type PageBudget } from "./page.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import type { TableInfo, TableManifest } from "./schema.ts";
@@ -143,6 +143,8 @@ export interface TableRuntime {
   v3?: boolean;
   /** Compact format 4 (storage.ts, implies `v3`): the key columns hold the fields alone, read by `tieScan`. */
   v4?: boolean;
+  /** The shard key that the keys of indexes led by it leave out (storage.ts), only with `v4`. */
+  own?: OwnKey | undefined;
 }
 
 /** A row read through an index: its encoded key and the decoded document. */
@@ -623,11 +625,20 @@ export function sqlScan(
 ): ScannedRow[] {
   const filter = dataOnly === false ? undefined : fitFilter(opts?.filter, 5);
   const raw = dataOnly === true ? opts?.raw : undefined;
+  const spec = t.own && dbIndex(t.manifest, index);
+  const own = spec && leftOut(spec, t);
+  if (own) {
+    // The shard key that every key of the index starts with is not stored (storage.ts `OwnKey`). Another one finds nothing, without a read.
+    [lo, hi] = [boundWithout(own, lo), boundWithout(own, hi)];
+    if (keyColumn(spec, t) === undefined) return creationScan(exec, t, lo, hi, asc, limit, dataOnly, filter, raw, own.key);
+  }
   if (t.v3 && index === "by_creation_time") return creationScan(exec, t, lo, hi, asc, limit, dataOnly, filter, raw);
-  if (t.v4) return tieScan(exec, t, index, lo, hi, asc, limit, dataOnly, filter, raw);
+  if (t.v4) return tieScan(exec, t, index, lo, hi, asc, limit, dataOnly, filter, raw, own?.key ?? NOTHING);
   const range = t.compact && index === "by_creation_time" ? [rowidBound(lo, false), rowidBound(hi, true), lo, hi, limit] : [lo, hi, limit];
   return rangeScan(exec, t, index, range, asc, dataOnly, filter, raw);
 }
+
+const NOTHING = new Uint8Array(0);
 
 /** Which bounds of a scan are on the pair of key and `_rowid` (format 4): 1 the lower, 2 the upper. The others are on the key alone, which is cheaper. */
 type Pairs = 0 | 1 | 2 | 3;
@@ -643,6 +654,8 @@ function rangeScan(
   filter: PushedFilter | undefined,
   raw: RawExec | undefined,
   pairs: Pairs = 0,
+  /** Format 4: what the keys of the index leave out at their start. */
+  own?: Uint8Array,
 ): ScannedRow[] {
   const sql = scanSql(t, index, asc, dataOnly, filter, pairs);
   const params = filter ? [...filter.params, ...range] : range;
@@ -652,16 +665,16 @@ function rangeScan(
     const out: ScannedRow[] = new Array(rows.length);
     for (let i = 0; i < rows.length; i++) {
       const vals = rows[i]!;
-      out[i] = new RawScannedRow(asBytes(vals[n]), t, vals, 0, filter ? verdict(vals[n + 1]) : undefined, t.v4);
+      out[i] = new RawScannedRow(asBytes(vals[n]), t, vals, 0, filter ? verdict(vals[n + 1]) : undefined, own);
     }
     return out;
   }
-  const kc = keyColumn(index, t)!;
+  const kc = keyColumn(dbIndex(t.manifest, index), t)!;
   const rows = exec(sql, ...params);
   const out: ScannedRow[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    out[i] = new SqlScannedRow(asBytes(row[kc]), t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined, t.v4);
+    out[i] = new SqlScannedRow(asBytes(row[kc]), t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined, own);
   }
   return out;
 }
@@ -691,7 +704,7 @@ const EDGE = 3;
  * A `db` index of format 4 (storage.ts): the rows whose whole key `[fields..., _creationTime, _id]` is in `[lo, hi)`. SQLite has them in the
  * order of the stored key and then `_rowid`, and the statement seeks that pair (`scanSql`), so a bound within a group of equal keys (a
  * cursor, a range on `_creationTime`) reads nothing of the group outside of it, but the `EDGE` rows that `rowidBound` cannot tell: a cursor's
- * own, mostly. Those are at the ends, and go by their whole key.
+ * own, mostly. Those are at the ends, and go by their whole key. `own`: what the stored keys leave out at their start, and `lo` and `hi` too.
  */
 function tieScan(
   exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
@@ -704,8 +717,10 @@ function tieScan(
   dataOnly: boolean | "row",
   filter: PushedFilter | undefined,
   raw: RawExec | undefined,
+  own: Uint8Array,
 ): ScannedRow[] {
-  const fields = t.manifest.indexes.find((i) => i.name === index && i.kind === "db")!.fields.length;
+  const fields = dbIndex(t.manifest, index).fields.length - (own.length ? 1 : 0);
+  const keyOf = (r: ScannedRow): Uint8Array => r.key.subarray(own.length);
   const below = (k: Uint8Array): boolean => compareBytes(k, lo) < 0;
   const past = (k: Uint8Array): boolean => compareBytes(k, hi) >= 0;
   let out: ScannedRow[] = [];
@@ -716,19 +731,19 @@ function tieScan(
     const to = tieBound(b, fields);
     const want = limit - out.length + ((asc ? from : to).tail ? more : 0);
     const range = [from.at, ...(from.tail ? [rowidBound(from.tail, false)] : []), to.at, ...(to.tail ? [rowidBound(to.tail, true)] : []), want];
-    const rows = rangeScan(exec, t, index, range, asc, dataOnly, filter, raw, ((from.tail ? 1 : 0) + (to.tail ? 2 : 0)) as Pairs);
+    const rows = rangeScan(exec, t, index, range, asc, dataOnly, filter, raw, ((from.tail ? 1 : 0) + (to.tail ? 2 : 0)) as Pairs, own);
     const [first, end] = asc ? [below, past] : [past, below];
     let i = 0;
     let n = rows.length;
     // (The row where the last statement ended is read again: what comes after it is after `a`, or before `b`.)
     const again = (k: Uint8Array): boolean => first(k) || (asc ? compareBytes(k, a) < 0 : compareBytes(k, b) >= 0);
-    while (i < n && (asc ? from : to).tail && again(rows[i]!.key)) i++;
-    while (n > i && (asc ? to : from).tail && end(rows[n - 1]!.key)) n--;
+    while (i < n && (asc ? from : to).tail && again(keyOf(rows[i]!))) i++;
+    while (n > i && (asc ? to : from).tail && end(keyOf(rows[n - 1]!))) n--;
     n = Math.min(n, i + limit - out.length);
     const got = i === 0 && n === rows.length ? rows : rows.slice(i, n);
     out = out.length ? out.concat(got) : got;
     if (rows.length < want) break;
-    const last = rows.at(-1)!.key;
+    const last = keyOf(rows.at(-1)!);
     if (asc) a = keySuccessor(last);
     else b = last;
   }
@@ -767,8 +782,8 @@ const HEAVY = new Set(["text", "bytes", "int64"]);
  * A scanned SQL row whose document is decoded on first use: a `.filter()` scan that stops at its n-th match never
  * decodes the rest of the batch. Decoded once (the same object on every read of `doc`). The key of a compact format 3
  * `by_creation_time` row (`creationScan`) is computed on first use too, from `_creationTime` and `_id`: a scan reads
- * only the last one (where it continues or stops) and a cursor's. `tied`: `k` is the key as format 4 stores it, and the whole one is
- * that and those two.
+ * only the last one (where it continues or stops) and a cursor's. `own`: `k` is the key as format 4 stores it, and the whole one is
+ * `own` (what the table's keys leave out, maybe nothing), that, and those two.
  */
 class SqlScannedRow implements ScannedRow {
   private decoded: Doc | undefined;
@@ -778,10 +793,10 @@ class SqlScannedRow implements ScannedRow {
     private readonly raw: SqlRow,
     readonly row: SqlRow | undefined,
     readonly match: boolean | undefined,
-    private tied = false,
+    private own?: Uint8Array,
   ) {}
   get key(): Uint8Array {
-    if (this.tied) (this.k = concatBytes(this.k!, creationKey(this.raw))), (this.tied = false);
+    if (this.own) (this.k = concatBytes(this.own, this.k!, creationKey(this.raw))), (this.own = undefined);
     return (this.k ??= creationKey(this.raw));
   }
   get doc(): Doc {
@@ -802,13 +817,13 @@ class RawScannedRow implements ScannedRow {
     private readonly vals: SqlValue[],
     private readonly base: number,
     readonly match: boolean | undefined,
-    private tied = false,
+    private own?: Uint8Array,
   ) {}
   get key(): Uint8Array {
-    if (this.k && !this.tied) return this.k;
-    const own = encodeKey([Number(this.vals[this.base + 1]), String(this.vals[this.base])]);
-    this.k = this.tied ? concatBytes(this.k!, own) : own;
-    this.tied = false;
+    if (this.k && !this.own) return this.k;
+    const creation = encodeKey([Number(this.vals[this.base + 1]), String(this.vals[this.base])]);
+    this.k = this.own ? concatBytes(this.own, this.k!, creation) : creation;
+    this.own = undefined;
     return this.k;
   }
   get doc(): Doc {
@@ -844,9 +859,9 @@ function cached(cache: WeakMap<TableRuntime, Map<string, string>>, t: TableRunti
 }
 
 function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean | "row", filter: PushedFilter | undefined, pairs: Pairs): string {
-  const k = `${index}\u0000${pairs}${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.v4 ? 2 : t.compact ? 1 : 0}${filter ? `\u0000${filter.sql}` : ""}`;
+  const k = `${index}\u0000${pairs}${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.own ? 3 : t.v4 ? 2 : t.compact ? 1 : 0}${filter ? `\u0000${filter.sql}` : ""}`;
   return cached(scanSqlCache, t, k, () => {
-    const kc = keyColumn(index, t)!;
+    const kc = keyColumn(dbIndex(t.manifest, index), t)!;
     const col = q(kc);
     const dir = asc ? "ASC" : "DESC";
     const pair = `(${col}, "_rowid")`;
@@ -974,6 +989,7 @@ function creationSql(t: TableRuntime, asc: boolean, dataOnly: boolean | "row", l
  * can only be one in the same `_creationTime` as a bound (a cursor's own row): the first statement asks for one more
  * row then, and the scan goes on from the last `_rowid` whenever skipped rows left it short, so the result is exact
  * however many rows a bound skips. With `raw`, rows are arrays: `_rowid`, then `layout.dataColumns`, then the verdict.
+ * Also an index on nothing but the shard key that the table leaves out (`own`, encoded): it starts each row's key, and `lo` and `hi` are without it.
  */
 function creationScan(
   exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
@@ -985,6 +1001,7 @@ function creationScan(
   dataOnly: boolean | "row",
   filter: PushedFilter | undefined,
   raw: RawExec | undefined,
+  own?: Uint8Array,
 ): ScannedRow[] {
   const out: ScannedRow[] = [];
   if (!(limit > 0) || compareBytes(lo, hi) >= 0) return out;
@@ -1015,7 +1032,7 @@ function creationScan(
           key = encodeKey([ct, String(vals[1])]);
           if (compareBytes(key, lo) < 0 || compareBytes(key, hi) >= 0) continue;
         }
-        out.push(new RawScannedRow(key, t, vals, 1, filter ? verdict(vals[1 + n]) : undefined));
+        out.push(new RawScannedRow(own ? NOTHING : key, t, vals, 1, filter ? verdict(vals[1 + n]) : undefined, own));
         if (out.length >= limit) return out;
       }
     } else {
@@ -1030,7 +1047,7 @@ function creationScan(
           key = creationKey(row);
           if (compareBytes(key, lo) < 0 || compareBytes(key, hi) >= 0) continue;
         }
-        out.push(new SqlScannedRow(key, t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined));
+        out.push(new SqlScannedRow(own ? NOTHING : key, t, row, dataOnly === true ? undefined : row, filter ? verdict(row[VERDICT]) : undefined, own));
         if (out.length >= limit) return out;
       }
     }

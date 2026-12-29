@@ -290,7 +290,7 @@ export class ProjectionTarget {
 
   /** The table's next shards of this bucket, by name, after `at`. */
   private own(p: ProjectionDefinition, b: number, at: string): string[] {
-    const key = `"${keyColumn("by_shard", readStorage(this.exec, projectionTableName(p.name)))}"`;
+    const key = `"${keyColumn({ name: "by_shard", fields: ["shard"] }, readStorage(this.exec, projectionTableName(p.name)))}"`;
     const out: string[] = [];
     for (let last = at; ; ) {
       const page = this.exec(`SELECT shard FROM ${quoted(p.name)} WHERE ${key} > ? ORDER BY ${key} LIMIT ${10 * HOP_PAGE + 1}`, encodeKey([last])).map((r) => r.shard as string);

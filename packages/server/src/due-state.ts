@@ -11,7 +11,7 @@ import type { DueSpec } from "./due.ts";
 import { fieldOf } from "./layout.ts";
 import { rowidBound } from "./query.ts";
 import type { SchemaManifest } from "./schema.ts";
-import { keyColumn, readStorage, selectByIds, type TableStorage } from "./storage.ts";
+import { boundWithout, keyColumn, leftOut, readStorage, selectByIds, type OwnKey, type TableStorage } from "./storage.ts";
 import type { Doc, RowChange } from "./types.ts";
 
 /** The runtime table of retry, parked and leased rows (§5.1): `_` prefix, so not the planner's, not in the change log. */
@@ -59,6 +59,8 @@ export type DueBinding = {
   readonly dueFields: readonly string[];
   /** The due field is the `_creationTime` that every index ends in, not one of the index's own fields: storage format 4 keeps it out of the key. */
   readonly tie: boolean;
+  /** The index as `keyColumn` takes it: its name and its own fields. */
+  readonly keyed: { readonly name: string; readonly fields: readonly string[] };
   readonly after: number;
   readonly batch: number;
   /** Absent: the scheduler's. */
@@ -84,6 +86,7 @@ export function dueBindingsOf(manifest: SchemaManifest): DueBinding[] {
         field: spec.field,
         where: prefix.map((f) => fromJSONValue(spec.where?.[f] ?? null)),
         dueFields: declared.slice(0, at + 1),
+        keyed: { name: spec.index, fields: declared.slice(0, -2) },
         tie: at === declared.length - 2, // (..., _creationTime, _id)
         after: spec.after ?? 0,
         batch: spec.batch,
@@ -180,6 +183,8 @@ export type DueParkedRow = { id: string; due: number | null; attempts: number; l
 /** A post-check's outcome per row (§4.2 step 3). */
 export type DuePostCheck = { done: string[]; charged: string[]; parked: string[]; leased: string[] };
 
+const NONE = new Uint8Array(0);
+
 /**
  * The SQL side of the due bindings of one database. Holds only what can be read again (whether `_ember_due` exists,
  * each table's storage): `reset()` after a migration, a restore or an import.
@@ -217,9 +222,15 @@ export class DueStore {
     return s;
   }
 
-  /** The quoted column of the binding's keys. */
-  private column(b: DueBinding): string {
-    return q(keyColumn(b.index, this.storage(b.table))!);
+  /** The quoted column of the binding's keys; undefined: an index on nothing but the shard key that the table leaves out. */
+  private column(b: DueBinding): string | undefined {
+    const column = keyColumn(b.keyed, this.storage(b.table));
+    return column === undefined ? undefined : q(column);
+  }
+
+  /** The shard key that the stored keys leave out. */
+  private own(b: DueBinding): OwnKey | undefined {
+    return leftOut(b.keyed, this.storage(b.table));
   }
 
   /** Whether the due time is the row's `_creationTime` and the stored key does not have it. */
@@ -229,27 +240,34 @@ export class DueStore {
 
   /**
    * The rows of table `t` due at `now` (null: every row in the binding), as `dueKeys` says it of whole keys, and their index order. With the
-   * due time out of the stored key, they are the group of `where` up to a creation time.
+   * due time out of the stored key, they are the group of `where` up to a creation time. With the shard key out of it, `where` names this shard's or no row.
    */
   private due(b: DueBinding, now: number | null): { where: string; params: SqlValue[]; order: string } {
-    const k = `t.${this.column(b)}`;
-    const order = `${k}, t."_rowid"`;
+    const column = this.column(b);
+    const own = this.own(b);
+    const k = `t.${column}`;
+    const order = `${column === undefined ? "" : `${k}, `}t."_rowid"`;
+    if (own && b.where[0] !== own.value) return { where: "0", params: [], order };
     if (!this.tied(b)) {
       const { lo, hiNow, hiAll } = dueKeys(b, now ?? 0);
-      return { where: `${k} >= ? AND ${k} < ?`, params: [lo, now === null ? hiAll : hiNow], order };
+      const bounds = [lo, now === null ? hiAll : hiNow];
+      return { where: `${k} >= ? AND ${k} < ?`, params: own ? bounds.map((x) => boundWithout(own, x)) : bounds, order };
     }
     const max = now === null ? Number.MAX_VALUE : now - b.after;
-    return { where: `${k} = ? AND t."_rowid" <= ? AND t."_creationTime" <= ?`, params: [encodeKey(b.where), rowidBound(encodeKey([max]), true), max], order };
+    const group = column === undefined ? [] : [encodeKey(own ? b.where.slice(1) : b.where)];
+    return { where: `${group.length ? `${k} = ? AND ` : ""}t."_rowid" <= ? AND t."_creationTime" <= ?`, params: [...group, rowidBound(encodeKey([max]), true), max], order };
   }
 
   /** A row's whole key in the binding's index, up to the due field at least (null: not in the index, a sparse key). From `keyCols`. */
   private keyOf(b: DueBinding, r: SqlRow): Uint8Array | null {
-    if (!(r.k instanceof Uint8Array)) return null;
-    return this.tied(b) ? concatBytes(r.k, encodeKey([Number(r.ct)])) : r.k;
+    const own = this.own(b)?.key;
+    const stored = this.column(b) === undefined ? NONE : r.k;
+    if (!(stored instanceof Uint8Array)) return null;
+    return own || this.tied(b) ? concatBytes(own ?? NONE, stored, this.tied(b) ? encodeKey([Number(r.ct)]) : NONE) : stored;
   }
 
   private keyCols(b: DueBinding): string {
-    return `${this.column(b)} AS k${this.tied(b) ? `, "_creationTime" AS ct` : ""}`;
+    return `${this.column(b) ?? "NULL"} AS k${this.tied(b) ? `, "_creationTime" AS ct` : ""}`;
   }
 
   /** The key of each row of `ids` (`keyOf`; absent: no such row). */

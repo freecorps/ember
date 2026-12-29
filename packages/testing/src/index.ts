@@ -448,7 +448,6 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const drivers = new Map<string, ReturnType<typeof createNodeSqliteDriver>>();
   /** What the databases weigh, for V8 to see (template.ts). */
   const weights: ArrayBuffer[] = [];
-  let template: string | undefined;
   /** The R2 bucket of `ctx.storage` (storage.ts). */
   const bucket = new MemoryBucket();
   let closed = false;
@@ -611,7 +610,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         anyOperatorToken: true,
       });
       // (Migrated already, it only reads what it has.)
-      template ??= templateKey(schema);
+      const template = templateKey(schema, shard);
       const copied = fromTemplate(driver.db, template);
       e.migrate();
       if (!copied) keepTemplate(driver.db, template);
