@@ -9,11 +9,11 @@ import { deletedUpTo, refsOf, shapeHasRefs } from "./blobs.ts";
 import { FILES_TABLE, IS_BLOB, wasDeleted } from "./files.ts";
 import { counted as countedNow, openImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
+import { decodeRow, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
 import type { SchemaManifest } from "./schema.ts";
-import { storageAhead, storageTooNew } from "./storage.ts";
+import { keyColumn, storageAhead, storageTooNew } from "./storage.ts";
 import type { IndexSpec, OwnedObject } from "./types.ts";
 
 /** Largest JSON parameter of one bulk statement (DO SQLite caps a value at 2 MB). */
@@ -61,8 +61,8 @@ export type RebuildOptions = {
  * statement. A key is NULL only until it is filled, so one seek in the index tells. A sparse index holds no NULL to find,
  * and its column may have some for good: it always counts as unfilled.
  */
-const maybeUnfilled = (driver: SqlDriver, table: string, index: IndexSpec): boolean =>
-  index.sparse === true || driver.exec(`SELECT 1 AS x FROM ${q(table)} WHERE ${q(keyColumn(index.name))} IS NULL LIMIT 1`).rows.length > 0;
+const maybeUnfilled = (driver: SqlDriver, table: string, index: IndexSpec, column: string): boolean =>
+  index.sparse === true || driver.exec(`SELECT 1 AS x FROM ${q(table)} WHERE ${q(column)} IS NULL LIMIT 1`).rows.length > 0;
 
 /**
  * Everything derived from the documents, for a shard whose last transaction was saved halfway: aggregates, search and
@@ -97,11 +97,12 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
     if (!have) continue;
     // A kind this deployment does not have: its migration drops the index, or refuses.
     const known = { ...t, indexes: t.indexes.filter((i) => i.kind === "db" || kinds.has(i.kind)) };
-    for (const { index, objects } of ownedObjects(table, known, kinds, tableLayout(table, t), have.storage.compact)) {
+    for (const { index, objects } of ownedObjects(table, known, kinds, tableLayout(table, t), have.storage)) {
       if (index.kind === "db") {
         // Without its column or its SQLite index, the next migration makes both and stages it.
-        const there = have.columns.has(keyColumn(index.name)) && objects.length > 0 && objects.every((o) => have.objects.has(o.name));
-        if (!there || !maybeUnfilled(driver, table, index)) continue;
+        const column = keyColumn(index.name, have.storage);
+        const there = column !== undefined && have.columns.has(column) && objects.length > 0 && objects.every((o) => have.objects.has(o.name));
+        if (!there || !maybeUnfilled(driver, table, index, column)) continue;
         stageIndex(driver, table, index.name, index.kind);
         out.staged.push({ table, index: index.name, kind: index.kind });
         continue;
@@ -115,7 +116,8 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
   for (const table of keptTables(m, cur)) {
     const have = cur.tables.get(table)!;
     const name = `${table}__${CREATION_INDEX.name}`;
-    if (have.objects.has(name) && have.columns.has(keyColumn(CREATION_INDEX.name)) && maybeUnfilled(driver, table, CREATION_INDEX)) driver.exec(`DROP INDEX ${q(name)}`);
+    const column = keyColumn(CREATION_INDEX.name, have.storage);
+    if (have.objects.has(name) && column !== undefined && have.columns.has(column) && maybeUnfilled(driver, table, CREATION_INDEX, column)) driver.exec(`DROP INDEX ${q(name)}`);
   }
   if (files) out.refcounts = recountFiles(driver, m, { cur });
   driver.exec(`DELETE FROM "_ember_meta" WHERE "key" = 'version'`);

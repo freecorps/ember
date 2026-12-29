@@ -12,7 +12,7 @@ import { isEmberError } from "./errors.ts";
 import { shapeHasFiles } from "./files.ts";
 import { internalMutationGeneric } from "./functions.ts";
 import { partitionOf } from "./hash.ts";
-import { keyColumn } from "./layout.ts";
+import { keyColumn, readStorage } from "./storage.ts";
 import { isTransactionLimit } from "./limits.ts";
 import type { ProjectionHopRow } from "./projection-feed.ts";
 import { admit, askOf, goesOn, HOP_PAGE, laneAfter, NO_LANE, refill, type HopAnswer, type HopAsk, type HopLane } from "./projection-hop.ts";
@@ -290,7 +290,7 @@ export class ProjectionTarget {
 
   /** The table's next shards of this bucket, by name, after `at`. */
   private own(p: ProjectionDefinition, b: number, at: string): string[] {
-    const key = `"${keyColumn("by_shard")}"`;
+    const key = `"${keyColumn("by_shard", readStorage(this.exec, p.name))}"`;
     const out: string[] = [];
     for (let last = at; ; ) {
       const page = this.exec(`SELECT shard FROM ${quoted(p.name)} WHERE ${key} > ? ORDER BY ${key} LIMIT ${10 * HOP_PAGE + 1}`, encodeKey([last])).map((r) => r.shard as string);

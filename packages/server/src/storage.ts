@@ -58,7 +58,21 @@ export const legacyIdIndex = (table: string): string => `${table}__by_id`;
 const CLASSIC_ID = /"_id"\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i;
 /** Whether a user table's CREATE TABLE text is compact storage. */
 export const isCompactSql = (sql: string): boolean => !CLASSIC_ID.test(sql);
-const CREATION_KEY = /"_k_by_creation_time"\s+BLOB/i;
+
+/**
+ * The columns that hold the keys of a table's `db` indexes, named here and nowhere else (`bun run lint:stored-keys`):
+ * `_k_<index>` = the encoded key `[fields..., _creationTime, _id]`. What reads or writes a key by SQL asks `keyColumn`,
+ * or `storedKeys` (ddl.ts) when it needs the fields too, with the storage of the table it has before it:
+ * what a column holds may differ from one table to the next (docs/design/key-format-4.md).
+ */
+const KEY_PREFIX = "_k_";
+/** Which column holds the key of `index` in a table of this storage; undefined: none does (format 3's `by_creation_time`). */
+export const keyColumn = (index: string, storage: { readonly v3?: boolean | undefined }): string | undefined =>
+  storage.v3 && index === "by_creation_time" ? undefined : `${KEY_PREFIX}${index}`;
+/** The index whose key a column holds; undefined for any other column. */
+export const indexOfKeyColumn = (column: string): string | undefined => (column.startsWith(KEY_PREFIX) ? column.slice(KEY_PREFIX.length) : undefined);
+
+const CREATION_KEY = new RegExp(`"${KEY_PREFIX}by_creation_time"\\s+BLOB`, "i");
 /** Whether a user table's CREATE TABLE text is compact storage format 3 (compact, no `_k_by_creation_time` column). */
 export const isCompactV3Sql = (sql: string): boolean => isCompactSql(sql) && !CREATION_KEY.test(sql);
 /** The storage a user table's CREATE TABLE text describes (`legacy`: whether its `<table>__by_id` index exists). */

@@ -1508,6 +1508,20 @@ describe("lifecycle", () => {
     await until("the delivery", () => count(created) === 1);
   });
 
+  it("a backfill whose last step converts a table's storage: the instance forgets how it was stored", async () => {
+    const shard = "due:compacted";
+    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+    await until("the delivery", () => count(id!) === 1);
+    const known = await inside(shard, (i) => {
+      const s = i as unknown as { engine: { backfillStep: unknown }; backfillTurn(): void; due: { store: { storages: Map<string, unknown> } } };
+      const before = s.due.store.storages.has("sessions");
+      s.engine.backfillStep = () => ({ done: true, processed: 0, indexReady: false, compacted: ["sessions"] });
+      s.backfillTurn();
+      return [before, s.due.store.storages.has("sessions")];
+    });
+    expect(known).toEqual([true, false]);
+  });
+
   it("a restore to a point before the shard's first entry: the runtime table is gone and the due rows are delivered", async () => {
     const shard = "due:restored-table";
     on.sessions = () => null;

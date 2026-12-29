@@ -19,10 +19,10 @@ import { EmberError } from "./errors.ts";
 import { TABLE_SEP } from "./components.ts";
 import { convexTableNumber, mergeForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { internalMutationGeneric } from "./functions.ts";
-import { decodeRow, keyColumn, tableLayout } from "./layout.ts";
+import { decodeRow, tableLayout } from "./layout.ts";
 import { canonicalJson, manifestHash, type GenericShards, type GenericTables, type SchemaDefinition, type SchemaManifest, type TableManifest } from "./schema.ts";
 import { sha256Hex } from "./sha256.ts";
-import { isCompactSql } from "./storage.ts";
+import { CLASSIC_STORAGE, isCompactSql, keyColumn } from "./storage.ts";
 import type { IndexSpec } from "./types.ts";
 
 /** Field types a replica carries (Better Auth's, with dates as ms since epoch). */
@@ -278,7 +278,7 @@ export function replicatedSnapshot(exec: (sql: string, ...params: Array<string |
     if (typeof ddl !== "string") continue;
     // Creation order from an index, not a sort: compact storage's rowid is the creation time (µs); a classic table
     // walks its by_creation_time key ([_creationTime, _id]). Data columns only (no `_k_*` index BLOBs).
-    const order = isCompactSql(ddl) ? `"_rowid"` : `"${keyColumn("by_creation_time")}", "_rowid"`;
+    const order = isCompactSql(ddl) ? `"_rowid"` : `"${keyColumn("by_creation_time", CLASSIC_STORAGE)}", "_rowid"`;
     const cols = layout.dataColumns.map((c) => `"${c.replaceAll('"', '""')}"`).join(", ");
     for (const row of exec(`SELECT ${cols} FROM "${table.replaceAll('"', '""')}" ORDER BY ${order}`)) {
       const doc = decodeRow(layout, row as never) as Record<string, unknown>;

@@ -1,0 +1,78 @@
+// `bun run lint:stored-keys` (docs/design/key-format-4.md §5): the column of a row that holds an index's key is named in
+// one place, `packages/server/src/storage.ts` (`keyColumn`, `indexOfKeyColumn`). What a column holds depends on the storage
+// of its table, so code that writes the name itself would read or write another table's form. The check fails on a string,
+// template or regular expression that names one (`_k_`, or `_k` by itself, to be put together), in packages/*/src, apps/*/src
+// and bench/*, anywhere else. Comments and tests may name it: a test says what a format is.
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import ts from "typescript";
+
+export interface Violation {
+  file: string;
+  line: number;
+  message: string;
+}
+
+/** Files that may name a key column, and why. */
+export const KEY_COLUMN_FILES: Record<string, string> = {
+  "packages/server/src/storage.ts": "keyColumn and indexOfKeyColumn: the one place",
+  "packages/offline/src/indexeddb.ts": "a property of its own IndexedDB records, which hold the whole key in every format",
+};
+
+/** `_k_by_org`, and `_k` alone (`"_k" + "_"`, `LIKE '\\_k\\_%'`, `/^_k[_]/`); not `top_k_results`. */
+const NAME = /(?<![A-Za-z0-9])_k(?![A-Za-z0-9])/;
+
+const holdsName = (node: ts.Node): boolean => {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node)) return NAME.test(node.text);
+  if (ts.isRegularExpressionLiteral(node) || ts.isJsxText(node)) return NAME.test(node.text);
+  // (`_k` is what a destructuring calls a name it throws away.)
+  return ts.isIdentifier(node) && node.text.startsWith("_k_");
+};
+
+/** The places of one file (`path` relative to the repo root) that name a key column where it may not. */
+export const checkFile = (path: string, text: string): Violation[] => (path in KEY_COLUMN_FILES ? [] : namesIn(path, text));
+
+/** Every place in the code of a file that names a key column. */
+export function namesIn(path: string, text: string): Violation[] {
+  if (!NAME.test(text)) return [];
+  const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, path.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const out: Violation[] = [];
+  const visit = (node: ts.Node): void => {
+    if (holdsName(node)) {
+      out.push({ file: path, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, message: `names an index key's column (${node.getText(sf).slice(0, 80)}): ask keyColumn (packages/server/src/storage.ts), or storedKeys (ddl.ts) when the fields matter too, with the table's storage` });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    if (name === "node_modules" || name === "test") return [];
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) return sourceFiles(p);
+    return /\.(tsx?|mts|jsx?|mjs|cjs)$/.test(name) && !name.endsWith(".d.ts") ? [p] : [];
+  });
+}
+
+/** Every violation in packages/*\/src, apps/*\/src and bench/* of the repo at `root`. */
+export function checkRepo(root: string): Violation[] {
+  return ["packages", "apps", "bench"].flatMap((group) =>
+    readdirSync(join(root, group)).flatMap((name) => {
+      const src = group === "bench" ? join(root, group, name) : join(root, group, name, "src");
+      if (!existsSync(src) || !statSync(src).isDirectory()) return [];
+      return sourceFiles(src).flatMap((f) => checkFile(relative(root, f).split("\\").join("/"), readFileSync(f, "utf8")));
+    }),
+  );
+}
+
+if (import.meta.main) {
+  const violations = checkRepo(join(import.meta.dir, ".."));
+  if (violations.length) {
+    for (const v of violations) console.error(`${v.file}:${v.line}: ${v.message}`);
+    console.error(`\nlint:stored-keys: ${violations.length} problem(s) (scripts/check-stored-keys.ts).`);
+    process.exit(1);
+  }
+  console.log("lint:stored-keys: the columns of index keys are named in one place.");
+}

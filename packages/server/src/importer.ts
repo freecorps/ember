@@ -10,7 +10,7 @@ import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
 import { BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobIds, blobPlan, BLOBS_KEPT, BLOBS_NEW, BYTES_TYPE, goneUpTo, makeBlobTables, refsOf, shapeHasBlobs, shapeHasRefs, TABLE_COLUMN, TEXT_TYPE, type BlobPlan } from "./blobs.ts";
 import { writeShapeOf } from "./variants.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
-import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
+import { CLASSIC_STORAGE, ownedObjects, storedKeyOf, storedKeys, type StoredKey } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
 import { blobKey, collectFiles, FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, newStorageId, parseBlobKey, randomToken, shapeHasFiles, STORAGE_ID_PREFIX, wasDeleted } from "./files.ts";
@@ -20,7 +20,7 @@ import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } f
 import { parseId } from "./ids.ts";
 import { finished, importCounting, importTooLarge, importWrote, openImport, settlesAt, touchedTables, touchTable, wasMissing, type OpenImport } from "./import-window.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
+import { decodeRow, encodeFields, tableLayout, type Layout } from "./layout.ts";
 import { classicTables, toClassic } from "./migrate.ts";
 import { countable, jsonChunks, RECOUNT_MAX_ROWS, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
@@ -289,7 +289,7 @@ export class Importer {
     const t = this.writtenHere(table);
     if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
     const layout = tableLayout(table, t);
-    const keys = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
+    const keys = storedKeys(t, CLASSIC_STORAGE);
     const invalid: ImportInvalid[] = [];
     const good: Doc[] = [];
     const checks = { tableOfId: this.d.tableOfId, acceptId: this.d.acceptId, documentSize: this.d.documentSize, shard: this.d.shardName() };
@@ -542,7 +542,7 @@ export class Importer {
         if (shapeHasRefs(t.document)) files = true;
         const layout = tableLayout(table, t);
         const aggs = new Set(aggregatesOf(t).map((a) => a.name));
-        for (const { index, objects } of ownedObjects(table, t, this.d.kinds, layout, false)) {
+        for (const { index, objects } of ownedObjects(table, t, this.d.kinds, layout, CLASSIC_STORAGE)) {
           const external = isExternalKind(this.d.kinds.get(index.kind));
           if (!(index.kind === AGGREGATE_KIND && aggs.has(index.name)) && !external) continue;
           restageIndex(this.d.driver, table, index.name, index.kind, objects);
@@ -722,7 +722,7 @@ export class Importer {
   }
 
   /** Bulk upsert through `json_each(?)` (one bound JSON array per statement), exact for floats (checked back). */
-  private upsert(table: string, layout: Layout, keys: Array<{ column: string; fields: string[]; sparse: boolean }>, docs: Doc[]): void {
+  private upsert(table: string, layout: Layout, keys: readonly StoredKey[], docs: Doc[]): void {
     const cols = ["_id", "_creationTime", ...layout.columns.map((c) => c.field), "_json", ...keys.map((k) => k.column)];
     const blob = new Set([...layout.columns.filter((c) => c.spec.sqlType === "BLOB").map((c) => c.field), ...keys.map((k) => k.column)]);
     const real = ["_creationTime", ...layout.columns.filter((c) => c.spec.sqlType === "REAL").map((c) => c.field)];
@@ -730,7 +730,7 @@ export class Importer {
       const f = encodeFields(layout, doc);
       const values: SqlValue[] = cols.map((c) => (c === "_id" ? doc._id : c === "_creationTime" ? doc._creationTime + 0 : c in f ? f[c]! : null));
       // `k.fields` carries the tiebreakers (always present): sparse means "a declared field is absent", as in the engine.
-      keys.forEach((k, i) => (values[cols.length - keys.length + i] = indexKey(doc, k.fields, k.sparse)));
+      keys.forEach((k, i) => (values[cols.length - keys.length + i] = storedKeyOf(k, doc)));
       // Non-finite numbers and -0 never reach a column (they escape to `_json`), so every value has a JSON form.
       return { values, json: JSON.stringify(values.map((x) => (x instanceof Uint8Array ? hex(x) : x))) };
     });

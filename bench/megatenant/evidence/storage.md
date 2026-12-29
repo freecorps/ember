@@ -7,7 +7,7 @@ Commit `3e3bbe939a`, 2026-12-29; Apple M3, Node v24.22.1, SQLite 3.54.1, in memo
 | **bytes per document** | **3,692.5** | **3,692.5** | **3,680.3** |
 | the table's B-tree | 2,056.1 | 2,056.1 | 2,053.1 |
 | of that, the rows | 1,624.3 | 1,670.3 | 1,639.6 |
-| of the rows, `_k_*` columns | 1,238.1 | 1,283.1 | 1,254.5 |
+| of the rows, index key columns | 1,238.1 | 1,283.1 | 1,254.5 |
 | of the table, left empty in its pages | 408.8 | 362.8 | 398.4 |
 | the indexes' B-trees | 1,636.4 | 1,636.4 | 1,627.3 |
 | bytes per document without the empty space of pages | 3,091.7 | 3,137.7 | 3,087.9 |

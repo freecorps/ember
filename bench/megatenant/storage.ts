@@ -9,7 +9,7 @@
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
 // a database of its own, the formats taking turns.
 
-import { createEngine, DocSetHash, makeConvexId, mutationGeneric, queryGeneric, seededRandom, type Engine } from "@freecorps/ember-server";
+import { createEngine, DocSetHash, indexOfKeyColumn, makeConvexId, mutationGeneric, queryGeneric, seededRandom, type Engine } from "@freecorps/ember-server";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { percentile, spread } from "./stats.ts";
 import { ORG, storageData, storageSchema, TABLE } from "./storage-shape.ts";
@@ -89,18 +89,18 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
     `SELECT m.name AS name, m.type AS type, sum(s.pgsize) AS bytes, sum(s.unused) AS unused, sum(s.payload) AS payload FROM dbstat s JOIN sqlite_master m ON m.name = s.name WHERE m.tbl_name = ? GROUP BY m.name, m.type ORDER BY m.name`,
     table,
   );
-  const columns = all(`SELECT name FROM pragma_table_info(?) WHERE name LIKE '\\_k\\_%' ESCAPE '\\'`, table).map((c) => String(c.name));
+  const columns = all(`SELECT name FROM pragma_table_info(?)`, table).map((c) => String(c.name)).filter((c) => indexOfKeyColumn(c) !== undefined);
   const lengths = columns.length ? all(`SELECT ${columns.map((c) => `sum(length("${c}")) AS "${c}"`).join(", ")} FROM "${table}"`)[0]! : {};
   const per = (bytes: unknown) => Number(bytes ?? 0) / rows;
   const own = per(objects.find((o) => o.type === "table")?.bytes);
   const row = per(objects.find((o) => o.type === "table")?.payload);
   const unused = objects.reduce((n, o) => n + per(o.unused), 0);
   const trees = objects.filter((o) => o.type === "index");
-  const names = new Set([...trees.map((o) => String(o.name).replace(`${table}__`, "")), ...columns.map((c) => c.slice(3))]);
+  const names = new Set([...trees.map((o) => String(o.name).replace(`${table}__`, "")), ...columns.map((c) => indexOfKeyColumn(c)!)]);
   const indexes = [...names].map((name) => ({
     name,
     tree: round(per(trees.find((o) => String(o.name).replace(`${table}__`, "") === name)?.bytes)),
-    column: round(per(lengths[`_k_${name}`])),
+    column: round(columns.reduce((n, c) => n + (indexOfKeyColumn(c) === name ? per(lengths[c]) : 0), 0)),
   }));
   const indexesPerDoc = trees.reduce((n, o) => n + per(o.bytes), 0);
   const keyColumns = columns.reduce((n, c) => n + per(lengths[c]), 0);

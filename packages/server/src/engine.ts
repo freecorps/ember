@@ -6,7 +6,7 @@ import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, 
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
-import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
+import { CLASSIC_STORAGE, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
@@ -44,7 +44,7 @@ import { Importer } from "./importer.ts";
 import { importOfOlder, leftByOlder, openImport, openIn, WINDOW_METAS, type OpenImport } from "./import-window.ts";
 import { countRefs } from "./rebuild.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
-import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, keyColumn, layoutOf, tableLayout, type Layout } from "./layout.ts";
+import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import { sameKeyFields } from "./matchIndex.ts";
 import {
   applyMigration,
@@ -824,9 +824,9 @@ class EngineImpl implements Engine {
   private readonly tables = new Map<
     string,
     TableRuntime & {
-      /** db indexes (key columns): `sparse` ones hold NULL for a document missing one of `fields` (`indexKey`). */
-      keyIndexes: Array<{ name: string; fields: string[]; sparse: boolean }>;
-      /** Top-level field -> the `keyIndexes` whose key reads it (a patch recomputes only those keys). */
+      /** The keys a row holds in this `storage` (`setStorage`): `sparse` ones are NULL for a document missing one of `fields`. */
+      keyIndexes: StoredKey[];
+      /** Top-level field -> positions of the `keyIndexes` whose key reads it (a patch recomputes only those keys). */
       keyIndexesOf: Map<string, number[]>;
       /** The select list of a read that only decodes documents (`Layout.dataColumns`, quoted). */
       dataColumnsSql: string;
@@ -913,7 +913,7 @@ class EngineImpl implements Engine {
     this.e2eeAllow = o.e2eeAllow;
     for (const [name, t] of Object.entries(this.manifest.tables)) {
       const layout: Layout = tableLayout(name, t);
-      const keyIndexes = dbIndexesOf(t).map((i) => ({ name: i.name, fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
+      const keyIndexes = storedKeys(t, CLASSIC_STORAGE);
       const aggregates = aggregatesOf(t);
       const hasFiles = shapeHasFiles(t.document);
       this.tables.set(name, {
@@ -1035,9 +1035,7 @@ class EngineImpl implements Engine {
       this.nowMigrated();
       this.staged = new Map(staged.map((r) => [`${r.tbl}\u0000${r.name}`, { cursor: Number(r.cursor), until: Number(r.until) }] as const));
       for (const t of this.tables.values()) {
-        t.storage = storageFromSnapshot(snap, t.name);
-        t.compact = t.storage.compact;
-        t.v3 = t.storage.v3;
+        this.setStorage(t, storageFromSnapshot(snap, t.name));
       }
       this.foreign = parseForeignIds(snap.meta?.get(FOREIGN_IDS_META));
       return { changed: false, fromVersion: from, toVersion: this.manifest.version, steps: [], staged: staged.map((r) => ({ table: String(r.tbl), index: String(r.name), kind: String(r.kind) })) };
@@ -1104,10 +1102,17 @@ class EngineImpl implements Engine {
       snap.objects.set(String(r.name), { type: String(r.type), sql: typeof r.sql === "string" ? r.sql : "" });
     }
     for (const t of this.tables.values()) {
-      t.storage = storageFromSnapshot(snap, t.name);
-      t.compact = t.storage.compact;
-      t.v3 = t.storage.v3;
+      this.setStorage(t, storageFromSnapshot(snap, t.name));
     }
+  }
+
+  /** What a table's storage decides: how it is read, and the keys its rows hold. */
+  private setStorage(t: ReturnType<EngineImpl["table"]>, storage: TableStorage): void {
+    t.storage = storage;
+    t.compact = storage.compact;
+    t.v3 = storage.v3;
+    t.keyIndexes = storedKeys(t.manifest, storage);
+    t.keyIndexesOf = keyIndexesByField(t.keyIndexes);
   }
 
   indexReady(table: string, index: string): boolean {
@@ -1116,7 +1121,7 @@ class EngineImpl implements Engine {
 
   backfillStep(limit = 500): BackfillProgress {
     this.ensureMigrated();
-    let progress = backfillStep(this.driver, this.manifest, this.kinds, limit);
+    let progress = backfillStep(this.driver, this.manifest, this.kinds, limit, (table) => this.table(table).storage);
     this.refreshStaged();
     // A conversion that waited for this backfill runs once it is done (no new boot needed).
     if (progress.done && this.storageBehind()) {
@@ -1825,20 +1830,20 @@ class EngineImpl implements Engine {
      * document), so it is compared from the documents, without reading the `_k_*` BLOB, except in the rare case
      * `keyOfBefore` refuses (then `stored` reads it).
      */
-    const keyChanged = (t: ReturnType<EngineImpl["table"]>, before: Doc, doc: Doc, ix: { name: string; fields: readonly string[]; sparse: boolean }, stored: (column: string) => SqlValue | undefined): Uint8Array | null | undefined => {
+    const keyChanged = (t: ReturnType<EngineImpl["table"]>, before: Doc, doc: Doc, ix: StoredKey, stored: (column: string) => SqlValue | undefined): Uint8Array | null | undefined => {
       // A key a staged backfill has not written yet (NULL: every write outside a window sets it) is left to the
       // backfill, which writes every row it reaches. Below, documents with the same key fields mean no write either.
       if (!keyOfBefore(t, before, ix.fields)) {
-        const storedKey = stored(keyColumn(ix.name));
-        const key = indexKey(doc, ix.fields, ix.sparse);
+        const storedKey = stored(ix.column);
+        const key = storedKeyOf(ix, doc);
         // A sparse index's NULL is also "not in the index": the document entering it sets its key.
         if (storedKey == null) return ix.sparse && key ? key : undefined;
         if (key === null) return null;
         return sameSqlValue(storedKey, key) ? undefined : key;
       }
       if (sameKeyFields(before, doc, ix.fields)) return undefined;
-      const key = indexKey(doc, ix.fields, ix.sparse);
-      const was = indexKey(before, ix.fields, ix.sparse);
+      const key = storedKeyOf(ix, doc);
+      const was = storedKeyOf(ix, before);
       if (key === null) return was === null ? undefined : null;
       return was !== null && sameSqlValue(was, key) ? undefined : key;
     };
@@ -1851,13 +1856,10 @@ class EngineImpl implements Engine {
     const rowValues = (t: ReturnType<EngineImpl["table"]>, doc: Doc, before?: { doc: Doc; stored: (column: string) => SqlValue | undefined }): Array<[string, SqlValue]> => {
       const cols = encodeFields(t.layout, doc);
       const out: Array<[string, SqlValue]> = Object.entries(cols);
-      // Compact format 3: no `by_creation_time` key column (`_rowid` is its order). Skipped by name, not position.
-      const v3 = t.storage.v3;
       for (const i of t.keyIndexes) {
-        if (v3 && i.name === "by_creation_time") continue;
         // An insert sets every key column (NULL: a sparse index without the document): the INSERT's columns are fixed.
-        const key = before ? keyChanged(t, before.doc, doc, i, before.stored) : indexKey(doc, i.fields, i.sparse);
-        if (key !== undefined) out.push([keyColumn(i.name), key]);
+        const key = before ? keyChanged(t, before.doc, doc, i, before.stored) : storedKeyOf(i, doc);
+        if (key !== undefined) out.push([i.column, key]);
       }
       return out;
     };
@@ -1941,7 +1943,7 @@ class EngineImpl implements Engine {
       for (const i of indexes) {
         const ix = t.keyIndexes[i]!;
         const key = keyChanged(t, before, doc, ix, stored);
-        if (key !== undefined) out.push([keyColumn(ix.name), key]);
+        if (key !== undefined) out.push([ix.column, key]);
       }
       return out;
     };
