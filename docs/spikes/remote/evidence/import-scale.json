@@ -1,0 +1,443 @@
+{
+  "at": "2026-12-29T17:46:38.515Z",
+  "worker": {
+    "p50": 25.8,
+    "p95": 42.8
+  },
+  "loads": [
+    {
+      "name": "warm",
+      "documents": 4969,
+      "shards": 10,
+      "concurrency": 16,
+      "seconds": 1.3,
+      "loadSeconds": 0.93,
+      "documentsPerSecond": 5352,
+      "documentsPerRequest": 354.9,
+      "calls": {
+        "capabilities": {
+          "requests": 1,
+          "p50": 18.5,
+          "p95": 18.5,
+          "max": 18.5,
+          "megabytes": 0
+        },
+        "import/load": {
+          "requests": 14,
+          "p50": 577,
+          "p95": 754.5,
+          "max": 754.5,
+          "megabytes": 1.13
+        },
+        "import/finish": {
+          "requests": 10,
+          "p50": 199.2,
+          "p95": 225.4,
+          "max": 225.4,
+          "megabytes": 0
+        }
+      },
+      "files": {
+        "entries": 0,
+        "imported": 0,
+        "skipped": 0,
+        "missingBytes": 0,
+        "shaMismatch": 0,
+        "uploads": 0
+      },
+      "rows": {
+        "written": 17782,
+        "read": 120005
+      },
+      "rowsPerDocument": 3.58,
+      "missing": [],
+      "warnings": [
+        "table attachments of ember/schema.ts is not in the snapshot"
+      ],
+      "verify": {
+        "seconds": 0.4,
+        "ok": true,
+        "compared": 70,
+        "mismatches": 0,
+        "calls": {
+          "capabilities": {
+            "requests": 1,
+            "p50": 23.1,
+            "p95": 23.1,
+            "max": 23.1,
+            "megabytes": 0
+          },
+          "import/hash": {
+            "requests": 10,
+            "p50": 234.8,
+            "p95": 329.6,
+            "max": 329.6,
+            "megabytes": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "c16",
+      "documents": 31973,
+      "shards": 16,
+      "concurrency": 16,
+      "seconds": 2.5,
+      "loadSeconds": 2.01,
+      "documentsPerSecond": 15909,
+      "documentsPerRequest": 450.3,
+      "calls": {
+        "capabilities": {
+          "requests": 1,
+          "p50": 29.1,
+          "p95": 29.1,
+          "max": 29.1,
+          "megabytes": 0
+        },
+        "import/load": {
+          "requests": 71,
+          "p50": 357.9,
+          "p95": 758.7,
+          "max": 819.4,
+          "megabytes": 7.23
+        },
+        "import/finish": {
+          "requests": 16,
+          "p50": 194.1,
+          "p95": 229.1,
+          "max": 229.1,
+          "megabytes": 0
+        }
+      },
+      "files": {
+        "entries": 0,
+        "imported": 0,
+        "skipped": 0,
+        "missingBytes": 0,
+        "shaMismatch": 0,
+        "uploads": 0
+      },
+      "rows": {
+        "written": 106961,
+        "read": 456168
+      },
+      "rowsPerDocument": 3.35,
+      "missing": [],
+      "warnings": [
+        "table attachments of ember/schema.ts is not in the snapshot"
+      ],
+      "verify": {
+        "seconds": 0.7,
+        "ok": true,
+        "compared": 112,
+        "mismatches": 0,
+        "calls": {
+          "capabilities": {
+            "requests": 1,
+            "p50": 26.4,
+            "p95": 26.4,
+            "max": 26.4,
+            "megabytes": 0
+          },
+          "import/hash": {
+            "requests": 24,
+            "p50": 255,
+            "p95": 345.5,
+            "max": 360.1,
+            "megabytes": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "c64",
+      "documents": 64195,
+      "shards": 64,
+      "concurrency": 64,
+      "seconds": 3.2,
+      "loadSeconds": 2.26,
+      "documentsPerSecond": 28414,
+      "documentsPerRequest": 391.4,
+      "calls": {
+        "capabilities": {
+          "requests": 1,
+          "p50": 25.6,
+          "p95": 25.6,
+          "max": 25.6,
+          "megabytes": 0
+        },
+        "import/load": {
+          "requests": 164,
+          "p50": 429.6,
+          "p95": 1248.8,
+          "max": 1460.4,
+          "megabytes": 14.52
+        },
+        "import/finish": {
+          "requests": 64,
+          "p50": 206.8,
+          "p95": 245.7,
+          "max": 638.4,
+          "megabytes": 0
+        }
+      },
+      "files": {
+        "entries": 0,
+        "imported": 0,
+        "skipped": 0,
+        "missingBytes": 0,
+        "shaMismatch": 0,
+        "uploads": 0
+      },
+      "rows": {
+        "written": 227930,
+        "read": 1188644
+      },
+      "rowsPerDocument": 3.55,
+      "missing": [],
+      "warnings": [
+        "table attachments of ember/schema.ts is not in the snapshot"
+      ],
+      "verify": {
+        "seconds": 0.7,
+        "ok": true,
+        "compared": 448,
+        "mismatches": 0,
+        "calls": {
+          "capabilities": {
+            "requests": 1,
+            "p50": 19,
+            "p95": 19,
+            "max": 19,
+            "megabytes": 0
+          },
+          "import/hash": {
+            "requests": 64,
+            "p50": 234.2,
+            "p95": 295.7,
+            "max": 360.8,
+            "megabytes": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "many",
+      "documents": 28859,
+      "shards": 900,
+      "concurrency": 64,
+      "seconds": 9.5,
+      "loadSeconds": 6.35,
+      "documentsPerSecond": 4547,
+      "documentsPerRequest": 32.1,
+      "calls": {
+        "capabilities": {
+          "requests": 1,
+          "p50": 21.6,
+          "p95": 21.6,
+          "max": 21.6,
+          "megabytes": 0
+        },
+        "import/load": {
+          "requests": 900,
+          "p50": 411.7,
+          "p95": 595.4,
+          "max": 774.2,
+          "megabytes": 6.93
+        },
+        "import/finish": {
+          "requests": 900,
+          "p50": 201,
+          "p95": 243.1,
+          "max": 325.6,
+          "megabytes": 0.02
+        }
+      },
+      "files": {
+        "entries": 0,
+        "imported": 0,
+        "skipped": 0,
+        "missingBytes": 0,
+        "shaMismatch": 0,
+        "uploads": 0
+      },
+      "rows": {
+        "written": 440511,
+        "read": 7675818
+      },
+      "rowsPerDocument": 15.26,
+      "missing": [],
+      "warnings": [
+        "table attachments of ember/schema.ts is not in the snapshot"
+      ],
+      "verify": {
+        "seconds": 2.7,
+        "ok": true,
+        "compared": 6300,
+        "mismatches": 0,
+        "calls": {
+          "capabilities": {
+            "requests": 1,
+            "p50": 54.5,
+            "p95": 54.5,
+            "max": 54.5,
+            "megabytes": 0
+          },
+          "import/hash": {
+            "requests": 900,
+            "p50": 160.5,
+            "p95": 190.9,
+            "max": 623.3,
+            "megabytes": 0
+          }
+        }
+      }
+    }
+  ],
+  "files": {
+    "large": "8 of 15 MB",
+    "same": "30 of 1 MB with the same bytes",
+    "name": "files",
+    "concurrency": 64,
+    "shards": 10,
+    "documents": 38,
+    "seconds": 26.3,
+    "loadSeconds": 0.56,
+    "documentsPerSecond": 68,
+    "documentsPerRequest": 3.8,
+    "calls": {
+      "capabilities": {
+        "requests": 1,
+        "p50": 24.1,
+        "p95": 24.1,
+        "max": 24.1,
+        "megabytes": 0
+      },
+      "import/load": {
+        "requests": 10,
+        "p50": 507.4,
+        "p95": 561,
+        "max": 561,
+        "megabytes": 0.01
+      },
+      "import/blob": {
+        "requests": 38,
+        "p50": 3810.8,
+        "p95": 9893.5,
+        "max": 15744.8,
+        "megabytes": 150
+      },
+      "import/files": {
+        "requests": 10,
+        "p50": 510.4,
+        "p95": 557.6,
+        "max": 557.6,
+        "megabytes": 0.01
+      },
+      "import/finish": {
+        "requests": 10,
+        "p50": 173.3,
+        "p95": 205.2,
+        "max": 205.2,
+        "megabytes": 0
+      }
+    },
+    "files": {
+      "entries": 38,
+      "imported": 38,
+      "skipped": 0,
+      "missingBytes": 0,
+      "shaMismatch": 0,
+      "uploads": 38
+    },
+    "rows": {
+      "written": 388,
+      "read": 9382
+    },
+    "rowsPerDocument": 10.21,
+    "missing": [],
+    "warnings": [
+      "table audit of ember/schema.ts is not in the snapshot",
+      "table customers of ember/schema.ts is not in the snapshot",
+      "table invoices of ember/schema.ts is not in the snapshot",
+      "table orderLines of ember/schema.ts is not in the snapshot",
+      "table orders of ember/schema.ts is not in the snapshot",
+      "table products of ember/schema.ts is not in the snapshot",
+      "table stockMovements of ember/schema.ts is not in the snapshot"
+    ],
+    "verify": {
+      "seconds": 0.3,
+      "ok": true,
+      "compared": 20,
+      "mismatches": 0,
+      "calls": {
+        "capabilities": {
+          "requests": 1,
+          "p50": 20.6,
+          "p95": 20.6,
+          "max": 20.6,
+          "megabytes": 0
+        },
+        "import/hash": {
+          "requests": 10,
+          "p50": 154,
+          "p95": 171.2,
+          "max": 171.2,
+          "megabytes": 0
+        }
+      }
+    }
+  },
+  "errors": [
+    "outcome unknown of the Worker",
+    "outcome unknown of the Worker",
+    "outcome unknown of the Worker",
+    "outcome unknown of the Worker",
+    "outcome unknown of the Worker"
+  ],
+  "rowsWritten": 793572,
+  "teardown": {
+    "log": [
+      "  detached ember-bench-import-s150ab5 from queue ember-bench-import-s150ab5-files",
+      "  deleted worker ember-bench-import-s150ab5",
+      "  deleted queue ember-bench-import-s150ab5-files",
+      "  warning: bucket ember-bench-import-s150ab5 was kept (The bucket you tried to delete (ember-bench-import-s150ab5) is not empty (account <ACCOUNT_ID>).): empty it, then delete it"
+    ],
+    "after": {
+      "workers": {
+        "all": 31,
+        "bench": []
+      },
+      "queues": {
+        "all": 10,
+        "bench": []
+      },
+      "buckets": {
+        "all": 13,
+        "bench": [
+          "ember-bench-import-s150ab5"
+        ]
+      },
+      "d1": {
+        "all": 7,
+        "bench": []
+      },
+      "namespaces": {
+        "all": 23,
+        "bench": []
+      }
+    },
+    "at": "2026-12-29T17:49:26.429Z",
+    "left": [
+      "ember-bench-import-s150ab5"
+    ]
+  },
+  "analytics": {
+    "objects": {
+      "durableObjectsPeriodicGroups": []
+    },
+    "calls": {
+      "durableObjectsInvocationsAdaptiveGroups": []
+    }
+  }
+}
