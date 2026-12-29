@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import type { Project } from "./config.ts";
 import { replaceFile, syncFolder } from "./import-files.ts";
 import { ImportLog, type LogEntry } from "./import-log.ts";
-import { readPlan, shardHash, sortPart, type PlanPart } from "./import-plan.ts";
+import { dropPieces, hashFile, readPlan, shardHash, sortPart, type PlanPart } from "./import-plan.ts";
 import { SentRecord, type Place } from "./import-record.ts";
 
 export type Left = { documents: number; shards: string[]; file: string };
@@ -65,6 +65,9 @@ export type PlanMeta = {
   pass: Record<string, PassTable>;
   /** Warnings of the pass. */
   warnings: string[];
+  /** The SHA-256 of `refs.jsonl`, and of `places.jsonl`. */
+  refs: string;
+  places: string;
 };
 
 /** A set of line numbers. */
@@ -194,7 +197,8 @@ export class LivePlan {
   /** null: there is no whole plan in `dir`. */
   static async open(dir: string, look = false): Promise<LivePlan | null> {
     const meta = readPlan<PlanMeta>(dir);
-    if (!meta) return null;
+    if (!meta || (await hashFile(join(dir, "places.jsonl"))) !== meta.places) return null;
+    if (!look) dropPieces(dir);
     const entries: LogEntry[] = [];
     const log = await ImportLog.open(join(dir, "log.jsonl"), meta.id, (e) => void entries.push(e), look);
     if (!log) return null;
@@ -311,7 +315,7 @@ export type Opened = {
   /** null: there is none. */
   places: Places | null;
   live: LivePlan | null;
-  /** There is a state, and no whole record of where its documents went. */
+  /** Documents were sent and the record does not say where: `route` cannot be compared for them. */
   gap: boolean;
   close(): Promise<void>;
 };
@@ -361,7 +365,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
       }
       const over = new Set(finished);
       state = { ...rest, version: 2, tables: Object.fromEntries(Object.entries(tables).map(([t, { line: _l, ...x }]) => [t, x])), open: begun.filter((s) => !over.has(s)) };
-      gap = record ? Object.entries(tables).some(([t, x]) => !record!.covers(t, x.line)) : begun.length > 0;
+      gap = begun.length > 0 && !record;
       if (!look) {
         const id = "0";
         writeKnown(join(at.dir, at.known(id)), known);
@@ -377,6 +381,8 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
         if (!fresh) throw e;
       }
     }
+    // (Each run says it: the record keeps such a hole, see `settle`.)
+    if (record) for (const [t, lines] of known) gap ||= record.lacks(t, lines);
     if (!look) {
       for (const x of at.ids()) {
         if (x.plan ? x.id === state?.plan : at.known(x.id) === state?.known) continue;
@@ -392,7 +398,8 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
     let places: Places | null = record;
     if (live && look) {
       const plan = await SentRecord.open(join(live.dir, "places.jsonl"), true);
-      places = withPlan(record, plan, (await linesFor(live, fresh)).tried);
+      const tried = live.lines().then((x) => x.tried);
+      places = withPlan(record, plan, await (fresh ? tried.catch(() => null) : tried));
     }
     const out: Opened = {
       state, known, places, live, gap,
@@ -409,20 +416,33 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
   }
 }
 
-/** (With `--fresh` a plan that cannot be read is no end: all of its documents may be there, and none is known to be.) */
-const linesFor = (live: LivePlan, fresh: boolean): ReturnType<LivePlan["lines"]> => (fresh ? live.lines().catch(() => ({ done: new Map(), tried: null })) : live.lines());
 
 /**
  * Ends the plan of `o`: what was sent of it goes to the known set and the record, and then the state file no longer names it. A stop before
  * that finds the same plan again, and does the same. `done`: its tables are.
+ *
+ * `fresh`: a plan that cannot be read is no end. All of its documents may be there and none is known to be, which only `--fresh` can go on
+ * from: so it is in the memory of this run alone, and the files stay as they are until `startPlan`.
  */
 export async function settle(at: ImportPaths, o: Opened, { done = false, fresh = false } = {}): Promise<void> {
   const { live, state } = o;
   if (!live || !state) return;
   const plan = await SentRecord.open(join(live.dir, "places.jsonl"), true);
   const next = `${at.sent}.tmp`;
+  const found = await live.lines().catch((e: unknown) => {
+    if (fresh) return null;
+    plan.close();
+    throw e;
+  });
+  if (!found) {
+    o.places = withPlan(o.places, plan, null);
+    state.open = [...new Set([...state.open, ...live.shards()])].sort();
+    delete state.plan;
+    o.live = null;
+    return live.log.close();
+  }
   try {
-    const { done: answered, tried } = await linesFor(live, fresh);
+    const { done: answered, tried } = found;
     for (const t of plan.tables()) {
       const place = plan.reader(t);
       const has = answered?.get(t);

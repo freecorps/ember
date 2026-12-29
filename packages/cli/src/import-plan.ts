@@ -8,12 +8,12 @@
 //   refs.jsonl     the files that documents name, with the shards of those documents
 //   log.jsonl      what was sent of it (import-log.ts)
 
-import { createHash, type Hash } from "node:crypto";
-import { appendFileSync, closeSync, createReadStream, fsyncSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, type Hash } from "node:crypto";
+import { appendFileSync, closeSync, createReadStream, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import type { OutBody } from "./import-bodies.ts";
 import { replaceFile, syncFolder } from "./import-files.ts";
+import { splitLines } from "./zip.ts";
 
 /** A body in `<part>.bodies`: id, size, whether it is text, and where it starts. */
 type BodyRef = [id: string, size: number, text: 0 | 1, at: number];
@@ -23,7 +23,7 @@ type Head = [shard: string, table: number, ct: number | null, id: string, line: 
 export type PlannedDoc = { shard: string; table: number; ct: number | null; id: string; line: number; json: string; bodies: OutBody[] };
 
 /** `docs`: its lines, those that are only bodies too. */
-export type PlanPart = { docs: number; size: number; sha256: string; bodies: number };
+export type PlanPart = { docs: number; size: number; sha256: string; bodies: number; bodiesSha256: string };
 
 const MB = 1024 * 1024;
 const BUFFERS = 256 * MB;
@@ -49,7 +49,7 @@ const syncFile = (path: string): void => {
 };
 
 export class PlanWriter {
-  private readonly parts: Array<{ lines: string[]; bytes: number; docs: number; size: number; hash: Hash; bodies: Uint8Array[]; bodyBytes: number; bodySize: number }>;
+  private readonly parts: Array<{ lines: string[]; bytes: number; docs: number; size: number; hash: Hash; bodies: Uint8Array[]; bodyBytes: number; bodySize: number; bodyHash: Hash }>;
   private readonly partOf = new Map<string, number>();
   private readonly buffer: number;
   readonly dir: string;
@@ -60,7 +60,7 @@ export class PlanWriter {
     // (It has the documents themselves.)
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.buffer = Math.min(MB, Math.floor(BUFFERS / parts));
-    this.parts = Array.from({ length: parts }, () => ({ lines: [], bytes: 0, docs: 0, size: 0, hash: createHash("sha256"), bodies: [], bodyBytes: 0, bodySize: 0 }));
+    this.parts = Array.from({ length: parts }, () => ({ lines: [], bytes: 0, docs: 0, size: 0, hash: createHash("sha256"), bodies: [], bodyBytes: 0, bodySize: 0, bodyHash: createHash("sha256") }));
   }
 
   add(d: Omit<PlannedDoc, "bodies">, bodies: readonly OutBody[]): void {
@@ -87,7 +87,10 @@ export class PlanWriter {
   private write(n: number): void {
     const p = this.parts[n]!;
     if (p.bodyBytes) {
-      for (const b of p.bodies) appendFileSync(join(this.dir, `${n}.bodies`), b);
+      for (const b of p.bodies) {
+        appendFileSync(join(this.dir, `${n}.bodies`), b);
+        p.bodyHash.update(b);
+      }
       p.bodySize += p.bodyBytes;
       [p.bodies, p.bodyBytes] = [[], 0];
     }
@@ -105,33 +108,59 @@ export class PlanWriter {
       this.write(n);
       if (p.size) syncFile(join(this.dir, String(n)));
       if (p.bodySize) syncFile(join(this.dir, `${n}.bodies`));
-      return { docs: p.docs, size: p.size, sha256: p.hash.digest("hex"), bodies: p.bodySize };
+      return { docs: p.docs, size: p.size, sha256: p.hash.digest("hex"), bodies: p.bodySize, bodiesSha256: p.bodyHash.digest("hex") };
     });
   }
 }
 
-/** The files that documents name, with the shards that name them. */
-export function writeRefs(dir: string, refs: ReadonlyMap<string, ReadonlySet<string>>): void {
+/** null: there is no such file. */
+export async function hashFile(path: string): Promise<string | null> {
+  const hash = createHash("sha256");
+  try {
+    for await (const b of createReadStream(path, { highWaterMark: MB })) hash.update(b as Buffer);
+  } catch (e) {
+    if ((e as { code?: string }).code === "ENOENT") return null;
+    throw e;
+  }
+  return hash.digest("hex");
+}
+
+/** The files that documents name, with the shards that name them. The SHA-256 of what it wrote. */
+export function writeRefs(dir: string, refs: ReadonlyMap<string, ReadonlySet<string>>): string {
+  const hash = createHash("sha256");
   const path = join(dir, "refs.jsonl");
   writeFileSync(path, "");
   let some: string[] = [];
   const write = () => {
-    if (some.length) appendFileSync(path, some.join(""));
+    const text = some.join("");
+    appendFileSync(path, text);
+    hash.update(text);
     some = [];
   };
   for (const [id, shards] of refs) if (some.push(`${JSON.stringify([id, ...shards])}\n`) >= 10_000) write();
   write();
   syncFile(path);
+  return hash.digest("hex");
 }
 
-export async function readRefs(dir: string): Promise<Map<string, Set<string>>> {
+export async function readRefs(dir: string, sha256: string): Promise<Map<string, Set<string>>> {
+  const path = join(dir, "refs.jsonl");
   const out = new Map<string, Set<string>>();
-  for await (const line of createInterface({ input: createReadStream(join(dir, "refs.jsonl")), crlfDelay: Infinity })) {
-    const [id, ...shards] = JSON.parse(line) as [string, ...string[]];
-    out.set(id, new Set(shards));
+  const hash = createHash("sha256");
+  try {
+    for await (const line of linesOf(path, MB)) {
+      hash.update(line).update("\n");
+      const [id, ...shards] = JSON.parse(line.toString("utf8")) as [string, ...string[]];
+      out.set(id, new Set(shards));
+    }
+  } catch {
+    throw damaged(path);
   }
+  if (hash.digest("hex") !== sha256) throw damaged(path);
   return out;
 }
+
+const damaged = (path: string) => new Error(`${path}, a part of this import's plan, is damaged. Nothing of it was sent now. Run the import again with --fresh: every document is then sent again, over what the app changed since`);
 
 /** The plan is whole from here on: what `meta` says is on disk before `plan.json` is. */
 export function endPlan(dir: string, meta: object): void {
@@ -143,19 +172,7 @@ type Key = Pick<PlannedDoc, "shard" | "table" | "ct" | "id" | "line">;
 const compare = (a: Key, b: Key): number =>
   a.shard !== b.shard ? (a.shard < b.shard ? -1 : 1) : a.table - b.table || (a.ct ?? -Infinity) - (b.ct ?? -Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : a.line - b.line);
 
-/** The lines of a file, without their ends. (Not `readline`: it also ends one at U+2028, which JSON text may have.) */
-async function* linesOf(path: string, highWaterMark: number): AsyncGenerator<Buffer> {
-  let rest: Buffer[] = [];
-  for await (const b of createReadStream(path, { highWaterMark }) as AsyncIterable<Buffer>) {
-    let from = 0;
-    for (let end = b.indexOf(10); end >= 0; end = b.indexOf(10, from)) {
-      yield rest.length ? Buffer.concat([...rest, b.subarray(from, end)]) : b.subarray(from, end);
-      rest = [];
-      from = end + 1;
-    }
-    if (from < b.length) rest.push(b.subarray(from));
-  }
-}
+const linesOf = (path: string, highWaterMark: number) => splitLines(createReadStream(path, { highWaterMark }) as AsyncIterable<Buffer>);
 
 const headOf = (line: Buffer): Head => JSON.parse(line.toString("utf8", 0, line.indexOf(9))) as Head;
 const keyOf = (line: Buffer): Key => {
@@ -191,20 +208,25 @@ async function* merged(lists: Array<AsyncIterator<Buffer>>): AsyncGenerator<Buff
       i = m;
     }
   };
-  for (const from of lists) {
-    const x = await from.next();
-    if (!x.done) heap.push({ key: keyOf(x.value), line: x.value, from });
-  }
-  for (let i = heap.length >> 1; i >= 0; i--) down(i);
-  while (heap.length) {
-    const top = heap[0]!;
-    yield top.line;
-    const x = await top.from.next();
-    if (x.done) {
-      const last = heap.pop()!;
-      if (heap.length) heap[0] = last;
-    } else (top.line = x.value), (top.key = keyOf(x.value));
-    down(0);
+  try {
+    for (const from of lists) {
+      const x = await from.next();
+      if (!x.done) heap.push({ key: keyOf(x.value), line: x.value, from });
+    }
+    for (let i = heap.length >> 1; i >= 0; i--) down(i);
+    while (heap.length) {
+      const top = heap[0]!;
+      yield top.line;
+      const x = await top.from.next();
+      if (x.done) {
+        const last = heap.pop()!;
+        if (heap.length) heap[0] = last;
+      } else (top.line = x.value), (top.key = keyOf(x.value));
+      down(0);
+    }
+  } finally {
+    // (A reader that ends early leaves none of their files open.)
+    for (const from of lists) await from.return?.();
   }
 }
 
@@ -216,6 +238,13 @@ export type SortedPart = {
   close(): void;
 };
 
+const SORTED = ".sorted-";
+
+/** Takes away the pieces that a run left which was stopped while it sorted. */
+export function dropPieces(dir: string): void {
+  for (const f of readdirSync(dir)) if (f.includes(SORTED)) rmSync(join(dir, f), { force: true });
+}
+
 /** What `sortPart` takes of memory for a part while it sorts. */
 export const sortCost = (part: PlanPart, most = SORT_BYTES): number => Math.min(part.size, most);
 
@@ -225,7 +254,6 @@ export const sortCost = (part: PlanPart, most = SORT_BYTES): number => Math.min(
  */
 export async function sortPart(dir: string, n: number, part: PlanPart, most = SORT_BYTES): Promise<SortedPart> {
   const path = join(dir, String(n));
-  const damaged = () => new Error(`${path}, a part of this import's plan, is damaged. Nothing of it was sent now. Run the import again with --fresh: every document is then sent again, over what the app changed since`);
   const sizeOf = (p: string) => {
     try {
       return statSync(p).size;
@@ -234,7 +262,8 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
     }
   };
   if (!part.docs) return { held: 0, docs: async function* () {}, close() {} };
-  if (sizeOf(path) !== part.size || (part.bodies && sizeOf(`${path}.bodies`) !== part.bodies)) throw damaged();
+  if (sizeOf(path) !== part.size || (part.bodies && sizeOf(`${path}.bodies`) !== part.bodies)) throw damaged(path);
+  if (part.bodies && (await hashFile(`${path}.bodies`)) !== part.bodiesSha256) throw damaged(`${path}.bodies`);
   const parse = (line: Buffer): PlannedDoc => {
     const tab = line.indexOf(9);
     const [shard, table, ct, id, at, refs] = JSON.parse(line.toString("utf8", 0, tab)) as Head;
@@ -246,7 +275,7 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
   const hash = createHash("sha256");
   if (part.size <= most) {
     const all = readFileSync(path);
-    if (hash.update(all).digest("hex") !== part.sha256) throw damaged();
+    if (hash.update(all).digest("hex") !== part.sha256) throw damaged(path);
     const found: Array<Key & { from: number; to: number }> = [];
     for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
     // (The keys go: only where each line is stays in memory.)
@@ -261,6 +290,8 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
     };
   }
   const pieces: string[] = [];
+  // (Of this call alone: a dry run may sort the part that a load beside it is reading.)
+  const name = `${path}${SORTED}${randomBytes(4).toString("hex")}`;
   const close = () => {
     for (const p of pieces) rmSync(p, { force: true });
   };
@@ -268,7 +299,7 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
     let some: Array<Key & { text: Buffer }> = [];
     let bytes = 0;
     const piece = () => {
-      const p = `${path}.sorted-${pieces.length}`;
+      const p = `${name}-${pieces.length}`;
       pieces.push(p);
       writeFileSync(p, "");
       some.sort(compare);
@@ -283,10 +314,11 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
       if (bytes >= most) piece();
     }
     if (some.length) piece();
-    if (hash.digest("hex") !== part.sha256) throw damaged();
+    if (hash.digest("hex") !== part.sha256) throw damaged(path);
   } catch (e) {
     close();
-    throw e;
+    // (A line that is no JSON, before the hash could tell.)
+    throw e instanceof SyntaxError ? damaged(path) : e;
   }
   return {
     held: Math.min(pieces.length * MB, most),

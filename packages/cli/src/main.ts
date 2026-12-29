@@ -1476,10 +1476,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const project = loadProject();
       const only = values.only ? values.only.split(",").map((t) => t.trim()).filter(Boolean) : undefined;
       const log = (l: string) => console.error(l);
+      const url = () => resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) });
       const target = () => {
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
         if (!adminToken) throw new Error("ember import needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; `ember dev` reads EMBER_ADMIN_TOKEN too)");
-        return { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) }), adminToken };
+        return { url: url(), adminToken };
       };
       if (!verify && source === "ember") {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
@@ -1514,7 +1515,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const dryRun = !!values["dry-run"];
       const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
       if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 1024)) throw new Error("--concurrency is a whole number from 1 to 1024: the requests under way at once");
-      const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : { target: target() }), ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}), log });
+      const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : {}),
+        // (A dry run sends nothing: its target only says which import `--fresh` starts over.)
+        ...(!dryRun ? { target: target() } : values.fresh ? { target: { url: url(), adminToken: "" } } : {}),
+        ...(values.strict ? { strict: true } : {}), ...(values.fresh ? { fresh: true } : {}), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}), log });
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
       return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);

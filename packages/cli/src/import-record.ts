@@ -70,11 +70,15 @@ export class SentRecord {
     return w?.t === table ? w.l + w.p.length - 1 : (this.spans.get(table)?.at(-1)?.to ?? 0);
   }
 
-  /** Whether it has every line of `table` up to `line`. */
-  covers(table: string, line: number): boolean {
-    let last = 0;
-    for (const s of this.spans.get(table) ?? []) if (s.from === last + 1) last = s.to;
-    return last >= line;
+  /** Whether one of `lines` of `table` has no place in it. */
+  lacks(table: string, lines: { last: number; has(line: number): boolean }): boolean {
+    let line = 1;
+    for (const s of this.spans.get(table) ?? []) {
+      for (const end = Math.min(s.from - 1, lines.last); line <= end; line++) if (lines.has(line)) return true;
+      line = s.to + 1;
+    }
+    for (; line <= lines.last; line++) if (lines.has(line)) return true;
+    return false;
   }
 
   /** The place of a line after `end(table)`. On disk with `flush`. */

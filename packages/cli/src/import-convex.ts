@@ -40,7 +40,7 @@ import type { Project } from "./config.ts";
 import { SentRecord, type Place } from "./import-record.ts";
 import { onlyRun, syncFolder } from "./import-files.ts";
 import { loadParts, Window, type LoadRequest } from "./import-load.ts";
-import { endPlan, partsFor, PlanWriter, readPlan, readRefs, writeRefs } from "./import-plan.ts";
+import { endPlan, hashFile, partsFor, PlanWriter, readPlan, readRefs, writeRefs } from "./import-plan.ts";
 import { CANNOT_TELL, importPaths, LivePlan, openImport, saveState, settle, type ImportPaths, type ImportState, type Known, type Left, type Opened, type PassTable, type Places, type PlanMeta } from "./import-state.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
@@ -492,8 +492,10 @@ export class AdminClient {
   private readonly base: URL;
   private readonly patienceMs: number | null;
   /** Called when the target is too busy, or does not answer. */
-  onBusy: () => void = () => {};
-  /** `patienceMs`: a request without an answer, or with a 429 or a 5xx, is repeated for so long; without it, up to four times, and no 429. */
+  onBusy: (why: unknown) => void = () => {};
+  /** Whether the target answered anything yet. */
+  private answered = false;
+  /** `patienceMs`: a request without an answer, or with a 429 or a 5xx, is repeated for so long (5 s while the target has not answered at all: it may not be there); without it, up to four times, and no 429. */
   constructor(t: ImportTarget, o: { patienceMs?: number } = {}) {
     this.base = checkCredentialUrl(t.url);
     this.t = t;
@@ -540,17 +542,19 @@ export class AdminClient {
       let wait = 250 * 2 ** attempt;
       try {
         const res = await directFetch(this.t.fetch)(url, { ...init, headers: { authorization: `Bearer ${this.t.adminToken}`, ...init.headers } });
+        this.answered = true;
         return await read(res);
       } catch (e) {
         const { status, code } = e as { status?: number; code?: string };
         Object.assign(e as object, { attempts: attempt });
         const busy = status === undefined || status === 429 || status >= 500;
-        // (A 5xx with the shard's own code is its answer: only a pause of the shard is waited for.)
-        const patient = this.patienceMs !== null && busy && (status === undefined || status === 429 || code === undefined || code === "Unavailable");
+        // (A 5xx with the shard's own code is its answer: only a pause of the shard is waited for, in its words, `Unavailable`, or in the
+        // Worker's for a shard that is overloaded or starts again, `unavailable`.)
+        const patient = this.patienceMs !== null && busy && (status === undefined || status === 429 || code === undefined || code.toLowerCase() === "unavailable");
         if (patient) {
-          this.onBusy();
+          this.onBusy(e);
           wait = Math.min(wait, 15_000) * (0.75 + Math.random() / 2);
-          if (Date.now() + wait - start > this.patienceMs!) throw e;
+          if (Date.now() + wait - start > (this.answered ? this.patienceMs! : Math.min(5000, this.patienceMs!))) throw e;
         } else if (attempt >= 4 || !busy || status === 429) throw e;
       }
       await new Promise((r) => setTimeout(r, wait));
@@ -641,6 +645,13 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       invalidFile: null,
     };
     const admin = o.target ? new AdminClient(o.target, { patienceMs: o.patienceMs ?? 300_000 }) : null;
+    let waited = -Infinity;
+    const waits = (why: unknown) => {
+      if (Date.now() - waited < 60_000) return;
+      waited = Date.now();
+      log(`the target is busy or cannot be reached, and each request is sent again for a while: ${(why as Error).message}`);
+    };
+    if (admin) admin.onBusy = waits;
     const files = o.target ? importPaths(o.project, o.zip, o.target.url) : null;
     const pipe = makePipeline(manifest, config, p.tables, undefined, tableOfId);
     const upload = new Set(p.tables.filter((t) => !only || only.has(t)));
@@ -680,7 +691,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       log(`resuming the import recorded in ${files.state} (--fresh starts over), with its plan of ${follow.meta.made}`);
       passed(follow.meta.pass);
       for (const w of follow.meta.warnings) warn(report, log, w);
-      refs = await readRefs(follow.dir);
+      refs = await readRefs(follow.dir, follow.meta.refs);
     } else {
       await settle(files, was, { fresh: !!o.fresh });
       if (was.state && !o.fresh) {
@@ -751,7 +762,10 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         }
       };
       const window = new Window<LoadRequest>(concurrency, send, () => o.stopAfterBatches !== undefined && batches >= o.stopAfterBatches);
-      admin.onBusy = () => window.busy();
+      admin.onBusy = (why) => {
+        window.busy();
+        waits(why);
+      };
       const cut = { docs: o.batchDocs ?? 500, bytes: o.batchBytes ?? 1_500_000, bodyBytes: BODY_BUFFER };
       await loadParts(live.dir, live.left(), window, cut, (s, t) => live.done(s, live.meta.tables[t]!), concurrency, o.sortBytes);
       await window.end();
@@ -1014,9 +1028,10 @@ async function passOver(x: {
     if (parts.some((y) => y.docs) || next) {
       planned!.sync();
       next?.sync();
-      writeRefs(dir, out.refs);
+      const refs = writeRefs(dir, out.refs);
+      const where = (await hashFile(join(dir, "places.jsonl")))!;
       const pass = Object.fromEntries(Object.entries(out.tables).map(([t, { valid: _v, ...y }]) => [t, y]));
-      endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings } satisfies PlanMeta);
+      endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings, refs, places: where } satisfies PlanMeta);
       out.plan = { id, dir };
     }
     return out;
@@ -1042,6 +1057,8 @@ async function startPlan(at: ImportPaths, was: Opened, found: Pass, url: string,
   }
   saveState(at, state);
   if (!fresh) return;
+  // (A plan that could not be read, and what was known before.)
+  for (const x of at.ids()) if (x.plan ? x.id !== state.plan : at.known(x.id) !== state.known) rmSync(x.path, { recursive: true, force: true });
   was.known = new Map();
   rmSync(at.invalid, { force: true });
   // (The new record takes the place of the old one after the state does: a stop in between leaves one that this `route` differs from.)

@@ -8,7 +8,7 @@ import type { Project } from "../src/config.ts";
 import { AdminClient, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
 import type { OutBody } from "../src/import-bodies.ts";
 import { Window } from "../src/import-load.ts";
-import { partsFor, PlanWriter, sortPart, type PlannedDoc, type PlanPart } from "../src/import-plan.ts";
+import { partsFor, PlanWriter, readRefs, sortPart, writeRefs, type PlannedDoc, type PlanPart } from "../src/import-plan.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -79,6 +79,35 @@ describe("the files of a plan", () => {
       await expect(sortPart(dir, 0, parts[0]!, most)).rejects.toThrow(/is damaged/);
       writeFileSync(path, good);
     }
+  });
+
+  it("are refused when a byte of their bodies is another", async () => {
+    const parts = write(1);
+    const path = join(dir, "0.bodies");
+    const bad = readFileSync(path);
+    bad[bad.length >> 1]! ^= 1;
+    writeFileSync(path, bad);
+    await expect(sortPart(dir, 0, parts[0]!)).rejects.toThrow(/0\.bodies.* is damaged/);
+  });
+
+  it("can be read twice at the same time, in pieces, and a reader that ends early closes them", async () => {
+    const parts = write(1);
+    const two = [await sortPart(dir, 0, parts[0]!, 5000), await sortPart(dir, 0, parts[0]!, 5000)] as const;
+    for await (const _ of two[0].docs()) break;
+    two[0].close();
+    let n = 0;
+    for await (const _ of two[1].docs()) n++;
+    two[1].close();
+    expect(n).toBe(docs.length);
+  });
+
+  it("have the files that documents name, whatever is in their names", async () => {
+    const refs = new Map([["a\u2028b\u2029c", new Set(["org:1", "org:\u2028"])], ["d", new Set(["org:2"])]]);
+    mkdirSync(dir, { recursive: true });
+    const hash = writeRefs(dir, refs);
+    expect(await readRefs(dir, hash)).toEqual(refs);
+    writeFileSync(join(dir, "refs.jsonl"), '["d","org:3"]\n');
+    await expect(readRefs(dir, hash)).rejects.toThrow(/refs\.jsonl.* is damaged.*--fresh/);
   });
 
   it("are as many as the documents need, up to 1024", () => {
@@ -178,7 +207,7 @@ describe("the window", () => {
 });
 
 describe("a request is repeated", () => {
-  const client = (answers: Array<number | "lost" | "Unavailable" | "LimitExceeded">, patienceMs?: number) => {
+  const client = (answers: Array<number | "lost" | "Unavailable" | "unavailable" | "LimitExceeded">, patienceMs?: number) => {
     let n = 0;
     let busy = 0;
     const admin = new AdminClient({
@@ -187,7 +216,7 @@ describe("a request is repeated", () => {
       fetch: (async () => {
         const a = answers[Math.min(n++, answers.length - 1)]!;
         if (a === "lost") throw new TypeError("fetch failed");
-        if (typeof a === "string") return Response.json({ ok: false, error: { code: a, message: "m" } }, { status: 500 });
+        if (typeof a === "string") return Response.json({ ok: false, error: { code: a, message: "m" } }, { status: a === "unavailable" ? 503 : 500 });
         return a === 200 ? Response.json({ ok: true, value: "done" }) : new Response("no", { status: a });
       }) as typeof fetch,
     }, patienceMs === undefined ? {} : { patienceMs });
@@ -202,8 +231,14 @@ describe("a request is repeated", () => {
 
   it("for minutes when the target is busy or gone, and tells the window", async () => {
     vi.useFakeTimers();
-    const c = await after(client([429, "lost", 503, 500, "Unavailable", 429, 502, 200], 300_000), 120_000);
+    const c = await after(client([429, "lost", 503, 500, "Unavailable", "unavailable", 502, 200], 300_000), 120_000);
     expect([await c.out, c.asked(), c.busy()]).toEqual(["done", 8, 7]);
+  });
+
+  it("for seconds when nothing answered yet: the target may not be there", async () => {
+    vi.useFakeTimers();
+    const c = await after(client(["lost"], 300_000), 10_000);
+    expect([await c.out, c.asked(), c.busy()]).toEqual([expect.any(TypeError), 4, 4]);
   });
 
   it("not for ever", async () => {
@@ -327,7 +362,7 @@ describe("ember import convex", () => {
 
   it("stops before it sends anything when the plan, its log or the known set is damaged, and --fresh goes on from there", async () => {
     [route, text] = [byOrg, "a"];
-    for (const what of ["part", "log", "plan", "known"]) {
+    for (const what of ["part", "log", "plan", "known", "places"]) {
       const zip = await snapshot(`damaged-${what}.zip`, { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }], users: [{ org: "a" }] });
       const e = environment();
       const before = new Set(existsSync(files) ? readdirSync(files) : []);
@@ -338,6 +373,7 @@ describe("ember import convex", () => {
       if (what === "part") writeFileSync(join(at(".plan-"), "0"), "x".repeat(statSync(join(at(".plan-"), "0")).size));
       if (what === "log") appendFileSync(join(at(".plan-"), "log.jsonl"), "{\n{}\n");
       if (what === "plan") rmSync(at(".plan-"), { recursive: true });
+      if (what === "places") writeFileSync(join(at(".plan-"), "places.jsonl"), readFileSync(join(at(".plan-"), "places.jsonl"), "utf8").replace("org:a", "org:c"));
       if (what === "known") writeFileSync(at(".known-"), "[[\"notes\",9]]\n");
       const sent = e.calls.length;
       await expect(e.run(zip), what).rejects.toThrow(/--fresh/);
@@ -346,6 +382,56 @@ describe("ember import convex", () => {
       const r = await e.run(zip, { fresh: true });
       expect([r.tables.notes!.imported, r.tables.users!.imported], what).toEqual([2, 1]);
     }
+  });
+
+  it("--fresh over a damaged plan, stopped before its own is whole, leaves the import as it was: a plain run sends nothing", async () => {
+    const zip = await snapshot("damaged-stop.zip", { notes: [{ org: "a", title: "x" }, { org: "b", title: "y" }] });
+    [route, text] = [byOrg, "a"];
+    const e = environment();
+    const before = new Set(readdirSync(files));
+    await e.run(zip, { concurrency: 1, stopAfterBatches: 1 });
+    const part = join(files, readdirSync(files).find((f) => !before.has(f) && f.includes(".plan-"))!, "0");
+    writeFileSync(part, "x".repeat(statSync(part).size));
+    const sent = e.calls.length;
+    route = () => { throw new Error("stopped in the pass"); };
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("stopped in the pass");
+    route = byOrg;
+    await expect(e.run(zip)).rejects.toThrow(/--fresh/);
+    expect(e.calls.length).toBe(sent);
+    await e.run(zip, { fresh: true });
+    expect(e.batches().slice(1).map((c) => c.shard)).toEqual(["org:a", "org:b"]);
+    expect(readdirSync(files).filter((f) => !before.has(f) && f.includes(".plan-"))).toEqual([]);
+  });
+
+  it("a request whose first answer was lost may have been done, also when the second is a refusal: another route stops", async () => {
+    const zip = await snapshot("lost.zip", { notes: [{ org: "a", title: "x" }] });
+    [route, text] = [byOrg, "one"];
+    let n = 0;
+    const e = environment((c) => (c.path !== "batch" ? undefined : ++n === 1 ? new Response("lost", { status: 502 }) : Response.json({ ok: false, error: { code: "Conflict", message: "paused" } }, { status: 409 })));
+    const said: string[] = [];
+    await expect(e.run(zip, { patienceMs: 60_000, log: (l) => said.push(l) })).rejects.toThrow("paused");
+    expect([n, said.filter((l) => /busy or cannot be reached.*502 +lost/.test(l)).length]).toEqual([2, 1]);
+    [route, text] = [() => "org:b", "two"];
+    await expect(e.run(zip)).rejects.toThrow(/another shard now/);
+  });
+
+  it("a refusal says nothing of what an earlier run tried: another route stops", async () => {
+    const zip = await snapshot("tried.zip", { notes: [{ org: "a", title: "x" }] });
+    [route, text] = [byOrg, "one"];
+    const answers = [new Response("lost", { status: 502 }), Response.json({ ok: false, error: { code: "Conflict", message: "paused" } }, { status: 409 })];
+    const e = environment((c) => (c.path === "batch" ? answers.shift() : undefined));
+    await expect(e.run(zip)).rejects.toThrow("lost");
+    await expect(e.run(zip)).rejects.toThrow("paused");
+    [route, text] = [() => "org:b", "two"];
+    await expect(e.run(zip)).rejects.toThrow(/another shard now/);
+  });
+
+  it("a text with U+2028 in it is one line of the snapshot", async () => {
+    const zip = await snapshot("separators.zip", { notes: [{ org: "a", title: "x\u2028y\u2029z" }] });
+    [route, text] = [byOrg, "a"];
+    const e = environment();
+    await e.run(zip);
+    expect(e.batches()[0]!.docs).toEqual([expect.objectContaining({ title: "x\u2028y\u2029z" })]);
   });
 
   it("a state file of a newer version stops the run", async () => {

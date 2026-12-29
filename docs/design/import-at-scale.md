@@ -46,7 +46,7 @@ A config may keep state: a `transform` that fills a `Map` from `users`, and a `r
 
 **Bodies** of `v.blob()` fields go to a file beside the part, and the document's entry says where. They are not in JSON.
 
-**The end of a plan.** Every file is synced, then the folder, then `plan.json` is put in place whole. It has a random id, the length and hash of each file, and the documents and bytes of each shard and table. A plan without `plan.json` does not exist. A file of another length or hash stops the import.
+**The end of a plan.** Every file is synced, then the folder, then `plan.json` is put in place whole. It has a random id, the length and hash of each part, of its bodies, and of `refs.jsonl` and `places.jsonl`, and the documents of each shard and table. A plan without `plan.json` does not exist. A file of another length or hash stops the import.
 
 **What it prints** before the first request: totals, the largest shards, what is invalid, skipped or without a parent, and
 

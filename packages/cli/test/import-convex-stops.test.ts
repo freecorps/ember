@@ -368,6 +368,7 @@ describe("what a run cannot compare with", () => {
   });
 });
 
+const cannotTell = expect.stringMatching(/^warning: an earlier run of this import left no whole record/);
 it("a run after one that left no record says that it cannot tell", async () => {
   configure();
   const w = new World();
@@ -377,12 +378,33 @@ it("a run after one that left no record says that it cannot tell", async () => {
   for (const f of readdirSync(dir)) if (f.includes(".sent")) rmSync(join(dir, f));
   const log: string[] = [];
   await w.run({ log: (l) => log.push(l) });
-  expect(log).toContainEqual(expect.stringMatching(/^warning: an earlier run of this import left no whole record/));
+  expect(log).toContainEqual(cannotTell);
   expect(w.state()).toEqual(want());
+});
+
+it("so does every later one, until --fresh sent all of it again", async () => {
+  configure();
+  const w = new World();
+  await w.run();
+  for (const f of readdirSync(dir)) if (f.includes(".sent")) rmSync(join(dir, f));
+  const run = async (o: Partial<ConvexImportOptions> = {}) => {
+    const log: string[] = [];
+    await w.run({ ...o, log: (l) => log.push(l) });
+    return log;
+  };
+  expect(await run()).toContainEqual(cannotTell);
+  configure(V2);
+  expect(await run()).toContainEqual(cannotTell);
+  expect(w.requests).toEqual([]);
+  expect(await run({ fresh: true })).toContainEqual(cannotTell);
+  expect(await run()).not.toContainEqual(cannotTell);
+  configure({ to: "v3-" });
+  await expect(run()).rejects.toThrow(/another shard now/);
 });
 
 describe("the record", () => {
   const path = join(root, "record.jsonl");
+  const upTo = (last: number) => ({ last, has: () => true });
   it("gives back the places it was given, across tables and runs, without an entry that was cut short", async () => {
     let r = SentRecord.create(path);
     for (let i = 1; i <= 12_000; i++) r.add("a", i, i % 7 ? [`org:${i % 3}`] : [null]);
@@ -393,7 +415,7 @@ describe("the record", () => {
     for (const cut of [1, 10, 25]) {
       writeFileSync(path, whole.subarray(0, whole.length - cut));
       r = await SentRecord.open(path);
-      expect([r.end("a"), r.end("b"), r.covers("a", 12_000)]).toEqual([12_000, 0, true]);
+      expect([r.end("a"), r.end("b"), r.lacks("a", upTo(12_000))]).toEqual([12_000, 0, false]);
       r.close();
     }
     writeFileSync(path, whole);
@@ -402,7 +424,7 @@ describe("the record", () => {
     const a = r.reader("a");
     for (const i of [1, 6, 7, 4999, 5000, 5001, 11_999, 12_001]) expect(a(i), String(i)).toEqual(i === 12_001 ? ["org:new"] : i % 7 ? [`org:${i % 3}`] : [null]);
     expect(a(12_002)).toBeUndefined();
-    expect([r.end("a"), r.end("b"), r.covers("b", 9)]).toEqual([12_001, 9, false]);
+    expect([r.end("a"), r.end("b"), r.lacks("b", upTo(9)), r.lacks("b", { last: 9, has: (l) => l > 4 }), r.lacks("b", upTo(10))]).toEqual([12_001, 9, true, false, true]);
     const b = r.reader("b");
     expect([4, 5, 9, 10].map((i) => b(i))).toEqual([undefined, ["org:1", "org:0"], ["org:1", "org:0"], undefined]);
     r.close();
