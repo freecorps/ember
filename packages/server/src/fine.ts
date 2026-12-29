@@ -51,8 +51,11 @@ export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyM
 /** How many documents of the shard are remembered. An entry of one that the app deleted since goes: `tables` are the ones written to. */
 export function countMoved(driver: SqlDriver, tables: ReadonlyArray<{ name: string; storage: TableStorage }>): number {
   if (!hasMoved(driver)) return 0;
-  for (const { name, storage } of tables)
-    if (storage.legacy) driver.exec(`DELETE FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d INDEXED BY ${q(legacyIdIndex(name, storage.alt))} WHERE d."_id" = "${MOVED_TABLE}"."id" AND d."_legacy" IS NOT NULL)`, name);
+  for (const { name, storage } of tables) {
+    // (A document that moved has `_legacy`. Without that index the table is another one than they were in.)
+    const there = storage.legacy ? ` AND NOT EXISTS (SELECT 1 FROM ${q(name)} AS d INDEXED BY ${q(legacyIdIndex(name, storage.alt))} WHERE d."_id" = "${MOVED_TABLE}"."id" AND d."_legacy" IS NOT NULL)` : "";
+    driver.exec(`DELETE FROM "${MOVED_TABLE}" WHERE "tbl" = ?${there}`, name);
+  }
   return Number(rows(driver, `SELECT count(*) AS n FROM "${MOVED_TABLE}"`)[0]!.n);
 }
 

@@ -633,4 +633,19 @@ describe("documents that moved, and are gone", () => {
     s.put([doc(T0 + 50)]);
     expect([count(), s.moved().has(gone!)]).toEqual([all - 1, false]);
   });
+
+  test("nor those of a table that a deploy made anew in classic storage", () => {
+    const s = open();
+    s.begin();
+    const docs = [doc(T0), doc(T0), doc(T0)];
+    s.put(docs);
+    for (const d of docs) s.run("remove", { id: d._id });
+    expect(s.moved().size).toBe(2);
+    const next = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: defineTable({ s: v.string(), n: v.string() }).index("by_s", ["s"]).replicated(), other: defineTable({ n: v.number() }) } });
+    const t = open(s.driver, next, { shardName: () => "global:main" });
+    t.begin();
+    expect(t.storage()).toMatchObject({ compact: false, legacy: false });
+    t.put([doc(T0, { n: "x" })]);
+    expect([(t.engine.importer.finish() as Row).moved, t.moved().size]).toEqual([undefined, 0]);
+  });
 });

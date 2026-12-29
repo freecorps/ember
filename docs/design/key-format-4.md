@@ -113,7 +113,7 @@ What an upgraded table is, byte for byte, is what a new one is. The indexes of t
 | The table is classic (an import from before #216) | Up to 100,000 rows: one step makes it a table for imported documents ([compact-import.md](compact-import.md) §5). |
 | It is classic and larger, or has copies of another shard's rows | Skipped, and said. |
 
-Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes. The one exception is a classic table with documents of one `_creationTime`, some of which move by 0.24 µs steps: its shard's subscriptions start over ([compact-import.md](compact-import.md) §5).
+Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes. The one exception is a classic table in which any two documents share a `_creationTime`: one of them moves by a 0.24 µs step, and the shard's subscriptions start over ([compact-import.md](compact-import.md) §5).
 
 *The design approved first added the new columns to the table itself and emptied the old ones after the switch.* It would have kept those columns for good on a large table (`DROP COLUMN` rewrites all of it in one statement), gone through a point with the key columns of both formats, which 100 columns do not always hold, and had `ADD COLUMN` and `CREATE INDEX` run over a full table. Its gain was room: about 20% and 50% more than the table against 30% and 60%.
 
