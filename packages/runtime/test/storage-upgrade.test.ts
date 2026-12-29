@@ -82,8 +82,9 @@ it("what ends an upgrade leaves nothing in the shard, also one that had failed",
 
 it("a mutation writes as many rows while its table is copied as before, and a poll does not count the other tables", async () => {
   await runInDurableObject(shardStub(`f4-up-${crypto.randomUUID()}`), (_i, state) => {
-    let t: any = defineTable({ org: v.string(), a: v.number(), b: v.string() });
+    let t: any = defineTable({ org: v.string(), a: v.number(), b: v.string(), c: v.optional(v.number()) });
     for (let i = 0; i < 14; i++) t = t.index(`i${i}`, i % 2 ? ["org", "a"] : ["a", "b"]);
+    for (let i = 0; i < 4; i++) t = t.index(`s${i}`, ["c", ...["a", "b", "org"].slice(0, i)], { sparse: true });
     const schema = defineSchema({ tables: { t, other: defineTable({ x: v.string() }).index("by_x", ["x"]) } });
     const driver = new DoSqlDriver(state.storage);
     const open = (compactFormat?: 3) => {
@@ -104,12 +105,18 @@ it("a mutation writes as many rows while its table is copied as before, and a po
     };
     const patched = most(old, 1);
     expect(patched).toBeGreaterThan(5);
+    for (let i = 0; i < 13; i++) run(old, insert(20));
     const e = open();
     e.upgrade.queue(["t"]);
     e.upgrade.step({ limit: 5 });
     // Also for an object that starts in the middle.
     for (const x of [e, open()]) {
       run(x, insert(20));
+      // Out of the sparse indexes: a row for the table, and one more for each of them in the copy.
+      const all = (run(x, (db) => db.query("t").collect().map((d: { _id: string }) => d._id)) as string[]).slice(0, 300);
+      expect(all).toHaveLength(300);
+      for (let n = 0; n < all.length; n += 20) run(x, (db) => all.slice(n, n + 20).forEach((id) => db.patch(id, { c: 1 })));
+      run(x, (db) => all.forEach((id) => db.patch(id, { c: undefined })));
       expect(most(x, 2)).toBeGreaterThanOrEqual(patched);
     }
     while (!e.upgrade.step({ limit: 1000 }).done);

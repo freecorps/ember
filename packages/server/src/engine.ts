@@ -6,7 +6,7 @@ import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, 
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
-import { CLASSIC_STORAGE, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
+import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
 import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
 import { stopUpgrade, upgradeTables } from "./upgrade-state.ts";
 import { storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
@@ -1125,21 +1125,23 @@ class EngineImpl implements Engine {
   }
 
   private storageOf(snap: BootSnapshot): void {
-    this.mirrored = false;
+    this.mirrored = undefined;
     for (const t of this.tables.values()) {
       this.setStorage(t, storageFromSnapshot(snap, t.name));
-      if (snap.objects.has(upgradeTables(t.name)[0])) this.mirrored = true;
+      if (snap.objects.has(upgradeTables(t.name)[0])) this.mirrored = Math.max(this.mirrored ?? 0, dbIndexesOf(t.manifest).filter((i) => i.sparse).length);
     }
   }
 
-  /** A table has the copy of an upgrade, whose triggers write each of its rows again. */
-  private mirrored = false;
+  /** Set while a table has the copy of an upgrade, whose triggers write each of its rows again: the most sparse indexes that such a table has. */
+  private mirrored: number | undefined;
   /**
    * What an app may write does not shrink while a table is upgraded: Durable Objects count the rows of the triggers too. A write of the row and
-   * k keys is 1 + k rows, and the copy adds at most 1 + 2k (a trigger for each key), each found by a read.
+   * k keys is 1 + k rows, and the copy adds at most 1 + 2k (a trigger for each key), each found by a read. A key that a patch takes out of a sparse
+   * index is no row for the table, and one for the copy.
    */
   private withMirror(l: Limits): Limits {
-    return this.mirrored ? { ...l, rowsWritten: l.rowsWritten * 3, rowsRead: l.rowsRead + l.rowsWritten * 2 } : l;
+    const sparse = this.mirrored;
+    return sparse === undefined ? l : { ...l, rowsWritten: l.rowsWritten * (3 + sparse), rowsRead: l.rowsRead + l.rowsWritten * (2 + sparse) };
   }
 
   /** What a table's storage decides: how it is read, and the keys its rows hold. */
