@@ -9,6 +9,7 @@
     "bench": "bun --conditions=@freecorps/ember-source run run.ts",
     "bench:storage": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings storage-run.ts",
     "bench:import": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings import-run.ts",
+    "bench:cold": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings cold-run.ts",
     "codegen": "ember codegen",
     "test": "ember codegen && tsgo -p tsconfig.json && vitest run"
   },

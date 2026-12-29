@@ -1,0 +1,128 @@
+{
+  "rows": 1000000,
+  "seedS": 31.4,
+  "before": {
+    "size": 283381760,
+    "page": {
+      "orders": 200000,
+      "pages": 400,
+      "hash": "f2be29a56159787901cfda03fd7f43cf0415eff0f03828fae9565a908e37c54b",
+      "p50": 4,
+      "p99": 6.1,
+      "max": 8.5
+    }
+  },
+  "after": {
+    "size": 51548160,
+    "tables": {
+      "_ember_changes": 19898368,
+      "_ember_cold_ids": 16637952,
+      "lines": 10203136,
+      "orders": 2564096,
+      "_ember_cold_times": 1970176,
+      "_ember_cold": 118784
+    },
+    "page": {
+      "orders": 200000,
+      "pages": 400,
+      "hash": "f2be29a56159787901cfda03fd7f43cf0415eff0f03828fae9565a908e37c54b",
+      "p50": 20,
+      "p99": 53.8,
+      "max": 81.6
+    },
+    "listed": {
+      "orders": 200000,
+      "hash": "f2be29a56159787901cfda03fd7f43cf0415eff0f03828fae9565a908e37c54b"
+    }
+  },
+  "hashes": {
+    "orders": {
+      "count": 200000,
+      "sum": "d234a2c47292308d61127eabe05df0b8"
+    },
+    "lines": {
+      "count": 800000,
+      "sum": "03998097faf85f8ed133fae04c2c55e8"
+    }
+  },
+  "archived": {
+    "files": 480,
+    "documents": 958905,
+    "bytes": 28075603,
+    "share": 0.9589
+  },
+  "move": {
+    "seconds": 87.6,
+    "cpuUsPerRow": 78.3,
+    "turns": {
+      "check": {
+        "outsideMs": 176,
+        "timersMs": 173
+      },
+      "wakeMs": 41,
+      "work": {
+        "read rows": {
+          "n": 3834,
+          "p50": 3,
+          "p99": 7,
+          "max": 21,
+          "over50": []
+        },
+        "read the last ones of a file, or pack them": {
+          "n": 480,
+          "p50": 3,
+          "p99": 6,
+          "max": 10,
+          "over50": []
+        },
+        "pack the last ones, write the file to R2, read it back and hash its first rows": {
+          "n": 480,
+          "p50": 10,
+          "p99": 17,
+          "max": 31,
+          "over50": []
+        },
+        "take rows out": {
+          "n": 3836,
+          "p50": 15,
+          "p99": 24,
+          "max": 42,
+          "over50": []
+        },
+        "hash the next rows": {
+          "n": 3356,
+          "p50": 2,
+          "p99": 6,
+          "max": 36,
+          "over50": []
+        }
+      }
+    },
+    "rest": {
+      "asked": 1218,
+      "p50": 1.6,
+      "p99": 2.8,
+      "p999": 5.6,
+      "max": 7.3,
+      "over50": 0
+    },
+    "moving": {
+      "asked": 21347,
+      "p50": 28.9,
+      "p99": 49.5,
+      "p999": 64.5,
+      "max": 81.4,
+      "over50": 202
+    }
+  },
+  "page": {
+    "getsFirst": 2,
+    "getsAgain": 0,
+    "getsLines": 0,
+    "getsCached": 0,
+    "cachedMs": 40.7,
+    "firstMs": 55.5,
+    "againMs": 2.1,
+    "linesMs": 3.7
+  }
+}

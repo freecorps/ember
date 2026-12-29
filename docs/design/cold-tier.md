@@ -85,7 +85,7 @@ The table of `bench:storage` (one wide row, 14 indexes), 50,000 rows, `docs/spik
 | Writing it / reading it | 9.4 ms / 3.5 ms |
 | Deleting 100 / 250 / 500 rows in a mutation | 1.8 / 4.3 / 8.4 ms |
 
-- **2,000 rows a file and 250 a turn** is the starting point. It is far from the 50 ms that #222 allows for a turn. These are times of this machine: #222 measures them in workerd.
+- **2,000 rows a file and 250 a turn** is the starting point. It is far from the 50 ms that #222 allows for a turn. These are times of one machine; §7.8 has the turns in workerd.
 - The documents are synthetic, so real ones may compress less.
 - **It is not about the bill.** A deleted row is one row written ($1 per million). A million documents free 3.7 GB, which is $0.74 a month today and $0.23 in format 4. What it buys is the ceiling.
 - Prices: [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/), [R2](https://developers.cloudflare.com/r2/pricing/), read on 2026-12-28.
@@ -101,7 +101,21 @@ Heitor left these to the manager of #251 on 2026-12-28. The recommendations stan
 | **C. `get` of an archived id** | Throws `ArchivedDocument`, for 8 bytes a row | Answers `null`, for nothing |
 | **D. Aggregates** | Refused unless `aggregates: "hot"` | Kept over all time: their entries would stay in the shard for ever |
 
-The file format (NDJSON, Parquet or Iceberg) is left to #222, which compares them. NDJSON is the one to start with.
+**E. The file format: gzip NDJSON**, compared with Parquet and Iceberg by #222 ([formats.mjs](../spikes/cold-tier/README.md)). The same 2,000 documents, one machine, medians:
+
+| | NDJSON, gzip | Parquet, snappy | Parquet, gzip | Iceberg |
+|---|---:|---:|---:|---:|
+| Bytes a document | 165 | 202 | 127 | as its Parquet files, and 6 to 9 more of metadata |
+| Writing 2,000 / reading them, ms | 9.2 / 3.2 | 9.6 / 3.3 | 13.3 / 3.5 | 13 to 28 for a commit and a read of it |
+| Objects written for a file of rows | 1 | 1 for each table of the group | the same | 5 |
+| Reads of R2 for a page of 50 rows, of 1 file / of 20 | 1 / 1, by the shard's list | the same | the same | 5 / 24, by its own metadata |
+| Code in the Worker, minified and gzip | 0 | 37 KB | 37 KB | 146 KB |
+
+- **Parquet with gzip is 23% smaller**, at 45% more time to write. In R2 that is $0.0006 a month for a million documents. It is made to read a few columns of many rows, and a page needs every column of a few.
+- **A Parquet file has one schema.** A group has several tables, so it would be several files, and what makes a move safe is that one file has whole groups in order. What a column cannot say would be JSON inside it: a field that may be absent or null, `v.any()`, unions, int64 beside numbers.
+- **Iceberg adds a second truth.** The shard's own list (`_ember_cold`) already says which files count and up to which line, in the transaction that takes the rows out. A catalog would have to be kept the same without one. Without that list a page reads one more object for each commit (icebird 0.10.9 reads every manifest).
+- **SQL over many shards is not what this is for**, and was not measured. An export (§7.6) has the old rows, from which a job can make Parquet or an Iceberg table for such a tool.
+- **Not measured:** the reads of NDJSON and Parquet follow from the shard's list, which names the one file of a page; only those of Iceberg were counted. Its catalog was icebird's own, on a store in memory, and not Basin Catalog, whose service would add its requests to each commit.
 
 ## 7. How it is built (#222)
 
@@ -224,4 +238,23 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
    - `status`, `verify` and `restore`. ✅
    - `erase`, the sweep of files that a recovery left without a name, and erasing a tenant. ✅
    - `export`, and `ember import verify` of a shard with an archive. ✅
-   - The comparison of formats and the case of 1 million rows.
+   - The comparison of formats (§6, E) and the case of 1 million rows (§7.8). ✅
+
+### 7.8 One million rows
+
+`bench/megatenant/cold-run.ts`: 200,000 orders with four lines each, closed evenly over two years, `hot: "30d"`, on Miniflare. AMD Ryzen 7 9800X3D in WSL, one run with SQLite and R2 [in memory](../../bench/megatenant/evidence/cold.md) and one with them [on its disk](../../bench/megatenant/evidence/cold-disk.md).
+
+| What #222 asks for | Measured |
+|---|---|
+| The shard is smaller by the share that left | **Not to the letter:** 95.9% of the rows left, and the file went from 283.4 to 51.5 MB, 81.8% less. The two tables and their indexes are 12.8 MB of it, 4.5% of what the file was; the rest is below |
+| No turn of the mover over 50 ms | None in these two runs: at most 31 ms in memory and 42 on the disk, of 11,986. **Earlier runs on the disk may have had one each** (below) |
+| The same rows in the same order | 200,000 orders, the same hash before and after, through `paginate` and through the client's `watchPaginatedQuery`, which `usePaginatedQuery` is made of |
+| `DocSetHash` of shard and archive | As before the move, in both tables |
+| A page read again reads no R2 | 2 reads the first time, 0 after it, and 0 after a restart (the data center's cache) |
+
+- **What stays in the shard for the old rows:** 17 bytes each in `_ember_cold_ids` (16.6 MB), and 2 for the times of the files. They are what lets a read know what is in R2 without asking it. Beside them the file has 20 MB of the change log, which has the last 256 commits, of 128 KiB at most: a move fills it, and it does not grow with the archive. A shard of a few thousand rows can therefore be larger after its first move.
+- **How long a turn is:** a timer starts a turn, and the mover waits for one after each piece of work. So the time from one to the next holds each of its turns whole, and what else ran or was waited for: it is never shorter than the turn. The bench stops unless it saw every piece of work that the rows need, 3,836 commits among them, and unless a turn made to be long is seen as such. From the commit that wakes the mover to its first timer it was 23 ms, and 41 on the disk. Not covered is what comes after its last timer: it notes that the last file has no more to give, and finds no other row.
+- **On the disk one may be over 50 ms:** three earlier runs there, whose output was not kept, had one such time each, of 87, 73 (rows taken out) and 67 ms (a file written to R2 and compared, or rows hashed). None of the three runs in memory had one over 35. It came with different work and once in 12,000, so a pause of the disk is the likely cause and not the size of a slice, but nothing shows it directly.
+- **What an app sees meanwhile:** a query of one row takes 19 ms at the median and 49 at p99.9, at most 70, instead of 1.6 and 7. It waits for the turns before it. On the disk, which confirms each turn before an answer leaves, 29 ms at the median, 65 at p99.9 and at most 81. The move takes 59 s, and 88 with the disk.
+- **The pages of an archive are slower:** 500 orders take 19 ms instead of 4 at the median.
+- **Not measured:** Cloudflare, and a shard with subscribers. Each commit of the mover runs the queries that it affects again in the same turn, which makes it longer.
