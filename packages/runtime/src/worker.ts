@@ -23,7 +23,7 @@ import { heldBack } from "./token-checks.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { installModuleEnv, moduleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
-import { isRefusedCommit, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
+import { isUnmarkedFailure, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -139,19 +139,12 @@ class PlatformFailure extends Error {
 }
 
 /**
- * Cloudflare's own failure of a call, whole and alone (`internal error; reference = <id>`). It is marked `remote` like a
- * throw of the object's code and never `retryable`, though the next call passes: seen in the first seconds of a
- * deployment (#1062).
- */
-const PLATFORM_ERROR = /^internal error; reference = \w+$/;
-
-/**
  * Whether what a Durable Object stub threw is worth retrying: Cloudflare marked it (`retryable` / `overloaded`), or it
  * is one that Cloudflare does not mark: a commit the transaction guard had refused (turn-guard.ts, #493), or its own
  * internal error.
  */
 const retryableThrow = (e: unknown): boolean => {
-  if (isRefusedCommit(e) || PLATFORM_ERROR.test(messageOf(e))) return true;
+  if (isUnmarkedFailure(e)) return true;
   const x = e as { retryable?: unknown; overloaded?: unknown } | null;
   return typeof x === "object" && x !== null && (x.retryable === true || x.overloaded === true);
 };

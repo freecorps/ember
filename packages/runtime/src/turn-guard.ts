@@ -213,3 +213,15 @@ export function isRefusedCommit(e: unknown): boolean {
   const message = (e as { message?: unknown } | null | undefined)?.message;
   return typeof message === "string" && refusedCommit(message) !== null;
 }
+
+/**
+ * Cloudflare's own failure of a call, whole and alone. A stub throws it as if the object's code had (`remote`, not
+ * `retryable`). Seen in the first seconds of a deployment, where the call passes some seconds later (#1062).
+ */
+const PLATFORM_ERROR = /^internal error; reference = \w+$/;
+
+/** Whether a stub threw one of the errors that may be sent again though the platform does not mark them: a refused commit, or its own failure. */
+export function isUnmarkedFailure(e: unknown): boolean {
+  const message = (e as { message?: unknown } | null | undefined)?.message;
+  return isRefusedCommit(e) || (typeof message === "string" && PLATFORM_ERROR.test(message));
+}

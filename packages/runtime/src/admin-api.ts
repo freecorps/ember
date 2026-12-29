@@ -25,7 +25,7 @@ import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
-import { isRefusedCommit, READ_ONLY_CODES } from "./turn-guard.ts";
+import { isUnmarkedFailure, READ_ONLY_CODES } from "./turn-guard.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
@@ -1699,7 +1699,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
       const id = await storage.store(bytes, type ? { contentType: type } : {});
       return deps.json({ ok: true, value: { id, size: bytes.byteLength } });
     } catch (e) {
-      if (isRefusedCommit(e)) throw e; // the Worker's `failed` answers it: 503, retry
+      if (isUnmarkedFailure(e)) throw e; // the Worker's `failed` answers it: 503, retry
       const code = (e as { code?: string }).code ?? "StorageError";
       return deps.json({ ok: false, error: { code, message: (e as Error).message } }, code === "FileInUse" || statusOf(code) === 409 ? 409 : code === "FileNotFound" ? 404 : 500);
     }
@@ -2078,7 +2078,7 @@ async function replicasMigrationEndpoint(request: Request, url: URL, deps: Admin
     const r = await gm.replicaMigration(op);
     return r.ok ? deps.json(r) : deps.error(409, r.code, r.message);
   } catch (e) {
-    if (isRefusedCommit(e)) throw e; // the Worker's `failed` answers it: 503, retry
+    if (isUnmarkedFailure(e)) throw e; // the Worker's `failed` answers it: 503, retry
     return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);
   }
 }
@@ -2136,7 +2136,7 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
     }
     return deps.json({ ok: true, value: results });
   } catch (e) {
-    if (isRefusedCommit(e)) throw e; // the Worker's `failed` answers it: 503, retry
+    if (isUnmarkedFailure(e)) throw e; // the Worker's `failed` answers it: 503, retry
     return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);
   }
 }
