@@ -29,6 +29,8 @@ export type ImportState = {
   open: string[];
   /** Something was sent by a plan before `plan`, also when `--fresh` started over since (`oneDivision`). */
   sent?: boolean;
+  /** One machine of several: the digest (`PlanDigest`) of each table that it began to send, and of `_storage`, with the documents of the others. */
+  routes?: Record<string, string>;
   /** The name of the file with the lines whose documents were sent. (One without a shard is not among them.) */
   known?: string;
   /** The id of the plan that is being loaded. */
@@ -74,8 +76,10 @@ export type PlanMeta = {
   /** The SHA-256 of `refs.jsonl`, and of `places.jsonl`. */
   refs: string;
   places: string;
-  /** Which document goes to which shard (`PlanDigest`), those that other machines send too. */
+  /** Which document goes to which shard (`PlanDigest`), those that other machines send too, and which file. */
   digest: string;
+  /** The same of each table that the pass read, and of `_storage` where the files are sent. */
+  routes: Record<string, string>;
   /** The ids of plans before this one that a request may still be on its way of. */
   replaces?: string[];
 };
@@ -435,7 +439,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
         for (let line = 1; line <= x.line; line++) if (place?.(line)?.[0] !== null) linesOf(known, t).add(line);
       }
       const over = new Set(finished);
-      state = { ...rest, version: 2, tables: Object.fromEntries(Object.entries(tables).map(([t, { line: _l, ...x }]) => [t, x])), open: begun.filter((s) => !over.has(s)), ...(begun.length ? { sent: true } : {}) };
+      state = { ...rest, version: 2, tables: Object.fromEntries(Object.entries(tables).map(([t, { line: _l, ...x }]) => [t, x])), open: begun.filter((s) => !over.has(s)), sent: true };
       gap = begun.length > 0 && !record;
       if (!look) {
         const id = "0";

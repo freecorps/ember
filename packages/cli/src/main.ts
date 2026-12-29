@@ -310,11 +310,12 @@ Commands:
                                           again, and names the copies that stay in the old shards;
                                           --dry-run reads, routes and validates without uploading, and with --fresh
                                           counts those copies. Dev by default.
-                                          --plan makes the plan, prints it and its digest (which document goes to which
-                                          shard), and sends nothing; the same command with --digest d instead sends it,
+                                          --plan makes the plan, prints it and its digest (which document and file goes
+                                          to which shard), and sends nothing; the same command with --digest d instead sends it,
                                           and stops when its plan is another one. --partition 1/4 --digest d loads one
                                           of 4 parts of the shards: run 1/4 to 4/4 on 4 machines, each with the ZIP and
-                                          the project, and to go on after a stop the same one on the same machine
+                                          the project, and to go on after a stop the same one on the same machine.
+                                          (Another N on another machine is not noticed)
                                           Every import does all that it can, then exits 1 when the documents of a
                                           shard name files or v.blob() bodies that the shard does not have (a snapshot
                                           without its files); --allow-missing accepts that. The same command, or one
@@ -490,7 +491,7 @@ function printImportReport(r: ConvexImportReport): void {
   const rows = Object.entries(r.tables).map(([t, x]) => `  ${t.padEnd(24)} ${String(x.read).padStart(9)} read ${String(x.imported).padStart(9)} ${r.dryRun ? "valid" : "imported"} ${String(x.invalid).padStart(7)} invalid ${String(x.skipped + x.orphans).padStart(7)} skipped ${x.elsewhere === undefined ? "" : `${String(x.elsewhere).padStart(9)} of other machines `} ${Object.keys(x.shards).length} shard(s)`);
   console.log(`${r.dryRun ? "Dry run (nothing uploaded)" : r.planned !== undefined ? "Plan (nothing sent)" : "Import"}: ${r.shards.length} shard(s)\n${rows.join("\n")}`);
   const f = r.files;
-  if (f.entries) console.log(`  _storage                 ${String(f.entries).padStart(9)} entries ${String(f.imported).padStart(6)} imported ${f.skipped} unreferenced, ${f.missingBytes} without bytes${f.shaMismatch ? `, ${f.shaMismatch} sha256 mismatches` : ""}`);
+  if (f.entries) console.log(`  _storage                 ${String(f.entries).padStart(9)} entries ${String(f.imported).padStart(6)} imported ${f.skipped} unreferenced, ${f.missingBytes} without bytes${f.elsewhere ? `, ${f.elsewhere} of other machines` : ""}${f.shaMismatch ? `, ${f.shaMismatch} sha256 mismatches` : ""}`);
   for (const x of r.invalid.slice(0, 10)) console.log(`  invalid ${x.table} ${x.id ?? "?"}${x.shard ? ` (${x.shard})` : ""}: ${x.message}`);
   if (r.invalidFile && Object.values(r.tables).some((t) => t.invalid)) console.log(`  every invalid document: ${r.invalidFile}`);
   const moved = movedText(r.moved ?? 0);
